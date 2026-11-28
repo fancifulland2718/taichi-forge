@@ -76,16 +76,39 @@ class _CaptureScope:
     def __init__(self, key, fields):
         self.key = key
         self.fields = fields
+        self._indices = {}
+        self._field_digests = {}
 
     def field_inputs(self, code):
         # Owner reads (including nested typed owners) go through _Capture.attribute.
         # A newly declared field can also shadow a previously resolved method.
         names = (code.used.keys() | code.methods.keys() | set(code.resource_templates.values())) & self.fields.keys()
-        inputs = {}
-        for name in names:
-            item, source = self.fields[name]
-            inputs[name] = (_capture_declaration(item), source)
-        return _declaration_digest(inputs)
+        names = frozenset(names)
+        if names not in self._field_digests:
+            self._field_digests[names] = _declaration_digest({
+                name: (_capture_declaration(self.fields[name][0]), self.fields[name][1]) for name in names
+            })
+        return self._field_digests[names]
+
+    def candidates(self, kind, records, signature, resources, layouts):
+        from ._component import _ComponentCandidateIndex
+        from ._package_capture_cache import _tuples
+
+        if len(records) < 2:
+            return records.items()
+        if kind not in self._indices:
+            index = _ComponentCandidateIndex()
+            try:
+                for name, record in records.items():
+                    templates, expected, slots, static = record["variant"]
+                    index.add_variant(frozenset(map(_tuples, templates)), _tuples(expected),
+                                      dict(map(_tuples, slots)), dict(map(_tuples, static)), (name, record))
+            except (KeyError, TypeError, ValueError):
+                # Older or incomplete optional hints still use the authoritative object.
+                index = None
+            self._indices[kind] = index
+        index = self._indices[kind]
+        return records.items() if index is None else index.find(signature, resources, layouts)
 
 
 def _scalar_kernel_inputs(kernel, modules):
@@ -523,7 +546,7 @@ class PackageBuildCache:
         records = history.get(scope.key) if isinstance(history, dict) else None
         if not isinstance(records, dict):
             return
-        for digest, record in records.items():
+        for digest, record in scope.candidates("rejections", records, signature, resources, layouts):
             try:
                 if not matches_variant(record["variant"], signature, resources, layouts):
                     continue
@@ -581,7 +604,7 @@ class PackageBuildCache:
         if not isinstance(records, dict):
             return None
         module = compilation.module
-        for symbol, record in records.items():
+        for symbol, record in scope.candidates("captures", records, signature, resources, layouts):
             if symbol in module._exported_kernels:
                 continue
             try:

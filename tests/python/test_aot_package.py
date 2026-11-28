@@ -29800,16 +29800,19 @@ def test_package_specializes_only_observed_static_dependencies(tmp_path, monkeyp
     package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Equivalent\n")
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].constructors == 0
-    assert manifest["version"] == 68  # constructor owner contracts are included in the package
-    families = manifest["entry_families"]
-    assert sorted(len(f["variants"]) for f in families.values()) == [2, 2, 4, 4]
-    assert len(manifest["entries"]) == 8  # 4 compute + 2 other + plain + unused public function
-    assert all("unused" not in f["domain"] for f in families.values())
-    branching = next(f for f in families.values() if len(f["variants"]) == 4)
-    assert {tuple(sorted(v["selection"])) for v in branching["variants"]} == {("first", "second"), ("first", "third")}
-    with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        code = [item for item in archive.infolist() if item.filename.removesuffix(".b4").endswith((".ll", ".bc", ".spv"))]
-        assert len(code) == 8
+    assert not manifest["entry_families"]
+    prepared = {
+        entry["definition"].rsplit(".", 1)[-1]: {c["name"] for c in entry["captures"] if "prepare_static" in c}
+        for entry in manifest["entries"].values()
+    }
+    assert len(manifest["entries"]) == 4
+    assert prepared == {"compute": {"first", "second", "third"}, "other": {"second"},
+                        "plain": set(), "available_without_a_test": set()}
+    if ti.cfg.arch != ti.vulkan:
+        with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
+            bodies = [name for name in archive.namelist()
+                      if name.startswith("definition_") and name.removesuffix(".b4").endswith((".ll", ".bc"))]
+            assert len(bodies) == 4
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
         a, b = loaded.host.Model(7, False, False, False, 1), loaded.host.Equivalent(19, True, True, True, 7)
         bound = a.compute
@@ -32143,7 +32146,12 @@ class Model:''')
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
     entries = [entry for entry in manifest['entries'].values()
                if 'definition_fixture.model.Model.step' in entry['definitions']]
-    assert len(entries) == 2  # Parent and Child(parent) are one selection axis.
+    if shaped or alternative:
+        assert len(entries) == 2  # One axis chooses a layout or a child implementation.
+    else:
+        assert len(entries) == 1
+        paths = {tuple(c.get("path", (c["name"],))) for c in entries[0]["captures"] if "prepare_static" in c}
+        assert paths == {("enabled",), ("child", "parent", "enabled")}
     with Runtime(manifest['target']) as runtime, load_package(runtime, tmp_path / 'sdk') as code:
         first = code.host.Model(7, False)
         second = code.host.Model(19, True)

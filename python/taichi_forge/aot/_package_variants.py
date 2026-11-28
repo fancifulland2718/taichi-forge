@@ -120,30 +120,32 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     initial = {name: values[0] for name, values in domains.items()}
     initial.update((name, True) for name in records)
 
-    def synchronize(selection):
-        for name, canonical in aliases.items():
-            selection[name] = selection[canonical]
-        return selection
-
-    synchronize(initial)
+    for name, canonical in aliases.items():
+        initial[name] = initial[canonical]
+    defaults = {name: static_key(value) for name, value in initial.items()}
     previous = {name: read_member(owner, name, schema) for name in domains}
-    initial_identity = tuple(sorted((name, static_key(value)) for name, value in initial.items()))
-    pending, scheduled, codes, covered = deque([initial]), {initial_identity}, [], []
+    # A neighbor differs from the default only at observed, canonical axes.
+    # Do not copy and hash an owner's complete declaration for every edge.
+    pending, scheduled, codes, covered = deque([{}]), {frozenset()}, [], []
     try:
         while pending:
-            selection = pending.popleft()
-            keys = {name: static_key(value) for name, value in selection.items()}
+            delta = pending.popleft()
+
+            def selected_key(name):
+                return delta.get(aliases.get(name, name), defaults[name])
+
             if any(
-                all(keys[name] == value for name, value in static.items())
-                and all(selection[name] is value for name, value in objects.items() if name in records)
+                all(selected_key(name) == value for name, value in static.items())
+                and all(selected_key(name) == static_key(value) for name, value in objects.items() if name in records)
                 for static, objects in covered
             ):
                 continue
-            for name, value in selection.items():
-                if name not in records:
-                    write_member(owner, name, producer_static(value), schema)
+            for name in domains:
+                canonical = aliases.get(name, name)
+                value = read_static_key(delta[canonical]) if canonical in delta else initial[name]
+                write_member(owner, name, producer_static(value), schema)
             for name, value in records.items():
-                write_member(owner, name, value if selection[name] else None, schema)
+                write_member(owner, name, value if selected_key(name) == ("bool", True) else None, schema)
             discarded = False
             try:
                 code = environment.compile(entry, *arguments, owner=owner, template_args=template_args)
@@ -185,14 +187,19 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             # second identity for it. A changed read value may expose a new path.
             reads = {aliases.get(name, name) for name in code.static}
             reads.update(name for name in code.objects if name in records)
-            selected = synchronize({**initial, **{name: selection[name] for name in reads}})
+            selected = {name: delta[name] for name in reads if name in delta}
             # This order determines the family table and its public symbol.
             # Make discovery independent of the worker's Python hash seed.
             for name in sorted(reads):
                 for value in domains.get(name, (True, False)):
-                    if static_key(value) != keys[name]:
-                        candidate = synchronize({**selected, name: value})
-                        identity = tuple(sorted((key, static_key(item)) for key, item in candidate.items()))
+                    key = static_key(value)
+                    if key != selected_key(name):
+                        candidate = selected.copy()
+                        if key == defaults[name]:
+                            candidate.pop(name, None)
+                        else:
+                            candidate[name] = key
+                        identity = frozenset(candidate.items())
                         # Different read branches can discover the same state.
                         # Keep one queued visit rather than retaining duplicate
                         # owner selections until they are eventually popped.

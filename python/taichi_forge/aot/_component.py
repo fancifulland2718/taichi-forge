@@ -863,16 +863,19 @@ class _ComponentCandidateIndex:
         self.size = 0
 
     def add(self, code):
+        self.add_variant(code.static_templates, code.call_signature, code.resource_templates, code.static, code)
+
+    def add_variant(self, templates, signature, resource_templates, static, candidate):
         # Capture order keeps the predicate before members read only by its
         # selected branch. A lookup must not inspect an absent branch's values.
-        names = tuple(code.static)
-        resources = tuple(sorted(code.resource_templates))
-        shape = code.static_templates, names, resources
-        key = code.call_signature, tuple(code.resource_templates[name] for name in resources)
+        names = tuple(static)
+        resources = tuple(sorted(resource_templates))
+        shape = templates, names, resources
+        key = signature, tuple(resource_templates[name] for name in resources)
         choices = self.groups.setdefault(shape, {}).setdefault(key, {})
         for name in names:
-            choices = choices.setdefault(code.static[name], {})
-        choices.setdefault(None, []).append((self.size, code))
+            choices = choices.setdefault(static[name], {})
+        choices.setdefault(None, []).append((self.size, candidate))
         self.size += 1
 
     def find(self, signature, resource_templates, layouts):
