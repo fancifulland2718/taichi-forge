@@ -740,9 +740,11 @@ class Reader:
         return x * 2
 """
     helper_edit = edited.replace("self.cells[0] = x", "self.cells[0] = x - 3")
+    unused_dtype = added.replace("scratch.field(ti.f32", "scratch.field(ti.i64")
     for label, text, hits, expected in (("seed", original, 0, 65535), ("host", original, 4, 65535),
                                        ("receipts", original, 4, 65535), ("recovered", original, None, 65535),
                                        ("added", added, 4, 65535),
+                                       ("unused-dtype", unused_dtype, 4, 65535),
                                        ("colocated", colocated, 4, 65535),
                                        ("cold-colocated", colocated, 0, 65535),
                                        ("edited", edited, 2, -1), ("helper", helper_edit, 2, -4),
@@ -777,6 +779,8 @@ class Reader:
             assert "damaged recipe" not in json.loads(history.read_bytes())["layouts"].values()
         else:
             assert stats["unified_capture_restores"] == hits
+        if label == "unused-dtype":
+            assert stats["entry_projection_reuses"] == 4
         if label in ("host", "receipts", "helper"):
             reused = {"host": 4, "receipts": 0, "helper": 2}[label]
             assert stats["entry_projection_reuses"] == stats["single_entry_reuses"] == reused

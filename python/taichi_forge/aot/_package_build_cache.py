@@ -83,6 +83,9 @@ class _CaptureScope:
         # Owner reads (including nested typed owners) go through _Capture.attribute.
         # A newly declared field can also shadow a previously resolved method.
         names = (code.used.keys() | code.methods.keys() | set(code.resource_templates.values())) & self.fields.keys()
+        return self.field_digest(names)
+
+    def field_digest(self, names):
         names = frozenset(names)
         if names not in self._field_digests:
             self._field_digests[names] = _declaration_digest({
@@ -511,7 +514,6 @@ class PackageBuildCache:
         if scope is None or not digest or code.fixed_dependencies or getattr(code, "_package_rebound_dense_slots", False):
             return None
         if getattr(resources, "projection_environment", None) is not environment:
-            from ._package_records import dimension_relations
             from ._component import Dimension
 
             resources.projection_environment = environment
@@ -519,16 +521,29 @@ class PackageBuildCache:
             try:
                 resources.projection_digest = _declaration_digest((
                     scope.key, list(resources.schema),
-                    {name: (_capture_declaration(item), source) for name, (item, source) in scope.fields.items()},
+                    scope.field_digest(resources.ports.keys() & scope.fields.keys()),
                     dict(environment._paths), dict(environment._source_scope_paths), sorted(environment._derived_attributes),
-                    dimension_relations(environment, (name for name, decl in declarations.items()
-                                                      if isinstance(decl, Dimension))),
+                    {name: (decl.kind, decl.expression) for name, decl in declarations.items()
+                     if isinstance(decl, Dimension)},
                 ))
             except (KeyError, TypeError, ValueError):
                 resources.projection_digest = None
         if resources.projection_digest is None:
             return None
-        return _declaration_digest((digest, resources.projection_digest, definition, arguments, constraints, dimensions))
+        # The scope already covers non-field declarations. Of the ordinary dense
+        # fields, indirect admission can observe ports (above), constraint
+        # predicates and captured members. Fixed SNode groups are excluded at
+        # entry. Hashing unrelated dense fields repeats the whole owner's
+        # declaration for each kernel without adding a binding dependency.
+        names = (code.used.keys() | code.static.keys() | code.objects.keys() | set(code.dynamic)
+                 | {name for name, _ in code.contract["captures"]} | constraints.keys()
+                 | {spec["when"] for spec in constraints.values()})
+        try:
+            fields = scope.field_digest(names & scope.fields.keys())
+            return _declaration_digest((digest, resources.projection_digest, fields, definition,
+                                        arguments, constraints, dimensions))
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def previous_projection(self, key):
         previous = self.previous.get("entry_projections")
