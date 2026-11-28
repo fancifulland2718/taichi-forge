@@ -739,15 +739,27 @@ class Reader:
     def double(self, x: ti.i32) -> ti.i32:
         return x * 2
 """
-    for label, text, hits, expected in (("seed", original, 0, 65535), ("recovered", original, None, 65535),
+    helper_edit = edited.replace("self.cells[0] = x", "self.cells[0] = x - 3")
+    for label, text, hits, expected in (("seed", original, 0, 65535), ("host", original, 4, 65535),
+                                       ("receipts", original, 4, 65535), ("recovered", original, None, 65535),
                                        ("added", added, 4, 65535),
                                        ("colocated", colocated, 4, 65535),
                                        ("cold-colocated", colocated, 0, 65535),
-                                       ("edited", edited, 2, -1), ("cold", edited, 0, -1)):
-        source.write_text(text + reader, encoding="utf8")
+                                       ("edited", edited, 2, -1), ("helper", helper_edit, 2, -4),
+                                       ("cold-helper", helper_edit, 0, -4), ("cold", edited, 0, -1)):
+        host_edit = "\ndef host_revision():\n    return 17\n" if label == "host" else ""
+        source.write_text(text + reader + host_edit, encoding="utf8")
         module = importlib.import_module(source.stem)
         output = tmp_path / label
         cache = tmp_path / (label + "-cache" if label.startswith("cold") else "cache")
+        if label == "receipts":
+            history = cache / "portable/declarations/latest.json"
+            previous = json.loads(history.read_bytes())
+            for record in previous["single_entries"].values():
+                record[2] = "broken"
+            for record in previous["entry_projections"].values():
+                record["digest"] = "broken"
+            history.write_text(json.dumps(previous), encoding="utf8")
         if label == "recovered":
             history = cache / "portable/declarations/latest.json"
             previous = json.loads(history.read_bytes())
@@ -765,16 +777,66 @@ class Reader:
             assert "damaged recipe" not in json.loads(history.read_bytes())["layouts"].values()
         else:
             assert stats["unified_capture_restores"] == hits
+        if label in ("host", "receipts", "helper"):
+            reused = {"host": 4, "receipts": 0, "helper": 2}[label]
+            assert stats["entry_projection_reuses"] == stats["single_entry_reuses"] == reused
         with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as package:
+            if label == "host":
+                assert package.host.host_revision() == 17
+                assert (output / "code.tcm").read_bytes() == (tmp_path / "seed/code.tcm").read_bytes()
             model = package.host.Model()
             assert model.write(65535) == expected
             assert model.scalar(3) == 4
             view = package.host.Reader(model)
             assert view.nested_write(65535) == expected
             assert view.double(3) == 6
-    for incremental, clean in (("seed", "recovered"), ("colocated", "cold-colocated"), ("edited", "cold")):
+    for incremental, clean in (("seed", "recovered"), ("seed", "receipts"), ("colocated", "cold-colocated"),
+                               ("edited", "cold"), ("helper", "cold-helper")):
         for name in ("code.tcm", "package.json"):
             assert (tmp_path / incremental / name).read_bytes() == (tmp_path / clean / name).read_bytes()
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_incremental_reuses_complete_static_family(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import load_package
+
+    source = tmp_path / "family_inputs.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+    program = """import taichi_forge as ti
+@ti.func
+def scale(x):
+    return x * FACTOR
+@ti.data_oriented
+class Model:
+    def __init__(self, lanes: int):
+        self.lanes = lanes
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("lanes", choices=(1, 3))
+    @ti.kernel
+    def sample(self, x: ti.i32) -> ti.i32:
+        value = x
+        for lane in ti.static(range(self.lanes)):
+            if ti.static(lane > 0):
+                value = scale(value)
+        return value
+"""
+    for label, factor in (("seed", 2), ("warm", 2), ("edit", 11), ("clean", 11)):
+        source.write_text(program.replace("FACTOR", str(factor)), encoding="utf8")
+        module = importlib.import_module(source.stem)
+        cache = tmp_path / ("clean-cache" if label == "clean" else "cache")
+        output = tmp_path / label
+        try:
+            ti.aot.export_package(module, output, arch=[ti.cpu], artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(source.stem)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["entry_family_reuses"] == int(label == "warm")
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as package:
+            assert package.host.Model(1).sample(3) == 3
+            assert package.host.Model(3).sample(3) == 3 * factor**2
+    for first, second in (("seed", "warm"), ("edit", "clean")):
+        for filename in ("package.json", "code.tcm"):
+            assert (tmp_path / first / filename).read_bytes() == (tmp_path / second / filename).read_bytes()
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

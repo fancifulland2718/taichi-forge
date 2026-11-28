@@ -1883,6 +1883,9 @@ class Component:
         return paths[0]
 
     def compile(self, entry, *args, owner=None, template_args=None):
+        return self._compile(entry, args, owner, template_args)
+
+    def _compile(self, entry, args, owner, template_args, *, cached_entry=None):
         from taichi_forge.lang.kernel_impl import _process_args, TaichiCallableTemplateMapper
         from taichi_forge.lang._ndarray import Ndarray
 
@@ -1968,6 +1971,16 @@ class Component:
             compilation = getattr(kernel, "_package_compilation", None)
             layouts = _DenseLayoutValidation(self, owner, compilation=compilation)
             index = compilation.candidate_indices[kernel] if compilation is not None else None
+            if cached_entry is not None:
+                # A complete single-result exploration from a previous produce.
+                # Keep the ordinary call ABI and dependency checks. A miss has
+                # no frontend side effects and resumes ordinary exploration.
+                code = compilation.capture_cache.restore_capture(
+                    compilation, self, owner, kernel, signature, resource_templates, layouts, cached_entry=cached_entry)
+                if code is not None:
+                    kernel._component_candidates.append(code)
+                    index.add(code)
+                return code
             candidates = (index.find(signature, resource_templates, layouts)
                           if index is not None else kernel._component_candidates)
             for code in candidates:

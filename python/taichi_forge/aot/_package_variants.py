@@ -72,9 +72,26 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
         environment, schema, facts = compilation.static_preparation.project(
             environment, schema, entry._primal, query_paths=query_paths, owner_type=owner_type)
         compilation.static_policies[entry._primal.func.__qualname__] = facts
+    single_key = None
     if compilation is not None and compilation.capture_cache is not None:
         compilation.capture_scope = (None if compilation.object_kernel is entry._primal else
                                      compilation.capture_cache.capture_scope(entry._primal, schema, environment))
+        if compilation.portable and compilation.capture_scope is not None:
+            compilation.entry_scopes[environment] = compilation.capture_scope
+        if compilation.portable and compilation.capture_scope is not None and not entry._primal._component_candidates:
+            cache = compilation.capture_cache
+            single_key = cache.single_entry_key(compilation.capture_scope, fixed)
+            previous = cache.previous_single_entry(single_key)
+            if previous is not None:
+                code = environment._compile(entry, arguments, owner, template_args, cached_entry=previous)
+                if code is not None:
+                    if validate_capture is not None:
+                        validate_capture(code, owner, environment, schema)
+                    if on_compiled is not None:
+                        on_compiled(code)
+                    cache.remember_single_entry(single_key, compilation, code)
+                    cache.single_entry_hits += 1
+                    return [code]
     domains = {
         name: tuple(read_static_key(value) for value in item["choices"])
         for name, item in schema.items()
@@ -116,6 +133,8 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     if not domains and not records:
         code = environment.compile(entry, *arguments, owner=owner, template_args=template_args)
         export_capture(code)
+        if single_key is not None:
+            cache.remember_single_entry(single_key, compilation, code)
         return [code]
     initial = {name: values[0] for name, values in domains.items()}
     initial.update((name, True) for name in records)
@@ -127,7 +146,38 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     # A neighbor differs from the default only at observed, canonical axes.
     # Do not copy and hash an owner's complete declaration for every edge.
     pending, scheduled, codes, covered = deque([{}]), {frozenset()}, [], []
+    visits = [] if single_key is not None else None
+    replay = cache.previous_family(single_key) if single_key is not None else None
+
+    def select(delta):
+        for name in domains:
+            canonical = aliases.get(name, name)
+            value = read_static_key(delta[canonical]) if canonical in delta else initial[name]
+            write_member(owner, name, producer_static(value), schema)
+        for name, value in records.items():
+            present = read_static_key(delta.get(name, defaults[name]))
+            write_member(owner, name, value if present else None, schema)
+
     try:
+        if replay:
+            for changes, symbol, digest in replay:
+                select(changes)
+                code = environment._compile(entry, arguments, owner, template_args, cached_entry=(symbol, digest))
+                if code is None:
+                    break
+                export_capture(code)
+                codes.append(code)
+                for name, value in records.items():
+                    write_member(owner, name, value, schema)
+            else:
+                cache.remember_family(single_key, replay)
+                cache.entry_family_hits += 1
+                return codes
+            # The verified prefix remains in the build-local candidate index.
+            # Resume discovery in canonical order, including new branches.
+            codes.clear()
+            for name, value in records.items():
+                write_member(owner, name, value, schema)
         while pending:
             delta = pending.popleft()
 
@@ -140,12 +190,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
                 for static, objects in covered
             ):
                 continue
-            for name in domains:
-                canonical = aliases.get(name, name)
-                value = read_static_key(delta[canonical]) if canonical in delta else initial[name]
-                write_member(owner, name, producer_static(value), schema)
-            for name, value in records.items():
-                write_member(owner, name, value if selected_key(name) == ("bool", True) else None, schema)
+            select(delta)
             discarded = False
             try:
                 code = environment.compile(entry, *arguments, owner=owner, template_args=template_args)
@@ -156,6 +201,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
                 # Do not keep the traceback/capture/IR graph while visiting
                 # neighboring selections. Only these facts affect coverage.
                 code = SimpleNamespace(static=dict(missing.static), objects=dict(missing.objects))
+                visits = None
                 discarded = missing.materialized
                 if rejected is not None:
                     # A layout fixed by the outer explorer may be inadmissible
@@ -173,6 +219,12 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             else:
                 export_capture(code)
                 codes.append(code)
+                if visits is not None:
+                    proof = getattr(code, "_package_capture_digest", None)
+                    if proof is None:
+                        visits = None
+                    else:
+                        visits.append((delta, compilation.symbol(code), proof))
             if discarded and compilation is not None:
                 compilation.discard_capture(entry._primal)
             if not code.static.keys() <= domains.keys():
@@ -216,6 +268,12 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             write_member(owner, name, value, schema)
     if not codes and rejected is None:
         raise ValueError("Numerical entry has no admissible resource/configuration choice")
+    # One accepted visit covered the entire effective domain, including any
+    # fixed outer choices. Negative dependencies use the ordinary explorer.
+    if single_key is not None and len(codes) == len(covered) == 1:
+        cache.remember_single_entry(single_key, compilation, codes[0])
+    elif visits and len({symbol for _, symbol, _ in visits}) == len(covered):
+        cache.remember_family(single_key, visits)
     return codes
 
 

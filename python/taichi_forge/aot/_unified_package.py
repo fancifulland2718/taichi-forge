@@ -154,6 +154,12 @@ def _worker(request):
             counts = compilation.module._aot_builder._streaming_export_statistics()
             counts.update(preflight_seconds=preflight - start, compile_and_seal_seconds=time.perf_counter() - preflight)
             counts["unified_archive_reuses"] = int(projection.reused)
+            counts["entry_projection_reuses"] = cache.entry_projection_hits
+            counts["entry_projection_records"] = len(cache.entry_projections)
+            counts["single_entry_reuses"] = cache.single_entry_hits
+            counts["single_entry_records"] = len(cache.single_entries)
+            counts["entry_family_reuses"] = cache.entry_family_hits
+            counts["entry_family_records"] = len(cache.entry_families)
             (directory.parent / "portable-declarations.json").write_bytes(_bytes(cache.declaration_record()))
     # Link the encoded documents directly after retiring the compiler. Passing
     # them through individual scratch files would require a second lookup and

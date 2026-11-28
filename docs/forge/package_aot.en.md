@@ -35,6 +35,8 @@ A unified archive can store variants of one definition in a shared compressed bl
 
 Distribute the whole output directory. `code.tcm` holds numerical code and execution contracts, `host/` holds readable Python for construction and scheduling, and `package.json` maps imports to entries and records payload identity. Include any assets emitted by the exporter. Install the compatible Forge runtime separately. For incremental development, keep the previous output and reuse `build_cache` with a new destination. Eligible entries can reuse captured or compiled work after a local edit. The producer cache stays on the build machine.
 
+For unified builds, this cache also records which static choices reached each numerical entry and the resulting Host bindings. A later export checks the entry, its helpers, and its resource layout against the current definitions before reusing those results. If a dependency changes or a record is missing, the producer rediscovers the affected choices. Consumers can load the published package without the build cache.
+
 **Prepare and perform.** Start a fresh process in the project directory with the exported package available. Select hybrid mode before importing the library if the calling script also uses Forge JIT.
 
 ```python

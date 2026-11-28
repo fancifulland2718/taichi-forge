@@ -319,6 +319,12 @@ class PackageBuildCache:
         self._layout_keys = {}
         self.method_inputs = {}
         self.syntax_records = {}
+        self.entry_projections = {}
+        self.entry_projection_hits = 0
+        self.single_entries = {}
+        self.single_entry_hits = 0
+        self.entry_families = {}
+        self.entry_family_hits = 0
         self.capture_syntax = {}
         self.object_context = None
         self.native_context = None
@@ -495,8 +501,58 @@ class PackageBuildCache:
             if not all(tree in groups for tree in trees):
                 return
             facts["native_tree_groups"] = [groups[tree] for tree in trees]
-        self.captures.setdefault(scope.key, {})[symbol] = self._capture_record(
-            scope.key, symbol, native, module._component_entries[symbol], facts)
+        record = self._capture_record(scope.key, symbol, native, module._component_entries[symbol], facts)
+        self.captures.setdefault(scope.key, {})[symbol] = record
+        code._package_capture_digest = record["digest"]
+
+    def projection_key(self, scope, code, resources, environment, definition, arguments, constraints, dimensions):
+        """Tie an entry's Host binding to its proven native capture and current producer declarations."""
+        digest = getattr(code, "_package_capture_digest", None)
+        if scope is None or not digest or code.fixed_dependencies or getattr(code, "_package_rebound_dense_slots", False):
+            return None
+        if getattr(resources, "projection_environment", None) is not environment:
+            from ._package_records import dimension_relations
+            from ._component import Dimension
+
+            resources.projection_environment = environment
+            declarations = environment.declarations
+            try:
+                resources.projection_digest = _declaration_digest((
+                    scope.key, list(resources.schema),
+                    {name: (_capture_declaration(item), source) for name, (item, source) in scope.fields.items()},
+                    dict(environment._paths), dict(environment._source_scope_paths), sorted(environment._derived_attributes),
+                    dimension_relations(environment, (name for name, decl in declarations.items()
+                                                      if isinstance(decl, Dimension))),
+                ))
+            except (KeyError, TypeError, ValueError):
+                resources.projection_digest = None
+        if resources.projection_digest is None:
+            return None
+        return _declaration_digest((digest, resources.projection_digest, definition, arguments, constraints, dimensions))
+
+    def previous_projection(self, key):
+        previous = self.previous.get("entry_projections")
+        if not isinstance(previous, dict) or key not in previous:
+            return None
+        record = previous[key]
+        try:
+            compressed = base64.b64decode(record["payload"], validate=True)
+            if record["digest"] != _capture_digest(key, "projection", compressed):
+                return None
+            entry, selection, version = json.loads(zlib.decompress(compressed))
+        except (KeyError, TypeError, ValueError, zlib.error):
+            return None
+        self.entry_projections[key] = record
+        self.entry_projection_hits += 1
+        return entry, selection, version
+
+    def remember_projection(self, key, entry, selection, version):
+        # The live manifest may acquire aliases later in this build. Snapshot
+        # the single-definition result before another binding can mutate it.
+        encoded = json.dumps((entry, selection, version), separators=(",", ":")).encode()
+        compressed = zlib.compress(encoded, 1)
+        self.entry_projections[key] = dict(payload=base64.b64encode(compressed).decode("ascii"),
+                                           digest=_capture_digest(key, "projection", compressed))
 
     @staticmethod
     def _variant(facts):
@@ -593,7 +649,41 @@ class PackageBuildCache:
                     digest=_capture_digest(scope_key, symbol, compressed),
                     variant=PackageBuildCache._variant(facts))
 
-    def restore_capture(self, compilation, component, owner, kernel, signature, resources, layouts):
+    def single_entry_key(self, scope, fixed):
+        from taichi_forge_runtime._static_values import static_key
+
+        return value_digest((scope.key, {name: static_key(value) for name, value in (fixed or {}).items()}))
+
+    def previous_single_entry(self, key):
+        previous = self.previous.get("single_entries")
+        record = previous.get(key) if isinstance(previous, dict) else None
+        if not isinstance(record, list) or len(record) != 3:
+            return None
+        symbol, digest, checksum = record
+        if isinstance(symbol, str) and isinstance(digest, str) and checksum == value_digest((key, symbol, digest)):
+            return symbol, digest
+        return None
+
+    def remember_single_entry(self, key, compilation, code):
+        digest = getattr(code, "_package_capture_digest", None)
+        if digest:
+            symbol = compilation.symbol(code)
+            self.single_entries[key] = [symbol, digest, value_digest((key, symbol, digest))]
+
+    def previous_family(self, key):
+        previous = self.previous.get("entry_families")
+        record = previous.get(key) if isinstance(previous, dict) else None
+        if not isinstance(record, dict):
+            return None
+        visits = record.get("visits")
+        if isinstance(visits, list) and visits and record.get("digest") == value_digest((key, visits)):
+            return visits
+        return None
+
+    def remember_family(self, key, visits):
+        self.entry_families[key] = dict(visits=visits, digest=value_digest((key, visits)))
+
+    def restore_capture(self, compilation, component, owner, kernel, signature, resources, layouts, *, cached_entry=None):
         from taichi_forge.lang.exception import TaichiCompilationError
         from ._package_capture_cache import matches, matches_variant, thaw
         from ._package_compilation import definition_symbol
@@ -604,7 +694,15 @@ class PackageBuildCache:
         if not isinstance(records, dict):
             return None
         module = compilation.module
-        for symbol, record in scope.candidates("captures", records, signature, resources, layouts):
+        if cached_entry is None:
+            candidates = scope.candidates("captures", records, signature, resources, layouts)
+        else:
+            symbol, digest = cached_entry
+            record = records.get(symbol)
+            if not isinstance(record, dict) or record.get("digest") != digest:
+                return None
+            candidates = ((symbol, record),)
+        for symbol, record in candidates:
             if symbol in module._exported_kernels:
                 continue
             try:
@@ -621,7 +719,8 @@ class PackageBuildCache:
                 entry = _map_entry_layouts(entry, self._load_layout)
                 facts = _map_layout_facts(facts, self._load_layout)
                 key = kernel.func, "component_" + str(len(kernel._component_candidates)), kernel.autodiff_mode
-                code = thaw(facts, kernel, key, entry)
+                sealed = cached_entry is not None
+                code = thaw(facts, kernel, key, entry, sealed=sealed)
                 if facts["field_inputs"] != scope.field_inputs(code):
                     continue
                 allocation_updates = {} if compilation.portable else None
@@ -639,20 +738,25 @@ class PackageBuildCache:
                         continue
                 code.validate_bindings(component, owner)
                 declarations = component.declarations
-                if code.workspaces:
+                if code.workspaces.keys() & declarations.keys():
+                    continue
+                if code.workspaces and not sealed:
                     from collections import ChainMap
                     from ._component import Array
                     from taichi_forge.types import primitive_types
 
-                    if code.workspaces.keys() & declarations.keys():
-                        continue
                     # The ordinary capture creates these hidden arguments in
                     # its private declaration map. Storage remains per call.
                     workspace_args = {name: Array(getattr(primitive_types, spec["dtype"]), len(spec["shape"]))
                                       for name, spec in code.workspaces.items()}
                     declarations = ChainMap(workspace_args, declarations)
-                code._bind_arguments(declarations)
+                if not sealed:
+                    code._bind_arguments(declarations)
                 if allocation_updates:
+                    if sealed:
+                        # This physical code can still be used, but its
+                        # allocation projection must go through normal rebind.
+                        continue
                     # Only descriptor-backed unified objects reach this point.
                     # The member selectors and access ABI still match. Publish
                     # the new allocation recipe under its ordinary cold symbol.
@@ -675,8 +779,8 @@ class PackageBuildCache:
             module._exported_kernels[symbol] = identity
             module._content.extend(("kernel:" + symbol, "component_entry:" + symbol))
             compilation.exported[identity] = symbol
-            compilation.resource_effects[identity] = module._aot_builder._kernel_resource_effects(symbol)
             self.captures.setdefault(scope.key, {})[symbol] = record
+            code._package_capture_digest = record["digest"]
             return code
         return None
 
@@ -833,4 +937,5 @@ class PackageBuildCache:
         return dict(version=1, key=self.identity.key if self.identity else None,
                     inputs=dict(self.identity.inputs) if self.identity else {}, toolchain_files=self.toolchain_files,
                     objects=self.objects, captures=self.captures, rejections=self.rejections, method_inputs=self.method_inputs,
-                    module_syntax=self.syntax_records, layouts=self.layout_records)
+                    module_syntax=self.syntax_records, layouts=self.layout_records, entry_projections=self.entry_projections,
+                    single_entries=self.single_entries, entry_families=self.entry_families)

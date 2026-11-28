@@ -348,8 +348,25 @@ def thaw_missing(facts, kernel):
     return observed
 
 
-def thaw(facts, kernel, key, entry):
-    code = _ComponentCode.__new__(_ComponentCode)
+class _SealedPackageEntry:
+    """Producer dependency view of an already linked entry. No callable argument frame."""
+
+    matches = _ComponentCode.matches
+    dependency_mismatch = _ComponentCode.dependency_mismatch
+    validate_bindings = _ComponentCode.validate_bindings
+    contract = _ComponentCode.contract
+
+    def rebind_dense_slots(self, component, owner, *, layouts):
+        # Only a later alias with a different allocation needs a mutable
+        # capture. Its physical symbol and kernel key still belong to the
+        # previously linked entry.
+        capture = _ComponentCode.__new__(_ComponentCode)
+        vars(capture).update(vars(self))
+        return capture.rebind_dense_slots(component, owner, layouts=layouts)
+
+
+def thaw(facts, kernel, key, entry, *, sealed=False):
+    code = _SealedPackageEntry() if sealed else _ComponentCode.__new__(_ComponentCode)
     _restore_inputs(code, facts, kernel)
     code.runtime, code.key = kernel.runtime, key
     code.capture_source_paths = {name: _tuples(path) for name, path in facts["maps"]["capture_source_paths"]}

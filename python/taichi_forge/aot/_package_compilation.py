@@ -47,6 +47,7 @@ class PackageCompilation(FunctionLibrary):
         self.object_kernel = None
         self.capture_cache = None
         self.capture_scope = None
+        self.entry_scopes = {}
 
     def __enter__(self):
         from ._component import _definition_digests
@@ -210,6 +211,11 @@ class PackageCompilation(FunctionLibrary):
 
     def symbol(self, code):
         return self.exported[(code.kernel, code.key)]
+
+    def effects(self, identity):
+        if identity not in self.resource_effects:
+            self.resource_effects[identity] = self.module._aot_builder._kernel_resource_effects(self.exported[identity])
+        return self.resource_effects[identity]
 
     def discard_capture(self, kernel):
         """Retire build-owned IR after an inadmissible resource selection.

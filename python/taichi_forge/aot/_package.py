@@ -2629,6 +2629,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         entries[definition["name"]] = restored
                         continue
             entry = compilation.entry(entry)
+            compilation.entry_scopes.clear()
             kernel = entry._primal
             compilation.object_kernel = kernel if object_key else None
             arguments = (
@@ -2841,6 +2842,25 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     )
                 }
                 constraints, dimensions, _ = environment.constraint_facts(owner, bound_used)
+                identity = (code.kernel, code.key)
+                projection_key = None
+                previous_version = manifest["version"]
+                if (compilation.portable and cache is not None and identity not in shared_entries
+                        and not object_key and "function_kernel" not in definition and "closure_kernel" not in definition):
+                    projection_key = cache.projection_key(compilation.entry_scopes.get(environment), code, resources,
+                                                          environment, definition_name, argument_schema, constraints, dimensions)
+                if projection_key is not None:
+                    cached = cache.previous_projection(projection_key)
+                    if cached is not None:
+                        entry_manifest, selection, version = cached
+                        symbol = entry_manifest["symbol"]
+                        manifest["entries"][symbol] = shared_entries[identity] = entry_manifest
+                        manifest["version"] = max(previous_version, version)
+                        variants.append(dict(selection=selection, symbol=symbol))
+                        continue
+                    # Measure the minimum format required by this projection
+                    # independently of the other entries present in this build.
+                    manifest["version"] = 0
                 input_presence = {
                     key: dict(
                         path=list(environment._paths[key]),
@@ -3021,7 +3041,6 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     or external_resources
                     else None
                 )
-                identity = (code.kernel, code.key)
                 shared = shared_entries.get(identity)
                 if (shared is None or getattr(code, "_package_rebound_dense_slots", False)
                         or any(c.get("prepare_static") != _prepared_choices(compilation_schema, c["name"])
@@ -3135,7 +3154,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     from ._resource_effects import package_effects
 
                     entry_manifest["resource_effects"] = package_effects(
-                        compilation.resource_effects[identity], argument_schema, capture)
+                        compilation.effects(identity), argument_schema, capture)
                     if "function_kernel" in definition and code.resource_templates:
                         entry_manifest["template_resources"] = {
                             kernel.arguments[slot[0]].name: list(environment._paths[binding])
@@ -3177,6 +3196,9 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         symbol=entry_manifest["symbol"],
                     )
                 )
+                if projection_key is not None:
+                    cache.remember_projection(projection_key, entry_manifest, variants[-1]["selection"], manifest["version"])
+                    manifest["version"] = max(previous_version, manifest["version"])
             if any(variant["selection"] for variant in variants):
                 # Logical method identity is separate from its shared numerical
                 # entries. Unread owner options are absent from this family.
