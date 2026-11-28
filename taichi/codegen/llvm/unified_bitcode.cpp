@@ -33,6 +33,8 @@ using UnitMap = std::map<std::string, std::string>;
 // the producer releases the root and its specialized definitions.
 using LocalFunctions = std::unordered_map<const Function *, std::string>;
 
+std::string body_identity(Callable &callable, bool simplify, LocalFunctions *closure);
+
 bool is_floating_point_computation(const llvm::Instruction &inst) {
   if (!inst.isBinaryOp() &&
       !llvm::isa<llvm::UnaryOperator, llvm::FCmpInst, llvm::CastInst>(inst))
@@ -556,7 +558,7 @@ class UnitWriter final : public IRVisitor {
                 fn.get_name());
     functions_.emplace(&fn, std::string{});
     auto key = fn.ir_stage() == Function::IRStage::AST
-                   ? unified_leaf_identity(fn, simplify_)
+                   ? body_identity(fn, simplify_, nullptr)
                    : std::string{};
     if (!key.empty())
       key = "helper:" + key;
@@ -1003,11 +1005,10 @@ class UnitWriter final : public IRVisitor {
     b_.CreateRetVoid();
   }
 };
-}  // namespace
-
-std::string unified_leaf_identity(Callable &callable, bool simplify) {
+std::string body_identity(Callable &callable, bool simplify, LocalFunctions *closure) {
   std::ostringstream ast;
-  if (!serialize_portable_leaf(callable.ir.get(), ast))
+  std::vector<Function *> callees;
+  if (!serialize_portable_leaf(callable.ir.get(), ast, closure ? &callees : nullptr))
     return {};
   BinaryOutputSerializer serializer;
   serializer.initialize();
@@ -1020,9 +1021,33 @@ std::string unified_leaf_identity(Callable &callable, bool simplify) {
   serializer(config.fast_math);
   serializer(simplify);
   serializer(ast.str());
+  for (Function *callee : callees) {
+    if (!callee->ir || callee->ir_stage() != Function::IRStage::AST)
+      return {};
+    auto found = closure->find(callee);
+    if (found == closure->end()) {
+      // The marker also rejects recursion. Keys live only for this root.
+      closure->emplace(callee, std::string{});
+      auto key = body_identity(*callee, simplify, closure);
+      found = closure->find(callee);
+      found->second = std::move(key);
+    }
+    if (found->second.empty())
+      return {};
+    serializer(found->second);
+    serializer(callee->backend_inline());
+    serializer(callee->is_inline_template());
+    serializer(callee->inline_returns_lvalue());
+  }
   serializer.finalize();
   return aot_artifact_sha256(llvm::StringRef(
       reinterpret_cast<const char *>(serializer.data.data()), serializer.data.size()));
+}
+}  // namespace
+
+std::string unified_root_identity(Kernel &kernel, bool simplify) {
+  LocalFunctions closure;
+  return body_identity(kernel, simplify, &closure);
 }
 
 std::string emit_unified_bitcode(Kernel &kernel,

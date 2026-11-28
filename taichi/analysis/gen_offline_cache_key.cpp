@@ -498,13 +498,16 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
     }
   }
 
-  static bool portable_leaf(IRNode *ast, std::ostream &out) {
+  static bool portable_leaf(IRNode *ast, std::ostream &out,
+                            std::vector<Function *> *callees) {
     ASTSerializer serializer(&out, true);
     serializer.portable_leaf_ = true;
     ast->accept(&serializer);
-    if (!serializer.real_funcs_in_id_order_.empty() ||
+    if ((!callees && !serializer.real_funcs_in_id_order_.empty()) ||
         !serializer.source_tree_ids_.empty() || !serializer.snode_tree_roots_.empty())
       return false;
+    if (callees)
+      callees->swap(serializer.real_funcs_in_id_order_);
     serializer.emit_dependencies();
     return true;
   }
@@ -787,8 +790,9 @@ void gen_offline_cache_key(IRNode *ast,
   ASTSerializer::run(ast, os, source_tree_ids);
 }
 
-bool serialize_portable_leaf(IRNode *ast, std::ostream &out) {
-  return ASTSerializer::portable_leaf(ast, out);
+bool serialize_portable_leaf(IRNode *ast, std::ostream &out,
+                             std::vector<Function *> *callees) {
+  return ASTSerializer::portable_leaf(ast, out, callees);
 }
 
 std::vector<int> irpass::analysis::gather_frontend_snode_tree_dependencies(

@@ -16,6 +16,7 @@ class Program;
 class IRNode;
 class SNode;
 class Kernel;
+class Function;
 
 // [P-Compile-2-A] Cache schema version, decoupled from TI_VERSION_*.
 //
@@ -249,7 +250,9 @@ void gen_offline_cache_key(IRNode *ast,
                            std::ostream *os,
                            std::vector<int> *source_tree_ids = nullptr);
 // Build-private identity before the device materializer resolves loop policy.
-// A non-leaf or tree-bound definition needs additional binding information.
-bool serialize_portable_leaf(IRNode *ast, std::ostream &out);
+// Without a callee list only leaf bodies qualify. With a list the caller must
+// include each callee's identity in first-use order. Tree-bound bodies are skipped.
+bool serialize_portable_leaf(IRNode *ast, std::ostream &out,
+                             std::vector<Function *> *callees = nullptr);
 
 }  // namespace taichi::lang

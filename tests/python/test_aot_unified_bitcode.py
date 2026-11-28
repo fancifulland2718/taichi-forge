@@ -604,9 +604,12 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
     return x[0] - x[1]
 """
     cache = tmp_path / "cache"
+    # A source-level edit rechecks capture but leaves this call DAG intact.
+    recapture = original.replace("    return forward(x)", '    "Apply the shared transform."\n    return forward(x)')
     caller_edit = original.replace("return forward(x)", "return forward(x) + 3")
     helper_edit = caller_edit.replace("2 * value", "11 * value")
     for name, text, expected in (("cold", original, 14), ("warm", original, 14),
+                                 ("recapture", recapture, 14),
                                  ("caller", caller_edit, 17), ("edited", helper_edit, 80),
                                  ("repaired", helper_edit, 80), ("fresh", helper_edit, 80)):
         ti.reset()
@@ -636,8 +639,11 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
         with zipfile.ZipFile(output / "code.tcm") as archive:
             unit_count = sum(key.startswith("code_units/") for key in archive.namelist())
         referenced = record["produce"]["unified_referenced_units"]
-        if name == "warm":
+        if name in ("warm", "recapture"):
             assert referenced == unit_count
+            if name == "recapture":
+                assert record["produce"]["unified_root_reuses"] == 1
+                assert record["produce"]["unified_root_emissions"] == 0
         elif name in ("caller", "edited"):
             assert 0 < referenced < unit_count
         else:

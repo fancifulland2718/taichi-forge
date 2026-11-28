@@ -13,7 +13,7 @@ class Callable;
 struct GraphKernelMetadata;
 namespace LLVM {
 
-std::string unified_leaf_identity(Callable &callable, bool simplify);
+std::string unified_root_identity(Kernel &kernel, bool simplify);
 
 // Lower a private copy before native task scheduling and resource layout.
 // The returned bitcode contains numerical instructions and symbolic ports.

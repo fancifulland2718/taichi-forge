@@ -281,7 +281,8 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
   struct Root {
     std::string unit;
     GraphKernelMetadata effects;
-    TI_IO_DEF(unit, effects);
+    std::vector<std::string> imports;
+    TI_IO_DEF(unit, effects, imports);
   };
   std::filesystem::path directory_;
   std::unique_ptr<io::VirtualDir> baseline_;
@@ -408,24 +409,27 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     const bool simplify = !cc.debug && cc.llvm_opt_level > 0 &&
                           (cc.advanced_optimization || frontend_fast_default);
     auto key = trees.empty() && kernel->ir_is_ast()
-                   ? unified_leaf_identity(*kernel, simplify)
+                   ? unified_root_identity(*kernel, simplify)
                    : std::string{};
     auto found = roots_.find(key);
-    if (found != roots_.end() && available(found->second.unit)) {
+    if (found != roots_.end() && available(found->second.unit) &&
+        std::all_of(found->second.imports.begin(), found->second.imports.end(),
+                    [this](const auto &digest) { return available(digest); })) {
       ++hits_;
       entries_.emplace(name, found->second.unit);
+      if (!found->second.imports.empty())
+        imports_.try_emplace(found->second.unit, found->second.imports);
       record_kernel_resource_effects(name, found->second.effects);
       return;
     }
     ++emissions_;
     Root root;
-    std::vector<std::string> imports;
     auto bytes = emit_unified_bitcode(*kernel, root.effects, units_, helpers_,
-                                      trees, node_ordinals_, simplify, cache_captures_ ? &imports : nullptr,
+                                      trees, node_ordinals_, simplify, cache_captures_ ? &root.imports : nullptr,
                                       [this](const std::string &digest) { return available(digest); });
     root.unit = aot_artifact_sha256(bytes);
-    if (!imports.empty())
-      imports_.try_emplace(root.unit, std::move(imports));
+    if (!root.imports.empty())
+      imports_.try_emplace(root.unit, root.imports);
     units_.try_emplace(root.unit, std::move(bytes));
     if (!directory_.empty()) {
       for (const auto &[hash, body] : units_)
