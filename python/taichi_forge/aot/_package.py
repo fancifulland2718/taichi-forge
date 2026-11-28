@@ -57,6 +57,18 @@ def _prepared_choices(schema, name):
     return resource["choices"] if resource.get("prepare_static") else None
 
 
+def _same_entry_contract(left, right):
+    """Compare manifest values, including a cached JSON array and a fresh tuple."""
+    if left is right or left == right:
+        return True
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_same_entry_contract(value, right[key])
+                                                   for key, value in left.items())
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(_same_entry_contract(a, b) for a, b in zip(left, right))
+    return False
+
+
 class _EntryResources:
     """Index the parts of one resolved owner schema used by entry projection."""
 
@@ -3043,7 +3055,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 )
                 shared = shared_entries.get(identity)
                 if (shared is None or getattr(code, "_package_rebound_dense_slots", False)
-                        or any(c.get("prepare_static") != _prepared_choices(compilation_schema, c["name"])
+                        or any(not _same_entry_contract(c.get("prepare_static"), _prepared_choices(compilation_schema, c["name"]))
                                for c in shared["captures"])):
                     capture = [
                         {
@@ -3101,23 +3113,23 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     entry_manifest = shared_entries[identity]
                     if definition_name not in entry_manifest["definitions"]:
                         entry_manifest["definitions"].append(definition_name)
-                    projected_captures = entry_manifest["captures"] != capture
+                    projected_captures = not _same_entry_contract(entry_manifest["captures"], capture)
                     if projected_captures:
                         binding_keys = {"layout_owner_path", "layout_member", "prepare_static"}
                         original_captures = entry_manifest["captures"]
                         if len(capture) != len(original_captures):
                             raise PackageExportError(f"{definition_name}: shared numerical capture count changed")
                         for original, current in zip(original_captures, capture):
-                            if original.get("prepare_static") != current.get("prepare_static"):
+                            if not _same_entry_contract(original.get("prepare_static"), current.get("prepare_static")):
                                 manifest["version"] = max(104, manifest["version"])
                             changed = sorted(key for key in (original.keys() | current.keys()) - binding_keys
-                                             if original.get(key) != current.get(key) or
+                                             if not _same_entry_contract(original.get(key), current.get(key)) or
                                              (key in original) != (key in current))
                             if changed:
                                 raise PackageExportError(
                                     f"{definition_name}: shared numerical capture {current['name']} differs from "
                                     f"{entry_manifest['definition']} in {', '.join(changed)}")
-                    if entry_manifest.get("admission") != admission or projected_captures:
+                    if not _same_entry_contract(entry_manifest.get("admission"), admission) or projected_captures:
                         # The compiler's code/ABI identity is already equal.
                         # Instance type/provenance checks are a separate logical
                         # entry, never a reason to export that code again.

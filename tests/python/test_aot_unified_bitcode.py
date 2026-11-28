@@ -796,6 +796,20 @@ class Reader:
             assert (tmp_path / incremental / name).read_bytes() == (tmp_path / clean / name).read_bytes()
 
 
+def test_incremental_entry_projection_compares_derived_dimensions():
+    from taichi_forge.aot._package import _same_entry_contract
+
+    def capture(expression):
+        return {"dimension_relations": {"capacity": {"path": ["solver", "capacity"], "expression": expression}}}
+
+    fresh = capture(("max", ("mul", "n", 2), 1))
+    cached = json.loads(json.dumps(fresh))
+    assert _same_entry_contract(cached, fresh)
+    assert not _same_entry_contract(cached, capture(("max", ("mul", "n", 3), 1)))
+    assert not _same_entry_contract(cached, capture(("max", 1, ("mul", "n", 2))))
+    assert not _same_entry_contract(cached, {**fresh, "owner": None})
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_incremental_reuses_complete_static_family(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot import load_package
