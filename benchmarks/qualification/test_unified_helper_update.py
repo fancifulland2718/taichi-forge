@@ -9,6 +9,61 @@ import textwrap
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
+def test_typed_capture_selection_follows_logical_callee_and_abi():
+    from benchmarks.qualification._helper_relink import _capture_signature
+
+    def signature(name, version, abi, *, relocatable=True):
+        callee = ["geometry", name, version]
+        facts = dict(signature=abi, maps={"functions": [["caller", "step", "f", callee]], "methods": []})
+        if relocatable:
+            facts["typed_leaves"] = [[callee, "syntax-" + version, [[abi, "unit-" + version]]]]
+        return _capture_signature(facts)
+
+    original = signature("rotate", "old", "vec4")
+    assert signature("rotate", "new", "vec4") == original
+    assert signature("rotate", "new", "vec4", relocatable=False) == original
+    assert signature("rotate", "new", "vec3") != original
+    assert signature("translate", "new", "vec4") != original
+
+
+def test_partial_entry_preserves_whole_package_record_sharing():
+    import hashlib
+    from benchmarks.qualification._helper_relink import _reuse_shared_sections
+    from taichi_forge_runtime.aot._component_storage import encode_entry_documents
+
+    layout = "".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(100))
+    def contracts(symbol, schema):
+        return {f"component_entries/{name}.json": {"entry": name, "contract": {"groups": {"cells": value}}}
+                for name, value in ((symbol, schema), ("other", layout))}
+
+    before = encode_entry_documents(contracts("previous", layout))["component_entries/previous.json"]
+    assert json.loads(before)["references"]
+    name = "component_entries/updated.json"
+    for value in (layout, "a different layout"):
+        current = contracts("updated", value)
+        partial = encode_entry_documents({name: current[name]})[name]
+        assert _reuse_shared_sections(before, partial) == encode_entry_documents(current)[name]
+
+
+def test_partial_projection_reuses_only_matching_host_slots(tmp_path):
+    from types import SimpleNamespace
+    import pytest
+    from taichi_forge.aot._package_host_source import ProjectedHost
+    from taichi_forge.aot._package_numerical_slice import NumericalSlice
+
+    projected = SimpleNamespace(source="x(@, #)\n", names=("changed", "untouched"),
+                                offsets=[(2, 3, 0), (5, 6, 1)])
+    projected.bind = lambda entries: ProjectedHost.bind(projected, entries)
+    previous = tmp_path / "host" / "example.py"
+    previous.parent.mkdir()
+    previous.write_text("x('old', 'retained')\n", newline="")
+    selection = NumericalSlice(tmp_path, [], [])
+    assert selection.bind_host(projected, {"changed": {"symbol": "new"}}, previous.name) == "x('new', 'retained')\n"
+    previous.write_text("y('old', 'retained')\n", newline="")
+    with pytest.raises(ValueError, match="Projected Host changed"):
+        selection.bind_host(projected, {}, previous.name)
+
+
 def test_owner_variants_follow_public_selections():
     from types import SimpleNamespace
     import pytest

@@ -2066,7 +2066,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
 
 
 def _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,
-                    *, projection=None):
+                    *, projection=None, numerical_slice=None):
     import taichi_forge as ti
     from taichi_forge.aot._component import Component
     from taichi_forge_runtime._static_values import static_key, read_static_key
@@ -2223,6 +2223,10 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     # compilation. Only final entry symbols depend on compiled identities.
     # Projection reads declaration schemas; it must not create layout witnesses
     # or retain all numerical owners merely to prepare the Host half of a package.
+    if numerical_slice is not None:
+        # Resolve guards, inherited owners and function input declarations
+        # against the full package before selecting numerical work.
+        sources = [source for source in sources if source[0] in numerical_slice.modules]
     host_projections, host_failures = {}, []
     with host_source_index(cache.directory if cache is not None else None) as source_index:
         for name, _, _, _, tree, kind, schemas, definitions in sources:
@@ -2595,6 +2599,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 definition["kind"] not in ("kernel", "pyfunc")
                 or definition.get("requires_owner")
                 or definition.get("error_interface")
+                or (numerical_slice is not None and not numerical_slice.needs(name, definition))
             ):
                 continue
             owner_name, node = definition["owner"], definition["node"]
@@ -3321,6 +3326,11 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 or definition.get("free_template")
             ):
                 continue
+            if numerical_slice is not None and not any(
+                variant["owner"].rpartition(".")[2] + definition["name"][len(definition["owner"]):] in entries
+                for variant in variants
+            ):
+                continue
             methods = {
                 variant["owner"]: entries[
                     variant["owner"].rpartition(".")[2] + definition["name"][len(definition["owner"]) :]
@@ -3345,7 +3355,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             if (free_helpers and (helper_module or name in factory_modules)
                     and not any(name == root or name.startswith(root + ".") for root in manifest["module_roots"])):
                 manifest.setdefault("jit_dependency_modules", []).append(name)
-        host_source = projected.bind(entries)
+        host_source = (projected.bind(entries) if numerical_slice is None
+                       else numerical_slice.bind_host(projected, entries, relative))
         payloads["host/" + relative.as_posix()] = host_source.encode("utf8")
         manifest["version"] = max(manifest["version"], minimum_version)
         manifest["producer_only"].extend(producer_only)

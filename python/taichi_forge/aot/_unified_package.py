@@ -173,8 +173,12 @@ def _worker(request):
         projection = _Projection(directory, Path(request["staging"]),
                                  cache_links=cache is not None and cache.object_context is not None,
                                  previous=previous)
+        selection = request.get("numerical_slice")
+        if selection is not None:
+            from ._package_numerical_slice import NumericalSlice
+            selection = NumericalSlice(**selection)
         manifest, documents = _export_package(directory, declarations, source_root, (), "unified-bc-library", compilation,
-                                              cache, assets, projection=projection)
+                                              cache, assets, projection=projection, numerical_slice=selection)
         if cache is not None and cache.object_context is not None:
             counts = compilation.module._aot_builder._streaming_export_statistics()
             counts.update(preflight_seconds=preflight - start, compile_and_seal_seconds=time.perf_counter() - preflight)
@@ -570,7 +574,7 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
                       RuntimeWarning, stacklevel=2)
 
 
-def export_library(package, output, arch, caps, source_root, build_cache):
+def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None):
     from taichi_forge._lib import core
     from taichi_forge_runtime.aot._package_manifest import encode_manifest
     from ._package import PackageExportError, _publish_package
@@ -593,6 +597,8 @@ def export_library(package, output, arch, caps, source_root, build_cache):
                        roots=[(root.__name__, str(Path(root.__file__).resolve())) for root in roots],
                        source_root=str(Path(source_root).resolve()) if source_root else None,
                        cache=str(Path(build_cache).resolve()) if build_cache is not None else None)
+        if numerical_slice is not None:
+            request["numerical_slice"] = numerical_slice
         request_path = workspace / "request.json"
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)

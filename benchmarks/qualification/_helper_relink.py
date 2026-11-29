@@ -41,7 +41,9 @@ class View:
 def _capture_signature(facts):
     # Compare observations of two independently compiled definitions. The source
     # inventory and the compiled callables themselves are checked separately.
-    inputs = {k: v for k, v in facts.items() if k not in ("sources", "maps")}
+    # The same call signature, logical callees and guards can be captured
+    # with or without native relocation information for a subsequent build.
+    inputs = {k: v for k, v in facts.items() if k not in ("sources", "maps", "typed_leaves")}
     maps = dict(facts["maps"])
     for kind in ("functions", "methods"):
         maps[kind] = [[*row[:-1], row[-1][:2]] for row in maps[kind]]
@@ -54,7 +56,7 @@ def dependency_index(raw):
 
     records = json.loads(raw)
     users, imports, captures = defaultdict(set), {}, defaultdict(set)
-    rejected, missing = defaultdict(list), {}
+    rejected, missing, origins = defaultdict(list), {}, defaultdict(set)
     for section in ("captures", "rejections"):
         for scope, rows in records[section].items():
             for symbol, record in rows.items():
@@ -69,6 +71,7 @@ def dependency_index(raw):
                 signature = _capture_signature(observed)
                 if is_capture:
                     captures[symbol].add(signature)
+                    origins[".".join(observed["entry"][:2])].add(symbol)
                     native = json.loads(result[0])
                     if symbol in imports and imports[symbol] != native["imports"]:
                         raise ValueError("Conflicting unit imports for " + symbol)
@@ -88,7 +91,8 @@ def dependency_index(raw):
                         rejected[key].append(signature)
     return dict(users={k: sorted(v) for k, v in users.items()}, imports=imports,
                 captures={k: sorted(v) for k, v in captures.items()},
-                rejected={k: sorted(v) for k, v in rejected.items()}, missing=missing)
+                rejected={k: sorted(v) for k, v in rejected.items()}, missing=missing,
+                rejection_callers={name: sorted(origins[name]) for name in set(missing.values())})
 
 
 def affected_entries(manifest, deps, helpers):
@@ -120,15 +124,14 @@ def source_module(manifest, definition):
     return definition
 
 
-def compilation_roots(manifest, definitions, deps, helpers):
+def numerical_actions(manifest, definitions, deps, helpers):
     missing = {deps["missing"][s] for h in helpers for s in deps["rejected"].get(h, ())}
-    modules = {source_module(manifest, n) for n in (*definitions.values(), *helpers, *missing)}
-    if missing:
-        # Re-evaluate rejected choices with the public package's template
-        # declarations, including callers that supply the concrete input owners.
-        roots = {r for r in manifest["module_roots"] if any(m.startswith(r + ".") for m in modules)}
-        modules = roots | {m for m in modules if not any(m.startswith(r + ".") for r in roots)}
-    return sorted(modules)
+    symbols = set(definitions)
+    for name in missing:
+        symbols.update(deps["rejection_callers"][name])
+    actions = missing | {n for s in symbols for n in manifest["entries"][s]["definitions"]}
+    modules = sorted({source_module(manifest, n) for n in actions.union(helpers)})
+    return modules, sorted(actions), bool(missing)
 
 
 def _family_symbol(name, variants):
@@ -332,6 +335,37 @@ def _entry_records(raw):
     return {"component_contracts/" + digest + ".json" for _, digest in json.loads(raw).get("references", ())}
 
 
+def _reuse_shared_sections(previous, raw):
+    """A section used once in a partial link can still be shared in the complete package."""
+    from taichi_forge_runtime.aot._component_storage import _json_bytes
+
+    old = json.loads(previous)
+    if "references" not in old:
+        return raw
+    new = json.loads(raw)
+    refs = {tuple(path): digest for path, digest in new.get("references", ())}
+    prior = {tuple(path): digest for path, digest in old["references"]}
+    if not refs.keys() < prior.keys():
+        return raw
+    body = new.get("entry_contract", new)
+    additions = {}
+    for path in prior.keys() - refs.keys():
+        parent = body
+        for key in path[:-1]:
+            parent = parent.get(key) if isinstance(parent, dict) else None
+        if isinstance(parent, dict) and path[-1] in parent:
+            if hashlib.sha256(_json_bytes(parent[path[-1]])).hexdigest() == prior[path]:
+                additions[path] = parent
+    if not additions:
+        return raw
+    for path, parent in additions.items():
+        parent[path[-1]] = None
+        refs[path] = prior[path]
+    return _json_bytes(dict(storage_format=old["storage_format"],
+                            sha256=new["sha256"] if "references" in new else hashlib.sha256(raw).hexdigest(),
+                            entry_contract=body, references=[[p, refs[p]] for p in prior if p in refs]))
+
+
 def _write_archive(old, part, mapping, deps, current_deps, out):
     index = old.index
     new_symbols = set(mapping.values())
@@ -343,10 +377,12 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
     new_units.update(unit for s in new_symbols for unit in current_deps["imports"][s])
     live = set(roots.values()) | new_units
     live.update(unit for s, units in deps["imports"].items() if s not in mapping for unit in units)
-    previous_records = set()
-    for symbol in mapping:
+    previous_records, previous_documents = set(), {}
+    for symbol, replacement in mapping.items():
         name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
-        previous_records.update(_entry_records(old.entry_document(name)))
+        raw = old.entry_document(name)
+        previous_records.update(_entry_records(raw))
+        previous_documents[replacement] = raw
     required_records = set()
 
     logical, written = {}, set()
@@ -362,7 +398,8 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
 
         def read_entry_document(name):
             symbol = unquote(name[len(ENTRY_PREFIX):-5])
-            raw = (part if symbol in new_symbols else old).entry_document(name)
+            raw = (_reuse_shared_sections(previous_documents[symbol], part.entry_document(name))
+                   if symbol in new_symbols else old.entry_document(name))
             required_records.update(_entry_records(raw))
             return raw
 

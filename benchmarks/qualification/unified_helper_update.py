@@ -26,7 +26,7 @@ import time
 from zipfile import ZipFile
 import zlib
 
-from _helper_relink import View, affected_entries, compilation_roots, dependency_index, encoded, relink, standalone_entry
+from _helper_relink import View, affected_entries, dependency_index, encoded, numerical_actions, relink, standalone_entry
 
 
 def files(root):
@@ -76,7 +76,7 @@ def changed_definitions(before, after, sources):
 
 
 def reverse_index(raw, directory):
-    digest = hashlib.sha256(b"reverse-capture-dispatch-v2\0")
+    digest = hashlib.sha256(b"reverse-capture-dispatch-v5\0")
     digest.update(raw)
     key = digest.digest()
     path = directory / "capture-users"
@@ -177,15 +177,23 @@ def run(args):
             deps, hit = reverse_index(declarations, args.work_dir)
             definitions = ({standalone_entry(old.manifest, deps, kernel): kernel} if kernel else
                            affected_entries(old.manifest, deps, helpers))
-            modules = compilation_roots(old.manifest, definitions, deps, helpers)
+            modules, actions, full_context = numerical_actions(old.manifest, definitions, deps, helpers)
             selected = time.perf_counter()
             cache = temp / "cache"
             seed_cache(args.cache, cache, state, declarations)
             import taichi_forge as ti
 
-            ti.aot.export_package([importlib.import_module(n) for n in modules], temp / "partial",
-                                  arch=old.document["targets"], caps=old.document["target_capabilities"],
-                                  artifact_format="unified-bc-library", source_root=args.source, build_cache=cache)
+            if full_context:
+                from taichi_forge.aot._unified_package import export_library
+
+                roots = [importlib.import_module(n) for n in old.manifest["module_roots"]]
+                export_library(roots, temp / "partial", old.document["targets"], old.document["target_capabilities"],
+                               args.source, cache, numerical_slice=dict(baseline=str(args.baseline), modules=modules,
+                                                                      definitions=actions))
+            else:
+                ti.aot.export_package([importlib.import_module(n) for n in modules], temp / "partial",
+                                      arch=old.document["targets"], caps=old.document["target_capabilities"],
+                                      artifact_format="unified-bc-library", source_root=args.source, build_cache=cache)
             partial_state = json.loads((cache / "unified/latest.json").read_bytes())
             if any(partial_state[k] != state[k] for k in ("context", "native_context")):
                 raise ValueError("Producer context changed")
@@ -205,7 +213,8 @@ def run(args):
 
         _publish_package(stage, args.output)
     end = time.perf_counter()
-    return dict(helpers=helpers, kernel=kernel, modules=modules, affected_definitions=sorted(set(definitions.values())),
+    return dict(helpers=helpers, kernel=kernel, modules=modules, full_declaration_context=full_context,
+                affected_definitions=sorted(set(definitions.values())),
                 refreshed=len(mapping), entries=len(old.index["entries"]), files_verified=count,
                 producer=partial_state["produce"], dependency_index_hit=hit,
                 source_seconds=source_done - start, selection_seconds=selected - source_done,
