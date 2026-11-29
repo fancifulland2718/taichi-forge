@@ -245,7 +245,16 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
           if (written_units_.count(digest))
             live_helpers.emplace(key, digest);
         write_to_binary_file(live_helpers, (directory_ / "helpers.tcb").string());
-        write_to_binary_file(calls_, (directory_ / "calls.tcb").string());
+        CallCatalog live_calls;
+        for (const auto &[key, bindings] : calls_.bindings) {
+          auto root = roots_.find(key.substr(0, 64));
+          if (root != roots_.end() && written_units_.count(root->second.unit))
+            live_calls.bindings.emplace(key, bindings);
+        }
+        for (const auto &[unit, offsets] : calls_.offsets)
+          if (written_units_.count(unit))
+            live_calls.offsets.emplace(unit, offsets);
+        write_to_binary_file(live_calls, (directory_ / "calls.tcb").string());
       }
     }
     write_file(taichi::join_path(dir, "unified_llvm.json"),
