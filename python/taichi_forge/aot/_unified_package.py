@@ -499,7 +499,7 @@ def _restore_leaf_cache(directory, workspace, cache):
             return
         bodies = workspace / "bodies"
         bodies.mkdir()
-        for field, filename in (("catalog", "roots.tcb"), ("helpers", "helpers.tcb")):
+        for field, filename in (("catalog", "roots.tcb"), ("helpers", "helpers.tcb"), ("calls", "calls.tcb")):
             digest = record.get(field)
             if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
                 continue
@@ -550,8 +550,10 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
             record["tcm_sha256"] = archive_digest
             record["link"] = hashlib.sha256(_bytes([inputs, archive_digest, record["entry_blocks"]])).hexdigest()
         directory.mkdir(parents=True, exist_ok=True)
-        for field, filename in (("catalog", "roots.tcb"), ("helpers", "helpers.tcb")):
+        for field, filename in (("catalog", "roots.tcb"), ("helpers", "helpers.tcb"), ("calls", "calls.tcb")):
             source = workspace / "bodies" / filename
+            if field == "calls" and not source.is_file():
+                continue
             digest = hashlib.sha256(source.read_bytes()).hexdigest()
             _publish_cache_file(source, directory / (digest + ".tcb"))
             record[field] = digest

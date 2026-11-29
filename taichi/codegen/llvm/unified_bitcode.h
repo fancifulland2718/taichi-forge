@@ -20,7 +20,15 @@ struct UnifiedCallIndex {
   std::map<std::string, std::map<std::string, std::uint64_t>> offsets;
 };
 
-std::string unified_root_identity(Kernel &kernel, bool simplify);
+// Number functions by first occurrence in the live AST. The alias pattern
+// identifies the binding of physical imports independently of Python func_ids.
+struct UnifiedFunctionOrder {
+  std::vector<std::string> names;
+  std::string aliases;
+};
+
+std::string unified_root_identity(Kernel &kernel, bool simplify,
+                                  UnifiedFunctionOrder *order = nullptr);
 
 // Lower a private copy before native task scheduling and resource layout.
 // The returned bitcode contains numerical instructions and symbolic ports.

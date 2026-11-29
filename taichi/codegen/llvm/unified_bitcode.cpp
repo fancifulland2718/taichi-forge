@@ -34,7 +34,14 @@ using UnitMap = std::map<std::string, std::string>;
 // the producer releases the root and its specialized definitions.
 using LocalFunctions = std::unordered_map<const Function *, std::string>;
 
-std::string body_identity(Callable &callable, bool simplify, LocalFunctions *closure);
+struct CallOrder {
+  std::map<const Function *, size_t> slots;
+  std::vector<std::string> names;
+  std::ostringstream aliases;
+};
+
+std::string body_identity(Callable &callable, bool simplify, LocalFunctions *closure,
+                          CallOrder *order = nullptr);
 
 void record_call_offsets(UnifiedCallIndex *calls, const std::string &digest,
                          const std::string &bytes, const llvm::Module &module) {
@@ -1038,7 +1045,7 @@ class UnitWriter final : public IRVisitor {
     b_.CreateRetVoid();
   }
 };
-std::string body_identity(Callable &callable, bool simplify, LocalFunctions *closure) {
+std::string body_identity(Callable &callable, bool simplify, LocalFunctions *closure, CallOrder *order) {
   std::ostringstream ast;
   std::vector<Function *> callees;
   if (!serialize_portable_leaf(callable.ir.get(), ast, closure ? &callees : nullptr))
@@ -1054,14 +1061,22 @@ std::string body_identity(Callable &callable, bool simplify, LocalFunctions *clo
   serializer(config.fast_math);
   serializer(simplify);
   serializer(ast.str());
+  if (order)
+    order->aliases << '(';
   for (Function *callee : callees) {
+    if (order) {
+      auto [it, first] = order->slots.emplace(callee, order->slots.size());
+      if (first)
+        order->names.push_back(callee->func_key.get_full_name());
+      order->aliases << it->second << ',';
+    }
     if (!callee->ir || callee->ir_stage() != Function::IRStage::AST)
       return {};
     auto found = closure->find(callee);
     if (found == closure->end()) {
       // The marker also rejects recursion. Keys live only for this root.
       closure->emplace(callee, std::string{});
-      auto key = body_identity(*callee, simplify, closure);
+      auto key = body_identity(*callee, simplify, closure, order);
       found = closure->find(callee);
       found->second = std::move(key);
     }
@@ -1072,15 +1087,25 @@ std::string body_identity(Callable &callable, bool simplify, LocalFunctions *clo
     serializer(callee->is_inline_template());
     serializer(callee->inline_returns_lvalue());
   }
+  if (order)
+    order->aliases << ')';
   serializer.finalize();
   return aot_artifact_sha256(llvm::StringRef(
       reinterpret_cast<const char *>(serializer.data.data()), serializer.data.size()));
 }
 }  // namespace
 
-std::string unified_root_identity(Kernel &kernel, bool simplify) {
+std::string unified_root_identity(Kernel &kernel, bool simplify, UnifiedFunctionOrder *order) {
   LocalFunctions closure;
-  return body_identity(kernel, simplify, &closure);
+  if (!order)
+    return body_identity(kernel, simplify, &closure);
+  CallOrder calls;
+  auto key = body_identity(kernel, simplify, &closure, &calls);
+  if (!key.empty() && !calls.names.empty()) {
+    order->names = std::move(calls.names);
+    order->aliases = aot_artifact_sha256(calls.aliases.str());
+  }
+  return key;
 }
 
 std::string emit_indexed_unified_bitcode(

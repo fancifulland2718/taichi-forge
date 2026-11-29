@@ -364,6 +364,7 @@ class _SealedPackageEntry:
     dependency_mismatch = _ComponentCode.dependency_mismatch
     validate_bindings = _ComponentCode.validate_bindings
     contract = _ComponentCode.contract
+    contract_key = staticmethod(_ComponentCode.contract_key)
 
     def rebind_dense_slots(self, component, owner, *, layouts):
         # Only a later alias with a different allocation needs a mutable

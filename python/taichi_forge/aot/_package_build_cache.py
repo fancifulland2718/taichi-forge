@@ -769,10 +769,6 @@ class PackageBuildCache:
                 allocation_updates = {} if compilation.portable else None
                 fixed_bindings = {} if code.fixed_groups else None
                 changes = self.relinker.changes(facts, code) if self.relinker else None
-                if changes and sealed:
-                    # The old family receipt names the previous physical symbol.
-                    # Use normal discovery to publish the updated binding and family.
-                    continue
                 if not matches(code, facts, entry["contract"], self.capture_syntax, component, owner,
                                signature, resources, layouts,
                                portable=compilation.portable, allocation_updates=allocation_updates,
@@ -803,7 +799,7 @@ class PackageBuildCache:
                 if changes:
                     entry["contract"]["functions"] = sorted((name, ref) for (_, name), ref in code.functions.items())
                 if allocation_updates or changes:
-                    if sealed:
+                    if sealed and allocation_updates:
                         # This physical code can still be used, but its
                         # allocation projection must go through normal rebind.
                         continue

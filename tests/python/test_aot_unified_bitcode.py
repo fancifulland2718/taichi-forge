@@ -711,32 +711,57 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
             for i in range(1):
                 y = edited(x)[i] - twin(x)[i]
             return y
+        @ti.data_oriented
+        class Model:
+            def __init__(self, offset: int):
+                self.offset = offset
+                scope = ti.experimental.ResourceScope(self)
+                scope.static("offset", choices=(1, 3))
+            @ti.kernel
+            def shifted(self, x: ti.types.vector(1, ti.i32)) -> ti.i32:
+                y = 0
+                for i in range(1):
+                    y = edited(x)[i] + ti.static(self.offset)
+                return y
         """)
     edited = original.replace("x[0] + 2", "x[0] + 19", 1)
-    for label, source, cache in (("old", original, "cache"), ("hot", edited, "cache"),
+    for label, source, cache in (("old", original, "cache"), ("recaptured", original, "cache"),
+                                 ("hot", edited, "cache"), ("warm", edited, "cache"),
                                  ("fresh", edited, "fresh-cache"), ("reverted", original, "cache")):
+        if label == "recaptured":
+            # A frontend rebaseline can retain native roots while rebuilding all capture receipts.
+            (tmp_path / cache / "portable/declarations/latest.json").unlink()
         path.write_text(source, encoding="utf8")
         try:
             ti.aot.export_package(importlib.import_module(path.stem), tmp_path / label, arch=[ti.cpu],
                                   artifact_format="unified-bc-library", source_root=folder, build_cache=tmp_path / cache)
         finally:
             sys.modules.pop(path.stem, None)
+        if label == "recaptured":
+            stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+            assert stats["unified_capture_restores"] == 0
+            assert stats["unified_root_reuses"] >= 5
         if label in ("hot", "reverted"):
             stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
-            assert stats["helper_caller_relinks"] == 1
+            assert stats["helper_caller_relinks"] == 3
             assert stats["unified_root_emissions"] == 2  # First typed compile and the caller of both helpers.
+            assert stats["entry_family_reuses"] == 1
+        if label == "warm":
+            stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+            assert stats["entry_family_reuses"] == 1 and stats["unified_root_emissions"] == 0
 
     def contents(root):
         return {file.relative_to(root): file.read_bytes() for file in root.rglob("*") if file.is_file()}
 
-    assert contents(tmp_path / "hot") == contents(tmp_path / "fresh")
-    assert contents(tmp_path / "reverted") == contents(tmp_path / "old")
+    assert contents(tmp_path / "hot") == contents(tmp_path / "warm") == contents(tmp_path / "fresh")
+    assert contents(tmp_path / "reverted") == contents(tmp_path / "recaptured") == contents(tmp_path / "old")
     ti.init(arch=ti.cpu, enable_fallback=False)
     try:
         with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / "hot") as pkg:
             assert pkg.host.first([5]) == 24
             assert pkg.host.other([5]) == 72
             assert pkg.host.together([5]) == 17
+            assert [pkg.host.Model(n).shifted([5]) for n in (1, 3)] == [25, 27]
     finally:
         ti.reset()
 

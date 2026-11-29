@@ -160,6 +160,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
 
     try:
         if replay:
+            updated_visits = []
             for changes, symbol, digest in replay:
                 select(changes)
                 code = environment._compile(entry, arguments, owner, template_args, cached_entry=(symbol, digest))
@@ -167,10 +168,13 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
                     break
                 export_capture(code)
                 codes.append(code)
+                # A value-only helper edit can relink a caller while preserving
+                # the observed branch. Record the resulting physical identity.
+                updated_visits.append((changes, compilation.symbol(code), code._package_capture_digest))
                 for name, value in records.items():
                     write_member(owner, name, value, schema)
             else:
-                cache.remember_family(single_key, replay)
+                cache.remember_family(single_key, updated_visits)
                 cache.entry_family_hits += 1
                 return codes
             # The verified prefix remains in the build-local candidate index.

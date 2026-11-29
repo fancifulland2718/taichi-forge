@@ -73,6 +73,8 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
       read_from_binary_file(roots_, (directory_ / "roots.tcb").string());
     if (std::filesystem::exists(directory_ / "helpers.tcb"))
       read_from_binary_file(helpers_, (directory_ / "helpers.tcb").string());
+    if (std::filesystem::exists(directory_ / "calls.tcb"))
+      read_from_binary_file(calls_, (directory_ / "calls.tcb").string());
     if (std::ifstream index{directory_ / "baseline-members.index"}; index) {
       // The producer has pinned and hashed this archive for the entire link.
       // No consumer or LLVM pass needs the contents of restored units here.
@@ -243,6 +245,7 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
           if (written_units_.count(digest))
             live_helpers.emplace(key, digest);
         write_to_binary_file(live_helpers, (directory_ / "helpers.tcb").string());
+        write_to_binary_file(calls_, (directory_ / "calls.tcb").string());
       }
     }
     write_file(taichi::join_path(dir, "unified_llvm.json"),
@@ -309,6 +312,55 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
   std::uint64_t referenced_units_{0};
   std::uint64_t emissions_{0}, hits_{0}, restored_{0};
   std::map<std::string, Root> roots_;
+  struct CallCatalog {
+    std::map<std::string, std::vector<std::string>> bindings;
+    std::map<std::string, std::map<std::string, std::uint64_t>> offsets;
+    TI_IO_DEF(bindings, offsets);
+  };
+  CallCatalog calls_;
+
+  void remember_calls(const std::string &key, const UnifiedFunctionOrder &order) {
+    // A lowered call can disappear or be inlined. Only save a complete
+    // correspondence to the frontend functions that supplied this root.
+    if (key.empty() || order.names.empty() || last_calls_.functions.empty() ||
+        std::set<std::string>(order.names.begin(), order.names.end()).size() != order.names.size())
+      return;
+    std::vector<std::string> units;
+    size_t matched = 0;
+    for (const auto &name : order.names) {
+      auto it = last_calls_.functions.find(name);
+      units.push_back(it == last_calls_.functions.end() ? "" : it->second);
+      matched += it != last_calls_.functions.end();
+    }
+    if (matched == last_calls_.functions.size())
+      calls_.bindings[key + order.aliases] = std::move(units);
+  }
+
+  void restore_calls(const std::string &key, const Root &root, const UnifiedFunctionOrder &order) {
+    if (order.names.empty())
+      return;
+    auto it = calls_.bindings.find(key + order.aliases);
+    if (it == calls_.bindings.end() || it->second.size() != order.names.size() ||
+        std::set<std::string>(order.names.begin(), order.names.end()).size() != order.names.size())
+      return;
+    for (size_t i = 0; i < order.names.size(); ++i)
+      if (!it->second[i].empty())
+        last_calls_.functions.emplace(order.names[i], it->second[i]);
+    include_call_offsets(root);
+  }
+
+  void include_call_offsets(const Root &root) {
+    if (last_calls_.functions.empty())
+      return;
+    auto include = [&](const std::string &unit) {
+      auto offsets = calls_.offsets.find(unit);
+      if (offsets != calls_.offsets.end())
+        last_calls_.offsets.insert(*offsets);
+    };
+    include(root.unit);
+    for (const auto &unit : root.imports)
+      include(unit);
+  }
   // Private producer staging. The final TCM retains its content-addressed
   // members and deterministic digest order regardless of emission order.
   mutable std::ofstream unit_stream_;
@@ -429,14 +481,16 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
         cc.option_source(CompileOption::advanced_optimization) == CompileOptionSource::derived;
     const bool simplify = !cc.debug && cc.llvm_opt_level > 0 &&
                           (cc.advanced_optimization || frontend_fast_default);
+    UnifiedFunctionOrder order;
     auto key = trees.empty() && kernel->ir_is_ast()
-                   ? unified_root_identity(*kernel, simplify)
+                   ? unified_root_identity(*kernel, simplify, cache_captures_ ? &order : nullptr)
                    : std::string{};
     auto found = roots_.find(key);
     if (found != roots_.end() && available(found->second.unit) &&
         std::all_of(found->second.imports.begin(), found->second.imports.end(),
                     [this](const auto &digest) { return available(digest); })) {
       ++hits_;
+      restore_calls(key, found->second, order);
       entries_.emplace(name, found->second.unit);
       if (!found->second.imports.empty())
         imports_.try_emplace(found->second.unit, found->second.imports);
@@ -450,6 +504,9 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
                                       [this](const std::string &digest) { return available(digest); },
                                       cache_captures_ ? &last_calls_ : nullptr);
     root.unit = aot_artifact_sha256(bytes);
+    calls_.offsets.insert(last_calls_.offsets.begin(), last_calls_.offsets.end());
+    remember_calls(key, order);
+    include_call_offsets(root);
     if (!root.imports.empty())
       imports_.try_emplace(root.unit, root.imports);
     units_.try_emplace(root.unit, std::move(bytes));
