@@ -2,8 +2,9 @@
 
 Pass the previous --baseline, --baseline-source and producer --cache (containing
 unified/latest.json), the edited --source, an independent ordinary --reference
-and a fresh --output. --work-dir holds the reusable reverse index. Run in the
-same producer environment, with the edited source on PYTHONPATH for workers.
+and a fresh --output. The reference may also be a wheel containing one definition
+package. --work-dir holds the reusable reverse index. Run in the same producer
+environment, with the edited source on PYTHONPATH for workers.
 A candidate is published only after every delivered file matches the reference.
 Timings exclude building that reference. This is a producer experiment for
 free kernels with captured helper dependencies and stable bindings. Owner
@@ -109,15 +110,33 @@ def seed_cache(cache, directory, state, declarations):
 
 
 def verify(candidate, reference):
-    def contents(root):
-        return {p.relative_to(root) for p in root.rglob("*") if p.is_file()}
-
-    paths = contents(candidate)
-    if paths != contents(reference):
-        raise ValueError("Delivered file set differs from the ordinary export")
-    for name in sorted(paths):
-        if not filecmp.cmp(candidate / name, reference / name, shallow=False):
-            raise ValueError("Package differs from ordinary export: " + str(name))
+    paths = {p.relative_to(candidate).as_posix() for p in candidate.rglob("*") if p.is_file()}
+    if reference.suffix == ".whl" and reference.is_file():
+        with ZipFile(reference) as archive:
+            names = [info.filename for info in archive.infolist() if not info.is_dir()]
+            members = set(names)
+            if len(names) != len(members):
+                raise ValueError("Duplicate wheel member")
+            prefixes = [name.removesuffix("code.tcm") for name in members if name.rpartition("/")[2] == "code.tcm"]
+            prefixes = [prefix for prefix in prefixes if prefix + "package.json" in members]
+            if len(prefixes) != 1:
+                raise ValueError("Reference wheel must contain exactly one definition package")
+            prefix, = prefixes
+            if {n[len(prefix):] for n in members if n.startswith(prefix)} != paths:
+                raise ValueError("Delivered file set differs from the reference wheel")
+            for name in sorted(paths):
+                with archive.open(prefix + name) as expected, (candidate / name).open("rb") as actual:
+                    if archive.getinfo(prefix + name).file_size != os.fstat(actual.fileno()).st_size:
+                        raise ValueError("Package differs from reference wheel: " + name)
+                    for block in iter(lambda: expected.read(1024 * 1024), b""):
+                        if actual.read(len(block)) != block:
+                            raise ValueError("Package differs from reference wheel: " + name)
+    else:
+        if paths != {p.relative_to(reference).as_posix() for p in reference.rglob("*") if p.is_file()}:
+            raise ValueError("Delivered file set differs from the ordinary export")
+        for name in sorted(paths):
+            if not filecmp.cmp(candidate / name, reference / name, shallow=False):
+                raise ValueError("Package differs from ordinary export: " + name)
     return len(paths)
 
 

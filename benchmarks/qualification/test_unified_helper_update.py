@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from zipfile import ZIP_DEFLATED, ZipFile
 
 
 def test_shared_helper_update_matches_independent_export(tmp_path):
@@ -62,6 +63,15 @@ def test_shared_helper_update_matches_independent_export(tmp_path):
     assert report["producer"]["unified_root_emissions"] == 2
     assert report["entries"] == 3
     assert "differs from ordinary export" in check("original", "mismatch", False).stderr
+    for reference in ("reference", "original"):
+        root = tmp_path / reference
+        with ZipFile(tmp_path / (reference + ".whl"), "w", ZIP_DEFLATED) as archive:
+            for path in root.rglob("*"):
+                if path.is_file():
+                    archive.write(path, "engine/definitions/" + path.relative_to(root).as_posix())
+            archive.writestr("engine/example.py", "")
+    check("reference.whl", "wheel-candidate", True)
+    assert "differs from reference wheel" in check("original.whl", "wheel-mismatch", False).stderr
     with (after / "unrelated.py").open("a") as f:
         f.write("\nlabel = 'new Host code'\n")
     assert "Module declarations changed" in check("reference", "mixed", False).stderr
