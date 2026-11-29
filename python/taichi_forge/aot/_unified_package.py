@@ -1,11 +1,12 @@
 """Produce one LLVM body library from the engine's device-dependent declarations."""
 
 import errno
+import gc
 import hashlib
 import io
 import json
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from functools import cached_property
 from pathlib import Path
@@ -102,6 +103,24 @@ class _Projection:
         return manifest, documents
 
 
+@contextmanager
+def _preflight_gc():
+    """Let young cycles retire while the private worker builds its live declaration graph."""
+    thresholds = gc.get_threshold()
+    if not gc.isenabled() or not thresholds[0] or not thresholds[2]:
+        # Some interpreter versions do not schedule a separate oldest generation.
+        yield
+        return
+    gc.set_threshold(thresholds[0], thresholds[1], 2**31 - 1)
+    try:
+        yield
+    finally:
+        gc.set_threshold(*thresholds)
+        if gc.get_count()[2] >= thresholds[2]:
+            # Pay the pending collection here, before timing or starting native emission.
+            gc.collect()
+
+
 def _worker(request):
     import importlib
     import taichi_forge as ti
@@ -133,17 +152,18 @@ def _worker(request):
             raise ValueError(f"Unified export root changed origin: {name}")
         roots.append(module)
     source_root = request["source_root"]
-    inputs = _package_source_inputs(roots, ti.cpu, source_root)
-    files, _, discovery, _, modules, _, packages, syntax = inputs
-    assets = shader_assets(files, modules, syntax)
-    cache = previous = None
-    if cache_dir:
-        cache = PackageBuildCache(Path(cache_dir) / "portable" / "declarations", files, modules,
-                                  packages, (), "unified-bc-library", discovery=discovery, assets=assets)
-        previous = _restore_leaf_cache(Path(cache_dir) / "unified", directory.parent, cache)
-    declarations = _preflight_package(roots, inputs=inputs, build_cache=cache, portable=True)
+    with _preflight_gc():
+        inputs = _package_source_inputs(roots, ti.cpu, source_root)
+        files, _, discovery, _, modules, _, packages, syntax = inputs
+        assets = shader_assets(files, modules, syntax)
+        cache = previous = None
+        if cache_dir:
+            cache = PackageBuildCache(Path(cache_dir) / "portable" / "declarations", files, modules,
+                                      packages, (), "unified-bc-library", discovery=discovery, assets=assets)
+            previous = _restore_leaf_cache(Path(cache_dir) / "unified", directory.parent, cache)
+        declarations = _preflight_package(roots, inputs=inputs, build_cache=cache, portable=True)
+        del inputs, files, modules
     preflight = time.perf_counter()
-    del inputs, files, modules
     with PackageCompilation(portable=True) as compilation:
         projection = _Projection(directory, Path(request["staging"]),
                                  cache_links=cache is not None and cache.object_context is not None,
