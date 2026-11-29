@@ -10,6 +10,36 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+def test_unified_entry_packing_reuses_sizes_after_helper_edit(tmp_path, monkeypatch):
+    from taichi_forge.aot._unified_package import _COMPRESSION_LEVEL, _EntryCompressionCosts
+    from taichi_forge_runtime.aot import _component_storage
+    from taichi_forge_runtime.aot._entry_blocks import pack_entry_blocks
+
+    docs = {f"component_entries/{i}.json": (str(i).encode() + b"abc" * 500) for i in range(12)}
+
+    def pack(**options):
+        return list(pack_entry_blocks(docs, docs.__getitem__, level=_COMPRESSION_LEVEL, **options))
+
+    cache = _EntryCompressionCosts(tmp_path)
+    assert pack(zip_cost=cache.cost) == pack()
+    cache.stage(tmp_path)
+    docs["component_entries/3.json"] += b"changed"
+    expected = pack()
+    compressed = []
+    original = _component_storage._zip_cost
+
+    def count(name, data, level):
+        compressed.append(name)
+        return original(name, data, level)
+
+    monkeypatch.setattr(_component_storage, "_zip_cost", count)
+    cache = _EntryCompressionCosts(tmp_path)
+    assert pack(zip_cost=cache.cost) == expected
+    assert compressed == ["component_entries/3.json", "component_entry_blocks/v1/0.bin"]
+    (tmp_path / cache.filename).write_bytes(b"truncated")
+    assert pack(zip_cost=_EntryCompressionCosts(tmp_path).cost) == expected
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_unified_preserves_per_kernel_prepare_budget(tmp_path):
     from array import array

@@ -38,7 +38,7 @@ def _groups(names, read):
         yield group
 
 
-def pack_entry_blocks(names, read, *, level):
+def pack_entry_blocks(names, read, *, level, zip_cost=_zip_cost):
     """Yield physical members from logical names ordered by definition."""
     indexes = defaultdict(dict)
     number = 0
@@ -48,8 +48,8 @@ def pack_entry_blocks(names, read, *, level):
             continue
         block_name = _block_name(number)
         block = b"".join(data for _, data in group)
-        original_cost = sum(_zip_cost(name, data, level) for name, data in group)
-        packed_cost = _zip_cost(block_name, block, level)
+        original_cost = sum(zip_cost(name, data, level) for name, data in group)
+        packed_cost = zip_cost(block_name, block, level)
         updates = defaultdict(dict)
         offset = 0
         for name, data in group:
