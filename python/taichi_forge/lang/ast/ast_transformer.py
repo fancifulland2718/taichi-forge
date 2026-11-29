@@ -971,6 +971,16 @@ class ASTTransformer(Builder):
                 ctx.returned = ReturnStatus.ReturnedVoid
             return None
         if ctx.is_kernel or ctx.is_real_function:
+            if ctx.is_real_function and getattr(ctx.func, "_infer_tensor_return", False):
+                value = node.value.ptr
+                shape, dtype = value.get_shape(), value.element_type()
+                result = matrix.VectorType(shape[0], dtype) if len(shape) == 1 else MatrixType(*shape, 2, dtype)
+                kernel_arguments.decl_ret(result)
+                ctx.inferred_tensor_return = (result,)
+                ctx.ast_builder.create_kernel_exprgroup_return(
+                    expr.make_expr_group([value]), _ti_core.DebugInfo(ctx.get_pos_info(node))
+                )
+                return None
             # TODO: check if it's at the end of a kernel, throw TaichiSyntaxError if not
             if ctx.func.return_type is None:
                 raise TaichiSyntaxError(

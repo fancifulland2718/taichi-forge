@@ -3,12 +3,46 @@
 import ast
 import copy
 import inspect
+from types import ModuleType
+
+
+def _fresh_tensor_return(source, body, value):
+    from taichi_forge.lang.matrix import Matrix, Vector
+
+    # A straight-line value helper returning a tensor literal owns its result.
+    # Keep arbitrary calls (including recursion) on their normal inline path.
+    if not isinstance(value, ast.Call) or len(value.args) != 1:
+        return False
+    literal = value.args[0]
+    if not isinstance(literal, (ast.List, ast.Tuple)) or not literal.elts:
+        return False
+    if any(isinstance(row, (ast.Tuple, ast.List)) and not row.elts for row in literal.elts):
+        return False
+    for stmt in body[:-1]:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if not isinstance(stmt, ast.Assign) or any(
+                isinstance(node, (ast.Attribute, ast.Subscript))
+                for target in stmt.targets for node in ast.walk(target)):
+            return False
+    if any(isinstance(node, ast.Call) and node is not value for stmt in body for node in ast.walk(stmt)):
+        return False
+    target = value.func
+    base = target.value if isinstance(target, ast.Attribute) else target
+    if not isinstance(base, ast.Name) or base.id in source.func.__code__.co_varnames + source.func.__code__.co_cellvars:
+        return False
+    obj = source._definition.scope().get(base.id)
+    if isinstance(target, ast.Attribute):
+        # Inspect imported modules without evaluating descriptors on user objects.
+        obj = vars(obj).get(target.attr) if isinstance(obj, ModuleType) else None
+    return obj is Matrix or obj is Vector
 
 
 class FunctionLibrary:
     # A consumer that lowers typed array references can retain the descriptor
     # across a helper call. Native LLVM calls use their ordinary expanded ABI.
     array_descriptor_arguments = False
+    infer_tensor_returns = False
 
     def __init__(self):
         self.functions = {}
@@ -23,6 +57,7 @@ class FunctionLibrary:
             tree, _ = source._definition.acquire(cache=True)
             returns = [node for node in ast.walk(tree) if isinstance(node, ast.Return)]
             projection = ()
+            infer_tensor = False
             supported = not any(
                 isinstance(node, ast.Attribute) and node.attr in ("simt", "SharedArray", "loop_config")
                 for node in ast.walk(tree)
@@ -32,6 +67,8 @@ class FunctionLibrary:
                 value = returns[0].value
                 values = value.elts if isinstance(value, ast.Tuple) else [value]
                 parameters = {arg.name: i for i, arg in enumerate(source.arguments)}
+                infer_tensor = (supported and self.infer_tensor_returns and len(returns) == 1
+                                and returns[0] is body[-1] and _fresh_tensor_return(source, body, value))
                 origins = parameters.copy()
                 # A leading "result = operand" declares a DSL local of the
                 # operand's type, including its tensor shape and precision.
@@ -91,20 +128,19 @@ class FunctionLibrary:
                                 )
                             ):
                                 supported = False
-            self._function_templates[source] = (supported, projection)
+            self._function_templates[source] = (supported or infer_tensor, projection, infer_tensor)
         return self._function_templates[source]
 
     def library_function(self, source, args, *, dependencies=None, analysis=None):
         """Retain typed device boundaries without mutating JIT definitions.
 
         Infer value parameters from DSL operands, never from a model sample.
-        Unannotated returns are eligible only for a terminal projection of
-        those value parameters. Their local copies retain the incoming types,
-        including after assignment. Other return inference stays inline.
+        A terminal projection retains its parameter types. A portable package
+        may also declare a fresh tensor return from the typed DSL expression.
         """
         if not self.function_library or not self.thread_local_call:
             return None
-        supported, projection = self._function_template(source)
+        supported, projection, infer_tensor = self._function_template(source)
         if not supported:
             return None
 
@@ -169,6 +205,9 @@ class FunctionLibrary:
             signature.append((index, str(dtype), shape))
         if not source._can_auto_promote(arguments, allow_spirv=self.allow_spirv):
             return None
+        if infer_tensor and any(id(arg.annotation) not in primitive_types.type_ids
+                                and not isinstance(arg.annotation, MatrixType) for arg in arguments):
+            return None
         returns = source.return_type
         if projection:
             returns = tuple(arguments[index].annotation for index in projection)
@@ -214,6 +253,7 @@ class FunctionLibrary:
             Func.function_counter += 1
             function.arguments = arguments
             function.return_type = returns
+            function._infer_tensor_return = infer_tensor
             function.is_real_function = True
             function._copy_value_arguments = True
             function.compiled = None

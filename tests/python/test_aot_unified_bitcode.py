@@ -608,6 +608,76 @@ def test_unified_incremental_cache_keys_follow_compiler_stages(tmp_path, monkeyp
         ti.reset()
 
 
+def test_unified_tensor_constructor_helper_keeps_typed_returns(tmp_path, monkeypatch):
+    import re
+    from taichi_forge.aot._unified_package import _CompressedMembers
+    from taichi_forge_runtime.aot import load_package
+
+    folder = tmp_path / "source"
+    folder.mkdir()
+    monkeypatch.syspath_prepend(str(folder))
+    path = folder / "tensor_result_types.py"
+    source = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.func
+        def expand(x):
+            d = x[0] - x[1]
+            return ti.Matrix([[x[0], d], [d, x[1]]])
+        @ti.func
+        def truncate(x):
+            return ti.Vector([x], dt=ti.i32)
+        @ti.kernel
+        def narrow(x: ti.types.vector(2, ti.f32)) -> ti.f32:
+            result = 0.0
+            for i in range(1):
+                result = expand(x)[i, 1]
+            return result
+        @ti.kernel
+        def wide(x: ti.types.vector(2, ti.f64)) -> ti.f64:
+            result = ti.cast(0, ti.f64)
+            for i in range(1):
+                result = expand(x)[i, 1]
+            return result
+        @ti.kernel
+        def integral(x: ti.f32) -> ti.i32:
+            result = 0
+            for i in range(1):
+                result = truncate(x)[i]
+            return result
+        """)
+    old_bodies = None
+    try:
+        for label, text, increment in (("original", source, 0),
+                                       ("edited", source.replace("d = x[0]", "d = 1 + x[0]"), 1)):
+            path.write_text(text, encoding="utf8")
+            output = tmp_path / label
+            ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu], source_root=folder,
+                                  artifact_format="unified-bc-library", build_cache=tmp_path / "cache")
+            sys.modules.pop(path.stem)
+            with zipfile.ZipFile(output / "code.tcm") as archive:
+                units = _CompressedMembers(archive)
+                roots = json.loads(archive.read("unified_llvm.json"))["entries"]
+                bodies = {bytes(units.read_unit(key)) for key in roots.values()}
+                refs = rb"forge\.fn\.[0-9a-f]{64}"
+                assert len(bodies) == 3 and all(re.search(refs, body) for body in bodies)
+                if old_bodies is not None:
+                    # Both expand callers only change their callee reference.
+                    # The third caller and its integral helper stay reusable.
+                    assert len(bodies & old_bodies) == 1
+                    assert sorted(re.sub(refs, b"callee", b) for b in bodies) == sorted(
+                        re.sub(refs, b"callee", b) for b in old_bodies)
+                old_bodies = bodies
+            ti.init(arch=ti.cpu, enable_fallback=False)
+            with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as pkg:
+                assert pkg.host.narrow([3.5, 0.25]) == increment + 3.25
+                assert pkg.host.wide([1.0 + 2.0**-40, 1.0]) == increment + 2.0**-40
+                assert pkg.host.integral(-2.75) == -2
+            ti.reset()
+    finally:
+        sys.modules.pop(path.stem, None)
+        ti.reset()
+
+
 def test_unified_incremental_capture_preserves_helper_closures(tmp_path, monkeypatch):
     import pytest
     from taichi_forge_runtime.aot import load_package

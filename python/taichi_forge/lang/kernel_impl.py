@@ -576,7 +576,7 @@ class Func:
             )
             return Expr(result)
 
-    def func_call_rvalue(self, key, args, *, capture_arguments=(), capture_values=()):
+    def func_call_rvalue(self, key, args, *, capture_arguments=(), capture_values=(), inferred_return=None):
         # Skip the template args, e.g., |self|
         assert self.is_real_function
         non_template_args = []
@@ -620,12 +620,13 @@ class Func:
                 self.taichi_functions[key.instance_id], non_template_args, dbg_info
             )
         )
-        if self.return_type is None:
+        return_types = inferred_return or self.return_type
+        if return_types is None:
             return None
         func_call = Expr(func_call)
         ret = []
 
-        for i, return_type in enumerate(self.return_type):
+        for i, return_type in enumerate(return_types):
             if id(return_type) in primitive_types.type_ids:
                 ret.append(
                     Expr(
@@ -678,6 +679,7 @@ class Func:
         self.taichi_functions[key.instance_id] = fn
         self.compiled[key.instance_id] = func_body
         self.taichi_functions[key.instance_id].set_function_body(func_body)
+        return getattr(ctx, "inferred_tensor_return", None)
 
     def extract_arguments(self):
         sig = self._definition.signature

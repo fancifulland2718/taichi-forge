@@ -2441,7 +2441,7 @@ class _Capture:
             self.local_tensor_scope, self._current_real_function = (None, ("const", 0)), state
             previous_facts = _FunctionDependencies.isolate(self) if track_dependencies else None
             try:
-                function.do_compile(key, args, features)
+                state["inferred_return"] = function.do_compile(key, args, features)
                 state["captures"] = tuple(self.dynamic)
                 state["input_requirements"] = self.input_requirements
                 if state["recursive"] and state["captures"]:
@@ -2489,7 +2489,8 @@ class _Capture:
             arguments.append(kernel_arguments.KernelArgument(self.declarations[name].annotation, "__capture_" + name))
         for name, paths in state.get("input_requirements", {}).items():
             self.input_requirements.setdefault(name, set()).update(tuple(self.input_guards) + path for path in paths)
-        return function.func_call_rvalue(state["key"], args, capture_arguments=arguments, capture_values=values)
+        return function.func_call_rvalue(state["key"], args, capture_arguments=arguments, capture_values=values,
+                                         inferred_return=state.get("inferred_return"))
 
     def resolve_template(self, ctx, value):
         if isinstance(value, _UniformTemplate):
