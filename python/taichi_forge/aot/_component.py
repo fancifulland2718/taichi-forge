@@ -933,6 +933,8 @@ def _dense_group(component, owner, group, *, extent_values=None, projections=Non
     def resolve_extent(extent):
         if not isinstance(extent, str):
             return extent
+        if extent in dimensions:
+            return extent_values[extent]
         dim = component.declarations.get(extent)
         if not isinstance(dim, Dimension) or dim.kind != "extent":
             raise TaichiCompilationError(f"Dense group {group!r} requires extent declaration {extent!r}")
@@ -1098,6 +1100,7 @@ class _DenseLayoutValidation:
         self.component, self.owner = component, owner
         self.projections = compilation.dense_projections if compilation is not None else None
         self.placements = compilation.dense_placements if compilation is not None else None
+        self.recipe_versions = compilation.dense_recipe_versions if compilation is not None else {}
         self.groups = {}
         self.extents = {}
         self.dimension_values = {}
@@ -1133,7 +1136,10 @@ class _DenseLayoutValidation:
 
     def allows_compact_access(self, group):
         if group not in self.compact_groups:
-            self.compact_groups[group] = json.loads(self.dense(group)[0])["version"] == 1
+            recipe = self.dense(group)[0]
+            if recipe not in self.recipe_versions:
+                self.recipe_versions[recipe] = json.loads(recipe)["version"]
+            self.compact_groups[group] = self.recipe_versions[recipe] == 1
         return self.compact_groups[group]
 
     def validate_unchanged(self, current):
@@ -1191,6 +1197,7 @@ class Component:
     __slots__ = (
         "_declarations",
         "_dense_members",
+        "_has_owner_sequences",
         "_sources",
         "_paths",
         "_normal_owner_paths",
@@ -1273,9 +1280,12 @@ class Component:
         # Index only declaration facts, never owner Fields or concrete layouts.
         self._declarations = MappingProxyType(dict(declarations))
         groups = {}
+        self._has_owner_sequences = False
         for name, declaration in self._declarations.items():
             if isinstance(declaration, DenseField):
                 groups.setdefault(declaration.group, []).append((name, declaration))
+            elif isinstance(declaration, _OwnerSequence):
+                self._has_owner_sequences = True
         self._dense_members = MappingProxyType({group: tuple(members) for group, members in groups.items()})
 
     def read(self, owner, name):
@@ -1294,8 +1304,13 @@ class Component:
             except (AttributeError, KeyError, ValueError) as error:
                 raise TaichiCompilationError(f"Borrowed resource {'.'.join(anchor_path)!r}: {error}") from error
             return field
+        path = self._paths.get(name, (name,))
+        if not self._has_owner_sequences:
+            for part in path:
+                owner = _member(owner, part)
+            return owner
         prefix = ()
-        for part in self._paths.get(name, (name,)):
+        for part in path:
             owner = _member(owner, part)
             prefix = (*prefix, part)
             declaration = self.declarations.get(_capture_id(prefix))

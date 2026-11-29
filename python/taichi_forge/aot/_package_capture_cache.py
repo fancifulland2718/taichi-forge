@@ -175,11 +175,14 @@ def _syntax(definition, memo, portable=False):
     if key not in memo:
         tree, _ = definition.acquire(cache=_SOURCE_TEMPLATE_CACHE and definition.cached_template is not None)
         node = tree.body[0]
-        memo[key] = value_digest((ast.dump(node), _code_definition(key[1]))), _name_plan(node.body)
+        names, branches = _name_plan(node.body)
+        if not branches:
+            names = sorted(names.difference(key[1].co_varnames, key[1].co_cellvars))
+        memo[key] = value_digest((ast.dump(node), _code_definition(key[1]))), (names, branches)
     digest, (names, branches) = memo[key]
-    locals_ = key[1].co_varnames + key[1].co_cellvars
     if not branches:
-        return digest, sorted(names.difference(locals_))
+        return digest, names
+    locals_ = key[1].co_varnames + key[1].co_cellvars
 
     from taichi_forge.lang import impl
 

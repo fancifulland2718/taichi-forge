@@ -33,6 +33,7 @@ class PackageCompilation(FunctionLibrary):
         self.candidate_indices = {}
         self.dense_projections = {}
         self.dense_placements = {}
+        self.dense_recipe_versions = {}
         self.exported = {}
         self.resource_effects = {}
         self.retired_function_definitions = 0
@@ -254,6 +255,7 @@ class PackageCompilation(FunctionLibrary):
         self.candidate_indices.clear()
         self.dense_projections.clear()
         self.dense_placements.clear()
+        self.dense_recipe_versions.clear()
         # Also release incomplete definitions after a failed build. This never
         # clears user caches or touches submitted executable handles.
         for kernel in self.kernels.values():
