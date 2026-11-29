@@ -1,0 +1,194 @@
+"""Measure a helper-only update of a unified definition package against an independent full export.
+
+Pass the previous --baseline, --baseline-source and producer --cache (containing
+unified/latest.json), the edited --source, an independent ordinary --reference
+and a fresh --output. --work-dir holds the reusable reverse index. Run in the
+same producer environment, with the edited source on PYTHONPATH for workers.
+A candidate is published only after every delivered file matches the reference.
+Timings exclude building that reference. This is a producer experiment for
+free kernels with captured helper dependencies and stable bindings. Owner
+variants, rejected captures and changes to packed numerical families need
+the ordinary exporter. Use a frozen baseline and a quiescent source tree.
+"""
+import argparse
+import ast
+import filecmp
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+from zipfile import ZipFile
+import zlib
+
+from _helper_relink import View, affected_entries, dependency_index, encoded, relink
+
+
+def files(root):
+    return {f.relative_to(root) for f in root.rglob("*")
+            if f.is_file() and "__pycache__" not in f.parts and f.suffix != ".pyc"}
+
+
+def changed_helpers(before, after, sources):
+    paths = files(before)
+    if paths != files(after):
+        raise ValueError("Source inventory changed")
+    helpers = []
+    for path in sorted(paths):
+        old_raw, new_raw = (before / path).read_bytes(), (after / path).read_bytes()
+        if old_raw == new_raw:
+            continue
+        name = path.with_suffix("")
+        module = ".".join((name.parent if name.name == "__init__" else name).parts)
+        old_text = (before / path).read_text(encoding="utf-8")
+        if path.suffix != ".py" or sources.get(module) != hashlib.sha256(old_text.encode()).hexdigest():
+            raise ValueError("Changed file is outside the baseline source closure: " + str(path))
+        left, right = ast.parse(old_text).body, ast.parse(new_raw).body
+        if len(left) != len(right):
+            raise ValueError("Module declarations changed: " + module)
+        found = []
+        for a, b in zip(left, right):
+            if ast.dump(a) == ast.dump(b):
+                continue
+            if not (isinstance(a, ast.FunctionDef) and isinstance(b, ast.FunctionDef)
+                    and any(isinstance(d, ast.Attribute) and d.attr in ("func", "real_func")
+                            for d in a.decorator_list)):
+                raise ValueError("Only free device helper bodies may change: " + module)
+            a.body, b.body = [], []
+            if ast.dump(a) != ast.dump(b):
+                raise ValueError("Helper signature or decorator changed: " + a.name)
+            found.append(module + "." + a.name)
+        if not found:
+            raise ValueError("No changed helper body in " + module)
+        helpers.extend(found)
+    if not helpers:
+        raise ValueError("No helper edit")
+    return helpers
+
+
+def reverse_index(raw, directory):
+    digest = hashlib.sha256(b"reverse-capture-v1\0")
+    digest.update(raw)
+    key = digest.digest()
+    path = directory / "capture-users"
+    try:
+        record = path.read_bytes()
+        if record[:32] == key and record[32:64] == hashlib.sha256(record[64:]).digest():
+            return json.loads(zlib.decompress(record[64:])), True
+    except (OSError, ValueError, zlib.error):
+        pass
+    index = dependency_index(raw)
+    payload = zlib.compress(encoded(index), 1)
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        tmp.write_bytes(key + hashlib.sha256(payload).digest() + payload)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return index, False
+
+
+def seed_cache(cache, directory, state, declarations):
+    target = directory / "unified"
+    target.mkdir(parents=True)
+    (target / "latest.json").write_bytes(encoded(state))
+    for key in ("catalog", "helpers"):
+        digest = state[key]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("Malformed producer catalog digest")
+        name = digest + ".tcb"
+        shutil.copyfile(cache / "unified" / name, target / name)
+    path = directory / "portable/declarations/latest.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(declarations)
+
+
+def verify(candidate, reference):
+    def contents(root):
+        return {p.relative_to(root) for p in root.rglob("*") if p.is_file()}
+
+    paths = contents(candidate)
+    if paths != contents(reference):
+        raise ValueError("Delivered file set differs from the ordinary export")
+    for name in sorted(paths):
+        if not filecmp.cmp(candidate / name, reference / name, shallow=False):
+            raise ValueError("Package differs from ordinary export: " + str(name))
+    return len(paths)
+
+
+def run(args):
+    start = time.perf_counter()
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    for dest in (args.work_dir, args.output):
+        for src in (args.source, args.baseline_source, args.baseline, args.cache, args.reference):
+            if dest.is_relative_to(src) or src.is_relative_to(dest):
+                raise ValueError("Separate working paths from the inputs")
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(args.source))
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:
+        temp = Path(temp)
+        sys.pycache_prefix = str(temp / "pycache")
+        os.environ["PYTHONPYCACHEPREFIX"] = sys.pycache_prefix
+        os.environ["PYTHONPATH"] = os.pathsep.join([str(args.source), os.environ.get("PYTHONPATH", "")])
+        sys.dont_write_bytecode = True
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+        state = json.loads((args.cache / "unified/latest.json").read_bytes())
+        with ZipFile(args.baseline / "code.tcm") as archive:
+            old = View(args.baseline, archive)
+            if (Path(state["output"]).resolve() != args.baseline
+                    or state["tcm_sha256"] != old.document["tcm_sha256"]
+                    or hashlib.sha256((args.baseline / "code.tcm").read_bytes()).hexdigest() != state["tcm_sha256"]):
+                raise ValueError("Producer cache does not match baseline")
+            helpers = changed_helpers(args.baseline_source, args.source, old.manifest["sources"])
+            source_done = time.perf_counter()
+            declarations = (args.cache / "portable/declarations/latest.json").read_bytes()
+            deps, hit = reverse_index(declarations, args.work_dir)
+            definitions = affected_entries(old.manifest, deps, helpers)
+            modules = sorted({n.rpartition(".")[0] for n in (*helpers, *definitions.values())})
+            selected = time.perf_counter()
+            cache = temp / "cache"
+            seed_cache(args.cache, cache, state, declarations)
+            import taichi_forge as ti
+
+            ti.aot.export_package([importlib.import_module(n) for n in modules], temp / "partial",
+                                  arch=old.document["targets"], caps=old.document["target_capabilities"],
+                                  artifact_format="unified-bc-library", source_root=args.source, build_cache=cache)
+            partial_state = json.loads((cache / "unified/latest.json").read_bytes())
+            if any(partial_state[k] != state[k] for k in ("context", "native_context")):
+                raise ValueError("Producer context changed")
+            current_deps = dependency_index((cache / "portable/declarations/latest.json").read_bytes())
+            compiled = time.perf_counter()
+            stage = Path(tempfile.mkdtemp(dir=args.output.parent, prefix="." + args.output.name + "."))
+            try:
+                with ZipFile(temp / "partial/code.tcm") as partial_archive:
+                    part = View(temp / "partial", partial_archive)
+                    mapping = relink(old, part, definitions, deps, current_deps, helpers, stage)
+                linked = time.perf_counter()
+                count = verify(stage, args.reference)
+            except BaseException:
+                shutil.rmtree(stage)
+                raise
+        from taichi_forge.aot._package import _publish_package
+
+        _publish_package(stage, args.output)
+    end = time.perf_counter()
+    return dict(helpers=helpers, modules=modules, affected_definitions=list(definitions.values()),
+                refreshed=len(mapping), entries=len(old.index["entries"]), files_verified=count,
+                producer=partial_state["produce"], dependency_index_hit=hit,
+                source_seconds=source_done - start, selection_seconds=selected - source_done,
+                compile_seconds=compiled - selected, link_seconds=linked - compiled,
+                candidate_seconds=linked - start, verify_and_cleanup_seconds=end - linked, total_seconds=end - start)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for field in ("baseline", "baseline-source", "source", "cache", "reference", "work-dir", "output"):
+        parser.add_argument("--" + field, required=True, type=lambda v: Path(v).resolve())
+    print(json.dumps(run(parser.parse_args()), indent=2))

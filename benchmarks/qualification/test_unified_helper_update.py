@@ -1,0 +1,67 @@
+"""Exercise the selective producer trial with direct, transitive and unrelated roots."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import textwrap
+
+
+def test_shared_helper_update_matches_independent_export(tmp_path):
+    before = tmp_path / "before"
+    before.mkdir()
+    common = """
+        import taichi_forge as ti
+
+        @ti.func
+        def adjust(x):
+            return x * 2 + 3
+
+        @ti.func
+        def twice(x):
+            return adjust(x) * 2
+    """
+    (before / "utility.py").write_text(textwrap.dedent(common))
+    for name, function in (("left", "adjust"), ("right", "twice"), ("unrelated", None)):
+        imports = f"from utility import {function}\n" if function else ""
+        expr = f"{function}(x[0])" if function else "x[0] - 1"
+        (before / (name + ".py")).write_text(
+            f"import taichi_forge as ti\n{imports}\n@ti.kernel\n"
+            f"def {name}_k(x: ti.types.ndarray(dtype=ti.i32, ndim=1)):\n    x[0] = {expr}\n")
+    after = tmp_path / "after"
+    shutil.copytree(before, after)
+    (after / "utility.py").write_text(textwrap.dedent(common).replace("+ 3", "+ 5"))
+    export = textwrap.dedent("""
+        import importlib, sys
+        import taichi_forge as ti
+        source, output, cache = sys.argv[1:]
+        roots = [importlib.import_module(m) for m in ("left", "right", "unrelated")]
+        ti.aot.export_package(roots, output, arch=["x64", "cuda", "vulkan"],
+                              artifact_format="unified-bc-library", source_root=source, build_cache=cache)
+    """)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0")
+    for src, dest in ((before, "original"), (after, "reference")):
+        env["PYTHONPATH"] = os.pathsep.join([str(src), os.environ.get("PYTHONPATH", "")])
+        subprocess.run([sys.executable, "-B", "-c", export, str(src), str(tmp_path / dest),
+                        str(tmp_path / (dest + "-cache"))], env=env, check=True)
+    trial = Path(__file__).with_name("unified_helper_update.py")
+    cmd = [sys.executable, "-B", str(trial), "--baseline", str(tmp_path / "original"),
+           "--baseline-source", str(before), "--source", str(after), "--cache", str(tmp_path / "original-cache"),
+           "--work-dir", str(tmp_path / "reverse")]
+    def check(reference, output, success):
+        completed = subprocess.run(cmd + ["--reference", str(tmp_path / reference), "--output", str(tmp_path / output)],
+                                   env=env, capture_output=True, text=True)
+        assert (completed.returncode == 0) == success, completed.stdout + completed.stderr
+        assert (tmp_path / output).exists() == success
+        return completed
+
+    result = check("reference", "candidate", True)
+    report = json.loads(result.stdout[result.stdout.index("\n{"):])
+    assert set(report["affected_definitions"]) == {"left.left_k", "right.right_k"}
+    assert report["producer"]["unified_root_emissions"] == 2
+    assert report["entries"] == 3
+    assert "differs from ordinary export" in check("original", "mismatch", False).stderr
+    with (after / "unrelated.py").open("a") as f:
+        f.write("\nlabel = 'new Host code'\n")
+    assert "Module declarations changed" in check("reference", "mixed", False).stderr
