@@ -38,12 +38,23 @@ class View:
         return read_entry(name, self.read, self.index["members"].__contains__)
 
 
+def _capture_signature(facts):
+    # Compare observations of two independently compiled definitions. The source
+    # inventory and the compiled callables themselves are checked separately.
+    inputs = {k: v for k, v in facts.items() if k not in ("sources", "maps")}
+    maps = dict(facts["maps"])
+    for kind in ("functions", "methods"):
+        maps[kind] = [[*row[:-1], row[-1][:2]] for row in maps[kind]]
+    return hashlib.sha256(json.dumps(dict(inputs, maps=maps), sort_keys=True).encode()).hexdigest()
+
+
 def dependency_index(raw):
     """Capture records include transitive device calls and unsuccessful choices."""
     from taichi_forge.aot._package_build_cache import _capture_digest
 
     records = json.loads(raw)
-    users, imports, rejected = defaultdict(set), {}, set()
+    users, imports, captures = defaultdict(set), {}, defaultdict(set)
+    rejected, missing = defaultdict(list), {}
     for section in ("captures", "rejections"):
         for scope, rows in records[section].items():
             for symbol, record in rows.items():
@@ -53,28 +64,38 @@ def dependency_index(raw):
                 if _capture_digest(scope, symbol if is_capture else "missing", packed) != checksum:
                     raise ValueError("Damaged producer dependency record")
                 result = json.loads(zlib.decompress(packed))
-                facts = result[2 if is_capture else 1]["maps"]
+                observed = result[2 if is_capture else 1]
+                facts = observed["maps"]
+                signature = _capture_signature(observed)
                 if is_capture:
+                    captures[symbol].add(signature)
                     native = json.loads(result[0])
                     if symbol in imports and imports[symbol] != native["imports"]:
                         raise ValueError("Conflicting unit imports for " + symbol)
                     imports[symbol] = native["imports"]
+                else:
+                    # Preserve the configuration domain, rejected variant, missing
+                    # field and resource observations from the actual preflight.
+                    rejection = [scope, record["variant"], result[0], signature, result[2]]
+                    signature = hashlib.sha256(encoded(rejection)).hexdigest()
+                    missing[signature] = ".".join(observed["entry"][:2])
                 targets = [ref for _, _, _, ref in facts["functions"]]
                 targets.extend(ref for _, ref in facts["methods"])
-                for ref in targets:
-                    key = ".".join(ref[:2])
+                for key in {".".join(ref[:2]) for ref in targets}:
                     if is_capture:
                         users[key].add(symbol)
                     else:
-                        rejected.add(key)
-    return dict(users={k: sorted(v) for k, v in users.items()}, imports=imports, rejected=sorted(rejected))
+                        rejected[key].append(signature)
+    return dict(users={k: sorted(v) for k, v in users.items()}, imports=imports,
+                captures={k: sorted(v) for k, v in captures.items()},
+                rejected={k: sorted(v) for k, v in rejected.items()}, missing=missing)
 
 
 def affected_entries(manifest, deps, helpers):
     result = set()
     for helper in helpers:
-        if helper in deps["rejected"] or helper not in deps["users"]:
-            raise ValueError("No complete positive capture for " + helper)
+        if helper not in deps["users"]:
+            raise ValueError("No positive capture for " + helper)
         result.update(deps["users"][helper])
     definitions = {sym: manifest["entries"][sym]["definition"] for sym in sorted(result)}
     return definitions
@@ -88,60 +109,139 @@ def source_module(manifest, definition):
     return definition
 
 
-def _selections(manifest, symbols):
-    """Identify a specialization by its public callers and their actual choices."""
-    entries = manifest["entries"]
-    choices, families = defaultdict(list), {}
-    for family, row in manifest["entry_families"].items():
-        variants = row.get("variants", ())
-        if not any(v["symbol"] in symbols for v in variants):
-            continue
-        # An inherited implementation can be exported under several public owners.
-        if any(v["symbol"] not in entries for v in variants):
-            raise ValueError("Nested entry binding requires ordinary export: " + family)
-        names = entries[variants[0]["symbol"]]["definitions"]
-        public_names = [n for n in names if _family_symbol(n, variants) == family]
-        if len(public_names) != 1 or public_names[0] in families:
-            raise ValueError("Cannot uniquely identify public entry family " + family)
-        public = public_names[0]
-        families[public] = family
-        for variant in variants:
-            choices[variant["symbol"]].append((public, json.dumps(variant["selection"], sort_keys=True)))
-    selected = {}
-    for symbol in symbols:
-        key = entries[symbol]["definition"], tuple(sorted(choices[symbol]))
-        if key in selected:
-            raise ValueError("Ambiguous capture for " + key[0])
-        selected[key] = symbol
-    return selected, families
+def compilation_roots(manifest, definitions, deps, helpers):
+    missing = {deps["missing"][s] for h in helpers for s in deps["rejected"].get(h, ())}
+    modules = {source_module(manifest, n) for n in (*definitions.values(), *helpers, *missing)}
+    if missing:
+        # Re-evaluate rejected choices with the public package's template
+        # declarations, including callers that supply the concrete input owners.
+        roots = {r for r in manifest["module_roots"] if any(m.startswith(r + ".") for m in modules)}
+        modules = roots | {m for m in modules if not any(m.startswith(r + ".") for r in roots)}
+    return sorted(modules)
 
 
 def _family_symbol(name, variants):
     return "family_" + hashlib.sha256(json.dumps([name, variants], sort_keys=True).encode()).hexdigest()
 
 
-def replacement_symbols(old, part, definitions, current_deps, helpers):
+def _public_family_names(manifest, family, variants):
+    names = set()
+    for variant in variants:
+        symbol = variant["symbol"]
+        code = manifest.get("entry_bindings", {}).get(symbol, {}).get("code", symbol)
+        names.update(manifest["entries"][code]["definitions"])
+    return sorted(n for n in names if _family_symbol(n, variants) == family)
+
+
+def _selection_paths(manifest, symbols):
+    """Disambiguate equal capture observations using typed edges, in dispatch order."""
+    bindings = {s: row for s, row in manifest.get("entry_bindings", {}).items() if row["code"] in symbols}
+    needed = symbols | bindings.keys()
+    families = {s: row for s, row in manifest["entry_families"].items()
+                if any(v["symbol"] in needed for v in row.get("variants", ()))}
+    needed = needed | families.keys()
+    paths = defaultdict(list)
+    for row in manifest["entry_families"].values():
+        for owner, target in row.get("owner_inputs", {}).items():
+            if target in needed:
+                paths[target].append((owner,))
+    for s, row in families.items():
+        names = _public_family_names(manifest, s, row["variants"])
+        for variant in row["variants"]:
+            choice = json.dumps([names, variant["selection"]], sort_keys=True)
+            paths[variant["symbol"]].extend((*prefix, choice) for prefix in paths.get(s) or [()])
+    for s, row in bindings.items():
+        admission = json.dumps({k: v for k, v in row.items() if k != "code"}, sort_keys=True)
+        paths[row["code"]].extend((*prefix, admission) for prefix in paths.get(s) or [()])
+    return paths
+
+
+def _captured_entries(view, symbols, deps):
+    groups = defaultdict(list)
+    for symbol in symbols:
+        entry = view.manifest["entries"][symbol]
+        groups[entry["definition"], tuple(deps["captures"][symbol])].append(symbol)
+    ambiguous = {s for variants in groups.values() if len(variants) > 1 for s in variants}
+    paths = _selection_paths(view.manifest, ambiguous) if ambiguous else {}
+    result = {}
+    for key, variants in groups.items():
+        if len(variants) == 1:
+            result[key] = variants[0]
+        else:
+            for symbol in variants:
+                choice = key, tuple(sorted(paths.get(symbol, ())))
+                if choice in result:
+                    raise ValueError("Ambiguous capture for " + key[0])
+                result[choice] = symbol
+    return result
+
+
+def _redirect(row, targets):
+    if "code" in row:
+        return dict(row, code=targets.get(row["code"], row["code"]))
+    if "variants" in row:
+        return dict(row, variants=[dict(v, symbol=targets.get(v["symbol"], v["symbol"])) for v in row["variants"]])
+    return dict(row, owner_inputs={owner: targets.get(s, s) for owner, s in row["owner_inputs"].items()})
+
+
+def _match_dispatch(old, part, mapping):
+    # Dispatch goes from owner inputs through a variant and optional resource
+    # binding to numerical code. Reconstruct it in reverse dependency order.
+    targets = dict(mapping)
+    for table, field in (("entry_bindings", "code"), ("entry_families", "variants"), ("entry_families", "owner_inputs")):
+        candidates = defaultdict(list)
+        for s, row in part.get(table, {}).items():
+            if field in row:
+                candidates[json.dumps(row, sort_keys=True)].append(s)
+        for symbol, row in old.get(table, {}).items():
+            if field not in row:
+                continue
+            redirected = _redirect(row, targets)
+            if redirected == row:
+                continue
+            matches = candidates.get(json.dumps(redirected, sort_keys=True), ())
+            if len(matches) > 1 and field == "variants":
+                # Inherited methods can publish identical tables under separate names.
+                matches = [new for name in _public_family_names(old, symbol, row["variants"])
+                           for new in matches if _family_symbol(name, redirected["variants"]) == new]
+            if len(matches) != 1:
+                raise ValueError("Changed or ambiguous dispatch contract: " + symbol)
+            new, = matches
+            if new != symbol and new in old[table]:
+                raise ValueError("Dispatch update collides with an existing public symbol: " + new)
+            targets[symbol] = new
+    if len(set(targets.values())) != len(targets):
+        raise ValueError("Selective update merged distinct exported symbols")
+    return targets
+
+
+def _entry_dependencies(entry, helpers):
+    dependencies = dict(entry.get("dependencies", {}))
+    for kind in ("functions", "methods"):
+        if kind in dependencies:
+            dependencies[kind] = [(name, ref[:2] if ".".join(ref[:2]) in helpers else ref)
+                                  for name, ref in dependencies[kind]]
+    return dependencies
+
+
+def replacement_symbols(old, part, definitions, deps, current_deps, helpers):
+    for h in helpers:
+        if deps["rejected"].get(h, []) != current_deps["rejected"].get(h, []):
+            raise ValueError("Changed rejected configurations for " + h)
     updated = set().union(*(current_deps["users"].get(h, ()) for h in helpers))
     updated.intersection_update(part.manifest["entries"])
-    before, families = _selections(old.manifest, definitions)
-    after, new_families = _selections(part.manifest, updated)
-    if before.keys() != after.keys() or families.keys() != new_families.keys():
+    before = _captured_entries(old, definitions, deps)
+    after = _captured_entries(part, updated, current_deps)
+    if before.keys() != after.keys():
         raise ValueError("Changed entry selections in the partial export")
     mapping = {s: after[k] for k, s in before.items()}
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - {"symbol", "dependencies"})
+                or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)
                 or new != s and new in old.manifest["entries"]):
             raise ValueError("Changed entry binding: " + left["definition"])
-    family_map = {}
-    for name, family in families.items():
-        row = old.manifest["entry_families"][family]
-        variants = [dict(v, symbol=mapping.get(v["symbol"], v["symbol"])) for v in row["variants"]]
-        new = new_families[name]
-        if dict(row, variants=variants) != part.manifest["entry_families"][new]:
-            raise ValueError("Changed public family contract: " + name)
-        family_map[family] = new
-    return mapping, family_map
+    return mapping, _match_dispatch(old.manifest, part.manifest, mapping)
 
 
 def _rename_rows(rows, mapping):
@@ -165,6 +265,15 @@ def _rename_values(table, mapping):
 
 
 def _native_metadata(name, old, part, mapping):
+    if name == "unified_absent_inputs.json":
+        original = json.loads(old.read(name))
+        current = json.loads(part.read(name)) if name in part.index["members"] else {}
+        for device in original.keys() | current.keys():
+            before, after = original.get(device, {}), current.get(device, {})
+            if any(before.get(s) != after.get(new) for s, new in mapping.items()):
+                raise ValueError("Changed optional input layout for " + device)
+        return encoded({device: dict(sorted((mapping.get(s, s), inputs) for s, inputs in rows.items()))
+                        for device, rows in original.items()})
     if name == "__content__":
         lines = []
         for line in old.read(name).decode().splitlines():
@@ -259,13 +368,25 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
 
 
 def relink(old, part, definitions, deps, current_deps, helpers, out):
-    mapping, families = replacement_symbols(old, part, definitions, current_deps, helpers)
+    mapping, targets = replacement_symbols(old, part, definitions, deps, current_deps, helpers)
     original = old.manifest["entries"]
     old.manifest["entries"] = {mapping.get(s, s): part.manifest["entries"][mapping[s]] if s in mapping else row
                                for s, row in original.items()}
-    old.manifest["entry_families"] = {
-        families.get(s, s): part.manifest["entry_families"][families[s]] if s in families else row
-        for s, row in old.manifest["entry_families"].items()}
+    for table in ("entry_bindings", "entry_families"):
+        if table in old.manifest:
+            old.manifest[table] = {targets.get(s, s): part.manifest[table][targets[s]] if s in targets else row
+                                   for s, row in old.manifest[table].items()}
+    for table in ("function_entries", "closure_entries"):
+        for public, row in old.manifest.get(table, {}).items():
+            cases = row["owners"].values() if table == "function_entries" else [row]
+            changed = False
+            for group in cases:
+                for case in group:
+                    if case["symbol"] in targets:
+                        case["symbol"] = targets[case["symbol"]]
+                        changed = True
+            if changed and row != part.manifest[table].get(public):
+                raise ValueError("Changed callable template or closure contract: " + public)
     changed_modules = {h.rpartition(".")[0] for h in helpers}
     for module in changed_modules:
         old.manifest["sources"][module] = part.manifest["sources"][module]

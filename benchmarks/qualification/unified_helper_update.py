@@ -7,9 +7,8 @@ package. --work-dir holds the reusable reverse index. Run in the same producer
 environment, with the edited source on PYTHONPATH for workers.
 A candidate is published only after every delivered file matches the reference.
 Timings exclude building that reference. This is a producer experiment for
-free and owner kernels with positive capture records and stable public
-selections. Rejected captures need the ordinary exporter. Use a frozen
-baseline and a quiescent source tree.
+free and owner kernels with stable capture, rejection and dispatch contracts.
+Use a frozen baseline and a quiescent source tree.
 """
 import argparse
 import ast
@@ -26,7 +25,7 @@ import time
 from zipfile import ZipFile
 import zlib
 
-from _helper_relink import View, affected_entries, dependency_index, encoded, relink, source_module
+from _helper_relink import View, affected_entries, compilation_roots, dependency_index, encoded, relink
 
 
 def files(root):
@@ -72,7 +71,7 @@ def changed_helpers(before, after, sources):
 
 
 def reverse_index(raw, directory):
-    digest = hashlib.sha256(b"reverse-capture-v1\0")
+    digest = hashlib.sha256(b"reverse-capture-dispatch-v2\0")
     digest.update(raw)
     key = digest.digest()
     path = directory / "capture-users"
@@ -170,7 +169,7 @@ def run(args):
             declarations = (args.cache / "portable/declarations/latest.json").read_bytes()
             deps, hit = reverse_index(declarations, args.work_dir)
             definitions = affected_entries(old.manifest, deps, helpers)
-            modules = sorted({source_module(old.manifest, n) for n in (*helpers, *definitions.values())})
+            modules = compilation_roots(old.manifest, definitions, deps, helpers)
             selected = time.perf_counter()
             cache = temp / "cache"
             seed_cache(args.cache, cache, state, declarations)

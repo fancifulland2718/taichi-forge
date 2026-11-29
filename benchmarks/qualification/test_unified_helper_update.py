@@ -26,13 +26,66 @@ def test_owner_variants_follow_public_selections():
     after = view([(True, "d"), (False, "c")])
     # Dictionary insertion order and symbol sort order are both immaterial.
     after.manifest["entries"] = dict(reversed(after.manifest["entries"].items()))
-    users = {"users": {"engine.helper": ["c", "d"]}}
-    mapping, families = replacement_symbols(before, after, {"a", "b"}, users, ["engine.helper"])
+    old = dict(captures={"a": ["same"], "b": ["same"]}, rejected={})
+    users = dict(users={"engine.helper": ["c", "d"]}, captures={"c": ["same"], "d": ["same"]}, rejected={})
+    mapping, targets = replacement_symbols(before, after, {"a", "b"}, old, users, ["engine.helper"])
     assert mapping == {"a": "d", "b": "c"}
-    assert set(families.values()) == after.manifest["entry_families"].keys()
+    assert {targets[s] for s in before.manifest["entry_families"]} == after.manifest["entry_families"].keys()
     after.manifest["entries"]["d"]["captures"] = ["other_field"]
     with pytest.raises(ValueError, match="Changed entry binding"):
-        replacement_symbols(before, after, {"a", "b"}, users, ["engine.helper"])
+        replacement_symbols(before, after, {"a", "b"}, old, users, ["engine.helper"])
+
+
+def test_nested_dispatch_preserves_admission_and_rejected_choices():
+    from types import SimpleNamespace
+    import pytest
+    from benchmarks.qualification._helper_relink import replacement_symbols
+
+    def view(code, binding, family, inputs):
+        entry = dict(symbol=code, definition="pkg.Owner.step", definitions=["pkg.Owner.step"])
+        return SimpleNamespace(manifest=dict(
+            entries={code: entry}, entry_bindings={binding: dict(code=code, admission={"field": "f32"})},
+            entry_families={family: dict(variants=[dict(selection={"active": True}, symbol=binding)]),
+                            inputs: dict(owner_inputs={"pkg.Owner": family})}))
+
+    before, after = view("a", "b", "c", "d"), view("e", "f", "g", "h")
+    old = dict(captures={"a": ["case"]}, rejected={"helper": ["missing-field"]})
+    new = dict(captures={"e": ["case"]}, rejected={"helper": ["missing-field"]}, users={"helper": ["e"]})
+    def match():
+        return replacement_symbols(before, after, {"a"}, old, new, ["helper"])[1]
+    assert match() == dict(a="e", b="f", c="g", d="h")
+    new["rejected"]["helper"] = []
+    with pytest.raises(ValueError, match="Changed rejected configurations"):
+        match()
+    new["rejected"] = old["rejected"]
+    after.manifest["entry_bindings"]["f"]["admission"] = {"field": "i32"}
+    with pytest.raises(ValueError, match="dispatch contract"):
+        match()
+
+
+def test_equal_captures_under_distinct_input_owners():
+    from types import SimpleNamespace
+    from benchmarks.qualification._helper_relink import replacement_symbols
+
+    def view(prefix):
+        entries, bindings, families, owners = {}, {}, {}, {}
+        for owner in ("Left", "Right"):
+            code, binding, family = (prefix + owner + suffix for suffix in ("code", "bind", "family"))
+            entries[code] = dict(symbol=code, definition="m.step", definitions=["m.step"])
+            bindings[binding] = dict(code=code, admission={"field": "f32"})
+            families[family] = dict(variants=[dict(selection={"ready": True}, symbol=binding)])
+            owners[owner] = family
+        families[prefix + "inputs"] = dict(owner_inputs=owners)
+        return SimpleNamespace(manifest=dict(entries=entries, entry_bindings=bindings, entry_families=families))
+
+    before, after = view("old"), view("new")
+    def observations(v):
+        codes = list(v.manifest["entries"])
+        return dict(captures={s: ["equal"] for s in codes}, users={"m.helper": codes}, rejected={})
+    _, targets = replacement_symbols(before, after, before.manifest["entries"], observations(before),
+                                     observations(after), ["m.helper"])
+    assert len(targets) == 7
+    assert all(new == old.replace("old", "new") for old, new in targets.items())
 
 
 def test_shared_helper_update_matches_independent_export(tmp_path):
