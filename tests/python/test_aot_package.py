@@ -634,28 +634,77 @@ def test_unified_producer_identity_tracks_shared_runtime_code(tmp_path, monkeypa
 
 
 def test_build_cache_toolchain_digest_reuses_only_unchanged_files(tmp_path, monkeypatch):
-    from taichi_forge.lang import _build_cache
+    from taichi_forge_build import _digests
 
-    library = tmp_path / 'compiler.bin'
-    library.write_bytes(b'first compiler')
-    reads = []
-    digest = _build_cache.file_digest
-
-    def read(path):
-        reads.append(path)
-        return digest(path)
-
-    monkeypatch.setattr(_build_cache, 'file_digest', read)
+    library = tmp_path / "compiler.bin"
+    library.write_bytes(b"first compiler")
+    # A new file might still share one filesystem clock tick with its next write.
+    recent = {}
+    original = _digests.unchanged_file_digest(library, {}, recent)
+    assert not recent
+    stamp = library.stat()
+    library.write_bytes(b"other compiler")
+    os.utime(library, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert _digests.unchanged_file_digest(library, recent, {}) == _digests.file_digest(library) != original
+    library.write_bytes(b"first compiler")
+    # Simulate a later invocation after the ambiguous tick.
+    later = _digests.time.time_ns() + 5_000_000_000
+    monkeypatch.setattr(_digests.time, "time_ns", lambda: later)
     first = {}
-    original = _build_cache.unchanged_file_digest(library, {}, first)
-    second = {}
-    assert _build_cache.unchanged_file_digest(library, first, second) == original
-    assert len(reads) == 1
-    stamp = library.stat().st_mtime_ns
-    library.write_bytes(b'other compiler')
-    os.utime(library, ns=(stamp + 1_000_000_000, stamp + 1_000_000_000))
-    assert _build_cache.unchanged_file_digest(library, second, {}) != original
-    assert len(reads) == 2
+    assert _digests.unchanged_file_digest(library, {}, first) == original
+    if first:  # Filesystems without a reliable stamp always use content.
+        with monkeypatch.context() as patch:
+            patch.setattr(_digests, "_hash", lambda stream: pytest.fail("stable file was read again"))
+            assert _digests.unchanged_file_digest(library, first, {}) == original
+    old = library.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"other compiler")
+    os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(replacement, library)
+    assert _digests.unchanged_file_digest(library, first, {}) == _digests.file_digest(library) != original
+
+
+def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path):
+    from taichi_forge_build import FrozenBuildCache
+
+    src, out = tmp_path / "src", tmp_path / "out"
+    src.mkdir()
+    out.mkdir()
+    code = src / "kernel.py"
+    code.write_bytes(b"first")
+    config = tmp_path / "recipe"
+    config.write_text("1")
+
+    def attempt():
+        return FrozenBuildCache(tmp_path / "cache", inputs=[src, config], toolchain=[], settings=["x64"])
+
+    cache = attempt()
+    assert not cache.reuse(out)
+    (out / "code.tcm").write_bytes(b"result")
+    cache.record(out)
+    copied = tmp_path / "copy"
+    assert attempt().reuse(out) and attempt().reuse(copied)
+    assert (copied / "code.tcm").read_bytes() == b"result"
+    (copied / "code.tcm").write_bytes(b"broken")
+    assert not attempt().reuse(copied)
+    stamp = code.stat()
+    code.write_bytes(b"other")
+    os.utime(code, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    changed = attempt()
+    assert not changed.reuse(out)
+    # Recording after another edit must preserve the previous successful receipt.
+    code.write_bytes(b"first")
+    changed.record(out)
+    assert attempt().reuse(out)
+    extra = src / "added.py"
+    extra.touch()
+    assert not attempt().reuse(out)
+    extra.unlink()
+    config.write_text("2")
+    assert not attempt().reuse(out)
+    config.write_text("1")
+    (tmp_path / "cache" / "last-build").write_bytes(b"bad")
+    assert not attempt().reuse(out)
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
