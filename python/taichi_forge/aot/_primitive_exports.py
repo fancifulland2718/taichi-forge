@@ -130,12 +130,12 @@ def export_host_unique_recipes(module, sources, projections):
     supported = {"i32", "u32", "i64", "u64"}
     required = set()
     for name, _, _, _, _, kind, schemas, _ in sources:
-        # Host projection excludes numerical bodies and producer-only paths. Its release
-        # after module assembly still follows the normal streaming compilation lifetime.
+        # Only these modules retain projected syntax for primitive discovery.
         host, _, _, requirements = projections[name]
         if not host.uses_algorithms:
             continue
         projected = host.tree
+        host.tree = None
         methods = {"CompactWorkspace", "RunLengthWorkspace", "sort_by_key", "compact", "unique_by_key",
                    "prepare_sort", "prepare_compact", "prepare_compact_columns", "prepare_unique_by_key"}
         if any(isinstance(node, ast.Attribute) and node.attr in methods for node in ast.walk(projected)):

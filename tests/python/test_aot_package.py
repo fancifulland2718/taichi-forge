@@ -11835,11 +11835,37 @@ def test_package_host_projection_releases_build_references_without_gc(failure, d
         references, projected = project()
         assert all(reference() is None for reference in references)
         if deferred and not failure:
+            assert projected.tree is None
             assert "answer = 42" in projected.bind({})
-            assert projected.tree is None and projected.entries is None
     finally:
         if automatic:
             gc.enable()
+
+
+def test_package_host_source_cache_relocates_identifiers_only(tmp_path, monkeypatch):
+    from taichi_forge.aot import _package_host_source as host
+
+    def project(prefix, symbols):
+        tree = ast.parse(prefix + "\nresult = call(None, None, None)\n")
+        call = tree.body[-1].value
+        names = {}
+        call.args = [host.entry_slot(names, name) for name in ("first", "second", "first")]
+        with host.host_source_index(tmp_path) as index:
+            emitted = host.ProjectedHost("engine", tree, names, False, index)
+        entries = {name: {"symbol": symbol} for name, symbol in zip(names, symbols)}
+        for i, name in enumerate(("first", "second", "first")):
+            call.args[i] = ast.Constant(entries[name]["symbol"])
+        assert emitted.bind(entries) == ast.unparse(tree) + "\n"
+
+    # User text may contain a slot spelling or a Unicode line separator.
+    source = "label = 'é\u2028_forge_package_entry_slot_0'"
+    project(source, ("old", "other"))
+    with monkeypatch.context() as patch:
+        def unexpected(*args):
+            pytest.fail("An unchanged Host template was parsed again")
+        patch.setattr(host.tokenize, "generate_tokens", unexpected)
+        project(source, ("quote's", "new"))
+    project(source + "\nflag = True", ("new", "other"))
 
 
 @pytest.mark.parametrize("kind", ["kernel", "pyfunc", "func", "real_func", "closure"])

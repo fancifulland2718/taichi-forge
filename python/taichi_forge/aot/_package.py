@@ -24,6 +24,7 @@ from ._package_types import qualified_kind, resolve_type, type_expression, type_
 from ._package_fields import field_declarations, field_allocation
 from ._package_factories import reuse_factory_sources
 from ._package_function_inputs import reuse_declaration_syntax
+from ._package_host_source import ProjectedHost, entry_slot, host_source_index
 from ._package_sources import collect_sources, package_roots, shader_assets
 from ._package_owners import resolve_owners
 from ._package_errors import is_error_interface, project_error_interface
@@ -610,21 +611,6 @@ def _analyze(module, source, namespace, target, *, defer_owners=False, build_cac
     return tree, kind, owners, definitions
 
 
-class _ProjectedHost:
-    """Projected syntax with compiler-only entry relocations, never a second pass."""
-
-    def __init__(self, tree, entries):
-        self.tree, self.entries = tree, entries
-
-    def bind(self, entries):
-        for name, nodes in self.entries.items():
-            for node in nodes:
-                node.value = entries[name]["symbol"]
-        source = ast.unparse(self.tree) + "\n"
-        self.tree = self.entries = None
-        return source
-
-
 def _host_projection(
     module,
     tree,
@@ -641,14 +627,14 @@ def _host_projection(
     error_interfaces=frozenset(),
     host_contexts=None,
     construction_schema=None,
+    source_index=None,
 ):
     deferred_entries = {} if entries is None else None
 
     def entry_symbol(name):
-        node = ast.Constant(entries[name]["symbol"] if entries is not None else "")
         if deferred_entries is not None:
-            deferred_entries.setdefault(name, []).append(node)
-        return node
+            return entry_slot(deferred_entries, name)
+        return ast.Constant(entries[name]["symbol"])
 
     input_families = getattr(tree, "_package_input_families", {})
     context_schemas = owners
@@ -1753,11 +1739,11 @@ def _host_projection(
             f"{_PREFIX}runtime = {_PREFIX}bind(__name__)\n"
         ).body
         ast.fix_missing_locations(projected)
-        compile(projected, f"<projected-host:{module}>", "exec")
-        source = (_ProjectedHost(projected, deferred_entries) if deferred_entries is not None
-                  else ast.unparse(projected) + "\n")
         if deferred_entries is not None:
-            source.uses_algorithms = projector.uses_algorithms
+            source = ProjectedHost(module, projected, deferred_entries, projector.uses_algorithms, source_index)
+        else:
+            compile(projected, f"<projected-host:{module}>", "exec")
+            source = ast.unparse(projected) + "\n"
         return (source, projector.minimum_version,
                 projector.producer_only, sorted(projector.runtime_requirements))
     finally:
@@ -2238,17 +2224,18 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     # Projection reads declaration schemas; it must not create layout witnesses
     # or retain all numerical owners merely to prepare the Host half of a package.
     host_projections, host_failures = {}, []
-    for name, _, _, _, tree, kind, schemas, definitions in sources:
-        imported = imported_modules[name]
-        try:
-            host_projections[name] = _host_projection(
-                name, tree, kind, schemas, definitions, None, package.__name__, device_functions,
-                hasattr(imported, "__path__"), vars(imported), module, application_modules,
-                frozenset(manifest["error_interfaces"]), host_contexts,
-                lambda identity: owner_graph.definitions[identity][2],
-            )
-        except PackageExportError as error:
-            host_failures.append(str(error))
+    with host_source_index(cache.directory if cache is not None else None) as source_index:
+        for name, _, _, _, tree, kind, schemas, definitions in sources:
+            imported = imported_modules[name]
+            try:
+                host_projections[name] = _host_projection(
+                    name, tree, kind, schemas, definitions, None, package.__name__, device_functions,
+                    hasattr(imported, "__path__"), vars(imported), module, application_modules,
+                    frozenset(manifest["error_interfaces"]), host_contexts,
+                    lambda identity: owner_graph.definitions[identity][2], source_index,
+                )
+            except PackageExportError as error:
+                host_failures.append(str(error))
     if host_failures:
         raise PackageExportError("Package Host projection failed before numerical compilation:\n"
                                  + "\n".join(host_failures))

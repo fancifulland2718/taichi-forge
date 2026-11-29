@@ -153,6 +153,13 @@ paths in `preflight.sqlite3` in the build directory and resolves them against
 the current modules and bindings on each run. The consumer needs only the
 exported package.
 
+During export, Forge generates the retained Host Python against the current
+declarations. Its build cache records which projected texts have passed Python
+syntax validation and where to insert device entry symbols. An edited device
+helper can reuse this record even when its final symbol changes. For a Host
+scheduling edit, the unified exporter can reuse `code.tcm` when the device
+code and execution contracts have the same link inputs.
+
 Declaration discovery deduplicates functions with their complete input-source
 contexts before analyzing their bodies, including repeated Graph calls. Every
 preparation call site still receives its coverage check, and different owner or

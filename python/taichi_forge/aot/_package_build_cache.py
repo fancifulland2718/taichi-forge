@@ -289,6 +289,10 @@ def _producer_inputs(previous, current, *, unified):
             # the resulting declaration domain and the layouts of accessed fields.
             if unified and module is taichi_forge and name == "aot/_package_resources.py":
                 continue
+            # Retained Python is emitted anew on every changed build. Its
+            # validation and relocation index has its own producer policy.
+            if unified and module is taichi_forge and name == "aot/_package_host_source.py":
+                continue
             files[name] = unchanged_file_digest(path, previous, current)
         result[module.__name__] = value_digest(files)
     native = getattr(utils, "_loaded_native_runtime_path", None)
