@@ -7,9 +7,9 @@ package. --work-dir holds the reusable reverse index. Run in the same producer
 environment, with the edited source on PYTHONPATH for workers.
 A candidate is published only after every delivered file matches the reference.
 Timings exclude building that reference. This is a producer experiment for
-free kernels with captured helper dependencies and stable bindings. Owner
-variants, rejected captures and changes to packed numerical families need
-the ordinary exporter. Use a frozen baseline and a quiescent source tree.
+free and owner kernels with positive capture records and stable public
+selections. Rejected captures need the ordinary exporter. Use a frozen
+baseline and a quiescent source tree.
 """
 import argparse
 import ast
@@ -26,7 +26,7 @@ import time
 from zipfile import ZipFile
 import zlib
 
-from _helper_relink import View, affected_entries, dependency_index, encoded, relink
+from _helper_relink import View, affected_entries, dependency_index, encoded, relink, source_module
 
 
 def files(root):
@@ -170,7 +170,7 @@ def run(args):
             declarations = (args.cache / "portable/declarations/latest.json").read_bytes()
             deps, hit = reverse_index(declarations, args.work_dir)
             definitions = affected_entries(old.manifest, deps, helpers)
-            modules = sorted({n.rpartition(".")[0] for n in (*helpers, *definitions.values())})
+            modules = sorted({source_module(old.manifest, n) for n in (*helpers, *definitions.values())})
             selected = time.perf_counter()
             cache = temp / "cache"
             seed_cache(args.cache, cache, state, declarations)
@@ -198,7 +198,7 @@ def run(args):
 
         _publish_package(stage, args.output)
     end = time.perf_counter()
-    return dict(helpers=helpers, modules=modules, affected_definitions=list(definitions.values()),
+    return dict(helpers=helpers, modules=modules, affected_definitions=sorted(set(definitions.values())),
                 refreshed=len(mapping), entries=len(old.index["entries"]), files_verified=count,
                 producer=partial_state["produce"], dependency_index_hit=hit,
                 source_seconds=source_done - start, selection_seconds=selected - source_done,

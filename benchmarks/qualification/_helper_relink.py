@@ -4,7 +4,9 @@ import base64
 from collections import defaultdict
 import hashlib
 import json
+from pathlib import Path
 import shutil
+import tempfile
 from urllib.parse import quote, unquote
 import zipfile
 import zlib
@@ -75,29 +77,71 @@ def affected_entries(manifest, deps, helpers):
             raise ValueError("No complete positive capture for " + helper)
         result.update(deps["users"][helper])
     definitions = {sym: manifest["entries"][sym]["definition"] for sym in sorted(result)}
-    if any(name.rpartition(".")[0] not in manifest["sources"] for name in definitions.values()):
-        raise ValueError("This trial handles free kernel callers")
     return definitions
 
 
-def replacement_symbols(old, part, definitions):
-    by_name = defaultdict(list)
-    for sym, entry in part.manifest["entries"].items():
-        by_name[entry["definition"]].append(sym)
-    mapping = {}
-    for sym, definition in definitions.items():
-        before = old.manifest["entries"][sym]
-        variants = by_name[definition]
-        if len(variants) != 1:
-            raise ValueError("Partial export must produce one variant of " + definition)
-        new = variants[0]
-        after = part.manifest["entries"][new]
-        if (before["captures"] or after["captures"] or before["arguments"] != after["arguments"]
-                or before["definitions"] != [definition] or after["definitions"] != [definition]
-                or new in old.manifest["entries"] and new != sym):
-            raise ValueError("Changed binding or aliased entry: " + definition)
-        mapping[sym] = new
-    return mapping
+def source_module(manifest, definition):
+    while definition and definition not in manifest["sources"]:
+        definition = definition.rpartition(".")[0]
+    if not definition:
+        raise ValueError("Missing source module for a captured definition")
+    return definition
+
+
+def _selections(manifest, symbols):
+    """Identify a specialization by its public callers and their actual choices."""
+    entries = manifest["entries"]
+    choices, families = defaultdict(list), {}
+    for family, row in manifest["entry_families"].items():
+        variants = row.get("variants", ())
+        if not any(v["symbol"] in symbols for v in variants):
+            continue
+        # An inherited implementation can be exported under several public owners.
+        if any(v["symbol"] not in entries for v in variants):
+            raise ValueError("Nested entry binding requires ordinary export: " + family)
+        names = entries[variants[0]["symbol"]]["definitions"]
+        public_names = [n for n in names if _family_symbol(n, variants) == family]
+        if len(public_names) != 1 or public_names[0] in families:
+            raise ValueError("Cannot uniquely identify public entry family " + family)
+        public = public_names[0]
+        families[public] = family
+        for variant in variants:
+            choices[variant["symbol"]].append((public, json.dumps(variant["selection"], sort_keys=True)))
+    selected = {}
+    for symbol in symbols:
+        key = entries[symbol]["definition"], tuple(sorted(choices[symbol]))
+        if key in selected:
+            raise ValueError("Ambiguous capture for " + key[0])
+        selected[key] = symbol
+    return selected, families
+
+
+def _family_symbol(name, variants):
+    return "family_" + hashlib.sha256(json.dumps([name, variants], sort_keys=True).encode()).hexdigest()
+
+
+def replacement_symbols(old, part, definitions, current_deps, helpers):
+    updated = set().union(*(current_deps["users"].get(h, ()) for h in helpers))
+    updated.intersection_update(part.manifest["entries"])
+    before, families = _selections(old.manifest, definitions)
+    after, new_families = _selections(part.manifest, updated)
+    if before.keys() != after.keys() or families.keys() != new_families.keys():
+        raise ValueError("Changed entry selections in the partial export")
+    mapping = {s: after[k] for k, s in before.items()}
+    for s, new in mapping.items():
+        left, right = old.manifest["entries"][s], part.manifest["entries"][new]
+        if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - {"symbol", "dependencies"})
+                or new != s and new in old.manifest["entries"]):
+            raise ValueError("Changed entry binding: " + left["definition"])
+    family_map = {}
+    for name, family in families.items():
+        row = old.manifest["entry_families"][family]
+        variants = [dict(v, symbol=mapping.get(v["symbol"], v["symbol"])) for v in row["variants"]]
+        new = new_families[name]
+        if dict(row, variants=variants) != part.manifest["entry_families"][new]:
+            raise ValueError("Changed public family contract: " + name)
+        family_map[family] = new
+    return mapping, family_map
 
 
 def _rename_rows(rows, mapping):
@@ -143,6 +187,28 @@ def _native_metadata(name, old, part, mapping):
     return None
 
 
+def _units(view):
+    return set(view.archive.packed_units) | {
+        n[len("code_units/"):-3] for n in view.archive.spans if n.startswith("code_units/") and n.endswith(".bc")}
+
+
+def _write_units(target, old, part, roots, new_units, retired, directory):
+    existing = _units(old)
+    with (directory / "units.bin").open("wb") as body, (directory / "units.index").open("w", encoding="ascii") as index:
+        for digest in sorted((existing - retired) | new_units):
+            if digest in existing:
+                index.write(f"{digest} baseline\n")
+            else:
+                raw = part.archive.read_unit(digest)
+                index.write(f"{digest} {body.tell()} {len(raw)}\n")
+                body.write(raw)
+    return linker._write_units(target, directory, old.archive, roots, old.manifest)
+
+
+def _entry_records(raw):
+    return {"component_contracts/" + digest + ".json" for _, digest in json.loads(raw).get("references", ())}
+
+
 def _write_archive(old, part, mapping, deps, current_deps, out):
     index = old.index
     new_symbols = set(mapping.values())
@@ -154,8 +220,11 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
     new_units.update(unit for s in new_symbols for unit in current_deps["imports"][s])
     live = set(roots.values()) | new_units
     live.update(unit for s, units in deps["imports"].items() if s not in mapping for unit in units)
-    if (old_units | new_units) & old.archive.packed_units.keys():
-        raise ValueError("Changing a packed numerical family requires a full link")
+    previous_records = set()
+    for symbol in mapping:
+        name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
+        previous_records.update(_entry_records(old.entry_document(name)))
+    required_records = set()
 
     logical, written = {}, set()
     with zipfile.ZipFile(out, "w") as target:
@@ -170,37 +239,41 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
 
         def read_entry_document(name):
             symbol = unquote(name[len(ENTRY_PREFIX):-5])
-            return (part if symbol in new_symbols else old).entry_document(name)
+            raw = (part if symbol in new_symbols else old).entry_document(name)
+            required_records.update(_entry_records(raw))
+            return raw
 
         ordered = [ENTRY_PREFIX + quote(s, safe="-_.") + ".json" for s in linker._ordered_entries(old.manifest)]
         for name, raw in pack_entry_blocks(ordered, read_entry_document, level=linker._COMPRESSION_LEVEL):
             write(name, raw)
-        for name in sorted(index["members"]):
+        names = (index["members"].keys() - (previous_records - required_records)) | required_records
+        for name in sorted(names):
             if not name.startswith(("component_entry_blocks/", ENTRY_PREFIX)):
-                write(name, _native_metadata(name, old, part, mapping))
-        for group in index.get("unit_blocks", ()):
-            if not old.archive.copy_to(target, "unit_blocks/" + group[0][0] + ".bin"):
-                raise ValueError("Missing previous unit block")
-        singles = {n[len("code_units/"):-3] for n in old.archive.spans if n.startswith("code_units/")}
-        for digest in sorted((singles - (old_units - live)) | new_units):
-            name = "code_units/" + digest + ".bc"
-            if not old.archive.copy_to(target, name) and not part.archive.copy_to(target, name):
-                linker._write_member(target, name, part.archive.read_unit(digest))
-        linker._write_member(target, "unified_llvm.json", encoded(dict(index, entries=roots, members=logical)))
+                write(name, _native_metadata(name, old, part, mapping) if name in index["members"] else part.read(name))
+        with tempfile.TemporaryDirectory(dir=out.parent) as directory:
+            blocks = _write_units(target, old, part, roots, new_units, old_units - live, Path(directory))
+        result = dict(version=3 if blocks else 2, entries=roots, members=logical)
+        if blocks:
+            result["unit_blocks"] = blocks
+        linker._write_member(target, "unified_llvm.json", encoded(result))
 
 
 def relink(old, part, definitions, deps, current_deps, helpers, out):
-    mapping = replacement_symbols(old, part, definitions)
+    mapping, families = replacement_symbols(old, part, definitions, current_deps, helpers)
     original = old.manifest["entries"]
     old.manifest["entries"] = {mapping.get(s, s): part.manifest["entries"][mapping[s]] if s in mapping else row
                                for s, row in original.items()}
+    old.manifest["entry_families"] = {
+        families.get(s, s): part.manifest["entry_families"][families[s]] if s in families else row
+        for s, row in old.manifest["entry_families"].items()}
     changed_modules = {h.rpartition(".")[0] for h in helpers}
     for module in changed_modules:
         old.manifest["sources"][module] = part.manifest["sources"][module]
         discovery = old.manifest["dependencies"]["missing_modules"]
         if module in discovery:
             discovery[module] = part.manifest["dependencies"]["missing_modules"][module]
-    projections = changed_modules | {d.rpartition(".")[0] for d in definitions.values()}
+    projections = changed_modules | {source_module(old.manifest, d)
+                                     for s in definitions for d in original[s]["definitions"]}
     host_paths = {"host/" + m.replace(".", "/") + suffix for m in projections for suffix in (".py", "/__init__.py")}
     for name in old.manifest["files"]:
         src = old.path / name

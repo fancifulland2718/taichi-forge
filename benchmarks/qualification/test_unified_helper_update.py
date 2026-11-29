@@ -9,6 +9,32 @@ import textwrap
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
+def test_owner_variants_follow_public_selections():
+    from types import SimpleNamespace
+    import pytest
+    from benchmarks.qualification._helper_relink import _family_symbol, replacement_symbols
+
+    names = ["engine.Base.step", "engine.Child.step"]
+    def view(pairs):
+        entries = {symbol: dict(symbol=symbol, definition=names[0], definitions=names, captures=["field"])
+                   for _, symbol in pairs}
+        variants = [dict(selection={"active": choice}, symbol=symbol) for choice, symbol in pairs]
+        families = {_family_symbol(name, variants): dict(variants=variants) for name in names}
+        return SimpleNamespace(manifest=dict(entries=entries, entry_families=families))
+
+    before = view([(True, "a"), (False, "b")])
+    after = view([(True, "d"), (False, "c")])
+    # Dictionary insertion order and symbol sort order are both immaterial.
+    after.manifest["entries"] = dict(reversed(after.manifest["entries"].items()))
+    users = {"users": {"engine.helper": ["c", "d"]}}
+    mapping, families = replacement_symbols(before, after, {"a", "b"}, users, ["engine.helper"])
+    assert mapping == {"a": "d", "b": "c"}
+    assert set(families.values()) == after.manifest["entry_families"].keys()
+    after.manifest["entries"]["d"]["captures"] = ["other_field"]
+    with pytest.raises(ValueError, match="Changed entry binding"):
+        replacement_symbols(before, after, {"a", "b"}, users, ["engine.helper"])
+
+
 def test_shared_helper_update_matches_independent_export(tmp_path):
     before = tmp_path / "before"
     before.mkdir()
