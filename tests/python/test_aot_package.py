@@ -6794,12 +6794,18 @@ def test_package_constructor_inputs_share_source_allocation_without_combination_
     # package version above the minimum for constructor owner inputs.
     assert manifest["version"] >= 22
     assert sys.modules["definition_fixture.model"].constructors == 1
-    assert len(manifest["entries"]) == 4
+    definitions = [entry["definition"] for entry in manifest["entries"].values()]
+    assert sorted(definitions) == [
+        "definition_fixture.model.Reader.step",
+        "definition_fixture.model.Storage.clear",
+        "definition_fixture.unimported.available_without_a_test",
+    ]
     assert len(manifest["field_groups"]) == 1
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        assert len([n for n in archive.namelist() if n.removesuffix(".b4").endswith((".ll", ".bc", ".spv"))]) == 4
-    family = next(iter(manifest["entry_families"].values()))
-    assert list(family["paths"].values()) == [["source", "first"]]
+        assert len([n for n in archive.namelist() if n.removesuffix(".b4").endswith((".ll", ".bc", ".spv"))]) == 3
+    reader = next(entry for entry in manifest["entries"].values() if entry["definition"].endswith("Reader.step"))
+    flag, = [capture for capture in reader["captures"] if capture.get("path") == ["source", "first"]]
+    assert tuple(map(tuple, flag["prepare_static"])) == (("bool", False), ("bool", True))
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         a, b = code.host.Model(7, True), code.host.Model(19, False)
         assert a.storage.reader.source is a.reader.source is a.storage
@@ -6819,7 +6825,7 @@ def test_package_constructor_inputs_share_source_allocation_without_combination_
         inner.source = a.storage
         with load_package(runtime, tmp_path / "sdk") as foreign:
             source = foreign.host.Model(7, True).storage
-            with pytest.raises(ValueError, match="child owner"):
+            with pytest.raises(ValueError, match="declared source type or identity"):
                 type(inner)(source)
         a.storage.tree.destroy()
         with pytest.raises((ValueError, RuntimeError)):
