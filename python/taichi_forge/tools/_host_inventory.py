@@ -142,8 +142,66 @@ def _lazy_facade_body(tree):
     return {node for statement in getter.body for node in ast.walk(statement)} if getter else set()
 
 
+def _import_requests(tree, name, package, *, initializer, runtime_only):
+    """Syntax only. A from-import can acquire a local child on a later build."""
+    deferred = _lazy_facade_body(tree) if initializer else ()
+    nodes = tuple(_runtime_import_nodes(tree) if runtime_only else ast.walk(tree))
+    dynamic_names, importlib_names = {"__import__"}, set()
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            dynamic_names.update(a.asname or a.name for a in node.names if a.name == "import_module")
+        if isinstance(node, ast.Import):
+            importlib_names.update(a.asname or "importlib" for a in node.names
+                                   if a.name == "importlib" or (a.name.startswith("importlib.") and not a.asname))
+
+    requests = []
+    for node in nodes:
+        if not isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)):
+            continue
+        lazy, line = node in deferred, node.lineno
+        if isinstance(node, ast.Import):
+            for entry in node.names:
+                requests.append(("import", entry.name, line, lazy))
+                if not entry.asname:
+                    parent = entry.name.rpartition(".")[0]
+                    while parent:
+                        requests.append(("import_parent", parent, line, lazy))
+                        parent = parent.rpartition(".")[0]
+        elif isinstance(node, ast.ImportFrom):
+            base = (importlib.util.resolve_name("." * node.level + (node.module or ""), package)
+                    if node.level else node.module)
+            if base and base != "__future__":
+                requests.append(("from", base, line, lazy))
+                for entry in node.names:
+                    if entry.name == "*":
+                        requests.append(("wildcard", base, line, lazy))
+                    else:
+                        requests.append(("from_member", base + "." + entry.name, line, lazy))
+        else:
+            called = node.func
+            if not (isinstance(called, ast.Name) and called.id in dynamic_names or
+                    isinstance(called, ast.Attribute) and called.attr == "import_module"
+                    and isinstance(called.value, ast.Name) and called.value.id in importlib_names):
+                continue
+            requests.append(("dynamic", None, line, lazy))
+            if not (node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+                continue
+            target = node.args[0].value
+            if target.startswith("."):
+                anchor = (node.args[1] if len(node.args) > 1 else
+                          next((k.value for k in node.keywords if k.arg == "package"), None))
+                if isinstance(anchor, ast.Name) and anchor.id in ("__name__", "__package__"):
+                    target = importlib.util.resolve_name(target, name if anchor.id == "__name__" else package)
+                elif isinstance(anchor, ast.Constant) and isinstance(anchor.value, str):
+                    target = importlib.util.resolve_name(target, anchor.value)
+                else:
+                    continue
+            requests.append(("literal_dynamic", target, line, lazy))
+    return requests
+
+
 def audit_source_imports(available, *, roots=(), selected=None, aliases=None, include_type_checking=True,
-                         source_snapshots=None):
+                         source_snapshots=None, import_index=None):
     """Shared static dependency walk for audits and definition package exports."""
     selected, aliases = selected or {}, aliases or {}
     local_roots = {name.split(".")[0] for name in available} | {name.split(".")[0] for name in aliases}
@@ -192,8 +250,9 @@ def audit_source_imports(available, *, roots=(), selected=None, aliases=None, in
         seen.add(name)
         item = available[name]
         data = Path(item["source"]).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
         if name not in selected:
-            missing[name] = dict(path=item["relative"], sha256=hashlib.sha256(data).hexdigest())
+            missing[name] = dict(path=item["relative"], sha256=digest)
         parent = name.rpartition(".")[0]
         while parent:
             if parent in available and available[parent]["package"]:
@@ -208,83 +267,31 @@ def audit_source_imports(available, *, roots=(), selected=None, aliases=None, in
             encoding, _ = detect_encoding(BytesIO(data).readline)
             text = data.decode("utf8").replace("\r\n", "\n").replace("\r", "\n")
             source_snapshots[name] = text, tree if codecs.lookup(encoding).name in ("utf-8", "utf-8-sig") else None
-        # Loading p.child initializes p, but does not call p.__getattr__.
-        # A later explicit import of p must include those exports, even if
-        # p was first visited only as a parent. Keep eager imports and the
-        # broad advisory inventory intact.
-        deferred = set()
-        if not include_type_checking and kind == "package_initializer" and item["package"]:
-            deferred = _lazy_facade_body(tree)
-            if deferred:
-                lazy_facades[name] = []
-        # A local module named typing is not the stdlib contract. Advisory
-        # audits retain their original broad walk unless explicitly requested.
-        nodes = tuple(ast.walk(tree)) if include_type_checking or 'typing' in local_roots else tuple(_runtime_import_nodes(tree))
-        dynamic_names, importlib_names = {"__import__"}, set()
-        for node in nodes:
-            if isinstance(node, ast.ImportFrom) and node.module == "importlib":
-                dynamic_names.update(a.asname or a.name for a in node.names if a.name == "import_module")
-            if isinstance(node, ast.Import):
-                importlib_names.update(
-                    a.asname or "importlib"
-                    for a in node.names
-                    if a.name == "importlib" or (a.name.startswith("importlib.") and a.asname is None)
-                )
-        for node in nodes:
-            queue = lazy_facades[name] if node in deferred else pending
-            if isinstance(node, ast.Import):
-                for entry in node.names:
-                    queue.append((entry.name, name, node.lineno, "import"))
-                    if not include_type_checking and not entry.asname and "." in entry.name:
-                        # This spelling binds the package itself to a name.
-                        parent = entry.name.rpartition(".")[0]
-                        while parent:
-                            if parent in available:
-                                queue.append((parent, name, node.lineno, "import"))
-                            parent = parent.rpartition(".")[0]
-            elif isinstance(node, ast.ImportFrom):
-                base = (
-                    importlib.util.resolve_name("." * node.level + (node.module or ""), package)
-                    if node.level
-                    else node.module
-                )
-                if not base or base == "__future__":
+        runtime_only = not include_type_checking and 'typing' not in local_roots
+
+        def scan():
+            return _import_requests(tree, name, package, initializer=item["package"], runtime_only=runtime_only)
+
+        requests = (scan() if import_index is None else
+                    import_index.query("imports/" + name, f"{digest}/{item['package']}/{runtime_only}", scan))
+        for operation, target, line, lazy in requests:
+            if operation == "wildcard":
+                wildcard.append(dict(module=name, line=line, imported=target))
+                continue
+            if operation == "dynamic":
+                dynamic.append(dict(module=name, line=line))
+                continue
+            if operation == "from_member" and resolve(target)[0] not in available:
+                continue
+            if operation == "import_parent":
+                if include_type_checking or target not in available:
                     continue
-                queue.append((base, name, node.lineno, "from"))
-                for entry in node.names:
-                    if entry.name == "*":
-                        wildcard.append(dict(module=name, line=node.lineno, imported=base))
-                    else:
-                        child = base + "." + entry.name
-                        if resolve(child)[0] in available:
-                            queue.append((child, name, node.lineno, "from_member"))
-            elif isinstance(node, ast.Call):
-                called = node.func
-                if (isinstance(called, ast.Name) and called.id in dynamic_names) or (
-                    isinstance(called, ast.Attribute)
-                    and called.attr == "import_module"
-                    and isinstance(called.value, ast.Name)
-                    and called.value.id in importlib_names
-                ):
-                    dynamic.append(dict(module=name, line=node.lineno))
-                    # Literal import_module targets are still source facts;
-                    # unknown expressions remain explicitly unresolved below.
-                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                        target = node.args[0].value
-                        if target.startswith("."):
-                            anchor = (
-                                node.args[1]
-                                if len(node.args) > 1
-                                else next((k.value for k in node.keywords if k.arg == "package"), None)
-                            )
-                            if isinstance(anchor, ast.Name) and anchor.id in ("__name__", "__package__"):
-                                parent = name if anchor.id == "__name__" else package
-                                target = importlib.util.resolve_name(target, parent)
-                            elif isinstance(anchor, ast.Constant) and isinstance(anchor.value, str):
-                                target = importlib.util.resolve_name(target, anchor.value)
-                            else:
-                                continue
-                        queue.append((target, name, node.lineno, "literal_dynamic"))
+                operation = "import"
+            if lazy and not include_type_checking and kind == "package_initializer":
+                queue = lazy_facades.setdefault(name, [])
+            else:
+                queue = pending
+            queue.append((target, name, line, operation))
     return dict(
         version=1,
         coverage=("Static syntax only; optional branches may over-report and dynamic imports may be missed."

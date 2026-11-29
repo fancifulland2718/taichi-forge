@@ -6,7 +6,7 @@ not arbitrary Python execution, model preparation or numerical evaluation.
 
 import ast
 import copy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
@@ -16,18 +16,27 @@ from types import ModuleType
 
 
 _factory_sources = ContextVar("forge_aot_factory_sources", default=None)
+_scope_queries = ContextVar("forge_aot_scope_queries", default=None)
 
 
 @contextmanager
-def reuse_factory_sources():
+def reuse_factory_sources(directory=None):
     """Share read-only syntax during a single package declaration pass."""
     sources = {}
-    token = _factory_sources.set(sources)
-    try:
-        yield
-    finally:
-        _factory_sources.reset(token)
-        sources.clear()
+    store = nullcontext()
+    if directory is not None:
+        from ._package_preflight_cache import PreflightIndex
+
+        store = PreflightIndex(directory, __file__)
+    with store as index:
+        token = _factory_sources.set(sources)
+        queries = _scope_queries.set(({}, index))
+        try:
+            yield
+        finally:
+            _scope_queries.reset(queries)
+            _factory_sources.reset(token)
+            sources.clear()
 
 
 def factory_source(function):
@@ -111,6 +120,55 @@ def _source_value(node, namespace):
     return None
 
 
+def _scope_references(definition):
+    """Global name paths that _source_value can resolve without invoking Python."""
+    references = {}
+    for node in ast.walk(definition):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+                and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "ResourceScope"):
+            return None  # Capability lookup must go through the factory proof.
+        path = []
+        while isinstance(node, ast.Attribute):
+            path.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            branch = references.setdefault(node.id, {})
+            for name in reversed(path):
+                branch = branch.setdefault(name, {})
+    return references
+
+
+def _mentions_scope(function, source, definition, scope_type):
+    session = _scope_queries.get()
+    if session is None:
+        references = _scope_references(definition)
+    else:
+        memo, index = session
+        if definition not in memo:
+            def analyze():
+                return _scope_references(definition)
+
+            memo[definition] = (analyze() if index is None else index.query(
+                f"scope/{function.__module__}/{function.__qualname__}",
+                hashlib.sha256(source.encode()).hexdigest(), analyze))
+        references = memo[definition]
+    if references is None:
+        return True
+    # A source-identical alias can be rebound between exports. Resolve just
+    # the indexed paths, using the same module-only lookup as _source_value.
+    pending = [(function.__globals__, references)]
+    while pending:
+        namespace, branch = pending.pop()
+        for name, children in branch.items():
+            value = namespace.get(name)
+            if value is scope_type:
+                return True
+            if children and isinstance(value, ModuleType):
+                pending.append((vars(value), children))
+    return False
+
+
 def prove_factory(function, call, scopes=frozenset(), *, allow_void=False, absent_parameter=None):
     """Prove a scope constructor or dimension-method forwarding call."""
     from taichi_forge.lang._resource_declaration import ResourceScope
@@ -131,19 +189,7 @@ def prove_factory(function, call, scopes=frozenset(), *, allow_void=False, absen
     forwards_scope = any(
         isinstance(n, ast.Name) and n.id in scopes for n in (*call.args, *(k.value for k in call.keywords))
     )
-    if (
-        not forwards_scope
-        and not any(_source_value(n, function.__globals__) is ResourceScope for n in ast.walk(definition))
-        and not any(
-            isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Name)
-            and n.func.id == "getattr"
-            and len(n.args) >= 2
-            and isinstance(n.args[1], ast.Constant)
-            and n.args[1].value == "ResourceScope"
-            for n in ast.walk(definition)
-        )
-    ):
+    if not forwards_scope and not _mentions_scope(function, source, definition, ResourceScope):
         return None
     environment = {}
     signature = inspect.signature(function, follow_wrapped=False)

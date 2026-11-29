@@ -214,7 +214,7 @@ def _normalize(function, original, module, kind, receiver, fail, namespace, *, p
     return owner, normalized, facts
 
 
-def declaration_dependencies(sources, imported, fail, candidates):
+def declaration_dependencies(sources, imported, fail, candidates, projections):
     """Read declared domains before interpreting a caller's resource guards.
 
     Only source-proven owner receivers supply these facts. They are temporary
@@ -275,8 +275,11 @@ def declaration_dependencies(sources, imported, fail, candidates):
         if len(parameters) != 1:
             fail(module, original, "Preparation owner parameter changes between source calls")
         namespace = source_function_namespace(function, original, imported)
-        _, normalized, _ = _normalize(function, original, module, kind, next(iter(parameters)), fail, namespace,
-                                      portable=getattr(tree, "_package_portable", False))
+        receiver = next(iter(parameters))
+        projection = _normalize(function, original, module, kind, receiver, fail, namespace,
+                                portable=getattr(tree, "_package_portable", False))
+        projections[function, receiver] = projection
+        _, normalized, _ = projection
         for _, target in domains:
             cls = owners[target]
             if not ordinary_owner_lookup(cls):
@@ -302,7 +305,7 @@ def declaration_dependencies(sources, imported, fail, candidates):
     return result
 
 
-def resolve(sources, imported, owner_schema, fail, host_contexts, candidates):
+def resolve(sources, imported, owner_schema, fail, host_contexts, candidates, projections):
     if not candidates:
         return
     receivers = {function: set() for function in candidates}
@@ -323,8 +326,13 @@ def resolve(sources, imported, owner_schema, fail, host_contexts, candidates):
             fail(module, original, "Preparation owner parameter changes between source calls")
         receiver = next(iter(parameters))
         namespace = source_function_namespace(function, original, imported)
-        owner, normalized, facts = _normalize(function, original, module, kind, receiver, fail, namespace,
-                                              portable=getattr(tree, "_package_portable", False))
+        # The domain pass used a private copy for each owner. Only the
+        # receiver rewrite is reusable; guards and schemas now see new facts.
+        projection = projections.pop((function, receiver), None)
+        if projection is None:
+            projection = _normalize(function, original, module, kind, receiver, fail, namespace,
+                                    portable=getattr(tree, "_package_portable", False))
+        owner, normalized, facts = projection
         identity = owner.name
         local = None
         for _, target in sorted(domains):

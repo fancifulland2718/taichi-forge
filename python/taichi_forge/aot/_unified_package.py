@@ -154,7 +154,7 @@ def _worker(request):
         roots.append(module)
     source_root = request["source_root"]
     with _preflight_gc():
-        inputs = _package_source_inputs(roots, ti.cpu, source_root)
+        inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         files, _, discovery, _, modules, _, packages, syntax = inputs
         assets = shader_assets(files, modules, syntax)
         cache = previous = None
@@ -162,7 +162,8 @@ def _worker(request):
             cache = PackageBuildCache(Path(cache_dir) / "portable" / "declarations", files, modules,
                                       packages, (), "unified-bc-library", discovery=discovery, assets=assets)
             previous = _restore_leaf_cache(Path(cache_dir) / "unified", directory.parent, cache)
-        declarations = _preflight_package(roots, inputs=inputs, build_cache=cache, portable=True)
+        declarations = _preflight_package(roots, inputs=inputs, build_cache=cache, portable=True,
+                                          preflight_cache=cache_dir)
         del inputs, files, modules
     preflight = time.perf_counter()
     with PackageCompilation(portable=True) as compilation, ExitStack() as files:

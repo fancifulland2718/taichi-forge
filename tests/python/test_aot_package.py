@@ -15520,6 +15520,12 @@ class Model:
         patch.setattr(ti.aot.Module, "__init__", no_builder)
         report = ti.aot.check_package(package, arch="cpu", source_root=tmp_path)
     assert set(tmp_path.rglob("*")) == before
+    cache = tmp_path / "build-cache"
+    with monkeypatch.context() as patch:
+        patch.setattr(ti.aot.Module, "__init__", no_builder)
+        for _ in range(2):
+            assert ti.aot.check_package(package, arch="cpu", source_root=tmp_path, build_cache=cache) == report
+    assert (cache / "preflight.sqlite3").is_file()
     assert ti.lang.impl.get_runtime().get_num_compiled_functions() == compiled
     assert report["declaration_check"] == "passed"
     assert report["compilation"] == report["consumption"] == "not_run"
@@ -28258,6 +28264,27 @@ def test_factory_source_is_reused_only_within_one_declaration_pass(monkeypatch):
         assert changed.body[0].body[0].value.value == 2
     with reuse_factory_sources():
         assert factory_source(first)[1] is not changed
+
+
+def test_preflight_factory_query_reuses_paths_and_resolves_current_bindings(tmp_path, monkeypatch):
+    from types import ModuleType
+    from taichi_forge.aot import _package_factories as factories
+
+    def helper(owner):
+        return ti.experimental.ResourceScope(owner)
+
+    frontend = ti
+    namespace = ModuleType("without_scope")
+    monkeypatch.setitem(helper.__globals__, "ti", namespace)
+    call = ast.parse("helper(self)", mode="eval").body
+    with factories.reuse_factory_sources(tmp_path):
+        assert factories.prove_factory(helper, call) is None
+    monkeypatch.setattr(factories, "_scope_references", lambda *_: pytest.fail("unchanged helper rescanned"))
+    monkeypatch.setitem(helper.__globals__, "ti", frontend)
+    with factories.reuse_factory_sources(tmp_path):
+        assert factories.prove_factory(helper, call)._package_role == "experimental.ResourceScope"
+        monkeypatch.setitem(helper.__globals__, "ti", namespace)
+        assert factories.prove_factory(helper, call) is None
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

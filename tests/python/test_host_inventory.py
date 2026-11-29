@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import runpy
+import sqlite3
 
 import pytest
 
@@ -55,6 +56,45 @@ def test_lazy_package_exports_follow_the_imported_interface(tmp_path, audit, ent
     visited = audit["audit_source_imports"](available, roots=["app"], include_type_checking=False)["visited"]
     assert {"family", "family.eager"} <= set(visited)
     assert ("family.solver" in visited) == expects_solver
+
+
+def test_cached_imports_resolve_against_current_inventory(tmp_path, audit, monkeypatch):
+    rules = Path(audit["__file__"])
+    index_type = runpy.run_path(str(rules.parents[1] / "aot/_package_preflight_cache.py"))["PreflightIndex"]
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    fixture_spec(tmp_path, {"app.py": "from family import child", "family/__init__.py": ""}, {"app": "app.py"})
+    scan = audit["audit_source_imports"]
+    original = scan.__globals__["_import_requests"]
+    scanned = []
+
+    def track(tree, name, *args, **kwargs):
+        scanned.append(name)
+        return original(tree, name, *args, **kwargs)
+
+    monkeypatch.setitem(scan.__globals__, "_import_requests", track)
+
+    def check(expected):
+        available = audit["source_inventory"](src)
+        reference = scan(available, roots=["app"], include_type_checking=False)
+        scanned.clear()
+        with index_type(cache, rules) as index:
+            result = scan(available, roots=["app"], include_type_checking=False, import_index=index)
+        assert result == reference
+        assert set(scanned) == set(expected)
+        return result
+
+    check(["app", "family"])
+    check([])
+    child = src / "family/child.py"
+    child.write_text("x=1")
+    assert "family.child" in check(["family.child"])["visited"]
+    child.write_text("x=2")
+    check(["family.child"])
+    child.unlink()
+    assert "family.child" not in check([])["visited"]
+    with sqlite3.connect(cache / "preflight.sqlite3") as database:
+        database.execute("UPDATE queries SET facts=? WHERE unit='imports/app'", (b"[]",))
+    check(["app"])
 
 
 def test_audit_follows_lazy_imports_through_selected_modules_without_execution(tmp_path, audit):

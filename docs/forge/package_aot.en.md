@@ -147,6 +147,12 @@ This inspection is never called automatically by ordinary export or consumption.
 Export performs its own necessary declaration resolution; a separate inspection
 before every export would repeat that work.
 
+Pass the same `build_cache="path/to/build-cache"` to checks and exports to
+reuse import scans and resource factory name lookups. Forge stores the name
+paths in `preflight.sqlite3` in the build directory and resolves them against
+the current modules and bindings on each run. The consumer needs only the
+exported package.
+
 Declaration discovery deduplicates functions with their complete input-source
 contexts before analyzing their bodies, including repeated Graph calls. Every
 preparation call site still receives its coverage check, and different owner or

@@ -1770,7 +1770,7 @@ def _host_projection(
         namespace = builder = host_contexts = construction_schema = entries = deferred_entries = None
 
 
-def _package_source_inputs(package, arch, source_root):
+def _package_source_inputs(package, arch, source_root, *, build_cache=None):
     import taichi_forge as ti
 
     packages = package_roots(package, source_root)
@@ -1789,7 +1789,8 @@ def _package_source_inputs(package, arch, source_root):
             )
 
     snapshots = {}
-    paths, namespaces, dependency_report = collect_sources(packages, source_root, source_snapshots=snapshots)
+    paths, namespaces, dependency_report = collect_sources(packages, source_root, source_snapshots=snapshots,
+                                                          build_cache=build_cache)
     program = ti.lang.impl.get_runtime().prog
     if program is None:
         raise PackageExportError("Initialize the Runtime or select an export backend")
@@ -1812,13 +1813,19 @@ def _package_source_inputs(package, arch, source_root):
     return source_files, namespaces, dependency_report, application_modules, imported_modules, target_arch, packages, syntax
 
 
-@reuse_factory_sources()
-@reuse_declaration_syntax()
-def _preflight_package(package, *, arch=None, source_root=None, inputs=None, build_cache=None, portable=False):
+def _preflight_package(package, *, arch=None, source_root=None, inputs=None, build_cache=None, portable=False,
+                       preflight_cache=None):
+    if preflight_cache is None and build_cache is not None:
+        preflight_cache = build_cache.directory
+    if inputs is None:
+        inputs = _package_source_inputs(package, arch, source_root, build_cache=preflight_cache)
+    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax():
+        return _resolve_declarations(inputs, build_cache, portable)
+
+
+def _resolve_declarations(inputs, build_cache, portable):
     """Resolve declarations once the current sources and imported bindings are known."""
-    source_files, namespaces, dependency_report, application_modules, imported_modules, target_arch, packages, syntax = (
-        inputs if inputs is not None else _package_source_inputs(package, arch, source_root)
-    )
+    source_files, namespaces, dependency_report, application_modules, imported_modules, target_arch, packages, syntax = inputs
     sources, failures = [], []
     for name, path, relative, text in source_files:
         imported = imported_modules[name]
@@ -1854,7 +1861,9 @@ def _preflight_package(package, *, arch=None, source_root=None, inputs=None, bui
 
     try:
         candidates = preparation_candidates(sources, imported_modules)
-        preparation_dependencies = declaration_dependencies(sources, imported_modules, _fail, candidates)
+        preparation_projections = {}
+        preparation_dependencies = declaration_dependencies(sources, imported_modules, _fail, candidates,
+                                                          preparation_projections)
     except ValueError as error:
         raise PackageExportError(str(error)) from error
 
@@ -1893,6 +1902,7 @@ def _preflight_package(package, *, arch=None, source_root=None, inputs=None, bui
             _fail,
             host_contexts,
             candidates,
+            preparation_projections,
         )
     except ValueError as error:
         raise PackageExportError(str(error)) from error
@@ -1937,17 +1947,19 @@ def _preflight_package(package, *, arch=None, source_root=None, inputs=None, bui
     )
 
 
-def check_package(package, *, arch=None, source_root=None):
+def check_package(package, *, arch=None, source_root=None, build_cache=None):
     """Check package declarations without compiling kernels or writing artifacts.
 
     Accepts one module or multiple roots under a common ``source_root``.
-    Uses exactly the exporter's source discovery and declaration resolution.
+    Uses the exporter's source discovery and declaration resolution. With a
+    source root, an optional external build_cache reuses per-module import
+    scans. The cache also indexes resource factory references for live lookup.
     Normal imports and backend initialization still occur. Raises
     PackageExportError for unsupported declarations; successful inspection does
     not qualify device compilation, Host projection or numerical execution.
     """
     sources, namespaces, dependencies, _, _, _, inputs, factories, target, packages = _preflight_package(
-        package, arch=arch, source_root=source_root
+        package, arch=arch, source_root=source_root, preflight_cache=build_cache
     )
     modules = {}
     for name, path, relative, text, tree, kind, owners, definitions in sources:
@@ -2046,7 +2058,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
         from ._unified_package import export_library
 
         return export_library(package, output, arch, caps, source_root, build_cache)
-    inputs = _package_source_inputs(package, arch, source_root)
+    inputs = _package_source_inputs(package, arch, source_root, build_cache=build_cache)
     source_files, _, dependencies, _, imported_modules, target_arch, packages, syntax = inputs
     if artifact_format is None and target_arch.name == "x64":
         artifact_format = "bc-library"

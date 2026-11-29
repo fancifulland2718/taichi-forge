@@ -1,6 +1,7 @@
 """Source boundaries for the existing decorator-driven package compiler."""
 
 import ast
+from contextlib import nullcontext
 from pathlib import Path
 from pkgutil import get_data
 from types import ModuleType
@@ -56,7 +57,7 @@ def package_roots(package, source_root):
     return tuple(roots.values())
 
 
-def collect_sources(package, source_root, *, source_snapshots=None):
+def collect_sources(package, source_root, *, source_snapshots=None, build_cache=None):
     packages = package_roots(package, source_root)
     package = packages[0]
     source = Path(package.__file__).resolve()
@@ -89,8 +90,15 @@ def collect_sources(package, source_root, *, source_snapshots=None):
             if name == item.__name__ or (hasattr(item, "__path__") and name.startswith(item.__name__ + "."))
         }
     )
-    report = audit_source_imports(available, roots=roots, include_type_checking=False,
-                                  source_snapshots=source_snapshots)
+    index = nullcontext()
+    if build_cache is not None:
+        from taichi_forge.tools import _host_inventory
+        from ._package_preflight_cache import PreflightIndex
+
+        index = PreflightIndex(build_cache, _host_inventory.__file__)
+    with index as imports:
+        report = audit_source_imports(available, roots=roots, include_type_checking=False,
+                                      source_snapshots=source_snapshots, import_index=imports)
     if report["unresolved_local_imports"]:
         raise ValueError("Unresolved local source imports: " + repr(report["unresolved_local_imports"]))
     result = {name: (Path(available[name]["source"]), Path(available[name]["relative"])) for name in report["visited"]}
