@@ -17,6 +17,7 @@ from types import ModuleType
 from typing import Final, get_args, get_origin
 import warnings
 import zlib
+import zipfile
 
 from taichi_forge.lang._build_cache import BuildIdentity, file_digest, unchanged_file_digest, value_digest
 
@@ -329,6 +330,8 @@ class PackageBuildCache:
         self.entry_families = {}
         self.entry_family_hits = 0
         self.capture_syntax = {}
+        self.relinker = None
+        self.call_offsets = {}
         self.object_context = None
         self.native_context = None
         self.toolchain_files = {}
@@ -487,6 +490,7 @@ class PackageBuildCache:
 
     def remember_capture(self, scope, code, module, symbol):
         facts = vars(code).pop("_cache_facts", None)
+        observations = vars(code).pop("_helper_observations", ((), ()))
         if facts is None:
             return
         try:
@@ -496,6 +500,13 @@ class PackageBuildCache:
         native = module._aot_builder._build_object_key(symbol, code.kernel.compiled_kernels[code.key])
         if not native:
             return
+        if self.relinker is not None:
+            obj = json.loads(native)
+            leaves = self.relinker.observe(code, *observations, native=obj)
+            native = json.dumps(obj, separators=(",", ":"))
+            if leaves:
+                facts["typed_leaves"] = leaves
+                self.relinker.retain(obj, self.previous, self.call_offsets)
         if code.fixed_dependencies:
             # The emitter numbers trees in sorted source-ID order. Only group
             # names are portable across Programs and witness generations.
@@ -599,6 +610,10 @@ class PackageBuildCache:
             facts, contract = freeze_missing(context, self.capture_syntax,
                                             portable=self.build_settings["artifact_format"] == "unified-bc-library")
             facts["field_inputs"] = scope.field_inputs(context)
+            if self.relinker is not None:
+                leaves = self.relinker.observe(context, context.outlined_tensors, context.inline_functions)
+                if leaves:
+                    facts["typed_leaves"] = leaves
             facts = _map_layout_facts(facts, self._store_layout)
             payload = json.dumps((context.missing_resource, facts, contract), separators=(",", ":")).encode("utf8")
             compressed = zlib.compress(payload, 1)
@@ -631,9 +646,11 @@ class PackageBuildCache:
                     continue
                 facts = _map_layout_facts(facts, self._load_layout)
                 observed = thaw_missing(facts, kernel)
+                changes = self.relinker.changes(facts, observed) if self.relinker else None
                 if facts["field_inputs"] != scope.field_inputs(observed) or not matches(
                     observed, facts, contract, self.capture_syntax, component, owner, signature, resources, layouts,
                     portable=self.build_settings["artifact_format"] == "unified-bc-library",
+                    prior_syntax=changes[0] if changes else None,
                 ):
                     continue
                 # Recheck the actual reason independently of the variant hint.
@@ -646,6 +663,13 @@ class PackageBuildCache:
                     continue
             except (KeyError, AttributeError, OSError, ValueError, TypeError, zlib.error, TaichiCompilationError):
                 continue
+            if changes:
+                facts = _map_layout_facts(facts, self._store_layout)
+                payload = json.dumps((name, facts, contract), separators=(",", ":")).encode()
+                compressed = zlib.compress(payload, 1)
+                digest = _capture_digest(scope.key, "missing", compressed)
+                record = dict(object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
+                self.relinker.rejections += 1
             self.rejections.setdefault(scope.key, {})[digest] = record
             # A local holding the raised exception would keep its own traceback
             # and the producer owner alive while automatic GC is disabled.
@@ -740,10 +764,15 @@ class PackageBuildCache:
                     continue
                 allocation_updates = {} if compilation.portable else None
                 fixed_bindings = {} if code.fixed_groups else None
+                changes = self.relinker.changes(facts, code) if self.relinker else None
+                if changes and sealed:
+                    # The old family receipt names the previous physical symbol.
+                    # Use normal discovery to publish the updated binding and family.
+                    continue
                 if not matches(code, facts, entry["contract"], self.capture_syntax, component, owner,
                                signature, resources, layouts,
                                portable=compilation.portable, allocation_updates=allocation_updates,
-                               fixed_bindings=fixed_bindings):
+                               fixed_bindings=fixed_bindings, prior_syntax=changes[0] if changes else None):
                     continue
                 tree_ids = []
                 if fixed_bindings is not None:
@@ -767,7 +796,9 @@ class PackageBuildCache:
                     declarations = ChainMap(workspace_args, declarations)
                 if not sealed:
                     code._bind_arguments(declarations)
-                if allocation_updates:
+                if changes:
+                    entry["contract"]["functions"] = sorted((name, ref) for (_, name), ref in code.functions.items())
+                if allocation_updates or changes:
                     if sealed:
                         # This physical code can still be used, but its
                         # allocation projection must go through normal rebind.
@@ -779,16 +810,27 @@ class PackageBuildCache:
                     entry["contract"]["groups"] = code.groups
                     code._contract = entry["contract"]
                     code.semantic_key = entry["semantic_key"] = code.contract_key(entry["contract"])
+                    old_symbol = symbol
                     symbol = entry["entry"] = definition_symbol(code)
                     if symbol in module._exported_kernels:
                         continue
+                    if changes:
+                        obj = json.loads(native)
+                        if not self.relinker.relocate(obj, changes[1], self.previous, old_symbol, symbol):
+                            continue
+                        native = json.dumps(obj, separators=(",", ":"))
                     facts["maps"]["groups"] = list(code.groups.items())
                     record = self._capture_record(scope.key, symbol, native, entry, facts)
-            except (KeyError, AttributeError, OSError, ValueError, TypeError, zlib.error, TaichiCompilationError):
+            except (KeyError, IndexError, AttributeError, EOFError, OSError, ValueError, TypeError,
+                    zipfile.BadZipFile, zlib.error, TaichiCompilationError):
                 continue
             restore = module._aot_builder._restore_build_object
             if not (restore(symbol, native, tree_ids) if tree_ids else restore(symbol, native)):
                 continue
+            if self.relinker and facts.get("typed_leaves"):
+                self.relinker.retain(json.loads(native), self.previous, self.call_offsets)
+                if changes:
+                    self.relinker.restores += 1
             identity = kernel, key
             module._component_entries[symbol] = entry
             module._exported_kernels[symbol] = identity
@@ -953,4 +995,4 @@ class PackageBuildCache:
                     inputs=dict(self.identity.inputs) if self.identity else {}, toolchain_files=self.toolchain_files,
                     objects=self.objects, captures=self.captures, rejections=self.rejections, method_inputs=self.method_inputs,
                     module_syntax=self.syntax_records, layouts=self.layout_records, entry_projections=self.entry_projections,
-                    single_entries=self.single_entries, entry_families=self.entry_families)
+                    single_entries=self.single_entries, entry_families=self.entry_families, call_offsets=self.call_offsets)

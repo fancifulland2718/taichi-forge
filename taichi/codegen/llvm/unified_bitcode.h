@@ -1,8 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
-#include <string>
 #include <map>
+#include <string>
 #include <vector>
 
 #include "taichi/common/platform_macros.h"
@@ -12,6 +13,12 @@ class Kernel;
 class Callable;
 struct GraphKernelMetadata;
 namespace LLVM {
+
+// Producer-only observations. Offsets point into the LLVM symbol string table.
+struct UnifiedCallIndex {
+  std::map<std::string, std::string> functions;
+  std::map<std::string, std::map<std::string, std::uint64_t>> offsets;
+};
 
 std::string unified_root_identity(Kernel &kernel, bool simplify);
 
@@ -27,6 +34,18 @@ TI_DLL_EXPORT std::string emit_unified_bitcode(
     bool simplify,
     std::vector<std::string> *imports = nullptr,
     const std::function<bool(const std::string &)> &restore_unit = {});
+
+std::string emit_indexed_unified_bitcode(
+    Kernel &kernel,
+    GraphKernelMetadata &effects,
+    std::map<std::string, std::string> &helpers,
+    std::map<std::string, std::string> &identities,
+    const std::vector<int> &tree_ids,
+    const std::map<int, int> &node_ordinals,
+    bool simplify,
+    std::vector<std::string> *imports,
+    const std::function<bool(const std::string &)> &restore_unit,
+    UnifiedCallIndex *calls);
 
 }  // namespace LLVM
 }  // namespace taichi::lang

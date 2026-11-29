@@ -220,7 +220,7 @@ def _syntax(definition, memo, portable=False):
     return (digest, decisions), sorted(names.difference(locals_))
 
 
-def _source_facts(kernel, code, memo, component, owner, *, portable=False):
+def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior_syntax=None):
     root = kernel.func.__module__, kernel.func.__qualname__
     factory_entry = getattr(kernel, "_package_factory_entry", False)
     refs = {root}
@@ -262,7 +262,13 @@ def _source_facts(kernel, code, memo, component, owner, *, portable=False):
                        getattr(wrapper, "opt_level", None), getattr(wrapper, "is_real_function", None),
                        getattr(wrapper, "pyfunc", None), _static_value(fn.__defaults__),
                        [(k, _static_value(v)) for k, v in (fn.__kwdefaults__ or {}).items()]))
-    return value_digest(result)
+    current = value_digest(result)
+    if prior_syntax is None:
+        return current
+    # Compare all other source inputs, including this helper's global
+    # bindings, annotations, defaults and decorator options, as usual.
+    previous = [(m, q, prior_syntax.get((m, q), syntax), *rest) for m, q, syntax, *rest in result]
+    return current, value_digest(previous)
 
 
 # These maps contain strings, numbers and tuple-valued capture facts. Preserve
@@ -397,7 +403,7 @@ def matches_variant(variant, signature, resources, layouts):
 
 
 def matches(code, facts, contract, memo, component, owner, signature, resources, layouts, *, portable=False,
-            allocation_updates=None, fixed_bindings=None):
+            allocation_updates=None, fixed_bindings=None, prior_syntax=None):
     from ._component import _Capture, _extent_invariant_compact_member, _used_template_signature
 
     if (code.call_signature != _used_template_signature(signature, code.static_templates)
@@ -407,8 +413,15 @@ def matches(code, facts, contract, memo, component, owner, signature, resources,
             or _Capture.dependency_mismatch(code, component, owner, layouts=layouts,
                                             allocation_updates=allocation_updates, fixed_bindings=fixed_bindings) is not None):
         return False
-    if facts["sources"] != _source_facts(code.kernel, code, memo, component, owner, portable=portable):
-        return False
+    sources = _source_facts(code.kernel, code, memo, component, owner, portable=portable, prior_syntax=prior_syntax)
+    if prior_syntax is None:
+        if facts["sources"] != sources:
+            return False
+    else:
+        current, previous = sources
+        if facts["sources"] != previous:
+            return False
+        facts["sources"] = current
     if contract["declaration_sources"] != {
         name: component._sources[name] for name in code.used if name in component._sources
     }:

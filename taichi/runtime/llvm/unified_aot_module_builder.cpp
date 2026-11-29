@@ -115,7 +115,12 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
       object.values = print(serialize(aot::make_value_parameter_artifact({*it})));
     if (auto it = argument_origins_.find(name); it != argument_origins_.end())
       object.origins = print(serialize(aot::make_argument_origin_artifact({*it})));
-    return print(serialize(object));
+    auto encoded = serialize(object);
+    if (last_capture_ == name && !last_calls_.functions.empty()) {
+      encoded.obj.inner.emplace("producer_functions", serialize(last_calls_.functions));
+      encoded.obj.inner.emplace("producer_offsets", serialize(last_calls_.offsets));
+    }
+    return print(encoded);
   }
   bool restore_object(const std::string &name, const std::string &record,
                       const std::vector<int> &trees) {
@@ -126,7 +131,10 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     aot::NamedValueParameters values;
     aot::NamedArgumentOrigins origins;
     try {
-      deserialize(parse_complete(record), object, true);
+      auto encoded = parse_complete(record);
+      encoded.obj.inner.erase("producer_functions");
+      encoded.obj.inner.erase("producer_offsets");
+      deserialize(encoded, object, true);
       if (object.tree_layouts.size() != trees.size())
         return false;
       std::set<int> slots;
@@ -165,8 +173,17 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
       if (baseline_members_.count("code_units/" + digest + ".bc"))
         return true;
       std::string bytes;
-      if (!read_baseline_unit(digest, bytes))
-        return false;
+      if (!read_baseline_unit(digest, bytes)) {
+        if (directory_.empty() || digest.size() != 64 ||
+            digest.find_first_not_of("0123456789abcdef") != std::string::npos)
+          return false;
+        auto path = directory_ / "relinked" / digest;
+        if (!std::filesystem::is_regular_file(path))
+          return false;
+        bytes = read_aot_artifact(path.string());
+        if (aot_artifact_sha256(bytes) != digest)
+          return false;
+      }
       missing.emplace(digest, std::move(bytes));
       return true;
     };
@@ -277,6 +294,8 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     TI_IO_DEF(unit, signature, values, origins, imports, effects, tree_layouts);
   };
   std::map<std::string, std::vector<std::string>> imports_;
+  std::string last_capture_;
+  UnifiedCallIndex last_calls_;
   bool cache_captures_{false};
   struct Root {
     std::string unit;
@@ -352,6 +371,8 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
   }
 
   void add_per_backend(const std::string &name, Kernel *kernel) override {
+    last_calls_ = {};
+    last_capture_ = name;
     TI_ERROR_IF(kernel->get_offload_execution_plan(),
                 "Unified LLVM launch policy is not lowered for {}", name);
     // Keep logical parameter types. prepare supplies the concrete layout of
@@ -424,9 +445,10 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     }
     ++emissions_;
     Root root;
-    auto bytes = emit_unified_bitcode(*kernel, root.effects, units_, helpers_,
+    auto bytes = emit_indexed_unified_bitcode(*kernel, root.effects, units_, helpers_,
                                       trees, node_ordinals_, simplify, cache_captures_ ? &root.imports : nullptr,
-                                      [this](const std::string &digest) { return available(digest); });
+                                      [this](const std::string &digest) { return available(digest); },
+                                      cache_captures_ ? &last_calls_ : nullptr);
     root.unit = aot_artifact_sha256(bytes);
     if (!root.imports.empty())
       imports_.try_emplace(root.unit, root.imports);

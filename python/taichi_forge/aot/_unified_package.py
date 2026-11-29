@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 import os
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy
 from functools import cached_property
 from pathlib import Path
@@ -165,7 +165,10 @@ def _worker(request):
         declarations = _preflight_package(roots, inputs=inputs, build_cache=cache, portable=True)
         del inputs, files, modules
     preflight = time.perf_counter()
-    with PackageCompilation(portable=True) as compilation:
+    with PackageCompilation(portable=True) as compilation, ExitStack() as files:
+        if cache is not None and cache.object_context is not None:
+            from ._package_helper_relink import HelperRelinker
+            cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files)
         projection = _Projection(directory, Path(request["staging"]),
                                  cache_links=cache is not None and cache.object_context is not None,
                                  previous=previous)
@@ -181,6 +184,8 @@ def _worker(request):
             counts["single_entry_records"] = len(cache.single_entries)
             counts["entry_family_reuses"] = cache.entry_family_hits
             counts["entry_family_records"] = len(cache.entry_families)
+            counts["helper_caller_relinks"] = cache.relinker.restores
+            counts["helper_rejection_reuses"] = cache.relinker.rejections
             (directory.parent / "portable-declarations.json").write_bytes(_bytes(cache.declaration_record()))
     # Link the encoded documents directly after retiring the compiler. Passing
     # them through individual scratch files would require a second lookup and

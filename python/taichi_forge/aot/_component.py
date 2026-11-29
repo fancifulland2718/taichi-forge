@@ -2238,6 +2238,8 @@ class _Capture:
         # Functions retain real call boundaries. Each callable has its own
         # parameter expressions while dependency facts remain in this capture.
         self._real_functions = {}
+        self.outlined_tensors = set()
+        self.inline_functions = set()
         self._current_real_function = None
         self.workspaces = {}
         self.shared_arrays = {}
@@ -2474,6 +2476,8 @@ class _Capture:
             state["dependencies"].merge(self)
         if self._current_real_function is not None:
             self._current_real_function["definitions"].update(state["definitions"])
+        if getattr(function, "_infer_tensor_return", False) and compilation.capture_cache is not None:
+            self.outlined_tensors.add((function, state["key"].instance_id, state["inferred_return"][0]))
         values, arguments = [], []
         for name in state["captures"]:
             if name is _LOCAL_TENSOR_INDEX:
@@ -3354,7 +3358,8 @@ class _FunctionDependencies:
         "member_paths", "dense_access", "fixed_groups", "fixed_members",
         "fixed_dependencies", "resource_templates",
     )
-    _sets = ("record_equalities", "static_templates", "model_static_ranges", "model_blocks")
+    _sets = ("record_equalities", "static_templates", "model_static_ranges", "model_blocks",
+             "outlined_tensors", "inline_functions")
 
     @classmethod
     def isolate(cls, context):
@@ -3427,7 +3432,10 @@ class _ComponentCode:
         self.key = key
         self.call_signature = context.call_signature
         self.runtime = kernel.runtime
-        self._function_states = dict(context._real_functions) if getattr(kernel, "_package_compilation", None) else {}
+        compilation = getattr(kernel, "_package_compilation", None)
+        self._function_states = dict(context._real_functions) if compilation else {}
+        if compilation and compilation.portable and compilation.capture_scope is not None:
+            self._helper_observations = context.outlined_tensors, context.inline_functions
         self.semantic_key = self.contract_key(context.contract)
         # Copy plain dependency facts, never the lowering context/owner/Exprs.
         self.entry_definition = context.entry_definition

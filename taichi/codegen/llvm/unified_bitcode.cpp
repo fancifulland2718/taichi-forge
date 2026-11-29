@@ -1,6 +1,7 @@
 #include "taichi/codegen/llvm/unified_bitcode.h"
 
 #include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
@@ -34,6 +35,34 @@ using UnitMap = std::map<std::string, std::string>;
 using LocalFunctions = std::unordered_map<const Function *, std::string>;
 
 std::string body_identity(Callable &callable, bool simplify, LocalFunctions *closure);
+
+void record_call_offsets(UnifiedCallIndex *calls, const std::string &digest,
+                         const std::string &bytes, const llvm::Module &module) {
+  if (!calls)
+    return;
+  std::map<std::string, std::uint64_t> offsets;
+  llvm::StringRef table;
+  for (const auto &fn : module) {
+    auto name = fn.getName();
+    if (!fn.isDeclaration() || !name.starts_with("forge.fn."))
+      continue;
+    if (table.empty()) {
+      auto list = llvm::getBitcodeModuleList(llvm::MemoryBufferRef(bytes, "unified"));
+      if (!list) {
+        llvm::consumeError(list.takeError());
+        return;
+      }
+      if (list->size() != 1)
+        return;
+      table = list->front().getStrtab();
+    }
+    auto pos = table.find(name);
+    if (pos == llvm::StringRef::npos || table.find(name, pos + 1) != llvm::StringRef::npos)
+      return;
+    offsets.emplace(name.drop_front(9).str(), table.data() - bytes.data() + pos + 9);
+  }
+  calls->offsets.emplace(digest, std::move(offsets));
+}
 
 bool is_floating_point_computation(const llvm::Instruction &inst) {
   if (!inst.isBinaryOp() &&
@@ -157,6 +186,7 @@ class UnitWriter final : public IRVisitor {
              LocalFunctions &functions,
              bool simplify,
              const std::function<bool(const std::string &)> &restore_unit,
+             UnifiedCallIndex *calls,
              Function *callee = nullptr)
       : module_(module),
         ctx_(module.getContext()),
@@ -167,6 +197,7 @@ class UnitWriter final : public IRVisitor {
         node_ordinals_(node_ordinals),
         functions_(functions),
         restore_unit_(restore_unit),
+        calls_(calls),
         callee_(callee),
         simplify_(simplify) {
     allow_undefined_visitor = true;
@@ -197,6 +228,7 @@ class UnitWriter final : public IRVisitor {
   const std::map<int, int> &node_ordinals_;
   LocalFunctions &functions_;
   const std::function<bool(const std::string &)> &restore_unit_;
+  UnifiedCallIndex *calls_;
   Function *callee_;
   bool simplify_;
   llvm::Function *entry_;
@@ -572,10 +604,11 @@ class UnitWriter final : public IRVisitor {
       llvm::Module unit("forge.unified.helper", context);
       auto ir = lower_body(fn, fn.ir_stage() == Function::IRStage::AST);
       UnitWriter(unit, helpers_, identities_, tree_ids_, node_ordinals_,
-                 functions_, simplify_, restore_unit_, &fn)
+                 functions_, simplify_, restore_unit_, calls_, &fn)
           .write(*ir->as<Block>());
       auto bytes = serialize(unit, simplify_);
       digest = aot_artifact_sha256(bytes);
+      record_call_offsets(calls_, digest, bytes, unit);
       helpers_.try_emplace(digest, std::move(bytes));
       if (!key.empty())
         identities_.insert_or_assign(key, digest);
@@ -1050,15 +1083,17 @@ std::string unified_root_identity(Kernel &kernel, bool simplify) {
   return body_identity(kernel, simplify, &closure);
 }
 
-std::string emit_unified_bitcode(Kernel &kernel,
-                                 GraphKernelMetadata &effects,
-                                 UnitMap &helpers,
-                                 UnitMap &identities,
-                                 const std::vector<int> &tree_ids,
-                                 const std::map<int, int> &node_ordinals,
-                                 bool simplify,
-                                 std::vector<std::string> *imports,
-                                 const std::function<bool(const std::string &)> &restore_unit) {
+std::string emit_indexed_unified_bitcode(
+    Kernel &kernel,
+    GraphKernelMetadata &effects,
+    UnitMap &helpers,
+    UnitMap &identities,
+    const std::vector<int> &tree_ids,
+    const std::map<int, int> &node_ordinals,
+    bool simplify,
+    std::vector<std::string> *imports,
+    const std::function<bool(const std::string &)> &restore_unit,
+    UnifiedCallIndex *calls) {
   TI_ERROR_IF(!kernel.ir || !kernel.ir_is_ast(),
               "Unified LLVM requires live frontend IR");
   auto root = lower_body(kernel, true);
@@ -1066,7 +1101,7 @@ std::string emit_unified_bitcode(Kernel &kernel,
   llvm::LLVMContext context;
   llvm::Module module("forge.unified", context);
   LocalFunctions functions;
-  UnitWriter(module, helpers, identities, tree_ids, node_ordinals, functions, simplify, restore_unit)
+  UnitWriter(module, helpers, identities, tree_ids, node_ordinals, functions, simplify, restore_unit, calls)
       .write(*root->as<Block>());
   if (imports) {
     for (const auto &[function, digest] : functions)
@@ -1074,6 +1109,21 @@ std::string emit_unified_bitcode(Kernel &kernel,
     std::sort(imports->begin(), imports->end());
     imports->erase(std::unique(imports->begin(), imports->end()), imports->end());
   }
-  return serialize(module, simplify);
+  auto bytes = serialize(module, simplify);
+  if (calls) {
+    for (const auto &[fn, digest] : functions)
+      calls->functions.emplace(fn->func_key.get_full_name(), digest);
+    record_call_offsets(calls, aot_artifact_sha256(bytes), bytes, module);
+  }
+  return bytes;
+}
+
+std::string emit_unified_bitcode(Kernel &kernel, GraphKernelMetadata &effects, UnitMap &helpers,
+                                 UnitMap &identities, const std::vector<int> &trees,
+                                 const std::map<int, int> &nodes, bool simplify,
+                                 std::vector<std::string> *imports,
+                                 const std::function<bool(const std::string &)> &restore_unit) {
+  return emit_indexed_unified_bitcode(kernel, effects, helpers, identities, trees, nodes, simplify,
+                                      imports, restore_unit, nullptr);
 }
 }  // namespace taichi::lang::LLVM

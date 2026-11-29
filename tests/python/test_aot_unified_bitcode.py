@@ -678,6 +678,69 @@ def test_unified_tensor_constructor_helper_keeps_typed_returns(tmp_path, monkeyp
         ti.reset()
 
 
+def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import load_package
+
+    folder = tmp_path / "src"
+    folder.mkdir()
+    monkeypatch.syspath_prepend(str(folder))
+    path = folder / "formula_edit.py"
+    original = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.func
+        def edited(x):
+            return ti.Vector([x[0] + 2])
+        @ti.func
+        def twin(x):
+            return ti.Vector([x[0] + 2])
+        @ti.kernel
+        def first(x: ti.types.vector(1, ti.i32)) -> ti.i32:
+            y = 0
+            for i in range(1):
+                y = edited(x)[i]
+            return y
+        @ti.kernel
+        def other(x: ti.types.vector(1, ti.i32)) -> ti.i32:
+            y = 0
+            for i in range(1):
+                y = 3 * edited(x)[i]
+            return y
+        @ti.kernel
+        def together(x: ti.types.vector(1, ti.i32)) -> ti.i32:
+            y = 0
+            for i in range(1):
+                y = edited(x)[i] - twin(x)[i]
+            return y
+        """)
+    edited = original.replace("x[0] + 2", "x[0] + 19", 1)
+    for label, source, cache in (("old", original, "cache"), ("hot", edited, "cache"),
+                                 ("fresh", edited, "fresh-cache"), ("reverted", original, "cache")):
+        path.write_text(source, encoding="utf8")
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), tmp_path / label, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=folder, build_cache=tmp_path / cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        if label in ("hot", "reverted"):
+            stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+            assert stats["helper_caller_relinks"] == 1
+            assert stats["unified_root_emissions"] == 2  # First typed compile and the caller of both helpers.
+
+    def contents(root):
+        return {file.relative_to(root): file.read_bytes() for file in root.rglob("*") if file.is_file()}
+
+    assert contents(tmp_path / "hot") == contents(tmp_path / "fresh")
+    assert contents(tmp_path / "reverted") == contents(tmp_path / "old")
+    ti.init(arch=ti.cpu, enable_fallback=False)
+    try:
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / "hot") as pkg:
+            assert pkg.host.first([5]) == 24
+            assert pkg.host.other([5]) == 72
+            assert pkg.host.together([5]) == 17
+    finally:
+        ti.reset()
+
+
 def test_unified_incremental_capture_preserves_helper_closures(tmp_path, monkeypatch):
     import pytest
     from taichi_forge_runtime.aot import load_package

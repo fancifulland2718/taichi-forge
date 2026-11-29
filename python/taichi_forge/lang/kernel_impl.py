@@ -375,6 +375,8 @@ class Func:
             function = compilation.library_function(self, args) if compilation is not None else None
             if function is not None:
                 return deployment.call_real_function(function, args)
+            if compilation is not None and compilation.portable and compilation.capture_cache is not None:
+                deployment.inline_functions.add(self.func)
         elif not self.is_real_function:
             library = getattr(impl.get_runtime().current_kernel, '_jit_function_library', None)
             function = library.library_function(self, args) if library is not None else None
