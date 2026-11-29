@@ -101,6 +101,17 @@ def affected_entries(manifest, deps, helpers):
     return definitions
 
 
+def standalone_entry(manifest, deps, kernel):
+    rows = [row for row in manifest["entries"].values() if kernel in row["definitions"]]
+    if (len(rows) != 1 or rows[0]["definition"] != kernel or rows[0]["definitions"] != [kernel]
+            or kernel in deps["missing"].values() or deps["users"].get(kernel)):
+        raise ValueError("Expected one independent kernel with no rejected configurations: " + kernel)
+    symbol = rows[0]["symbol"]
+    if symbol not in deps["captures"]:
+        raise ValueError("Missing producer capture for " + kernel)
+    return symbol
+
+
 def source_module(manifest, definition):
     while definition and definition not in manifest["sources"]:
         definition = definition.rpartition(".")[0]
@@ -224,17 +235,20 @@ def _entry_dependencies(entry, helpers):
     return dependencies
 
 
-def replacement_symbols(old, part, definitions, deps, current_deps, helpers):
+def replacement_symbols(old, part, definitions, deps, current_deps, helpers, *, kernel=None):
     for h in helpers:
         if deps["rejected"].get(h, []) != current_deps["rejected"].get(h, []):
             raise ValueError("Changed rejected configurations for " + h)
-    updated = set().union(*(current_deps["users"].get(h, ()) for h in helpers))
-    updated.intersection_update(part.manifest["entries"])
-    before = _captured_entries(old, definitions, deps)
-    after = _captured_entries(part, updated, current_deps)
-    if before.keys() != after.keys():
-        raise ValueError("Changed entry selections in the partial export")
-    mapping = {s: after[k] for k, s in before.items()}
+    if kernel:
+        mapping = {standalone_entry(old.manifest, deps, kernel): standalone_entry(part.manifest, current_deps, kernel)}
+    else:
+        updated = set().union(*(current_deps["users"].get(h, ()) for h in helpers))
+        updated.intersection_update(part.manifest["entries"])
+        before = _captured_entries(old, definitions, deps)
+        after = _captured_entries(part, updated, current_deps)
+        if before.keys() != after.keys():
+            raise ValueError("Changed entry selections in the partial export")
+        mapping = {s: after[k] for k, s in before.items()}
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - {"symbol", "dependencies"})
@@ -367,8 +381,8 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
         linker._write_member(target, "unified_llvm.json", encoded(result))
 
 
-def relink(old, part, definitions, deps, current_deps, helpers, out):
-    mapping, targets = replacement_symbols(old, part, definitions, deps, current_deps, helpers)
+def relink(old, part, definitions, deps, current_deps, helpers, out, *, kernel=None):
+    mapping, targets = replacement_symbols(old, part, definitions, deps, current_deps, helpers, kernel=kernel)
     original = old.manifest["entries"]
     old.manifest["entries"] = {mapping.get(s, s): part.manifest["entries"][mapping[s]] if s in mapping else row
                                for s, row in original.items()}
@@ -388,6 +402,8 @@ def relink(old, part, definitions, deps, current_deps, helpers, out):
             if changed and row != part.manifest[table].get(public):
                 raise ValueError("Changed callable template or closure contract: " + public)
     changed_modules = {h.rpartition(".")[0] for h in helpers}
+    if kernel:
+        changed_modules.add(source_module(old.manifest, kernel))
     for module in changed_modules:
         old.manifest["sources"][module] = part.manifest["sources"][module]
         discovery = old.manifest["dependencies"]["missing_modules"]

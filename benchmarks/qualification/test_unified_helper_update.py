@@ -154,3 +154,16 @@ def test_shared_helper_update_matches_independent_export(tmp_path):
     with (after / "unrelated.py").open("a") as f:
         f.write("\nlabel = 'new Host code'\n")
     assert "Module declarations changed" in check("reference", "mixed", False).stderr
+
+    shutil.copyfile(before / "utility.py", after / "utility.py")
+    kernel = after / "unrelated.py"
+    kernel.write_text((before / kernel.name).read_text().replace("x[0] - 1", "x[0] - 2"))
+    subprocess.run([sys.executable, "-B", "-c", export, str(after), str(tmp_path / "kernel-reference"),
+                    str(tmp_path / "kernel-cache")], env=env, check=True)
+    result = check("kernel-reference", "kernel-candidate", True)
+    report = json.loads(result.stdout[result.stdout.index("\n{"):])
+    assert report["kernel"] == "unrelated.unrelated_k"
+    assert report["affected_definitions"] == [report["kernel"]]
+    assert report["files_verified"] > 0
+    (after / "utility.py").write_text(textwrap.dedent(common).replace("+ 3", "+ 5"))
+    assert "standalone kernel edit must be isolated" in check("kernel-reference", "mixed-device", False).stderr

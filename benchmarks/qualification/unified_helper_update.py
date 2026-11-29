@@ -1,10 +1,11 @@
-"""Measure a helper-only update of a unified definition package against an independent full export.
+"""Measure a numerical body update of a unified definition package against an independent full export.
 
 Pass the previous --baseline, --baseline-source and producer --cache (containing
 unified/latest.json), the edited --source, an independent ordinary --reference
 and a fresh --output. The reference may also be a wheel containing one definition
-package. --work-dir holds the reusable reverse index. Run in the same producer
-environment, with the edited source on PYTHONPATH for workers.
+package. Edit free helpers or one standalone free kernel. --work-dir holds the
+reusable reverse index. Run in the same producer environment, with the edited
+source on PYTHONPATH for workers.
 A candidate is published only after every delivered file matches the reference.
 Timings exclude building that reference. This is a producer experiment for
 free and owner kernels with stable capture, rejection and dispatch contracts.
@@ -25,7 +26,7 @@ import time
 from zipfile import ZipFile
 import zlib
 
-from _helper_relink import View, affected_entries, compilation_roots, dependency_index, encoded, relink
+from _helper_relink import View, affected_entries, compilation_roots, dependency_index, encoded, relink, standalone_entry
 
 
 def files(root):
@@ -33,41 +34,45 @@ def files(root):
             if f.is_file() and "__pycache__" not in f.parts and f.suffix != ".pyc"}
 
 
-def changed_helpers(before, after, sources):
+def changed_definitions(before, after, sources):
     paths = files(before)
     if paths != files(after):
         raise ValueError("Source inventory changed")
-    helpers = []
+    helpers, kernels = [], []
     for path in sorted(paths):
         old_raw, new_raw = (before / path).read_bytes(), (after / path).read_bytes()
         if old_raw == new_raw:
             continue
         name = path.with_suffix("")
         module = ".".join((name.parent if name.name == "__init__" else name).parts)
+        if path.suffix != ".py" or module not in sources:
+            raise ValueError("Changed file is outside the baseline source closure: " + str(path))
         old_text = (before / path).read_text(encoding="utf-8")
-        if path.suffix != ".py" or sources.get(module) != hashlib.sha256(old_text.encode()).hexdigest():
+        if sources[module] != hashlib.sha256(old_text.encode()).hexdigest():
             raise ValueError("Changed file is outside the baseline source closure: " + str(path))
         left, right = ast.parse(old_text).body, ast.parse(new_raw).body
         if len(left) != len(right):
             raise ValueError("Module declarations changed: " + module)
-        found = []
+        found = False
         for a, b in zip(left, right):
             if ast.dump(a) == ast.dump(b):
                 continue
+            kinds = {d.attr for d in getattr(a, "decorator_list", ()) if isinstance(d, ast.Attribute)}
             if not (isinstance(a, ast.FunctionDef) and isinstance(b, ast.FunctionDef)
-                    and any(isinstance(d, ast.Attribute) and d.attr in ("func", "real_func")
-                            for d in a.decorator_list)):
-                raise ValueError("Only free device helper bodies may change: " + module)
+                    and kinds & {"func", "real_func", "kernel"}):
+                raise ValueError("Only free device function bodies may change: " + module)
             a.body, b.body = [], []
             if ast.dump(a) != ast.dump(b):
-                raise ValueError("Helper signature or decorator changed: " + a.name)
-            found.append(module + "." + a.name)
+                raise ValueError("Device signature or decorator changed: " + a.name)
+            (kernels if "kernel" in kinds else helpers).append(module + "." + a.name)
+            found = True
         if not found:
-            raise ValueError("No changed helper body in " + module)
-        helpers.extend(found)
-    if not helpers:
-        raise ValueError("No helper edit")
-    return helpers
+            raise ValueError("No changed device body in " + module)
+    if kernels and (helpers or len(kernels) != 1):
+        raise ValueError("A standalone kernel edit must be isolated")
+    if not helpers and not kernels:
+        raise ValueError("No device edit")
+    return helpers, kernels[0] if kernels else None
 
 
 def reverse_index(raw, directory):
@@ -97,7 +102,9 @@ def seed_cache(cache, directory, state, declarations):
     target = directory / "unified"
     target.mkdir(parents=True)
     (target / "latest.json").write_bytes(encoded(state))
-    for key in ("catalog", "helpers"):
+    for key in ("catalog", "helpers", "calls"):
+        if key == "calls" and key not in state:
+            continue
         digest = state[key]
         if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError("Malformed producer catalog digest")
@@ -164,11 +171,12 @@ def run(args):
                     or state["tcm_sha256"] != old.document["tcm_sha256"]
                     or hashlib.sha256((args.baseline / "code.tcm").read_bytes()).hexdigest() != state["tcm_sha256"]):
                 raise ValueError("Producer cache does not match baseline")
-            helpers = changed_helpers(args.baseline_source, args.source, old.manifest["sources"])
+            helpers, kernel = changed_definitions(args.baseline_source, args.source, old.manifest["sources"])
             source_done = time.perf_counter()
             declarations = (args.cache / "portable/declarations/latest.json").read_bytes()
             deps, hit = reverse_index(declarations, args.work_dir)
-            definitions = affected_entries(old.manifest, deps, helpers)
+            definitions = ({standalone_entry(old.manifest, deps, kernel): kernel} if kernel else
+                           affected_entries(old.manifest, deps, helpers))
             modules = compilation_roots(old.manifest, definitions, deps, helpers)
             selected = time.perf_counter()
             cache = temp / "cache"
@@ -187,7 +195,7 @@ def run(args):
             try:
                 with ZipFile(temp / "partial/code.tcm") as partial_archive:
                     part = View(temp / "partial", partial_archive)
-                    mapping = relink(old, part, definitions, deps, current_deps, helpers, stage)
+                    mapping = relink(old, part, definitions, deps, current_deps, helpers, stage, kernel=kernel)
                 linked = time.perf_counter()
                 count = verify(stage, args.reference)
             except BaseException:
@@ -197,7 +205,7 @@ def run(args):
 
         _publish_package(stage, args.output)
     end = time.perf_counter()
-    return dict(helpers=helpers, modules=modules, affected_definitions=sorted(set(definitions.values())),
+    return dict(helpers=helpers, kernel=kernel, modules=modules, affected_definitions=sorted(set(definitions.values())),
                 refreshed=len(mapping), entries=len(old.index["entries"]), files_verified=count,
                 producer=partial_state["produce"], dependency_index_hit=hit,
                 source_seconds=source_done - start, selection_seconds=selected - source_done,
