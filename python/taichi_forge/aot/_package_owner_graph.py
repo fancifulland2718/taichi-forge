@@ -452,8 +452,9 @@ class OwnerGraph:
                     self._method_input_paths[identity, id(node), parameter] = paths
                 summaries[method] = inputs[names[0]]
             self._device_paths[identity] = frozenset(path for paths in summaries.values() for path in paths)
+        validated = set()
         for identity in self.definitions:
-            self._validate(identity, ())
+            self._validate(identity, (), validated)
 
     def _numerical_paths(self, identity, paths):
         """Expand the methods actually queried, using the discovered definitions.
@@ -613,7 +614,9 @@ class OwnerGraph:
             if self.definitions[key[0]][0] != module
         }
 
-    def _validate(self, identity, ancestors):
+    def _validate(self, identity, ancestors, validated):
+        if identity in validated:
+            return
         if identity not in self.definitions:
             raise ValueError("Declared child owner is outside the supported definition closure: " + identity)
         if identity in ancestors:
@@ -621,7 +624,8 @@ class OwnerGraph:
         for item in self.definitions[identity][2].values():
             if item["kind"] == "owner":
                 for choice in item.get("owner_alternatives", [item]):
-                    self._validate(choice["owner_type"], (*ancestors, identity))
+                    self._validate(choice["owner_type"], (*ancestors, identity), validated)
+        validated.add(identity)
 
     def construct(self, identity, *, resource_only=False, references=(), choices=None, path=(), resource_paths=None,
                   contract_only=False, numerical_paths=None, dimension_witnesses=None):
@@ -667,11 +671,9 @@ class OwnerGraph:
             # needs its declared source dimensions and borrowed allocations.
             # Merge those dependencies with device reads before slicing input
             # owners; a dimension used only for allocation is still required.
-            paths = [tuple(item.get("path", (key,))) for key, item in original.items()
-                     if item["kind"] not in ("owner", "owner_input", "host_owner_sequence")]
             if identity not in self._allocation_schemas:
                 self._allocation_schemas[identity] = AllocationSchema(original)
-            _, source_children = self._allocation_schemas[identity].select(paths)
+            source_children = self._allocation_schemas[identity].local_children
         if resource_paths is not None and query_slice is None:
             from ._package_resource_slice import AllocationSchema
 
@@ -683,6 +685,7 @@ class OwnerGraph:
             else:
                 # A declined numerical slice retains its complete local view;
                 # an additional layout borrow must not replace those reads.
+                source_children = {child: set(members) for child, members in source_children.items()}
                 for child, members in required_children.items():
                     source_children.setdefault(child, set()).update(members)
         resource_key = None

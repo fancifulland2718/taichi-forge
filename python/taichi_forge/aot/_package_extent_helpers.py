@@ -2,11 +2,10 @@
 
 import ast
 import inspect
-import textwrap
 
 from taichi_forge_runtime._dimensions import Extent
 
-from ._package_factories import _source_value
+from ._package_factories import _source_value, factory_source
 
 
 def project_extent_helper(call, namespace, dimension, *, shadowed=()):
@@ -24,7 +23,7 @@ def project_extent_helper(call, namespace, dimension, *, shadowed=()):
     ):
         return None
     try:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+        _, tree = factory_source(function)
     except (OSError, TypeError, SyntaxError):
         return None
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef) or tree.body[0].decorator_list:

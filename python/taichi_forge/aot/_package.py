@@ -1723,7 +1723,6 @@ def _host_projection(
             select_target_branches(host_tree, kind, builder._arch.name, module, _fail, include_host=True)
         projected = projector.visit(host_tree)
         factory_definitions = {fact["definition"] for fact in tree._package_factory_declarations}
-        loaded_names = {n.id for n in ast.walk(projected) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
 
         class DeclarationImports(ast.NodeTransformer):
             def visit_ImportFrom(self, node):
@@ -1737,7 +1736,9 @@ def _host_projection(
                 node.names = retained
                 return node if retained else None
 
-        projected = DeclarationImports().visit(projected)
+        if factory_definitions:
+            loaded_names = {n.id for n in ast.walk(projected) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            projected = DeclarationImports().visit(projected)
         # Preserve future-import placement and the original module docstring.
         position = 0
         for node in projected.body:

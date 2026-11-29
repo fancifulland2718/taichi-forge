@@ -1,6 +1,7 @@
 """Keep a borrowed allocation's declared layout closure, not its owner's algorithms."""
 
 import ast
+from functools import cached_property
 
 
 class AllocationSchema:
@@ -30,6 +31,13 @@ class AllocationSchema:
 
     def select(self, source_paths):
         return _allocation_schema(self, source_paths)
+
+    @cached_property
+    def local_children(self):
+        """Child input paths needed by this owner's own allocation declarations."""
+        paths = (tuple(item.get("path", (key,))) for key, item in self.schema.items()
+                 if item["kind"] not in ("owner", "owner_input", "host_owner_sequence"))
+        return self.select(paths)[1]
 
     def select_query(self, numerical_paths, source_paths=()):
         """Select query declarations; child methods remain numerical dependencies.

@@ -3,10 +3,12 @@
 import ast
 import copy
 import inspect
-import textwrap
+from functools import lru_cache
+
+from ._package_factories import factory_source
 
 
-def _inherited_input_calls(owners, inputs):
+def _inherited_input_calls(owners, inputs, signature):
     """Prove unchanged input forwarding through the concrete Python MRO.
 
     Resource inheritance has already been checked by resolve_owners. Retain
@@ -36,7 +38,7 @@ def _inherited_input_calls(owners, inputs):
         if target not in parameters:
             continue
         try:
-            tree = ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
+            tree = factory_source(function)[1].body[0]
         except (OSError, TypeError, SyntaxError):
             continue
         if not isinstance(tree, ast.FunctionDef) or function.__globals__.get('super', super) is not super:
@@ -54,18 +56,18 @@ def _inherited_input_calls(owners, inputs):
                 and not any(keyword.arg is None for keyword in call.keywords)):
             continue
         try:
-            bound = inspect.signature(inspect.getattr_static(next_base, '__init__')).bind(
+            bound = signature(inspect.getattr_static(next_base, '__init__')).bind(
                 None, *call.args, **{keyword.arg: keyword.value for keyword in call.keywords})
         except TypeError:
             continue
-        signature = inspect.signature(function)
+        parameters_here = signature(function).parameters
         mutated = {node.id for node in ast.walk(tree)
                    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
                    and (node.lineno, node.col_offset) < (call.lineno, call.col_offset)}
-        if 'super' in signature.parameters or 'super' in mutated:
+        if 'super' in parameters_here or 'super' in mutated:
             continue
         arguments = {name: bound.arguments.get(name) for name in parameters[target]}
-        if not all(isinstance(value, ast.Name) and value.id in signature.parameters
+        if not all(isinstance(value, ast.Name) and value.id in parameters_here
                    and value.id not in mutated for value in arguments.values()):
             continue
         yield target, (caller, arguments, {'inherited_input_forward': True})
@@ -106,6 +108,29 @@ def default_owner_call(constructor, parameter, before):
 
 
 def resolve_inputs(sources, imported, *, partial=False):
+    # Splitting a typed owner or a sequence changes declarations, not module
+    # syntax. Keep the source sites and Python signatures for these restarts.
+    # A later preparation pass gets a fresh index after Host AST normalization.
+    from ._package_factories import _source_value
+
+    @lru_cache(maxsize=1)
+    def constructor_sites():
+        sites = []
+        for name, _, _, _, tree, *_ in sources:
+            namespace = vars(imported[name])
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    cls = _source_value(node.func, namespace)
+                    if inspect.isclass(cls):
+                        sites.append(((name, node.lineno, node.col_offset), cls))
+        return sites
+
+    signature = lru_cache(maxsize=None)(inspect.signature)
+    while _resolve_inputs(sources, imported, partial, constructor_sites, signature):
+        pass
+
+
+def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
     from ._package_factories import _source_value
     from ._package_input_families import (
         owner_annotation_types, source_class, split_constructor_inputs, split_declared_owner_inputs,
@@ -136,7 +161,7 @@ def resolve_inputs(sources, imported, *, partial=False):
     declared_domains = {}
     for key, item in inputs.items():
         constructor = owners[key[0]][1].__init__
-        parameter = inspect.signature(constructor).parameters.get(item["input_parameter"])
+        parameter = signature(constructor).parameters.get(item["input_parameter"])
         if parameter is None:
             raise ValueError("Inherited owner inputs require a resolved constructor parameter mapping: " + key[0])
         if item["kind"] != "owner_input":
@@ -199,29 +224,25 @@ def resolve_inputs(sources, imported, *, partial=False):
                 raise ValueError("Declared constructor inputs require explicit arguments")
             target = item["owner_type"]
             try:
-                bound = inspect.signature(owners[target][1].__init__).bind(
+                bound = signature(owners[target][1].__init__).bind(
                     None, *call.args, **{k.arg: k.value for k in call.keywords}
                 )
                 bound.apply_defaults()
             except TypeError as error:
                 raise ValueError("Declared constructor argument mismatch: " + target) from error
             calls.setdefault(target, []).append((caller, bound.arguments, item))
-    for target, site in _inherited_input_calls(owners, inputs):
+    for target, site in _inherited_input_calls(owners, inputs, signature):
         calls.setdefault(target, []).append(site)
     untyped_targets = {owner for owner, name in inputs if (owner, name) not in annotated} | sequence_parameters
     # Preparation discovery needs provisional input facts, not admission of
     # every ordinary Host constructor call. The complete pass below remains
     # authoritative after preparation declarations and input families exist.
     if not partial and untyped_targets:
-        for name, _, _, _, tree, *_ in sources:
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call) or (name, node.lineno, node.col_offset) in declared_sites:
-                    continue
-                constructor = _source_value(node.func, vars(imported[name]))
-                if inspect.isclass(constructor) and classes.get(constructor) in untyped_targets:
-                    raise ValueError(
-                        "Unscoped constructor input requires declared source provenance: " + classes[constructor]
-                    )
+        for site, constructor in constructor_sites():
+            if site not in declared_sites and classes.get(constructor) in untyped_targets:
+                raise ValueError(
+                    "Unscoped constructor input requires declared source provenance: " + classes[constructor]
+                )
 
     def origin(item):
         if item["kind"] == "owner_input":
@@ -321,8 +342,8 @@ def resolve_inputs(sources, imported, *, partial=False):
         result = []
         for caller, arguments, declaration in calls[owner]:
             expression = arguments.get(parameter)
-            if isinstance(expression, ast.Name) and expression.id in inspect.signature(owners[caller][1].__init__).parameters:
-                constructor = ast.parse(textwrap.dedent(inspect.getsource(owners[caller][1].__init__)))
+            if isinstance(expression, ast.Name) and expression.id in signature(owners[caller][1].__init__).parameters:
+                constructor = factory_source(owners[caller][1].__init__)[1]
                 if any(isinstance(node, ast.Name) and node.id == expression.id
                        and isinstance(node.ctx, (ast.Store, ast.Del)) for node in ast.walk(constructor)):
                     raise ValueError('Resource sequence forwarding requires an unchanged parameter')
@@ -330,7 +351,7 @@ def resolve_inputs(sources, imported, *, partial=False):
                 continue
             namespace = vars(imported[declaration.get('declaration_module', caller.rpartition('.')[0])])
             environment = {name: ast.Name(name, ast.Load())
-                           for name in inspect.signature(owners[caller][1].__init__).parameters}
+                           for name in signature(owners[caller][1].__init__).parameters}
             value = projector.value(expression, environment, namespace)
             if not projector.immutable(value):
                 raise ValueError('Resource sequence inputs require an immutable source tuple')
@@ -487,9 +508,9 @@ def resolve_inputs(sources, imported, *, partial=False):
                     changed = True
             for sites in calls.values():
                 if any(expand_sequence_parameter(*site) for site in sites):
-                    return resolve_inputs(sources, imported, partial=partial)
+                    return True
                 if any(expand_write_inventory(*site) for site in sites):
-                    return resolve_inputs(sources, imported, partial=partial)
+                    return True
             for (owner, name), item in inputs.items():
                 observed_all = {
                     identity
@@ -520,7 +541,7 @@ def resolve_inputs(sources, imported, *, partial=False):
                     ):
                         continue
                     split_constructor_inputs(sources, owner, inputs, calls.get(owner, ()), input_types)
-                    return resolve_inputs(sources, imported, partial=partial)
+                    return True
                 if observed and origin(item) is None:
                     source_type, source_member = observed.pop()
                     if item["kind"] == "owner_input":
@@ -537,7 +558,7 @@ def resolve_inputs(sources, imported, *, partial=False):
         for owner in dict.fromkeys(identity for identity, _ in declared_domains):
             domains = {name: choices for (identity, name), choices in declared_domains.items() if identity == owner}
             if split_declared_owner_inputs(sources, owner, inputs, domains, calls.get(owner, ()), input_types):
-                return resolve_inputs(sources, imported, partial=partial)
+                return True
             if not partial:
                 raise ValueError('Union owner inputs require resolved declared caller types: ' + owner)
         # Preparation functions may declare additional child constructors. Their
