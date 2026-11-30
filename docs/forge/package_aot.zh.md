@@ -39,9 +39,18 @@ ti.aot.export_package(
 
 可重现的冻结配方可以在导入前端前复用整份定义目录。每次构建创建 `taichi_forge_build.FrozenBuildCache(cache_dir, inputs=[...], toolchain=[...], settings=...)`，声明生产者实际读取的源码、配置和外部文件。先调用 `reuse(output)`，未命中时沿正常导出器写入新目录，成功后调用 `record(destination)`。保留上次的完整目录，即可恢复到其他目的地。只在组 wheel 时用到的示例和指南可以单独更新。
 
-统一 LLVM 库的冻结配方可传入 `unified_library=(source_root, producer_cache_dir)`，并将源码根列入 `inputs`。整包 `reuse` 未命中时，调用一次 `rebuild_kernel(新目录)`，即可一起更新同一模块或不同模块中的多个独立 Kernel。支持修改数值常量、改写按原顺序读取相同操作数和调用相同 Helper 的赋值或返回算式，以及更换已有 ndarray 参数的标量元素类型。调用方的数组须符合新的 dtype。Producer 核对其余绑定与引用，将这批入口一次链接进完整包。
+统一 LLVM 库可以直接把确定性配方传给导出器。每次请求创建一份配方，保留上次成功输出，并选择新的输出目录。
 
-返回 `False` 时走普通导出。两条路径都在成功后用 `record` 记录完整输出。配方应声明全部生产输入。若构建时会读取某个 Kernel 的源码或注解来配置其他入口，应使用普通导出处理此类修改。
+```python
+from taichi_forge_build import FrozenBuildCache
+
+recipe = FrozenBuildCache(".cache/recipe", inputs=[src, config], toolchain=compiler_inputs,
+                          settings=build_settings, unified_library=(src, ".cache/producer"))
+ti.aot.export_package(modules, destination, source_root=src,
+                      artifact_format="unified-bc-library", build_cache=recipe)
+```
+
+导出器会核对本次请求的入口、目标、能力和编译选项。对独立 Kernel 或共享设备 Helper 的适用修改会一起重建受影响入口。资源声明或模板选择改变时可能需要完整构建。导出成功后会登记完整输出，供下一次修改使用。如果配方已固定整次调用，可以在导入引擎前先调用 `recipe.reuse(previous_output)`。未命中时，把同一配方交给导出器写入新目录。若配方使用数值函数的源码文本或注解来配置其他入口，此类修改应传入普通缓存目录。
 
 统一包、CPU bitcode 包和 Vulkan 包都可以复用已有的静态配置分支。条件是上次构建留下了每次访问的完整捕获记录。再次导出时，produce 用当前入口、helper 和资源布局核对记录，连同某个分支缺少必需资源的原因一起检查。记录缺失或依赖改变时，重新探索这组配置。统一包还可复用相应的 Host 绑定。连续修改源码或命中整包缓存后，构建机都可继续使用这些记录。
 

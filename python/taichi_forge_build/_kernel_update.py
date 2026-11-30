@@ -92,6 +92,8 @@ def rebuild(work, request):
     if [hashlib.sha256(data).hexdigest() for data in (raw, declarations)] != request["records"]:
         return False
     state = json.loads(raw)
+    if Path(state["output"]) != Path(request.get("producer_output", baseline)):
+        return False
     local = work / "cache"
     catalog = local / "unified"
     catalog.mkdir(parents=True)
@@ -102,7 +104,10 @@ def rebuild(work, request):
                 return False
             name = digest + ".tcb"
             shutil.copyfile(cache / "unified" / name, catalog / name)
-    (catalog / "latest.json").write_bytes(raw)
+    # A whole-result hit may have copied the verified definition tree to a new slot.
+    # Pin the partial worker to the complete tree owned by this frozen receipt.
+    state["output"] = str(baseline)
+    (catalog / "latest.json").write_bytes(encoded(state))
     records = local / "portable/declarations/latest.json"
     records.parent.mkdir(parents=True)
     records.write_bytes(declarations)
@@ -110,7 +115,7 @@ def rebuild(work, request):
     compiled = work / "partial"
     with ZipFile(baseline / "code.tcm") as archive:
         old = View(baseline, archive)
-        if Path(state["output"]) != baseline or state.get("tcm_sha256") != old.document["tcm_sha256"]:
+        if state.get("tcm_sha256") != old.document["tcm_sha256"]:
             return False
         deps = dependency_index(declarations)
         selection = {}
@@ -149,7 +154,7 @@ def rebuild(work, request):
             roots = modules = changed_modules
             actions = kernels
         export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
-                       old.document["target_capabilities"], source, local,
+                       old.document["target_capabilities"], source, local, options=request.get("options"),
                        numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
         partial_state = json.loads((catalog / "latest.json").read_bytes())
         if any(partial_state[k] != state[k] for k in ("context", "native_context")):

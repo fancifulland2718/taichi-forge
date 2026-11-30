@@ -39,9 +39,18 @@ For incremental exports, keep the previous output and select a new destination. 
 
 A deterministic freeze recipe can reuse its entire definition tree before importing the frontend. Create `taichi_forge_build.FrozenBuildCache(cache_dir, inputs=[...], toolchain=[...], settings=...)` for each attempt. Declare all source, configuration and external files read by the producer. Call `reuse(output)` before exporting. On a miss, run the normal export at a fresh destination and call `record(destination)` after it succeeds. Keep the last published directory for restoration to another destination. Wheel-only examples and guides can then be packaged independently.
 
-A frozen unified recipe can pass `unified_library=(source_root, producer_cache_dir)`, with the source root included in `inputs`. After a `reuse` miss, call `rebuild_kernel(new_destination)` once for edits to independent free kernels in one or more modules. Edits may change numerical literals, rewrite an assignment or return expression that reads the same operands and calls the same helpers in order, or change the scalar element type of an existing ndarray parameter. Callers must supply arrays with the new dtype. The producer checks the remaining bindings and imports and links all edited entries into the complete package in one pass.
+For a deterministic unified library, pass the recipe directly to the exporter. Create a new recipe for each request, retain the last successful output and choose a fresh destination.
 
-On `False`, run the ordinary export. Record the successful output in both cases. Declare all producer inputs. Recipes that inspect a kernel's source or annotations to configure other entries should use ordinary export for those changes.
+```python
+from taichi_forge_build import FrozenBuildCache
+
+recipe = FrozenBuildCache(".cache/recipe", inputs=[src, config], toolchain=compiler_inputs,
+                          settings=build_settings, unified_library=(src, ".cache/producer"))
+ti.aot.export_package(modules, destination, source_root=src,
+                      artifact_format="unified-bc-library", build_cache=recipe)
+```
+
+The exporter checks the requested roots, targets, capabilities and compile options. Eligible edits to free kernels and shared device helpers rebuild their affected entries together. Changes to resource declarations or template choices can require the full producer. A successful export records the complete baseline for the next edit. If the recipe fixes the entire invocation, it can first call `recipe.reuse(previous_output)` before importing the engine. On a miss, pass that same recipe to the exporter at the new destination. Recipes that use numerical source text or annotations to configure other entries should pass a cache directory for those builds.
 
 Unified builds, CPU bitcode builds and Vulkan builds can reuse a static configuration family when its capture records cover every visit. The producer checks the current entry, helpers and resource layout, including the reason a configuration lacked a required resource. If a record is missing or its dependencies changed, the producer explores that family again. Unified builds also reuse eligible Host bindings. The cache stays with the producer across successive edits and whole-package hits.
 

@@ -550,8 +550,9 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
                       RuntimeWarning, stacklevel=2)
 
 
-def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None):
+def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None):
     from taichi_forge._lib import core
+    from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot._package_manifest import encode_manifest
     from ._package import PackageExportError, _publish_package
     from ._package_sources import package_roots
@@ -566,17 +567,30 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
         raise ValueError("Unified LLVM targets must be x64, cuda or vulkan")
     capability_sets = caps if isinstance(caps, dict) else {name: list(caps or ()) for name in targets}
     roots = package_roots(package, source_root)
+    options = _init_options() if options is None else options
+    root_files = [(root.__name__, str(Path(root.__file__).resolve())) for root in roots]
+    frozen = build_cache if isinstance(build_cache, FrozenBuildCache) else None
     output.parent.mkdir(parents=True, exist_ok=True)
+    if frozen is not None:
+        if not source_root or frozen.kernel_root != Path(source_root).resolve():
+            raise ValueError("The frozen numerical source root must match the export source root")
+        # One recipe can request different roots, targets or compiler settings.
+        build_cache = frozen.producer_cache
+        restored = frozen.restore_unified_export(output, root_files, targets, capability_sets, options)
+        if restored is not None:
+            return restored
     with tempfile.TemporaryDirectory(prefix=".forge-unified-build-", dir=output.parent) as temporary:
         workspace = Path(temporary)
-        request = dict(directory=str(workspace), compiler=core.__file__, options=_init_options(),
-                       roots=[(root.__name__, str(Path(root.__file__).resolve())) for root in roots],
+        request = dict(directory=str(workspace), compiler=core.__file__, options=options,
+                       roots=root_files,
                        source_root=str(Path(source_root).resolve()) if source_root else None,
                        cache=str(Path(build_cache).resolve()) if build_cache is not None else None)
         if numerical_slice is not None:
             request["numerical_slice"] = numerical_slice
         request_path = workspace / "request.json"
         env = os.environ.copy()
+        if frozen is not None:
+            env.update(PYTHONPYCACHEPREFIX=str(workspace / "bytecode"), PYTHONDONTWRITEBYTECODE="1")
         env["PYTHONPATH"] = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
         # A Program owns the frontend's field trees, kernel factories and target
         # selection. Isolate those lifetimes from the caller and from one another.
@@ -604,6 +618,8 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             _publish_package(staging, output)
             if build_cache is not None:
                 _record_leaf_cache(build_cache, workspace, output, digest)
+            if frozen is not None:
+                frozen.record(output)
             return document
         finally:
             if not complete:

@@ -77,6 +77,8 @@ class FrozenBuildCache:
         self.context = _encoded([settings, str(Path.cwd()), list(sys.path), sys.version,
                                  sys.executable, sys.prefix, sys.base_prefix, list(sys.flags), sys._xoptions,
                                  platform.node(), platform.platform(), dict(os.environ)])
+        self.recipe_context = self.context
+        self._declared_key = None
         self.key = None
         self.last = {}
         try:
@@ -88,6 +90,26 @@ class FrozenBuildCache:
         except (OSError, ValueError):
             pass
         self.memo = self.last.get("toolchain", {})
+
+    def restore_unified_export(self, output, roots, targets, capabilities, options):
+        """Restore or update a complete unified export for this compiler request."""
+        # A deterministic build script may already have checked its retained
+        # output before importing the frontend. Bind that same input snapshot
+        # to the actual request. Direct exporters always check their request.
+        if self.context == self.recipe_context:
+            self._declared_key = self.key
+        worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
+        self.context = self.recipe_context + _encoded(["unified-bc-library", roots, targets, capabilities, options,
+                                                        worker_path, dict(os.environ)])
+        if self._declared_key is not None:
+            self.key = self._key(self.snapshot_files)
+        if (self._declared_key is None or self.key == self.last.get("key")) and self.reuse(output):
+            self._record_copy(output)
+        elif self.rebuild_kernel(output, options=options, worker_path=worker_path):
+            self._record(output, inputs_verified=True)
+        else:
+            return None
+        return json.loads((output / "package.json").read_bytes())
 
     def _snapshot(self):
         files = {}
@@ -160,15 +182,21 @@ class FrozenBuildCache:
             raise ValueError("Frozen build cache must be outside the output tree")
         self.key = None
         try:
-            self.key = self._snapshot()
-            if self.last.get("key") != self.key:
-                return False
-            expected = self.last["files"]
-            if not isinstance(expected, dict) or not expected:
-                return False
-            if output.exists():
+            expected = self.last.get("files")
+            expected_key = self.last.get("key")
+            if self.context == self.recipe_context:
+                expected_key = self.last.get("declared_recipe", expected_key)
+            if output.is_dir() and isinstance(expected, dict) and expected:
+                # Verify the existing result first. One input snapshot at the
+                # end establishes that those bytes still correspond to the recipe.
                 actual = {name: file_digest(path) if path else None for name, path in _entries(output)}
-                return actual == expected and self._snapshot() == self.key
+                self.key = self._snapshot()
+                return actual == expected and self.key == expected_key
+            self.key = self._snapshot()
+            if expected_key != self.key:
+                return False
+            if output.exists() or not isinstance(expected, dict) or not expected:
+                return False
             previous = Path(self.last["output"])
             if output.resolve().is_relative_to(previous.resolve()):
                 return False
@@ -195,7 +223,7 @@ class FrozenBuildCache:
         except (OSError, KeyError, TypeError, ValueError):
             return False
 
-    def rebuild_kernel(self, output):
+    def rebuild_kernel(self, output, *, options=None, worker_path=None):
         """Try local unified kernel edits using the previous complete frozen result."""
         if not self.last.get("producer_records"):
             return False
@@ -213,13 +241,17 @@ class FrozenBuildCache:
             raise ValueError("Selective output must be a fresh directory outside the cache")
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             work = Path(tmp)
-            request = dict(previous=str(previous), cache=str(self.producer_cache.resolve()),
-                           source=str(self.kernel_root), kernels=kernels, helpers=helpers, records=self.last["producer_records"])
+            request = dict(previous=str(previous), producer_output=self.last.get("producer_output", str(previous)),
+                           cache=str(self.producer_cache.resolve()),
+                           source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
+                           records=self.last["producer_records"])
             (work / "request.json").write_bytes(_encoded(request))
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
             prefix = str(work / "bytecode")
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=prefix)
+            if worker_path is not None:
+                env["PYTHONPATH"] = worker_path
             result = subprocess.run([sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m",
                                      "taichi_forge_build._kernel_update", str(work)], env=env)
             if result.returncode == 3:
@@ -249,14 +281,31 @@ class FrozenBuildCache:
 
     def record(self, output):
         """Publish only a complete result built against the original inputs."""
+        self._record(output, inputs_verified=False)
+
+    def _record_copy(self, output):
+        # reuse() just verified the input snapshot and every byte it copied.
+        # The native catalog still names the original producer destination.
+        try:
+            record = dict(self.last, output=str(output), toolchain=self.memo,
+                          producer_output=self.last.get("producer_output", self.last["output"]))
+            if self._declared_key is not None:
+                record["declared_recipe"] = self._declared_key
+            self._save_record(record)
+        except OSError:
+            pass
+
+    def _record(self, output, *, inputs_verified):
         output = Path(output).resolve()
         if self.key is None or self.directory.is_relative_to(output):
             return
         try:
             files = {name: file_digest(path) if path else None for name, path in _entries(output)}
-            if not files or self._snapshot() != self.key:
+            if not files or (not inputs_verified and self._snapshot() != self.key):
                 return
             record = dict(version=_RECORD_VERSION, key=self.key, output=str(output), files=files, toolchain=self.memo)
+            if self._declared_key is not None:
+                record["declared_recipe"] = self._declared_key
             if self.kernel_root is not None:
                 from ._kernel_edits import module_bodies
 
@@ -273,17 +322,20 @@ class FrozenBuildCache:
                 if (cache / "unified/latest.json").is_file() and (cache / "portable/declarations/latest.json").is_file():
                     record["producer_records"] = [file_digest(cache / rel) for rel in (
                         "unified/latest.json", "portable/declarations/latest.json")]
-            raw = _encoded(record)
-            self.directory.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as stream:
-                tmp = Path(stream.name)
-                try:
-                    stream.write(hashlib.sha256(raw).hexdigest().encode() + b"\n" + raw)
-                    stream.close()
-                    os.replace(tmp, self.directory / "last-build")
-                finally:
-                    stream.close()
-                    tmp.unlink(missing_ok=True)
+            self._save_record(record)
         except OSError:
             # An optional cache update must not invalidate a successful build.
             return
+
+    def _save_record(self, record):
+        raw = _encoded(record)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as stream:
+            tmp = Path(stream.name)
+            try:
+                stream.write(hashlib.sha256(raw).hexdigest().encode() + b"\n" + raw)
+                stream.close()
+                os.replace(tmp, self.directory / "last-build")
+            finally:
+                stream.close()
+                tmp.unlink(missing_ok=True)

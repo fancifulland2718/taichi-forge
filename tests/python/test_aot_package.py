@@ -710,6 +710,35 @@ def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path):
     assert not attempt().reuse(out)
 
 
+def test_declared_recipe_hit_precedes_import_but_direct_exports_check_the_request(tmp_path):
+    from taichi_forge_build import FrozenBuildCache
+
+    src = tmp_path / "src"
+    src.mkdir()
+    kernel = src / "mod.py"
+    kernel.write_text("value = 1")
+    output = tmp_path / "previous"
+    fresh = tmp_path / "fresh"
+    roots = [("mod", str(kernel))]
+
+    def recipe():
+        return FrozenBuildCache(tmp_path / "frozen", inputs=[src], toolchain=[], settings="fixed invocation",
+                                unified_library=(src, tmp_path / "producer"))
+
+    first = recipe()
+    assert not first.reuse(output)
+    assert first.restore_unified_export(output, roots, ["x64"], {}, {}) is None
+    output.mkdir()
+    (output / "package.json").write_text('{"targets":["x64"]}')
+    first.record(output)
+    assert recipe().reuse(output)
+    assert recipe().restore_unified_export(fresh, roots, ["vulkan"], {}, {}) is None
+    assert recipe().restore_unified_export(fresh, roots, ["x64"], {}, {"debug": True}) is None
+    assert recipe().restore_unified_export(fresh, roots, ["x64"], {}, {}) == {"targets": ["x64"]}
+    kernel.write_text("value = 2")
+    assert not recipe().reuse(output)
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_owner_borrows_its_guarded_dense_field(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot._unified_library import select_manifest
@@ -34102,9 +34131,9 @@ def clear(x: ti.types.ndarray(dtype=ti.i32, ndim=1)):
 
 def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, monkeypatch):
     import os
+    import shutil
     import subprocess
     import sys
-    from taichi_forge_build import FrozenBuildCache
 
     src = tmp_path / "src"
     src.mkdir()
@@ -34134,37 +34163,34 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "bytecode"))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     producer = tmp_path / "producer"
-    def frozen():
-        return FrozenBuildCache(tmp_path / "frozen", inputs=[src], toolchain=[], settings="shared",
-                                unified_library=(src, producer))
-
-    def export(output, cache):
-        script = ("import left, right, peer, scene, sys, taichi_forge as ti; "
+    def export(output, cache, *, frozen=True, targets=None):
+        script = ("import left, right, peer, scene, json, sys, taichi_forge as ti; "
+                  "from taichi_forge_build import FrozenBuildCache; "
+                  "ti.init(arch=ti.cpu, fast_math=False, cpu_max_num_threads=2); "
+                  "index = FrozenBuildCache(sys.argv[4], inputs=[sys.argv[2]], toolchain=[], settings='shared', "
+                  "unified_library=(sys.argv[2], sys.argv[3])) if sys.argv[5]=='1' else sys.argv[3]; "
                   "ti.aot.export_package([left,right,peer,scene], sys.argv[1], source_root=sys.argv[2], "
-                  "build_cache=sys.argv[3], artifact_format='unified-bc-library')")
-        subprocess.run([sys.executable, "-B", "-c", script, str(output), str(src), str(cache)], check=True)
+                  "build_cache=index, arch=json.loads(sys.argv[6]), artifact_format='unified-bc-library')")
+        subprocess.run([sys.executable, "-B", "-c", script, str(output), str(src), str(cache),
+                        str(tmp_path / "frozen"), str(int(frozen)), json.dumps(targets)], check=True)
 
     previous = tmp_path / "original"
-    build = frozen()
-    assert not build.reuse(previous)
     export(previous, producer)
     declarations = json.loads((producer / "portable/declarations/latest.json").read_bytes())
     assert "uncaptured_imports" in declarations
-    build.record(previous)
+    export(tmp_path / "unchanged", producer)
+    shutil.rmtree(previous)
     for old, new in ((1, 3), (3, 5)):
         helper.write_text(helper.read_text().replace(f"x + {old}", f"x + {new}"))
-        build = frozen()
         output = tmp_path / f"plus-{new}"
-        assert not build.reuse(previous)
-        assert build.rebuild_kernel(output)
+        export(output, producer)
         counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
         assert counts["rebuilt_kernels"] == ["left.run", "meter.Meter.read", "right.run"]
         assert counts["rebuilt_helpers"] == ["utility.adjust"]
-        build.record(output)
         previous = output
 
     reference = tmp_path / "reference"
-    export(reference, tmp_path / "independent")
+    export(reference, tmp_path / "independent", frozen=False)
     def files(root):
         return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
     assert files(previous) == files(reference)
@@ -34178,11 +34204,16 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
         assert package.module("meter").Meter().sample() == (8, 12)
         assert package.module("scene").Scene().sample() == 16
     caller = src / "scene.py"
+    only_cpu = tmp_path / "cpu-target"
+    export(only_cpu, producer, targets=["cpu"])
+    assert json.loads((only_cpu / "package.json").read_bytes())["targets"] == ["x64"]
     caller.write_text(caller.read_text().replace("meter.read(11)", "meter.read(9)"))
     helper.write_text(helper.read_text().replace("x + 5", "x + 6"))
-    build = frozen()
-    assert not build.reuse(previous)
-    assert not build.rebuild_kernel(tmp_path / "changed-host-domain")
+    output = tmp_path / "changed-host-domain"
+    export(output, producer, targets=["cpu"])
+    assert "rebuilt_helpers" not in json.loads((producer / "unified/latest.json").read_bytes())["produce"]
+    with Runtime("cpu") as runtime, load_package(runtime, output) as package:
+        assert package.module("scene").Scene().sample() == 15
 
 
 def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, monkeypatch):

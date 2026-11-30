@@ -2046,7 +2046,13 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
         build_cache = default_cache_directory(package, source_root, arch, artifact_format)
     elif build_cache is False:
         build_cache = None
-    if build_cache is not None and Path(build_cache).resolve().is_relative_to(output):
+    from taichi_forge_build import FrozenBuildCache
+
+    frozen = isinstance(build_cache, FrozenBuildCache)
+    if frozen and artifact_format != "unified-bc-library":
+        raise ValueError("A frozen producer recipe requires unified-bc-library")
+    directory = build_cache.producer_cache if frozen else build_cache
+    if directory is not None and Path(directory).resolve().is_relative_to(output):
         raise ValueError("Build cache index must be outside the package output")
     if artifact_format == "unified-bc-library":
         from ._unified_package import export_library
