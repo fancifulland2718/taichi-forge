@@ -3,6 +3,17 @@ import ast
 import hashlib
 
 
+def _value_operands(expr):
+    """Keep reads and calls in evaluation order, across ordinary arithmetic."""
+    if isinstance(expr, ast.BinOp) and not isinstance(expr.op, ast.MatMult):
+        yield from _value_operands(expr.left)
+        yield from _value_operands(expr.right)
+    elif isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub, ast.Invert)):
+        yield from _value_operands(expr.operand)
+    elif not (isinstance(expr, ast.Constant) and type(expr.value) in (int, float)):
+        yield expr
+
+
 def module_bodies(path, expected_digest):
     raw = path.read_bytes()
     if b".kernel" not in raw or hashlib.sha256(raw).hexdigest() != expected_digest:
@@ -32,12 +43,15 @@ def module_bodies(path, expected_digest):
         outside.update(code[cursor:start])
         outside.update(b"\0")
         bodies[fn.name] = hashlib.sha256(code[start:end]).hexdigest()
-        # An edit that adds an import, a Python call or a static branch can
-        # change module discovery and declaration coverage. Admit arithmetic
-        # literal edits first and let the ordinary producer resolve the rest.
+        # This identifies a candidate. The producer still compiles the exact
+        # edited body and compares its bindings, requirements and imports.
         for stmt in fn.body:
             for node in ast.walk(stmt):
-                if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return)) and node.value is not None:
+                    # Wrap every value, including a lone operand. A tuple in
+                    # the source remains one operand, distinct from this list.
+                    node.value = ast.Tuple(elts=list(_value_operands(node.value)), ctx=ast.Load())
+                elif isinstance(node, ast.Constant) and type(node.value) in (int, float):
                     node.value = type(node.value)(0)
             outside.update(ast.dump(stmt).encode())
         cursor = end

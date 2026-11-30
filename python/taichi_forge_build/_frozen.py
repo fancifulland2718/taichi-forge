@@ -10,6 +10,8 @@ from pathlib import Path
 
 from ._digests import _hash, checked_file_digest, file_digest
 
+_RECORD_VERSION = 2
+
 
 def _encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
@@ -81,7 +83,7 @@ class FrozenBuildCache:
             checksum, raw = (self.directory / "last-build").read_bytes().split(b"\n", 1)
             if hashlib.sha256(raw).hexdigest().encode() == checksum:
                 record = json.loads(raw)
-                if isinstance(record, dict) and record.get("version") == 1:
+                if isinstance(record, dict) and record.get("version") == _RECORD_VERSION:
                     self.last = record
         except (OSError, ValueError):
             pass
@@ -250,7 +252,7 @@ class FrozenBuildCache:
             files = {name: file_digest(path) if path else None for name, path in _entries(output)}
             if not files or self._snapshot() != self.key:
                 return
-            record = dict(version=1, key=self.key, output=str(output), files=files, toolchain=self.memo)
+            record = dict(version=_RECORD_VERSION, key=self.key, output=str(output), files=files, toolchain=self.memo)
             if self.kernel_root is not None:
                 from ._kernel_edits import module_bodies
 

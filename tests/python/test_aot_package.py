@@ -34040,6 +34040,39 @@ class Model:
         np.testing.assert_array_equal(solver.output.to_numpy(), [2, 3, 4])
 
 
+def test_frozen_kernel_edit_preserves_operands_and_control_flow(tmp_path):
+    import hashlib
+    from taichi_forge_build._kernel_edits import module_bodies
+
+    path = tmp_path / "example.py"
+    source = """@ti.kernel
+def update(x, y, z):
+    for i in range(x.shape[0] - 1):
+        if y[i] + 1 > 0:
+            z[i] = (sample(x[i + 1]) + y[i]) * 2
+"""
+
+    def shape(text):
+        raw = text.encode()
+        path.write_bytes(raw)
+        return module_bodies(path, hashlib.sha256(raw).hexdigest())[0]
+
+    before = shape(source)
+    formula = "(sample(x[i + 1]) + y[i]) * 2"
+    assert before == shape(source.replace(formula, "-sample(x[i + 1]) + 3 * y[i]"))
+    for old, new in (
+        (formula, "y[i] + sample(x[i + 1])"),
+        (formula, "sample(x[i + 1]) + sample(x[i + 1]) + y[i]"),
+        ("sample(x", "other(x"),
+        ("x[i + 1]", "x[i - 1]"),
+        ("z[i] =", "x[i] ="),
+        ("if y[i] +", "if y[i] -"),
+        ("range(x.shape[0] -", "range(x.shape[0] +"),
+        (formula, "(sample(x[i + 1]), y[i])"),
+    ):
+        assert before != shape(source.replace(old, new)), new
+
+
 def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, monkeypatch):
     import os
     import subprocess
@@ -34070,9 +34103,9 @@ def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, mon
     assert not build.reuse(previous)
     full(previous, producer)
     build.record(previous)
-    for name, number in (("left", 7), ("right", 9)):
+    for name, expression in (("left", "3 * x[0] - 7"), ("right", "x[0] + 9")):
         path = src / (name + ".py")
-        path.write_text(path.read_text().replace("+ 1", f"+ {number}"))
+        path.write_text(path.read_text().replace("x[0] + 1", expression))
         output = tmp_path / (name + "-build")
         build = frozen()
         assert not build.reuse(previous)

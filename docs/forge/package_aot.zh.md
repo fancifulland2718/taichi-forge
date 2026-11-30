@@ -39,7 +39,7 @@ ti.aot.export_package(
 
 可重现的冻结配方可以在导入前端前复用整份定义目录。每次构建创建 `taichi_forge_build.FrozenBuildCache(cache_dir, inputs=[...], toolchain=[...], settings=...)`，声明生产者实际读取的源码、配置和外部文件。先调用 `reuse(output)`，未命中时沿正常导出器写入新目录，成功后调用 `record(destination)`。保留上次的完整目录，即可恢复到其他目的地。只在组 wheel 时用到的示例和指南可以单独更新。
 
-统一 LLVM 库的冻结配方可传入 `unified_library=(source_root, producer_cache_dir)`，并将源码根列入 `inputs`。整包 `reuse` 未命中时，调用 `rebuild_kernel(新目录)` 尝试局部构建。目前支持修改单个独立 Kernel 函数体中的数值常量，要求绑定与引用的 Helper 保持相容。返回 `False` 时走普通导出。两条路径都在成功后用 `record` 记录完整输出。该配方应声明全部生产输入，Kernel 函数体仅用于设备编译。如果 Host 会读取数值源码来决定其他入口的配置，源码变动应走普通导出。
+统一 LLVM 库的冻结配方可传入 `unified_library=(source_root, producer_cache_dir)`，并将源码根列入 `inputs`。整包 `reuse` 未命中时，调用 `rebuild_kernel(新目录)` 尝试局部构建。单个独立 Kernel 可以修改数值常量，也可以改写赋值或返回值的算式，只要按原顺序读取相同操作数、调用相同 Helper。Producer 会编译新 Kernel 并核对绑定和引用。返回 `False` 时走普通导出。两条路径都在成功后用 `record` 记录完整输出。该配方应声明全部生产输入，Kernel 函数体仅用于设备编译。如果 Host 会读取数值源码来决定其他入口的配置，源码变动应走普通导出。
 
 统一包、CPU bitcode 包和 Vulkan 包都可以复用已有的静态配置分支。条件是上次构建留下了每次访问的完整捕获记录。再次导出时，produce 用当前入口、helper 和资源布局核对记录，连同某个分支缺少必需资源的原因一起检查。记录缺失或依赖改变时，重新探索这组配置。统一包还可复用相应的 Host 绑定。连续修改源码或命中整包缓存后，构建机都可继续使用这些记录。
 
