@@ -238,6 +238,23 @@ def _entry_dependencies(entry, helpers):
     return dependencies
 
 
+def _same_array_slots(before, after):
+    """The rebuilt standalone entry can replace the element dtype of an existing ndarray argument."""
+    if len(before) != len(after):
+        return False
+    for old, new in zip(before, after):
+        if old == new:
+            continue
+        if old["kind"] != "ndarray" or new["kind"] != "ndarray":
+            return False
+        old_element, new_element = old["element"], new["element"]
+        if old_element["kind"] != "scalar" or "dtype" not in new_element:
+            return False
+        if dict(new, element={**new_element, "dtype": old_element["dtype"]}) != old:
+            return False
+    return True
+
+
 def replacement_symbols(old, part, definitions, deps, current_deps, helpers, *, kernel=None):
     for h in helpers:
         if deps["rejected"].get(h, []) != current_deps["rejected"].get(h, []):
@@ -254,7 +271,10 @@ def replacement_symbols(old, part, definitions, deps, current_deps, helpers, *, 
         mapping = {s: after[k] for k, s in before.items()}
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
-        if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - {"symbol", "dependencies"})
+        replaced = {"symbol", "dependencies"}
+        if kernel and _same_array_slots(left["arguments"], right["arguments"]):
+            replaced.add("arguments")
+        if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
                 or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)
                 or new != s and new in old.manifest["entries"]):
             raise ValueError("Changed entry binding: " + left["definition"])
@@ -297,12 +317,6 @@ def _native_metadata(name, old, part, mapping):
             kind, sep, sym = line.partition(":")
             lines.append(kind + sep + mapping.get(sym, sym))
         return "\n".join(sorted(lines)).encode()
-    if name == "unified_abi.json":
-        rows = json.loads(old.read(name))
-        current = {r["key"]: r["value"] for r in json.loads(part.read(name))}
-        if any(current[mapping[r["key"]]] != r["value"] for r in rows if r["key"] in mapping):
-            raise ValueError("Kernel ABI changed")
-        return encoded(_rename_rows(rows, mapping))
     if name == "value_parameters.json":
         table = json.loads(old.read(name))
         before = _value_types(table)
@@ -335,7 +349,24 @@ def _entry_records(raw):
     return {"component_contracts/" + digest + ".json" for _, digest in json.loads(raw).get("references", ())}
 
 
-def _write_archive(old, part, mapping, deps, current_deps, out):
+def _linked_signatures(rows, current, mapping, *, changed_arguments):
+    retired = set()
+    linked = []
+    for row in rows:
+        symbol, signature = row["key"], row["value"]
+        if symbol in mapping:
+            symbol = mapping[symbol]
+            if signature != current[symbol]:
+                if symbol not in changed_arguments:
+                    raise ValueError("Kernel ABI changed")
+                retired.add(signature)
+                signature = current[symbol]
+        linked.append(dict(row, key=symbol, value=signature))
+    live = {r["value"] for r in linked}
+    return sorted(linked, key=lambda r: r["key"]), live, retired - live
+
+
+def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_arguments):
     index = old.index
     new_symbols = set(mapping.values())
     roots = dict(sorted((mapping.get(s, s), part.index["entries"][mapping[s]] if s in mapping else unit)
@@ -352,6 +383,11 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
         raw = old.entry_document(name)
         previous_records.update(_entry_records(raw))
     required_records = set()
+    current = {r["key"]: r["value"] for r in json.loads(part.read("unified_abi.json"))}
+    signatures, live_signatures, retired = _linked_signatures(
+        json.loads(old.read("unified_abi.json")), current, mapping, changed_arguments=changed_arguments)
+    required_records.update("signatures/" + s + ".json" for s in live_signatures)
+    previous_records.update("signatures/" + s + ".json" for s in retired)
 
     logical, written = {}, set()
     with zipfile.ZipFile(out, "w") as target:
@@ -376,7 +412,13 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
         names = (index["members"].keys() - (previous_records - required_records)) | required_records
         for name in sorted(names):
             if not name.startswith(("component_entry_blocks/", ENTRY_PREFIX)):
-                write(name, _native_metadata(name, old, part, mapping) if name in index["members"] else part.read(name))
+                if name == "unified_abi.json":
+                    raw = encoded(signatures)
+                elif name in index["members"]:
+                    raw = _native_metadata(name, old, part, mapping)
+                else:
+                    raw = part.read(name)
+                write(name, raw)
         with tempfile.TemporaryDirectory(dir=out.parent) as directory:
             blocks = _write_units(target, old, part, roots, new_units, old_units - live, Path(directory))
         result = dict(version=3 if blocks else 2, entries=roots, members=logical)
@@ -388,6 +430,8 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
 def relink(old, part, definitions, deps, current_deps, helpers, out, *, kernel=None):
     mapping, targets = replacement_symbols(old, part, definitions, deps, current_deps, helpers, kernel=kernel)
     original = old.manifest["entries"]
+    changed_arguments = {new for s, new in mapping.items()
+                         if original[s]["arguments"] != part.manifest["entries"][new]["arguments"]}
     old.manifest["entries"] = {mapping.get(s, s): part.manifest["entries"][mapping[s]] if s in mapping else row
                                for s, row in original.items()}
     for table in ("entry_bindings", "entry_families"):
@@ -427,7 +471,7 @@ def relink(old, part, definitions, deps, current_deps, helpers, out, *, kernel=N
             raise ValueError("Out-of-tree package file: " + name)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
-    _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm")
+    _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm", changed_arguments=changed_arguments)
     result = dict(old.document, base=encode_manifest(old.manifest),
                   tcm_sha256=hashlib.sha256((out / "code.tcm").read_bytes()).hexdigest())
     (out / "package.json").write_bytes(encoded(result))

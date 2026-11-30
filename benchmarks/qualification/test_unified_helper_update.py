@@ -9,6 +9,28 @@ import textwrap
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
+def test_standalone_ndarray_edit_keeps_signatures_used_by_other_roots():
+    import pytest
+    from benchmarks.qualification._helper_relink import _linked_signatures, _same_array_slots
+
+    arg = dict(name="points", kind="ndarray", ndim=1, element=dict(kind="scalar", dtype="u32", element_shape=[]))
+    wider = dict(arg, element=dict(arg["element"], dtype="u64"))
+    assert _same_array_slots([arg], [wider])
+    assert not _same_array_slots([arg], [dict(wider, ndim=2)])
+    assert not _same_array_slots([arg], [dict(wider, kind="value")])
+
+    edit = {"old": "new"}
+    current = {"new": "wide"}
+    old = {"key": "old", "value": "narrow"}
+    peer = {"key": "unrelated", "value": "narrow"}
+    new = {"key": "new", "value": "wide"}
+    assert _linked_signatures([old, peer], current, edit, changed_arguments={"new"}) == (
+        [new, peer], {"narrow", "wide"}, set())
+    assert _linked_signatures([old], current, edit, changed_arguments={"new"}) == ([new], {"wide"}, {"narrow"})
+    with pytest.raises(ValueError, match="ABI changed"):
+        _linked_signatures([old], current, edit, changed_arguments=set())
+
+
 def test_typed_capture_selection_follows_logical_callee_and_abi():
     from benchmarks.qualification._helper_relink import _capture_signature
 

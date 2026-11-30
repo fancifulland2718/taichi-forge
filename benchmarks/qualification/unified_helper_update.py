@@ -3,8 +3,9 @@
 Pass the previous --baseline, --baseline-source and producer --cache (containing
 unified/latest.json), the edited --source, an independent ordinary --reference
 and a fresh --output. The reference may also be a wheel containing one definition
-package. Edit free helpers or one standalone free kernel. --work-dir holds the
-reusable reverse index. Run in the same producer environment, with the edited
+package. Edit free helpers or one standalone free kernel. An isolated kernel
+can change its array element dtype alongside Host code in the same module.
+--work-dir holds the reusable reverse index. Run in the same producer environment, with the edited
 source on PYTHONPATH for workers.
 A candidate is published only after every delivered file matches the reference.
 Timings exclude building that reference. This is a producer experiment for
@@ -38,7 +39,7 @@ def changed_definitions(before, after, sources):
     paths = files(before)
     if paths != files(after):
         raise ValueError("Source inventory changed")
-    helpers, kernels = [], []
+    helpers, kernels, host_modules = [], [], set()
     for path in sorted(paths):
         old_raw, new_raw = (before / path).read_bytes(), (after / path).read_bytes()
         if old_raw == new_raw:
@@ -58,10 +59,20 @@ def changed_definitions(before, after, sources):
             if ast.dump(a) == ast.dump(b):
                 continue
             kinds = {d.attr for d in getattr(a, "decorator_list", ()) if isinstance(d, ast.Attribute)}
-            if not (isinstance(a, ast.FunctionDef) and isinstance(b, ast.FunctionDef)
-                    and kinds & {"func", "real_func", "kernel"}):
+            if not (isinstance(a, ast.FunctionDef) and isinstance(b, ast.FunctionDef)):
                 raise ValueError("Only free device function bodies may change: " + module)
             a.body, b.body = [], []
+            if not a.decorator_list and not b.decorator_list and ast.dump(a) == ast.dump(b):
+                host_modules.add(module)
+                continue
+            if not kinds & {"func", "real_func", "kernel"}:
+                raise ValueError("Changed unsupported decorator: " + a.name)
+            if "kernel" in kinds:
+                # Keep names, arity, defaults and decorators. Argument changes
+                # are checked against the typed before/after entry contracts.
+                for fn in (a, b):
+                    for param in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs:
+                        param.annotation = None
             if ast.dump(a) != ast.dump(b):
                 raise ValueError("Device signature or decorator changed: " + a.name)
             (kernels if "kernel" in kinds else helpers).append(module + "." + a.name)
@@ -70,6 +81,8 @@ def changed_definitions(before, after, sources):
             raise ValueError("No changed device body in " + module)
     if kernels and (helpers or len(kernels) != 1):
         raise ValueError("A standalone kernel edit must be isolated")
+    if host_modules and (not kernels or host_modules != {kernels[0].rpartition(".")[0]}):
+        raise ValueError("Host edits must share the rebuilt standalone kernel's module")
     if not helpers and not kernels:
         raise ValueError("No device edit")
     return helpers, kernels[0] if kernels else None
