@@ -72,7 +72,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
         environment, schema, facts = compilation.static_preparation.project(
             environment, schema, entry._primal, query_paths=query_paths, owner_type=owner_type)
         compilation.static_policies[entry._primal.func.__qualname__] = facts
-    single_key = None
+    family_key = replay = None
     if compilation is not None and compilation.capture_cache is not None:
         compilation.capture_scope = (None if compilation.object_kernel is entry._primal else
                                      compilation.capture_cache.capture_scope(entry._primal, schema, environment))
@@ -80,16 +80,18 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             compilation.entry_scopes[environment] = compilation.capture_scope
         if compilation.capture_scope is not None and not entry._primal._component_candidates:
             cache = compilation.capture_cache
-            single_key = cache.single_entry_key(compilation.capture_scope, fixed)
-            previous = cache.previous_single_entry(single_key)
-            if previous is not None:
-                code = environment._compile(entry, arguments, owner, template_args, cached_entry=previous)
+            family_key = cache.family_key(compilation.capture_scope, fixed)
+            replay = cache.previous_family(family_key)
+            if replay and len(replay) == 1 and not replay[0][0] and replay[0][1] is not None:
+                _, symbol, digest = replay[0]
+                replay = None
+                code = environment._compile(entry, arguments, owner, template_args, cached_entry=(symbol, digest))
                 if code is not None:
                     if validate_capture is not None:
                         validate_capture(code, owner, environment, schema)
                     if on_compiled is not None:
                         on_compiled(code)
-                    cache.remember_single_entry(single_key, compilation, code)
+                    cache.remember_single_entry(family_key, compilation, code)
                     cache.single_entry_hits += 1
                     return [code]
     domains = {
@@ -133,8 +135,8 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     if not domains and not records:
         code = environment.compile(entry, *arguments, owner=owner, template_args=template_args)
         export_capture(code)
-        if single_key is not None:
-            cache.remember_single_entry(single_key, compilation, code)
+        if family_key is not None:
+            cache.remember_single_entry(family_key, compilation, code)
         return [code]
     initial = {name: values[0] for name, values in domains.items()}
     initial.update((name, True) for name in records)
@@ -146,8 +148,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     # A neighbor differs from the default only at observed, canonical axes.
     # Do not copy and hash an owner's complete declaration for every edge.
     pending, scheduled, codes, covered = deque([{}]), {frozenset()}, [], []
-    visits = [] if single_key is not None else None
-    replay = cache.previous_family(single_key) if single_key is not None else None
+    visits = [] if family_key is not None else None
 
     def select(delta):
         for name in domains:
@@ -193,7 +194,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             else:
                 if rejected is not None:
                     rejected.extend(rejected_visits)
-                cache.remember_family(single_key, updated_visits)
+                cache.remember_family(family_key, updated_visits)
                 cache.entry_family_hits += 1
                 return codes
             # The verified prefix remains in the build-local candidate index.
@@ -289,10 +290,8 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     # One accepted visit covered the entire effective domain, including any
     # fixed outer choices. For a family, every visit must have a restorable
     # outcome, including the absence and guards of any rejected resource.
-    if single_key is not None and len(codes) == len(covered) == 1:
-        cache.remember_single_entry(single_key, compilation, codes[0])
-    elif codes and visits and len({symbol or digest for _, symbol, digest in visits}) == len(covered):
-        cache.remember_family(single_key, visits)
+    if codes and visits and len({symbol or digest for _, symbol, digest in visits}) == len(covered):
+        cache.remember_family(family_key, visits)
     return codes
 
 

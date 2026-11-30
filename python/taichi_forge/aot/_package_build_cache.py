@@ -368,7 +368,6 @@ class PackageBuildCache:
         self.syntax_records = {}
         self.entry_projections = {}
         self.entry_projection_hits = 0
-        self.single_entries = {}
         self.single_entry_hits = 0
         self.entry_families = {}
         self.entry_family_hits = 0
@@ -732,26 +731,15 @@ class PackageBuildCache:
                     digest=_capture_digest(scope_key, symbol, compressed),
                     variant=PackageBuildCache._variant(facts))
 
-    def single_entry_key(self, scope, fixed):
+    def family_key(self, scope, fixed):
         from taichi_forge_runtime._static_values import static_key
 
         return value_digest((scope.key, {name: static_key(value) for name, value in (fixed or {}).items()}))
 
-    def previous_single_entry(self, key):
-        previous = self.previous.get("single_entries")
-        record = previous.get(key) if isinstance(previous, dict) else None
-        if not isinstance(record, list) or len(record) != 3:
-            return None
-        symbol, digest, checksum = record
-        if isinstance(symbol, str) and isinstance(digest, str) and checksum == value_digest((key, symbol, digest)):
-            return symbol, digest
-        return None
-
     def remember_single_entry(self, key, compilation, code):
         digest = getattr(code, "_package_capture_digest", None)
         if digest:
-            symbol = compilation.symbol(code)
-            self.single_entries[key] = [symbol, digest, value_digest((key, symbol, digest))]
+            self.remember_family(key, [({}, compilation.symbol(code), digest)])
 
     def previous_family(self, key):
         previous = self.previous.get("entry_families")
@@ -1038,4 +1026,4 @@ class PackageBuildCache:
                     inputs=dict(self.identity.inputs) if self.identity else {}, toolchain_files=self.toolchain_files,
                     objects=self.objects, captures=self.captures, rejections=self.rejections, method_inputs=self.method_inputs,
                     module_syntax=self.syntax_records, layouts=self.layout_records, entry_projections=self.entry_projections,
-                    single_entries=self.single_entries, entry_families=self.entry_families, call_offsets=self.call_offsets)
+                    entry_families=self.entry_families, call_offsets=self.call_offsets)

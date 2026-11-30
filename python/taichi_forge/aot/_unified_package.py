@@ -188,9 +188,10 @@ def _worker(request):
             counts["entry_projection_reuses"] = cache.entry_projection_hits
             counts["entry_projection_records"] = len(cache.entry_projections)
             counts["single_entry_reuses"] = cache.single_entry_hits
-            counts["single_entry_records"] = len(cache.single_entries)
+            singles = sum(len(family["visits"]) == 1 for family in cache.entry_families.values())
+            counts["single_entry_records"] = singles
             counts["entry_family_reuses"] = cache.entry_family_hits
-            counts["entry_family_records"] = len(cache.entry_families)
+            counts["entry_family_records"] = len(cache.entry_families) - singles
             counts["helper_caller_relinks"] = cache.relinker.restores
             counts["helper_rejection_reuses"] = cache.relinker.rejections
             (directory.parent / "portable-declarations.json").write_bytes(_bytes(cache.declaration_record()))

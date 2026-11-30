@@ -1008,8 +1008,8 @@ class Reader:
         if label == "receipts":
             history = cache / "portable/declarations/latest.json"
             previous = json.loads(history.read_bytes())
-            for record in previous["single_entries"].values():
-                record[2] = "broken"
+            for record in previous["entry_families"].values():
+                record["digest"] = "broken"
             for record in previous["entry_projections"].values():
                 record["digest"] = "broken"
             history.write_text(json.dumps(previous), encoding="utf8")
