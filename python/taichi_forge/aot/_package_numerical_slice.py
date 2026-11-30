@@ -8,10 +8,11 @@ _SYMBOL = re.compile(r"'([A-Za-z_][A-Za-z_0-9]*)'")
 
 
 class NumericalSlice:
-    def __init__(self, baseline, modules, definitions):
+    def __init__(self, baseline, modules, definitions, template_calls=None):
         self.host = Path(baseline) / "host"
         self.modules = frozenset(modules)
         self.definitions = frozenset(definitions)
+        self.template_calls = template_calls
 
     def needs(self, module, definition):
         return (module + "." + definition["name"] in self.definitions
@@ -19,7 +20,7 @@ class NumericalSlice:
                 or definition.get("closure_identity") in self.definitions)
 
     def bind_host(self, projected, entries, relative):
-        if all(name in entries for name in projected.names):
+        if self.template_calls is None and all(name in entries for name in projected.names):
             return projected.bind(entries)
         # Recover only the unvisited slots from the previously published Host
         # template. Compare every intervening literal, including its suffix.

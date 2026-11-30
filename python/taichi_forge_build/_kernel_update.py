@@ -9,7 +9,9 @@ import sys
 from zipfile import BadZipFile, ZipFile
 
 from ._helper_relink import affected_entries, numerical_actions, replacement_symbols
-from ._unified_relink import View, _same_array_slots, dependency_index, encoded, link_replacements, standalone_entries
+from ._unified_relink import (
+    View, _same_array_slots, dependency_index, encoded, link_replacements, source_module, standalone_entries,
+)
 
 
 def _commit_declarations(before, after, mapping, removed_rejections, new_rejections):
@@ -111,6 +113,7 @@ def rebuild(work, request):
         if Path(state["output"]) != baseline or state.get("tcm_sha256") != old.document["tcm_sha256"]:
             return False
         deps = dependency_index(declarations)
+        selection = {}
         if helpers:
             # Missing replay data is distinguishable from an unvisited helper.
             # Older producers did not report unreplayable prefixes.
@@ -122,19 +125,32 @@ def rebuild(work, request):
                         for refs in row.get("dependencies", {}).values() for _, ref in refs):
                     return False
             modules, actions, needs_context = numerical_actions(old.manifest, original, deps, helpers)
-            # Template call sites and unsuccessful resource choices can originate
-            # outside the defining modules. Ordinary named entries are self-contained
-            # only if their independently captured dispatch matches below.
-            requires_call_sites = any(name in old.manifest.get(table, {}) for name in actions
-                                      for table in ("function_entries", "closure_entries"))
-            roots = old.manifest["module_roots"] if needs_context or requires_call_sites else modules
+            functions = old.manifest.get("function_entries", {})
+            templates = functions.keys() & actions
+            if needs_context or old.manifest["closure_entries"].keys() & actions:
+                # Negative choices and closure factories still need their Host call sites.
+                roots = old.manifest["module_roots"]
+            elif templates:
+                # Only device arithmetic changed. The completed Host dispatch
+                # already identifies the concrete receivers, inputs and values.
+                owners = {owner for name in templates for owner in functions[name]["owners"]}
+                modules = sorted(set(modules) | {source_module(old.manifest, owner) for owner in owners})
+                inputs = {kind for name in templates for cases in functions[name]["owners"].values()
+                          for case in cases for kind in case.get("inputs", {}).values()}
+                roots = sorted(set(modules) | {source_module(old.manifest, kind) for kind in inputs})
+                selection["template_calls"] = {
+                    name: dict(receiver=row["receiver"], owners=row["owners"] if name in templates else {})
+                    for name, row in functions.items()
+                }
+            else:
+                roots = modules
         else:
             original = _independent(old, deps, kernels)
             roots = modules = changed_modules
             actions = kernels
         export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                        old.document["target_capabilities"], source, local,
-                       numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions))
+                       numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
         partial_state = json.loads((catalog / "latest.json").read_bytes())
         if any(partial_state[k] != state[k] for k in ("context", "native_context")):
             return False

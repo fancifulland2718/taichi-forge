@@ -152,6 +152,10 @@ def _worker(request):
             raise ValueError(f"Unified export root changed origin: {name}")
         roots.append(module)
     source_root = request["source_root"]
+    selection = request.get("numerical_slice")
+    if selection is not None:
+        from ._package_numerical_slice import NumericalSlice
+        selection = NumericalSlice(**selection)
     with _preflight_gc():
         inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         files, _, discovery, _, modules, _, packages, syntax = inputs
@@ -161,8 +165,9 @@ def _worker(request):
             cache = PackageBuildCache(Path(cache_dir) / "portable" / "declarations", files, modules,
                                       packages, (), "unified-bc-library", discovery=discovery, assets=assets)
             previous = _restore_leaf_cache(Path(cache_dir) / "unified", directory.parent, cache)
-        declarations = _preflight_package(roots, inputs=inputs, build_cache=cache, portable=True,
-                                          preflight_cache=cache_dir)
+        declarations = _preflight_package(
+            roots, inputs=inputs, build_cache=cache, portable=True, preflight_cache=cache_dir,
+            template_calls=selection.template_calls if selection else None)
         del inputs, files, modules
     preflight = time.perf_counter()
     with PackageCompilation(portable=True) as compilation, ExitStack() as files:
@@ -172,10 +177,6 @@ def _worker(request):
         projection = _Projection(directory, Path(request["staging"]),
                                  cache_links=cache is not None and cache.object_context is not None,
                                  previous=previous)
-        selection = request.get("numerical_slice")
-        if selection is not None:
-            from ._package_numerical_slice import NumericalSlice
-            selection = NumericalSlice(**selection)
         manifest, documents = _export_package(directory, declarations, source_root, (), "unified-bc-library", compilation,
                                               cache, assets, projection=projection, numerical_slice=selection)
         if cache is not None and cache.object_context is not None:

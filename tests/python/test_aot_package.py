@@ -34117,6 +34117,19 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
             f"def run(x: ti.types.ndarray(dtype=ti.i32, ndim=1)):\n    x[0] = {expression}\n")
     with (src / "peer.py").open("a") as peer:
         peer.write("@ti.kernel\ndef double(x: ti.i32) -> ti.i32:\n    return x * 2\n")
+    (src / "meter.py").write_text(
+        "import taichi_forge as ti\nfrom utility import adjust\n@ti.data_oriented\nclass Meter:\n"
+        "    def __init__(self):\n        scope = ti.experimental.ResourceScope(self)\n"
+        "        scope.value = scope.field(ti.i32, shape=())\n"
+        "    @ti.kernel\n    def read(self, bias: ti.template()) -> ti.i32:\n"
+        "        return adjust(self.value[None]) + bias\n"
+        "    def sample(self):\n        return self.read(3), self.read(7)\n")
+    # The call with bias=11 is outside the numerical module's import closure.
+    (src / "scene.py").write_text(
+        "import taichi_forge as ti\nfrom meter import Meter\n@ti.data_oriented\nclass Scene:\n"
+        "    def __init__(self):\n        scope = ti.experimental.ResourceScope(self)\n"
+        "        scope.meter = Meter()\n"
+        "    def sample(self):\n        return self.meter.read(11)\n")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(src), os.environ.get("PYTHONPATH", ""))))
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "bytecode"))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
@@ -34126,8 +34139,8 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
                                 unified_library=(src, producer))
 
     def export(output, cache):
-        script = ("import left, right, peer, sys, taichi_forge as ti; "
-                  "ti.aot.export_package([left,right,peer], sys.argv[1], source_root=sys.argv[2], "
+        script = ("import left, right, peer, scene, sys, taichi_forge as ti; "
+                  "ti.aot.export_package([left,right,peer,scene], sys.argv[1], source_root=sys.argv[2], "
                   "build_cache=sys.argv[3], artifact_format='unified-bc-library')")
         subprocess.run([sys.executable, "-B", "-c", script, str(output), str(src), str(cache)], check=True)
 
@@ -34145,7 +34158,7 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
         assert not build.reuse(previous)
         assert build.rebuild_kernel(output)
         counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
-        assert counts["rebuilt_kernels"] == ["left.run", "right.run"]
+        assert counts["rebuilt_kernels"] == ["left.run", "meter.Meter.read", "right.run"]
         assert counts["rebuilt_helpers"] == ["utility.adjust"]
         build.record(output)
         previous = output
@@ -34162,6 +34175,14 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
             package.module(name).run(value)
             assert value.to_numpy().tolist() == [expected]
         assert package.module("peer").double(7) == 14
+        assert package.module("meter").Meter().sample() == (8, 12)
+        assert package.module("scene").Scene().sample() == 16
+    caller = src / "scene.py"
+    caller.write_text(caller.read_text().replace("meter.read(11)", "meter.read(9)"))
+    helper.write_text(helper.read_text().replace("x + 5", "x + 6"))
+    build = frozen()
+    assert not build.reuse(previous)
+    assert not build.rebuild_kernel(tmp_path / "changed-host-domain")
 
 
 def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, monkeypatch):

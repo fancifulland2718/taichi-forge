@@ -487,7 +487,13 @@ class _FunctionSyntax:
         return frozenset(part.id for part in ast.walk(expression) if isinstance(part, ast.Name))
 
 
-def discover(sources, imported, *, preparation_receivers=None, preparation_guards=None, resource_inventory=None):
+def _bind_template(entry_definitions, identity, receiver, parameters):
+    for item in entry_definitions:
+        item.update(free_template=receiver, function_templates=parameters, function_identity=identity)
+
+
+def discover(sources, imported, *, preparation_receivers=None, preparation_guards=None, resource_inventory=None,
+             template_calls=None):
     from taichi_forge.types.annotations import Template
     from taichi_forge.graph import GraphBuilder
     from taichi_forge.lang.field import ScalarField
@@ -616,6 +622,26 @@ def discover(sources, imported, *, preparation_receivers=None, preparation_guard
             requested.setdefault(method, []).append((identity, name, item))
     if not kernels and not requested and preparation_receivers is None:
         return {}, []
+
+    if template_calls is not None and not requested:
+        # Host source, declarations and template signatures have the same
+        # frozen inputs. Bind the recorded calls to current kernel objects.
+        result = {}
+        for entry, (_, definition, parameters) in kernels.items():
+            identity = entry.__module__ + "." + entry.__qualname__
+            descriptor = template_calls.get(identity)
+            if descriptor is None:
+                continue
+            receiver = descriptor["receiver"]
+            _bind_template(kernel_definitions[entry], identity, receiver, parameters)
+            for owner, cases in descriptor["owners"].items():
+                for case in cases:
+                    result.setdefault(owner, []).append(dict(
+                        kernel=entry, definition=identity, receiver=receiver, templates=case["values"],
+                        resources=case.get("resources", {}), owner_inputs=case.get("inputs", {}),
+                        field_inputs=case.get("fields", {}), node=definition["node"],
+                    ))
+        return result, []
 
     # A public constructor annotation names a source class, not the last
     # resource context produced for that class. Preserve its declared family
@@ -2186,10 +2212,7 @@ def discover(sources, imported, *, preparation_receivers=None, preparation_guard
                 continue
             receiver = next(iter(receivers))
             public_identity = kernel.__module__ + "." + kernel.__qualname__
-            for item in kernel_definitions[kernel]:
-                item["free_template"] = receiver
-                item["function_templates"] = parameters
-                item["function_identity"] = public_identity
+            _bind_template(kernel_definitions[kernel], public_identity, receiver, parameters)
             for identity, _, values, resources, owner_inputs, field_inputs in sorted(identities, key=repr):
                 result.setdefault(identity, []).append(
                     dict(

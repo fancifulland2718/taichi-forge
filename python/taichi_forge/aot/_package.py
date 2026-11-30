@@ -1800,16 +1800,16 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None):
 
 
 def _preflight_package(package, *, arch=None, source_root=None, inputs=None, build_cache=None, portable=False,
-                       preflight_cache=None):
+                       preflight_cache=None, template_calls=None):
     if preflight_cache is None and build_cache is not None:
         preflight_cache = build_cache.directory
     if inputs is None:
         inputs = _package_source_inputs(package, arch, source_root, build_cache=preflight_cache)
     with reuse_factory_sources(preflight_cache), reuse_declaration_syntax():
-        return _resolve_declarations(inputs, build_cache, portable)
+        return _resolve_declarations(inputs, build_cache, portable, template_calls)
 
 
-def _resolve_declarations(inputs, build_cache, portable):
+def _resolve_declarations(inputs, build_cache, portable, template_calls=None):
     """Resolve declarations once the current sources and imported bindings are known."""
     source_files, namespaces, dependency_report, application_modules, imported_modules, target_arch, packages, syntax = inputs
     sources, failures = [], []
@@ -1912,7 +1912,8 @@ def _resolve_declarations(inputs, build_cache, portable):
     from ._package_function_inputs import discover as discover_function_inputs
 
     try:
-        function_inputs, input_failures = discover_function_inputs(sources, imported_modules)
+        function_inputs, input_failures = discover_function_inputs(
+            sources, imported_modules, template_calls=template_calls)
     except ValueError as error:
         raise PackageExportError(str(error)) from error
     signatures = input_failures + _signature_failures(sources, imported_modules)
