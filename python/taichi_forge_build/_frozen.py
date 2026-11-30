@@ -15,6 +15,18 @@ def _encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _install_cache_file(source, target):
+    import shutil
+
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        shutil.copyfile(source, tmp)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _raise(error):
     raise error
 
@@ -47,10 +59,15 @@ class FrozenBuildCache:
     trees. Source bytecode caches are excluded; use source-based producers.
     """
 
-    def __init__(self, directory, *, inputs, toolchain, settings):
+    def __init__(self, directory, *, inputs, toolchain, settings, unified_library=None):
         self.directory = Path(directory).resolve()
         self.inputs = tuple(Path(p).absolute() for p in inputs)
         self.toolchain = tuple(Path(p).absolute() for p in toolchain)
+        self.kernel_root, self.producer_cache = ((Path(root).absolute() for root in unified_library)
+                                                 if unified_library is not None else (None, None))
+        if self.kernel_root is not None and self.kernel_root not in self.inputs:
+            raise ValueError("The numerical source root must be a declared frozen input")
+        self.snapshot_files = {}
         if any(self.directory.is_relative_to(p.resolve()) for p in self.inputs + self.toolchain):
             raise ValueError("Frozen build cache must be outside the input trees")
         # The cold producer may extend sys.path and initialize native loaders.
@@ -87,9 +104,51 @@ class FrozenBuildCache:
                         rows[name] = file_digest(path)
                 files[str(root)] = (str(resolved), rows)
         self.memo = memo
+        self.snapshot_files = files
+        return self._key(files)
+
+    def _key(self, files):
         h = hashlib.sha256(self.context)
         h.update(_encoded(files))
         return h.hexdigest()
+
+    def _changed_kernel(self, previous):
+        """Identify a single numerical body change relative to a verified output."""
+        if self.kernel_root is None or self.key is None or self.key == self.last.get("key"):
+            return None
+        from ._kernel_edits import module_bodies
+
+        try:
+            if previous.resolve() != Path(self.last["output"]) or not previous.is_dir():
+                return None
+            root = str(self.kernel_root)
+            resolved, rows = self.snapshot_files[root]
+            saved = self.last["kernel_modules"]
+            changed = [name for name, (digest, _) in saved.items() if rows.get(name) != digest]
+            if len(changed) != 1:
+                return None
+            name, = changed
+            digest, before = saved[name]
+            # Substitute just these bytes. All other files, imports, assets,
+            # environment, compiler and recipe settings must match the last build.
+            restored = dict(self.snapshot_files)
+            restored[root] = (resolved, {**rows, name: digest})
+            if self._key(restored) != self.last["key"]:
+                return None
+            source = self.kernel_root / name
+            after = module_bodies(source, rows[name])
+            if not after or before[0] != after[0] or before[1].keys() != after[1].keys():
+                return None
+            bodies = [k for k in after[1] if before[1][k] != after[1][k]]
+            if len(bodies) != 1:
+                return None
+            if {rel: file_digest(path) if path else None for rel, path in _entries(previous)} != self.last["files"]:
+                return None
+            module = Path(name).with_suffix("")
+            parts = module.parent.parts if module.name == "__init__" else module.parts
+            return ".".join((*parts, bodies[0]))
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
 
     def reuse(self, output):
         """Return True for a verified existing output or a copy at a new destination."""
@@ -133,6 +192,55 @@ class FrozenBuildCache:
         except (OSError, KeyError, TypeError, ValueError):
             return False
 
+    def rebuild_kernel(self, output):
+        """Try an isolated unified kernel edit using the previous complete frozen result."""
+        if not self.last.get("producer_records"):
+            return False
+        previous = Path(self.last["output"])
+        kernel = self._changed_kernel(previous)
+        if kernel is None:
+            return False
+        import subprocess
+
+        output = Path(output).resolve()
+        if output.exists() or self.directory.is_relative_to(output):
+            raise ValueError("Selective output must be a fresh directory outside the cache")
+        with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+            work = Path(tmp)
+            request = dict(previous=str(previous), cache=str(self.producer_cache.resolve()),
+                           source=str(self.kernel_root), kernel=kernel, records=self.last["producer_records"])
+            (work / "request.json").write_bytes(_encoded(request))
+            # Never import a timestamp-valid pyc of the edited source, including
+            # in the isolated compiler worker spawned by the ordinary producer.
+            prefix = str(work / "bytecode")
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=prefix)
+            result = subprocess.run([sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m",
+                                     "taichi_forge_build._kernel_update", str(work)], env=env)
+            if result.returncode == 3:
+                return False
+            result.check_returncode()
+            if self._snapshot() != self.key:
+                return False
+            (work / "complete").rename(output)
+            import warnings
+
+            try:
+                state = json.loads((work / "next.json").read_bytes())
+                state["output"] = str(output)
+                catalog = state["catalog"] + ".tcb"
+                src = work / "cache" / "unified" / catalog
+                dst = self.producer_cache / "unified" / catalog
+                if not dst.exists() or file_digest(dst) != state["catalog"]:
+                    _install_cache_file(src, dst)
+                _install_cache_file(work / "cache/portable/declarations/latest.json",
+                                    self.producer_cache / "portable/declarations/latest.json")
+                (work / "next.json").write_bytes(_encoded(state))
+                _install_cache_file(work / "next.json", self.producer_cache / "unified/latest.json")
+            except OSError as error:
+                warnings.warn(f"Published the package but could not update its optional producer cache: {error}",
+                              RuntimeWarning, stacklevel=2)
+            return True
+
     def record(self, output):
         """Publish only a complete result built against the original inputs."""
         output = Path(output).resolve()
@@ -142,7 +250,24 @@ class FrozenBuildCache:
             files = {name: file_digest(path) if path else None for name, path in _entries(output)}
             if not files or self._snapshot() != self.key:
                 return
-            raw = _encoded(dict(version=1, key=self.key, output=str(output), files=files, toolchain=self.memo))
+            record = dict(version=1, key=self.key, output=str(output), files=files, toolchain=self.memo)
+            if self.kernel_root is not None:
+                from ._kernel_edits import module_bodies
+
+                modules = {}
+                for name, digest in self.snapshot_files[str(self.kernel_root)][1].items():
+                    if not name.endswith(".py") or digest is None:
+                        continue
+                    prior = self.last.get("kernel_modules", {}).get(name)
+                    bodies = prior[1] if prior and prior[0] == digest else module_bodies(self.kernel_root / name, digest)
+                    if bodies:
+                        modules[name] = [digest, bodies]
+                record["kernel_modules"] = modules
+                cache = self.producer_cache
+                if (cache / "unified/latest.json").is_file() and (cache / "portable/declarations/latest.json").is_file():
+                    record["producer_records"] = [file_digest(cache / rel) for rel in (
+                        "unified/latest.json", "portable/declarations/latest.json")]
+            raw = _encoded(record)
             self.directory.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as stream:
                 tmp = Path(stream.name)

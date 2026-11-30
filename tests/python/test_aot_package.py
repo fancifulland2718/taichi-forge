@@ -34038,3 +34038,61 @@ class Model:
         solver = code.host.Model(3)
         solver.advance()
         np.testing.assert_array_equal(solver.output.to_numpy(), [2, 3, 4])
+
+
+def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from taichi_forge_build import FrozenBuildCache
+
+    src = tmp_path / "sources"
+    src.mkdir()
+    for name in ("left", "right"):
+        (src / (name + ".py")).write_text(
+            f"import taichi_forge as ti\n@ti.kernel\ndef {name}(x: ti.types.ndarray(dtype=ti.i32, ndim=1)):\n"
+            "    x[0] = x[0] + 1\n", encoding="utf8")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(src), os.environ.get("PYTHONPATH", "")]))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "bytecode"))
+    producer = tmp_path / "producer"
+    def frozen():
+        return FrozenBuildCache(tmp_path / "freeze", inputs=[src], toolchain=[], settings="fixed",
+                                unified_library=(src, producer))
+
+    def full(output, cache):
+        code = ("import left, right, sys, taichi_forge as ti; "
+                "ti.aot.export_package([left,right], sys.argv[1], source_root=sys.argv[2], "
+                "build_cache=sys.argv[3], artifact_format='unified-bc-library')")
+        subprocess.run([sys.executable, "-B", "-c", code, str(output), str(src), str(cache)], check=True)
+    previous = tmp_path / "original"
+    build = frozen()
+    assert not build.reuse(previous)
+    full(previous, producer)
+    build.record(previous)
+    for name, number in (("left", 7), ("right", 9)):
+        path = src / (name + ".py")
+        path.write_text(path.read_text().replace("+ 1", f"+ {number}"))
+        output = tmp_path / (name + "-build")
+        build = frozen()
+        assert not build.reuse(previous)
+        if name == "left":
+            # A kernel edit cannot mask a changed recipe/environment input.
+            with monkeypatch.context() as other:
+                other.setenv("FORGE_TEST_RECIPE_POLICY", "changed")
+                incompatible = frozen()
+                assert not incompatible.reuse(previous)
+                assert not incompatible.rebuild_kernel(tmp_path / "other-policy")
+        assert build.rebuild_kernel(output)
+        build.record(output)
+        previous = output
+    reference = tmp_path / "reference"
+    full(reference, tmp_path / "fresh-index")
+    def members(root):
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert members(previous) == members(reference)
+    path = src / "right.py"
+    path.write_text(path.read_text().replace("+ 9", "+ 3") + "\npolicy = 4\n")
+    build = frozen()
+    assert not build.reuse(previous)
+    assert not build.rebuild_kernel(tmp_path / "mixed")
