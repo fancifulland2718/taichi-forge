@@ -3433,7 +3433,14 @@ class _FunctionDependencies:
 class _ComponentCode:
     @staticmethod
     def contract_key(contract):
-        return _digest({key: value for key, value in contract.items() if key != "declaration_sources"})
+        identity = {key: value for key, value in contract.items() if key != "declaration_sources"}
+        if "model_shared_arrays" in identity:
+            # Capture uses integer allocation slots; a stored JSON contract has
+            # string keys. Hash both in the original numerical slot order.
+            identity["model_shared_arrays"] = {
+                int(slot): array for slot, array in identity["model_shared_arrays"].items()
+            }
+        return _digest(identity)
 
     def __init__(self, kernel, key, context):
         self.kernel = kernel

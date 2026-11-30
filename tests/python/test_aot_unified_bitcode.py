@@ -10,6 +10,19 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+def test_shared_array_contract_key_survives_producer_cache_round_trip():
+    from taichi_forge.aot._component import _ComponentCode, _digest
+
+    contract = {"model_shared_arrays": {
+        2: {"dtype": "f32", "shape": [8]}, 10: {"dtype": "i32", "shape": [16]},
+    }}
+    cold_key = _digest(contract)
+    stored = json.loads(json.dumps(contract))
+    assert _ComponentCode.contract_key(contract) == _ComponentCode.contract_key(stored) == cold_key
+    stored["model_shared_arrays"]["10"]["shape"] = [32]
+    assert _ComponentCode.contract_key(stored) != cold_key
+
+
 def test_incremental_catalog_publication_repairs_only_changed_files(tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package as producer
 
