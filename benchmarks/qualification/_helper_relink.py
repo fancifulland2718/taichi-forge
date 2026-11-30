@@ -13,4 +13,5 @@ def relink(old, part, definitions, deps, current_deps, helpers, out, *, kernel=N
     modules = {h.rpartition(".")[0] for h in helpers}
     if kernel:
         modules.add(source_module(old.manifest, kernel))
-    return link_replacements(old, part, mapping, targets, modules, out, deps, current_deps)
+    link_replacements(old, part, mapping, targets, modules, out, deps, current_deps)
+    return mapping

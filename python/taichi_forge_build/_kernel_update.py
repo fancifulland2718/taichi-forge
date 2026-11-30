@@ -111,13 +111,24 @@ def rebuild(work, request):
     records = local / "portable/declarations/latest.json"
     records.parent.mkdir(parents=True)
     records.write_bytes(declarations)
+    before = json.loads(declarations)
+    del declarations
     sys.path.insert(0, str(source))
     compiled = work / "partial"
     with ZipFile(baseline / "code.tcm") as archive:
         old = View(baseline, archive)
         if state.get("tcm_sha256") != old.document["tcm_sha256"]:
             return False
-        deps = dependency_index(declarations)
+        prior_rows = {}
+        if state.get("dependency_rows"):
+            try:
+                packed = (cache / "unified/dependency-rows.json").read_bytes()
+                if hashlib.sha256(packed).hexdigest() == state["dependency_rows"]:
+                    prior_rows = json.loads(packed)
+            except OSError:
+                pass
+        rows = {}
+        deps = dependency_index(before, previous=prior_rows, projected=rows)
         selection = {}
         if helpers:
             # Missing replay data is distinguishable from an unvisited helper.
@@ -159,8 +170,8 @@ def rebuild(work, request):
         partial_state = json.loads((catalog / "latest.json").read_bytes())
         if any(partial_state[k] != state[k] for k in ("context", "native_context")):
             return False
-        current = records.read_bytes()
-        current_deps = dependency_index(current)
+        current = json.loads(records.read_bytes())
+        current_deps = dependency_index(current, projected=rows)
         with ZipFile(compiled / "code.tcm") as partial_archive:
             part = View(compiled, partial_archive)
             if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
@@ -194,25 +205,35 @@ def rebuild(work, request):
                         return False
             stage = work / "complete"
             stage.mkdir()
-            link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps)
+            digest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps)
     rechecked = {proof for h in helpers for proof in deps["rejected"].get(h, ())}
     removed = [r for p in rechecked for r in deps["rejection_records"][p]]
     added = [r for p in rechecked for r in current_deps["rejection_records"][p]]
-    records.write_bytes(encoded(_commit_declarations(json.loads(declarations), json.loads(current), mapping, removed, added)))
+    records.write_bytes(encoded(_commit_declarations(before, current, mapping, removed, added)))
+    # Only the last transition is retained. The next build collects rows for
+    # its live captures again, dropping any obsolete rows from this transition.
+    packed = encoded(rows)
+    (catalog / "dependency-rows.json").write_bytes(packed)
+    state["dependency_rows"] = hashlib.sha256(packed).hexdigest()
     # The native root catalog extends the seed. Helper and relocation catalogs
     # emitted by this partial action cover only its imports. Keep the complete
     # baseline catalogs; newly captured root call offsets live in declarations.
     selection = {"rebuilt_kernel": kernels[0]} if len(kernels) == 1 else {"rebuilt_kernels": kernels}
     if helpers:
         selection = dict(rebuilt_helpers=helpers, rebuilt_kernels=actions)
-    state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection),
-                 tcm_sha256=json.loads((stage / "package.json").read_bytes())["tcm_sha256"])
+    state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection), tcm_sha256=digest)
     state.pop("link", None)
     (work / "next.json").write_bytes(encoded(state))
     return True
 
 
 if __name__ == "__main__":
+    import gc
+
+    # This one-shot linker builds large acyclic JSON trees. Scanning their
+    # live containers for cycles repeatedly costs more than decoding them.
+    # The compiler runs in its own interpreter and keeps its normal GC policy.
+    gc.disable()
     work = Path(sys.argv[1])
     try:
         success = rebuild(work, json.loads((work / "request.json").read_bytes()))

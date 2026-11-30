@@ -272,6 +272,8 @@ class FrozenBuildCache:
                     _install_cache_file(src, dst)
                 _install_cache_file(work / "cache/portable/declarations/latest.json",
                                     self.producer_cache / "portable/declarations/latest.json")
+                _install_cache_file(work / "cache/unified/dependency-rows.json",
+                                    self.producer_cache / "unified/dependency-rows.json")
                 (work / "next.json").write_bytes(_encoded(state))
                 _install_cache_file(work / "next.json", self.producer_cache / "unified/latest.json")
             except OSError as error:
@@ -309,11 +311,16 @@ class FrozenBuildCache:
             if self.kernel_root is not None:
                 from ._kernel_edits import module_bodies
 
+                rows = self.snapshot_files[str(self.kernel_root)][1]
+                previous = self.last.get("kernel_modules", {})
+                # A successful selective rebuild already proved that only known
+                # modules changed and that their eligible definitions stayed the same.
                 modules = {}
-                for name, digest in self.snapshot_files[str(self.kernel_root)][1].items():
+                for name in (previous if inputs_verified else rows):
+                    digest = rows[name]
                     if not name.endswith(".py") or digest is None:
                         continue
-                    prior = self.last.get("kernel_modules", {}).get(name)
+                    prior = previous.get(name)
                     bodies = prior[1] if prior and prior[0] == digest else module_bodies(self.kernel_root / name, digest)
                     if bodies:
                         modules[name] = [digest, bodies]

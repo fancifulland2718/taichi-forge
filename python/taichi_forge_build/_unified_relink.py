@@ -49,43 +49,58 @@ def _capture_signature(facts):
     return hashlib.sha256(json.dumps(dict(inputs, maps=maps), sort_keys=True).encode()).hexdigest()
 
 
-def dependency_index(raw):
-    """Capture records include transitive device calls and unsuccessful choices."""
+def _dependency_row(scope, symbol, record, is_capture):
     from taichi_forge.aot._package_build_cache import _capture_digest
 
-    records = json.loads(raw)
+    packed = base64.b64decode(record["object"], validate=True)
+    checksum = record["digest"] if is_capture else symbol
+    if _capture_digest(scope, symbol if is_capture else "missing", packed) != checksum:
+        raise ValueError("Damaged producer dependency record")
+    result = json.loads(zlib.decompress(packed))
+    observed = result[2 if is_capture else 1]
+    maps = observed["maps"]
+    targets = [ref for _, _, _, ref in maps["functions"]]
+    targets.extend(ref for _, ref in maps["methods"])
+    signature = _capture_signature(observed)
+    imports = None
+    if is_capture:
+        imports = json.loads(result[0])["imports"]
+    else:
+        rejection = [scope, record["variant"], result[0], signature, result[2]]
+        signature = hashlib.sha256(encoded(rejection)).hexdigest()
+    return [signature, ".".join(observed["entry"][:2]), sorted({".".join(ref[:2]) for ref in targets}), imports]
+
+
+def dependency_index(records, *, previous=None, projected=None):
+    """Capture records include transitive device calls and unsuccessful choices."""
+    if isinstance(records, bytes):
+        records = json.loads(records)
     users, imports, captures = defaultdict(set), {}, defaultdict(set)
     rejected, missing, origins = defaultdict(list), {}, defaultdict(set)
     rejection_records = {}
     for section in ("captures", "rejections"):
         for scope, rows in records[section].items():
             for symbol, record in rows.items():
-                packed = base64.b64decode(record["object"], validate=True)
                 is_capture = section == "captures"
-                checksum = record["digest"] if is_capture else symbol
-                if _capture_digest(scope, symbol if is_capture else "missing", packed) != checksum:
-                    raise ValueError("Damaged producer dependency record")
-                result = json.loads(zlib.decompress(packed))
-                observed = result[2 if is_capture else 1]
-                facts = observed["maps"]
-                signature = _capture_signature(observed)
+                # The capture digest already binds scope, symbol and observation.
+                # Rejections also depend on a variant outside the packed data.
+                key = record["digest"] if is_capture else symbol + ":" + encoded(record["variant"]).decode()
+                row = previous.get(key) if previous is not None else None
+                if row is None:
+                    row = _dependency_row(scope, symbol, record, is_capture)
+                if projected is not None:
+                    projected[key] = row
+                signature, origin, targets, units = row
                 if is_capture:
                     captures[symbol].add(signature)
-                    origins[".".join(observed["entry"][:2])].add(symbol)
-                    native = json.loads(result[0])
-                    if symbol in imports and imports[symbol] != native["imports"]:
+                    origins[origin].add(symbol)
+                    if symbol in imports and imports[symbol] != units:
                         raise ValueError("Conflicting unit imports for " + symbol)
-                    imports[symbol] = native["imports"]
+                    imports[symbol] = units
                 else:
-                    # Preserve the configuration domain, rejected variant, missing
-                    # field and resource observations from the actual preflight.
-                    rejection = [scope, record["variant"], result[0], signature, result[2]]
-                    signature = hashlib.sha256(encoded(rejection)).hexdigest()
-                    missing[signature] = ".".join(observed["entry"][:2])
+                    missing[signature] = origin
                     rejection_records.setdefault(signature, []).append((scope, symbol))
-                targets = [ref for _, _, _, ref in facts["functions"]]
-                targets.extend(ref for _, ref in facts["methods"])
-                for key in {".".join(ref[:2]) for ref in targets}:
+                for key in targets:
                     if is_capture:
                         users[key].add(symbol)
                     else:
@@ -323,4 +338,4 @@ def link_replacements(old, part, mapping, targets, changed_modules, out, deps, c
     result = dict(old.document, base=encode_manifest(old.manifest),
                   tcm_sha256=hashlib.sha256((out / "code.tcm").read_bytes()).hexdigest())
     (out / "package.json").write_bytes(encoded(result))
-    return mapping
+    return result["tcm_sha256"]

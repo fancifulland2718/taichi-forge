@@ -34183,6 +34183,10 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
     for old, new in ((1, 3), (3, 5)):
         helper.write_text(helper.read_text().replace(f"x + {old}", f"x + {new}"))
         output = tmp_path / f"plus-{new}"
+        if old == 3:
+            # Dependency projections are optional. The authoritative captures
+            # still cover transitive users when a saved projection is damaged.
+            (producer / "unified/dependency-rows.json").write_bytes(b"interrupted write")
         export(output, producer)
         counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
         assert counts["rebuilt_kernels"] == ["left.run", "meter.Meter.read", "right.run"]
