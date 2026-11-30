@@ -40,6 +40,69 @@ def test_unified_entry_packing_reuses_sizes_after_helper_edit(tmp_path, monkeypa
     assert pack(zip_cost=_EntryCompressionCosts(tmp_path).cost) == expected
 
 
+def test_entry_representation_costs_follow_changed_records(tmp_path, monkeypatch):
+    from taichi_forge.aot._unified_package import _EntryCompressionCosts
+    from taichi_forge_runtime.aot import _component_storage as storage
+
+    contracts = {f"component_entries/{i}.json": {"contract": {"groups": {"buffer": f"group-{i // 2}"}},
+                                                   "entry": i} for i in range(8)}
+    cache = _EntryCompressionCosts(tmp_path)
+    assert storage.encode_entry_documents(contracts, zip_cost=cache.cost) == storage.encode_entry_documents(contracts)
+    cache.stage(tmp_path)
+    # Moving one entry makes its former group's other user unique as well.
+    changed = "component_entries/1.json"
+    contracts[changed]["contract"]["groups"]["buffer"] = "replacement"
+    expected = storage.encode_entry_documents(contracts)
+    misses = []
+    original = storage._zip_cost
+
+    def measure(name, data, level):
+        misses.append(name)
+        return original(name, data, level)
+
+    monkeypatch.setattr(storage, "_zip_cost", measure)
+    cache = _EntryCompressionCosts(tmp_path)
+    assert storage.encode_entry_documents(contracts, zip_cost=cache.cost) == expected
+    assert misses == [changed]
+    # The archive and the representation comparison use different levels.
+    sample = b"metadata" * 1000
+    for level in (1, 6):
+        assert cache.cost(changed, sample, level) == original(changed, sample, level)
+
+
+def test_incremental_catalog_publication_repairs_only_changed_files(tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package as producer
+
+    workspace, cache = tmp_path / "work", tmp_path / "cache"
+    bodies = workspace / "bodies"
+    bodies.mkdir(parents=True)
+    installed = []
+    publish = producer._publish_cache_file
+
+    def observe(source, target):
+        if target.suffix == ".tcb":
+            installed.append(target)
+        publish(source, target)
+
+    monkeypatch.setattr(producer, "_publish_cache_file", observe)
+
+    def save():
+        (workspace / "portable-statistics.json").write_text("{}")
+        (workspace / "portable-declarations.json").write_text("{}")
+        for name in ("roots.tcb", "helpers.tcb"):
+            (bodies / name).write_bytes(name.encode())
+        installed.clear()
+        producer._record_leaf_cache(cache, workspace, tmp_path / "output", None)
+        return list(installed)
+
+    first = save()
+    assert len(first) == 2
+    assert save() == []
+    first[0].write_bytes(b"damaged")
+    assert save() == first[:1]
+    assert first[0].read_bytes() == b"roots.tcb"
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_unified_preserves_per_kernel_prepare_budget(tmp_path):
     from array import array

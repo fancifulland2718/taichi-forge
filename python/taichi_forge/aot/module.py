@@ -913,12 +913,14 @@ class Module:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(payload)
 
-    def _encode_component_entries(self, shared):
+    def _encode_component_entries(self, shared, *, costs=None):
         contracts = {"component_entries/" + quote(name, safe="-_.") + ".json": contract
                      for name, contract in self._component_entries.items()}
         if shared:
             from taichi_forge_runtime.aot._component_storage import encode_entry_documents
 
+            if costs is not None and "zip_cost" in (encode_entry_documents.__kwdefaults__ or {}):
+                return encode_entry_documents(contracts, zip_cost=costs.cost)
             return encode_entry_documents(contracts)
         return {name: json.dumps(contract, sort_keys=True, separators=(",", ":")).encode("utf8")
                 for name, contract in contracts.items()}

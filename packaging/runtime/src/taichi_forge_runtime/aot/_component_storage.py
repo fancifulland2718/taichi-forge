@@ -82,12 +82,12 @@ def _entry_records(entry):
             yield ("contract", name), value
 
 
-def encode_entry_documents(entries):
+def encode_entry_documents(entries, *, zip_cost=None):
     """Share exact group and preparation records, preserving every ABI field."""
     return _smallest_documents(entries, "entry_contract", "component_contracts", (
         (_entry_group_records, _ENTRY_FORMAT, str),
         (_entry_records, _ENTRY_SECTIONS_FORMAT, (str, dict, list)),
-    ))
+    ), zip_cost=zip_cost)
 
 
 def _entry_record_type(path):
@@ -146,7 +146,8 @@ def _encode_documents(contracts, records, storage_format, content_key, directory
     return _smallest_documents(contracts, content_key, directory, ((records, storage_format, record_type),))
 
 
-def _smallest_documents(contracts, content_key, directory, alternatives):
+def _smallest_documents(contracts, content_key, directory, alternatives, *, zip_cost=None):
+    cost = zip_cost or _zip_cost
     original = {name: _json_bytes(contract) for name, contract in contracts.items()}
     best, best_size = original, None
     strings = {}
@@ -156,8 +157,8 @@ def _smallest_documents(contracts, content_key, directory, alternatives):
         if candidate is None:
             continue
         if best_size is None:
-            best_size = sum(_zip_cost(name, data) for name, data in original.items())
-        size = sum(_zip_cost(name, data) for name, data in candidate.items())
+            best_size = sum(cost(name, data, 1) for name, data in original.items())
+        size = sum(cost(name, data, 1) for name, data in candidate.items())
         if size < best_size:
             best, best_size = candidate, size
     return best

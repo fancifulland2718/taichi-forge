@@ -65,11 +65,12 @@ def _reuse_archive(record, inputs, snapshot, destination):
 
 
 class _Projection:
-    def __init__(self, directory, staging, *, cache_links=False, previous=None):
+    def __init__(self, directory, staging, *, cache_links=False, previous=None, costs=None):
         self.directory = directory
         self.staging = staging
         self.cache_links = cache_links
         self.previous = previous
+        self.costs = costs
         self.link_inputs = None
         self.reused = False
 
@@ -100,7 +101,7 @@ class _Projection:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             manifest["files"][relative] = hashlib.sha256(data).hexdigest()
-        documents = module._encode_component_entries(shared=True) if defer_entries and not self.reused else {}
+        documents = module._encode_component_entries(shared=True, costs=self.costs) if defer_entries and not self.reused else {}
         return manifest, documents
 
 
@@ -170,7 +171,8 @@ def _worker(request):
         if cache is not None and cache.object_context is not None:
             from ._package_helper_relink import HelperRelinker
             cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files)
-        projection = _Projection(directory, Path(request["staging"]),
+        costs = _EntryCompressionCosts(Path(cache_dir) / "unified") if cache_dir else None
+        projection = _Projection(directory, Path(request["staging"]), costs=costs,
                                  cache_links=cache is not None and cache.object_context is not None,
                                  previous=previous)
         selection = request.get("numerical_slice")
@@ -200,7 +202,6 @@ def _worker(request):
         prior = zipfile.ZipFile(snapshot) if snapshot.is_file() else nullcontext(None)
         with prior as source, zipfile.ZipFile(projection.staging / "code.tcm", "w") as archive:
             baseline = _CompressedMembers(source)
-            costs = _EntryCompressionCosts(Path(cache_dir) / "unified") if cache_dir else None
             index = _collect(directory / "module", archive, baseline, manifest, documents, costs)
             blocks = _write_units(archive, directory.parent / "bodies", baseline, index["entries"], manifest)
             if blocks:
@@ -256,9 +257,11 @@ class _EntryCompressionCosts:
     def cost(self, name, payload, level):
         from taichi_forge_runtime.aot._component_storage import _zip_cost, _zip_header_size
 
-        if level != _COMPRESSION_LEVEL:
-            return _zip_cost(name, payload, level)
         key = hashlib.sha256(payload).hexdigest()
+        # Block packing uses the archive level. The shared-record encoder
+        # compares representations at level 1, even for the same payload.
+        if level != _COMPRESSION_LEVEL:
+            key = str(level) + "/" + key
         size = self.current.get(key, self.previous.get(key))
         header = _zip_header_size(name)
         if type(size) is not int or size < 0:
@@ -559,7 +562,15 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
             if field == "calls" and not source.is_file():
                 continue
             digest = hashlib.sha256(source.read_bytes()).hexdigest()
-            _publish_cache_file(source, directory / (digest + ".tcb"))
+            # The catalogs are immutable and readers may still have them open
+            # on Windows. Only install a missing or damaged content object.
+            target = directory / (digest + ".tcb")
+            try:
+                present = hashlib.sha256(target.read_bytes()).hexdigest() == digest
+            except FileNotFoundError:
+                present = False
+            if not present:
+                _publish_cache_file(source, target)
             record[field] = digest
         declarations = directory.parent / "portable" / "declarations"
         declarations.mkdir(parents=True, exist_ok=True)
