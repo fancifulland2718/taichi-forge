@@ -13301,14 +13301,17 @@ class Model:
             missing.graph().bind({})
 
 
-@test_utils.test(arch=ti.cpu, offline_cache=True)
+@test_utils.test(arch=[ti.cpu, ti.vulkan], offline_cache=True)
 def test_package_incremental_reuses_only_current_missing_resource(tmp_path, monkeypatch):
     import gc
     import weakref
     from taichi_forge.aot._component import _DefinitionMissingResource
+    from taichi_forge.aot._package_build_cache import PackageBuildCache
     from taichi_forge.aot._package_compilation import PackageCompilation
 
     ti.lang.impl.current_cfg().offline_cache_file_path = str(tmp_path / "native")
+    arch = ti.lang.impl.current_cfg().arch
+    artifact_format = "bc" if arch == ti.cpu else None
     source = """import taichi_forge as ti
 @ti.data_oriented
 class Model:
@@ -13346,7 +13349,21 @@ class Model:
         package = _source_package(root, monkeypatch, text)
         discarded.clear()
         output = root / "sdk"
-        ti.aot.export_package(package.model, output, artifact_format="bc", build_cache=cache)
+        ti.aot.export_package(package.model, output, artifact_format=artifact_format, build_cache=cache)
+        if label == "seed":
+            baseline = json.loads((cache / "latest.json").read_bytes())
+            assert any(symbol is None for family in baseline["entry_families"].values()
+                       for _, symbol, _ in family["visits"])
+            # A full hit must carry the complete dependency index to the next edit.
+            with monkeypatch.context() as whole_hit:
+                whole_hit.setattr("taichi_forge.aot._package._preflight_package",
+                                  lambda *a, **kw: pytest.fail("identical package missed whole-result reuse"))
+                ti.aot.export_package(package.model, tmp_path / "untouched", artifact_format=artifact_format,
+                                      build_cache=cache)
+            untouched = json.loads((cache / "latest.json").read_bytes())
+            assert untouched["output"] == str(tmp_path / "untouched")
+            for key in ("captures", "layouts", "rejections", "entry_families"):
+                assert untouched[key] == baseline[key]
         return output
 
     build("seed", source)
@@ -13354,6 +13371,14 @@ class Model:
     index = cache / "latest.json"
     saved = index.read_bytes()
     restored = []
+    expected_rejections = []
+    reject = PackageBuildCache.reject_if_missing
+
+    def reject_candidate(cache, *args, expected=None):
+        if expected is not None:
+            expected_rejections.append(expected)
+        return reject(cache, *args, expected=expected)
+
     initialize = _DefinitionMissingResource.__init__
     collect = gc.collect
 
@@ -13370,10 +13395,11 @@ class Model:
 
     with monkeypatch.context() as capture:
         capture.setattr(_DefinitionMissingResource, "__init__", track)
+        capture.setattr(PackageBuildCache, "reject_if_missing", reject_candidate)
         capture.setattr(gc, "collect", check_before_collection)
         warm = build("warm", source)
-    assert restored and not discarded
-    with Runtime("cpu") as runtime, load_package(runtime, warm) as sdk:
+    assert expected_rejections and restored and not discarded
+    with Runtime(arch.name) as runtime, load_package(runtime, warm) as sdk:
         model = sdk.host.Model(True, 1)
         model.step()
         assert model.output[None] == 3
@@ -13397,7 +13423,7 @@ class Model:
     ):
         index.write_bytes(saved)
         out = build(label, source.replace(original, replacement))
-        with Runtime("cpu") as runtime, load_package(runtime, out) as sdk:
+        with Runtime(arch.name) as runtime, load_package(runtime, out) as sdk:
             model = sdk.host.Model(False, 1)
             model.step()
             assert model.output[None] == expected
@@ -13436,8 +13462,15 @@ class Model:
     cache = tmp_path / "cache"
     module_path = tmp_path / "block_rejection.py"
     monkeypatch.syspath_prepend(str(tmp_path))
-    for label in ("seed", "warm", "edited"):
-        edited = label == "edited"
+    for label in ("seed", "warm", "damaged", "edited", "clean"):
+        edited = label in ("edited", "clean")
+        if label == "damaged":
+            history = cache / "portable/declarations/latest.json"
+            index = json.loads(history.read_bytes())
+            index["rejections"].clear()
+            history.write_text(json.dumps(index), encoding="utf8")
+        if label == "clean":
+            cache = tmp_path / "fresh-cache"
         module_path.write_text(source.replace("self.extra[None] + 3", "7") if edited else source, encoding="utf8")
         module = importlib.import_module(module_path.stem)
         output = tmp_path / label
@@ -13447,6 +13480,9 @@ class Model:
             sys.modules.pop(module_path.stem)
         index = json.loads((cache / "portable/declarations/latest.json").read_bytes())
         assert bool(index["rejections"]) == (not edited)
+        if not edited:
+            assert any(symbol is None for family in index["entry_families"].values()
+                       for _, symbol, _ in family["visits"])
         with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as sdk:
             present = sdk.host.Model(True, 1, 16)
             present.step()
@@ -13458,6 +13494,9 @@ class Model:
             else:
                 with pytest.raises(ValueError, match="configuration|variant|selection"):
                     model.step()
+    for name in ("code.tcm", "package.json"):
+        assert (tmp_path / "seed" / name).read_bytes() == (tmp_path / "damaged" / name).read_bytes()
+        assert (tmp_path / "edited" / name).read_bytes() == (tmp_path / "clean" / name).read_bytes()
 
 
 def _optional_record_source():

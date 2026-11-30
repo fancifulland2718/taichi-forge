@@ -626,8 +626,9 @@ class PackageBuildCache:
         digest = _capture_digest(scope.key, "missing", compressed)
         self.rejections.setdefault(scope.key, {})[digest] = dict(
             object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
+        return digest
 
-    def reject_if_missing(self, scope, component, owner, kernel, signature, resources, layouts):
+    def reject_if_missing(self, scope, component, owner, kernel, signature, resources, layouts, *, expected=None):
         from taichi_forge.lang.exception import TaichiCompilationError
         from ._component import _DefinitionMissingResource
         from ._package_capture_cache import matches, matches_variant, thaw_missing
@@ -636,7 +637,13 @@ class PackageBuildCache:
         records = history.get(scope.key) if isinstance(history, dict) else None
         if not isinstance(records, dict):
             return
-        for digest, record in scope.candidates("rejections", records, signature, resources, layouts):
+        if expected is not None:
+            if expected not in records:
+                return
+            candidates = ((expected, records[expected]),)
+        else:
+            candidates = scope.candidates("rejections", records, signature, resources, layouts)
+        for digest, record in candidates:
             try:
                 if not matches_variant(record["variant"], signature, resources, layouts):
                     continue
@@ -677,7 +684,7 @@ class PackageBuildCache:
             self.rejections.setdefault(scope.key, {})[digest] = record
             # A local holding the raised exception would keep its own traceback
             # and the producer owner alive while automatic GC is disabled.
-            raise _DefinitionMissingResource(name, observed, materialized=False)
+            raise _DefinitionMissingResource(name, observed, materialized=False, proof=digest)
 
     def _capture_record(self, scope_key, symbol, native, entry, facts):
         # A shared native layout can be much larger than the capture itself.
@@ -762,7 +769,9 @@ class PackageBuildCache:
                 entry = _map_entry_layouts(entry, self._load_layout)
                 facts = _map_layout_facts(facts, self._load_layout)
                 key = kernel.func, "component_" + str(len(kernel._component_candidates)), kernel.autodiff_mode
-                sealed = cached_entry is not None
+                # Target-specific builds still use their ordinary rebound
+                # argument frame. A family receipt only chooses the candidate.
+                sealed = compilation.portable and cached_entry is not None
                 code = thaw(facts, kernel, key, entry, sealed=sealed)
                 if facts["field_inputs"] != scope.field_inputs(code):
                     continue
@@ -953,10 +962,6 @@ class PackageBuildCache:
             complete = True
             publish(staging, output)
             self.reason = "hit"
-            self.objects = record.get("objects", {})
-            self.captures = record.get("captures", {})
-            self.method_inputs = record.get("method_inputs", {})
-            self.syntax_records = record.get("module_syntax", {})
             return manifest
         finally:
             if not complete:
@@ -979,7 +984,12 @@ class PackageBuildCache:
         self.directory.mkdir(parents=True, exist_ok=True)
         # One pointer, published only after a complete package. No duplicate
         # artifact store or mutable frontend object survives the transaction.
-        record = dict(self.declaration_record(), output=str(output), manifest_sha256=file_digest(output / "package.json"))
+        # A whole-output hit ran no declaration actions. Move the complete
+        # index with its output, including the layouts referenced by captures
+        # and negative branches needed by the next source edit.
+        declarations = self.previous if self.reason == "hit" else self.declaration_record()
+        record = dict(declarations, toolchain_files=self.toolchain_files,
+                      output=str(output), manifest_sha256=file_digest(output / "package.json"))
         fd, temporary = tempfile.mkstemp(prefix=".latest-", suffix=".json", dir=self.directory)
         try:
             with os.fdopen(fd, "w", encoding="utf8") as stream:

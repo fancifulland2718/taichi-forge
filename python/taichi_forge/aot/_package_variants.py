@@ -78,7 +78,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
                                      compilation.capture_cache.capture_scope(entry._primal, schema, environment))
         if compilation.portable and compilation.capture_scope is not None:
             compilation.entry_scopes[environment] = compilation.capture_scope
-        if compilation.portable and compilation.capture_scope is not None and not entry._primal._component_candidates:
+        if compilation.capture_scope is not None and not entry._primal._component_candidates:
             cache = compilation.capture_cache
             single_key = cache.single_entry_key(compilation.capture_scope, fixed)
             previous = cache.previous_single_entry(single_key)
@@ -158,22 +158,41 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             present = read_static_key(delta.get(name, defaults[name]))
             write_member(owner, name, value if present else None, schema)
 
+    def rejection_guards(missing):
+        guards = dict(missing.static)
+        # Sparse storage can be absent before there is a placement to capture.
+        resource = schema.get(missing.name, {})
+        layout = resource.get("storage_guards", {})
+        for flag, expected in resource.get("conditions", {}).items():
+            if flag in layout and layout[flag] is not expected:
+                guards[flag] = static_key(layout[flag])
+        return guards
+
     try:
         if replay:
             updated_visits = []
+            rejected_visits = []
             for changes, symbol, digest in replay:
                 select(changes)
-                code = environment._compile(entry, arguments, owner, template_args, cached_entry=(symbol, digest))
-                if code is None:
-                    break
-                export_capture(code)
-                codes.append(code)
-                # A value-only helper edit can relink a caller while preserving
-                # the observed branch. Record the resulting physical identity.
-                updated_visits.append((changes, compilation.symbol(code), code._package_capture_digest))
+                try:
+                    code = environment._compile(entry, arguments, owner, template_args, cached_entry=(symbol, digest))
+                except _DefinitionMissingResource as missing:
+                    if symbol is not None:
+                        raise
+                    rejected_visits.append(rejection_guards(missing))
+                    updated_visits.append((changes, None, missing.proof))
+                else:
+                    if code is None:
+                        break
+                    export_capture(code)
+                    codes.append(code)
+                    # Relocation can change the physical identity of a verified visit.
+                    updated_visits.append((changes, compilation.symbol(code), code._package_capture_digest))
                 for name, value in records.items():
                     write_member(owner, name, value, schema)
             else:
+                if rejected is not None:
+                    rejected.extend(rejected_visits)
                 cache.remember_family(single_key, updated_visits)
                 cache.entry_family_hits += 1
                 return codes
@@ -205,21 +224,16 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
                 # Do not keep the traceback/capture/IR graph while visiting
                 # neighboring selections. Only these facts affect coverage.
                 code = SimpleNamespace(static=dict(missing.static), objects=dict(missing.objects))
-                visits = None
+                if missing.proof is None:
+                    visits = None
+                elif visits is not None:
+                    visits.append((delta, None, missing.proof))
                 discarded = missing.materialized
                 if rejected is not None:
                     # A layout fixed by the outer explorer may be inadmissible
                     # while another layout provides this required resource.
                     # Keep dependency facts only, never traceback/compiler state.
-                    guards = dict(missing.static)
-                    # A missing sparse field has no placement to capture. Its
-                    # allocation condition still identifies a reachable layout.
-                    resource = schema.get(missing.name, {})
-                    layout = resource.get("storage_guards", {})
-                    for flag, expected in resource.get("conditions", {}).items():
-                        if flag in layout and layout[flag] is not expected:
-                            guards[flag] = static_key(layout[flag])
-                    rejected.append(guards)
+                    rejected.append(rejection_guards(missing))
             else:
                 export_capture(code)
                 codes.append(code)
@@ -273,10 +287,11 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     if not codes and rejected is None:
         raise ValueError("Numerical entry has no admissible resource/configuration choice")
     # One accepted visit covered the entire effective domain, including any
-    # fixed outer choices. Negative dependencies use the ordinary explorer.
+    # fixed outer choices. For a family, every visit must have a restorable
+    # outcome, including the absence and guards of any rejected resource.
     if single_key is not None and len(codes) == len(covered) == 1:
         cache.remember_single_entry(single_key, compilation, codes[0])
-    elif visits and len({symbol for _, symbol, _ in visits}) == len(covered):
+    elif codes and visits and len({symbol or digest for _, symbol, digest in visits}) == len(covered):
         cache.remember_family(single_key, visits)
     return codes
 

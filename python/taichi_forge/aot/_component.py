@@ -48,12 +48,13 @@ _STATELESS_OWNER = object()
 class _DefinitionMissingResource(ValueError):
     """A package selection omits an input required on its reached branch."""
 
-    def __init__(self, name, capture, *, materialized=True):
+    def __init__(self, name, capture, *, materialized=True, proof=None):
         super().__init__(f"Numerical entry requires resource {name!r}")
         self.name = name
         self.static = dict(capture.static)
         self.objects = dict(capture.objects)
         self.materialized = materialized
+        self.proof = proof
 
 
 def _digest(value):
@@ -1987,6 +1988,12 @@ class Component:
             layouts = _DenseLayoutValidation(self, owner, compilation=compilation)
             index = compilation.candidate_indices[kernel] if compilation is not None else None
             if cached_entry is not None:
+                symbol, digest = cached_entry
+                if symbol is None:
+                    compilation.capture_cache.reject_if_missing(
+                        compilation.capture_scope, self, owner, kernel, signature, resource_templates, layouts,
+                        expected=digest)
+                    return None
                 # A complete single-result exploration from a previous produce.
                 # Keep the ordinary call ABI and dependency checks. A miss has
                 # no frontend side effects and resumes ordinary exploration.
@@ -2044,9 +2051,10 @@ class Component:
                 )
             except Exception as error:
                 if context.missing_resource is not None:
+                    proof = None
                     if compilation is not None and compilation.capture_scope is not None:
-                        compilation.capture_cache.remember_missing(compilation.capture_scope, context)
-                    raise _DefinitionMissingResource(context.missing_resource, context) from error
+                        proof = compilation.capture_cache.remember_missing(compilation.capture_scope, context)
+                    raise _DefinitionMissingResource(context.missing_resource, context, proof=proof) from error
                 raise
             code = _ComponentCode(kernel, key, context)
             if compilation is not None and compilation.capture_scope is not None:
