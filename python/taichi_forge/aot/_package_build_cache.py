@@ -26,6 +26,45 @@ class _UntrackedInput(Exception):
     pass
 
 
+def _supported(arch, artifact_format):
+    if artifact_format == "unified-bc-library":
+        return arch in ("x64", "cuda", "vulkan")
+    return ((arch in ("x64", "cuda") and artifact_format == "bc-library")
+            or (arch in ("x64", "arm64") and artifact_format == "bc")
+            or (arch == "vulkan" and artifact_format is None))
+
+
+def default_cache_directory(package, source_root, arch, artifact_format):
+    """Partition the configured offline cache by the build request, independent of its output slot."""
+    from taichi_forge.lang import impl
+    from ._package_sources import package_roots
+
+    live = impl.get_runtime().prog is not None
+    cfg = impl.current_cfg() if live else impl.default_cfg()
+    enabled = cfg.offline_cache if live else int(os.environ.get("TI_OFFLINE_CACHE") or "1")
+    directory = cfg.offline_cache_file_path
+    if not live:
+        directory = os.environ.get("TI_OFFLINE_CACHE_FILE_PATH") or directory
+    if not enabled or not directory:
+        return None
+    if artifact_format == "unified-bc-library":
+        target = "unified"
+    else:
+        if arch is None:
+            arch = cfg.arch
+        target = getattr(arch, "name", arch)
+        if target == "cpu":
+            from taichi_forge import cpu
+            target = cpu.name
+        if target == "x64" and artifact_format is None:
+            artifact_format = "bc-library"
+        if not _supported(target, artifact_format):
+            return None
+    roots = [(m.__name__, str(Path(m.__file__).resolve())) for m in package_roots(package, source_root)]
+    key = value_digest([roots, str(Path(source_root).resolve()) if source_root else None, target, artifact_format])
+    return Path(directory).resolve() / "aot-packages" / key
+
+
 # Consumed by the Host source rewriter after declaration resolution. The
 # numerical capture uses the resolved declaration, including its binding path.
 _HOST_SOURCE_POSITIONS = frozenset((
@@ -347,13 +386,7 @@ class PackageBuildCache:
             self.previous = {}
         self.reason = "miss"
         arch = impl.current_cfg().arch
-        supported = (
-            (arch in (core.x64, core.cuda) and artifact_format == "bc-library")
-            or (arch in (core.x64, core.cuda, core.vulkan) and artifact_format == "unified-bc-library")
-            or (arch in (core.x64, core.arm64) and artifact_format == "bc")
-            or (arch == core.vulkan and artifact_format is None)
-        )
-        if not supported:
+        if not _supported(arch.name, artifact_format):
             raise ValueError("build_cache requires x64/CUDA bc-library, CPU bc, Vulkan default export or unified-bc-library")
         self.objects_enabled = impl.current_cfg().offline_cache and (
             arch in (core.x64, core.arm64, core.vulkan) or artifact_format == "unified-bc-library"

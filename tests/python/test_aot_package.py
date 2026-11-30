@@ -414,7 +414,10 @@ def separate(x: ti.i32) -> ti.i32:
     def export(name):
         captures.clear()
         output = tmp_path / name
-        ti.aot.export_package(model, output, artifact_format=artifact_format, build_cache=tmp_path / 'cache')
+        # Exercise the ordinary cache selection for the default CPU library and
+        # an explicitly located index for the single-module bitcode format.
+        cache = {} if artifact_format is None else {"build_cache": tmp_path / "cache"}
+        ti.aot.export_package(model, output, artifact_format=artifact_format, **cache)
         return output
 
     monkeypatch.setattr(PackageCompilation, 'compile', track_compile)

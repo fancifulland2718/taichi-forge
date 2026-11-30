@@ -2003,7 +2003,7 @@ def _publish_package(staging, output):
 
 
 def export_package(package, output, *, arch=None, caps=None, source_root=None, artifact_format=None,
-                   build_cache=None):
+                   build_cache=True):
     """Export decorated definitions without executing a model to discover coverage.
 
     ``check_package`` runs this same declaration phase without compilation.
@@ -2022,8 +2022,9 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     Vulkan Host code can load compiled shader assets with
     ``from pkgutil import get_data`` and ``get_data(__package__, "path/to/shader.spv")``.
     Literal package-relative paths are included in the export and its cache identity.
-    ``build_cache=directory`` opts into producer warm start for CUDA bc-library,
-    x64 bc-library, CPU bc, and Vulkan default artifacts.
+    Supported formats reuse the configured offline cache by default. An explicit
+    ``build_cache=directory`` selects a producer workspace; ``build_cache=None``
+    disables the package result cache for this request.
     Unchanged source-driven builds reuse the previous complete package before
     declaration analysis. With CPU or Vulkan offline caching, free scalar kernels and
     owner-bound entries with matching source, bindings and resource contracts
@@ -2038,6 +2039,12 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
         raise FileExistsError(output)
     if source_root is not None and output.is_relative_to(Path(source_root).resolve()):
         raise ValueError("Package output must be outside its application source root")
+    if build_cache is True:
+        from ._package_build_cache import default_cache_directory
+
+        build_cache = default_cache_directory(package, source_root, arch, artifact_format)
+    elif build_cache is False:
+        build_cache = None
     if build_cache is not None and Path(build_cache).resolve().is_relative_to(output):
         raise ValueError("Build cache index must be outside the package output")
     if artifact_format == "unified-bc-library":
