@@ -34073,6 +34073,33 @@ def update(x, y, z):
         assert before != shape(source.replace(old, new)), new
 
 
+def test_frozen_kernel_edit_tracks_ndarray_dtype_per_definition(tmp_path):
+    import hashlib
+    from taichi_forge_build._kernel_edits import module_bodies
+
+    path = tmp_path / "data.py"
+    source = """@ti.kernel
+def copy(x: ti.types.ndarray(dtype=ti.i32, ndim=1), y: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    y[0] = x[0]
+@ti.kernel
+def clear(x: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    x[0] = 0
+"""
+
+    def snapshot(text):
+        raw = text.encode()
+        path.write_bytes(raw)
+        return module_bodies(path, hashlib.sha256(raw).hexdigest())
+
+    outside, entries = snapshot(source)
+    after, changed = snapshot(source.replace("dtype=ti.i32", "dtype=ti.u64", 1))
+    assert outside == after
+    assert entries["copy"] != changed["copy"] and entries["clear"] == changed["clear"]
+    for old, new in (("ndim=1", "ndim=2"), ("dtype=ti.i32", "dtype=app.i32"),
+                     ("dtype=ti.i32", "dtype=ti.types.vector(2, ti.i32)")):
+        assert snapshot(source.replace(old, new, 1))[0] != outside
+
+
 def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, monkeypatch):
     import os
     import subprocess
@@ -34103,13 +34130,19 @@ def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, mon
     assert not build.reuse(previous)
     full(previous, producer)
     build.record(previous)
-    for name, expression in (("left", "3 * x[0] - 7"), ("right", "x[0] + 9")):
-        path = src / (name + ".py")
-        path.write_text(path.read_text().replace("x[0] + 1", expression))
-        output = tmp_path / (name + "-build")
+    edits = [
+        {"left": ("x[0] + 1", "3 * x[0] - 7")},
+        {"left": ("dtype=ti.i32", "dtype=ti.i64"), "right": ("x[0] + 1", "2 * x[0]")},
+        {"right": ("2 * x[0]", "x[0] + 9")},
+    ]
+    for number, changes in enumerate(edits):
+        for name, (old, new) in changes.items():
+            path = src / (name + ".py")
+            path.write_text(path.read_text().replace(old, new))
+        output = tmp_path / f"build-{number}"
         build = frozen()
         assert not build.reuse(previous)
-        if name == "left":
+        if number == 1:
             # A kernel edit cannot mask a changed recipe/environment input.
             with monkeypatch.context() as other:
                 other.setenv("FORGE_TEST_RECIPE_POLICY", "changed")
@@ -34117,6 +34150,9 @@ def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, mon
                 assert not incompatible.reuse(previous)
                 assert not incompatible.rebuild_kernel(tmp_path / "other-policy")
         assert build.rebuild_kernel(output)
+        if number == 1:
+            report = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
+            assert report["rebuilt_kernels"] == ["left.left", "right.right"]
         build.record(output)
         previous = output
     reference = tmp_path / "reference"
@@ -34124,8 +34160,18 @@ def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, mon
     def members(root):
         return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
     assert members(previous) == members(reference)
+    with Runtime("cpu") as runtime, load_package(runtime, previous) as code:
+        narrow = runtime.ndarray("i32", (1,))
+        wide = runtime.ndarray("i64", (1,))
+        wide.from_numpy(np.array([2**33], dtype=np.int64))
+        code.module("left").left(wide)
+        assert wide.to_numpy().tolist() == [3 * 2**33 - 7]
+        with pytest.raises((TypeError, ValueError, RuntimeError), match="(?i)dtype|element|descriptor|type"):
+            code.module("left").left(narrow)
     path = src / "right.py"
     path.write_text(path.read_text().replace("+ 9", "+ 3") + "\npolicy = 4\n")
+    left = src / "left.py"
+    left.write_text(left.read_text().replace("dtype=ti.i64", "dtype=ti.i32"))
     build = frozen()
     assert not build.reuse(previous)
     assert not build.rebuild_kernel(tmp_path / "mixed")

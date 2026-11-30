@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ._digests import _hash, checked_file_digest, file_digest
 
-_RECORD_VERSION = 2
+_RECORD_VERSION = 3
 
 
 def _encoded(value):
@@ -114,8 +114,8 @@ class FrozenBuildCache:
         h.update(_encoded(files))
         return h.hexdigest()
 
-    def _changed_kernel(self, previous):
-        """Identify a single numerical body change relative to a verified output."""
+    def _changed_kernels(self, previous):
+        """Identify the complete set of local edits relative to a verified output."""
         if self.kernel_root is None or self.key is None or self.key == self.last.get("key"):
             return None
         from ._kernel_edits import module_bodies
@@ -127,28 +127,27 @@ class FrozenBuildCache:
             resolved, rows = self.snapshot_files[root]
             saved = self.last["kernel_modules"]
             changed = [name for name, (digest, _) in saved.items() if rows.get(name) != digest]
-            if len(changed) != 1:
+            if not changed:
                 return None
-            name, = changed
-            digest, before = saved[name]
-            # Substitute just these bytes. All other files, imports, assets,
-            # environment, compiler and recipe settings must match the last build.
+            # Only these files may differ from the complete frozen input.
             restored = dict(self.snapshot_files)
-            restored[root] = (resolved, {**rows, name: digest})
+            restored[root] = (resolved, {**rows, **{name: saved[name][0] for name in changed}})
             if self._key(restored) != self.last["key"]:
                 return None
-            source = self.kernel_root / name
-            after = module_bodies(source, rows[name])
-            if not after or before[0] != after[0] or before[1].keys() != after[1].keys():
-                return None
-            bodies = [k for k in after[1] if before[1][k] != after[1][k]]
-            if len(bodies) != 1:
+            kernels = []
+            for name in changed:
+                before = saved[name][1]
+                after = module_bodies(self.kernel_root / name, rows[name])
+                if not after or before[0] != after[0] or before[1].keys() != after[1].keys():
+                    return None
+                module = Path(name).with_suffix("")
+                parts = module.parent.parts if module.name == "__init__" else module.parts
+                kernels.extend(".".join((*parts, k)) for k in after[1] if before[1][k] != after[1][k])
+            if not kernels:
                 return None
             if {rel: file_digest(path) if path else None for rel, path in _entries(previous)} != self.last["files"]:
                 return None
-            module = Path(name).with_suffix("")
-            parts = module.parent.parts if module.name == "__init__" else module.parts
-            return ".".join((*parts, bodies[0]))
+            return sorted(kernels)
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
@@ -195,12 +194,12 @@ class FrozenBuildCache:
             return False
 
     def rebuild_kernel(self, output):
-        """Try an isolated unified kernel edit using the previous complete frozen result."""
+        """Try local unified kernel edits using the previous complete frozen result."""
         if not self.last.get("producer_records"):
             return False
         previous = Path(self.last["output"])
-        kernel = self._changed_kernel(previous)
-        if kernel is None:
+        kernels = self._changed_kernels(previous)
+        if kernels is None:
             return False
         import subprocess
 
@@ -210,7 +209,7 @@ class FrozenBuildCache:
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             work = Path(tmp)
             request = dict(previous=str(previous), cache=str(self.producer_cache.resolve()),
-                           source=str(self.kernel_root), kernel=kernel, records=self.last["producer_records"])
+                           source=str(self.kernel_root), kernels=kernels, records=self.last["producer_records"])
             (work / "request.json").write_bytes(_encoded(request))
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.

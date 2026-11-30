@@ -1,6 +1,25 @@
-"""Recognize edits confined to the body of one top-level device entry."""
+"""Identify local numerical and ndarray element type edits to free kernels."""
 import ast
 import hashlib
+
+
+_SCALAR_DTYPES = frozenset("i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64".split())
+
+
+def _array_dtypes(fn):
+    for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
+        annotation = arg.annotation
+        if not isinstance(annotation, ast.Call):
+            continue
+        constructor = annotation.func
+        if not (isinstance(constructor, ast.Attribute) and constructor.attr == "ndarray"
+                and isinstance(constructor.value, ast.Attribute) and constructor.value.attr == "types"):
+            continue
+        for keyword in annotation.keywords:
+            dtype = keyword.value
+            if (keyword.arg == "dtype" and isinstance(dtype, ast.Attribute) and dtype.attr in _SCALAR_DTYPES
+                    and ast.dump(dtype.value) == ast.dump(constructor.value.value)):
+                yield dtype
 
 
 def _value_operands(expr):
@@ -40,9 +59,15 @@ def module_bodies(path, expected_digest):
             return None
         start = offsets[fn.body[0].lineno - 1] + fn.body[0].col_offset
         end = offsets[fn.end_lineno - 1] + fn.end_col_offset
+        for dtype in _array_dtypes(fn):
+            stop = offsets[dtype.end_lineno - 1] + dtype.end_col_offset
+            outside.update(code[cursor:stop - len(dtype.attr)])
+            outside.update(b"\0dtype\0")
+            cursor = stop
         outside.update(code[cursor:start])
         outside.update(b"\0")
-        bodies[fn.name] = hashlib.sha256(code[start:end]).hexdigest()
+        definition_start = offsets[fn.lineno - 1] + fn.col_offset
+        bodies[fn.name] = hashlib.sha256(code[definition_start:end]).hexdigest()
         # This identifies a candidate. The producer still compiles the exact
         # edited body and compares its bindings, requirements and imports.
         for stmt in fn.body:

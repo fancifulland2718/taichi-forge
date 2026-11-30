@@ -94,15 +94,38 @@ def dependency_index(raw):
                 rejection_callers={name: sorted(origins[name]) for name in set(missing.values())})
 
 
-def standalone_entry(manifest, deps, kernel):
-    rows = [row for row in manifest["entries"].values() if kernel in row["definitions"]]
-    if (len(rows) != 1 or rows[0]["definition"] != kernel or rows[0]["definitions"] != [kernel]
-            or kernel in deps["missing"].values() or deps["users"].get(kernel)):
-        raise ValueError("Expected one independent kernel with no rejected configurations: " + kernel)
-    symbol = rows[0]["symbol"]
-    if symbol not in deps["captures"]:
-        raise ValueError("Missing producer capture for " + kernel)
-    return symbol
+def standalone_entries(manifest, deps, kernels):
+    wanted = set(kernels)
+    result = {}
+    if wanted.intersection(deps["missing"].values()) or any(deps["users"].get(k) for k in wanted):
+        raise ValueError("Kernel has callers or rejected configurations")
+    for symbol, row in manifest["entries"].items():
+        if wanted.isdisjoint(row["definitions"]):
+            continue
+        name = row["definition"]
+        if row["definitions"] != [name] or name in result or symbol not in deps["captures"]:
+            raise ValueError("Expected one independently captured entry for " + name)
+        result[name] = symbol
+    if result.keys() != wanted:
+        raise ValueError("Missing independent kernel")
+    return result
+
+
+def _same_array_slots(before, after):
+    """Only the scalar element dtype of an existing ndarray slot may change."""
+    if len(before) != len(after):
+        return False
+    for old, new in zip(before, after):
+        if old == new:
+            continue
+        if old["kind"] != "ndarray" or new["kind"] != "ndarray":
+            return False
+        old_element, new_element = old["element"], new["element"]
+        if old_element["kind"] != "scalar" or "dtype" not in new_element:
+            return False
+        if dict(new, element={**new_element, "dtype": old_element["dtype"]}) != old:
+            return False
+    return True
 
 
 def source_module(manifest, definition):
@@ -246,7 +269,7 @@ def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_argum
         linker._write_library(target, old.archive, roots, records(), directory, old.manifest)
 
 
-def link_replacements(old, part, definitions, mapping, targets, changed_modules, out, deps, current_deps):
+def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps):
     """Replace compiled entries and retain the complete package surrounding them."""
     original = old.manifest["entries"]
     changed_arguments = {new for s, new in mapping.items()
@@ -273,8 +296,8 @@ def link_replacements(old, part, definitions, mapping, targets, changed_modules,
         discovery = old.manifest["dependencies"]["missing_modules"]
         if module in discovery:
             discovery[module] = part.manifest["dependencies"]["missing_modules"][module]
-    projections = changed_modules | {source_module(old.manifest, d)
-                                     for s in definitions for d in original[s]["definitions"]}
+    projections = set(changed_modules) | {source_module(old.manifest, d)
+                                          for s in mapping for d in original[s]["definitions"]}
     host_paths = {"host/" + m.replace(".", "/") + suffix for m in projections for suffix in (".py", "/__init__.py")}
     for name in old.manifest["files"]:
         src = old.path / name

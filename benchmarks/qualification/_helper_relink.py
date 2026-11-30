@@ -4,8 +4,8 @@ import hashlib
 import json
 
 from taichi_forge_build._unified_relink import (
-    View, _capture_signature, _linked_signatures, dependency_index, encoded,
-    link_replacements, source_module, standalone_entry,
+    View, _capture_signature, _linked_signatures, _same_array_slots, dependency_index, encoded,
+    link_replacements, source_module, standalone_entries,
 )
 
 
@@ -133,21 +133,8 @@ def _entry_dependencies(entry, helpers):
     return dependencies
 
 
-def _same_array_slots(before, after):
-    """The rebuilt standalone entry can replace the element dtype of an existing ndarray argument."""
-    if len(before) != len(after):
-        return False
-    for old, new in zip(before, after):
-        if old == new:
-            continue
-        if old["kind"] != "ndarray" or new["kind"] != "ndarray":
-            return False
-        old_element, new_element = old["element"], new["element"]
-        if old_element["kind"] != "scalar" or "dtype" not in new_element:
-            return False
-        if dict(new, element={**new_element, "dtype": old_element["dtype"]}) != old:
-            return False
-    return True
+def standalone_entry(manifest, deps, kernel):
+    return standalone_entries(manifest, deps, [kernel])[kernel]
 
 
 def replacement_symbols(old, part, definitions, deps, current_deps, helpers, *, kernel=None):
@@ -181,4 +168,4 @@ def relink(old, part, definitions, deps, current_deps, helpers, out, *, kernel=N
     modules = {h.rpartition(".")[0] for h in helpers}
     if kernel:
         modules.add(source_module(old.manifest, kernel))
-    return link_replacements(old, part, definitions, mapping, targets, modules, out, deps, current_deps)
+    return link_replacements(old, part, mapping, targets, modules, out, deps, current_deps)
