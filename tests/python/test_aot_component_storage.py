@@ -112,7 +112,7 @@ def test_shared_entry_groups_preserve_binding_names_and_exact_schema_strings(tmp
     encoded = encode_entry_documents(originals)
     assert len(encoded) == 3
     doc = json.loads(encoded["component_entries/first.json"])
-    assert doc["storage_format"] == "component_entry_records_v1"
+    assert doc["storage_format"] == "component_entry_records_v2"
     assert doc["references"][0][0] == ["contract", "groups", "first.binding"]
     for name, expected in originals.items():
         restored = decode_entry_document(json.loads(encoded[name]), encoded.__getitem__)

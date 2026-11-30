@@ -10,66 +10,6 @@ import taichi_forge as ti
 from tests import test_utils
 
 
-def test_unified_entry_packing_reuses_sizes_after_helper_edit(tmp_path, monkeypatch):
-    from taichi_forge.aot._unified_package import _COMPRESSION_LEVEL, _EntryCompressionCosts
-    from taichi_forge_runtime.aot import _component_storage
-    from taichi_forge_runtime.aot._entry_blocks import pack_entry_blocks
-
-    docs = {f"component_entries/{i}.json": (str(i).encode() + b"abc" * 500) for i in range(12)}
-
-    def pack(**options):
-        return list(pack_entry_blocks(docs, docs.__getitem__, level=_COMPRESSION_LEVEL, **options))
-
-    cache = _EntryCompressionCosts(tmp_path)
-    assert pack(zip_cost=cache.cost) == pack()
-    cache.stage(tmp_path)
-    docs["component_entries/3.json"] += b"changed"
-    expected = pack()
-    compressed = []
-    original = _component_storage._zip_cost
-
-    def count(name, data, level):
-        compressed.append(name)
-        return original(name, data, level)
-
-    monkeypatch.setattr(_component_storage, "_zip_cost", count)
-    cache = _EntryCompressionCosts(tmp_path)
-    assert pack(zip_cost=cache.cost) == expected
-    assert compressed == ["component_entries/3.json", "component_entry_blocks/v1/0.bin"]
-    (tmp_path / cache.filename).write_bytes(b"truncated")
-    assert pack(zip_cost=_EntryCompressionCosts(tmp_path).cost) == expected
-
-
-def test_entry_representation_costs_follow_changed_records(tmp_path, monkeypatch):
-    from taichi_forge.aot._unified_package import _EntryCompressionCosts
-    from taichi_forge_runtime.aot import _component_storage as storage
-
-    contracts = {f"component_entries/{i}.json": {"contract": {"groups": {"buffer": f"group-{i // 2}"}},
-                                                   "entry": i} for i in range(8)}
-    cache = _EntryCompressionCosts(tmp_path)
-    assert storage.encode_entry_documents(contracts, zip_cost=cache.cost) == storage.encode_entry_documents(contracts)
-    cache.stage(tmp_path)
-    # Moving one entry makes its former group's other user unique as well.
-    changed = "component_entries/1.json"
-    contracts[changed]["contract"]["groups"]["buffer"] = "replacement"
-    expected = storage.encode_entry_documents(contracts)
-    misses = []
-    original = storage._zip_cost
-
-    def measure(name, data, level):
-        misses.append(name)
-        return original(name, data, level)
-
-    monkeypatch.setattr(storage, "_zip_cost", measure)
-    cache = _EntryCompressionCosts(tmp_path)
-    assert storage.encode_entry_documents(contracts, zip_cost=cache.cost) == expected
-    assert misses == [changed]
-    # The archive and the representation comparison use different levels.
-    sample = b"metadata" * 1000
-    for level in (1, 6):
-        assert cache.cost(changed, sample, level) == original(changed, sample, level)
-
-
 def test_incremental_catalog_publication_repairs_only_changed_files(tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package as producer
 

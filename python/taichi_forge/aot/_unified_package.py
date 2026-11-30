@@ -18,7 +18,6 @@ import time
 from urllib.parse import quote
 import warnings
 import zipfile
-import zlib
 
 
 def _bytes(value, *, sort_keys=False):
@@ -65,12 +64,11 @@ def _reuse_archive(record, inputs, snapshot, destination):
 
 
 class _Projection:
-    def __init__(self, directory, staging, *, cache_links=False, previous=None, costs=None):
+    def __init__(self, directory, staging, *, cache_links=False, previous=None):
         self.directory = directory
         self.staging = staging
         self.cache_links = cache_links
         self.previous = previous
-        self.costs = costs
         self.link_inputs = None
         self.reused = False
 
@@ -101,7 +99,7 @@ class _Projection:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             manifest["files"][relative] = hashlib.sha256(data).hexdigest()
-        documents = module._encode_component_entries(shared=True, costs=self.costs) if defer_entries and not self.reused else {}
+        documents = module._encode_component_entries(shared=True) if defer_entries and not self.reused else {}
         return manifest, documents
 
 
@@ -171,8 +169,7 @@ def _worker(request):
         if cache is not None and cache.object_context is not None:
             from ._package_helper_relink import HelperRelinker
             cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files)
-        costs = _EntryCompressionCosts(Path(cache_dir) / "unified") if cache_dir else None
-        projection = _Projection(directory, Path(request["staging"]), costs=costs,
+        projection = _Projection(directory, Path(request["staging"]),
                                  cache_links=cache is not None and cache.object_context is not None,
                                  previous=previous)
         selection = request.get("numerical_slice")
@@ -203,13 +200,11 @@ def _worker(request):
         prior = zipfile.ZipFile(snapshot) if snapshot.is_file() else nullcontext(None)
         with prior as source, zipfile.ZipFile(projection.staging / "code.tcm", "w") as archive:
             baseline = _CompressedMembers(source)
-            index = _collect(directory / "module", archive, baseline, manifest, documents, costs)
+            index = _collect(directory / "module", archive, baseline, manifest, documents)
             blocks = _write_units(archive, directory.parent / "bodies", baseline, index["entries"], manifest)
             if blocks:
                 index["unit_blocks"] = blocks
             _write_member(archive, "unified_llvm.json", _bytes(dict(version=3 if blocks else 2, **index)))
-            if costs is not None:
-                costs.stage(directory.parent)
     if cache is not None and cache.object_context is not None:
         from taichi_forge_runtime.aot._entry_blocks import RUNTIME_REQUIREMENT
         (directory.parent / "portable-statistics.json").write_bytes(_bytes(dict(
@@ -237,50 +232,7 @@ def _write_member(archive, name, data):
     archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=_COMPRESSION_LEVEL)
 
 
-class _EntryCompressionCosts:
-    """Raw Deflate sizes for deciding whether to pack unchanged entry documents."""
-
-    filename = "entry-compression-costs"
-
-    def __init__(self, directory):
-        self.current = {}
-        self.previous = {}
-        self.codec = [zlib.ZLIB_RUNTIME_VERSION, _COMPRESSION_LEVEL]
-        try:
-            checksum, raw = (directory / self.filename).read_bytes().split(b"\n", 1)
-            if hashlib.sha256(raw).hexdigest().encode() == checksum:
-                codec, sizes = json.loads(raw)
-                if codec == self.codec and isinstance(sizes, dict):
-                    self.previous = sizes
-        except (OSError, TypeError, ValueError):
-            pass
-
-    def cost(self, name, payload, level):
-        from taichi_forge_runtime.aot._component_storage import _zip_cost, _zip_header_size
-
-        key = hashlib.sha256(payload).hexdigest()
-        # Block packing uses the archive level. The shared-record encoder
-        # compares representations at level 1, even for the same payload.
-        if level != _COMPRESSION_LEVEL:
-            key = str(level) + "/" + key
-        size = self.current.get(key, self.previous.get(key))
-        header = _zip_header_size(name)
-        if type(size) is not int or size < 0:
-            size = _zip_cost(name, payload, level) - header
-        self.current[key] = size
-        return size + header
-
-    def stage(self, workspace):
-        if not self.current or self.current == self.previous:
-            return
-        raw = _bytes([self.codec, self.current])
-        try:
-            (workspace / self.filename).write_bytes(hashlib.sha256(raw).hexdigest().encode() + b"\n" + raw)
-        except OSError:
-            pass  # Optional build-local measurements.
-
-
-def _module_members(module, manifest, documents, costs=None):
+def _module_members(module, manifest, documents):
     from taichi_forge_runtime.aot._entry_blocks import (
         BLOCK_PREFIX, ENTRY_PREFIX, pack_entry_blocks,
     )
@@ -295,12 +247,7 @@ def _module_members(module, manifest, documents, costs=None):
 
     ordered = [name for name in names if name in documents or name in paths]
     has_blocks = False
-    options = {}
-    # Installed older split Runtimes provide the same wire format and packer
-    # without the optional producer-side cost callback.
-    if costs is not None and "zip_cost" in (pack_entry_blocks.__kwdefaults__ or {}):
-        options["zip_cost"] = costs.cost
-    for name, data in pack_entry_blocks(ordered, read, level=_COMPRESSION_LEVEL, **options):
+    for name, data in pack_entry_blocks(ordered, read, level=_COMPRESSION_LEVEL):
         has_blocks |= name.startswith(BLOCK_PREFIX)
         yield name, data
     if has_blocks:
@@ -373,14 +320,14 @@ class _CompressedMembers:
         return True
 
 
-def _collect(module, archive, baseline, manifest, documents, costs=None):
+def _collect(module, archive, baseline, manifest, documents):
     rows = json.loads((module / "unified_llvm.json").read_bytes())
     roots = {row["key"]: row["value"] for row in rows}
     if not roots or len(roots) != len(rows):
         raise ValueError("Invalid unified LLVM entry table")
     members = {}
     written = set()
-    for relative, data in _module_members(module, manifest, documents, costs):
+    for relative, data in _module_members(module, manifest, documents):
         digest = Path(relative).stem if data is None else hashlib.sha256(data).hexdigest()
         physical = "records/" + digest
         members[relative] = physical
@@ -578,9 +525,6 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
         _publish_cache_file(workspace / "portable-declarations.json", declarations / "latest.json")
         receipt.write_bytes(_bytes(record))
         _publish_cache_file(receipt, directory / "latest.json")
-        costs = workspace / _EntryCompressionCosts.filename
-        if costs.is_file():
-            _publish_cache_file(costs, directory / costs.name)
     except OSError as error:
         warnings.warn(f"Unified package published; optional producer cache update failed: {error}",
                       RuntimeWarning, stacklevel=2)

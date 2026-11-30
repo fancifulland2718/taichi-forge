@@ -28,7 +28,6 @@ def test_typed_capture_selection_follows_logical_callee_and_abi():
 
 def test_partial_entry_preserves_whole_package_record_sharing():
     import hashlib
-    from benchmarks.qualification._helper_relink import _reuse_shared_sections
     from taichi_forge_runtime.aot._component_storage import encode_entry_documents
 
     layout = "".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(100))
@@ -42,7 +41,7 @@ def test_partial_entry_preserves_whole_package_record_sharing():
     for value in (layout, "a different layout"):
         current = contracts("updated", value)
         partial = encode_entry_documents({name: current[name]})[name]
-        assert _reuse_shared_sections(before, partial) == encode_entry_documents(current)[name]
+        assert partial == encode_entry_documents(current)[name]
 
 
 def test_partial_projection_reuses_only_matching_host_slots(tmp_path):

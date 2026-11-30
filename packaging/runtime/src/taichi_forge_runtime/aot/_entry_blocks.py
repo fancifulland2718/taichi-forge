@@ -8,7 +8,7 @@ from collections import defaultdict
 from hashlib import sha256
 import json
 
-from ._component_storage import _unique_record_fields, _zip_cost, _zip_header_size
+from ._component_storage import _unique_record_fields
 
 ENTRY_PREFIX = "component_entries/"
 BLOCK_PREFIX = "component_entry_blocks/v1/"
@@ -38,7 +38,7 @@ def _groups(names, read):
         yield group
 
 
-def pack_entry_blocks(names, read, *, level, zip_cost=_zip_cost):
+def pack_entry_blocks(names, read, *, level):
     """Yield physical members from logical names ordered by definition."""
     indexes = defaultdict(dict)
     number = 0
@@ -48,25 +48,11 @@ def pack_entry_blocks(names, read, *, level, zip_cost=_zip_cost):
             continue
         block_name = _block_name(number)
         block = b"".join(data for _, data in group)
-        original_cost = sum(zip_cost(name, data, level) for name, data in group)
-        packed_cost = zip_cost(block_name, block, level)
-        updates = defaultdict(dict)
         offset = 0
         for name, data in group:
             index = _index_name(name)
-            updates[index][name] = [number, offset, len(data)]
+            indexes[index][name] = [number, offset, len(data)]
             offset += len(data)
-        # Charge each new index its ZIP headers. Uncompressed index growth is
-        # a conservative estimate for the ordinary ASCII entry names.
-        for index, additions in updates.items():
-            packed_cost += len(json.dumps(additions, separators=(",", ":")).encode("utf8")) + 6
-            if index not in indexes:
-                packed_cost += _zip_header_size(index)
-        if packed_cost >= original_cost:
-            yield from group
-            continue
-        for index, additions in updates.items():
-            indexes[index].update(additions)
         yield block_name, block
         number += 1
     for index, entries in sorted(indexes.items()):

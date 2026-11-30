@@ -335,37 +335,6 @@ def _entry_records(raw):
     return {"component_contracts/" + digest + ".json" for _, digest in json.loads(raw).get("references", ())}
 
 
-def _reuse_shared_sections(previous, raw):
-    """A section used once in a partial link can still be shared in the complete package."""
-    from taichi_forge_runtime.aot._component_storage import _json_bytes
-
-    old = json.loads(previous)
-    if "references" not in old:
-        return raw
-    new = json.loads(raw)
-    refs = {tuple(path): digest for path, digest in new.get("references", ())}
-    prior = {tuple(path): digest for path, digest in old["references"]}
-    if not refs.keys() < prior.keys():
-        return raw
-    body = new.get("entry_contract", new)
-    additions = {}
-    for path in prior.keys() - refs.keys():
-        parent = body
-        for key in path[:-1]:
-            parent = parent.get(key) if isinstance(parent, dict) else None
-        if isinstance(parent, dict) and path[-1] in parent:
-            if hashlib.sha256(_json_bytes(parent[path[-1]])).hexdigest() == prior[path]:
-                additions[path] = parent
-    if not additions:
-        return raw
-    for path, parent in additions.items():
-        parent[path[-1]] = None
-        refs[path] = prior[path]
-    return _json_bytes(dict(storage_format=old["storage_format"],
-                            sha256=new["sha256"] if "references" in new else hashlib.sha256(raw).hexdigest(),
-                            entry_contract=body, references=[[p, refs[p]] for p in prior if p in refs]))
-
-
 def _write_archive(old, part, mapping, deps, current_deps, out):
     index = old.index
     new_symbols = set(mapping.values())
@@ -377,12 +346,11 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
     new_units.update(unit for s in new_symbols for unit in current_deps["imports"][s])
     live = set(roots.values()) | new_units
     live.update(unit for s, units in deps["imports"].items() if s not in mapping for unit in units)
-    previous_records, previous_documents = set(), {}
-    for symbol, replacement in mapping.items():
+    previous_records = set()
+    for symbol in mapping:
         name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
         raw = old.entry_document(name)
         previous_records.update(_entry_records(raw))
-        previous_documents[replacement] = raw
     required_records = set()
 
     logical, written = {}, set()
@@ -398,8 +366,7 @@ def _write_archive(old, part, mapping, deps, current_deps, out):
 
         def read_entry_document(name):
             symbol = unquote(name[len(ENTRY_PREFIX):-5])
-            raw = (_reuse_shared_sections(previous_documents[symbol], part.entry_document(name))
-                   if symbol in new_symbols else old.entry_document(name))
+            raw = part.entry_document(name) if symbol in new_symbols else old.entry_document(name)
             required_records.update(_entry_records(raw))
             return raw
 

@@ -82,12 +82,38 @@ def _entry_records(entry):
             yield ("contract", name), value
 
 
-def encode_entry_documents(entries, *, zip_cost=None):
-    """Share exact group and preparation records, preserving every ABI field."""
-    return _smallest_documents(entries, "entry_contract", "component_contracts", (
-        (_entry_group_records, _ENTRY_FORMAT, str),
-        (_entry_records, _ENTRY_SECTIONS_FORMAT, (str, dict, list)),
-    ), zip_cost=zip_cost)
+def encode_entry_documents(entries):
+    """Encode each entry identically when built alone or as part of a library."""
+    documents = {}
+    for name, entry in entries.items():
+        original = _json_bytes(entry)
+        references = []
+        contract = dict(entry.get("contract", {}))
+        groups = None
+        for path, value in _entry_records(entry):
+            if len(path) == 3 and not isinstance(value, str):
+                continue
+            payload = _json_bytes(value)
+            # Inline small fields; a content reference adds a filename, a
+            # digest and a separate ZIP record. No trial compression is needed.
+            if len(payload) < 1024:
+                continue
+            digest = sha256(payload).hexdigest()
+            documents[_record_file(digest)] = payload
+            references.append([list(path), digest])
+            if len(path) == 3:
+                if groups is None:
+                    groups = contract["groups"] = dict(contract["groups"])
+                groups[path[2]] = None
+            else:
+                contract[path[1]] = None
+        documents[name] = _json_bytes({
+            "storage_format": _ENTRY_SECTIONS_FORMAT,
+            "sha256": sha256(original).hexdigest(),
+            "entry_contract": {**entry, "contract": contract},
+            "references": sorted(references),
+        }) if references else original
+    return documents
 
 
 def _entry_record_type(path):
@@ -146,8 +172,7 @@ def _encode_documents(contracts, records, storage_format, content_key, directory
     return _smallest_documents(contracts, content_key, directory, ((records, storage_format, record_type),))
 
 
-def _smallest_documents(contracts, content_key, directory, alternatives, *, zip_cost=None):
-    cost = zip_cost or _zip_cost
+def _smallest_documents(contracts, content_key, directory, alternatives):
     original = {name: _json_bytes(contract) for name, contract in contracts.items()}
     best, best_size = original, None
     strings = {}
@@ -157,8 +182,8 @@ def _smallest_documents(contracts, content_key, directory, alternatives, *, zip_
         if candidate is None:
             continue
         if best_size is None:
-            best_size = sum(cost(name, data, 1) for name, data in original.items())
-        size = sum(cost(name, data, 1) for name, data in candidate.items())
+            best_size = sum(_zip_cost(name, data, 1) for name, data in original.items())
+        size = sum(_zip_cost(name, data, 1) for name, data in candidate.items())
         if size < best_size:
             best, best_size = candidate, size
     return best
