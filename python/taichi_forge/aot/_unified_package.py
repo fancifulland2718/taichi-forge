@@ -200,11 +200,13 @@ def _worker(request):
         prior = zipfile.ZipFile(snapshot) if snapshot.is_file() else nullcontext(None)
         with prior as source, zipfile.ZipFile(projection.staging / "code.tcm", "w") as archive:
             baseline = _CompressedMembers(source)
-            index = _collect(directory / "module", archive, baseline, manifest, documents)
-            blocks = _write_units(archive, directory.parent / "bodies", baseline, index["entries"], manifest)
-            if blocks:
-                index["unit_blocks"] = blocks
-            _write_member(archive, "unified_llvm.json", _bytes(dict(version=3 if blocks else 2, **index)))
+            module = directory / "module"
+            rows = json.loads((module / "unified_llvm.json").read_bytes())
+            roots = {row["key"]: row["value"] for row in rows}
+            if not roots or len(roots) != len(rows):
+                raise ValueError("Invalid unified LLVM entry table")
+            _write_library(archive, baseline, roots, _module_members(module, manifest, documents),
+                           directory.parent / "bodies", manifest)
     if cache is not None and cache.object_context is not None:
         from taichi_forge_runtime.aot._entry_blocks import RUNTIME_REQUIREMENT
         (directory.parent / "portable-statistics.json").write_bytes(_bytes(dict(
@@ -255,7 +257,7 @@ def _module_members(module, manifest, documents):
     references = _signature_references(module)
     for name in sorted(paths.keys() | documents.keys() | references.keys()):
         if name != "unified_llvm.json":
-            yield name, None if name in references else read(name)
+            yield name, references[name] if name in references else read(name)
 
 
 def _require_entry_blocks(manifest):
@@ -320,24 +322,26 @@ class _CompressedMembers:
         return True
 
 
-def _collect(module, archive, baseline, manifest, documents):
-    rows = json.loads((module / "unified_llvm.json").read_bytes())
-    roots = {row["key"]: row["value"] for row in rows}
-    if not roots or len(roots) != len(rows):
-        raise ValueError("Invalid unified LLVM entry table")
+def _write_library(archive, baseline, roots, records, directory, manifest):
+    """Link logical records and numerical units in the same order for full and partial builds."""
     members = {}
     written = set()
-    for relative, data in _module_members(module, manifest, documents):
-        digest = Path(relative).stem if data is None else hashlib.sha256(data).hexdigest()
+    for relative, data in records:
+        existing = isinstance(data, str)
+        digest = data if existing else hashlib.sha256(data).hexdigest()
         physical = "records/" + digest
         members[relative] = physical
         if physical not in written:
             if not baseline.copy_to(archive, physical):
-                if data is None:
-                    raise ValueError(f"Missing referenced unified LLVM signature: {digest}")
+                if existing:
+                    raise ValueError(f"Missing referenced unified LLVM record: {digest}")
                 _write_member(archive, physical, data)
             written.add(physical)
-    return {"entries": roots, "members": members}
+    blocks = _write_units(archive, directory, baseline, roots, manifest)
+    index = dict(version=3 if blocks else 2, entries=roots, members=members)
+    if blocks:
+        index["unit_blocks"] = blocks
+    _write_member(archive, "unified_llvm.json", _bytes(index))
 
 
 def _write_units(archive, directory, baseline, roots, manifest):
