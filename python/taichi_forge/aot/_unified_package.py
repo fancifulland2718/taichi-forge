@@ -191,7 +191,22 @@ def _worker(request):
             counts["entry_family_records"] = len(cache.entry_families) - singles
             counts["helper_caller_relinks"] = cache.relinker.restores
             counts["helper_rejection_reuses"] = cache.relinker.rejections
-            (directory.parent / "portable-declarations.json").write_bytes(_bytes(cache.declaration_record()))
+            declarations = cache.declaration_record()
+            # A generated accessor or a non-replayable root can still own a
+            # shared unit. Capture records already describe all other imports.
+            roots = json.loads((directory / "module/unified_llvm.json").read_bytes())
+            unobserved = {row["key"] for row in roots}
+            for rows in cache.captures.values():
+                unobserved.difference_update(rows)
+            native_imports = set()
+            for symbol in unobserved:
+                record = compilation.module._aot_builder._build_object_key(symbol, None)
+                if not record:
+                    break
+                native_imports.update(json.loads(record)["imports"])
+            else:
+                declarations["uncaptured_imports"] = sorted(native_imports)
+            (directory.parent / "portable-declarations.json").write_bytes(_bytes(declarations))
     # Link the encoded documents directly after retiring the compiler. Passing
     # them through individual scratch files would require a second lookup and
     # read per entry even for a two-root incremental rebuild.

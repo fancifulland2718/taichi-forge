@@ -1,4 +1,4 @@
-"""Identify local numerical and ndarray element type edits to free kernels."""
+"""Identify local numerical edits to free kernels and device functions."""
 import ast
 import hashlib
 
@@ -35,7 +35,7 @@ def _value_operands(expr):
 
 def module_bodies(path, expected_digest):
     raw = path.read_bytes()
-    if b".kernel" not in raw or hashlib.sha256(raw).hexdigest() != expected_digest:
+    if (b".kernel" not in raw and b".func" not in raw) or hashlib.sha256(raw).hexdigest() != expected_digest:
         return None
     try:
         text = raw.decode("utf-8-sig")
@@ -53,13 +53,13 @@ def module_bodies(path, expected_digest):
         if not isinstance(fn, ast.FunctionDef) or len(fn.decorator_list) != 1:
             continue
         decorator, = fn.decorator_list
-        if not isinstance(decorator, ast.Attribute) or decorator.attr != "kernel":
+        if not isinstance(decorator, ast.Attribute) or decorator.attr not in ("kernel", "func"):
             continue
         if fn.name in bodies:
             return None
         start = offsets[fn.body[0].lineno - 1] + fn.body[0].col_offset
         end = offsets[fn.end_lineno - 1] + fn.end_col_offset
-        for dtype in _array_dtypes(fn):
+        for dtype in _array_dtypes(fn) if decorator.attr == "kernel" else ():
             stop = offsets[dtype.end_lineno - 1] + dtype.end_col_offset
             outside.update(code[cursor:stop - len(dtype.attr)])
             outside.update(b"\0dtype\0")
@@ -67,7 +67,7 @@ def module_bodies(path, expected_digest):
         outside.update(code[cursor:start])
         outside.update(b"\0")
         definition_start = offsets[fn.lineno - 1] + fn.col_offset
-        bodies[fn.name] = hashlib.sha256(code[definition_start:end]).hexdigest()
+        bodies[fn.name] = [decorator.attr, hashlib.sha256(code[definition_start:end]).hexdigest()]
         # This identifies a candidate. The producer still compiles the exact
         # edited body and compares its bindings, requirements and imports.
         for stmt in fn.body:

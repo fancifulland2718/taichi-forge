@@ -34100,6 +34100,70 @@ def clear(x: ti.types.ndarray(dtype=ti.i32, ndim=1)):
         assert snapshot(source.replace(old, new, 1))[0] != outside
 
 
+def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from taichi_forge_build import FrozenBuildCache
+
+    src = tmp_path / "src"
+    src.mkdir()
+    helper = src / "utility.py"
+    helper.write_text("import taichi_forge as ti\n@ti.func\ndef adjust(x):\n    return x + 1\n"
+                      "@ti.func\ndef twice(x):\n    return adjust(x) * 2\n")
+    for name, expression in (("left", "adjust(x[0])"), ("right", "twice(x[0])"), ("peer", "x[0] - 1")):
+        (src / (name + ".py")).write_text(
+            "import taichi_forge as ti\nfrom utility import adjust, twice\n@ti.kernel\n"
+            f"def run(x: ti.types.ndarray(dtype=ti.i32, ndim=1)):\n    x[0] = {expression}\n")
+    with (src / "peer.py").open("a") as peer:
+        peer.write("@ti.kernel\ndef double(x: ti.i32) -> ti.i32:\n    return x * 2\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(src), os.environ.get("PYTHONPATH", ""))))
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "bytecode"))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    producer = tmp_path / "producer"
+    def frozen():
+        return FrozenBuildCache(tmp_path / "frozen", inputs=[src], toolchain=[], settings="shared",
+                                unified_library=(src, producer))
+
+    def export(output, cache):
+        script = ("import left, right, peer, sys, taichi_forge as ti; "
+                  "ti.aot.export_package([left,right,peer], sys.argv[1], source_root=sys.argv[2], "
+                  "build_cache=sys.argv[3], artifact_format='unified-bc-library')")
+        subprocess.run([sys.executable, "-B", "-c", script, str(output), str(src), str(cache)], check=True)
+
+    previous = tmp_path / "original"
+    build = frozen()
+    assert not build.reuse(previous)
+    export(previous, producer)
+    declarations = json.loads((producer / "portable/declarations/latest.json").read_bytes())
+    assert "uncaptured_imports" in declarations
+    build.record(previous)
+    for old, new in ((1, 3), (3, 5)):
+        helper.write_text(helper.read_text().replace(f"x + {old}", f"x + {new}"))
+        build = frozen()
+        output = tmp_path / f"plus-{new}"
+        assert not build.reuse(previous)
+        assert build.rebuild_kernel(output)
+        counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
+        assert counts["rebuilt_kernels"] == ["left.run", "right.run"]
+        assert counts["rebuilt_helpers"] == ["utility.adjust"]
+        build.record(output)
+        previous = output
+
+    reference = tmp_path / "reference"
+    export(reference, tmp_path / "independent")
+    def files(root):
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert files(previous) == files(reference)
+    with Runtime("cpu") as runtime, load_package(runtime, previous) as package:
+        value = runtime.ndarray("i32", (1,))
+        for name, expected in (("left", 8), ("right", 16), ("peer", 2)):
+            value.from_numpy(np.array([3], dtype=np.int32))
+            package.module(name).run(value)
+            assert value.to_numpy().tolist() == [expected]
+        assert package.module("peer").double(7) == 14
+
+
 def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, monkeypatch):
     import os
     import subprocess

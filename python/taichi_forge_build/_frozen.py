@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ._digests import _hash, checked_file_digest, file_digest
 
-_RECORD_VERSION = 3
+_RECORD_VERSION = 4
 
 
 def _encoded(value):
@@ -134,7 +134,7 @@ class FrozenBuildCache:
             restored[root] = (resolved, {**rows, **{name: saved[name][0] for name in changed}})
             if self._key(restored) != self.last["key"]:
                 return None
-            kernels = []
+            edits = {"kernel": [], "func": []}
             for name in changed:
                 before = saved[name][1]
                 after = module_bodies(self.kernel_root / name, rows[name])
@@ -142,12 +142,14 @@ class FrozenBuildCache:
                     return None
                 module = Path(name).with_suffix("")
                 parts = module.parent.parts if module.name == "__init__" else module.parts
-                kernels.extend(".".join((*parts, k)) for k in after[1] if before[1][k] != after[1][k])
-            if not kernels:
+                for k, (kind, digest) in after[1].items():
+                    if before[1][k] != [kind, digest]:
+                        edits[kind].append(".".join((*parts, k)))
+            if not any(edits.values()):
                 return None
             if {rel: file_digest(path) if path else None for rel, path in _entries(previous)} != self.last["files"]:
                 return None
-            return sorted(kernels)
+            return sorted(edits["kernel"]), sorted(edits["func"])
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
@@ -198,8 +200,11 @@ class FrozenBuildCache:
         if not self.last.get("producer_records"):
             return False
         previous = Path(self.last["output"])
-        kernels = self._changed_kernels(previous)
-        if kernels is None:
+        edits = self._changed_kernels(previous)
+        if edits is None:
+            return False
+        kernels, helpers = edits
+        if kernels and helpers:
             return False
         import subprocess
 
@@ -209,7 +214,7 @@ class FrozenBuildCache:
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             work = Path(tmp)
             request = dict(previous=str(previous), cache=str(self.producer_cache.resolve()),
-                           source=str(self.kernel_root), kernels=kernels, records=self.last["producer_records"])
+                           source=str(self.kernel_root), kernels=kernels, helpers=helpers, records=self.last["producer_records"])
             (work / "request.json").write_bytes(_encoded(request))
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.

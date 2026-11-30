@@ -56,6 +56,7 @@ def dependency_index(raw):
     records = json.loads(raw)
     users, imports, captures = defaultdict(set), {}, defaultdict(set)
     rejected, missing, origins = defaultdict(list), {}, defaultdict(set)
+    rejection_records = {}
     for section in ("captures", "rejections"):
         for scope, rows in records[section].items():
             for symbol, record in rows.items():
@@ -81,6 +82,7 @@ def dependency_index(raw):
                     rejection = [scope, record["variant"], result[0], signature, result[2]]
                     signature = hashlib.sha256(encoded(rejection)).hexdigest()
                     missing[signature] = ".".join(observed["entry"][:2])
+                    rejection_records.setdefault(signature, []).append((scope, symbol))
                 targets = [ref for _, _, _, ref in facts["functions"]]
                 targets.extend(ref for _, ref in facts["methods"])
                 for key in {".".join(ref[:2]) for ref in targets}:
@@ -89,8 +91,10 @@ def dependency_index(raw):
                     else:
                         rejected[key].append(signature)
     return dict(users={k: sorted(v) for k, v in users.items()}, imports=imports,
+                uncaptured_imports=records.get("uncaptured_imports"),
+                unreplayable_helpers=records.get("unreplayable_helpers"),
                 captures={k: sorted(v) for k, v in captures.items()},
-                rejected={k: sorted(v) for k, v in rejected.items()}, missing=missing,
+                rejected={k: sorted(v) for k, v in rejected.items()}, missing=missing, rejection_records=rejection_records,
                 rejection_callers={name: sorted(origins[name]) for name in set(missing.values())})
 
 
@@ -231,6 +235,11 @@ def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_argum
     new_units.update(unit for s in new_symbols for unit in current_deps["imports"][s])
     live = set(roots.values()) | new_units
     live.update(unit for s, units in deps["imports"].items() if s not in mapping for unit in units)
+    if deps.get("uncaptured_imports") is not None:
+        live.update(deps["uncaptured_imports"])
+    elif index["entries"].keys() - deps["imports"].keys() and any(
+            unit not in live for s in mapping for unit in deps["imports"][s]):
+        raise ValueError("Missing native import inventory for retained roots")
     previous_records = set()
     for symbol in mapping:
         name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"

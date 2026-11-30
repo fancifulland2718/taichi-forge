@@ -2054,6 +2054,9 @@ class Component:
                     proof = None
                     if compilation is not None and compilation.capture_scope is not None:
                         proof = compilation.capture_cache.remember_missing(compilation.capture_scope, context)
+                    if (proof is None and compilation is not None and compilation.portable
+                            and compilation.capture_cache is not None):
+                        compilation.capture_cache.note_unreplayable_prefix(context)
                     raise _DefinitionMissingResource(context.missing_resource, context, proof=proof) from error
                 raise
             code = _ComponentCode(kernel, key, context)

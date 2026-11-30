@@ -8,10 +8,11 @@ import subprocess
 import sys
 from zipfile import BadZipFile, ZipFile
 
+from ._helper_relink import affected_entries, numerical_actions, replacement_symbols
 from ._unified_relink import View, _same_array_slots, dependency_index, encoded, link_replacements, standalone_entries
 
 
-def _commit_declarations(before, after, mapping):
+def _commit_declarations(before, after, mapping, removed_rejections, new_rejections):
     # The ordinary producer indexed only selected actions. Keep every
     # unvisited scope, including its negative and layout proofs.
     for rows in before["captures"].values():
@@ -22,8 +23,18 @@ def _commit_declarations(before, after, mapping):
     for group in ("entry_families", "method_inputs", "layouts", "module_syntax",
                   "toolchain_files", "call_offsets", "objects"):
         before[group].update(after[group])
-    if after["rejections"]:
-        raise ValueError("Changed entry has rejected configurations")
+    # A matched negative visit can acquire a new digest through its callee.
+    # Other records in that scope can belong to unvisited variants.
+    for scope, previous in removed_rejections:
+        del before["rejections"][scope][previous]
+    for scope, current in new_rejections:
+        before["rejections"].setdefault(scope, {})[current] = after["rejections"][scope][current]
+    for scope, rows in after["rejections"].items():
+        prior = before["rejections"].get(scope, {})
+        if any(prior.get(key) != row for key, row in rows.items()):
+            raise ValueError("New or changed resource rejection")
+    if "unreplayable_helpers" in before:
+        before["unreplayable_helpers"] = sorted(set(before["unreplayable_helpers"]).union(after["unreplayable_helpers"]))
     retired = {old for old, new in mapping.items() if old != new}
     if retired and after["entry_projections"]:
         # Projection keys include a capture digest. Retire the superseded
@@ -50,28 +61,31 @@ def _independent(view, deps, kernels):
         if (any(row["symbol"] in symbols for row in family.get("variants", ()))
                 or not symbols.isdisjoint(family.get("owner_inputs", {}).values())):
             raise ValueError("Kernel participates in a dispatch family")
-    # Other tables can bind a symbol through a graph, a storage tree or
-    # an extension. Leave those to the complete producer.
+    _check_other_bindings(view, symbols, {"entries", "entry_bindings", "entry_families"})
+    return entries
+
+
+def _check_other_bindings(view, symbols, handled_tables):
+    # A graph, storage tree or extension may bind the old symbol too.
     needles = [s.encode() for s in symbols]
     for key, value in view.manifest.items():
-        if key not in ("entries", "entry_bindings", "entry_families"):
+        if key not in handled_tables:
             raw = encoded(value)
             if any(s in raw for s in needles):
-                raise ValueError("Additional use of a standalone symbol")
+                raise ValueError("Unsupported symbol reference in " + key)
     for name in view.index["members"]:
         if (not name.startswith(("component_", "signatures/"))
-                and name not in ("__content__", "unified_abi.json", "value_parameters.json")
+                and name not in ("__content__", "unified_abi.json", "value_parameters.json", "unified_absent_inputs.json")
                 and any(s in view.read(name) for s in needles)):
-            raise ValueError("Additional native binding of a standalone symbol")
-    return entries
+            raise ValueError("Unsupported native symbol reference in " + name)
 
 
 def rebuild(work, request):
     from taichi_forge.aot._unified_package import export_library
 
     baseline, cache, source = (Path(request[key]) for key in ("previous", "cache", "source"))
-    kernels = request["kernels"]
-    modules = sorted({kernel.rpartition(".")[0] for kernel in kernels})
+    kernels, helpers = request["kernels"], request.get("helpers", [])
+    changed_modules = sorted({name.rpartition(".")[0] for name in kernels + helpers})
     raw, declarations = [(cache / rel).read_bytes() for rel in ("unified/latest.json", "portable/declarations/latest.json")]
     if [hashlib.sha256(data).hexdigest() for data in (raw, declarations)] != request["records"]:
         return False
@@ -97,10 +111,30 @@ def rebuild(work, request):
         if Path(state["output"]) != baseline or state.get("tcm_sha256") != old.document["tcm_sha256"]:
             return False
         deps = dependency_index(declarations)
-        original = _independent(old, deps, kernels)
-        export_library([importlib.import_module(m) for m in modules], compiled, old.document["targets"],
+        if helpers:
+            # Missing replay data is distinguishable from an unvisited helper.
+            # Older producers did not report unreplayable prefixes.
+            if deps["unreplayable_helpers"] is None or set(helpers).intersection(deps["unreplayable_helpers"]):
+                return False
+            original = affected_entries(old.manifest, deps, helpers)
+            for symbol, row in old.manifest["entries"].items():
+                if symbol not in original and any(".".join(ref[:2]) in helpers
+                        for refs in row.get("dependencies", {}).values() for _, ref in refs):
+                    return False
+            modules, actions, needs_context = numerical_actions(old.manifest, original, deps, helpers)
+            # Template call sites and unsuccessful resource choices can originate
+            # outside the defining modules. Ordinary named entries are self-contained
+            # only if their independently captured dispatch matches below.
+            requires_call_sites = any(name in old.manifest.get(table, {}) for name in actions
+                                      for table in ("function_entries", "closure_entries"))
+            roots = old.manifest["module_roots"] if needs_context or requires_call_sites else modules
+        else:
+            original = _independent(old, deps, kernels)
+            roots = modules = changed_modules
+            actions = kernels
+        export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                        old.document["target_capabilities"], source, local,
-                       numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=kernels))
+                       numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions))
         partial_state = json.loads((catalog / "latest.json").read_bytes())
         if any(partial_state[k] != state[k] for k in ("context", "native_context")):
             return False
@@ -108,27 +142,48 @@ def rebuild(work, request):
         current_deps = dependency_index(current)
         with ZipFile(compiled / "code.tcm") as partial_archive:
             part = View(compiled, partial_archive)
-            updated = _independent(part, current_deps, kernels)
-            if (not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ()))
-                    or set(part.manifest["entries"]) != set(updated.values())):
+            if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
                 return False
-            mapping = {original[k]: updated[k] for k in kernels}
-            for symbol, new in mapping.items():
-                row = old.manifest["entries"][symbol]
-                edited = part.manifest["entries"][new]
-                if (not _same_array_slots(row["arguments"], edited["arguments"])
-                        or dict(row, symbol=new, arguments=edited["arguments"]) != edited
-                        or (symbol != new and new in old.manifest["entries"])
-                        or deps["imports"][symbol] != current_deps["imports"][new]):
+            if helpers:
+                if current_deps["unreplayable_helpers"] is None or set(helpers).intersection(current_deps["unreplayable_helpers"]):
                     return False
+                mapping, targets = replacement_symbols(old, part, original, deps, current_deps, helpers)
+                handled = {"entries", "entry_bindings", "entry_families", "function_entries", "closure_entries"}
+                _check_other_bindings(old, targets, handled)
+                _check_other_bindings(part, targets.values(), handled)
+                absent = "unified_absent_inputs.json"
+                if absent in part.index["members"] and absent not in old.index["members"]:
+                    return False
+                retained = part.manifest["entries"].keys() - mapping.values()
+                if any(part.manifest["entries"][s] != old.manifest["entries"].get(s)
+                       or part.index["entries"][s] != old.index["entries"].get(s) for s in retained):
+                    return False
+            else:
+                updated = _independent(part, current_deps, kernels)
+                if set(part.manifest["entries"]) != set(updated.values()):
+                    return False
+                targets = mapping = {original[k]: updated[k] for k in kernels}
+                for symbol, new in mapping.items():
+                    row = old.manifest["entries"][symbol]
+                    edited = part.manifest["entries"][new]
+                    if (not _same_array_slots(row["arguments"], edited["arguments"])
+                            or dict(row, symbol=new, arguments=edited["arguments"]) != edited
+                            or (symbol != new and new in old.manifest["entries"])
+                            or deps["imports"][symbol] != current_deps["imports"][new]):
+                        return False
             stage = work / "complete"
             stage.mkdir()
-            link_replacements(old, part, mapping, mapping, modules, stage, deps, current_deps)
-    records.write_bytes(encoded(_commit_declarations(json.loads(declarations), json.loads(current), mapping)))
+            link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps)
+    rechecked = {proof for h in helpers for proof in deps["rejected"].get(h, ())}
+    removed = [r for p in rechecked for r in deps["rejection_records"][p]]
+    added = [r for p in rechecked for r in current_deps["rejection_records"][p]]
+    records.write_bytes(encoded(_commit_declarations(json.loads(declarations), json.loads(current), mapping, removed, added)))
     # The native root catalog extends the seed. Helper and relocation catalogs
     # emitted by this partial action cover only its imports. Keep the complete
     # baseline catalogs; newly captured root call offsets live in declarations.
     selection = {"rebuilt_kernel": kernels[0]} if len(kernels) == 1 else {"rebuilt_kernels": kernels}
+    if helpers:
+        selection = dict(rebuilt_helpers=helpers, rebuilt_kernels=actions)
     state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection),
                  tcm_sha256=json.loads((stage / "package.json").read_bytes())["tcm_sha256"])
     state.pop("link", None)
