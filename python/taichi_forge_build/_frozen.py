@@ -458,9 +458,11 @@ class FrozenBuildCache:
                 from ._kernel_edits import module_bodies
 
                 rows = self.snapshot_files[str(self.kernel_root)][1]
-                previous = self.last.get("kernel_modules", {})
                 # A successful selective rebuild already proved that only known
                 # modules changed and that their eligible definitions stayed the same.
+                # A full build can follow a compiler or interpreter change:
+                # recompute its structural fingerprints from the current source.
+                previous = self.last.get("kernel_modules", {}) if inputs_verified else {}
                 modules = {}
                 host_arguments = {}
                 for name in (previous if inputs_verified else rows):

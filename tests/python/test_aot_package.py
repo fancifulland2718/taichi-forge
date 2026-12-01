@@ -816,6 +816,35 @@ def test_wheel_source_edits_respect_definition_and_explicit_inputs(tmp_path):
     assert not recipe(loader).reuse(out)
 
 
+def test_frozen_full_build_refreshes_definition_fingerprints_after_toolchain_change(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache, _kernel_edits
+
+    src = tmp_path / "src"
+    src.mkdir()
+    kernel = src / "solver.py"
+    kernel.write_text("import taichi_forge as ti\n@ti.kernel\ndef solve(x: ti.i32) -> ti.i32:\n    return 2*x\n")
+    compiler = tmp_path / "compiler"
+    compiler.write_text("old")
+    out = tmp_path / "output"
+    out.mkdir()
+    (out / "package.json").write_text("{}")
+    def recipe():
+        return FrozenBuildCache(tmp_path / "frozen", inputs=[src], toolchain=[compiler], settings="solver",
+                                unified_library=(src, tmp_path / "producer"))
+
+    with monkeypatch.context() as old:
+        old.setattr(_kernel_edits, "module_bodies", lambda *args, **kwargs: ["old", {}])
+        first = recipe()
+        assert not first.reuse(out)
+        first.record(out)
+    compiler.write_text("new compiler")
+    updated = recipe()
+    assert not updated.reuse(out)
+    updated.record(out)
+    digest, bodies = recipe().last["kernel_modules"]["solver.py"]
+    assert bodies == _kernel_edits.module_bodies(kernel, digest)
+
+
 def test_declared_recipe_hit_precedes_import_but_direct_exports_check_the_request(tmp_path):
     from taichi_forge_build import FrozenBuildCache
 
