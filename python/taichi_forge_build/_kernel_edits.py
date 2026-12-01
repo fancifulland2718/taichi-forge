@@ -58,8 +58,8 @@ def module_bodies(path, expected_digest, *, host_arguments=None):
 
         host_arguments.extend(source_arguments(code, functions))
     offsets = [0]
-    for line in code.split(b"\n"):
-        offsets.append(offsets[-1] + len(line) + 1)
+    for line in code.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
     outside = hashlib.sha256()
     bodies = {}
     cursor = 0

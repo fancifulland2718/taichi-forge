@@ -34248,6 +34248,22 @@ def update(x, y, z):
         assert shape(bound) != shape(bound.replace(old, new))
 
 
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r", b"\r\r\n"])
+def test_frozen_source_spans_follow_python_newlines(tmp_path, newline):
+    import hashlib
+    from taichi_forge_build._kernel_edits import module_bodies
+
+    path = tmp_path / "source.py"
+    raw = newline.join([b"import taichi_forge as ti", b"@ti.kernel", b"def twice(x: ti.i32):", b"    return x * 2",
+                        b"def run():", b"    twice(123)"])
+    path.write_bytes(raw)
+    arguments = []
+    _, entries = module_bodies(path, hashlib.sha256(raw).hexdigest(), host_arguments=arguments)
+    start, end = raw.index(b"def twice"), raw.index(b" * 2") + 4
+    assert entries["twice"] == ["kernel", hashlib.sha256(raw[start:end]).hexdigest()]
+    assert arguments == [["run", "twice", 0, 0, 0, "123"]]
+
+
 def test_frozen_kernel_edit_tracks_ndarray_dtype_per_definition(tmp_path):
     import hashlib
     from taichi_forge_build._kernel_edits import module_bodies

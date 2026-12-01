@@ -65,8 +65,8 @@ def _sites(functions, kernels, vector):
 
 def _spans(raw, sites):
     lines = [0]
-    for line in raw.split(b"\n"):
-        lines.append(lines[-1] + len(line) + 1)
+    for line in raw.splitlines(keepends=True):
+        lines.append(lines[-1] + len(line))
     return {key: (lines[n.lineno - 1] + n.col_offset, lines[n.end_lineno - 1] + n.end_col_offset)
             for key, n in sites.items()}
 
