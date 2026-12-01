@@ -112,6 +112,22 @@ def test_owner_variants_follow_public_selections():
         replacement_symbols(before, after, {"a", "b"}, old, users, ["engine.helper"])
 
 
+def test_helper_actions_keep_rejected_origins_and_all_published_callers():
+    from taichi_forge_build._helper_relink import numerical_actions
+
+    manifest = dict(sources={"engine": {}, "scene": {}}, entries={
+        "edited": {"definitions": ["engine.step"]},
+        "sibling": {"definitions": ["scene.Other.step"]},
+    })
+    deps = dict(rejected={"engine.helper": ["a", "b"]},
+                missing={"a": "engine.step", "b": "scene.inactive"},
+                rejection_callers={"engine.step": ["edited", "sibling"], "scene.inactive": []})
+    modules, actions, rejected = numerical_actions(manifest, {"edited"}, deps, ["engine.helper"])
+    assert modules == ["engine", "scene"]
+    assert actions == ["engine.step", "scene.Other.step", "scene.inactive"]
+    assert rejected == {"engine.step", "scene.inactive"}
+
+
 def test_nested_dispatch_preserves_admission_and_rejected_choices():
     from types import SimpleNamespace
     import pytest

@@ -23,7 +23,7 @@ def numerical_actions(manifest, definitions, deps, helpers):
         symbols.update(deps["rejection_callers"][name])
     actions = missing | {n for s in symbols for n in manifest["entries"][s]["definitions"]}
     modules = sorted({source_module(manifest, n) for n in actions.union(helpers)})
-    return modules, sorted(actions), bool(missing)
+    return modules, sorted(actions), missing
 
 
 def _family_symbol(name, variants):

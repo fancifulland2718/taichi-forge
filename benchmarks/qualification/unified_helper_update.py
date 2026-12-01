@@ -190,7 +190,8 @@ def run(args):
             deps, hit = reverse_index(declarations, args.work_dir)
             definitions = ({standalone_entry(old.manifest, deps, kernel): kernel} if kernel else
                            affected_entries(old.manifest, deps, helpers))
-            modules, actions, full_context = numerical_actions(old.manifest, definitions, deps, helpers)
+            modules, actions, rejected_origins = numerical_actions(old.manifest, definitions, deps, helpers)
+            full_context = bool(rejected_origins)
             selected = time.perf_counter()
             cache = temp / "cache"
             seed_cache(args.cache, cache, state, declarations)

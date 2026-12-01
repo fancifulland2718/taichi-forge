@@ -151,11 +151,15 @@ def rebuild(work, request):
                 if symbol not in original and any(".".join(ref[:2]) in callees
                         for refs in row.get("dependencies", {}).values() for _, ref in refs):
                     return False
-            modules, actions, needs_context = numerical_actions(old.manifest, original, deps, helpers)
+            modules, actions, rejected_origins = numerical_actions(old.manifest, original, deps, helpers)
             functions = old.manifest.get("function_entries", {})
             templates = functions.keys() & actions
-            if needs_context or old.manifest["closure_entries"].keys() & actions:
-                # Negative choices and closure factories still need their Host call sites.
+            # Successful captures of the same definition supply its concrete
+            # callers. Replay their choices, then compare every rejection in
+            # replacement_symbols before publishing the result.
+            if (old.manifest["closure_entries"].keys() & actions
+                    or any(not deps["rejection_callers"][name] for name in rejected_origins)):
+                # An exclusively rejected definition has no published caller.
                 roots = old.manifest["module_roots"]
             elif templates:
                 # Only device arithmetic changed. The completed Host dispatch
