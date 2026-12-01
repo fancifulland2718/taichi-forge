@@ -710,6 +710,34 @@ def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path):
     assert not attempt().reuse(out)
 
 
+def test_frozen_tool_bytecode_preserves_same_stamp_source_edits(tmp_path, monkeypatch):
+    from types import ModuleType
+
+    from taichi_forge_build import FrozenBuildCache
+
+    tools, app = tmp_path / "tools", tmp_path / "app"
+    tools.mkdir()
+    app.mkdir()
+    for root, name in ((tools, "cached_tool"), (app, "edited_app")):
+        source = root / (name + ".py")
+        source.write_bytes(b"value=1\n")
+        module = ModuleType(name)
+        module.__file__ = str(source)
+        monkeypatch.setitem(sys.modules, name, module)
+    frozen = FrozenBuildCache(tmp_path / "cache", inputs=[app], toolchain=[tools], settings="unit")
+    frozen.reuse(tmp_path / "previous")
+    prefix = Path(frozen._tool_bytecode(tmp_path))
+    pyc, = prefix.rglob("*.pyc")
+    assert pyc.name.startswith("cached_tool.") and int.from_bytes(pyc.read_bytes()[4:8], "little") == 3
+    for source in (tools / "cached_tool.py", app / "edited_app.py"):
+        stamp = source.stat()
+        source.write_bytes(b"value=2\n")
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    subprocess.run([sys.executable, "-I", "-B", "-X", "pycache_prefix=" + str(prefix), "-c",
+                    "import sys; sys.path[:0]=sys.argv[1:]; import cached_tool, edited_app; "
+                    "assert cached_tool.value == edited_app.value == 2", str(tools), str(app)], check=True)
+
+
 def test_declared_recipe_hit_precedes_import_but_direct_exports_check_the_request(tmp_path):
     from taichi_forge_build import FrozenBuildCache
 
