@@ -776,6 +776,46 @@ def test_wheel_tools_invalidate_assembly_but_not_unified_definitions(tmp_path, m
     assert not recipe("unified").reuse(out)
 
 
+def test_wheel_source_edits_respect_definition_and_explicit_inputs(tmp_path):
+    from taichi_forge_build import FrozenBuildCache
+
+    src = tmp_path / "src"
+    src.mkdir()
+    loader = src / "loader.py"
+    loader.write_text("def read(): return 1")
+    out = tmp_path / "definitions"
+    out.mkdir()
+    manifest = out / "package.json"
+    manifest.write_text('{"base":{"sources":{}}}')
+
+    def recipe(*extra):
+        return FrozenBuildCache(tmp_path / "cache", inputs=[src, *extra], toolchain=[], settings="unit",
+                                unified_library=(src, tmp_path / "producer"), wheel_sources=["loader.py"])
+
+    seed = recipe()
+    assert not seed.reuse(out)
+    seed.record(out)
+    loader.write_text("def read(): return 2")
+    assert recipe().reuse(out)
+    loader.unlink()
+    assert not recipe().reuse(out)
+    loader.write_text("def read(): return 2")
+    # A newly imported module can become part of a subsequent full export.
+    (src / "model.py").write_text("import loader")
+    manifest.write_text('{"base":{"sources":{"loader":"compiled"}}}')
+    active = recipe()
+    assert not active.reuse(out)
+    active.record(out)
+    loader.write_text("def read(): return 3")
+    assert not recipe().reuse(out)
+    manifest.write_text('{"base":{"sources":{}}}')
+    explicit = recipe(loader)
+    assert not explicit.reuse(out)
+    explicit.record(out)
+    loader.write_text("def read(): return 4")
+    assert not recipe(loader).reuse(out)
+
+
 def test_declared_recipe_hit_precedes_import_but_direct_exports_check_the_request(tmp_path):
     from taichi_forge_build import FrozenBuildCache
 

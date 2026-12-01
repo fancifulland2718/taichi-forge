@@ -77,7 +77,7 @@ class FrozenBuildCache:
     trees. Source bytecode caches are excluded; use source-based producers.
     """
 
-    def __init__(self, directory, *, inputs, toolchain, settings, unified_library=None):
+    def __init__(self, directory, *, inputs, toolchain, settings, unified_library=None, wheel_sources=()):
         self.directory = Path(directory).resolve()
         self.inputs = tuple(Path(p).absolute() for p in inputs)
         self.toolchain = tuple(Path(p).absolute() for p in toolchain)
@@ -85,6 +85,16 @@ class FrozenBuildCache:
                                                  if unified_library is not None else (None, None))
         if self.kernel_root is not None and self.kernel_root not in self.inputs:
             raise ValueError("The numerical source root must be a declared frozen input")
+        # The recipe owns this declaration: these public modules are read only
+        # by wheel assembly unless the definition export also includes them.
+        # Other build-time inputs (including arbitrary Python file reads) must
+        # remain ordinary inputs. File additions and removals always matter.
+        self.wheel_sources = set()
+        for name in wheel_sources:
+            path = Path(name)
+            if self.kernel_root is None or path.anchor or ".." in path.parts or path.suffix != ".py":
+                raise ValueError(f"Expected a Python source relative to the unified source root: {name}")
+            self.wheel_sources.add(str(path))
         self.snapshot_files = {}
         self._wheel_tool_digests = {}
         if any(self.directory.is_relative_to(p.resolve()) for p in self.inputs + self.toolchain):
@@ -106,6 +116,7 @@ class FrozenBuildCache:
                     self.last = record
         except (OSError, ValueError):
             pass
+        self._wheel_only = self.wheel_sources.intersection(self.last.get("wheel_only", ()))
         self.memo = self.last.get("toolchain", {})
 
     def restore_unified_export(self, output, roots, targets, capabilities, options):
@@ -160,8 +171,14 @@ class FrozenBuildCache:
         self.snapshot_files = files
         return self._key(files)
 
-    def _key(self, files):
-        h = hashlib.sha256(self.context)
+    def _key(self, files, context=None):
+        if self._wheel_only:
+            root = str(self.kernel_root)
+            resolved, rows = files[root]
+            files = dict(files)
+            files[root] = (resolved, {**rows, **{name: "wheel-source" for name in self._wheel_only
+                                                 if rows.get(name) is not None}})
+        h = hashlib.sha256(self.context if context is None else context)
         h.update(_encoded(files))
         return h.hexdigest()
 
@@ -419,9 +436,22 @@ class FrozenBuildCache:
             return
         try:
             files = {name: file_digest(path) if path else None for name, path in _entries(output)}
-            if not files or (not inputs_verified and self._snapshot() != self.key):
+            snapshot = self.snapshot_files
+            if not files or (not inputs_verified and (self._snapshot() != self.key
+                                                     or self._wheel_only and snapshot != self.snapshot_files)):
                 return
+            if self.wheel_sources and not inputs_verified:
+                manifest = json.loads((output / "package.json").read_bytes())["base"]
+                sources = {os.path.normcase(module) for module in manifest["sources"]}
+                self._wheel_only = {name for name in self.wheel_sources
+                                    if os.path.normcase(".".join(Path(name).with_suffix("").parts)
+                                                        .removesuffix(".__init__")) not in sources}
+                self.key = self._key(self.snapshot_files)
+                if self._declared_key is not None:
+                    self._declared_key = self._key(self.snapshot_files, self.recipe_context)
             record = dict(version=_RECORD_VERSION, key=self.key, output=str(output), files=files, toolchain=self.memo)
+            if self._wheel_only:
+                record["wheel_only"] = sorted(self._wheel_only)
             if self._declared_key is not None:
                 record["declared_recipe"] = self._declared_key
             if self.kernel_root is not None:
