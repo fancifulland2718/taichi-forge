@@ -145,6 +145,8 @@ def rebuild(work, request):
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited)
         selection = {}
         structural = request.get("structural")
+        functions = old.manifest.get("function_entries", {})
+        selected_templates = None
         if dispatch and not structural:
             callees = set(helpers) | edited
             try:
@@ -175,7 +177,6 @@ def rebuild(work, request):
                         for refs in row.get("dependencies", {}).values() for _, ref in refs):
                     return False
             modules, actions, rejected_origins = numerical_actions(old.manifest, original, deps, callees)
-            functions = old.manifest.get("function_entries", {})
             templates = functions.keys() & actions
             # Successful captures of the same definition supply its concrete
             # callers. Replay their choices, then compare every rejection in
@@ -197,24 +198,29 @@ def rebuild(work, request):
                     or any(not deps["rejection_callers"][name] for name in rejected_origins)):
                 # An exclusively rejected definition has no published caller.
                 roots = old.manifest["module_roots"]
-            elif templates:
-                # Only device arithmetic changed. The completed Host dispatch
-                # already identifies the concrete receivers, inputs and values.
-                owners = {owner for name in templates for owner in functions[name]["owners"]}
-                modules = sorted(set(modules) | {source_module(old.manifest, owner) for owner in owners})
-                inputs = {kind for name in templates for cases in functions[name]["owners"].values()
-                          for case in cases for kind in case.get("inputs", {}).values()}
-                roots = sorted(set(modules) | {source_module(old.manifest, kind) for kind in inputs})
-                selection["template_calls"] = {
-                    name: dict(receiver=row["receiver"], owners=row["owners"] if name in templates else {})
-                    for name, row in functions.items()
-                }
             else:
+                selected_templates = templates
                 roots = modules
+                if templates:
+                    owners = {owner for name in templates for owner in functions[name]["owners"]}
+                    modules = sorted(set(modules) | {source_module(old.manifest, owner) for owner in owners})
+                    inputs = {kind for name in templates for cases in functions[name]["owners"].values()
+                              for case in cases for kind in case.get("inputs", {}).values()}
+                    roots = sorted(set(modules) | {source_module(old.manifest, kind) for kind in inputs})
         else:
             original = _independent(old, deps, kernels)
             roots = modules = changed_modules
             actions = kernels
+            if functions.keys().isdisjoint(kernels):
+                selected_templates = ()
+        if selected_templates is not None and functions:
+            # A sibling kernel may get all its template arguments from a Host
+            # caller outside the slice. Keep its known declaration; only the
+            # selected templates need their concrete cases in this worker.
+            selection["template_calls"] = {
+                name: dict(receiver=row["receiver"], owners=row["owners"] if name in selected_templates else {})
+                for name, row in functions.items()
+            }
         if log:
             log.stage("build selected definitions")
         try:

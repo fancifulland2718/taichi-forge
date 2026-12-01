@@ -34722,9 +34722,24 @@ def test_frozen_upstream_body_reuses_downstream_kernel(tmp_path, monkeypatch):
             @ti.kernel
             def read(self) -> ti.i32:
                 return self.value[None] * 2
+            @ti.kernel
+            def offset(self, bias: ti.template()) -> ti.i32:
+                return self.value[None] + bias
         """)
+    # Only the other public root supplies this method's template arguments.
+    (src / "scene.py").write_text(textwrap.dedent("""\
+        import taichi_forge as ti
+        from pipeline import Pipeline
+        @ti.data_oriented
+        class Scene:
+            def __init__(self):
+                scope = ti.experimental.ResourceScope(self)
+                scope.pipeline = Pipeline(True)
+            def sample(self):
+                return self.pipeline.offset(7)
+        """))
     program = textwrap.dedent("""
-        import pipeline, sys
+        import pipeline, scene, sys
         from pathlib import Path
         import taichi_forge as ti
         from taichi_forge_build import FrozenBuildCache
@@ -34732,7 +34747,7 @@ def test_frozen_upstream_body_reuses_downstream_kernel(tmp_path, monkeypatch):
         if sys.argv[4] == "local":
             cache = FrozenBuildCache(src.parent / "frozen", inputs=[src], toolchain=[], settings="pipeline",
                                      unified_library=(src, cache))
-        ti.aot.export_package(pipeline, output, source_root=src, build_cache=cache,
+        ti.aot.export_package([pipeline, scene], output, source_root=src, build_cache=cache,
                               arch=["cpu"], artifact_format="unified-bc-library")
         """)
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(src), os.environ.get("PYTHONPATH", ""))))
@@ -34773,6 +34788,7 @@ def test_frozen_upstream_body_reuses_downstream_kernel(tmp_path, monkeypatch):
             obj.extra[None] = 1
             obj.write(2)
             assert obj.read() == (12 if source == changed else 6)
+            assert package.module("scene").Scene().sample() == 7
     seed = select_manifest(json.loads((tmp_path / "seed/package.json").read_bytes()), "x64")
     reader, = (s for s, row in seed["entries"].items() if row["definition"] == "pipeline.Pipeline.read")
     assert code["edited"][reader] == code["seed"][reader]
