@@ -7,7 +7,9 @@ import shutil
 import sys
 from zipfile import BadZipFile, ZipFile
 
+from . import _root_update
 from ._helper_relink import affected_entries, numerical_actions, replacement_symbols
+from ._numerical_slice import SliceUnavailable
 from ._unified_relink import (
     View, _same_array_slots, dependency_index, encoded, link_replacements, source_module, standalone_entries,
 )
@@ -142,24 +144,31 @@ def rebuild(work, request):
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited)
         selection = {}
         structural = request.get("structural")
+        if dispatch and not structural:
+            callees = set(helpers) | edited
+            try:
+                if deps["unreplayable_callables"] is None or set(helpers).intersection(deps["unreplayable_callables"]):
+                    raise SliceUnavailable("Missing failed-configuration dependency information for this edit")
+                original = affected_entries(old.manifest, deps, edited, helpers)
+            except SliceUnavailable as error:
+                # The root planner also checks retained device callers and
+                # rejected configurations before starting the compiler.
+                public = old.manifest["module_roots"]
+                if len(public) > 1:
+                    structural = _root_update.independent_root(public, old.manifest["dependencies"], changed_modules)
+                if not structural:
+                    raise
+                if log:
+                    log.write(f"{error}; rebuilding public root {structural}")
         if structural:
-            from . import _root_update
-            from ._root_update import belongs
-
             ownership = _root_update.plan(old, structural, deps)
             report = _root_update.discover(source, cache, old.manifest, structural)
             selection["retained_functions"] = old.manifest.get("function_entries", {})
             roots = [structural]
-            modules = [m for m in report["visited"] if belongs(m, structural)]
+            modules = [m for m in report["visited"] if _root_update.belongs(m, structural)]
             actions = None  # Include inherited and newly declared definitions.
         elif dispatch:
-            # Missing replay data is distinguishable from an unvisited helper.
-            # Older producers did not report unreplayable prefixes.
-            callees = set(helpers) | edited
-            if deps["unreplayable_callables"] is None or set(helpers).intersection(deps["unreplayable_callables"]):
-                raise ValueError("Missing failed-configuration dependency information for this edit")
             revisit = edited.intersection(deps["unreplayable_callables"])
-            original = affected_entries(old.manifest, deps, edited, helpers)
             for symbol, row in old.manifest["entries"].items():
                 if symbol not in original and any(".".join(ref[:2]) in callees
                         for refs in row.get("dependencies", {}).values() for _, ref in refs):
@@ -263,7 +272,7 @@ def rebuild(work, request):
         # rejected configuration. Retire both when replacing the entire scope.
         retired = {row["digest"] for group in before["captures"].values()
                    for symbol, row in group.items() if symbol in removed_symbols}
-        removed = [pair for proof, origin in deps["missing"].items() if belongs(origin, structural)
+        removed = [pair for proof, origin in deps["missing"].items() if _root_update.belongs(origin, structural)
                    for pair in deps["rejection_records"][proof]]
         retired.update(key for _, key in removed)
         before["entry_families"] = {k: v for k, v in before["entry_families"].items()

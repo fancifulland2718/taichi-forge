@@ -35024,7 +35024,7 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     (first / "__init__.py").write_text(original, encoding="utf8")
     (src / "second.py").write_text(original, encoding="utf8")
     source = first / "support.py"
-    host = "import taichi_forge as ti\n"
+    host = "import taichi_forge as ti\n@ti.func\ndef dormant(x):\n    return x + 1\n"
     source.write_text(host, encoding="utf8")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(src), os.environ.get("PYTHONPATH", "")]))
     cache = tmp_path / "cache"
@@ -35059,6 +35059,10 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
         code.module("first.support").scale(a)
         code.module("second").apply(a)
         assert a.to_numpy().tolist() == [22]
+    source.write_text(host.replace("x + 1", "x + 2") + kernel, encoding="utf8")
+    _, report = export("helper-without-captured-callers")
+    assert report["rebuilt_public_root"] == "first"
+    assert report["unified_root_emissions"] == 0
     source.write_text(host, encoding="utf8")
     reverted, report = export("reverted")
     assert report["rebuilt_public_root"] == "first"

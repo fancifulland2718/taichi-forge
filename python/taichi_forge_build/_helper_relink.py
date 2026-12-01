@@ -3,6 +3,7 @@ from collections import defaultdict
 import hashlib
 import json
 
+from ._numerical_slice import SliceUnavailable
 from ._unified_relink import source_module
 
 
@@ -12,19 +13,19 @@ def affected_entries(manifest, deps, kernels, helpers):
     for helper in helpers:
         callers = manifest["entries"].keys() & deps["users"].get(helper, ())
         if not callers:
-            raise ValueError("No positive capture for " + helper)
+            raise SliceUnavailable("No positive capture for " + helper)
         symbols.update(callers)
     for name in kernels:
         rows = deps["origins"].get(name)
         if not rows or deps["users"].get(name):
-            raise ValueError("Missing or dependent kernel captures for " + name)
+            raise SliceUnavailable("Missing or dependent kernel captures for " + name)
         symbols.update(rows)
     if kernels:
         # An inherited public name can refer to an edited implementation.
         short_names = {name.rpartition(".")[2] for name in kernels}
         for symbol in manifest["entries"].keys() - deps["captures"].keys():
             if any(n.rpartition(".")[2] in short_names for n in manifest["entries"][symbol]["definitions"]):
-                raise ValueError("Unobserved kernel implementation: " + symbol)
+                raise SliceUnavailable("Unobserved kernel implementation: " + symbol)
     return {s: manifest["entries"][s]["definition"] for s in sorted(symbols)}
 
 
