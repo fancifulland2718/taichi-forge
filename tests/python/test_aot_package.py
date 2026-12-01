@@ -19285,6 +19285,59 @@ class Model:
 """
 
 
+def test_dense_member_relocation_preserves_alias_classes():
+    from taichi_forge.aot._component import _same_member_aliases
+
+    before = {"a": (0,), "b": (0,), "c": (1,)}
+    moved = {"a": (3,), "b": (3,), "c": (0,)}
+    assert _same_member_aliases(before, moved)
+    assert not _same_member_aliases(before, {**moved, "b": (1,)})
+    assert not _same_member_aliases(before, {**moved, "c": (3,)})
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_incremental_rebinds_moved_dense_members(tmp_path, monkeypatch):
+    path = tmp_path / "moved_members.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source = """import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        fields = ti.FieldsBuilder()
+        scope = ti.experimental.ResourceScope(self, builder=fields)
+        scope.left = scope.field(ti.i32, shape=())
+        scope.right = scope.field(ti.i32, shape=())
+        self.tree = fields.finalize()
+    @ti.kernel
+    def write(self, x: ti.i32):
+        self.left[None] = x
+        self.right[None] = x + 10
+"""
+    left = "        scope.left = scope.field(ti.i32, shape=())"
+    right = left.replace("scope.left", "scope.right")
+    unused = left.replace("scope.left", "scope.spare")
+    moved = source.replace(left + "\n" + right, "\n".join((right, unused, left)))
+    for label, body in (("seed", source), ("moved", moved), ("original", source), ("reference", moved)):
+        path.write_text(body, encoding="utf8")
+        module = importlib.import_module(path.stem)
+        cache = tmp_path / ("fresh" if label == "reference" else "cache")
+        try:
+            ti.aot.export_package(
+                module, tmp_path / label, arch=ti.cpu, artifact_format="unified-bc-library", build_cache=cache
+            )
+        finally:
+            sys.modules.pop(path.stem)
+        if label in ("moved", "original"):
+            assert json.loads((cache / "unified/latest.json").read_bytes())["produce"]["unified_capture_restores"] == 1
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / label) as package:
+            model = package.host.Model()
+            model.write(7)
+            assert model.left[None] == 7 and model.right[None] == 17
+    for name in ("code.tcm", "package.json"):
+        for pair in (("moved", "reference"), ("original", "seed")):
+            assert (tmp_path / pair[0] / name).read_bytes() == (tmp_path / pair[1] / name).read_bytes()
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_incremental_owner_option_revisits_configuration_domain(tmp_path, monkeypatch):
     path = tmp_path / "owner_options.py"

@@ -628,6 +628,15 @@ class _ExternalField(Array):
                 raise TaichiCompilationError("External Field input shape differs from its declared extent relation")
 
 
+def _same_member_aliases(previous, current):
+    old_aliases, new_aliases = {}, {}
+    for name, new in current.items():
+        old = previous[name]
+        if old_aliases.setdefault(old, new) != new or new_aliases.setdefault(new, old) != old:
+            return False
+    return True
+
+
 def _extent_invariant_compact_member(field, description):
     """Prove a narrow compact access family using native layout facts.
 
@@ -3310,13 +3319,25 @@ class _Capture:
             if root_id in roots:
                 raise TaichiCompilationError("Distinct component groups cannot split the same SNode root")
             roots.add(root_id)
-            if actual != schema:
-                if allocation_updates is None:
-                    return f"layout of group {group!r}"
-                allocation_updates[group] = actual
+            if actual != schema and allocation_updates is None:
+                return f"layout of group {group!r}"
+            rebound = None
             for name, (member_group, paths) in self.member_paths.items():
                 if member_group == group and members.get(name) != paths:
-                    return f"member {name!r} in group {group!r}"
+                    if allocation_updates is None or self.fixed_groups:
+                        return f"member {name!r} in group {group!r}"
+                    # Unified dense accesses receive descriptors at binding.
+                    # Include unchanged members in the alias comparison too.
+                    rebound = {
+                        slot: (group, members.get(slot))
+                        for slot, (source_group, _) in self.member_paths.items() if source_group == group
+                    }
+                    if (any(selector is None for _, selector in rebound.values())
+                            or not _same_member_aliases(self.member_paths, rebound)):
+                        return f"member aliases of group {group!r}"
+                    break
+            if actual != schema or rebound:
+                allocation_updates[group] = (actual, rebound)
         for (function, name), value in self.constants.items():
             if not _final_global(function, name) or name not in function.__globals__:
                 return f"static global declaration {name!r} in {function.__qualname__}"
@@ -3616,11 +3637,8 @@ class _ComponentCode:
         # Multiple names may have lowered to one argument. Keep both equality
         # and inequality of those native member selectors, including aliases
         # that were omitted from dynamic after their first use.
-        old_aliases, new_aliases = {}, {}
-        for name in sorted(fields):
-            old, new = self.member_paths[name], bound.member_paths[name]
-            if old_aliases.setdefault(old, new) != new or new_aliases.setdefault(new, old) != old:
-                return None
+        if not _same_member_aliases(self.member_paths, bound.member_paths):
+            return None
         bound.capture_paths = {name: component._paths[name] for name in used}
         bound.capture_source_paths = {
             name: component._source_scope_paths[name] for name in self.dynamic if name in component._source_scope_paths

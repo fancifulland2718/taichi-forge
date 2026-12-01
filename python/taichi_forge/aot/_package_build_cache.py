@@ -76,6 +76,9 @@ _HOST_SOURCE_POSITIONS = frozenset((
 
 def _capture_declaration(item):
     result = {key: value for key, value in item.items() if key not in _HOST_SOURCE_POSITIONS}
+    if "group_builder" in result:
+        result["group_builder"] = {k: v for k, v in result["group_builder"].items()
+                                   if k not in ("allocation", "finalization")}
     if "_device_declarations" in result:
         result["_device_declarations"] = {
             target: _capture_declaration(view) if view is not None else None
@@ -110,6 +113,15 @@ def _map_entry_layouts(entry, convert):
     contract = entry["contract"]
     groups = {name: convert(layout) for name, layout in contract["groups"].items()}
     return {**entry, "contract": {**contract, "groups": groups}}
+
+
+def _rebind_allocation(code, facts, updates):
+    for group, (layout, members) in updates.items():
+        code.groups[group] = layout
+        if members:
+            code.member_paths.update(members)
+    facts["maps"]["groups"] = list(code.groups.items())
+    facts["maps"]["member_paths"] = list(code.member_paths.items())
 
 
 class _CaptureScope:
@@ -712,9 +724,11 @@ class PackageBuildCache:
                 facts = _map_layout_facts(facts, self._load_layout)
                 observed = thaw_missing(facts, kernel)
                 changes = self.relinker.changes(facts, observed) if self.relinker else None
+                portable = self.build_settings["artifact_format"] == "unified-bc-library"
+                allocation_updates = {} if portable else None
                 if facts["field_inputs"] != scope.field_inputs(observed) or not matches(
                     observed, facts, contract, self.capture_syntax, component, owner, signature, resources, layouts,
-                    portable=self.build_settings["artifact_format"] == "unified-bc-library",
+                    portable=portable, allocation_updates=allocation_updates,
                     prior_syntax=changes[0] if changes else None,
                 ):
                     continue
@@ -728,13 +742,16 @@ class PackageBuildCache:
                     continue
             except (KeyError, AttributeError, OSError, ValueError, TypeError, zlib.error, TaichiCompilationError):
                 continue
-            if changes:
+            if changes or allocation_updates:
+                if allocation_updates:
+                    _rebind_allocation(observed, facts, allocation_updates)
                 facts = _map_layout_facts(facts, self._store_layout)
                 payload = json.dumps((name, facts, contract), separators=(",", ":")).encode()
                 compressed = zlib.compress(payload, 1)
                 digest = _capture_digest(scope.key, "missing", compressed)
                 record = dict(object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
-                self.relinker.rejections += 1
+                if changes:
+                    self.relinker.rejections += 1
             self.rejections.setdefault(scope.key, {})[digest] = record
             # A local holding the raised exception would keep its own traceback
             # and the producer owner alive while automatic GC is disabled.
@@ -851,15 +868,12 @@ class PackageBuildCache:
                 if changes:
                     entry["contract"]["functions"] = sorted((name, ref) for (_, name), ref in code.functions.items())
                 if allocation_updates or changes:
-                    if sealed and allocation_updates:
-                        # This physical code can still be used, but its
-                        # allocation projection must go through normal rebind.
-                        continue
-                    # Only descriptor-backed unified objects reach this point.
-                    # The member selectors and access ABI still match. Publish
-                    # the new allocation recipe under its ordinary cold symbol.
-                    code.groups.update(allocation_updates)
-                    entry["contract"]["groups"] = code.groups
+                    if allocation_updates:
+                        # Dense descriptors are part of the entry binding. Reuse
+                        # its numerical unit under the updated contract's symbol.
+                        _rebind_allocation(code, facts, allocation_updates)
+                        entry["contract"]["groups"] = code.groups
+                        entry["contract"]["members"] = code.member_paths
                     code._contract = entry["contract"]
                     code.semantic_key = entry["semantic_key"] = code.contract_key(entry["contract"])
                     old_symbol = symbol
@@ -871,7 +885,6 @@ class PackageBuildCache:
                         if not self.relinker.relocate(obj, changes[1], self.previous, old_symbol, symbol):
                             continue
                         native = json.dumps(obj, separators=(",", ":"))
-                    facts["maps"]["groups"] = list(code.groups.items())
                     record = self._capture_record(scope.key, symbol, native, entry, facts)
             except (KeyError, IndexError, AttributeError, EOFError, OSError, ValueError, TypeError,
                     zipfile.BadZipFile, zlib.error, TaichiCompilationError):
