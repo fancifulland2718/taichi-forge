@@ -143,6 +143,31 @@ def _entry_dependencies(entry, helpers):
     return dependencies
 
 
+def _public_variants(view, definitions, deps, kernels):
+    paths = _selection_paths(view.manifest, set(definitions))
+    variants = {}
+    for symbol, name in definitions.items():
+        # A field edit can change capture identity. Only a uniquely observed
+        # implementation with an explicit public dispatch route can identify
+        # its replacement independently of the resources it reads.
+        choices = paths.get(symbol)
+        if name not in kernels or not choices or len(deps["captures"][symbol]) != 1:
+            return {}
+        key = name, tuple(sorted(choices))
+        if key in variants:
+            return {}
+        variants[key] = symbol
+    return variants
+
+
+def _same_field_slots(before, after, schema):
+    return len(before) == len(after) and all(
+        a == b or (a["kind"] == b["kind"] == "dense_field" and dict(a, name=b["name"]) == b
+                   and schema.get(a["name"], {}).get("kind") == "dense_field"
+                   and schema[a["name"]] == schema.get(b["name"]))
+        for a, b in zip(before, after))
+
+
 def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers):
     for name in kernels.union(helpers):
         if deps["rejected"].get(name, []) != current_deps["rejected"].get(name, []):
@@ -150,12 +175,28 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
     updated = affected_entries(part.manifest, current_deps, kernels, helpers)
     before = _captured_entries(old, definitions, deps)
     after = _captured_entries(part, updated, current_deps)
-    if before.keys() != after.keys():
-        raise SliceUnavailable("Changed entry selections in the partial export")
+    field_edit = before.keys() != after.keys()
+    if field_edit:
+        before = _public_variants(old, definitions, deps, kernels) if not helpers else {}
+        after = _public_variants(part, updated, current_deps, kernels) if before else {}
+        if not before or before.keys() != after.keys():
+            raise SliceUnavailable("Changed entry selections in the partial export")
+        for table in ("owners", "field_groups", "native_storage_groups", "device_resources",
+                      "preparation_owners", "construction_owners"):
+            prior = old.manifest.get(table, {})
+            if any(prior.get(k) != v for k, v in part.manifest.get(table, {}).items()):
+                raise SliceUnavailable("Changed resource declarations in " + table)
     mapping = {s: after[k] for k, s in before.items()}
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
         replaced = {"symbol", "dependencies"}
+        if field_edit:
+            if left["captures"] == right["captures"] and deps["captures"][s] != current_deps["captures"][new]:
+                raise SliceUnavailable("Changed capture inputs for " + left["definition"])
+            owner = left["definition"].rpartition(".")[0]
+            schema = part.manifest.get("owners", {}).get(owner, {})
+            if _same_field_slots(left["captures"], right["captures"], schema):
+                replaced.add("captures")
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
                 or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)
                 or new != s and new in old.manifest["entries"]):

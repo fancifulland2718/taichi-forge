@@ -35102,7 +35102,8 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     assert report["rebuilt_public_root"] == "first"
     assert files(reverted) == files(baseline)
 
-def test_frozen_method_resource_change_rebuilds_owning_root(tmp_path, monkeypatch):
+@pytest.mark.parametrize("public_variants", [False, True])
+def test_frozen_method_resource_change_uses_public_variants_or_owning_root(tmp_path, monkeypatch, public_variants):
     import os
     import subprocess
     import sys
@@ -35110,11 +35111,17 @@ def test_frozen_method_resource_change_rebuilds_owning_root(tmp_path, monkeypatc
     source = tmp_path / "src"
     source.mkdir()
     meter = source / "meter.py"
-    baseline = """import taichi_forge as ti
+    parameters = "self, wide: bool" if public_variants else "self"
+    layout = """
+        self.wide = wide
+        scope.static("wide", choices=(False, True))
+        scope.bias = scope.field(ti.i64 if self.wide else ti.i32, shape=())""" if public_variants else ""
+    bias = " + ti.cast(self.bias[None], ti.i32)" if public_variants else ""
+    baseline = f"""import taichi_forge as ti
 @ti.data_oriented
 class Meter:
-    def __init__(self):
-        scope = ti.experimental.ResourceScope(self)
+    def __init__({parameters}):
+        scope = ti.experimental.ResourceScope(self){layout}
         scope.left = scope.field(ti.i32, shape=())
         scope.right = scope.field(ti.i32, shape=())
     @ti.kernel
@@ -35123,7 +35130,8 @@ class Meter:
         self.right[None] = 7
     @ti.kernel
     def read(self) -> ti.i32:
-        return self.left[None]
+        value = self.left[None]
+        return value{bias}
 """
     meter.write_text(baseline)
     (source / "peer.py").write_text("import taichi_forge as ti\n@ti.kernel\ndef value() -> ti.i32:\n    return 2\n")
@@ -35146,18 +35154,36 @@ class Meter:
 
     cache = tmp_path / "cache"
     initial = export("baseline", cache)
-    meter.write_text(baseline.replace("return self.left", "return self.right"))
+    meter.write_text(baseline.replace("value = self.left", "value = self.right"))
     edited = export("edited", cache)
-    assert json.loads((cache / "unified/latest.json").read_bytes())["produce"]["rebuilt_public_root"] == "meter"
+    action, target = ("rebuilt_kernel", "meter.Meter.read") if public_variants else ("rebuilt_public_root", "meter")
+    assert json.loads((cache / "unified/latest.json").read_bytes())["produce"][action] == target
     assert edited == export("reference", tmp_path / "independent")
     with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "edited") as package:
-        instance = package.module("meter").Meter()
-        instance.initialize()
-        assert instance.read() == 7
+        for arguments in ([(False,), (True,)] if public_variants else [()]):
+            instance = package.module("meter").Meter(*arguments)
+            instance.initialize()
+            expected = 7
+            if public_variants:
+                expected += 2 if arguments[0] else 1
+                instance.bias[None] = expected - 7
+            assert instance.read() == expected
         assert package.module("peer").value() == 2
     meter.write_text(baseline)
     assert export("restored", cache) == initial
-    assert json.loads((cache / "unified/latest.json").read_bytes())["produce"]["rebuilt_public_root"] == "meter"
+    assert json.loads((cache / "unified/latest.json").read_bytes())["produce"][action] == target
+
+
+def test_frozen_field_rebinding_requires_the_same_declared_layout():
+    from taichi_forge_build._helper_relink import _same_field_slots
+
+    old = [{"kind": "dense_field", "name": "left"}]
+    new = [{"kind": "dense_field", "name": "right"}]
+    layout = {"kind": "dense_field", "shape": [], "group": "state", "element": {"dtype": "i32"}}
+    assert _same_field_slots(old, new, {"left": layout, "right": dict(layout)})
+    for different in (dict(layout, group="workspace"), dict(layout, shape=[3]),
+                      dict(layout, element={"dtype": "f32"}), {}):
+        assert not _same_field_slots(old, new, {"left": layout, "right": different})
 
 
 def test_frozen_method_family_follows_inheritance_and_host_call_domain(tmp_path):
