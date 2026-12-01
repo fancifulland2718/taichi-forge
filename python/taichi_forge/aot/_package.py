@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 from taichi_forge.tools._compiled_host import decorator_resolver
 from ._package_types import qualified_kind, resolve_type, type_expression, type_spec
-from ._package_fields import field_declarations, field_allocation
+from ._package_fields import HostFieldDimensions, field_declarations, field_allocation
 from ._package_factories import reuse_factory_sources
 from ._package_function_inputs import reuse_declaration_syntax
 from ._package_host_source import ProjectedHost, entry_slot, host_source_index
@@ -703,6 +703,7 @@ def _host_projection(
             self.host_functions = []
             self.runtime_requirements = set()
             self.uses_algorithms = False
+            self.field_dimensions = HostFieldDimensions()
 
         def producer_allocation(self, node, role):
             if not self.host_functions:
@@ -853,6 +854,7 @@ def _host_projection(
                             identity,
                             target.attr,
                             variant["schema"] if "schema" in variant else context_schemas[identity.rpartition(".")[2]],
+                            self.field_dimensions,
                         )
                         assignment = copy.copy(node)
                         assignment.value = allocation
@@ -874,7 +876,7 @@ def _host_projection(
                         ), node,
                     )
                 else:
-                    node.value = field_allocation(module + "." + self.owner, target.attr, schema)
+                    node.value = field_allocation(module + "." + self.owner, target.attr, schema, self.field_dimensions)
                 return node
             return self.generic_visit(node)
 
@@ -1737,7 +1739,7 @@ def _host_projection(
         projected.body[position:position] = ast.parse(
             f"from taichi_forge_runtime.aot._package import bind_module as {_PREFIX}bind\n"
             f"{_PREFIX}runtime = {_PREFIX}bind(__name__)\n"
-        ).body
+        ).body + list(projector.field_dimensions.helpers.values())
         ast.fix_missing_locations(projected)
         if deferred_entries is not None:
             source = ProjectedHost(module, projected, deferred_entries, projector.uses_algorithms, source_index)

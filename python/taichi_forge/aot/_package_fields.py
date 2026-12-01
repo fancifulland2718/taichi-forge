@@ -1,6 +1,7 @@
 """Recognize direct Field declarations; native SNode code owns every byte layout."""
 
 import ast
+import copy
 
 from ._package_types import qualified_kind, resolve_type, type_spec, project_tensor_axes, member_initialization
 
@@ -613,14 +614,49 @@ def field_environment(declarations, schema):
     return environment
 
 
-def field_allocation(owner_key, name, schema):
-    fields = [
-        item
-        for item in schema.values()
-        if item["kind"] == "dense_field" and item.get("group", "fields") == schema[name].get("group", "fields")
-    ]
-    sources = {key: expression for item in fields for key, expression in item["dimension_sources"].items()}
-    dimensions = sorted(sources)
+class HostFieldDimensions:
+    """Project group extents once. Allocation sites still evaluate them per call."""
+
+    def __init__(self):
+        self.schemas = {}
+        self.helpers = {}
+
+    def expression(self, owner, name, schema):
+        # Target branches and cooperative constructors can select different
+        # schemas for the same owner. Keep only its current projection.
+        region = self.schemas.get(owner)
+        if region is None or region[0] is not schema:
+            groups = {}
+            for item in schema.values():
+                if item["kind"] == "dense_field":
+                    groups.setdefault(item.get("group", "fields"), []).append(item)
+            region = self.schemas[owner] = (schema, groups, {})
+        _, groups, expressions = region
+        group = schema[name].get("group", "fields")
+        if group not in expressions:
+            fields = groups[group]
+            value = _field_group_dimensions(fields, schema)
+            # Constructor locals and class-mangled attributes need their lexical scope.
+            # Only lift compound maps whose inputs all live on the receiver.
+            compound = len(value.keys) > 1 or any(isinstance(v, ast.IfExp) for v in value.values)
+            if len(fields) > 1 and compound and all(
+                not (isinstance(node, ast.Name) and node.id not in ("self", "_forge_package_runtime"))
+                and not (isinstance(node, ast.Attribute) and node.attr.startswith("__") and not node.attr.endswith("__"))
+                for node in ast.walk(value)
+            ):
+                key = ast.dump(value)
+                helper = self.helpers.get(key)
+                if helper is None:
+                    symbol = f"_forge_package_field_dimensions_{len(self.helpers)}"
+                    helper = ast.parse(f"def {symbol}(self): pass").body[0]
+                    helper.body = [ast.Return(value)]
+                    self.helpers[key] = helper
+                value = ast.Call(ast.Name(helper.name, ast.Load()), [ast.Name("self", ast.Load())], [])
+            expressions[group] = value
+        return copy.deepcopy(expressions[group])
+
+
+def field_allocation(owner_key, name, schema, dimensions):
     keywords = []
     if "order_source" in schema[name]:
         keywords.append(ast.keyword("order", schema[name]["order_source"]))
@@ -654,6 +690,17 @@ def field_allocation(owner_key, name, schema):
                 ),
             )
         )
+
+    return ast.Call(
+        ast.Attribute(ast.Name("_forge_package_runtime", ast.Load()), "field", ast.Load()),
+        [ast.Constant(owner_key), ast.Constant(name), dimensions.expression(owner_key, name, schema)],
+        keywords,
+    )
+
+
+def _field_group_dimensions(fields, schema):
+    sources = {key: expression for item in fields for key, expression in item["dimension_sources"].items()}
+    dimensions = sorted(sources)
 
     def dimension_value(key):
         value = ast.parse(sources[key], mode="eval").body
@@ -696,15 +743,4 @@ def field_allocation(owner_key, name, schema):
         test = tests[0] if len(tests) == 1 else ast.BoolOp(ast.Or(), tests)
         return ast.IfExp(test, value, ast.Constant(None))
 
-    return ast.Call(
-        ast.Attribute(ast.Name("_forge_package_runtime", ast.Load()), "field", ast.Load()),
-        [
-            ast.Constant(owner_key),
-            ast.Constant(name),
-            ast.Dict(
-                [ast.Constant(key) for key in dimensions],
-                [dimension_value(key) for key in dimensions],
-            ),
-        ],
-        keywords,
-    )
+    return ast.Dict([ast.Constant(key) for key in dimensions], [dimension_value(key) for key in dimensions])

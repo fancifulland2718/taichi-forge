@@ -25,6 +25,34 @@ def _shader_bytes(archive, name):
     return data
 
 
+def test_projected_field_group_extents_keep_the_allocation_scope():
+    from types import SimpleNamespace
+    from taichi_forge.aot._package_fields import HostFieldDimensions
+
+    schema = {
+        "a": {"kind": "dense_field", "dimension_sources": {"n": "self.n"}},
+        "b": {"kind": "dense_field", "dimension_sources": {"m": "self.m"}, "conditions": {"enabled": True}},
+        "enabled": {"kind": "constant"},
+    }
+    projection = HostFieldDimensions()
+    a = projection.expression("Base", "a", schema)
+    b = projection.expression("Derived", "b", schema.copy())
+    [helper] = projection.helpers.values()
+    assert isinstance(a, ast.Call) and a.func.id == b.func.id == helper.name
+    namespace = {}
+    exec(compile(ast.fix_missing_locations(ast.Module([helper], [])), "<projected-host>", "exec"), namespace)
+    instance = SimpleNamespace(n=3, enabled=False)
+    assert namespace[helper.name](instance) == {"n": 3, "m": None}
+    instance.enabled, instance.m, instance.n = True, 5, 7
+    assert namespace[helper.name](instance) == {"n": 7, "m": 5}
+
+    for source in ("local_extent", "self.__private_extent"):
+        scoped = {**schema, "b": {**schema["b"], "dimension_sources": {"m": source}}}
+        projected = projection.expression("Base", "b", scoped)
+        assert isinstance(projected, ast.Dict)
+        assert source in ast.unparse(projected)
+
+
 @pytest.mark.parametrize("projection", ["prepare_static", "dynamic_storage_condition"])
 def test_outer_storage_guard_respects_projected_numerical_domain(projection):
     from types import SimpleNamespace
