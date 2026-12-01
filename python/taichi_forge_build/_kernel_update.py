@@ -129,7 +129,12 @@ def rebuild(work, request):
         old = View(baseline, archive)
         names = {name: source_module(old.manifest, name) for name in kernels + helpers}
         changed_modules = sorted(set(names.values()))
-        dispatch = bool(helpers) or any("." in name[len(names[name]) + 1:] for name in kernels)
+        functions = old.manifest.get("function_entries", {})
+        # A free template kernel can dispatch through its receiver just like
+        # a method. Its published calls identify the concrete owners to rebuild.
+        dispatch = bool(helpers) or any(
+            name in functions or "." in name[len(names[name]) + 1:] for name in kernels
+        )
         if state.get("tcm_sha256") != old.document["tcm_sha256"]:
             return False
         prior_rows = {}
@@ -145,7 +150,6 @@ def rebuild(work, request):
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited)
         selection = {}
         structural = request.get("structural")
-        functions = old.manifest.get("function_entries", {})
         selected_templates = None
         if dispatch and not structural:
             callees = set(helpers) | edited

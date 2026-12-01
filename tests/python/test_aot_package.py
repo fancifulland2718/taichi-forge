@@ -34644,6 +34644,9 @@ def test_frozen_method_body_updates_all_template_bindings(tmp_path, monkeypatch)
     model = src / "meter.py"
     body = textwrap.dedent("""\
         import taichi_forge as ti
+        @ti.kernel
+        def free_read(meter: ti.template(), bias: ti.template()) -> ti.i32:
+            return bias + meter.value[None]
         @ti.data_oriented
         class Meter:
             def __init__(self):
@@ -34655,6 +34658,8 @@ def test_frozen_method_body_updates_all_template_bindings(tmp_path, monkeypatch)
                 return self.value[None] + bias
             def sample(self):
                 return self.read(3), self.read(7)
+            def sample_free(self):
+                return free_read(self, 3), free_read(self, 7)
         @ti.data_oriented
         class Derived(Meter):
             pass
@@ -34692,7 +34697,17 @@ def test_frozen_method_body_updates_all_template_bindings(tmp_path, monkeypatch)
     with Runtime("cpu") as runtime, load_package(runtime, edited) as package:
         assert package.module("meter").Meter().sample() == (-3, -7)
         assert package.module("meter").Derived().sample() == (-3, -7)
-    model.write_text(body.replace("self.value[None] + bias", "self.other[None] + bias"))
+    free_edit = body.replace("bias + meter.value", "2 * bias + meter.value")
+    model.write_text(free_edit.replace("+ bias", "- bias"))
+    free = export("changed-free")
+    produce = json.loads((tmp_path / "producer/unified/latest.json").read_bytes())["produce"]
+    assert produce["rebuilt_kernel"] == "meter.free_read"
+    with Runtime("cpu") as runtime, load_package(runtime, free) as package:
+        for cls in (package.module("meter").Meter, package.module("meter").Derived):
+            instance = cls()
+            assert instance.sample_free() == (6, 14)
+            assert instance.sample() == (-3, -7)
+    model.write_text(free_edit.replace("self.value[None] + bias", "self.other[None] + bias"))
     export("new-binding")
     counts = json.loads((tmp_path / "producer/unified/latest.json").read_bytes())["produce"]
     assert "rebuilt_kernel" not in counts
