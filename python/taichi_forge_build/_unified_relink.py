@@ -75,7 +75,7 @@ def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False):
     return [signature, ".".join(observed["entry"][:2]), sorted({".".join(ref[:2]) for ref in targets}), imports]
 
 
-def dependency_index(records, *, previous=None, projected=None, edited_methods=()):
+def dependency_index(records, *, previous=None, projected=None, edited_kernels=()):
     """Capture records include transitive device calls and unsuccessful choices."""
     if isinstance(records, bytes):
         records = json.loads(records)
@@ -94,7 +94,7 @@ def dependency_index(records, *, previous=None, projected=None, edited_methods=(
                     row = _dependency_row(scope, symbol, record, is_capture)
                 if projected is not None:
                     projected[key] = row
-                if is_capture and row[1] in edited_methods:
+                if is_capture and row[1] in edited_kernels:
                     row = _dependency_row(scope, symbol, record, True, compare_body=True)
                 signature, origin, targets, units = row
                 if is_capture:

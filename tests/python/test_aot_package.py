@@ -34353,6 +34353,10 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
             f"def run(x: ti.types.ndarray(dtype=ti.i32, ndim=1)):\n    x[0] = {expression}\n")
     with (src / "peer.py").open("a") as peer:
         peer.write("@ti.kernel\ndef double(x: ti.i32) -> ti.i32:\n    return x * 2\n")
+    left = src / "left.py"
+    with left.open("a") as stream:
+        stream.write("@ti.kernel\ndef add_one(x: ti.i32) -> ti.i32:\n    return x + 1\n"
+                     "def frame():\n    return add_one(4)\n")
     (src / "meter.py").write_text(
         "import taichi_forge as ti\nfrom utility import adjust\n@ti.data_oriented\nclass Meter:\n"
         "    def __init__(self):\n        scope = ti.experimental.ResourceScope(self)\n"
@@ -34390,6 +34394,18 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
     shutil.rmtree(previous)
     for old, new in ((1, 3), (3, 5)):
         helper.write_text(helper.read_text().replace(f"x + {old}", f"x + {new}"))
+        # One caller changes both directly and through the helper. Another
+        # edited kernel has no dependency on that helper.
+        meter = src / "meter.py"
+        peer = src / "peer.py"
+        if old == 1:
+            meter.write_text(meter.read_text().replace(" + bias", " - bias"))
+            peer.write_text(peer.read_text().replace("x[0] - 1", "x[0] - 2"))
+            left.write_text(left.read_text().replace("return add_one(4)", "return add_one(9)"))
+        else:
+            meter.write_text(meter.read_text().replace(" - bias", " + bias"))
+            peer.write_text(peer.read_text().replace("x[0] - 2", "x[0] - 1"))
+            left.write_text(left.read_text().replace("return add_one(9)", "return add_one(4)"))
         output = tmp_path / f"plus-{new}"
         if old == 3:
             # Dependency projections are optional. The authoritative captures
@@ -34397,8 +34413,17 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
             (producer / "unified/dependency-rows.json").write_bytes(b"interrupted write")
         export(output, producer)
         counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
-        assert counts["rebuilt_kernels"] == ["left.run", "meter.Meter.read", "right.run"]
+        assert counts["rebuilt_kernels"] == ["left.run", "meter.Meter.read", "peer.run", "right.run"]
         assert counts["rebuilt_helpers"] == ["utility.adjust"]
+        if old == 1:
+            with Runtime("cpu") as runtime, load_package(runtime, output) as package:
+                value = runtime.ndarray("i32", (1,))
+                value.from_numpy(np.array([3], dtype=np.int32))
+                package.module("peer").run(value)
+                assert value.to_numpy().tolist() == [1]
+                assert package.module("left").frame() == 10
+                assert package.module("meter").Meter().sample() == (0, -4)
+                assert package.module("scene").Scene().sample() == -8
         previous = output
 
     reference = tmp_path / "reference"
@@ -34413,6 +34438,7 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
             package.module(name).run(value)
             assert value.to_numpy().tolist() == [expected]
         assert package.module("peer").double(7) == 14
+        assert package.module("left").frame() == 5
         assert package.module("meter").Meter().sample() == (8, 12)
         assert package.module("scene").Scene().sample() == 16
     caller = src / "scene.py"

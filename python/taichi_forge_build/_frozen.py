@@ -273,7 +273,9 @@ class FrozenBuildCache:
                     if before[1][k] != [kind, digest]:
                         edits[kind].append(".".join((*parts, k)))
             if host:
-                return None if any(edits.values()) else ([], [], host)
+                # The Host action verifies the complete baseline while staging
+                # its projected files. Numerical actions can use that same tree.
+                return sorted(edits["kernel"]), sorted(edits["func"]), host
             if not any(edits.values()):
                 return None
             if {rel: file_digest(path) if path else None for rel, path in _entries(previous)} != self.last["files"]:
@@ -328,8 +330,6 @@ class FrozenBuildCache:
         if edits is None:
             return False
         kernels, helpers, host = edits
-        if kernels and helpers:
-            return False
         import subprocess
 
         output = Path(output).resolve()
@@ -337,9 +337,14 @@ class FrozenBuildCache:
             raise ValueError("Selective output must be a fresh directory outside the cache")
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             work = Path(tmp)
-            if host:
+            if host and not (kernels or helpers):
                 return self._update_host_arguments(previous, output, work, host)
-            request = dict(previous=str(previous), producer_output=self.last.get("producer_output", str(previous)),
+            baseline = previous
+            if host:
+                baseline = work / "host-update"
+                if not self._stage_host_arguments(previous, baseline, host):
+                    return False
+            request = dict(previous=str(baseline), producer_output=self.last.get("producer_output", str(previous)),
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
                            records=self.last["producer_records"])
@@ -379,9 +384,20 @@ class FrozenBuildCache:
                               RuntimeWarning, stacklevel=2)
             return True
 
-    def _update_host_arguments(self, previous, output, work, changes):
+    def _stage_host_arguments(self, previous, stage, changes):
         from ._host_arguments import projected_argument_files
 
+        try:
+            updates = projected_argument_files(previous, self.kernel_root, changes, self.last["files"]["package.json"])
+            if not updates or not _copy_verified(previous, stage, self.last["files"]):
+                return False
+            for name, data in updates.items():
+                (stage / name).write_bytes(data)
+            return True
+        except (ValueError, SyntaxError, OSError, KeyError, TypeError):
+            return False
+
+    def _update_host_arguments(self, previous, output, work, changes):
         latest = self.producer_cache / "unified/latest.json"
         try:
             raw = latest.read_bytes()
@@ -392,14 +408,11 @@ class FrozenBuildCache:
                     or state.get("tcm_sha256") != self.last["files"]["code.tcm"]
                     or Path(state["output"]) != Path(self.last.get("producer_output", previous))):
                 return False
-            updates = projected_argument_files(previous, self.kernel_root, changes, self.last["files"]["package.json"])
-            if not updates or file_digest(self.producer_cache / "portable/declarations/latest.json") != declarations_digest:
+            if file_digest(self.producer_cache / "portable/declarations/latest.json") != declarations_digest:
                 return False
             stage = work / "complete"
-            if not _copy_verified(previous, stage, self.last["files"]) or self._snapshot() != self.key:
+            if not self._stage_host_arguments(previous, stage, changes) or self._snapshot() != self.key:
                 return False
-            for name, data in updates.items():
-                (stage / name).write_bytes(data)
             state["output"] = str(output)
             next_record = work / "next.json"
             next_record.write_bytes(_encoded(state))

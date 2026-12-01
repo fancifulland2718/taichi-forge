@@ -3,17 +3,29 @@ from collections import defaultdict
 import hashlib
 import json
 
-from ._unified_relink import _same_array_slots, source_module, standalone_entries
+from ._unified_relink import source_module
 
 
-def affected_entries(manifest, deps, helpers):
-    result = set()
+def affected_entries(manifest, deps, kernels, helpers):
+    """Collect the edited implementations and every published caller of an edited helper."""
+    symbols = set()
     for helper in helpers:
-        if helper not in deps["users"]:
+        callers = manifest["entries"].keys() & deps["users"].get(helper, ())
+        if not callers:
             raise ValueError("No positive capture for " + helper)
-        result.update(deps["users"][helper])
-    definitions = {sym: manifest["entries"][sym]["definition"] for sym in sorted(result)}
-    return definitions
+        symbols.update(callers)
+    for name in kernels:
+        rows = deps["origins"].get(name)
+        if not rows or name in deps["missing"].values() or deps["users"].get(name):
+            raise ValueError("Missing or dependent kernel captures for " + name)
+        symbols.update(rows)
+    if kernels:
+        # An inherited public name can refer to an edited implementation.
+        short_names = {name.rpartition(".")[2] for name in kernels}
+        for symbol in manifest["entries"].keys() - deps["captures"].keys():
+            if any(n.rpartition(".")[2] in short_names for n in manifest["entries"][symbol]["definitions"]):
+                raise ValueError("Unobserved kernel implementation: " + symbol)
+    return {s: manifest["entries"][s]["definition"] for s in sorted(symbols)}
 
 
 def numerical_actions(manifest, definitions, deps, helpers):
@@ -130,48 +142,19 @@ def _entry_dependencies(entry, helpers):
     return dependencies
 
 
-def standalone_entry(manifest, deps, kernel):
-    return standalone_entries(manifest, deps, [kernel])[kernel]
-
-
-def method_entries(manifest, deps, methods):
-    symbols = set()
-    short_names = {name.rpartition(".")[2] for name in methods}
-    for name in methods:
-        rows = deps["origins"].get(name)
-        if not rows or name in deps["missing"].values() or deps["users"].get(name):
-            raise ValueError("Missing or dependent method captures for " + name)
-        symbols.update(rows)
-    # Inherited public names can point at the same implemented method. An
-    # uncaptured entry with a matching name has no authoritative origin.
-    for symbol, row in manifest["entries"].items():
-        if symbol not in deps["captures"] and any(n.rpartition(".")[2] in short_names for n in row["definitions"]):
-            raise ValueError("Unobserved method implementation: " + row["definition"])
-    return {s: manifest["entries"][s]["definition"] for s in sorted(symbols)}
-
-
-def replacement_symbols(old, part, definitions, deps, current_deps, helpers, *, kernel=None, methods=()):
+def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers):
     for h in helpers:
         if deps["rejected"].get(h, []) != current_deps["rejected"].get(h, []):
             raise ValueError("Changed rejected configurations for " + h)
-    if kernel:
-        mapping = {standalone_entry(old.manifest, deps, kernel): standalone_entry(part.manifest, current_deps, kernel)}
-    else:
-        if methods:
-            updated = method_entries(part.manifest, current_deps, methods)
-        else:
-            updated = set().union(*(current_deps["users"].get(h, ()) for h in helpers))
-            updated.intersection_update(part.manifest["entries"])
-        before = _captured_entries(old, definitions, deps)
-        after = _captured_entries(part, updated, current_deps)
-        if before.keys() != after.keys():
-            raise ValueError("Changed entry selections in the partial export")
-        mapping = {s: after[k] for k, s in before.items()}
+    updated = affected_entries(part.manifest, current_deps, kernels, helpers)
+    before = _captured_entries(old, definitions, deps)
+    after = _captured_entries(part, updated, current_deps)
+    if before.keys() != after.keys():
+        raise ValueError("Changed entry selections in the partial export")
+    mapping = {s: after[k] for k, s in before.items()}
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
         replaced = {"symbol", "dependencies"}
-        if kernel and _same_array_slots(left["arguments"], right["arguments"]):
-            replaced.add("arguments")
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
                 or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)
                 or new != s and new in old.manifest["entries"]):

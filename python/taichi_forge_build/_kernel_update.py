@@ -8,7 +8,7 @@ import subprocess
 import sys
 from zipfile import BadZipFile, ZipFile
 
-from ._helper_relink import affected_entries, method_entries, numerical_actions, replacement_symbols
+from ._helper_relink import affected_entries, numerical_actions, replacement_symbols
 from ._unified_relink import (
     View, _same_array_slots, dependency_index, encoded, link_replacements, source_module, standalone_entries,
 )
@@ -123,9 +123,7 @@ def rebuild(work, request):
         old = View(baseline, archive)
         names = {name: source_module(old.manifest, name) for name in kernels + helpers}
         changed_modules = sorted(set(names.values()))
-        methods = {name for name in kernels if "." in name[len(names[name]) + 1:]}
-        if methods and methods != set(kernels):
-            return False
+        dispatch = bool(helpers) or any("." in name[len(names[name]) + 1:] for name in kernels)
         if state.get("tcm_sha256") != old.document["tcm_sha256"]:
             return False
         prior_rows = {}
@@ -137,16 +135,16 @@ def rebuild(work, request):
             except OSError:
                 pass
         rows = {}
-        deps = dependency_index(before, previous=prior_rows, projected=rows, edited_methods=methods)
+        edited = set(kernels) if dispatch else set()
+        deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited)
         selection = {}
-        if helpers or methods:
+        if dispatch:
             # Missing replay data is distinguishable from an unvisited helper.
             # Older producers did not report unreplayable prefixes.
-            callees = set(helpers) | methods
+            callees = set(helpers) | edited
             if deps["unreplayable_callables"] is None or callees.intersection(deps["unreplayable_callables"]):
                 return False
-            original = (method_entries(old.manifest, deps, methods) if methods
-                        else affected_entries(old.manifest, deps, helpers))
+            original = affected_entries(old.manifest, deps, edited, helpers)
             for symbol, row in old.manifest["entries"].items():
                 if symbol not in original and any(".".join(ref[:2]) in callees
                         for refs in row.get("dependencies", {}).values() for _, ref in refs):
@@ -187,15 +185,15 @@ def rebuild(work, request):
                 or any(partial_state[k] != state[k] for k in ("context", "native_context"))):
             return False
         current = json.loads(records.read_bytes())
-        current_deps = dependency_index(current, projected=rows, edited_methods=methods)
+        current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
         with ZipFile(compiled / "code.tcm") as partial_archive:
             part = View(compiled, partial_archive)
             if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
                 return False
-            if helpers or methods:
+            if dispatch:
                 if current_deps["unreplayable_callables"] is None or callees.intersection(current_deps["unreplayable_callables"]):
                     return False
-                mapping, targets = replacement_symbols(old, part, original, deps, current_deps, helpers, methods=methods)
+                mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers)
                 handled = {"entries", "entry_bindings", "entry_families", "function_entries", "closure_entries"}
                 _check_other_bindings(old, targets, handled)
                 _check_other_bindings(part, targets.values(), handled)
