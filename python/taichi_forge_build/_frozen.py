@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from ._digests import _hash, checked_file_digest, file_digest
+from ._toolchain import wheel_only_sources
 
 _RECORD_VERSION = 4
 
@@ -70,6 +71,7 @@ class FrozenBuildCache:
         if self.kernel_root is not None and self.kernel_root not in self.inputs:
             raise ValueError("The numerical source root must be a declared frozen input")
         self.snapshot_files = {}
+        self._wheel_tool_digests = {}
         if any(self.directory.is_relative_to(p.resolve()) for p in self.inputs + self.toolchain):
             raise ValueError("Frozen build cache must be outside the input trees")
         # The cold producer may extend sys.path and initialize native loaders.
@@ -114,6 +116,8 @@ class FrozenBuildCache:
     def _snapshot(self):
         files = {}
         memo = {}
+        wheel_tools = tuple(wheel_only_sources()) if self.kernel_root is not None else ()
+        wheel_digests = {}
         for stable, roots in ((True, self.toolchain), (False, self.inputs)):
             for root in roots:
                 resolved = root.resolve(strict=True)
@@ -126,8 +130,18 @@ class FrozenBuildCache:
                         rows[name] = checked_file_digest(path, self.memo, memo)
                     else:
                         rows[name] = file_digest(path)
+                # The unified definition tree is published before wheel assembly.
+                # Keep the writer in the Host identity. Explicitly declared
+                # input directories and individual tool files retain all bytes.
+                if stable and wheel_tools and root not in self.inputs:
+                    for tool in wheel_tools:
+                        if resolved in tool.parents:
+                            name = str(tool.relative_to(resolved))
+                            if name in rows:
+                                wheel_digests[str(tool)] = rows.pop(name)
                 files[str(root)] = (str(resolved), rows)
         self.memo = memo
+        self._wheel_tool_digests = wheel_digests
         self.snapshot_files = files
         return self._key(files)
 
@@ -136,12 +150,14 @@ class FrozenBuildCache:
         h.update(_encoded(files))
         return h.hexdigest()
 
-    def toolchain_identity(self):
+    def toolchain_identity(self, *, include_wheel_tools=True):
         """Identify the already observed producer environment for a dependent build action."""
         if self.key is None or not self.snapshot_files:
             return None
         h = hashlib.sha256(self.recipe_context)
         h.update(_encoded({str(p): self.snapshot_files[str(p)] for p in self.toolchain}))
+        if include_wheel_tools and self._wheel_tool_digests:
+            h.update(_encoded(self._wheel_tool_digests))
         return h.hexdigest()
 
     def public_host_wheel(self, spec, output):
@@ -155,7 +171,7 @@ class FrozenBuildCache:
 
         prefix = self.directory / "tool-pyc"
         try:
-            identity = self.toolchain_identity()
+            identity = self.toolchain_identity(include_wheel_tools=False)
             marker = prefix / "prepared"
             if marker.is_file() and marker.read_text("ascii") == identity:
                 return str(prefix)

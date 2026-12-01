@@ -313,13 +313,17 @@ def _producer_inputs(previous, current, *, unified):
     import taichi_forge
     import taichi_forge_runtime
     from taichi_forge._lib import core, utils
+    from taichi_forge_build._toolchain import WHEEL_ONLY_SOURCES
 
     result = {}
     for module in (taichi_forge, taichi_forge_runtime):
         root = Path(module.__file__).resolve().parent
+        wheel_source = WHEEL_ONLY_SOURCES.get(module.__name__)
         files = {}
         for path in root.rglob("*.py"):
             name = path.relative_to(root).as_posix()
+            if name == wheel_source:
+                continue
             # Unified production emits a bind_module import into projected Host
             # code. These two binding implementations execute only on consumption.
             if unified and module is taichi_forge_runtime and name in {"aot/_package.py", "aot/_package_closures.py"}:

@@ -738,6 +738,44 @@ def test_frozen_tool_bytecode_preserves_same_stamp_source_edits(tmp_path, monkey
                     "assert cached_tool.value == edited_app.value == 2", str(tools), str(app)], check=True)
 
 
+def test_wheel_tools_invalidate_assembly_but_not_unified_definitions(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "installed/taichi_forge"
+    writer = tools / "tools/_host_wheel.py"
+    resolver = tools / "tools/_compiled_host.py"
+    writer.parent.mkdir(parents=True)
+    writer.write_text("writer v1")
+    resolver.write_text("resolver v1")
+    monkeypatch.setattr(ti.__spec__, "submodule_search_locations", [str(tools)])
+    app = tmp_path / "app"
+    app.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "code.tcm").write_bytes(b"definition tree")
+
+    def recipe(kind):
+        inputs = [app, writer] if kind == "declared" else [app]
+        return FrozenBuildCache(tmp_path / kind, inputs=inputs, toolchain=[tools.parent], settings="test",
+                                unified_library=None if kind == "generic" else (app, tmp_path / "index"))
+
+    for kind in ("unified", "generic", "declared"):
+        original = recipe(kind)
+        assert not original.reuse(out)
+        original.record(out)
+    before = recipe("unified")
+    assert before.reuse(out)
+    writer.write_text("writer v2")
+    after = recipe("unified")
+    assert after.reuse(out)
+    assert before.toolchain_identity() != after.toolchain_identity()
+    assert before.toolchain_identity(include_wheel_tools=False) == after.toolchain_identity(include_wheel_tools=False)
+    assert not recipe("generic").reuse(out)
+    assert not recipe("declared").reuse(out)
+    resolver.write_text("resolver v2")
+    assert not recipe("unified").reuse(out)
+
+
 def test_declared_recipe_hit_precedes_import_but_direct_exports_check_the_request(tmp_path):
     from taichi_forge_build import FrozenBuildCache
 
