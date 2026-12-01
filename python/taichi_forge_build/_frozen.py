@@ -285,11 +285,20 @@ class FrozenBuildCache:
                 return sorted(edits["kernel"]), sorted(edits["func"]), host
             if not any(edits.values()):
                 return None
-            if {rel: file_digest(path) if path else None for rel, path in _entries(previous)} != self.last["files"]:
+            if not self.is_recorded_output(previous):
                 return None
             return sorted(edits["kernel"]), sorted(edits["func"]), host
         except (OSError, ValueError, TypeError, KeyError):
             return None
+
+    def is_recorded_output(self, output):
+        """Check the last published destination and its contents independently of current inputs."""
+        try:
+            path = Path(output).resolve()
+            return (path == Path(self.last["output"]) and path.is_dir()
+                    and {name: file_digest(p) if p else None for name, p in _entries(path)} == self.last["files"])
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
 
     def reuse(self, output):
         """Return True for a verified existing output or a copy at a new destination."""
@@ -362,7 +371,7 @@ class FrozenBuildCache:
         from ._root_update import independent_root
 
         root = independent_root(roots, report, changed)
-        if root and {rel: file_digest(path) if path else None for rel, path in _entries(previous)} == self.last["files"]:
+        if root and self.is_recorded_output(previous):
             self._changed_module_paths = {str(Path(report["missing_modules"][m]["path"])) for m in changed}
             return root
         return None

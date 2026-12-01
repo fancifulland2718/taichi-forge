@@ -728,6 +728,8 @@ def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path, m
     os.utime(code, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     changed = attempt()
     assert not changed.reuse(out)
+    assert changed.is_recorded_output(out)
+    assert not changed.is_recorded_output(copied)
     # Recording after another edit must preserve the previous successful receipt.
     code.write_bytes(b"first")
     changed.record(out)
