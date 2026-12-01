@@ -70,8 +70,6 @@ def module_bodies(path, expected_digest, *, host_arguments=None):
         if not isinstance(decorator, ast.Attribute) or decorator.attr not in ("kernel", "func"):
             continue
         method = "." in name
-        if method and decorator.attr != "kernel":
-            continue
         if name in bodies:
             return None
         start = offsets[fn.body[0].lineno - 1] + fn.body[0].col_offset

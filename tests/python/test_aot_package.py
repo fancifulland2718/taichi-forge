@@ -34236,6 +34236,17 @@ def update(x, y, z):
     ):
         assert before != shape(source.replace(old, new)), new
 
+    bound = """class Owner:
+    @ti.func
+    def scale(self, x):
+        if ti.static(self.mode == 1):
+            x = self.adjust(x) * 2
+        return x
+"""
+    assert shape(bound) == shape(bound.replace("* 2", "* 3"))
+    for old, new in (("mode == 1", "mode == 2"), ("self.adjust", "self.other"), ("x = self", "self.x = self")):
+        assert shape(bound) != shape(bound.replace(old, new))
+
 
 def test_frozen_kernel_edit_tracks_ndarray_dtype_per_definition(tmp_path):
     import hashlib
@@ -34285,8 +34296,9 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
         "import taichi_forge as ti\nfrom utility import adjust\n@ti.data_oriented\nclass Meter:\n"
         "    def __init__(self):\n        scope = ti.experimental.ResourceScope(self)\n"
         "        scope.value = scope.field(ti.i32, shape=())\n"
+        "    @ti.func\n    def scale(self, value):\n        return value * 1\n"
         "    @ti.kernel\n    def read(self, bias: ti.template()) -> ti.i32:\n"
-        "        return adjust(self.value[None]) + bias\n"
+        "        return self.scale(adjust(self.value[None])) + bias\n"
         "    def sample(self):\n        return self.read(3), self.read(7)\n")
     # The call with bias=11 is outside the numerical module's import closure.
     (src / "scene.py").write_text(
@@ -34353,6 +34365,17 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
     assert "rebuilt_helpers" not in json.loads((producer / "unified/latest.json").read_bytes())["produce"]
     with Runtime("cpu") as runtime, load_package(runtime, output) as package:
         assert package.module("scene").Scene().sample() == 15
+
+    meter = src / "meter.py"
+    meter.write_text(meter.read_text().replace("return value * 1", "return value * 2"))
+    output = tmp_path / "changed-device-method"
+    export(output, producer, targets=["cpu"])
+    counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
+    assert counts["rebuilt_helpers"] == ["meter.Meter.scale"]
+    assert counts["rebuilt_kernels"] == ["meter.Meter.read"]
+    with Runtime("cpu") as runtime, load_package(runtime, output) as package:
+        assert package.module("meter").Meter().sample() == (15, 19)
+        assert package.module("scene").Scene().sample() == 21
 
 
 def test_frozen_method_body_updates_all_template_bindings(tmp_path, monkeypatch):
