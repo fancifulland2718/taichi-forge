@@ -203,8 +203,10 @@ def _worker(request):
         if cache is not None and cache.object_context is not None:
             from ._package_helper_relink import HelperRelinker
             cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files)
+        # The incremental linker consumes this slice and publishes a complete
+        # library. Its temporary archive never becomes a whole-library baseline.
         projection = _Projection(directory, Path(request["staging"]),
-                                 cache_links=cache is not None and cache.object_context is not None,
+                                 cache_links=selection is None and cache is not None and cache.object_context is not None,
                                  previous=previous)
         manifest, documents = _export_package(directory, declarations, source_root, (), "unified-bc-library", compilation,
                                               cache, assets, projection=projection, numerical_slice=selection, log=log)
