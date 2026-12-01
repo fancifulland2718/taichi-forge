@@ -59,6 +59,10 @@ def module_bodies(path, expected_digest, *, host_arguments=None):
     raw = path.read_bytes()
     if (b".kernel" not in raw and b".func" not in raw) or hashlib.sha256(raw).hexdigest() != expected_digest:
         return None
+    return source_bodies(raw, host_arguments=host_arguments)
+
+
+def source_bodies(raw, *, host_arguments=None):
     try:
         text = raw.decode("utf-8-sig")
         functions = ast.parse(text).body

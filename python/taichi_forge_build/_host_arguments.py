@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from ._kernel_edits import _SCALAR_DTYPES
+from ._kernel_edits import _SCALAR_DTYPES, source_bodies
 
 
 def _attribute(node, owner, name):
@@ -118,7 +118,7 @@ def _source_digest(raw):
     return hashlib.sha256(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
 
 
-def _project(raw, proof, old_digest, published_digest, host, module, entries):
+def _project(raw, proof, old_digest, published_digest, host, module, entries, outline):
     functions = ast.parse(raw.decode("utf8")).body
     kernels = _kernels(functions)
     sites = _sites(functions, kernels, ("ti", "Vector"))
@@ -127,8 +127,16 @@ def _project(raw, proof, old_digest, published_digest, host, module, entries):
     if sites.keys() != previous.keys():
         return None
     edits = [(spans[k], v) for k, v in previous.items() if raw[slice(*spans[k])] != v]
-    old_source = _replace(raw, edits)
-    if not edits or hashlib.sha256(old_source).hexdigest() != old_digest or _source_digest(old_source) != published_digest:
+    if not edits:
+        return None
+    with_old_literals = _replace(raw, edits)
+    if outline is not None:
+        # Numerical edits have their own build actions. Verify the remainder
+        # using the same declarations, imports and calls as the scheduler.
+        restored = source_bodies(with_old_literals)
+        if restored is None or restored[0] != outline:
+            return None
+    elif hashlib.sha256(with_old_literals).hexdigest() != old_digest or _source_digest(with_old_literals) != published_digest:
         return None
     projected = ast.parse(host.decode("utf8")).body
     bindings = {n.targets[0].id: n.value.args[0].value for n in projected if isinstance(n, ast.Assign)
@@ -181,7 +189,7 @@ def projected_argument_files(previous, root, changes, manifest_digest):
     document = json.loads(raw_manifest)
     base = document["base"]
     updates = {}
-    for filename, (old_digest, new_digest, proof) in changes.items():
+    for filename, (old_digest, new_digest, proof, outline) in changes.items():
         path = Path(filename)
         module = ".".join(path.with_suffix("").parts)
         rel = "host/" + path.as_posix()
@@ -194,16 +202,19 @@ def projected_argument_files(previous, root, changes, manifest_digest):
         host = (previous / rel).read_bytes()
         if hashlib.sha256(host).hexdigest() != base["files"][rel]:
             return None
-        projected = _project(raw, proof, old_digest, base["sources"][module], host, module, base["entries"])
+        dependency = base["dependencies"]["missing_modules"].get(module)
+        if dependency is not None:
+            if dependency != {"path": path.as_posix(), "sha256": old_digest}:
+                return None
+        elif outline is not None and old_digest != base["sources"][module]:
+            return None
+        projected = _project(raw, proof, old_digest, base["sources"][module], host, module, base["entries"], outline)
         if projected is None:
             return None
         updates[rel] = projected
         base["files"][rel] = hashlib.sha256(projected).hexdigest()
         base["sources"][module] = _source_digest(raw)
-        dependency = base["dependencies"]["missing_modules"].get(module)
         if dependency is not None:
-            if dependency != {"path": path.as_posix(), "sha256": old_digest}:
-                return None
             dependency["sha256"] = new_digest
     updates["package.json"] = json.dumps(document, separators=(",", ":")).encode()
     return updates

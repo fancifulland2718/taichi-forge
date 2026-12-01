@@ -34858,7 +34858,7 @@ def test_frozen_unified_host_value_edits_keep_device_library(tmp_path, monkeypat
     """)
     original = None
     cases = (("seed", "1", 1, 0), ("host", "0x2", 1, 0), ("host", "3", 1, 0),
-             ("kernel", "3", 1, 7), ("static", "3", 5, 7))
+             ("mixed", "4", 1, 7), ("kernel", "4", 1, 9), ("static", "5", 5, 11))
     for number, (case, value, offset, extra) in enumerate(cases):
         source = body.replace("INPUT", value).replace("= 1\n", f"= {offset}\n")
         if extra:
@@ -34881,7 +34881,7 @@ def test_frozen_unified_host_value_edits_keep_device_library(tmp_path, monkeypat
         if original is None:
             original = digest
         assert (digest == original) == (case in ("seed", "host"))
-        if case == "kernel":
+        if case in ("mixed", "kernel"):
             receipt = json.loads((tmp_path / "producer/unified/latest.json").read_bytes())
             assert receipt["produce"]["rebuilt_kernel"] == "scene.evaluate"
         with Runtime("cpu") as runtime, load_package(runtime, target) as package:

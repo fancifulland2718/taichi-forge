@@ -269,8 +269,11 @@ class FrozenBuildCache:
                     arguments = self.last.get("host_arguments", {}).get(name)
                     if not arguments:
                         return None
-                    host[name] = (saved[name][0], rows[name], arguments)
-                    continue
+                    # Literal Host arguments and numerical bodies can change in
+                    # the same file. The Host projection checks the enclosing
+                    # source after putting its previous literals back.
+                    outline = before[0] if before[1] != after[1] else None
+                    host[name] = (saved[name][0], rows[name], arguments, outline)
                 module = Path(name).with_suffix("")
                 parts = module.parent.parts if module.name == "__init__" else module.parts
                 for k, (kind, digest) in after[1].items():
