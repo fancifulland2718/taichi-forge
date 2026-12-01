@@ -19286,6 +19286,51 @@ class Model:
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_incremental_owner_option_revisits_configuration_domain(tmp_path, monkeypatch):
+    path = tmp_path / "owner_options.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source = """import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, order):
+        self.order = order
+        scope = ti.experimental.ResourceScope(self)
+        scope.value = scope.field(ti.i32, shape=())
+    @ti.kernel
+    def independent(self, x: ti.i32):
+        self.value[None] = x
+    @ti.kernel
+    def evaluated(self) -> ti.i32:
+        result = self.value[None]
+        return result
+"""
+    option = source.replace("scope.value =", "scope.static('order', choices=(1, 2))\n        scope.value =")
+    option = option.replace("return result", "for _ in ti.static(range(self.order)):\n            result += 2\n        return result")
+    expanded = option.replace("(1, 2)", "(1, 2, 3)")
+    cache = tmp_path / "cache"
+    for label, text, order, expected in (("seed", source, 1, 5), ("added", option, 2, 9),
+                                         ("expanded", expanded, 3, 11), ("reference", expanded, 3, 11)):
+        path.write_text(text, encoding="utf8")
+        module = importlib.import_module(path.stem)
+        output = tmp_path / label
+        if label == "reference":
+            cache = tmp_path / "fresh-cache"
+        try:
+            ti.aot.export_package(module, output, arch=ti.cpu, artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem)
+        if label in ("added", "expanded"):
+            counts = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert counts["unified_capture_restores"] >= 1
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as package:
+            model = package.host.Model(order)
+            model.independent(5)
+            assert model.evaluated() == expected
+    for name in ("code.tcm", "package.json"):
+        assert (tmp_path / "expanded" / name).read_bytes() == (tmp_path / "reference" / name).read_bytes()
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_incremental_factory_rebuilds_only_edited_branch(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot import load_package
 

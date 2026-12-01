@@ -113,15 +113,16 @@ def _map_entry_layouts(entry, convert):
 
 
 class _CaptureScope:
-    def __init__(self, key, fields):
+    def __init__(self, key, fields, configuration_key):
         self.key = key
         self.fields = fields
+        self.configuration_key = configuration_key
         self._indices = {}
         self._field_digests = {}
 
     def field_inputs(self, code):
         # Owner reads (including nested typed owners) go through _Capture.attribute.
-        # A newly declared field can also shadow a previously resolved method.
+        # A newly declared field or option can also shadow a previously resolved method.
         names = (code.used.keys() | code.methods.keys() | set(code.resource_templates.values())) & self.fields.keys()
         return self.field_digest(names)
 
@@ -491,7 +492,7 @@ class PackageBuildCache:
                 return None
             if self.object_context is None:
                 self._compiler_inputs()
-            fields, domain = {}, {}
+            fields, domain, options = {}, {}, {}
             paths = dict(environment._source_scope_paths)
             # An owner exposes named attributes. Whole-record operations on a
             # StructField can observe its member set, so retain its full schema.
@@ -511,11 +512,20 @@ class PackageBuildCache:
                         and all(view is None or view.get("kind") == "dense_field"
                                 for view in item.get("_device_declarations", {}).values())):
                     fields[name] = (item, paths.pop(name, None))
+                elif (item["kind"] == "static" and path == (name,) and name not in paths
+                      and item.keys() - _HOST_SOURCE_POSITIONS <= {
+                          "kind", "choices", "kernel_only", "declaration_module", "declaration_owner"}):
+                    # An ordinary owner option is observed through attribute()
+                    # just like a field. Keep every choice in the exploration
+                    # key, but only a kernel reading this option depends on it.
+                    fields[name] = (item, None)
+                    options[name] = _capture_declaration(item)
                 else:
                     domain[name] = _capture_declaration(item)
             key = _declaration_digest((self.object_context, fn.__module__, fn.__qualname__, kernel.opt_level,
                                        domain, environment._symbolic_dimensions, paths))
-            return _CaptureScope(key, fields)
+            configuration_key = _declaration_digest((key, options)) if options else key
+            return _CaptureScope(key, fields, configuration_key)
         except (TypeError, ValueError, AttributeError, _UntrackedInput):
             return None
 
@@ -572,7 +582,7 @@ class PackageBuildCache:
             declarations = environment.declarations
             try:
                 resources.projection_digest = _declaration_digest((
-                    scope.key, list(resources.schema),
+                    scope.configuration_key, list(resources.schema),
                     scope.field_digest(resources.ports.keys() & scope.fields.keys()),
                     dict(environment._paths), dict(environment._source_scope_paths), sorted(environment._derived_attributes),
                     {name: (decl.kind, decl.expression) for name, decl in declarations.items()
@@ -746,7 +756,7 @@ class PackageBuildCache:
     def family_key(self, scope, fixed):
         from taichi_forge_runtime._static_values import static_key
 
-        return value_digest((scope.key, {name: static_key(value) for name, value in (fixed or {}).items()}))
+        return value_digest((scope.configuration_key, {name: static_key(value) for name, value in (fixed or {}).items()}))
 
     def remember_single_entry(self, key, compilation, code):
         digest = getattr(code, "_package_capture_digest", None)
