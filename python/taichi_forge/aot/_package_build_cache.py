@@ -366,7 +366,7 @@ class PackageBuildCache:
         self.objects = {}
         self.captures = {}
         self.rejections = {}
-        self.unreplayable_helpers = set()
+        self.unreplayable_callables = set()
         self.layout_records = {}
         self._layout_keys = {}
         self.method_inputs = {}
@@ -644,10 +644,11 @@ class PackageBuildCache:
         return schema
 
     def note_unreplayable_prefix(self, context):
-        # A failed prefix may have observed a shared helper even when it has
-        # no replayable layout. Keep the callees, never the failed IR/owner.
+        # This failed configuration has no replayable layout. A change to
+        # either the entry or one of its callees must revisit the full domain.
+        self.unreplayable_callables.add(".".join(context.entry_definition[:2]))
         for bindings in (context.functions, context.methods):
-            self.unreplayable_helpers.update(".".join(ref[:2]) for ref in bindings.values())
+            self.unreplayable_callables.update(".".join(ref[:2]) for ref in bindings.values())
 
     def remember_missing(self, scope, context):
         from taichi_forge.lang.exception import TaichiCompilationError
@@ -1038,4 +1039,4 @@ class PackageBuildCache:
                     objects=self.objects, captures=self.captures, rejections=self.rejections, method_inputs=self.method_inputs,
                     module_syntax=self.syntax_records, layouts=self.layout_records, entry_projections=self.entry_projections,
                     entry_families=self.entry_families, call_offsets=self.call_offsets,
-                    unreplayable_helpers=sorted(self.unreplayable_helpers))
+                    unreplayable_callables=sorted(self.unreplayable_callables))

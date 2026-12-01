@@ -8,7 +8,7 @@ import subprocess
 import sys
 from zipfile import BadZipFile, ZipFile
 
-from ._helper_relink import affected_entries, numerical_actions, replacement_symbols
+from ._helper_relink import affected_entries, method_entries, numerical_actions, replacement_symbols
 from ._unified_relink import (
     View, _same_array_slots, dependency_index, encoded, link_replacements, source_module, standalone_entries,
 )
@@ -35,8 +35,8 @@ def _commit_declarations(before, after, mapping, removed_rejections, new_rejecti
         prior = before["rejections"].get(scope, {})
         if any(prior.get(key) != row for key, row in rows.items()):
             raise ValueError("New or changed resource rejection")
-    if "unreplayable_helpers" in before:
-        before["unreplayable_helpers"] = sorted(set(before["unreplayable_helpers"]).union(after["unreplayable_helpers"]))
+    if "unreplayable_callables" in before:
+        before["unreplayable_callables"] = sorted(set(before["unreplayable_callables"]).union(after["unreplayable_callables"]))
     retired = {old for old, new in mapping.items() if old != new}
     if retired and after["entry_projections"]:
         # Projection keys include a capture digest. Retire the superseded
@@ -87,7 +87,6 @@ def rebuild(work, request):
 
     baseline, cache, source = (Path(request[key]) for key in ("previous", "cache", "source"))
     kernels, helpers = request["kernels"], request.get("helpers", [])
-    changed_modules = sorted({name.rpartition(".")[0] for name in kernels + helpers})
     state_digest, declarations_digest = request["records"]
     raw = (cache / "unified/latest.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != state_digest:
@@ -122,6 +121,11 @@ def rebuild(work, request):
     compiled = work / "partial"
     with ZipFile(baseline / "code.tcm") as archive:
         old = View(baseline, archive)
+        names = {name: source_module(old.manifest, name) for name in kernels + helpers}
+        changed_modules = sorted(set(names.values()))
+        methods = {name for name in kernels if "." in name[len(names[name]) + 1:]}
+        if methods and methods != set(kernels):
+            return False
         if state.get("tcm_sha256") != old.document["tcm_sha256"]:
             return False
         prior_rows = {}
@@ -133,16 +137,18 @@ def rebuild(work, request):
             except OSError:
                 pass
         rows = {}
-        deps = dependency_index(before, previous=prior_rows, projected=rows)
+        deps = dependency_index(before, previous=prior_rows, projected=rows, edited_methods=methods)
         selection = {}
-        if helpers:
+        if helpers or methods:
             # Missing replay data is distinguishable from an unvisited helper.
             # Older producers did not report unreplayable prefixes.
-            if deps["unreplayable_helpers"] is None or set(helpers).intersection(deps["unreplayable_helpers"]):
+            callees = set(helpers) | methods
+            if deps["unreplayable_callables"] is None or callees.intersection(deps["unreplayable_callables"]):
                 return False
-            original = affected_entries(old.manifest, deps, helpers)
+            original = (method_entries(old.manifest, deps, methods) if methods
+                        else affected_entries(old.manifest, deps, helpers))
             for symbol, row in old.manifest["entries"].items():
-                if symbol not in original and any(".".join(ref[:2]) in helpers
+                if symbol not in original and any(".".join(ref[:2]) in callees
                         for refs in row.get("dependencies", {}).values() for _, ref in refs):
                     return False
             modules, actions, needs_context = numerical_actions(old.manifest, original, deps, helpers)
@@ -177,15 +183,15 @@ def rebuild(work, request):
                 or any(partial_state[k] != state[k] for k in ("context", "native_context"))):
             return False
         current = json.loads(records.read_bytes())
-        current_deps = dependency_index(current, projected=rows)
+        current_deps = dependency_index(current, projected=rows, edited_methods=methods)
         with ZipFile(compiled / "code.tcm") as partial_archive:
             part = View(compiled, partial_archive)
             if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
                 return False
-            if helpers:
-                if current_deps["unreplayable_helpers"] is None or set(helpers).intersection(current_deps["unreplayable_helpers"]):
+            if helpers or methods:
+                if current_deps["unreplayable_callables"] is None or callees.intersection(current_deps["unreplayable_callables"]):
                     return False
-                mapping, targets = replacement_symbols(old, part, original, deps, current_deps, helpers)
+                mapping, targets = replacement_symbols(old, part, original, deps, current_deps, helpers, methods=methods)
                 handled = {"entries", "entry_bindings", "entry_families", "function_entries", "closure_entries"}
                 _check_other_bindings(old, targets, handled)
                 _check_other_bindings(part, targets.values(), handled)

@@ -1,4 +1,4 @@
-"""Identify local numerical edits to free kernels and device functions."""
+"""Identify local arithmetic edits to kernels and device functions."""
 import ast
 import hashlib
 
@@ -33,6 +33,16 @@ def _value_operands(expr):
         yield expr
 
 
+def _definitions(nodes):
+    for node in nodes:
+        if isinstance(node, ast.FunctionDef):
+            yield node.name, node
+        elif isinstance(node, ast.ClassDef):
+            for fn in node.body:
+                if isinstance(fn, ast.FunctionDef):
+                    yield f"{node.name}.{fn.name}", fn
+
+
 def module_bodies(path, expected_digest, *, host_arguments=None):
     raw = path.read_bytes()
     if (b".kernel" not in raw and b".func" not in raw) or hashlib.sha256(raw).hexdigest() != expected_digest:
@@ -53,17 +63,20 @@ def module_bodies(path, expected_digest, *, host_arguments=None):
     outside = hashlib.sha256()
     bodies = {}
     cursor = 0
-    for fn in functions:
-        if not isinstance(fn, ast.FunctionDef) or len(fn.decorator_list) != 1:
+    for name, fn in _definitions(functions):
+        if len(fn.decorator_list) != 1:
             continue
         decorator, = fn.decorator_list
         if not isinstance(decorator, ast.Attribute) or decorator.attr not in ("kernel", "func"):
             continue
-        if fn.name in bodies:
+        method = "." in name
+        if method and decorator.attr != "kernel":
+            continue
+        if name in bodies:
             return None
         start = offsets[fn.body[0].lineno - 1] + fn.body[0].col_offset
         end = offsets[fn.end_lineno - 1] + fn.end_col_offset
-        for dtype in _array_dtypes(fn) if decorator.attr == "kernel" else ():
+        for dtype in _array_dtypes(fn) if decorator.attr == "kernel" and not method else ():
             stop = offsets[dtype.end_lineno - 1] + dtype.end_col_offset
             outside.update(code[cursor:stop - len(dtype.attr)])
             outside.update(b"\0dtype\0")
@@ -71,7 +84,7 @@ def module_bodies(path, expected_digest, *, host_arguments=None):
         outside.update(code[cursor:start])
         outside.update(b"\0")
         definition_start = offsets[fn.lineno - 1] + fn.col_offset
-        bodies[fn.name] = [decorator.attr, hashlib.sha256(code[definition_start:end]).hexdigest()]
+        bodies[name] = [decorator.attr, hashlib.sha256(code[definition_start:end]).hexdigest()]
         # This identifies a candidate. The producer still compiles the exact
         # edited body and compares its bindings, requirements and imports.
         for stmt in fn.body:
@@ -80,7 +93,7 @@ def module_bodies(path, expected_digest, *, host_arguments=None):
                     # Wrap every value, including a lone operand. A tuple in
                     # the source remains one operand, distinct from this list.
                     node.value = ast.Tuple(elts=list(_value_operands(node.value)), ctx=ast.Load())
-                elif isinstance(node, ast.Constant) and type(node.value) in (int, float):
+                elif not method and isinstance(node, ast.Constant) and type(node.value) in (int, float):
                     node.value = type(node.value)(0)
             outside.update(ast.dump(stmt).encode())
         cursor = end

@@ -11,7 +11,7 @@ from pathlib import Path
 from ._digests import _hash, checked_file_digest, file_digest
 from ._toolchain import wheel_only_sources
 
-_RECORD_VERSION = 4
+_RECORD_VERSION = 5
 
 
 def _encoded(value):

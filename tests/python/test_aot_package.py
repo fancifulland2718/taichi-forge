@@ -34326,6 +34326,71 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
         assert package.module("scene").Scene().sample() == 15
 
 
+def test_frozen_method_body_updates_all_template_bindings(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    src = tmp_path / "src"
+    src.mkdir()
+    model = src / "meter.py"
+    body = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.data_oriented
+        class Meter:
+            def __init__(self):
+                scope = ti.experimental.ResourceScope(self)
+                scope.value = scope.field(ti.i32, shape=())
+                scope.other = scope.field(ti.i32, shape=())
+            @ti.kernel
+            def read(self, bias: ti.template()) -> ti.i32:
+                return self.value[None] + bias
+            def sample(self):
+                return self.read(3), self.read(7)
+        @ti.data_oriented
+        class Derived(Meter):
+            pass
+    """)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(src), os.environ.get("PYTHONPATH", ""))))
+    program = textwrap.dedent("""
+        import sys
+        from pathlib import Path
+        import taichi_forge as ti
+        from taichi_forge_build import FrozenBuildCache
+        import meter
+        src, output, cache = map(Path, sys.argv[1:4])
+        index = (FrozenBuildCache(src.parent / 'frozen', inputs=[src], toolchain=[], settings='meter',
+                                  unified_library=(src, cache)) if sys.argv[4]=='local' else cache)
+        ti.aot.export_package(meter, output, source_root=src, arch=['cpu'],
+                              build_cache=index, artifact_format='unified-bc-library')
+    """)
+    def export(name, mode="local"):
+        cache = tmp_path / ("producer" if mode == "local" else "independent")
+        output = tmp_path / name
+        subprocess.run([sys.executable, "-B", "-X", f"pycache_prefix={tmp_path / 'bytecode'}",
+                        "-c", program, str(src), str(output), str(cache), mode], check=True)
+        return output
+
+    model.write_text(body)
+    export("baseline")
+    model.write_text(body.replace("+ bias", "- bias"))
+    edited = export("changed")
+    produce = json.loads((tmp_path / "producer/unified/latest.json").read_bytes())["produce"]
+    assert produce["rebuilt_kernel"] == "meter.Meter.read"
+    reference = export("reference", "ordinary")
+    def files(path):
+        return {p.relative_to(path): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+    assert files(edited) == files(reference)
+    with Runtime("cpu") as runtime, load_package(runtime, edited) as package:
+        assert package.module("meter").Meter().sample() == (-3, -7)
+        assert package.module("meter").Derived().sample() == (-3, -7)
+    model.write_text(body.replace("self.value[None] + bias", "self.other[None] + bias"))
+    export("new-binding")
+    counts = json.loads((tmp_path / "producer/unified/latest.json").read_bytes())["produce"]
+    assert "rebuilt_kernel" not in counts
+
+
 def test_frozen_unified_host_value_edits_keep_device_library(tmp_path, monkeypatch):
     import json
     import os

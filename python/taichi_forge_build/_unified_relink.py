@@ -49,7 +49,7 @@ def _capture_signature(facts):
     return hashlib.sha256(json.dumps(dict(inputs, maps=maps), sort_keys=True).encode()).hexdigest()
 
 
-def _dependency_row(scope, symbol, record, is_capture):
+def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False):
     from taichi_forge.aot._package_build_cache import _capture_digest
 
     packed = base64.b64decode(record["object"], validate=True)
@@ -58,6 +58,10 @@ def _dependency_row(scope, symbol, record, is_capture):
         raise ValueError("Damaged producer dependency record")
     result = json.loads(zlib.decompress(packed))
     observed = result[2 if is_capture else 1]
+    if compare_body:
+        # The edited kernel body acquires a new digest. Compare the original
+        # callable identity, its full binding and its resource observations.
+        observed["entry"] = observed["entry"][:2]
     maps = observed["maps"]
     targets = [ref for _, _, _, ref in maps["functions"]]
     targets.extend(ref for _, ref in maps["methods"])
@@ -71,7 +75,7 @@ def _dependency_row(scope, symbol, record, is_capture):
     return [signature, ".".join(observed["entry"][:2]), sorted({".".join(ref[:2]) for ref in targets}), imports]
 
 
-def dependency_index(records, *, previous=None, projected=None):
+def dependency_index(records, *, previous=None, projected=None, edited_methods=()):
     """Capture records include transitive device calls and unsuccessful choices."""
     if isinstance(records, bytes):
         records = json.loads(records)
@@ -90,6 +94,8 @@ def dependency_index(records, *, previous=None, projected=None):
                     row = _dependency_row(scope, symbol, record, is_capture)
                 if projected is not None:
                     projected[key] = row
+                if is_capture and row[1] in edited_methods:
+                    row = _dependency_row(scope, symbol, record, True, compare_body=True)
                 signature, origin, targets, units = row
                 if is_capture:
                     captures[symbol].add(signature)
@@ -105,9 +111,9 @@ def dependency_index(records, *, previous=None, projected=None):
                         users[key].add(symbol)
                     else:
                         rejected[key].append(signature)
-    return dict(users={k: sorted(v) for k, v in users.items()}, imports=imports,
+    return dict(users={k: sorted(v) for k, v in users.items()}, origins=origins, imports=imports,
                 uncaptured_imports=records.get("uncaptured_imports"),
-                unreplayable_helpers=records.get("unreplayable_helpers"),
+                unreplayable_callables=records.get("unreplayable_callables"),
                 captures={k: sorted(v) for k, v in captures.items()},
                 rejected={k: sorted(v) for k, v in rejected.items()}, missing=missing, rejection_records=rejection_records,
                 rejection_callers={name: sorted(origins[name]) for name in set(missing.values())})

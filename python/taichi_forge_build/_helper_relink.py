@@ -134,15 +134,34 @@ def standalone_entry(manifest, deps, kernel):
     return standalone_entries(manifest, deps, [kernel])[kernel]
 
 
-def replacement_symbols(old, part, definitions, deps, current_deps, helpers, *, kernel=None):
+def method_entries(manifest, deps, methods):
+    symbols = set()
+    short_names = {name.rpartition(".")[2] for name in methods}
+    for name in methods:
+        rows = deps["origins"].get(name)
+        if not rows or name in deps["missing"].values() or deps["users"].get(name):
+            raise ValueError("Missing or dependent method captures for " + name)
+        symbols.update(rows)
+    # Inherited public names can point at the same implemented method. An
+    # uncaptured entry with a matching name has no authoritative origin.
+    for symbol, row in manifest["entries"].items():
+        if symbol not in deps["captures"] and any(n.rpartition(".")[2] in short_names for n in row["definitions"]):
+            raise ValueError("Unobserved method implementation: " + row["definition"])
+    return {s: manifest["entries"][s]["definition"] for s in sorted(symbols)}
+
+
+def replacement_symbols(old, part, definitions, deps, current_deps, helpers, *, kernel=None, methods=()):
     for h in helpers:
         if deps["rejected"].get(h, []) != current_deps["rejected"].get(h, []):
             raise ValueError("Changed rejected configurations for " + h)
     if kernel:
         mapping = {standalone_entry(old.manifest, deps, kernel): standalone_entry(part.manifest, current_deps, kernel)}
     else:
-        updated = set().union(*(current_deps["users"].get(h, ()) for h in helpers))
-        updated.intersection_update(part.manifest["entries"])
+        if methods:
+            updated = method_entries(part.manifest, current_deps, methods)
+        else:
+            updated = set().union(*(current_deps["users"].get(h, ()) for h in helpers))
+            updated.intersection_update(part.manifest["entries"])
         before = _captured_entries(old, definitions, deps)
         after = _captured_entries(part, updated, current_deps)
         if before.keys() != after.keys():
