@@ -16,7 +16,7 @@ def affected_entries(manifest, deps, kernels, helpers):
         symbols.update(callers)
     for name in kernels:
         rows = deps["origins"].get(name)
-        if not rows or name in deps["missing"].values() or deps["users"].get(name):
+        if not rows or deps["users"].get(name):
             raise ValueError("Missing or dependent kernel captures for " + name)
         symbols.update(rows)
     if kernels:
@@ -28,13 +28,13 @@ def affected_entries(manifest, deps, kernels, helpers):
     return {s: manifest["entries"][s]["definition"] for s in sorted(symbols)}
 
 
-def numerical_actions(manifest, definitions, deps, helpers):
-    missing = {deps["missing"][s] for h in helpers for s in deps["rejected"].get(h, ())}
+def numerical_actions(manifest, definitions, deps, changed):
+    missing = {deps["missing"][s] for name in changed for s in deps["rejected"].get(name, ())}
     symbols = set(definitions)
     for name in missing:
         symbols.update(deps["rejection_callers"][name])
     actions = missing | {n for s in symbols for n in manifest["entries"][s]["definitions"]}
-    modules = sorted({source_module(manifest, n) for n in actions.union(helpers)})
+    modules = sorted({source_module(manifest, n) for n in actions.union(changed)})
     return modules, sorted(actions), missing
 
 
@@ -143,9 +143,9 @@ def _entry_dependencies(entry, helpers):
 
 
 def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers):
-    for h in helpers:
-        if deps["rejected"].get(h, []) != current_deps["rejected"].get(h, []):
-            raise ValueError("Changed rejected configurations for " + h)
+    for name in kernels.union(helpers):
+        if deps["rejected"].get(name, []) != current_deps["rejected"].get(name, []):
+            raise ValueError("Changed rejected configurations for " + name)
     updated = affected_entries(part.manifest, current_deps, kernels, helpers)
     before = _captured_entries(old, definitions, deps)
     after = _captured_entries(part, updated, current_deps)

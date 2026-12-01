@@ -1,4 +1,4 @@
-"""Identify local arithmetic edits to kernels and device functions."""
+"""Identify kernel implementation edits and arithmetic edits to shared functions."""
 import ast
 import hashlib
 
@@ -41,6 +41,17 @@ def _definitions(nodes):
             for fn in node.body:
                 if isinstance(fn, ast.FunctionDef):
                     yield f"{node.name}.{fn.name}", fn
+
+
+def _kernel_source_inputs(node):
+    # Keep definitions, imports and calls visible to package discovery
+    # (including calls that name assets). Recompile local control flow and
+    # addressing in the edited root, then compare its actual binding at link.
+    if isinstance(node, (ast.Call, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        yield ast.dump(node).encode()
+    else:
+        for child in ast.iter_child_nodes(node):
+            yield from _kernel_source_inputs(child)
 
 
 def module_bodies(path, expected_digest, *, host_arguments=None):
@@ -87,13 +98,18 @@ def module_bodies(path, expected_digest, *, host_arguments=None):
         # edited body and compares its bindings, requirements and imports.
         for stmt in fn.body:
             for node in ast.walk(stmt):
-                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return)) and node.value is not None:
+                if (decorator.attr == "func" and isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return))
+                        and node.value is not None):
                     # Wrap every value, including a lone operand. A tuple in
                     # the source remains one operand, distinct from this list.
                     node.value = ast.Tuple(elts=list(_value_operands(node.value)), ctx=ast.Load())
                 elif not method and isinstance(node, ast.Constant) and type(node.value) in (int, float):
                     node.value = type(node.value)(0)
-            outside.update(ast.dump(stmt).encode())
+            if decorator.attr == "kernel":
+                for item in _kernel_source_inputs(stmt):
+                    outside.update(item)
+            else:
+                outside.update(ast.dump(stmt).encode())
         cursor = end
     outside.update(code[cursor:])
     return [outside.hexdigest(), bodies] if bodies else None

@@ -94,8 +94,8 @@ def dependency_index(records, *, previous=None, projected=None, edited_kernels=(
                     row = _dependency_row(scope, symbol, record, is_capture)
                 if projected is not None:
                     projected[key] = row
-                if is_capture and row[1] in edited_kernels:
-                    row = _dependency_row(scope, symbol, record, True, compare_body=True)
+                if row[1] in edited_kernels:
+                    row = _dependency_row(scope, symbol, record, is_capture, compare_body=True)
                 signature, origin, targets, units = row
                 if is_capture:
                     captures[symbol].add(signature)
@@ -106,6 +106,8 @@ def dependency_index(records, *, previous=None, projected=None, edited_kernels=(
                 else:
                     missing[signature] = origin
                     rejection_records.setdefault(signature, []).append((scope, symbol))
+                    if origin in edited_kernels:
+                        rejected[origin].append(signature)
                 for key in targets:
                     if is_capture:
                         users[key].add(symbol)

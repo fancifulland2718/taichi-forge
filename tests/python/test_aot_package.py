@@ -34249,12 +34249,12 @@ class Model:
         np.testing.assert_array_equal(solver.output.to_numpy(), [2, 3, 4])
 
 
-def test_frozen_kernel_edit_preserves_operands_and_control_flow(tmp_path):
+def test_frozen_edit_distinguishes_shared_functions_from_kernel_implementations(tmp_path):
     import hashlib
     from taichi_forge_build._kernel_edits import module_bodies
 
     path = tmp_path / "example.py"
-    source = """@ti.kernel
+    source = """@ti.func
 def update(x, y, z):
     for i in range(x.shape[0] - 1):
         if y[i] + 1 > 0:
@@ -34291,6 +34291,12 @@ def update(x, y, z):
     assert shape(bound) == shape(bound.replace("* 2", "* 3"))
     for old, new in (("mode == 1", "mode == 2"), ("self.adjust", "self.other"), ("x = self", "self.x = self")):
         assert shape(bound) != shape(bound.replace(old, new))
+
+    kernel = source.replace("@ti.func", "@ti.kernel")
+    rewritten = kernel.replace("if y[i] + 1 > 0:", "positive = y[i] > 0\n        if positive:")
+    assert shape(kernel) == shape(rewritten)
+    assert shape(kernel) != shape(rewritten.replace("sample(x", "other(x"))
+    assert shape(kernel) != shape(kernel.replace("    for i", "    def nested():\n        return 1\n    for i"))
 
 
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r", b"\r\r\n"])
@@ -34528,6 +34534,79 @@ def test_frozen_method_body_updates_all_template_bindings(tmp_path, monkeypatch)
     export("new-binding")
     counts = json.loads((tmp_path / "producer/unified/latest.json").read_bytes())["produce"]
     assert "rebuilt_kernel" not in counts
+
+
+def test_frozen_upstream_body_reuses_downstream_kernel(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot._unified_library import select_manifest
+
+    src = tmp_path / "src"
+    src.mkdir()
+    model = src / "pipeline.py"
+    body = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.data_oriented
+        class Pipeline:
+            def __init__(self, enabled: bool):
+                self.enabled = enabled
+                scope = ti.experimental.ResourceScope(self)
+                scope.static("enabled", choices=(False, True))
+                scope.value = scope.field(ti.i32, shape=())
+                self.extra = None
+                if self.enabled:
+                    scope.extra = scope.field(ti.i32, shape=())
+            @ti.kernel
+            def write(self, x: ti.i32):
+                self.value[None] = x + self.extra[None]
+            @ti.kernel
+            def read(self) -> ti.i32:
+                return self.value[None] * 2
+        """)
+    program = textwrap.dedent("""
+        import pipeline, sys
+        from pathlib import Path
+        import taichi_forge as ti
+        from taichi_forge_build import FrozenBuildCache
+        src, output, cache = map(Path, sys.argv[1:4])
+        if sys.argv[4] == "local":
+            cache = FrozenBuildCache(src.parent / "frozen", inputs=[src], toolchain=[], settings="pipeline",
+                                     unified_library=(src, cache))
+        ti.aot.export_package(pipeline, output, source_root=src, build_cache=cache,
+                              arch=["cpu"], artifact_format="unified-bc-library")
+        """)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(src), os.environ.get("PYTHONPATH", ""))))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    changed = body.replace("self.value[None] = x + self.extra[None]",
+                           "value = x + self.extra[None]\n        if value > 0:\n"
+                           "            value += 3\n        self.value[None] = value")
+    code = {}
+    rejections = {}
+    for name, source in (("seed", body), ("edited", changed), ("back", body), ("reference", changed)):
+        model.write_text(source, encoding="utf8")
+        output = tmp_path / name
+        cache = tmp_path / ("independent" if name == "reference" else "producer")
+        subprocess.run([sys.executable, "-B", "-X", f"pycache_prefix={tmp_path / 'bytecode'}", "-c", program,
+                        str(src), str(output), str(cache), "full" if name == "reference" else "local"], check=True)
+        with zipfile.ZipFile(output / "code.tcm") as archive:
+            code[name] = json.loads(archive.read("unified_llvm.json"))["entries"]
+        receipts = json.loads((cache / "portable/declarations/latest.json").read_bytes())
+        rejections[name] = {digest for group in receipts["rejections"].values() for digest in group}
+        if name in ("edited", "back"):
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["rebuilt_kernel"] == "pipeline.Pipeline.write"
+        with Runtime("cpu") as runtime, load_package(runtime, output) as package:
+            obj = package.module("pipeline").Pipeline(True)
+            obj.extra[None] = 1
+            obj.write(2)
+            assert obj.read() == (12 if source == changed else 6)
+    seed = select_manifest(json.loads((tmp_path / "seed/package.json").read_bytes()), "x64")
+    reader, = (s for s, row in seed["entries"].items() if row["definition"] == "pipeline.Pipeline.read")
+    assert code["edited"][reader] == code["seed"][reader]
+    assert rejections["seed"] and rejections["edited"] and rejections["seed"].isdisjoint(rejections["edited"])
+    for actual, expected in (("edited", "reference"), ("back", "seed")):
+        assert rejections[actual] == rejections[expected]
+        assert code[actual] == code[expected]
+        for file in ("package.json", "code.tcm", "host/pipeline.py"):
+            assert (tmp_path / actual / file).read_bytes() == (tmp_path / expected / file).read_bytes()
 
 
 def test_frozen_unified_host_value_edits_keep_device_library(tmp_path, monkeypatch):

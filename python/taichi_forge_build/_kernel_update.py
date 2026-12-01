@@ -149,7 +149,7 @@ def rebuild(work, request):
                 if symbol not in original and any(".".join(ref[:2]) in callees
                         for refs in row.get("dependencies", {}).values() for _, ref in refs):
                     return False
-            modules, actions, rejected_origins = numerical_actions(old.manifest, original, deps, helpers)
+            modules, actions, rejected_origins = numerical_actions(old.manifest, original, deps, callees)
             functions = old.manifest.get("function_entries", {})
             templates = functions.keys() & actions
             # Successful captures of the same definition supply its concrete
@@ -211,16 +211,16 @@ def rebuild(work, request):
                 targets = mapping = {original[k]: updated[k] for k in kernels}
                 for symbol, new in mapping.items():
                     row = old.manifest["entries"][symbol]
-                    edited = part.manifest["entries"][new]
-                    if (not _same_array_slots(row["arguments"], edited["arguments"])
-                            or dict(row, symbol=new, arguments=edited["arguments"]) != edited
+                    replacement = part.manifest["entries"][new]
+                    if (not _same_array_slots(row["arguments"], replacement["arguments"])
+                            or dict(row, symbol=new, arguments=replacement["arguments"]) != replacement
                             or (symbol != new and new in old.manifest["entries"])
                             or deps["imports"][symbol] != current_deps["imports"][new]):
                         return False
             stage = work / "complete"
             stage.mkdir()
             digest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps)
-    rechecked = {proof for h in helpers for proof in deps["rejected"].get(h, ())}
+    rechecked = {proof for name in edited.union(helpers) for proof in deps["rejected"].get(name, ())}
     removed = [r for p in rechecked for r in deps["rejection_records"][p]]
     added = [r for p in rechecked for r in current_deps["rejection_records"][p]]
     records.write_bytes(encoded(_commit_declarations(before, current, mapping, removed, added)))
