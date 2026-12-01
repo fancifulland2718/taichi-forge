@@ -26,7 +26,7 @@ def _receiver_path(expression, receiver):
 
 
 def _local_guard_fields(node, receiver, parents, kind):
-    """Identify a direct conditional read of this owner's Dense ports."""
+    """Identify the owner's fields accessed by a directly guarded assignment."""
     call = parents.get(id(node))
     branch = parents.get(id(call))
     if not (receiver and isinstance(node.value, ast.Name) and node.value.id == receiver
@@ -38,10 +38,13 @@ def _local_guard_fields(node, receiver, parents, kind):
         if not isinstance(stmt, (ast.AugAssign, ast.Assign)):
             return {'*'}
         targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-        if not all(isinstance(target, ast.Name) for target in targets):
-            return {'*'}
-        for part in ast.walk(stmt.value):
-            if isinstance(part, ast.Call):
+        for target in targets:
+            if not (isinstance(target, ast.Name) or isinstance(target, ast.Subscript)
+                    and isinstance(target.value, ast.Attribute)
+                    and _receiver_path(target.value, receiver) == (target.value.attr,)):
+                return {'*'}
+        for part in ast.walk(stmt):
+            if isinstance(part, (ast.Call, ast.Lambda, ast.comprehension)):
                 return {'*'}
             if isinstance(part, ast.Attribute):
                 if not isinstance(part.value, ast.Name) or part.value.id != receiver:

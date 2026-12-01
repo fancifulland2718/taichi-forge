@@ -430,14 +430,20 @@ def project_nested_query_records(environment, schema, uses, *, query_paths=None,
     local_guards = set()
     if local_fields and query_paths is not None and () not in query_paths[1]:
         members_by_guard = {}
+        always_present_fields = set()
         for key in required:
+            if len(paths[key]) == 1 and schema[key]['kind'] == 'dense_field' and not schema[key].get('conditions'):
+                always_present_fields.add(paths[key][-1])
             for flag in schema[key].get('conditions', {}):
                 members_by_guard.setdefault(flag, []).append(key)
         local_guards = {
             flag for flag, members in members_by_guard.items()
             if len(paths[flag]) == 1 and not schema[flag].get('conditions')
             and uses.get(paths[flag][-1]) == {'prepare_condition'}
-            and uses.get('guard_fields:' + paths[flag][-1], {'*'}) <= {paths[key][-1] for key in members}
+            # A guarded copy can read an always-present source alongside its
+            # optional destination. Keep unrelated conditional fields finite.
+            and (conditional_fields := uses.get('guard_fields:' + paths[flag][-1], {'*'}) - always_present_fields)
+            and conditional_fields <= {paths[key][-1] for key in members}
             and all(len(paths[key]) == 1 and schema[key]['kind'] == 'dense_field'
                     and schema[key].get('conditions') == {flag: True} for key in members)
         }

@@ -898,6 +898,7 @@ class Model:
         if self.history:
             scope.saved = scope.field(ti.f32, shape=scope.dim("n"))
         scope.out = scope.field(ti.f32, shape=scope.dim("n"))
+        scope.velocity = scope.vector_field(3, ti.f32, shape=scope.dim("n"))
         self.force = None
         if self.enabled:
             scope.force = scope.vector_field(3, ti.f32, shape=scope.dim("n"))
@@ -908,6 +909,17 @@ class Model:
             if ti.static(self.enabled):
                 value += self.force[i][1]
             self.out[i] = value
+    @ti.kernel
+    def save(self):
+        for i in range(self.n):
+            if ti.static(self.enabled):
+                self.force[i] = self.velocity[i]
+            self.out[i] = self.velocity[i][1]
+    @ti.kernel
+    def save_other(self):
+        for i in range(self.n):
+            if ti.static(self.enabled):
+                self.saved[i] = self.velocity[i][1]
     @ti.kernel
     def finish(self):
         for i in range(self.n):
@@ -923,6 +935,9 @@ class Model:
     document = ti.aot.export_package(package, output, artifact_format="unified-bc-library")
     manifest = select_manifest(document, "x64")
     assert sum(entry["definition"].endswith("Model.step") for entry in manifest["entries"].values()) == 1
+    assert sum(entry["definition"].endswith("Model.save") for entry in manifest["entries"].values()) == 1
+    # "enabled" cannot establish that "saved", allocated under "history", exists.
+    assert sum(entry["definition"].endswith("Model.save_other") for entry in manifest["entries"].values()) > 1
     ti.reset()
     with Runtime("x64") as runtime, load_package(runtime, output) as code:
         off, on = code.host.Model(5, False, False), code.host.Model(4, True, True)
@@ -938,6 +953,22 @@ class Model:
         off.finish()
         np.testing.assert_array_equal(on.out.to_numpy(), np.full(4, 5.0))
         np.testing.assert_array_equal(off.out.to_numpy(), np.zeros(5))
+        for model, n in ((on, 4), (off, 5)):
+            for scale in (1, -2):
+                velocity = np.arange(n * 3, dtype=np.float32).reshape(n, 3) * scale
+                model.velocity.from_numpy(velocity)
+                model.save()
+                np.testing.assert_array_equal(model.out.to_numpy(), velocity[:, 1])
+                if model.enabled:
+                    np.testing.assert_array_equal(model.force.to_numpy(), velocity)
+                else:
+                    assert model.force is None
+        on.save_other()
+        off.save_other()
+        np.testing.assert_array_equal(on.saved.to_numpy(), on.velocity.to_numpy()[:, 1])
+        missing = code.host.Model(3, True, False)
+        with pytest.raises(ValueError, match="configuration|presence|compatible definition"):
+            missing.save_other()
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
