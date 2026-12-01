@@ -414,6 +414,9 @@ class FrozenBuildCache:
                 env["PYTHONPATH"] = worker_path
             result = subprocess.run([sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m",
                                      "taichi_forge_build._kernel_update", str(work)], env=env)
+            if result.returncode == 1 and (work / "export-error.txt").is_file():
+                from taichi_forge.aot._package import PackageExportError
+                raise PackageExportError((work / "export-error.txt").read_text(encoding="utf8"))
             if result.returncode == 3:
                 if log:
                     log.write("local rebuild declined; continuing with the package producer")

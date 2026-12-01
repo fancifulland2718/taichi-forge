@@ -164,6 +164,12 @@ def _worker(request):
         selection = NumericalSlice(**selection)
     with _preflight_gc():
         inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
+        if selection is not None and selection.receiver_families:
+            family_roots = selection.family_roots(inputs[4])
+            if family_roots is not None:
+                del inputs
+                roots = family_roots
+                inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         files, _, discovery, _, modules, _, packages, syntax = inputs
         assets = shader_assets(files, modules, syntax)
         cache = previous = None
@@ -267,9 +273,13 @@ def _worker(request):
 
 def _run_worker(request_path):
     from ._package import PackageExportError
+    from taichi_forge_build._numerical_slice import SliceUnavailable
 
     try:
         _worker(json.loads(request_path.read_bytes()))
+    except SliceUnavailable as error:
+        (request_path.parent / "slice-unavailable.txt").write_text(str(error), encoding="utf8")
+        raise SystemExit(3) from None
     except PackageExportError as error:
         (request_path.parent / "export-error.txt").write_text(str(error), encoding="utf8")
         raise SystemExit(1) from None
@@ -647,6 +657,11 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 log.stage("run producer worker")
             result = subprocess.run([sys.executable, "-c", worker, str(request_path)], env=env)
             if result.returncode:
+                if numerical_slice is not None and result.returncode == 3:
+                    from taichi_forge_build._numerical_slice import SliceUnavailable
+                    reason = workspace / "slice-unavailable.txt"
+                    if reason.is_file():
+                        raise SliceUnavailable(reason.read_text(encoding="utf8"))
                 error_path = workspace / "export-error.txt"
                 if error_path.is_file():
                     raise PackageExportError(error_path.read_text(encoding="utf8"))

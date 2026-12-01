@@ -1,6 +1,7 @@
 """Identify kernel implementation edits and arithmetic edits to shared functions."""
 import ast
 import hashlib
+from collections import Counter
 
 
 _SCALAR_DTYPES = frozenset("i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64".split())
@@ -74,15 +75,17 @@ def module_bodies(path, expected_digest, *, host_arguments=None):
     outside = hashlib.sha256()
     bodies = {}
     cursor = 0
+    # A redefined method cannot be identified by its qualified name alone.
+    # Leave both definitions in the enclosing source fingerprint; their
+    # unambiguous neighbours can still be updated independently.
+    counts = Counter(name for name, _ in _definitions(functions))
     for name, fn in _definitions(functions):
-        if len(fn.decorator_list) != 1:
+        if counts[name] != 1 or len(fn.decorator_list) != 1:
             continue
         decorator, = fn.decorator_list
         if not isinstance(decorator, ast.Attribute) or decorator.attr not in ("kernel", "func"):
             continue
         method = "." in name
-        if name in bodies:
-            return None
         start = offsets[fn.body[0].lineno - 1] + fn.body[0].col_offset
         end = offsets[fn.end_lineno - 1] + fn.end_col_offset
         for dtype in _array_dtypes(fn) if decorator.attr == "kernel" and not method else ():

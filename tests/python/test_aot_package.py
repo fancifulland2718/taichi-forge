@@ -34890,6 +34890,37 @@ def test_frozen_unified_rebuild_updates_kernel_derived_module_constant(tmp_path,
             assert package.module("consumer").read() == argument * factor
 
 
+def test_frozen_module_indexes_unique_methods_alongside_redefinitions(tmp_path):
+    from hashlib import sha256
+    from taichi_forge_build._kernel_edits import module_bodies
+
+    source = tmp_path / "solver.py"
+    original = """
+class Solver:
+    @ti.func
+    def duplicated(self):
+        return 1
+    @ti.func
+    def duplicated(self):
+        return 2
+    @ti.kernel
+    def solve(self):
+        self.force[None] += 3
+"""
+    def index(text):
+        data = text.encode()
+        source.write_bytes(data)
+        return module_bodies(source, sha256(data).hexdigest())
+
+    outside, methods = index(original)
+    assert set(methods) == {"Solver.solve"}
+    changed, updated = index(original.replace("+= 3", "+= 4"))
+    assert outside == changed and methods != updated
+    for edits in ("return 1", "return 2"):
+        changed, updated = index(original.replace(edits, "return 9"))
+        assert outside != changed and methods == updated
+
+
 def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, monkeypatch):
     import os
     import subprocess
@@ -34958,7 +34989,20 @@ def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, mon
         assert wide.to_numpy().tolist() == [3 * 2**33 - 7]
         with pytest.raises((TypeError, ValueError, RuntimeError), match="(?i)dtype|element|descriptor|type"):
             code.module("left").left(narrow)
+    # A broken edited body should report the compiler's error without
+    # falling through to a second compilation or changing the saved result.
     path = src / "right.py"
+    valid = path.read_text()
+    state = producer / "unified/latest.json"
+    prior_state = state.read_bytes()
+    path.write_text(valid.replace("+ 9", "+ missing_operand"))
+    broken = frozen()
+    assert not broken.reuse(previous)
+    with pytest.raises((ti.aot.PackageExportError, subprocess.CalledProcessError)):
+        broken.rebuild_kernel(tmp_path / "broken")
+    assert state.read_bytes() == prior_state
+    assert not (tmp_path / "broken").exists()
+    path.write_text(valid)
     path.write_text(path.read_text().replace("+ 9", "+ 3") + "\npolicy = 4\n")
     left = src / "left.py"
     left.write_text(left.read_text().replace("dtype=ti.i64", "dtype=ti.i32"))
@@ -35019,6 +35063,24 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     reverted, report = export("reverted")
     assert report["rebuilt_public_root"] == "first"
     assert files(reverted) == files(baseline)
+
+def test_frozen_method_family_follows_inheritance_and_host_call_domain(tmp_path):
+    from types import ModuleType
+    from taichi_forge_build._numerical_slice import NumericalSlice
+
+    source, child, overrides, host = (ModuleType(name) for name in ("source", "child", "overrides", "host"))
+    source.Base = type("Base", (), {"__module__": "source", "solve": lambda self: 0})
+    child.Solver = type("Solver", (source.Base,), {"__module__": "child"})
+    overrides.Other = type("Other", (source.Base,), {"__module__": "overrides", "solve": lambda self: 1})
+    host.Imported = child.Solver
+    modules = {m.__name__: m for m in (source, child, overrides, host)}
+    for external in (False, True):
+        selection = NumericalSlice(tmp_path, ["source"], ["source.Base.solve"],
+                                   receiver_families=["source.Base.solve"], external_calls=external)
+        assert selection.family_roots(modules) == (None if external else [child, source])
+        assert selection.modules == {"source", "child"}
+        assert selection.definitions == {"source.Base.solve", "child.Solver.solve"}
+
 
 def test_structural_slice_preserves_shared_receiver_domain(tmp_path):
     from taichi_forge_build._numerical_slice import NumericalSlice

@@ -4,7 +4,6 @@ import importlib
 import json
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 from zipfile import BadZipFile, ZipFile
 
@@ -94,14 +93,14 @@ def rebuild(work, request):
     state_digest, declarations_digest = request["records"]
     raw = (cache / "unified/latest.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != state_digest:
-        return False
+        raise ValueError("Native cache record does not belong to the frozen baseline")
     state = json.loads(raw)
     if (state.get("preflight_without_kernels") is not True
             or Path(state["output"]) != Path(request.get("producer_output", baseline))):
-        return False
+        raise ValueError("Baseline has a different producer output or import-time kernel execution")
     declarations = (cache / "portable/declarations/latest.json").read_bytes()
     if hashlib.sha256(declarations).hexdigest() != declarations_digest:
-        return False
+        raise ValueError("Declaration cache record does not belong to the frozen baseline")
     local = work / "cache"
     catalog = local / "unified"
     catalog.mkdir(parents=True)
@@ -157,8 +156,9 @@ def rebuild(work, request):
             # Missing replay data is distinguishable from an unvisited helper.
             # Older producers did not report unreplayable prefixes.
             callees = set(helpers) | edited
-            if deps["unreplayable_callables"] is None or callees.intersection(deps["unreplayable_callables"]):
-                return False
+            if deps["unreplayable_callables"] is None or set(helpers).intersection(deps["unreplayable_callables"]):
+                raise ValueError("Missing failed-configuration dependency information for this edit")
+            revisit = edited.intersection(deps["unreplayable_callables"])
             original = affected_entries(old.manifest, deps, edited, helpers)
             for symbol, row in old.manifest["entries"].items():
                 if symbol not in original and any(".".join(ref[:2]) in callees
@@ -170,7 +170,20 @@ def rebuild(work, request):
             # Successful captures of the same definition supply its concrete
             # callers. Replay their choices, then compare every rejection in
             # replacement_symbols before publishing the result.
-            if (old.manifest["closure_entries"].keys() & actions
+            if revisit:
+                # A failed visit without a layout cannot be replayed. Enumerate
+                # the kernel's configurations again, including inherited uses in
+                # importers, even when the baseline had no successful variant.
+                if any(name[len(names[name]) + 1:].count(".") != 1 for name in revisit):
+                    raise ValueError("A failed configuration has no bound method family to enumerate")
+                selection["receiver_families"] = sorted(revisit)
+                selection["external_calls"] = bool(
+                    templates or helpers or old.manifest["closure_entries"].keys() & actions
+                    or any(not deps["rejection_callers"][name] for name in rejected_origins))
+                roots = old.manifest["module_roots"]
+                if log:
+                    log.write("enumerating configurations for " + ", ".join(sorted(revisit)))
+            elif (old.manifest["closure_entries"].keys() & actions
                     or any(not deps["rejection_callers"][name] for name in rejected_origins)):
                 # An exclusively rejected definition has no published caller.
                 roots = old.manifest["module_roots"]
@@ -214,7 +227,8 @@ def rebuild(work, request):
             if structural:
                 digest, removed_symbols = _root_update.link(old, part, structural, report, ownership, deps, current_deps, stage)
             elif dispatch:
-                if current_deps["unreplayable_callables"] is None or callees.intersection(current_deps["unreplayable_callables"]):
+                if (current_deps["unreplayable_callables"] is None
+                        or (callees - revisit).intersection(current_deps["unreplayable_callables"])):
                     return False
                 mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers)
                 handled = {"entries", "entry_bindings", "entry_families", "function_entries", "closure_entries"}
@@ -286,6 +300,7 @@ def rebuild(work, request):
 
 if __name__ == "__main__":
     import gc
+    from taichi_forge.aot._package import PackageExportError
 
     # This one-shot linker builds large acyclic JSON trees. Scanning their
     # live containers for cycles repeatedly costs more than decoding them.
@@ -294,7 +309,10 @@ if __name__ == "__main__":
     work = Path(sys.argv[1])
     try:
         success = rebuild(work, json.loads((work / "request.json").read_bytes()))
-    except (OSError, ValueError, KeyError, TypeError, BadZipFile, subprocess.CalledProcessError) as error:
+    except PackageExportError as error:
+        (work / "export-error.txt").write_text(str(error), encoding="utf8")
+        sys.exit(1)
+    except (OSError, ValueError, KeyError, TypeError, BadZipFile) as error:
         from ._build_log import build_log
         log = build_log("incremental")
         if log:
