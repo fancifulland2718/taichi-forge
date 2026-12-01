@@ -125,6 +125,7 @@ def _worker(request):
     import importlib
     import taichi_forge as ti
     from taichi_forge._lib import core
+    from taichi_forge_build._build_log import build_log
     from ._package import _export_package, _package_source_inputs, _preflight_package
     from ._package_build_cache import PackageBuildCache
     from ._package_compilation import PackageCompilation
@@ -133,6 +134,9 @@ def _worker(request):
     if not Path(core.__file__).samefile(request["compiler"]):
         raise RuntimeError("Unified production worker loaded a different compiler")
     start = time.perf_counter()
+    log = build_log("producer")
+    if log:
+        log.stage("initialize compiler and discover sources")
     directory = Path(request["directory"]) / "portable"
     directory.mkdir()
     options = request["options"].copy()
@@ -163,9 +167,21 @@ def _worker(request):
         assets = shader_assets(files, modules, syntax)
         cache = previous = None
         if cache_dir:
+            if log:
+                log.stage("load producer cache")
             cache = PackageBuildCache(Path(cache_dir) / "portable" / "declarations", files, modules,
                                       packages, (), "unified-bc-library", discovery=discovery, assets=assets)
             previous = _restore_leaf_cache(Path(cache_dir) / "unified", directory.parent, cache)
+        if log:
+            if selection is not None:
+                mode = "incremental (selected definitions)"
+            elif previous:
+                mode = "incremental (previous build, full declaration scope)"
+            elif (directory.parent / "bodies/roots.tcb").is_file():
+                mode = "incremental (native catalog only)"
+            else:
+                mode = "cold"
+            log.stage(f"{mode}: resolve declarations")
         declarations = _preflight_package(
             roots, inputs=inputs, build_cache=cache, portable=True, preflight_cache=cache_dir,
             template_calls=selection.template_calls if selection else None)
@@ -184,7 +200,9 @@ def _worker(request):
                                  cache_links=cache is not None and cache.object_context is not None,
                                  previous=previous)
         manifest, documents = _export_package(directory, declarations, source_root, (), "unified-bc-library", compilation,
-                                              cache, assets, projection=projection, numerical_slice=selection)
+                                              cache, assets, projection=projection, numerical_slice=selection, log=log)
+        if log:
+            log.stage("record producer results and retire compiler")
         if cache is not None and cache.object_context is not None:
             counts = compilation.module._aot_builder._streaming_export_statistics()
             counts.update(preflight_seconds=preflight - start, compile_and_seal_seconds=time.perf_counter() - preflight)
@@ -218,6 +236,8 @@ def _worker(request):
     # them through individual scratch files would require a second lookup and
     # read per entry even for a two-root incremental rebuild.
     if not projection.reused:
+        if log:
+            log.stage("link and write code.tcm")
         snapshot = directory.parent / "baseline.tcm"
         prior = zipfile.ZipFile(snapshot) if snapshot.is_file() else nullcontext(None)
         with prior as source, zipfile.ZipFile(projection.staging / "code.tcm", "w") as archive:
@@ -229,6 +249,10 @@ def _worker(request):
                 raise ValueError("Invalid unified LLVM entry table")
             _write_library(archive, baseline, roots, _module_members(module, manifest, documents),
                            directory.parent / "bodies", manifest)
+    elif log:
+        log.write("reused complete code.tcm")
+    if log:
+        log.stage("write manifest and producer statistics")
     if cache is not None and cache.object_context is not None:
         from taichi_forge_runtime.aot._entry_blocks import RUNTIME_REQUIREMENT
         (directory.parent / "portable-statistics.json").write_bytes(_bytes(dict(
@@ -236,6 +260,8 @@ def _worker(request):
             produce=counts, link_inputs=projection.link_inputs, preflight_without_kernels=preflight_without_kernels,
             entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))))
     (directory / "view.json").write_bytes(_bytes(manifest))
+    if log:
+        log.finish()
 
 
 def _run_worker(request_path):
@@ -559,10 +585,14 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
 def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None):
     from taichi_forge._lib import core
     from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._build_log import build_log
     from taichi_forge_runtime.aot._package_manifest import encode_manifest
     from ._package import PackageExportError, _publish_package
     from ._package_sources import package_roots
 
+    log = build_log("request")
+    if log:
+        log.stage("resolve export inputs")
     if arch is None:
         arch = ("x64", "cuda", "vulkan")
     elif not isinstance(arch, (tuple, list)):
@@ -575,6 +605,8 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
     roots = package_roots(package, source_root)
     options = _init_options() if options is None else options
     root_files = [(root.__name__, str(Path(root.__file__).resolve())) for root in roots]
+    if log:
+        log.write(f"export {', '.join(root.__name__ for root in roots)} for {', '.join(targets)}")
     frozen = build_cache if isinstance(build_cache, FrozenBuildCache) else None
     output.parent.mkdir(parents=True, exist_ok=True)
     if frozen is not None:
@@ -584,6 +616,8 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
         build_cache = frozen.producer_cache
         restored = frozen.restore_unified_export(output, root_files, targets, capability_sets, options)
         if restored is not None:
+            if log:
+                log.finish()
             return restored
     with tempfile.TemporaryDirectory(prefix=".forge-unified-build-", dir=output.parent) as temporary:
         workspace = Path(temporary)
@@ -608,12 +642,16 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
         try:
             request["staging"] = str(staging)
             request_path.write_bytes(_bytes(request))
+            if log:
+                log.stage("run producer worker")
             result = subprocess.run([sys.executable, "-c", worker, str(request_path)], env=env)
             if result.returncode:
                 error_path = workspace / "export-error.txt"
                 if error_path.is_file():
                     raise PackageExportError(error_path.read_text(encoding="utf8"))
                 result.check_returncode()
+            if log:
+                log.stage("publish package and cache")
             base = json.loads((workspace / "portable" / "view.json").read_bytes())
             del base["frontend_target"]
             digest = hashlib.sha256((staging / "code.tcm").read_bytes()).hexdigest()
@@ -626,7 +664,9 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 _record_leaf_cache(build_cache, workspace, output, digest)
             if frozen is not None:
                 frozen.record(output)
-            return document
         finally:
             if not complete:
                 shutil.rmtree(staging)
+    if log:
+        log.finish()
+    return document

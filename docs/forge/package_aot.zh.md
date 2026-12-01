@@ -58,6 +58,10 @@ ti.aot.export_package(modules, destination, source_root=src,
 
 统一包、CPU bitcode 包和 Vulkan 包都可以复用已有的静态配置分支。条件是上次构建留下了每次访问的完整捕获记录。再次导出时，produce 用当前入口、helper 和资源布局核对记录，连同某个分支缺少必需资源的原因一起检查。记录缺失或依赖改变时，重新探索这组配置。统一包还可复用相应的 Host 绑定。连续修改源码或命中整包缓存后，构建机都可继续使用这些记录。
 
+**查看编译进度。** 在 PowerShell 设置 `$env:TI_AOT_BUILD_LOG = "1"`，或在 shell 设置 `export TI_AOT_BUILD_LOG=1`，再运行原构建命令。进度实时写到标准错误流，可用 `2> build.log` 留存。默认关闭，切换日志开关可沿用同一份冻结构建缓存。
+
+整包命中时会显示 `up to date`。局部重建会列出受影响的定义。如果热构建仍需处理全部声明，会显示 `full declaration scope`。每个数值定义都显示当前源模块序号、它在该模块待处理定义中的序号，以及用时。一个定义可能展开成许多配置，因此不能用序号估算剩余时间。统一包还区分三种结果：`restored` 是在捕获前恢复的根数，`native-reused` 是捕获后复用原生代码的根数，`emitted` 是新编译的根数。外层请求时间已包含 worker；逐入口时间已包含在数值构建阶段内。
+
 **Prepare（消费时准备）和 perform（执行）。** 在项目目录启动新进程，使导出的包可用。调用脚本也要用 Forge JIT 时，在导入数值模块之前选择混合模式。
 
 ```python

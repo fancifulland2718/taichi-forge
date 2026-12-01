@@ -2058,6 +2058,11 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
         from ._unified_package import export_library
 
         return export_library(package, output, arch, caps, source_root, build_cache)
+    from taichi_forge_build._build_log import build_log
+
+    log = build_log("producer")
+    if log:
+        log.stage("discover sources and check package cache")
     inputs = _package_source_inputs(package, arch, source_root, build_cache=build_cache)
     source_files, _, dependencies, _, imported_modules, target_arch, packages, syntax = inputs
     if artifact_format is None and target_arch.name == "x64":
@@ -2072,15 +2077,25 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
         cached = cache.reuse(output, _publish_package)
         if cached is not None:
             cache.record(output)
+            if log:
+                log.write("up to date (whole package reused)")
+                log.finish()
             return cached
+    if log:
+        mode = "incremental attempt" if cache and cache.previous else "cold"
+        log.stage(f"{mode}: resolve declarations")
     declarations = _preflight_package(package, inputs=inputs, build_cache=cache)
     del inputs, source_files, imported_modules
     with PackageCompilation() as compilation:
-        return _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets)
+        result = _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,
+                                 log=log)
+    if log:
+        log.finish()
+    return result
 
 
 def _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,
-                    *, projection=None, numerical_slice=None):
+                    *, projection=None, numerical_slice=None, log=None):
     import taichi_forge as ti
     from taichi_forge.aot._component import Component
     from taichi_forge_runtime._static_values import static_key, read_static_key
@@ -2096,6 +2111,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         host_contexts, function_inputs, factory_calls, target_arch, packages,
     ) = declarations
     package = packages[0]
+    if log:
+        log.stage("prepare owners and project Host code")
     module = Module(caps=caps, artifact_format=artifact_format)
     if projection is not None:
         module._aot_builder._set_unified_build_directory(str(projection.directory.parent / "bodies"), cache is not None)
@@ -2259,6 +2276,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                                  + "\n".join(host_failures))
     from ._primitive_exports import export_host_unique_recipes
     export_host_unique_recipes(module, sources, host_projections)
+    if log:
+        log.stage("build numerical entries and resource contracts")
     shared_entries, pyfunc_kernels, closure_kernels = {}, {}, {}
     factory_modules = {fact["definition"].rpartition(".")[0] for fact in manifest["declaration_factories"]}
     for source_index, (name, source_path, relative, text, tree, kind, schemas, definitions) in enumerate(sources):
@@ -2608,14 +2627,14 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         closure_environment=closure_environment,
                     )
                 )
-        for definition in compiled_definitions:
-            if (
-                definition["kind"] not in ("kernel", "pyfunc")
-                or definition.get("requires_owner")
-                or definition.get("error_interface")
-                or (numerical_slice is not None and not numerical_slice.needs(name, definition))
-            ):
-                continue
+        entries_to_build = (d for d in compiled_definitions
+                            if d["kind"] in ("kernel", "pyfunc") and not d.get("requires_owner")
+                            and not d.get("error_interface")
+                            and (numerical_slice is None or numerical_slice.needs(name, d)))
+        if log:
+            stats = module._aot_builder._streaming_export_statistics if compilation.portable else None
+            entries_to_build = log.definitions(entries_to_build, name, source_index + 1, len(sources), stats)
+        for definition in entries_to_build:
             owner_name, node = definition["owner"], definition["node"]
             definition_name = definition.get("function_identity", name + "." + definition["name"])
             owner = owner_context(owner_name) if owner_name is not None else None
@@ -3386,6 +3405,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         # not retain every processed source tree until the final archive. The
         # static/task helper analysis owns only the syntax it still needs.
         sources[source_index] = (name, source_path, relative, None, None, kind, {}, ())
+    if log:
+        log.stage("seal entries and serialize package contracts")
     context_payloads, manifest["host_contexts"] = host_contexts.render()
     payloads.update(context_payloads)
     from ._package_native_storage import public_groups
@@ -3433,6 +3454,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         (staging / "package.json").write_text(
             json.dumps(encode_manifest(manifest), separators=(",", ":")), encoding="utf8"
         )
+        if log:
+            log.stage("publish package and cache")
         complete = True
         _publish_package(staging, output)
     finally:

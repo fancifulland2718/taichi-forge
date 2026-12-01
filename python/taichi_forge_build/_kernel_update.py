@@ -84,7 +84,11 @@ def _check_other_bindings(view, symbols, handled_tables):
 
 def rebuild(work, request):
     from taichi_forge.aot._unified_package import export_library
+    from ._build_log import build_log
 
+    log = build_log("incremental")
+    if log:
+        log.stage("load baseline and select affected definitions")
     baseline, cache, source = (Path(request[key]) for key in ("previous", "cache", "source"))
     kernels, helpers = request["kernels"], request.get("helpers", [])
     state_digest, declarations_digest = request["records"]
@@ -177,9 +181,13 @@ def rebuild(work, request):
             original = _independent(old, deps, kernels)
             roots = modules = changed_modules
             actions = kernels
+        if log:
+            log.stage("build selected definitions")
         export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                        old.document["target_capabilities"], source, local, options=request.get("options"),
                        numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
+        if log:
+            log.stage("verify replacements and relink package")
         partial_state = json.loads((catalog / "latest.json").read_bytes())
         if (partial_state.get("preflight_without_kernels") is not True
                 or any(partial_state[k] != state[k] for k in ("context", "native_context"))):
@@ -220,6 +228,8 @@ def rebuild(work, request):
             stage = work / "complete"
             stage.mkdir()
             digest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps)
+    if log:
+        log.stage("write updated dependency records")
     rechecked = {proof for name in edited.union(helpers) for proof in deps["rejected"].get(name, ())}
     removed = [r for p in rechecked for r in deps["rejection_records"][p]]
     added = [r for p in rechecked for r in current_deps["rejection_records"][p]]
@@ -238,6 +248,8 @@ def rebuild(work, request):
     state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection), tcm_sha256=digest)
     state.pop("link", None)
     (work / "next.json").write_bytes(encoded(state))
+    if log:
+        log.finish()
     return True
 
 

@@ -183,7 +183,7 @@ class Model:
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-def test_package_build_cache_skips_witnesses_and_rejects_changed_inputs(tmp_path, monkeypatch):
+def test_package_build_cache_skips_witnesses_and_rejects_changed_inputs(tmp_path, monkeypatch, capsys):
     from taichi_forge.aot._package_compilation import PackageCompilation
     from taichi_forge.aot._package_owner_graph import OwnerGraph
 
@@ -235,9 +235,12 @@ class Model:
         manifest = ti.aot.export_package(package, path, artifact_format=artifact_format, build_cache=tmp_path / 'cache')
         return path, manifest
 
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     cold, cold_manifest = export('cold')
+    assert "cold: resolve declarations" in capsys.readouterr().err
     assert counts['compile'] and counts['witness']
     warm, warm_manifest = export('warm')
+    assert "up to date (whole package reused)" in capsys.readouterr().err
     assert counts == dict(compile=0, witness=0)
     assert json.loads(json.dumps(cold_manifest)) == warm_manifest
     assert (cold / 'code.tcm').read_bytes() == (warm / 'code.tcm').read_bytes()
@@ -667,7 +670,7 @@ def test_build_cache_toolchain_digest_reuses_only_unchanged_files(tmp_path, monk
     assert _digests.unchanged_file_digest(library, first, {}) == _digests.file_digest(library) != original
 
 
-def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path):
+def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path, monkeypatch, capsys):
     from taichi_forge_build import FrozenBuildCache
 
     src, out = tmp_path / "src", tmp_path / "out"
@@ -685,8 +688,10 @@ def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path):
     assert not cache.reuse(out)
     (out / "code.tcm").write_bytes(b"result")
     cache.record(out)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     copied = tmp_path / "copy"
     assert attempt().reuse(out) and attempt().reuse(copied)
+    assert "up to date (whole package reused)" in capsys.readouterr().err
     assert (copied / "code.tcm").read_bytes() == b"result"
     (copied / "code.tcm").write_bytes(b"broken")
     assert not attempt().reuse(copied)
@@ -34637,8 +34642,21 @@ def test_frozen_upstream_body_reuses_downstream_kernel(tmp_path, monkeypatch):
         model.write_text(source, encoding="utf8")
         output = tmp_path / name
         cache = tmp_path / ("independent" if name == "reference" else "producer")
-        subprocess.run([sys.executable, "-B", "-X", f"pycache_prefix={tmp_path / 'bytecode'}", "-c", program,
-                        str(src), str(output), str(cache), "full" if name == "reference" else "local"], check=True)
+        monkeypatch.setenv("TI_AOT_BUILD_LOG", "1" if name in ("edited", "reference") else "0")
+        run = subprocess.run([sys.executable, "-B", "-X", f"pycache_prefix={tmp_path / 'bytecode'}", "-c", program,
+                              str(src), str(output), str(cache), "full" if name == "reference" else "local"],
+                             stderr=subprocess.PIPE, text=True)
+        assert run.returncode == 0, run.stderr
+        if name == "edited":
+            assert "incremental (selected definitions)" in run.stderr
+            assert "slowest definitions" in run.stderr and "verify replacements and relink package" in run.stderr
+            assert "entry 1/1] pipeline.Pipeline.write" in run.stderr
+            assert "] pipeline.Pipeline.read" not in run.stderr
+        elif name == "reference":
+            assert "cold: resolve declarations" in run.stderr
+            assert "] pipeline.Pipeline.read" in run.stderr and "emitted=" in run.stderr
+        else:
+            assert "[AOT producer]" not in run.stderr
         with zipfile.ZipFile(output / "code.tcm") as archive:
             code[name] = json.loads(archive.read("unified_llvm.json"))["entries"]
         receipts = json.loads((cache / "portable/declarations/latest.json").read_bytes())

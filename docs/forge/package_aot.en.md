@@ -58,6 +58,10 @@ A unified recipe may pass `wheel_sources=("scene/loader.py",)` for public Python
 
 Unified builds, CPU bitcode builds and Vulkan builds can reuse a static configuration family when its capture records cover every visit. The producer checks the current entry, helpers and resource layout, including the reason a configuration lacked a required resource. If a record is missing or its dependencies changed, the producer explores that family again. Unified builds also reuse eligible Host bindings. The cache stays with the producer across successive edits and whole-package hits.
 
+**Watch an export.** Set `TI_AOT_BUILD_LOG=1` in the build environment (PowerShell: `$env:TI_AOT_BUILD_LOG = "1"`, shell: `export TI_AOT_BUILD_LOG=1`). Run the usual command. Progress is written live to stderr. Use `2> build.log` to save it. Logging is off by default and its setting is excluded from the frozen recipe's build identity.
+
+On a whole-package hit the recipe reports `up to date`. A selective rebuild lists affected definitions. An incremental producer that must revisit all declarations reports `full declaration scope`. For each numerical definition, the log shows its source position in the work list, its entry number within that source, and elapsed time. These counts describe scheduled definitions; a single definition can expand to many configurations. Unified exports also report the number of roots restored before capture (`restored`), reused after capture (`native-reused`), or newly compiled (`emitted`). Request times include the worker. Entry times are part of the producer stage that contains them.
+
 **Prepare and perform.** Start a fresh process in the project directory with the exported package available. Select hybrid mode before importing the library if the calling script also uses Forge JIT.
 
 ```python

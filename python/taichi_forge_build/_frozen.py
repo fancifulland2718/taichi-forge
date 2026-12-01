@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from ._build_log import build_environment, build_log
 from ._digests import _hash, checked_file_digest, file_digest
 from ._toolchain import wheel_only_sources
 
@@ -103,7 +104,7 @@ class FrozenBuildCache:
         # Those effects belong to this invocation, not to its input environment.
         self.context = _encoded([settings, str(Path.cwd()), list(sys.path), sys.version,
                                  sys.executable, sys.prefix, sys.base_prefix, list(sys.flags), sys._xoptions,
-                                 platform.node(), platform.platform(), dict(os.environ)])
+                                 platform.node(), platform.platform(), build_environment()])
         self.recipe_context = self.context
         self._declared_key = None
         self.key = None
@@ -128,7 +129,7 @@ class FrozenBuildCache:
             self._declared_key = self.key
         worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
         self.context = self.recipe_context + _encoded(["unified-bc-library", roots, targets, capabilities, options,
-                                                        worker_path, dict(os.environ)])
+                                                        worker_path, build_environment()])
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
         if (self._declared_key is None or self.key == self.last.get("key")) and self.reuse(output):
@@ -286,6 +287,16 @@ class FrozenBuildCache:
 
     def reuse(self, output):
         """Return True for a verified existing output or a copy at a new destination."""
+        log = build_log("recipe")
+        if log:
+            log.stage("check frozen inputs and output")
+        hit = self._reuse(output)
+        if log:
+            log.write("up to date (whole package reused)" if hit else "no whole-package hit")
+            log.finish()
+        return hit
+
+    def _reuse(self, output):
         output = Path(output).absolute()
         if self.directory.is_relative_to(output.resolve()):
             raise ValueError("Frozen build cache must be outside the output tree")
@@ -330,6 +341,12 @@ class FrozenBuildCache:
         if edits is None:
             return False
         kernels, helpers, host = edits
+        log = build_log("recipe")
+        if log:
+            if kernels or helpers:
+                log.write(f"incremental: trying local rebuild for {', '.join(kernels + helpers)}")
+            else:
+                log.write("incremental: updating Host bindings")
         import subprocess
 
         output = Path(output).resolve()
@@ -358,6 +375,8 @@ class FrozenBuildCache:
             result = subprocess.run([sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m",
                                      "taichi_forge_build._kernel_update", str(work)], env=env)
             if result.returncode == 3:
+                if log:
+                    log.write("local rebuild declined; continuing with the package producer")
                 return False
             result.check_returncode()
             if self._snapshot() != self.key:
