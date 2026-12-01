@@ -34965,3 +34965,75 @@ def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, mon
     build = frozen()
     assert not build.reuse(previous)
     assert not build.rebuild_kernel(tmp_path / "mixed")
+
+def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    src = tmp_path / "src"
+    src.mkdir()
+    original = ("import taichi_forge as ti\n@ti.kernel\ndef apply(a: ti.types.ndarray(dtype=ti.i32, ndim=1)):\n"
+                "    a[0] += 1\n")
+    first = src / "first"
+    first.mkdir()
+    (first / "__init__.py").write_text(original, encoding="utf8")
+    (src / "second.py").write_text(original, encoding="utf8")
+    source = first / "support.py"
+    host = "import taichi_forge as ti\n"
+    source.write_text(host, encoding="utf8")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(src), os.environ.get("PYTHONPATH", "")]))
+    cache = tmp_path / "cache"
+    script = (
+        "from pathlib import Path\nimport sys, first, second, taichi_forge as ti\n"
+        "from taichi_forge_build import FrozenBuildCache\n"
+        "source, cache, output = map(Path, sys.argv[1:])\n"
+        "frozen = FrozenBuildCache(cache / 'frozen', inputs=[source], toolchain=[], settings='structural', "
+        "unified_library=(source, cache))\n"
+        "ti.aot.export_package([first, second], output, source_root=source, "
+        "build_cache=frozen, artifact_format='unified-bc-library')\n"
+    )
+
+    def export(label):
+        output = tmp_path / label
+        subprocess.run([sys.executable, "-B", "-c", script, str(src), str(cache), str(output)], check=True)
+        return output, json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    def files(path):
+        return {p.relative_to(path): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+    baseline, _ = export("baseline")
+    kernel = original[original.index("@ti.kernel"):].replace("apply(", "scale(").replace("+= 1", "*= 3")
+    source.write_text(host + kernel, encoding="utf8")
+    changed, report = export("changed")
+    assert report["rebuilt_public_root"] == "first"
+    receipt = json.loads((cache / "frozen/last-build").read_bytes().split(b"\n", 1)[1])
+    assert str(source.relative_to(src)) in receipt["kernel_modules"]
+    with Runtime("cpu") as runtime, load_package(runtime, changed) as code:
+        a = runtime.ndarray("i32", (1,))
+        a.from_numpy(np.array([7], dtype=np.int32))
+        code.module("first.support").scale(a)
+        code.module("second").apply(a)
+        assert a.to_numpy().tolist() == [22]
+    source.write_text(host, encoding="utf8")
+    reverted, report = export("reverted")
+    assert report["rebuilt_public_root"] == "first"
+    assert files(reverted) == files(baseline)
+
+def test_structural_slice_preserves_shared_receiver_domain(tmp_path):
+    from taichi_forge_build._numerical_slice import NumericalSlice
+
+    # The changed Host root can request a specialization of an imported
+    # receiver even though that receiver never imports the changed module.
+    contract = {"receiver": "state", "owners": {"shared.State": [{"values": {"axis": 0}}]}}
+    selection = NumericalSlice(tmp_path, ["edited"], None, retained_functions={"shared.solve": contract})
+    sources = [("edited",), ("shared",)]
+    call = dict(definition="shared.solve", receiver="state", templates={"axis": 0}, resources={},
+                owner_inputs={}, field_inputs={})
+    calls = {"shared.State": [call]}
+    assert selection.select_sources(sources, calls, {}, None) == [("edited",)]
+    call["templates"] = {"axis": 1}
+    with pytest.raises(ValueError, match="template calls outside"):
+        selection.select_sources(sources, calls, {}, None)
+    with pytest.raises(ValueError, match="template calls outside"):
+        selection.select_sources(sources, {}, {}, None)

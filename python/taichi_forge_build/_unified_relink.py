@@ -231,7 +231,6 @@ def _entry_records(raw):
 
 
 def _linked_signatures(rows, current, mapping, *, changed_arguments):
-    retired = set()
     linked = []
     for row in rows:
         symbol, signature = row["key"], row["value"]
@@ -240,11 +239,9 @@ def _linked_signatures(rows, current, mapping, *, changed_arguments):
             if signature != current[symbol]:
                 if symbol not in changed_arguments:
                     raise ValueError("Kernel ABI changed")
-                retired.add(signature)
                 signature = current[symbol]
         linked.append(dict(row, key=symbol, value=signature))
-    live = {r["value"] for r in linked}
-    return sorted(linked, key=lambda r: r["key"]), live, retired - live
+    return sorted(linked, key=lambda r: r["key"])
 
 
 def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_arguments):
@@ -252,28 +249,33 @@ def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_argum
     new_symbols = set(mapping.values())
     roots = dict(sorted((mapping.get(s, s), part.index["entries"][mapping[s]] if s in mapping else unit)
                         for s, unit in index["entries"].items()))
-    old_units = {index["entries"][s] for s in mapping}
-    old_units.update(unit for s in mapping for unit in deps["imports"][s])
+    current = {r["key"]: r["value"] for r in json.loads(part.read("unified_abi.json"))}
+    signatures = _linked_signatures(
+        json.loads(old.read("unified_abi.json")), current, mapping, changed_arguments=changed_arguments)
+    _write_entries(old, part, roots, old.manifest, set(mapping), new_symbols, signatures,
+                   lambda name: _native_metadata(name, old, part, mapping), deps, current_deps, out)
+
+
+def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures, metadata, deps, current_deps, out):
+    """Seal a complete library from retained and freshly produced entry records."""
+    index = old.index
+    old_units = {index["entries"][s] for s in removed}
+    old_units.update(unit for s in removed for unit in deps["imports"][s])
     new_units = {roots[s] for s in new_symbols}
     new_units.update(unit for s in new_symbols for unit in current_deps["imports"][s])
     live = set(roots.values()) | new_units
-    live.update(unit for s, units in deps["imports"].items() if s not in mapping for unit in units)
+    live.update(unit for s, units in deps["imports"].items() if s not in removed for unit in units)
     if deps.get("uncaptured_imports") is not None:
         live.update(deps["uncaptured_imports"])
     elif index["entries"].keys() - deps["imports"].keys() and any(
-            unit not in live for s in mapping for unit in deps["imports"][s]):
+            unit not in live for s in removed for unit in deps["imports"][s]):
         raise ValueError("Missing native import inventory for retained roots")
-    previous_records = set()
-    for symbol in mapping:
+    required_records = {"signatures/" + row["value"] + ".json" for row in signatures}
+    previous_records = {"signatures/" + r["value"] + ".json" for r in json.loads(old.read("unified_abi.json"))
+                        if r["key"] in removed}
+    for symbol in removed:
         name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
-        raw = old.entry_document(name)
-        previous_records.update(_entry_records(raw))
-    required_records = set()
-    current = {r["key"]: r["value"] for r in json.loads(part.read("unified_abi.json"))}
-    signatures, live_signatures, retired = _linked_signatures(
-        json.loads(old.read("unified_abi.json")), current, mapping, changed_arguments=changed_arguments)
-    required_records.update("signatures/" + s + ".json" for s in live_signatures)
-    previous_records.update("signatures/" + s + ".json" for s in retired)
+        previous_records.update(_entry_records(old.entry_document(name)))
 
     def records():
         def read_entry_document(name):
@@ -282,7 +284,7 @@ def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_argum
             required_records.update(_entry_records(raw))
             return raw
 
-        ordered = [ENTRY_PREFIX + quote(s, safe="-_.") + ".json" for s in linker._ordered_entries(old.manifest)]
+        ordered = [ENTRY_PREFIX + quote(s, safe="-_.") + ".json" for s in linker._ordered_entries(manifest)]
         yield from pack_entry_blocks(ordered, read_entry_document, level=linker._COMPRESSION_LEVEL)
         names = (index["members"].keys() - (previous_records - required_records)) | required_records
         for name in sorted(names):
@@ -290,7 +292,7 @@ def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_argum
                 if name == "unified_abi.json":
                     raw = encoded(signatures)
                 elif name in index["members"]:
-                    raw = _native_metadata(name, old, part, mapping)
+                    raw = metadata(name)
                 else:
                     raw = part.read(name)
                 yield name, old.index["members"][name].removeprefix("records/") if raw is None else raw
@@ -298,7 +300,7 @@ def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_argum
     with tempfile.TemporaryDirectory(dir=out.parent) as directory, zipfile.ZipFile(out, "w") as target:
         directory = Path(directory)
         _stage_units(old, part, new_units, old_units - live, directory)
-        linker._write_library(target, old.archive, roots, records(), directory, old.manifest)
+        linker._write_library(target, old.archive, roots, records(), directory, manifest)
 
 
 def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps):

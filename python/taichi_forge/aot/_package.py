@@ -2259,7 +2259,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     if numerical_slice is not None:
         # Resolve guards, inherited owners and function input declarations
         # against the full package before selecting numerical work.
-        sources = [source for source in sources if source[0] in numerical_slice.modules]
+        sources = numerical_slice.select_sources(sources, function_inputs, factory_calls, owner_graph)
     host_projections, host_failures = {}, []
     with host_source_index(cache.directory if cache is not None else None) as source_index:
         for name, _, _, _, tree, kind, schemas, definitions in sources:

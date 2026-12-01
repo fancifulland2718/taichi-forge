@@ -97,6 +97,7 @@ class FrozenBuildCache:
                 raise ValueError(f"Expected a Python source relative to the unified source root: {name}")
             self.wheel_sources.add(str(path))
         self.snapshot_files = {}
+        self._changed_module_paths = set()
         self._wheel_tool_digests = {}
         if any(self.directory.is_relative_to(p.resolve()) for p in self.inputs + self.toolchain):
             raise ValueError("Frozen build cache must be outside the input trees")
@@ -262,9 +263,11 @@ class FrozenBuildCache:
             for name in changed:
                 before = saved[name][1]
                 after = module_bodies(self.kernel_root / name, rows[name])
-                if not after or before[0] != after[0] or before[1].keys() != after[1].keys():
+                if not after or before[1].keys() != after[1].keys():
+                    return None
+                if before[0] != after[0]:
                     arguments = self.last.get("host_arguments", {}).get(name)
-                    if not after or not arguments:
+                    if not arguments:
                         return None
                     host[name] = (saved[name][0], rows[name], arguments)
                     continue
@@ -332,18 +335,55 @@ class FrozenBuildCache:
         except (OSError, KeyError, TypeError, ValueError):
             return False
 
+    def _structural_edit(self, previous):
+        """Recognize edits confined to an existing independent public source tree."""
+        if not self.kernel_root or not self.snapshot_files or not previous.is_dir():
+            return None
+        base = json.loads((previous / "package.json").read_bytes())["base"]
+        roots = base["module_roots"]
+        if len(roots) < 2:
+            return None
+        report = base["dependencies"]
+        resolved, current = self.snapshot_files[str(self.kernel_root)]
+        prior = current.copy()
+        changed = set()
+        for module, row in report["missing_modules"].items():
+            path = str(Path(row["path"]))
+            if path not in current:
+                return None
+            if current[path] != row["sha256"]:
+                changed.add(module)
+                prior[path] = row["sha256"]
+        if not changed or self._key({**self.snapshot_files, str(self.kernel_root): (resolved, prior)}) != self.last["key"]:
+            return None
+        from ._root_update import independent_root
+
+        root = independent_root(roots, report, changed)
+        if root and {rel: file_digest(path) if path else None for rel, path in _entries(previous)} == self.last["files"]:
+            self._changed_module_paths = {str(Path(report["missing_modules"][m]["path"])) for m in changed}
+            return root
+        return None
+
     def rebuild_kernel(self, output, *, options=None, worker_path=None):
         """Try local unified kernel edits using the previous complete frozen result."""
         if not self.last.get("producer_records"):
             return False
         previous = Path(self.last["output"])
         edits = self._local_edits(previous)
+        structural = None
         if edits is None:
-            return False
-        kernels, helpers, host = edits
+            try:
+                structural = self._structural_edit(previous)
+            except (OSError, KeyError, ValueError, TypeError):
+                return False
+            if not structural:
+                return False
+        kernels, helpers, host = edits or ([], [], {})
         log = build_log("recipe")
         if log:
-            if kernels or helpers:
+            if structural:
+                log.write(f"incremental: rebuilding public root {structural}")
+            elif kernels or helpers:
                 log.write(f"incremental: trying local rebuild for {', '.join(kernels + helpers)}")
             else:
                 log.write("incremental: updating Host bindings")
@@ -364,7 +404,7 @@ class FrozenBuildCache:
             request = dict(previous=str(baseline), producer_output=self.last.get("producer_output", str(previous)),
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
-                           records=self.last["producer_records"])
+                           records=self.last["producer_records"], structural=structural)
             (work / "request.json").write_bytes(_encoded(request))
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
@@ -490,14 +530,14 @@ class FrozenBuildCache:
                 from ._kernel_edits import module_bodies
 
                 rows = self.snapshot_files[str(self.kernel_root)][1]
-                # A successful selective rebuild already proved that only known
-                # modules changed and that their eligible definitions stayed the same.
+                # A root replacement may add device definitions to a previously
+                # Host-only source. Reindex those changed files as well.
                 # A full build can follow a compiler or interpreter change:
                 # recompute its structural fingerprints from the current source.
                 previous = self.last.get("kernel_modules", {}) if inputs_verified else {}
                 modules = {}
                 host_arguments = {}
-                for name in (previous if inputs_verified else rows):
+                for name in (previous.keys() | self._changed_module_paths if inputs_verified else rows):
                     digest = rows[name]
                     if not name.endswith(".py") or digest is None:
                         continue

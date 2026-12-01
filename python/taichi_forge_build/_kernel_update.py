@@ -38,7 +38,7 @@ def _commit_declarations(before, after, mapping, removed_rejections, new_rejecti
     if "unreplayable_callables" in before:
         before["unreplayable_callables"] = sorted(set(before["unreplayable_callables"]).union(after["unreplayable_callables"]))
     retired = {old for old, new in mapping.items() if old != new}
-    if retired and after["entry_projections"]:
+    if retired:
         # Projection keys include a capture digest. Retire the superseded
         # projection when replacing it, instead of accumulating edit history.
         import base64
@@ -142,7 +142,18 @@ def rebuild(work, request):
         edited = set(kernels) if dispatch else set()
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited)
         selection = {}
-        if dispatch:
+        structural = request.get("structural")
+        if structural:
+            from . import _root_update
+            from ._root_update import belongs
+
+            ownership = _root_update.plan(old, structural, deps)
+            report = _root_update.discover(source, cache, old.manifest, structural)
+            selection["retained_functions"] = old.manifest.get("function_entries", {})
+            roots = [structural]
+            modules = [m for m in report["visited"] if belongs(m, structural)]
+            actions = None  # Include inherited and newly declared definitions.
+        elif dispatch:
             # Missing replay data is distinguishable from an unvisited helper.
             # Older producers did not report unreplayable prefixes.
             callees = set(helpers) | edited
@@ -198,7 +209,11 @@ def rebuild(work, request):
             part = View(compiled, partial_archive)
             if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
                 return False
-            if dispatch:
+            stage = work / "complete"
+            stage.mkdir()
+            if structural:
+                digest, removed_symbols = _root_update.link(old, part, structural, report, ownership, deps, current_deps, stage)
+            elif dispatch:
                 if current_deps["unreplayable_callables"] is None or callees.intersection(current_deps["unreplayable_callables"]):
                     return False
                 mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers)
@@ -225,14 +240,28 @@ def rebuild(work, request):
                             or (symbol != new and new in old.manifest["entries"])
                             or deps["imports"][symbol] != current_deps["imports"][new]):
                         return False
-            stage = work / "complete"
-            stage.mkdir()
-            digest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps)
+            if not structural:
+                digest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps)
     if log:
         log.stage("write updated dependency records")
-    rechecked = {proof for name in edited.union(helpers) for proof in deps["rejected"].get(name, ())}
-    removed = [r for p in rechecked for r in deps["rejection_records"][p]]
-    added = [r for p in rechecked for r in current_deps["rejection_records"][p]]
+    if structural:
+        # Family visits refer to either a successful capture digest or a
+        # rejected configuration. Retire both when replacing the entire scope.
+        retired = {row["digest"] for group in before["captures"].values()
+                   for symbol, row in group.items() if symbol in removed_symbols}
+        removed = [pair for proof, origin in deps["missing"].items() if belongs(origin, structural)
+                   for pair in deps["rejection_records"][proof]]
+        retired.update(key for _, key in removed)
+        before["entry_families"] = {k: v for k, v in before["entry_families"].items()
+                                    if all(visit[2] not in retired for visit in v["visits"])}
+        added = [pair for pairs in current_deps["rejection_records"].values() for pair in pairs]
+        mapping = dict.fromkeys(removed_symbols)
+        before["uncaptured_imports"] = sorted(set(before["uncaptured_imports"]) | set(current["uncaptured_imports"]))
+        before.update(key=None, inputs={})
+    else:
+        rechecked = {proof for name in edited.union(helpers) for proof in deps["rejected"].get(name, ())}
+        removed = [r for p in rechecked for r in deps["rejection_records"][p]]
+        added = [r for p in rechecked for r in current_deps["rejection_records"][p]]
     records.write_bytes(encoded(_commit_declarations(before, current, mapping, removed, added)))
     # Only the last transition is retained. The next build collects rows for
     # its live captures again, dropping any obsolete rows from this transition.
@@ -243,7 +272,9 @@ def rebuild(work, request):
     # emitted by this partial action cover only its imports. Keep the complete
     # baseline catalogs; newly captured root call offsets live in declarations.
     selection = {"rebuilt_kernel": kernels[0]} if len(kernels) == 1 else {"rebuilt_kernels": kernels}
-    if helpers:
+    if structural:
+        selection = {"rebuilt_public_root": structural}
+    elif helpers:
         selection = dict(rebuilt_helpers=helpers, rebuilt_kernels=actions)
     state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection), tcm_sha256=digest)
     state.pop("link", None)
@@ -263,7 +294,11 @@ if __name__ == "__main__":
     work = Path(sys.argv[1])
     try:
         success = rebuild(work, json.loads((work / "request.json").read_bytes()))
-    except (OSError, ValueError, KeyError, TypeError, BadZipFile, subprocess.CalledProcessError):
+    except (OSError, ValueError, KeyError, TypeError, BadZipFile, subprocess.CalledProcessError) as error:
+        from ._build_log import build_log
+        log = build_log("incremental")
+        if log:
+            log.write(str(error))
         # An unavailable or incompatible optional result uses ordinary export.
         success = False
     sys.exit(0 if success else 3)
