@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import stat
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from ._digests import _hash, checked_file_digest, file_digest
 from ._toolchain import wheel_only_sources
 
 _RECORD_VERSION = 5
+_PRODUCER_RECORDS = ("unified/latest.json", "portable/declarations/latest.json")
 
 
 def _encoded(value):
@@ -20,8 +22,6 @@ def _encoded(value):
 
 
 def _install_cache_file(source, target):
-    import shutil
-
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
         tmp = Path(stream.name)
     try:
@@ -404,7 +404,8 @@ class FrozenBuildCache:
             request = dict(previous=str(baseline), producer_output=self.last.get("producer_output", str(previous)),
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
-                           records=self.last["producer_records"], structural=structural)
+                           records=self.last["producer_records"], structural=structural,
+                           record_files=[str(p) for p in self._producer_inputs()])
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
             prefix = self._tool_bytecode(work)
@@ -475,8 +476,9 @@ class FrozenBuildCache:
 
     def _update_host_arguments(self, previous, output, work, changes):
         latest = self.producer_cache / "unified/latest.json"
+        native_record, declarations = self._producer_inputs()
         try:
-            raw = latest.read_bytes()
+            raw = native_record.read_bytes()
             state = json.loads(raw)
             state_digest, declarations_digest = self.last["producer_records"]
             if (hashlib.sha256(raw).hexdigest() != state_digest
@@ -484,7 +486,7 @@ class FrozenBuildCache:
                     or state.get("tcm_sha256") != self.last["files"]["code.tcm"]
                     or Path(state["output"]) != Path(self.last.get("producer_output", previous))):
                 return False
-            if file_digest(self.producer_cache / "portable/declarations/latest.json") != declarations_digest:
+            if file_digest(declarations) != declarations_digest:
                 return False
             stage = work / "complete"
             if not self._stage_host_arguments(previous, stage, changes) or self._snapshot() != self.key:
@@ -496,12 +498,44 @@ class FrozenBuildCache:
         except (ValueError, SyntaxError, OSError, KeyError, TypeError):
             return False
         try:
+            live = self.producer_cache / _PRODUCER_RECORDS[1]
+            if not live.exists() or not declarations.samefile(live):
+                _install_cache_file(declarations, live)
             _install_cache_file(next_record, latest)
         except OSError as error:
             import warnings
             warnings.warn(f"Could not update the optional unified cache after publishing {output}: {error}",
                           RuntimeWarning, stacklevel=2)
         return True
+
+    def _producer_inputs(self):
+        live = [self.producer_cache / rel for rel in _PRODUCER_RECORDS]
+        slot = self.last.get("producer_slot")
+        if slot in (0, 1):
+            for i in range(len(live)):
+                pinned = self.directory / f"producer-{slot}-{i}"
+                if pinned.is_file():
+                    live[i] = pinned
+        return live
+
+    def _pin_producer_records(self, record):
+        # latest.json belongs to the numerical producer. It can advance while
+        # the caller still owns the previous completed build. Hold that build's
+        # two existing files until last-build atomically selects its successor.
+        slot = 1 - self.last.get("producer_slot", 1)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        digests = []
+        with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
+            for i, rel in enumerate(_PRODUCER_RECORDS):
+                source = self.producer_cache / rel
+                pinned = Path(tmp) / str(i)
+                try:
+                    os.link(source, pinned)
+                except OSError:
+                    shutil.copyfile(source, pinned)
+                digests.append(file_digest(pinned))
+                os.replace(pinned, self.directory / f"producer-{slot}-{i}")
+        record.update(producer_records=digests, producer_slot=slot)
 
     def record(self, output):
         """Publish only a complete result built against the original inputs."""
@@ -572,10 +606,12 @@ class FrozenBuildCache:
                 record["kernel_modules"] = modules
                 record["host_arguments"] = host_arguments
                 cache = self.producer_cache
-                if (cache / "unified/latest.json").is_file() and (cache / "portable/declarations/latest.json").is_file():
-                    record["producer_records"] = [file_digest(cache / rel) for rel in (
-                        "unified/latest.json", "portable/declarations/latest.json")]
+                if all((cache / rel).is_file() for rel in _PRODUCER_RECORDS):
+                    self._pin_producer_records(record)
             self._save_record(record)
+            if self.last.get("producer_slot") in (0, 1) and self.last["producer_slot"] != record.get("producer_slot"):
+                for i in range(len(_PRODUCER_RECORDS)):
+                    (self.directory / f"producer-{self.last['producer_slot']}-{i}").unlink(missing_ok=True)
         except OSError:
             # An optional cache update must not invalidate a successful build.
             return

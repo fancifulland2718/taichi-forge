@@ -93,14 +93,15 @@ def rebuild(work, request):
     baseline, cache, source = (Path(request[key]) for key in ("previous", "cache", "source"))
     kernels, helpers = request["kernels"], request.get("helpers", [])
     state_digest, declarations_digest = request["records"]
-    raw = (cache / "unified/latest.json").read_bytes()
+    state_file, declarations_file = map(Path, request["record_files"])
+    raw = state_file.read_bytes()
     if hashlib.sha256(raw).hexdigest() != state_digest:
         raise ValueError("Native cache record does not belong to the frozen baseline")
     state = json.loads(raw)
     if (state.get("preflight_without_kernels") is not True
             or Path(state["output"]) != Path(request.get("producer_output", baseline))):
         raise ValueError("Baseline has a different producer output or import-time kernel execution")
-    declarations = (cache / "portable/declarations/latest.json").read_bytes()
+    declarations = declarations_file.read_bytes()
     if hashlib.sha256(declarations).hexdigest() != declarations_digest:
         raise ValueError("Declaration cache record does not belong to the frozen baseline")
     local = work / "cache"

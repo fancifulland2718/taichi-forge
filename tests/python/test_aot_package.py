@@ -34834,6 +34834,15 @@ def test_frozen_unified_host_value_edits_keep_device_library(tmp_path, monkeypat
             source = source.replace("return x + ti.static(OFFSET)", f"return x + ti.static(OFFSET) + {extra}")
         path.write_text(source, encoding="utf8")
         target = tmp_path / f"build-{number}"
+        if number == 1:
+            # The numerical producer advanced, but the frozen recipe was
+            # interrupted before it published a new baseline. Replace files
+            # atomically as the producer does, leaving its old inodes intact.
+            for relative in ("unified/latest.json", "portable/declarations/latest.json"):
+                live = tmp_path / "producer" / relative
+                candidate = live.with_suffix(".next")
+                candidate.write_bytes(b"{}")
+                candidate.replace(live)
         subprocess.run([sys.executable, "-B", "-X", f"pycache_prefix={tmp_path / 'bytecode'}", "-c", script,
                         str(src), str(target), case], check=True)
         manifest = json.loads((target / "package.json").read_bytes())
@@ -34971,6 +34980,15 @@ def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, mon
                 assert not incompatible.reuse(previous)
                 assert not incompatible.rebuild_kernel(tmp_path / "other-policy")
         assert build.rebuild_kernel(output)
+        if number == 0:
+            # Stop after numerical publication and retry from the still
+            # committed recipe. The new output must have its own destination.
+            retry = frozen()
+            assert not retry.reuse(previous)
+            retry_output = tmp_path / "retried"
+            assert retry.rebuild_kernel(retry_output)
+            assert (output / "code.tcm").read_bytes() == (retry_output / "code.tcm").read_bytes()
+            build, output = retry, retry_output
         if number == 1:
             report = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
             assert report["rebuilt_kernels"] == ["left.left", "right.right"]
