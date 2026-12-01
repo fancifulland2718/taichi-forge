@@ -145,6 +145,7 @@ def _worker(request):
     # The host Program owns frontend objects. Device predicates in numerical
     # definitions are emitted as IR and resolved by the prepare compiler.
     ti.init(arch=ti.cpu, enable_fallback=False, **options)
+    producer_runtime = ti.lang.impl.get_runtime()
     roots = []
     for name, filename in request["roots"]:
         module = importlib.import_module(name)
@@ -169,6 +170,11 @@ def _worker(request):
             roots, inputs=inputs, build_cache=cache, portable=True, preflight_cache=cache_dir,
             template_calls=selection.template_calls if selection else None)
         del inputs, files, modules
+    # Import and declaration code may call a kernel and bake its result into a
+    # different root. Device call edges cannot describe that Host dependency.
+    preflight_without_kernels = (
+        producer_runtime is ti.lang.impl.get_runtime() and producer_runtime.get_num_compiled_functions() == 0
+    )
     preflight = time.perf_counter()
     with PackageCompilation(portable=True) as compilation, ExitStack() as files:
         if cache is not None and cache.object_context is not None:
@@ -227,7 +233,7 @@ def _worker(request):
         from taichi_forge_runtime.aot._entry_blocks import RUNTIME_REQUIREMENT
         (directory.parent / "portable-statistics.json").write_bytes(_bytes(dict(
             version=3, context=cache.object_context, native_context=cache.native_context,
-            produce=counts, link_inputs=projection.link_inputs,
+            produce=counts, link_inputs=projection.link_inputs, preflight_without_kernels=preflight_without_kernels,
             entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))))
     (directory / "view.json").write_bytes(_bytes(manifest))
 

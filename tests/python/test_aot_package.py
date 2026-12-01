@@ -34286,6 +34286,45 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
         assert package.module("scene").Scene().sample() == 15
 
 
+def test_frozen_unified_rebuild_updates_kernel_derived_module_constant(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "consumer.py").write_text(
+        "from typing import Final\nimport taichi_forge as ti\nfrom values import measure\n"
+        "FACTOR: Final[int] = measure(3)\n@ti.kernel\ndef read() -> ti.i32:\n    return ti.static(FACTOR)\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(src), os.environ.get("PYTHONPATH", ""))))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "bytecode"))
+    script = textwrap.dedent("""
+        from pathlib import Path
+        import sys
+        import taichi_forge as ti
+        from taichi_forge_build import FrozenBuildCache
+        ti.init(arch=ti.cpu)
+        import values, consumer
+        src, output = map(Path, sys.argv[1:])
+        index = src.parent / "producer"
+        cache = FrozenBuildCache(src.parent / "frozen", inputs=[src], toolchain=[], settings="constant",
+                                 unified_library=(src, index))
+        ti.aot.export_package([values, consumer], output, source_root=src, build_cache=cache,
+                              artifact_format="unified-bc-library", arch=["cpu"])
+    """)
+    for factor in (2, 4):
+        (src / "values.py").write_text(
+            f"import taichi_forge as ti\n@ti.kernel\ndef measure(x: ti.i32) -> ti.i32:\n    return x * {factor}\n"
+        )
+        output = tmp_path / f"build-{factor}"
+        subprocess.run([sys.executable, "-B", "-c", script, str(src), str(output)], check=True)
+        with Runtime("cpu") as runtime, load_package(runtime, output) as package:
+            assert package.module("consumer").read() == 3 * factor
+
+
 def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, monkeypatch):
     import os
     import subprocess

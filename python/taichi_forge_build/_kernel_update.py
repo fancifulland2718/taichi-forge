@@ -88,11 +88,16 @@ def rebuild(work, request):
     baseline, cache, source = (Path(request[key]) for key in ("previous", "cache", "source"))
     kernels, helpers = request["kernels"], request.get("helpers", [])
     changed_modules = sorted({name.rpartition(".")[0] for name in kernels + helpers})
-    raw, declarations = [(cache / rel).read_bytes() for rel in ("unified/latest.json", "portable/declarations/latest.json")]
-    if [hashlib.sha256(data).hexdigest() for data in (raw, declarations)] != request["records"]:
+    state_digest, declarations_digest = request["records"]
+    raw = (cache / "unified/latest.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != state_digest:
         return False
     state = json.loads(raw)
-    if Path(state["output"]) != Path(request.get("producer_output", baseline)):
+    if (state.get("preflight_without_kernels") is not True
+            or Path(state["output"]) != Path(request.get("producer_output", baseline))):
+        return False
+    declarations = (cache / "portable/declarations/latest.json").read_bytes()
+    if hashlib.sha256(declarations).hexdigest() != declarations_digest:
         return False
     local = work / "cache"
     catalog = local / "unified"
@@ -168,7 +173,8 @@ def rebuild(work, request):
                        old.document["target_capabilities"], source, local, options=request.get("options"),
                        numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
         partial_state = json.loads((catalog / "latest.json").read_bytes())
-        if any(partial_state[k] != state[k] for k in ("context", "native_context")):
+        if (partial_state.get("preflight_without_kernels") is not True
+                or any(partial_state[k] != state[k] for k in ("context", "native_context"))):
             return False
         current = json.loads(records.read_bytes())
         current_deps = dependency_index(current, projected=rows)
