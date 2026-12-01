@@ -52,6 +52,21 @@ def _entries(root, *, inputs=False):
                 raise OSError(f"Untracked special file in frozen tree: {path}")
 
 
+def _copy_verified(previous, stage, expected):
+    stage.mkdir()
+    actual = {}
+    for name, path in _entries(previous):
+        target = stage / name
+        if path is None:
+            target.mkdir(parents=True, exist_ok=True)
+            actual[name] = None
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "rb") as reader, target.open("xb") as writer:
+                actual[name] = _hash(reader, writer)
+    return actual == expected
+
+
 class FrozenBuildCache:
     """Reuse a finished output tree of a deterministic local build.
 
@@ -204,7 +219,7 @@ class FrozenBuildCache:
         except (OSError, subprocess.CalledProcessError):
             return str(work / "bytecode")
 
-    def _changed_kernels(self, previous):
+    def _local_edits(self, previous):
         """Identify the complete set of local edits relative to a verified output."""
         if self.kernel_root is None or self.key is None or self.key == self.last.get("key"):
             return None
@@ -225,21 +240,28 @@ class FrozenBuildCache:
             if self._key(restored) != self.last["key"]:
                 return None
             edits = {"kernel": [], "func": []}
+            host = {}
             for name in changed:
                 before = saved[name][1]
                 after = module_bodies(self.kernel_root / name, rows[name])
                 if not after or before[0] != after[0] or before[1].keys() != after[1].keys():
-                    return None
+                    arguments = self.last.get("host_arguments", {}).get(name)
+                    if not after or not arguments:
+                        return None
+                    host[name] = (saved[name][0], rows[name], arguments)
+                    continue
                 module = Path(name).with_suffix("")
                 parts = module.parent.parts if module.name == "__init__" else module.parts
                 for k, (kind, digest) in after[1].items():
                     if before[1][k] != [kind, digest]:
                         edits[kind].append(".".join((*parts, k)))
+            if host:
+                return None if any(edits.values()) else ([], [], host)
             if not any(edits.values()):
                 return None
             if {rel: file_digest(path) if path else None for rel, path in _entries(previous)} != self.last["files"]:
                 return None
-            return sorted(edits["kernel"]), sorted(edits["func"])
+            return sorted(edits["kernel"]), sorted(edits["func"]), host
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
@@ -271,18 +293,7 @@ class FrozenBuildCache:
             output.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
                 stage = Path(tmp) / "result"
-                stage.mkdir()
-                actual = {}
-                for name, path in _entries(previous):
-                    target = stage / name
-                    if path is None:
-                        target.mkdir(parents=True, exist_ok=True)
-                        actual[name] = None
-                    else:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        with open(path, "rb") as reader, target.open("xb") as writer:
-                            actual[name] = _hash(reader, writer)
-                if actual != expected or self._snapshot() != self.key:
+                if not _copy_verified(previous, stage, expected) or self._snapshot() != self.key:
                     return False
                 if output.exists():
                     return False
@@ -296,10 +307,10 @@ class FrozenBuildCache:
         if not self.last.get("producer_records"):
             return False
         previous = Path(self.last["output"])
-        edits = self._changed_kernels(previous)
+        edits = self._local_edits(previous)
         if edits is None:
             return False
-        kernels, helpers = edits
+        kernels, helpers, host = edits
         if kernels and helpers:
             return False
         import subprocess
@@ -309,6 +320,8 @@ class FrozenBuildCache:
             raise ValueError("Selective output must be a fresh directory outside the cache")
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             work = Path(tmp)
+            if host:
+                return self._update_host_arguments(previous, output, work, host)
             request = dict(previous=str(previous), producer_output=self.last.get("producer_output", str(previous)),
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
@@ -349,6 +362,41 @@ class FrozenBuildCache:
                               RuntimeWarning, stacklevel=2)
             return True
 
+    def _update_host_arguments(self, previous, output, work, changes):
+        from ._host_arguments import projected_argument_files
+
+        latest = self.producer_cache / "unified/latest.json"
+        try:
+            raw = latest.read_bytes()
+            state = json.loads(raw)
+            state_digest, declarations_digest = self.last["producer_records"]
+            if (hashlib.sha256(raw).hexdigest() != state_digest
+                    or state.get("preflight_without_kernels") is not True
+                    or state.get("tcm_sha256") != self.last["files"]["code.tcm"]
+                    or Path(state["output"]) != Path(self.last.get("producer_output", previous))):
+                return False
+            updates = projected_argument_files(previous, self.kernel_root, changes, self.last["files"]["package.json"])
+            if not updates or file_digest(self.producer_cache / "portable/declarations/latest.json") != declarations_digest:
+                return False
+            stage = work / "complete"
+            if not _copy_verified(previous, stage, self.last["files"]) or self._snapshot() != self.key:
+                return False
+            for name, data in updates.items():
+                (stage / name).write_bytes(data)
+            state["output"] = str(output)
+            next_record = work / "next.json"
+            next_record.write_bytes(_encoded(state))
+            stage.rename(output)
+        except (ValueError, SyntaxError, OSError, KeyError, TypeError):
+            return False
+        try:
+            _install_cache_file(next_record, latest)
+        except OSError as error:
+            import warnings
+            warnings.warn(f"Could not update the optional unified cache after publishing {output}: {error}",
+                          RuntimeWarning, stacklevel=2)
+        return True
+
     def record(self, output):
         """Publish only a complete result built against the original inputs."""
         self._record(output, inputs_verified=False)
@@ -384,15 +432,24 @@ class FrozenBuildCache:
                 # A successful selective rebuild already proved that only known
                 # modules changed and that their eligible definitions stayed the same.
                 modules = {}
+                host_arguments = {}
                 for name in (previous if inputs_verified else rows):
                     digest = rows[name]
                     if not name.endswith(".py") or digest is None:
                         continue
                     prior = previous.get(name)
-                    bodies = prior[1] if prior and prior[0] == digest else module_bodies(self.kernel_root / name, digest)
+                    if prior and prior[0] == digest and "host_arguments" in self.last:
+                        bodies = prior[1]
+                        arguments = self.last["host_arguments"].get(name)
+                    else:
+                        arguments = []
+                        bodies = module_bodies(self.kernel_root / name, digest, host_arguments=arguments)
                     if bodies:
                         modules[name] = [digest, bodies]
+                        if arguments:
+                            host_arguments[name] = arguments
                 record["kernel_modules"] = modules
+                record["host_arguments"] = host_arguments
                 cache = self.producer_cache
                 if (cache / "unified/latest.json").is_file() and (cache / "portable/declarations/latest.json").is_file():
                     record["producer_records"] = [file_digest(cache / rel) for rel in (

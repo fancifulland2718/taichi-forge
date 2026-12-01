@@ -33,7 +33,7 @@ def _value_operands(expr):
         yield expr
 
 
-def module_bodies(path, expected_digest):
+def module_bodies(path, expected_digest, *, host_arguments=None):
     raw = path.read_bytes()
     if (b".kernel" not in raw and b".func" not in raw) or hashlib.sha256(raw).hexdigest() != expected_digest:
         return None
@@ -43,6 +43,10 @@ def module_bodies(path, expected_digest):
     except (SyntaxError, ValueError, UnicodeError):
         return None
     code = text.encode("utf8")
+    if host_arguments is not None and code == raw:
+        from ._host_arguments import source_arguments
+
+        host_arguments.extend(source_arguments(code, functions))
     offsets = [0]
     for line in code.split(b"\n"):
         offsets.append(offsets[-1] + len(line) + 1)

@@ -34286,6 +34286,72 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
         assert package.module("scene").Scene().sample() == 15
 
 
+def test_frozen_unified_host_value_edits_keep_device_library(tmp_path, monkeypatch):
+    import json
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    src = tmp_path / "src"
+    src.mkdir()
+    path = src / "scene.py"
+    body = textwrap.dedent("""\
+        from typing import Final
+        import taichi_forge as ti
+        OFFSET: Final[int] = 1
+        @ti.kernel
+        def evaluate(x: ti.i32) -> ti.i32:
+            return x + ti.static(OFFSET)
+        def frame():
+            return evaluate(INPUT)
+        def step(dt):
+            return evaluate(dt)
+    """)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(src), os.environ.get("PYTHONPATH", ""))))
+    script = textwrap.dedent("""
+        from pathlib import Path
+        import sys
+        import taichi_forge as ti
+        from taichi_forge_build import FrozenBuildCache
+        from taichi_forge.aot import _unified_package
+        import scene
+        src, output, case = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+        index = src.parent / "producer"
+        cache = FrozenBuildCache(src.parent / "frozen", inputs=[src], toolchain=[], settings="host-input",
+                                 unified_library=(src, index))
+        if case == "host":
+            def unexpected(*args, **kwargs):
+                raise AssertionError("Host input change started a numerical compiler worker")
+            _unified_package.subprocess.run = unexpected
+        ti.aot.export_package(scene, output, source_root=src, build_cache=cache,
+                              artifact_format="unified-bc-library", arch=["cpu"])
+    """)
+    original = None
+    cases = (("seed", "1", 1, 0), ("host", "0x2", 1, 0), ("host", "3", 1, 0),
+             ("kernel", "3", 1, 7), ("static", "3", 5, 7))
+    for number, (case, value, offset, extra) in enumerate(cases):
+        source = body.replace("INPUT", value).replace("= 1\n", f"= {offset}\n")
+        if extra:
+            source = source.replace("return x + ti.static(OFFSET)", f"return x + ti.static(OFFSET) + {extra}")
+        path.write_text(source, encoding="utf8")
+        target = tmp_path / f"build-{number}"
+        subprocess.run([sys.executable, "-B", "-X", f"pycache_prefix={tmp_path / 'bytecode'}", "-c", script,
+                        str(src), str(target), case], check=True)
+        manifest = json.loads((target / "package.json").read_bytes())
+        digest = manifest["tcm_sha256"]
+        if original is None:
+            original = digest
+        assert (digest == original) == (case in ("seed", "host"))
+        if case == "kernel":
+            receipt = json.loads((tmp_path / "producer/unified/latest.json").read_bytes())
+            assert receipt["produce"]["rebuilt_kernel"] == "scene.evaluate"
+        with Runtime("cpu") as runtime, load_package(runtime, target) as package:
+            scene = package.module("scene")
+            assert scene.frame() == int(value, 0) + offset + extra
+            assert [scene.step(dt) for dt in (4, 2)] == [dt + offset + extra for dt in (4, 2)]
+
+
 def test_frozen_unified_rebuild_updates_kernel_derived_module_constant(tmp_path, monkeypatch):
     import os
     import subprocess
@@ -34295,8 +34361,8 @@ def test_frozen_unified_rebuild_updates_kernel_derived_module_constant(tmp_path,
     src = tmp_path / "src"
     src.mkdir()
     (src / "consumer.py").write_text(
-        "from typing import Final\nimport taichi_forge as ti\nfrom values import measure\n"
-        "FACTOR: Final[int] = measure(3)\n@ti.kernel\ndef read() -> ti.i32:\n    return ti.static(FACTOR)\n"
+        "from typing import Final\nimport taichi_forge as ti\nfrom values import configured\n"
+        "FACTOR: Final[int] = configured()\n@ti.kernel\ndef read() -> ti.i32:\n    return ti.static(FACTOR)\n"
     )
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(src), os.environ.get("PYTHONPATH", ""))))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
@@ -34315,14 +34381,15 @@ def test_frozen_unified_rebuild_updates_kernel_derived_module_constant(tmp_path,
         ti.aot.export_package([values, consumer], output, source_root=src, build_cache=cache,
                               artifact_format="unified-bc-library", arch=["cpu"])
     """)
-    for factor in (2, 4):
+    for factor, argument in ((2, 3), (4, 3), (4, 5)):
         (src / "values.py").write_text(
             f"import taichi_forge as ti\n@ti.kernel\ndef measure(x: ti.i32) -> ti.i32:\n    return x * {factor}\n"
+            f"def configured():\n    return measure({argument})\n"
         )
-        output = tmp_path / f"build-{factor}"
+        output = tmp_path / f"build-{factor}-{argument}"
         subprocess.run([sys.executable, "-B", "-c", script, str(src), str(output)], check=True)
         with Runtime("cpu") as runtime, load_package(runtime, output) as package:
-            assert package.module("consumer").read() == 3 * factor
+            assert package.module("consumer").read() == argument * factor
 
 
 def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, monkeypatch):
