@@ -144,6 +144,11 @@ class FrozenBuildCache:
         h.update(_encoded({str(p): self.snapshot_files[str(p)] for p in self.toolchain}))
         return h.hexdigest()
 
+    def public_host_wheel(self, spec, output):
+        from ._host_wheel import public_host_wheel
+
+        return public_host_wheel(spec, output, self)
+
     def _tool_bytecode(self, work):
         """Seed an isolated prefix with checked-hash bytecode for loaded tools only."""
         import subprocess

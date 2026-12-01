@@ -39,6 +39,8 @@ ti.aot.export_package(
 
 可重现的冻结配方可以在导入前端前复用整份定义目录。每次构建创建 `taichi_forge_build.FrozenBuildCache(cache_dir, inputs=[...], toolchain=[...], settings=...)`，声明生产者实际读取的源码、配置和外部文件。先调用 `reuse(output)`，未命中时沿正常导出器写入新目录，成功后调用 `record(destination)`。保留上次的完整目录，即可恢复到其他目的地。只在组 wheel 时用到的示例和指南可以单独更新。
 
+使用第 2 版公开 Python Host wheel 配方时，冻结构建核对输入后可调用 `cache.public_host_wheel(staged_spec, fresh_output_dir)`，返回用于最终装配的 wheel 路径。把 wheel 配方、项目元数据、示例和指南放在同一个私有暂存目录，声明的 Python 模块源码放在该目录之外。仅修改数值定义时可复用已验证的 Host wheel。公开模块、示例、配方或声明的工具链发生变化时，会重新打包。
+
 统一 LLVM 库可以直接把确定性配方传给导出器。每次请求创建一份配方，保留上次成功输出，并选择新的输出目录。
 
 ```python

@@ -39,6 +39,8 @@ For incremental exports, keep the previous output and select a new destination. 
 
 A deterministic freeze recipe can reuse its entire definition tree before importing the frontend. Create `taichi_forge_build.FrozenBuildCache(cache_dir, inputs=[...], toolchain=[...], settings=...)` for each attempt. Declare all source, configuration and external files read by the producer. Call `reuse(output)` before exporting. On a miss, run the normal export at a fresh destination and call `record(destination)` after it succeeds. Keep the last published directory for restoration to another destination. Wheel-only examples and guides can then be packaged independently.
 
+For a version 2 public Python Host wheel, call `cache.public_host_wheel(staged_spec, fresh_output_dir)` after the frozen build has checked its inputs. It returns the path to the wheel for final assembly. Stage the wheel recipe, project metadata, examples and guides together in a private directory, with the declared Python module sources outside it. Changes confined to numerical definitions can then reuse the verified Host wheel. Changes to a public module, an example, the recipe or the declared toolchain cause it to be rebuilt.
+
 For a deterministic unified library, pass the recipe directly to the exporter. Create a new recipe for each request, retain the last successful output and choose a fresh destination.
 
 ```python

@@ -251,3 +251,46 @@ def test_python_host_keeps_explicit_closure_and_external_runtime_boundary(tmp_pa
     path.write_text(json.dumps(release), encoding="utf-8")
     with pytest.raises(ValueError, match="matching target platform"):
         wheel.release_inputs(path)
+
+
+def test_cached_public_host_wheel_reuses_only_its_verified_inputs(tmp_path, monkeypatch):
+    import shutil
+    from taichi_forge_build import FrozenBuildCache
+    from zipfile import ZipFile
+
+    spec, release, _ = python_inputs(tmp_path)
+    example = tmp_path / "scene.py"
+    example.write_bytes(b"print(1)\n")
+    release["examples"] = {"source_host/examples/scene.py": example.name}
+    spec.write_text(json.dumps(release))
+    frozen = FrozenBuildCache(tmp_path / "freeze", inputs=[spec], toolchain=[], settings="host")
+    frozen.reuse(tmp_path / "definitions")
+    recipe = tmp_path / "recipe"
+    recipe.mkdir()
+    for filename in ("host.json", spec.name, "pyproject.toml", "compute.tcm", example.name, "api.pyi"):
+        shutil.copyfile(tmp_path / filename, recipe / filename)
+    spec = recipe / spec.name
+    host = json.loads((recipe / "host.json").read_bytes())
+    host["source_root"] = str(tmp_path / "source")
+    (recipe / "host.json").write_text(json.dumps(host))
+    example = recipe / example.name
+    first = frozen.public_host_wheel(spec, tmp_path / "first")
+    with monkeypatch.context() as patch:
+        patch.setattr(wheel, "build", lambda *args: pytest.fail("Rebuilt unchanged public Host"))
+        again = frozen.public_host_wheel(spec, tmp_path / "again")
+        assert again.read_bytes() == first.read_bytes()
+        with pytest.raises(FileExistsError):
+            frozen.public_host_wheel(spec, tmp_path / "again")
+    cached = frozen.directory / "host-wheel" / "wheel"
+    cached.write_bytes(b"broken")
+    repaired = frozen.public_host_wheel(spec, tmp_path / "repaired")
+    assert cached.read_bytes() == repaired.read_bytes()
+    example.write_bytes(b"print(2)\n")
+    updated = frozen.public_host_wheel(spec, tmp_path / "updated")
+    with ZipFile(updated) as archive:
+        assert archive.read("source_host/examples/scene.py") == example.read_bytes()
+    (tmp_path / "source/source_host/model.py").write_text(
+        "from taichi import kernel\n@kernel\ndef k(): pass\n"
+    )
+    with pytest.raises(ValueError, match="numerical DSL templates"):
+        frozen.public_host_wheel(spec, tmp_path / "invalid")
