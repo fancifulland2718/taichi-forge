@@ -35068,6 +35068,64 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     assert report["rebuilt_public_root"] == "first"
     assert files(reverted) == files(baseline)
 
+def test_frozen_method_resource_change_rebuilds_owning_root(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    source = tmp_path / "src"
+    source.mkdir()
+    meter = source / "meter.py"
+    baseline = """import taichi_forge as ti
+@ti.data_oriented
+class Meter:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.left = scope.field(ti.i32, shape=())
+        scope.right = scope.field(ti.i32, shape=())
+    @ti.kernel
+    def initialize(self):
+        self.left[None] = 3
+        self.right[None] = 7
+    @ti.kernel
+    def read(self) -> ti.i32:
+        return self.left[None]
+"""
+    meter.write_text(baseline)
+    (source / "peer.py").write_text("import taichi_forge as ti\n@ti.kernel\ndef value() -> ti.i32:\n    return 2\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(source), os.environ.get("PYTHONPATH", "")]))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    script = (
+        "from pathlib import Path\nimport sys, meter, peer, taichi_forge as ti\n"
+        "from taichi_forge_build import FrozenBuildCache\n"
+        "src, cache, out = map(Path, sys.argv[1:])\n"
+        "build = FrozenBuildCache(cache / 'frozen', inputs=[src], toolchain=[], settings='meter', "
+        "unified_library=(src, cache))\n"
+        "ti.aot.export_package([meter, peer], out, source_root=src, build_cache=build, "
+        "artifact_format='unified-bc-library')\n"
+    )
+
+    def export(label, cache):
+        output = tmp_path / label
+        subprocess.run([sys.executable, "-B", "-c", script, str(source), str(cache), str(output)], check=True)
+        return {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()}
+
+    cache = tmp_path / "cache"
+    initial = export("baseline", cache)
+    meter.write_text(baseline.replace("return self.left", "return self.right"))
+    edited = export("edited", cache)
+    assert json.loads((cache / "unified/latest.json").read_bytes())["produce"]["rebuilt_public_root"] == "meter"
+    assert edited == export("reference", tmp_path / "independent")
+    with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "edited") as package:
+        instance = package.module("meter").Meter()
+        instance.initialize()
+        assert instance.read() == 7
+        assert package.module("peer").value() == 2
+    meter.write_text(baseline)
+    assert export("restored", cache) == initial
+    assert json.loads((cache / "unified/latest.json").read_bytes())["produce"]["rebuilt_public_root"] == "meter"
+
+
 def test_frozen_method_family_follows_inheritance_and_host_call_domain(tmp_path):
     from types import ModuleType
     from taichi_forge_build._numerical_slice import NumericalSlice

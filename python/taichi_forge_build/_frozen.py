@@ -405,19 +405,33 @@ class FrozenBuildCache:
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
                            records=self.last["producer_records"], structural=structural)
-            (work / "request.json").write_bytes(_encoded(request))
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
             prefix = self._tool_bytecode(work)
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=prefix)
             if worker_path is not None:
                 env["PYTHONPATH"] = worker_path
-            result = subprocess.run([sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m",
-                                     "taichi_forge_build._kernel_update", str(work)], env=env)
+            command = [sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m", "taichi_forge_build._kernel_update"]
+            (work / "request.json").write_bytes(_encoded(request))
+            result = subprocess.run([*command, str(work)], env=env)
+            # A declaration or binding can outgrow the selected entries.
+            # Retry once from the published baseline, in a fresh staging tree.
+            if result.returncode == 4 and not structural:
+                try:
+                    root = self._structural_edit(previous)
+                except (OSError, KeyError, ValueError, TypeError):
+                    root = None
+                if root:
+                    if log:
+                        log.write(f"entry scope insufficient; rebuilding public root {root}")
+                    work = work / "root-build"
+                    work.mkdir()
+                    (work / "request.json").write_bytes(_encoded(dict(request, structural=root)))
+                    result = subprocess.run([*command, str(work)], env=env)
             if result.returncode == 1 and (work / "export-error.txt").is_file():
                 from taichi_forge.aot._package import PackageExportError
                 raise PackageExportError((work / "export-error.txt").read_text(encoding="utf8"))
-            if result.returncode == 3:
+            if result.returncode in (3, 4):
                 if log:
                     log.write("local rebuild declined; continuing with the package producer")
                 return False

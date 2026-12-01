@@ -146,12 +146,12 @@ def _entry_dependencies(entry, helpers):
 def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers):
     for name in kernels.union(helpers):
         if deps["rejected"].get(name, []) != current_deps["rejected"].get(name, []):
-            raise ValueError("Changed rejected configurations for " + name)
+            raise SliceUnavailable("Changed rejected configurations for " + name)
     updated = affected_entries(part.manifest, current_deps, kernels, helpers)
     before = _captured_entries(old, definitions, deps)
     after = _captured_entries(part, updated, current_deps)
     if before.keys() != after.keys():
-        raise ValueError("Changed entry selections in the partial export")
+        raise SliceUnavailable("Changed entry selections in the partial export")
     mapping = {s: after[k] for k, s in before.items()}
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
@@ -159,5 +159,5 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
                 or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)
                 or new != s and new in old.manifest["entries"]):
-            raise ValueError("Changed entry binding: " + left["definition"])
+            raise SliceUnavailable("Changed entry binding: " + left["definition"])
     return mapping, _match_dispatch(old.manifest, part.manifest, mapping)

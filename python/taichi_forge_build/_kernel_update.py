@@ -157,7 +157,7 @@ def rebuild(work, request):
                 if len(public) > 1:
                     structural = _root_update.independent_root(public, old.manifest["dependencies"], changed_modules)
                 if not structural:
-                    raise
+                    raise ValueError(str(error)) from error  # No wider isolated root.
                 if log:
                     log.write(f"{error}; rebuilding public root {structural}")
         if structural:
@@ -216,9 +216,14 @@ def rebuild(work, request):
             actions = kernels
         if log:
             log.stage("build selected definitions")
-        export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
-                       old.document["target_capabilities"], source, local, options=request.get("options"),
-                       numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
+        try:
+            export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
+                           old.document["target_capabilities"], source, local, options=request.get("options"),
+                           numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
+        except SliceUnavailable as error:
+            if structural:
+                raise ValueError(str(error)) from error  # Already at the public-root boundary.
+            raise
         if log:
             log.stage("verify replacements and relink package")
         partial_state = json.loads((catalog / "latest.json").read_bytes())
@@ -326,6 +331,5 @@ if __name__ == "__main__":
         log = build_log("incremental")
         if log:
             log.write(str(error))
-        # An unavailable or incompatible optional result uses ordinary export.
-        success = False
+        sys.exit(4 if isinstance(error, SliceUnavailable) else 3)
     sys.exit(0 if success else 3)
