@@ -849,7 +849,7 @@ class PackageBuildCache:
                     tree_ids = [fixed_bindings[group][0] for group in facts["native_tree_groups"]]
                     if tree_ids != sorted(set(tree_ids)):
                         continue
-                code.validate_bindings(component, owner)
+                code.validate_bindings(component, owner, layouts=layouts)
                 declarations = component.declarations
                 if code.workspaces.keys() & declarations.keys():
                     continue

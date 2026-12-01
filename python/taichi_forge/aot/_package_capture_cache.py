@@ -405,7 +405,7 @@ def matches_variant(variant, signature, resources, layouts):
 
 def matches(code, facts, contract, memo, component, owner, signature, resources, layouts, *, portable=False,
             allocation_updates=None, fixed_bindings=None, prior_syntax=None):
-    from ._component import _Capture, _extent_invariant_compact_member, _used_template_signature
+    from ._component import _Capture, _used_template_signature
 
     if (code.call_signature != _used_template_signature(signature, code.static_templates)
             or any(resources.get(slot) != name for slot, name in code.resource_templates.items())
@@ -430,8 +430,8 @@ def matches(code, facts, contract, memo, component, owner, signature, resources,
     for name, access in contract.get("dense_access", ()):
         field = component.read(owner, name)
         declaration = component.declarations[name]
-        compact = (layouts.allows_compact_access(declaration.group)
-                   and _extent_invariant_compact_member(field, declaration.validate(field)))
+        compact = layouts.allows_compact_access(declaration.group) and layouts.validate_dense_member(
+            declaration, field, need_compact=True)
         if compact != (access == "compact"):
             return False
     return True

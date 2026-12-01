@@ -34,6 +34,7 @@ class PackageCompilation(FunctionLibrary):
         self.candidate_indices = {}
         self.dense_projections = {}
         self.dense_placements = {}
+        self.dense_member_access = {} if portable else None
         self.dense_recipe_versions = {}
         self.exported = {}
         self.resource_effects = {}
@@ -256,6 +257,8 @@ class PackageCompilation(FunctionLibrary):
         self.candidate_indices.clear()
         self.dense_projections.clear()
         self.dense_placements.clear()
+        if self.dense_member_access is not None:
+            self.dense_member_access.clear()
         self.dense_recipe_versions.clear()
         # Also release incomplete definitions after a failed build. This never
         # clears user caches or touches submitted executable handles.

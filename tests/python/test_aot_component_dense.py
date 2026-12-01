@@ -404,6 +404,33 @@ def test_package_reuses_finalized_topology_and_rechecks_live_bindings(monkeypatc
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_portable_member_access_reuses_only_live_native_lanes(monkeypatch):
+    from taichi_forge.aot._component import _DenseLayoutValidation
+    from taichi_forge.aot._package_compilation import PackageCompilation
+
+    owner, environment = _DenseModel(7, 7), _environment()
+    calls = []
+    validate = DenseField.validate
+
+    def counted(declaration, field):
+        calls.append(field)
+        return validate(declaration, field)
+
+    monkeypatch.setattr(DenseField, "validate", counted)
+    with PackageCompilation(portable=True) as compilation:
+        for field in (owner.x, owner.alias_x, owner.y):
+            layouts = _DenseLayoutValidation(environment, owner, compilation=compilation)
+            layouts.dense("state")
+            assert layouts.validate_dense_member(environment.declarations["x"], field, need_compact=True)
+        assert len(calls) == 2 and calls[0] is owner.x and calls[1] is owner.y
+        owner.first.destroy()
+        with pytest.raises(RuntimeError, match="destroyed"):
+            layouts.validate_dense_member(environment.declarations["x"], owner.x, need_compact=False)
+        assert len(calls) == 3
+    assert not compilation.dense_member_access
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_dense_validation_projects_groups_once_per_operation(monkeypatch):
     from collections import Counter
     from taichi_forge.aot import _component, _component_graph

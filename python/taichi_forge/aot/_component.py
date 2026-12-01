@@ -1110,6 +1110,7 @@ class _DenseLayoutValidation:
         self.component, self.owner = component, owner
         self.projections = compilation.dense_projections if compilation is not None else None
         self.placements = compilation.dense_placements if compilation is not None else None
+        self.member_access = compilation.dense_member_access if compilation is not None else None
         self.recipe_versions = compilation.dense_recipe_versions if compilation is not None else {}
         self.groups = {}
         self.extents = {}
@@ -1151,6 +1152,31 @@ class _DenseLayoutValidation:
                 self.recipe_versions[recipe] = json.loads(recipe)["version"]
             self.compact_groups[group] = self.recipe_versions[recipe] == 1
         return self.compact_groups[group]
+
+    def validate_dense_member(self, declaration, field, *, need_compact):
+        # The numerical ABI depends on the ordered native lanes and the tensor
+        # shape. Owner paths, aliases and symbolic extents are checked separately.
+        key = None
+        if self.member_access is not None and type(field) in (ScalarField, MatrixField) and type(declaration) in (
+            DenseField, _ConditionalDenseField, _ModelTensorField, _ConditionalModelTensorField
+        ):
+            lanes = tuple(member.ptr for member in field._get_field_members())
+            placement = self.placements.get(lanes)
+            # Placement records exist only for members of one tree, and retire
+            # with that tree. A rebound Field or reordered wrapper has other lanes.
+            if placement is not None and placement[0].live:
+                axes = (field.n, field.m, field.ndim) if type(field) is MatrixField else ()
+                key = (placement[0], lanes, axes, type(declaration).validate)
+                cached = self.member_access.get(key)
+                if cached is not None:
+                    return cached
+        description = declaration.validate(field)
+        if key is None and not need_compact:
+            return None
+        compact = _extent_invariant_compact_member(field, description)
+        if key is not None:
+            self.member_access[key] = compact
+        return compact
 
     def validate_unchanged(self, current):
         for group, previous in self.groups.items():
@@ -2021,7 +2047,7 @@ class Component:
                     and layouts.matches_static(code)
                 ):
                     if code.matches(self, owner, layouts=layouts):
-                        code.validate_bindings(self, owner)
+                        code.validate_bindings(self, owner, layouts=layouts)
                         if (getattr(kernel, "_package_compilation", None) is not None
                                 and any(code.capture_source_paths.get(name) != self._source_scope_paths.get(name)
                                         for name in code.dynamic)):
@@ -3530,7 +3556,7 @@ class _ComponentCode:
             self._contract = json.dumps(self._contract)
         return json.loads(self._contract)
 
-    def validate_bindings(self, component, owner):
+    def validate_bindings(self, component, owner, *, layouts=None):
         component.constraint_facts(owner, self.used, entry=self.entry_definition[1])
         for name in self.static:
             component.declarations[name].validate(component.read(owner, name), name, self.kernel.func.__qualname__)
@@ -3539,7 +3565,9 @@ class _ComponentCode:
                 continue
             value = component.read(owner, name)
             declaration = component.declarations[name]
-            if isinstance(declaration, (Array, DenseField)):
+            if isinstance(declaration, DenseField) and layouts is not None and layouts.member_access is not None:
+                layouts.validate_dense_member(declaration, value, need_compact=False)
+            elif isinstance(declaration, (Array, DenseField)):
                 declaration.validate(value)
 
     def rebind_dense_slots(self, component, owner, *, layouts):
@@ -3645,7 +3673,7 @@ class _ComponentCode:
         }
         if not bound.matches(component, owner, layouts=layouts):
             return None
-        bound.validate_bindings(component, owner)
+        bound.validate_bindings(component, owner, layouts=layouts)
         contract.update(
             captures=[(name, used[name]) for name in self.dynamic],
             groups=bound.groups,
