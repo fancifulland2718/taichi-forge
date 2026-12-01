@@ -900,8 +900,11 @@ class Model:
         scope.out = scope.field(ti.f32, shape=scope.dim("n"))
         scope.velocity = scope.vector_field(3, ti.f32, shape=scope.dim("n"))
         self.force = None
+        self.snapshot = None
         if self.enabled:
             scope.force = scope.vector_field(3, ti.f32, shape=scope.dim("n"))
+            if self.history:
+                scope.snapshot = scope.field(ti.f32, shape=scope.dim("n"))
     @ti.kernel
     def step(self):
         for i in range(self.n):
@@ -921,6 +924,26 @@ class Model:
             if ti.static(self.enabled):
                 self.saved[i] = self.velocity[i][1]
     @ti.kernel
+    def restore(self, rollback: ti.i32):
+        if ti.static(self.enabled and self.history):
+            if rollback != 0:
+                for i in range(self.n):
+                    self.saved[i] = self.snapshot[i]
+                self.out[0] = self.snapshot[0]
+    @ti.kernel
+    def incomplete_guard(self):
+        for i in range(self.n):
+            if ti.static(self.enabled and self.history):
+                self.saved[i] = self.snapshot[i]
+            if ti.static(self.enabled):
+                self.out[i] = self.snapshot[i]
+    @ti.kernel
+    def carry(self, run: ti.i32):
+        if ti.static(self.history):
+            if run != 0:
+                for i in range(1, self.n):
+                    self.saved[i] = self.saved[i - 1]
+    @ti.kernel
     def finish(self):
         for i in range(self.n):
             value = 0.0
@@ -938,6 +961,8 @@ class Model:
     assert sum(entry["definition"].endswith("Model.save") for entry in manifest["entries"].values()) == 1
     # "enabled" cannot establish that "saved", allocated under "history", exists.
     assert sum(entry["definition"].endswith("Model.save_other") for entry in manifest["entries"].values()) > 1
+    assert sum(entry["definition"].endswith("Model.restore") for entry in manifest["entries"].values()) == 1
+    assert sum(entry["definition"].endswith("Model.carry") for entry in manifest["entries"].values()) > 1
     ti.reset()
     with Runtime("x64") as runtime, load_package(runtime, output) as code:
         off, on = code.host.Model(5, False, False), code.host.Model(4, True, True)
@@ -969,6 +994,26 @@ class Model:
         missing = code.host.Model(3, True, False)
         with pytest.raises(ValueError, match="configuration|presence|compatible definition"):
             missing.save_other()
+        with pytest.raises(ValueError, match="configuration|presence|compatible definition"):
+            missing.incomplete_guard()
+        for instance in (on, off, missing, code.host.Model(6, False, True)):
+            n = instance.n
+            both = instance.enabled and instance.history
+            values = np.arange(n, dtype=np.float32) + 2
+            if both:
+                instance.snapshot.from_numpy(values)
+            if instance.history:
+                instance.saved.from_numpy(np.zeros(n, dtype=np.float32))
+            instance.out.from_numpy(np.zeros(n, dtype=np.float32))
+            for rollback in (0, 1):
+                instance.restore(rollback)
+                expected = values if both and rollback else np.zeros(n)
+                if instance.history:
+                    np.testing.assert_array_equal(instance.saved.to_numpy(), expected)
+                assert instance.out.to_numpy()[0] == expected[0]
+        on.saved.from_numpy(np.arange(4, dtype=np.float32) + 7)
+        on.carry(1)
+        np.testing.assert_array_equal(on.saved.to_numpy(), np.full(4, 7))
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)

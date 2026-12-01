@@ -25,32 +25,59 @@ def _receiver_path(expression, receiver):
     return None
 
 
+def _independent_dense_copy_loop(loop, receiver):
+    # Lowering a guarded range can give it a separate parallel task. Each
+    # iteration must own its destination even if the original range was serial.
+    if not (isinstance(loop.target, ast.Name) and not loop.orelse and isinstance(loop.iter, ast.Call)
+            and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == 'range'):
+        return False
+    for statement in loop.body:
+        if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+            return False
+        for element in (statement.targets[0], statement.value):
+            if not (isinstance(element, ast.Subscript) and isinstance(element.value, ast.Attribute)
+                    and _receiver_path(element.value, receiver) == (element.value.attr,)
+                    and isinstance(element.slice, ast.Name) and element.slice.id == loop.target.id):
+                return False
+    return True
+
+
 def _local_guard_fields(node, receiver, parents, kind):
-    """Identify the owner's fields accessed by a directly guarded assignment."""
-    call = parents.get(id(node))
+    """Record each access with the positive owner flags protecting that branch."""
+    expression = parents.get(id(node))
+    if isinstance(expression, ast.BoolOp) and isinstance(expression.op, ast.And):
+        operands = expression.values
+    else:
+        expression, operands = node, (node,)
+    call = parents.get(id(expression))
     branch = parents.get(id(call))
-    if not (receiver and isinstance(node.value, ast.Name) and node.value.id == receiver
-            and isinstance(call, ast.Call) and kind(call.func) == 'static' and call.args == [node]
+    if not (receiver and all(isinstance(flag, ast.Attribute) and
+                             _receiver_path(flag, receiver) == (flag.attr,) for flag in operands)
+            and isinstance(call, ast.Call) and kind(call.func) == 'static' and call.args == [expression]
             and isinstance(branch, ast.If) and branch.test is call and not branch.orelse):
-        return {'*'}
+        return {('*', ())}
+    guards = tuple(sorted({flag.attr for flag in operands}))
     fields = set()
     for stmt in branch.body:
-        if not isinstance(stmt, (ast.AugAssign, ast.Assign)):
-            return {'*'}
-        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-        for target in targets:
-            if not (isinstance(target, ast.Name) or isinstance(target, ast.Subscript)
-                    and isinstance(target.value, ast.Attribute)
-                    and _receiver_path(target.value, receiver) == (target.value.attr,)):
-                return {'*'}
         for part in ast.walk(stmt):
-            if isinstance(part, (ast.Call, ast.Lambda, ast.comprehension)):
-                return {'*'}
+            if isinstance(part, ast.stmt) and not isinstance(part, (ast.Assign, ast.AugAssign, ast.For, ast.If)):
+                return {('*', ())}
+            if isinstance(part, ast.For) and not _independent_dense_copy_loop(part, receiver):
+                return {('*', ())}
+            if isinstance(part, ast.Call) and not isinstance(parents.get(id(part)), ast.For):
+                return {('*', ())}
+            if isinstance(part, (ast.Lambda, ast.comprehension)):
+                return {('*', ())}
+            if isinstance(getattr(part, 'ctx', None), ast.Store):
+                if not (isinstance(part, ast.Name) or isinstance(part, ast.Subscript)
+                        and isinstance(part.value, ast.Attribute)
+                        and _receiver_path(part.value, receiver) == (part.value.attr,)):
+                    return {('*', ())}
             if isinstance(part, ast.Attribute):
                 if not isinstance(part.value, ast.Name) or part.value.id != receiver:
-                    return {'*'}
-                fields.add(part.attr)
-    return fields or {'*'}
+                    return {('*', ())}
+                fields.add((part.attr, guards))
+    return fields or {('*', ())}
 
 
 class StaticPreparation:

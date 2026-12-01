@@ -430,23 +430,28 @@ def project_nested_query_records(environment, schema, uses, *, query_paths=None,
     local_guards = set()
     if local_fields and query_paths is not None and () not in query_paths[1]:
         members_by_guard = {}
-        always_present_fields = set()
+        member_guards = {}
         for key in required:
-            if len(paths[key]) == 1 and schema[key]['kind'] == 'dense_field' and not schema[key].get('conditions'):
-                always_present_fields.add(paths[key][-1])
-            for flag in schema[key].get('conditions', {}):
+            item = schema[key]
+            conditions = item.get('conditions', {})
+            if (len(paths[key]) == 1 and
+                    (item['kind'] == 'dense_field' or not conditions and item['kind'] in ('dimension', 'value', 'constant'))
+                    and all(expected is True and len(paths[flag]) == 1 for flag, expected in conditions.items())):
+                member_guards[paths[key][-1]] = {paths[flag][-1] for flag in conditions}
+            for flag in conditions:
                 members_by_guard.setdefault(flag, []).append(key)
-        local_guards = {
-            flag for flag, members in members_by_guard.items()
-            if len(paths[flag]) == 1 and not schema[flag].get('conditions')
-            and uses.get(paths[flag][-1]) == {'prepare_condition'}
-            # A guarded copy can read an always-present source alongside its
-            # optional destination. Keep unrelated conditional fields finite.
-            and (conditional_fields := uses.get('guard_fields:' + paths[flag][-1], {'*'}) - always_present_fields)
-            and conditional_fields <= {paths[key][-1] for key in members}
-            and all(len(paths[key]) == 1 and schema[key]['kind'] == 'dense_field'
-                    and schema[key].get('conditions') == {flag: True} for key in members)
-        }
+        for flag, members in members_by_guard.items():
+            name = paths[flag][-1]
+            accesses = uses.get('guard_fields:' + name, ())
+            # Check each access against its own branch. Combining conditions
+            # from different branches would make a missing member appear safe.
+            if (len(paths[flag]) == 1 and not schema[flag].get('conditions')
+                    and uses.get(name) == {'prepare_condition'}
+                    and all(len(paths[key]) == 1 and schema[key]['kind'] == 'dense_field'
+                            and paths[key][-1] in member_guards for key in members)
+                    and all(field in member_guards and member_guards[field].issubset(guards) for field, guards in accesses)
+                    and any(name in member_guards[field] for field, guards in accesses)):
+                local_guards.add(flag)
     candidates = {key for key, item in schema.items()
                   if key in required and item['kind'] == 'static'
                   and not guards_caller_storage(schema, key, uses)
