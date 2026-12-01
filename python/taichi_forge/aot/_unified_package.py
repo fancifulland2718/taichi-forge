@@ -159,7 +159,8 @@ def _worker(request):
     source_root = request["source_root"]
     selection = request.get("numerical_slice")
     if selection is not None:
-        from ._package_numerical_slice import NumericalSlice
+        from taichi_forge_build._numerical_slice import NumericalSlice
+
         selection = NumericalSlice(**selection)
     with _preflight_gc():
         inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
