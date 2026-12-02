@@ -19,7 +19,7 @@ gh workflow run publish_pypi.yml --ref "$BRANCH" \
   -f runtime_run_id="$RUNTIME_RUN_ID" -f publish=false -f reuse=false
 ```
 
-原生代码、绑定、工具链、构建输入或 runtime 包内容变化时需要新 runtime。纯前端 Python、所列测试或文档变化可复用；具体路径由 [ci_candidate.py](../../scripts/ci_candidate.py) 检查。CI 核对官方工作流、成功的 Linux 构建作业、产物记录和 Git 差异，从当前 checkout 构建 shim，再核对实际载入的原生提交。下载失败或来源不符会使作业失败。发布方的五组 Python/NumPy 约束共用[同一份矩阵](../../packaging/constraints/shim-matrix.json)。
+原生代码、绑定、工具链、构建输入或 runtime 包内容变化时需要新 runtime。纯前端 Python、所列测试或文档变化可复用；具体路径由 [ci_candidate.py](../../scripts/ci_candidate.py) 检查。CI 核对官方工作流、成功的 Linux 构建作业、产物记录和 Git 差异，从当前 checkout 构建 shim，再分别核对实际载入的 runtime、shim 提交。下载失败或来源不符会使作业失败。发布方的五组 Python/NumPy 约束共用[同一份矩阵](../../packaging/constraints/shim-matrix.json)。
 
 每次运行使用新 runner。冷编译使用已有 SHA256 校验的 LLVM 工具链；普通 PR 不上传或恢复跨运行的原生对象、JIT 或 AOT 缓存。缓存测试在作业内从空目录开始，再检查二次编译的结果与文件。分支保护可要求始终运行的 `contracts`；需要原生资格时另行核对 CPU 候选结果。
 

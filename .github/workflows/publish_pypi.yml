@@ -471,7 +471,19 @@ jobs:
           TI_WANTED_ARCHS: cpu
         run: |
           python -m pip install pytest==9.1.1 pytest-rerunfailures==16.1
-          python -I -c "import json, pathlib, taichi_forge as ti; expected = json.loads(pathlib.Path('runtime-wheel/build-info-linux.json').read_text())['commit']; assert ti._lib.core.get_commit_hash() == expected, expected"
+          python -I - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import taichi_forge as ti
+
+          manifest = ti._lib.core.get_runtime_contract_manifest()
+          expected = json.loads(Path("runtime-wheel/build-info-linux.json").read_text())["commit"]
+          actual = (manifest["source_id"], manifest["shim_source_id"])
+          print(f"Installed runtime {actual[0]}, shim {actual[1]}, ABI {manifest['native_abi_revision']}")
+          if actual != (expected, os.environ["GITHUB_SHA"]):
+              raise SystemExit("Installed runtime or shim differs from the selected sources")
+          PY
           python -m pytest -q -rs --junitxml=cpu-tests.xml tests/python/test_ast_template.py \
             tests/python/test_func_inline_template.py::test_repeated_inline_calls_refresh_closure_and_static_callbacks \
             tests/python/test_offline_cache.py::test_offline_cache_per_kernel \

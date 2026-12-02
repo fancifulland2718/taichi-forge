@@ -20,7 +20,8 @@ def verify_inputs(record, run, run_id, head):
         "git", "diff", "--no-renames", "--name-only", "-z", native, head,
     ]).split(b"\0")
     ci_only = {
-        b".github/workflows/testing.yml", b".github/workflows/publish_pypi.yml",
+        b".github/workflows/testing.yml", b".github/workflows/pull_request.yml",
+        b".github/workflows/publish_pypi.yml",
         b"scripts/ci_candidate.py", b"packaging/constraints/shim-matrix.json",
     }
     unsafe = [
