@@ -222,7 +222,8 @@ class Function;
 //       cached modules with the old empty proof must be regenerated.
 // 104 - Bind SPIR-V model workgroup size and shared allocations per pipeline.
 // 105 - Respect packed tensor alignment in cross-task storage and LLVM accesses.
-constexpr std::uint32_t kOfflineCacheSchemaVersion = 105;
+// 106 - Retain complete memory effects across kernel returns and assertions.
+constexpr std::uint32_t kOfflineCacheSchemaVersion = 106;
 
 // Fast sufficient check for identical serialized configuration inputs. A
 // reordered disabled-pass list may conservatively return false; hashing still

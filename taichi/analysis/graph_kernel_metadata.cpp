@@ -319,6 +319,22 @@ class MetadataVisitor final : public BasicStmtVisitor {
     block_fusion("control_flow");
   }
 
+  void visit(ReturnStmt *) override {
+    // Return values are invocation-local. Any external loads used to compute
+    // them are separate IR statements, visited normally. The host-visible
+    // return still prevents composition/reordering of this kernel.
+    block_fusion("callable_boundary");
+    note_side_effect("return");
+  }
+
+  void visit(AssertStmt *) override {
+    // Assertions observe scalar operands and publish a runtime diagnostic;
+    // they do not hide accesses to external arrays. Retain their ordering
+    // constraint without discarding the surrounding memory effects.
+    block_fusion("assert");
+    note_side_effect("assert");
+  }
+
   void visit(GetElementStmt *stmt) override {
     // Extracting a scalar/vector/struct argument reads the invocation's value
     // buffer, not an external resource. Do not generalize this to a struct
@@ -736,14 +752,23 @@ class MetadataVisitor final : public BasicStmtVisitor {
 
 GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
                                                   const Kernel *kernel) {
+  return analyze_graph_kernel_metadata(
+      kernel == nullptr ? nullptr : root,
+      kernel == nullptr ? AutodiffMode::kNone : kernel->autodiff_mode,
+      kernel != nullptr && !kernel->rets.empty());
+}
+
+GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
+                                                  AutodiffMode autodiff_mode,
+                                                  bool has_returns) {
   GraphKernelMetadata result;
   result.available = true;
   result.blocker.clear();
-  if (root == nullptr || kernel == nullptr || !root->is<Block>()) {
+  if (root == nullptr || !root->is<Block>()) {
     result.blocker = "invalid_ir";
     return result;
   }
-  if (kernel->autodiff_mode != AutodiffMode::kNone || !kernel->rets.empty()) {
+  if (autodiff_mode != AutodiffMode::kNone) {
     result.blocker = "callable_boundary";
     return result;
   }
@@ -783,6 +808,10 @@ GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
       result.blocker = "unknown_iteration_domain";
       loop = nullptr;
     }
+  }
+
+  if (has_returns) {
+    result.blocker = "callable_boundary";
   }
 
   MetadataVisitor visitor(loop, result.iteration_domain);

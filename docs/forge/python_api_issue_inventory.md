@@ -11,7 +11,7 @@ H-06 和 H-14 的机制问题继续由本分支处理，不再以交接说明作
 | 编号 | 优先级 | 现象与影响 | 依据／处置状态 |
 | --- | --- | --- | --- |
 | H-05 | 高 | reset 后的旧 field 从 Python 读取导致进程段错误；常见于交互环境重新初始化后仍持有旧对象 | 已修复：沿用 runtime generation，在 Field 及保存的 host accessor 解引用前拒绝。8 个独立进程回归覆盖 reset 前后初始化、四种 field、梯度、保存的元素及旧 kernel；没有改变原生所有权 |
-| H-06 | 中 | 只读 Fortran 输入的合法读取也因回写失败；C 连续只读输入仍可能被修改 | 部分修复并继续处理：现有 IR 摘要完整时，合法只读输入、归约、mmap 和同布局可写别名可执行；已知写入在启动前失败，其他 field／NumPy 数据保留。返回值、debug 断言及 real_func／AD 等不完整摘要路径尚未解决 |
+| H-06 | 中 | 只读 Fortran 输入的合法读取也因回写失败；C 连续只读输入仍可能被修改 | 部分修复并继续处理：完整摘要下的合法读取及共享回写已有 CPU 执行证据；返回值／断言的 native 摘要已修改，7 项局部原生测试通过，端到端仍待匹配构建验证。real_func／AD 等不完整摘要路径尚未解决 |
 | H-07 | 中 | `ti.types.struct` 构造器静默忽略未知关键字、重复绑定和多余位置参数 | 已修复：Python/DSL 入口报 `TaichiSyntaxError`。7 项回归通过；保留省略成员置零、嵌套类型、混合位置／关键字、关键字顺序及隐式转换 |
 | H-08 | 低 | `test_matrix_ndarray_non_constant_index` 用 `mat2<f32>` 注解接收 `np.int32` | 已调整为 `np.float32` 并通过；保留原有动态索引数值检查，另一段 `vector<i32>` 测试仍使用整数输入 |
 | H-09 | 中 | 单独销毁 SNodeTree 后，保留的向量／矩阵／结构体元素访问器报内部 `IndexError: _Map_base::at` | 已修复：host accessor 保留现有 field-layout lifetime 标记，进入原生方法前报告树已销毁。3 项回归确认 tree id 复用不会使旧元素重新有效，且新分配及其他树不受影响 |
@@ -165,7 +165,7 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
 已在 CPU 查询正式 `Program._kernel_resource_effects`：普通赋值 kernel 报
 `access="write"`，原子加报 `access="atomic"`；返回数组求和结果的只读 kernel 和
 调用 real_func 的返回值 kernel 均报 `opaque=true`、`blocker="callable_boundary"`，
-没有完整 effects。源码 `taichi/analysis/graph_kernel_metadata.cpp` 在 kernel 带返回值
+没有完整 effects。修复前 `taichi/analysis/graph_kernel_metadata.cpp` 在 kernel 带返回值
 或处于 AD 模式时提前返回，这是 Graph 分析的现有用途边界。
 
 当前绑定复用这套正式摘要：每次读取实参的 `writeable`，每次调用至多查询一次摘要。
@@ -195,16 +195,30 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
 `readonly-effects-cpu.log`；绑定前后探针为 `probe_readonly_numpy_binding.py` 和
 `readonly-numpy-binding-{before,after}.log`。
 
-**仍未解决的实际调用：**带返回值的 Fortran 只读求和仍在回写处失败；带返回值的 C
+**发行 runtime 中仍失败的实际调用：**带返回值的 Fortran 只读求和仍在回写处失败；带返回值的 C
 连续写入 kernel 仍可能修改只读数组。`debug=True` 插入的断言也会让摘要变成 opaque，
 使独立只读 Fortran 输入的普通复制仍失败。对应探针／日志为
 `probe_readonly_numpy_remaining.py`、`readonly-numpy-remaining.log`、
 `readonly-numpy-binding-debug.log`。本次没有把未知调用改成一律拒绝，也没有宣称完整只读保护。
 
-后续在本分支处理 native 摘要：保留返回值／断言等 Graph 组合限制，同时继续收集能够确定
-的内存读写；real_func 需要沿现有参数来源传播机制汇总效果，不能只去掉 opaque 标记。
-H-14 的真实步长绑定仍是另一处必要修复。现有发行 runtime 无法验证新的 native 分析，
-需要局部构建或配套产物验证，不通过改 Python flags 来掩盖这个边界。
+本分支已修改正式 native 分析：返回值不再让整个分析提前退出；ReturnStmt 和 AssertStmt
+保留各自的副作用及同步／组合限制，继续访问其操作数和周围语句的读写效果。
+`opaque=false` 表示资源效果完整，`elementwise`、同步及副作用仍独立限制 Graph 组合。
+没有把未知调用一律当作纯读取。离线缓存 schema 105→106，使旧摘要随现有缓存机制失效。
+
+`tests/cpp/analysis/graph_kernel_metadata_test.cpp` 已用当前源码和仓库锁定的依赖局部编译执行：
+首组修复前 **4 失败、2 通过**，修复后 **6 通过**；增加循环内分支断言及普通逐元素对照后
+最终 **7 通过**。原生测试确认返回读、写、原子操作不会丢失，断言保留内存效果并阻止组合，
+未知效果和 AD 保持保守；未链接发行 runtime 或替换其内部符号。
+
+公共回归 `tests/python/test_readonly_numpy_kernel_boundaries.py` 包含返回求和／独立输出、
+debug 断言读取，以及返回写入失败后原 field／数组保留并用可写实参继续执行。
+旧发行 runtime 的 **4 项全部失败**，日志 `readonly-boundaries-released-native.log`；
+不能将局部 IR 测试当作这些公共调用已经通过。端到端验收仍留在本分支，需匹配原生产物。
+局部构建脚本和前后日志见[验证记录](python_array_validation.md)。
+
+real_func 仍需要沿现有参数来源传播机制汇总效果，不能只去掉 opaque 标记。
+H-14 的真实步长绑定仍是另一处必要修复；本轮没有改变外部存储的所有权或访问 epoch。
 
 ## H-11：已有源码修复的原生发布验收
 

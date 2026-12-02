@@ -219,3 +219,41 @@ GPU、当前完整原生构建以及长期模拟尚未实测。本分支的改�
 用户要求继续扩大检查后，新一轮问题与逐项修复记录移至
 [公开接口问题清单](python_api_issue_inventory.md)，包括 field 过期访问崩溃、
 结构体参数诊断和只读 NumPy 输入的分析边界。前面的阶段计数保留为历史证据。
+
+## 返回值／断言的原生效果分析：局部构建证据
+
+接续 `8b6d4fe`。`graph_kernel_metadata.cpp` 不再因为存在返回值就跳过读写分析，
+并为 ReturnStmt／AssertStmt 保留独立的副作用和组合限制。缓存 schema 增至 106，
+避免旧缓存继续提供不完整摘要。公开数组绑定沿用前一提交的正式 metadata 接口。
+
+Cloud 有 GCC 14.2，可在不启用 LLVM 的情况下编译 IR／分析组件。只取得仓库锁定的
+spdlog、googletest、Eigen 子模块，使用实际 IR、类型、遍历器及效果分析源码链接了一个
+独立 GTest 可执行文件；没有链接发行 runtime、伪造分析结果或替换其内部符号，
+也没有编译完整原生系统。局部构建过程中缺少头文件和依赖符号的日志一并保留。
+
+| 检查 | 结果 | 日志（`/workspace/scratch/`） |
+| --- | --- | --- |
+| 原生分析首组，语义修改前 | 4 失败、2 通过 | `native-effects-before.log` |
+| 同组，语义修改后 | 6 通过 | `native-effects-after.log` |
+| 加入循环内分支断言及正常逐元素对照 | 7 通过 | `native-effects-final.log` |
+| 新公共回归，仍使用发行 build 2 的旧 native 分析 | 4 失败 | `readonly-boundaries-released-native.log` |
+
+前三项测试有重叠，不累加。原生回归文件为
+`tests/cpp/analysis/graph_kernel_metadata_test.cpp`，由既有 CMake glob 纳入
+`taichi_cpp_tests`；配套构建后运行 `taichi_cpp_tests --gtest_filter=GraphKernelMetadata.*`。
+Cloud 局部构建脚本是 `/workspace/scratch/native-effects/build.py`，产物为同目录的
+`graph_metadata_tests`；证据包保留脚本、生成头文件、编译命令配置及依赖提交。
+若复用脚本验证其他源码版本，应先移除其构建目录中的 `.o` 文件，避免该临时脚本的
+仅源文件时间戳缓存漏掉头文件改动。
+
+公共复现入口：
+
+```bash
+PYTHONPATH=python TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
+  python -m pytest tests/python/test_readonly_numpy_kernel_boundaries.py -q --tb=short
+```
+
+返回读取、带断言读取应正确产生输出且能重复调用；非法写入应保留原 field 和数组，
+再换入可写实参继续执行。发行 runtime 上的失败证明问题仍能复现，不能算修复后验证。
+当前源码的公共端到端验收尚未完成；不添加 xfail 或替换 metadata 来掩盖这个差距。
+real_func／AD 以及不同布局共享存储继续留在本分支维护，目标保持运行。
