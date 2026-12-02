@@ -62,6 +62,11 @@ entries remain available; `field_dim` remains deprecated and rejected.
 NumPy C-contiguous direct binding, Fortran-contiguous copy-back and rejection of
 unsupported strided kernel arguments keep their existing behavior.
 
+Invalid `ti.init(default_fp=..., default_ip=...)` choices now raise `ValueError`
+listing the allowed types, including under `python -O`. The accepted sets remain
+`ti.f16/f32/f64` and `ti.i32/i64`; backend dtype capabilities are unchanged.
+Correct the arguments and call `ti.init()` again after a configuration error.
+
 For scalar kernel parameters annotated with `float` or `int`, invalid values now
 raise `TaichiRuntimeTypeError` with the currently expected dtype instead of an
 internal `AttributeError` while formatting the error. Valid scalar conversions

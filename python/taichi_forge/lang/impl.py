@@ -906,12 +906,14 @@ class PyTaichi:
         return self.src_info_stack[-1]
 
     def set_default_fp(self, fp):
-        assert fp in [f16, f32, f64]
+        if fp not in (f16, f32, f64):
+            raise ValueError(f"default_fp must be ti.f16, ti.f32 or ti.f64, got {fp}")
         self.default_fp = fp
         default_cfg().default_fp = self.default_fp
 
     def set_default_ip(self, ip):
-        assert ip in [i32, i64]
+        if ip not in (i32, i64):
+            raise ValueError(f"default_ip must be ti.i32 or ti.i64, got {ip}")
         self.default_ip = ip
         self.default_up = u32 if ip == i32 else u64
         default_cfg().default_ip = self.default_ip

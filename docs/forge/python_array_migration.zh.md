@@ -98,6 +98,9 @@ Forge 使用 `import taichi_forge as ti` 和独立版本号。StructNdarray、st
 `1.7.4` 当成 Forge 的版本要求。当前源码有意默认 `compile_tier="fast"`，
 其编译选项与上游并不相同，见[编译权衡](compilation_tradeoffs.zh.md)。
 本任务保留这些选择，初始化选项、环境变量及显式覆盖已通过现有 CPU 回归。
+无效的 `default_fp/default_ip` 现在报告包含允许类型的 `ValueError`，并且在
+`python -O` 下也执行校验。允许集合仍为 `ti.f16/f32/f64` 和 `ti.i32/i64`；
+这不扩展各设备的实际 dtype 支持。处理初始化配置错误时应修正参数再重新 `ti.init()`。
 
 这些改动限于 Python 参数校验及数据访问前的有效性检查，不改变默认编译配置、JIT/AOT 机制或原生存储。
 CPU 验证、上游／示例依据，以及开发源码与发行 runtime 的配套限制，见

@@ -21,12 +21,22 @@ StructNdarray 和成员 view；`deepcopy` 也在新分配前检查源数组。8 
 
 FG-PYAPI-03：field 在 reset 后的旧对象访问增加 runtime generation 检查，
 保存的元素访问器同时复用现有 tree lifetime 标记。修复已复现的进程段错误及树销毁后的
-内部 map 错误；SNode 包装器独立保存后也检查 reset 代际。13 项子进程回归覆盖四种 field、
-梯度、保存的元素、SNode 及 tree id 复用。
+内部 map 错误；SNode 包装器独立保存后也检查 reset 代际和树失效，
+包含 finalize 前取得的节点；旧 FieldsBuilder 在 reset 后拒绝操作。
+16 项子进程回归覆盖四种 field、梯度、保存的元素、SNode、builder 及 tree id 复用。
 
 FG-PYAPI-04：结构体构造拒绝未知关键字、重复绑定和多余位置参数，保留省略成员置零、
 嵌套类型及隐式转换。7 项 Python/DSL 回归通过。迁移影响、剩余只读数组问题和扩大验证，
 见[问题清单](python_api_issue_inventory.md)。以上两项均为待发布源码修复。
+
+FG-PYAPI-05：同地址、shape、dtype 的 Fortran 连续 NumPy 参数共用调用期转换缓冲区，
+避免重复参数或完整 view 的回写覆盖。7 项 CPU 回归涵盖重复调用、独立分配、
+标量／向量注解和 ArgPack。不同布局的重叠视图仍有限制，见问题清单 H-14。
+
+FG-PYAPI-06：`float/int` 标量注解的类型错误解析当前 dtype，避免内部 AttributeError；
+初始化默认 dtype 使用明确的 ValueError 校验，在 `python -O` 下同样生效。
+4 项参数诊断和 2 项初始化回归通过；允许类型、有效参数转换和默认编译配置不变。
+FG-PYAPI-05/06 均为待发布源码修复。
 
 | 编号 | 受影响版本 | 症状与修复 | 修复发布版本 |
 | --- | --- | --- | --- |

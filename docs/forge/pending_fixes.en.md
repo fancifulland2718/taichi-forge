@@ -27,14 +27,28 @@ native resource ownership. See the same migration and validation pages.
 FG-PYAPI-03: Field access after reset checks the runtime generation; retained
 element accessors also reuse the existing tree lifetime token. This prevents the
 observed process crash and internal map error after tree destruction. Retained
-SNode wrappers also check the runtime generation. Thirteen subprocess regressions
-cover four field kinds, gradients, saved elements, SNodes and tree-id reuse.
+SNode wrappers check both the runtime generation and tree retirement, including
+nodes saved before finalization. Old FieldsBuilders reject use after reset.
+Sixteen subprocess regressions cover four field kinds, gradients, saved elements,
+SNodes, builders and tree-id reuse.
 
 FG-PYAPI-04: struct constructors reject unknown keywords, duplicate bindings and
 excess positional arguments, preserving zero defaults, nesting and implicit casts.
 Seven Python/DSL regressions pass. Both are source fixes awaiting release. See the
 [issue inventory (Chinese)](python_api_issue_inventory.md) for migration impact,
 expanded evidence and the unresolved read-only input issue.
+
+FG-PYAPI-05: Fortran-contiguous NumPy arguments with the same address, shape and
+dtype share one per-call conversion buffer, preventing repeated arguments or full
+views from overwriting each other's changes during copy-back. Seven CPU tests cover
+repeated calls, independent allocations, scalar/vector annotations and ArgPacks.
+Differently laid-out overlapping views remain limited; see H-14 in the inventory.
+
+FG-PYAPI-06: type errors for scalar `float/int` annotations resolve the active dtype
+instead of raising an internal AttributeError. Invalid initialization dtypes raise
+an explicit ValueError, also under `python -O`. Four argument-diagnostic and two
+initialization regressions pass. Accepted types, valid scalar conversions and default
+compiler settings are unchanged. FG-PYAPI-05/06 are source fixes awaiting release.
 
 | ID | Affected version | Symptom and fix | Fixed in release |
 | --- | --- | --- | --- |

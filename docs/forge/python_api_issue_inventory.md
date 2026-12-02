@@ -17,6 +17,7 @@
 | H-13 | 中 | reset 后旧的未完成 FieldsBuilder 调用 `finalize()` 泄漏内部 `KeyError`，且错误修改 finalized 状态 | 已修复：在状态修改和读取新 runtime 配置前检查 builder 所属代际；覆盖 reset 后直接调用、重新 init 后调用及新 builder 正常工作 |
 | H-14 | 中 | 同一个 Fortran 连续 NumPy 数组作为两个 kernel 参数，转换副本相互独立，回写丢失修改 | 已修复同地址、shape、dtype 的重复绑定及完整 view：每次调用共用转换缓冲区并回写一次。上游也存在该问题。不同布局的重叠视图保留为明确限制，见下节 |
 | H-15 | 中 | `float`／`int` 标量注解遇到错误类型时报告内部 `AttributeError: ... to_string` | 已修复：常规与通用参数绑定的错误路径解析当前 dtype 别名，报告 `TaichiRuntimeTypeError`。覆盖首次调用、成功后调用、32/64 位默认 dtype 和错误后恢复；上游也存在该问题 |
+| H-16 | 中 | `default_fp/default_ip` 仅由 `assert` 校验，`python -O` 会接受错误类型 | 已修复：使用明确的 ValueError，保持原有允许类型集合。普通／优化 Python 均拒绝无效配置，并验证配置错误后的新 runtime 可用。Forge 与上游原先均接受错误组合 |
 
 ## 最小复现
 
@@ -117,6 +118,25 @@ H-12：`fb.pointer(ti.i, 4).dense(ti.i, 8).place(x)` 后保存 pointer 节点，
   real_func field 绑定共 **80 项通过**，日志 `scalar-alias-and-callable-after.log`。
   可切换包名的 `probe_scalar_alias_errors.py` 覆盖 16 种调用情况，记录在
   `scalar-alias-errors-{forge-before,forge-after,upstream}.log`。
+- H-16 两项普通／优化 Python 子进程回归修复前均失败；修复后与初始化选项、
+  标量注解错误共 **55 项通过**，日志 `init-dtype-validation-after.log`。
+  配置层保留 f16/f32/f64 及 i32/i64 原有集合；没有据此声称所有设备可执行 f16。
+- 生命周期标记共享的相邻使用方：正常 field、结构体、offset 和矩阵批量传输
+  **215 通过、2 跳过**，日志 `field-transfer-lifetime-final.log`。
+- H-14 另以显式 `TI_COMPILE_TIER=full` 运行同一引用传递探针，C/F 连续重复参数及
+  完整 view 均得到 7；只读 Fortran 输入仍报既有回写错误。
+  日志 `external-array-aliases-full-after.log`；这不是性能测量。
+
+上述测试集有重叠，数量不累加为唯一用例总数。
+
+初始化和装饰器的组合探针 `probe_init_function_recovery.py` 检查未知 init 参数、
+错误 dtype、非法环境变量后的恢复，以及 pyfunc Python/DSL 调用、real_func 默认参数、
+关键字绑定、重复绑定错误后继续使用。Forge 全部通过，日志
+`init-function-recovery-forge-after.log`。上游分进程检查每种配置错误时也通过
+（`init-function-recovery-upstream-isolated.log`）；在同一进程跨 reset 复用 real_func
+会崩溃，已用不含错误配置的 `probe_real_func_reset_reference.py` 单独确认。
+Forge 对应复现通过，现有 `test_function.py::test_real_func_cache_invalidated_after_reset`
+已覆盖其缓存失效修复；本轮没有把它重复记为新的 Forge 问题。
 
 回归入口（生命周期测试在子进程中执行，避免原生崩溃终止整个测试 worker）：
 
@@ -126,6 +146,7 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
   tests/python/test_snode_tree_lifetime.py \
   tests/python/test_external_array_aliases.py \
   tests/python/test_scalar_annotation_errors.py \
+  tests/python/test_init_dtype_validation.py \
   tests/python/test_struct_constructor_arguments.py \
   tests/python/test_matrix.py::test_matrix_ndarray_non_constant_index -q
 ```
@@ -190,10 +211,20 @@ update(values, values.view())  # 修复前 values[0, 0] == 2；修复后为 7。
 建议目前在调用前选定一份共享的 C 连续数组，并在 kernel 内通过显式索引表达视图；
 不要分别转换每个别名并期待转换后的副本仍共享。不能把本次修复解释为支持任意重叠视图。
 
-## 下一步检查
+## 本轮处置与后续建议
 
-继续检查初始化参数校验及错误恢复路径，并复核本轮问题的处置边界。
-H-06 和 H-11 保留明确交接；持续目标保持运行。
+本轮扩大检查覆盖 field／复合类型、外部数组、函数和装饰器参数、初始化与生命周期。
+H-05、H-07、H-09、H-10、H-12、H-13、H-15、H-16 的局部修复完成并有回归；
+H-08 完成旧测试调整。H-14 修复重复布局绑定，保留不同布局重叠视图的复现和建议。
+H-06 和 H-11 分别交接编译分析／外部数组绑定、原生发布验证；没有以拒绝全部只读输入、
+重写 JIT/AOT 或改变默认配置来绕过这些边界。
+
+建议先由原生发布验收确认 H-11 和下述配套方法，再由绑定／编译分析维护者评估 H-06，
+以及是否值得为不同布局的重叠视图引入正式步长支持。本分支只保留可审阅的本地提交，
+没有合并主分支或推进 PR；这份清单不是全部公开 API 已兼容的声明。
+
+本次追加证据保存为 `python-api-maintenance-checkpoint-validation.tar.gz`，
+包含原始探针、前后／上游日志、提交差异和 SHA-256 manifest；此前证据包继续保留。
 
 前一阶段的两项 `Program.fill_uint64` 配套验证仍保持原结论，见
 [验证记录](python_array_validation.md)。本清单不将其重复算作新发现。
