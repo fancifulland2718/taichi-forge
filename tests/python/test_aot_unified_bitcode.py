@@ -795,8 +795,8 @@ def test_frozen_host_query_dependencies():
     edited = f"{allocate.__module__}.{allocate.__qualname__}"
     work = []
 
-    def run(key, previous, *, reads_helper=False):
-        queries = HostDeclarationQueries(key, edited, sources, previous)
+    def run(baseline, current, previous, *, helper=edited, reads_helper=False, field="force"):
+        queries = HostDeclarationQueries((baseline, current), helper, sources, previous)
         receivers, guards = {allocate: set()}, {}
 
         def observe(sources, imported, *, preparation_receivers, preparation_guards, resource_inventory, consulted):
@@ -804,7 +804,7 @@ def test_frozen_host_query_dependencies():
             if resource_inventory:
                 if reads_helper:
                     consulted.add(allocate)
-                return {("model.Body", ("force",))}, []
+                return {("model.Body", (field,))}, []
             preparation_receivers[allocate].add(("body", "model.Body"))
             preparation_guards[allocate, "model.Body"] = {"enabled"}
             return {}, []
@@ -813,18 +813,19 @@ def test_frozen_host_query_dependencies():
         assert receivers == {allocate: {("body", "model.Body")}}
         assert guards == {(allocate, "model.Body"): {"enabled"}}
         fields, failures = queries.discover(observe, sources, {}, None, None, ("model.Body", "record"))
-        assert fields == {("model.Body", ("force",))} and not failures
+        assert fields == {("model.Body", (field,))} and not failures
         return json.loads(json.dumps(queries.record))
 
-    record = run("first inputs", None)
+    record = run("base", "first", None, reads_helper=True)
     assert len(work) == 2
-    assert run("first inputs", record) == record and len(work) == 2
-    changed = run("changed host", record, reads_helper=True)
-    assert len(work) == 4
-    run("changed host", changed, reads_helper=True)
-    assert len(work) == 5 and work[-1] == ("model.Body", "record")
+    other = run("first", "second", record, helper="model.rotation")
+    assert other["queries"] == record["queries"] and len(work) == 2
+    changed = run("second", "third", other, reads_helper=True, field="torque")
+    assert len(work) == 3 and work[-1] == ("model.Body", "record")
+    run("unrelated baseline", "fourth", changed)
+    assert len(work) == 5
     sources.append(("other",))
-    run("changed host", changed)
+    run("third", "fourth", changed)
     assert len(work) == 7
 
 

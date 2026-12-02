@@ -9699,14 +9699,13 @@ def first_value(q):
     package = _source_package(tmp_path, monkeypatch, source)
     inputs = _package_source_inputs(package, ti.cpu, None)
     helper = package.model.first_value
-    queries = HostDeclarationQueries("test", f"{helper.__module__}.{helper.__qualname__}", inputs[0], None)
+    identity = f"{helper.__module__}.{helper.__qualname__}"
+    queries = HostDeclarationQueries(("baseline", "edited"), identity, inputs[0], None)
     _preflight_package(package, inputs=inputs, portable=True, host_queries=queries)
     record, = queries.record["queries"]
-    if independent:
-        assert record[0][0] == "inventory"
-        assert (package.Model.__module__ + ".Model", ("values",)) in record[1]
-    else:
-        assert record is None
+    assert record[0][0] == "inventory"
+    assert (package.Model.__module__ + ".Model", ("values",)) in record[1]
+    assert (identity not in record[-1]) == independent
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)

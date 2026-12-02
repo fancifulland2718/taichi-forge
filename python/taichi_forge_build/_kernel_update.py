@@ -217,8 +217,8 @@ def rebuild(work, request, recovery):
                     sealed = candidate
                     recovery.push(_retry_with_callers)
                     actions = sealed.actions
-                    if request.get("helper_query_key"):
-                        selection["host_query_key"] = request["helper_query_key"]
+                    if request.get("host_query_builds"):
+                        selection["host_query_builds"] = request["host_query_builds"]
                         selection["edited_helper"] = helpers[0]
                     # Keep the original declaration roots. An uncompiled importer can
                     # supply a concrete receiver for a remaining numerical action.

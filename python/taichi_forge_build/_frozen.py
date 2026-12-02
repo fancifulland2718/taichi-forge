@@ -288,18 +288,12 @@ class FrozenBuildCache:
                 return None
             if not self.is_recorded_output(previous):
                 return None
-            query_key = None
+            builds = None
             if len(changed) == 1 and len(edits["func"]) == 1 and not edits["kernel"]:
-                # Same recipe, declarations and sibling device bodies across edits to
-                # this one helper. The worker also checks its typed leaf and query scope.
-                relative, = changed
-                helper, = (key for key in after[1] if after[1][key] != before[1][key])
-                siblings = {key: row for key, row in after[1].items() if key != helper}
-                outline = hashlib.sha256(_encoded([after[0], helper, siblings])).hexdigest()
-                query_key = self._key({
-                    **self.snapshot_files, root: (resolved, {**rows, relative: outline})
-                })
-            return sorted(edits["kernel"]), sorted(edits["func"]), host, query_key
+                # The restored snapshot above proves that only this body changed
+                # since the published build. Anchor its successor to that receipt.
+                builds = self.last["key"], self.key
+            return sorted(edits["kernel"]), sorted(edits["func"]), host, builds
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
@@ -402,7 +396,7 @@ class FrozenBuildCache:
                 return False
             if not structural:
                 return False
-        kernels, helpers, host, query_key = edits or ([], [], {}, None)
+        kernels, helpers, host, builds = edits or ([], [], {}, None)
         log = build_log("recipe")
         if log:
             if structural:
@@ -429,7 +423,7 @@ class FrozenBuildCache:
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
                            records=self.last["producer_records"], structural=structural, body_only=not host,
-                           helper_query_key=query_key,
+                           host_query_builds=builds,
                            record_files=[str(p) for p in self._producer_inputs()])
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.

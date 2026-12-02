@@ -17,11 +17,14 @@ class SliceUnavailable(ValueError):
 class HostDeclarationQueries:
     """Results of successful Host queries on the same ordered declaration scope."""
 
-    def __init__(self, key, helper, sources, previous):
+    def __init__(self, builds, helper, sources, previous):
         self.helper = helper
-        scope = [key, [row[0] for row in sources]]
-        self.record = {"scope": scope, "queries": []}
-        self.previous = previous["queries"] if previous and previous.get("scope") == scope else ()
+        baseline, current = builds
+        scope = [row[0] for row in sources]
+        self.record = {"build": current, "scope": scope, "queries": []}
+        self.previous = ()
+        if previous and previous.get("build") == baseline and previous["scope"] == scope:
+            self.previous = previous["queries"]
 
     def discover(self, analyze, sources, imported, receivers, guards, inventory):
         # Input resolution can restart after a schema changes. Replay its queries
@@ -36,7 +39,7 @@ class HostDeclarationQueries:
         unique = receivers is None or len(names) == len(receivers)
         if unique and len(queries) < len(self.previous):
             previous = self.previous[len(queries)]
-            if previous is not None and previous[0] == key:
+            if previous is not None and previous[0] == key and self.helper not in previous[-1]:
                 queries.append(previous)
                 if inventory is not None:
                     return {(owner, tuple(path)) for owner, path in previous[1]}, []
@@ -51,22 +54,22 @@ class HostDeclarationQueries:
                          resource_inventory=inventory, consulted=consulted)
         # A recording graph may inspect numerical bodies while deriving its
         # resource inventory. A typed caller alone cannot prove that query reusable.
-        if not unique or result[1] or any(
-                inspect.isfunction(fn) and f"{fn.__module__}.{fn.__qualname__}" == self.helper for fn in consulted):
+        dependencies = sorted({f"{fn.__module__}.{fn.__qualname__}" for fn in consulted if inspect.isfunction(fn)})
+        if not unique or result[1]:
             queries.append(None)
         elif inventory is not None:
-            queries.append([key, sorted(result[0])])
+            queries.append([key, sorted(result[0]), dependencies])
         else:
             queries.append([key, [sorted(receivers[functions[n]]) for n in names],
                             sorted(([fn.__module__, fn.__qualname__], owner, sorted(values))
-                                   for (fn, owner), values in (guards or {}).items())])
+                                   for (fn, owner), values in (guards or {}).items()), dependencies])
         return result
 
 
 class NumericalSlice:
     def __init__(self, baseline, modules, definitions, template_calls=None, retained_functions=None,
                  receiver_families=(), external_calls=False, package_roots=(), source_root=None,
-                 host_query_key=None, edited_helper=None):
+                 host_query_builds=None, edited_helper=None):
         self.host = Path(baseline) / "host"
         self.modules = frozenset(modules)
         self.definitions = None if definitions is None else frozenset(definitions)
@@ -76,7 +79,7 @@ class NumericalSlice:
         self.external_calls = external_calls
         self.package_roots = package_roots
         self.source_root = source_root
-        self.host_query_key = host_query_key
+        self.host_query_builds = host_query_builds
         self.edited_helper = edited_helper
 
     def family_roots(self, imported):

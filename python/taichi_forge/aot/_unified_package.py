@@ -190,10 +190,10 @@ def _worker(request):
                 mode = "cold"
             log.stage(f"{mode}: resolve declarations")
         host_queries = None
-        if selection is not None and selection.host_query_key and cache is not None:
+        if selection is not None and selection.host_query_builds and cache is not None:
             from taichi_forge_build._numerical_slice import HostDeclarationQueries
 
-            host_queries = HostDeclarationQueries(selection.host_query_key, selection.edited_helper, files,
+            host_queries = HostDeclarationQueries(selection.host_query_builds, selection.edited_helper, files,
                                                   (previous or {}).get("host_queries"))
         declarations = _preflight_package(
             roots, inputs=inputs, build_cache=cache, portable=True, preflight_cache=cache_dir,
