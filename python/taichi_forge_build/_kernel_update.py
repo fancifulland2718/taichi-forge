@@ -70,16 +70,27 @@ def _independent(view, deps, kernels):
 
 def _check_other_bindings(view, symbols, handled_tables):
     # A graph, storage tree or extension may bind the old symbol too.
-    needles = [s.encode() for s in symbols]
+    by_prefix = {}
+    for symbol in symbols:
+        name = symbol.encode()
+        prefix, separator, _ = name.partition(b"_")
+        by_prefix.setdefault(prefix + separator, []).append(name)
+    if not by_prefix:
+        return
+
+    def contains_reference(raw):
+        # Most members mention none of the affected symbol families. Rule
+        # them out once even when hundreds of callers changed together.
+        return any(prefix in raw and any(name in raw for name in names)
+                   for prefix, names in by_prefix.items())
+
     for key, value in view.manifest.items():
-        if key not in handled_tables:
-            raw = encoded(value)
-            if any(s in raw for s in needles):
-                raise ValueError("Unsupported symbol reference in " + key)
+        if key not in handled_tables and contains_reference(encoded(value)):
+            raise ValueError("Unsupported symbol reference in " + key)
     for name in view.index["members"]:
         if (not name.startswith(("component_", "signatures/"))
                 and name not in ("__content__", "unified_abi.json", "value_parameters.json", "unified_absent_inputs.json")
-                and any(s in view.read(name) for s in needles)):
+                and contains_reference(view.read(name))):
             raise ValueError("Unsupported native symbol reference in " + name)
 
 
