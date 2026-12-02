@@ -135,7 +135,21 @@ see [compilation tradeoffs](compilation_tradeoffs.en.md). This task preserves th
 choices. Existing CPU tests cover initialization options, environment settings and
 explicit overrides.
 
-These changes are confined to Python argument validation and host-access guards. They do not change
+Reinitialization prepares Python configuration before replacing the runtime.
+Configuration parsing, dtype, logging or backend-selection failures leave existing
+fields, ndarrays and compiled calls usable. Successful reinitialization still resets
+the session; native Program/device creation failures are not covered by this guarantee.
+
+Field factories now prepare the full layout and built-in member types before
+registration or tree mutation. Invalid offset/order, shape, member dtype or AD
+type selections no longer leave abandoned declarations that block existing kernels.
+Scalar/matrix factories register members after successful construction; matrix
+compute-type rules still come from the native expression constructor. Existing data
+and pending declarations survive, and valid explicit placement, quantized storage
+and AD remain supported. This does not provide rollback for arbitrary manual SNode
+changes or native allocation failures.
+
+These changes repair configuration and field-registration failure boundaries without changing
 compilation defaults, JIT/AOT mechanisms or native storage. CPU evidence,
 upstream/example references, and the source/released-runtime pairing limitation
 are recorded in the [validation note](python_array_validation.md).

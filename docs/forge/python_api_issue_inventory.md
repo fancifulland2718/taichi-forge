@@ -23,6 +23,7 @@ H-06 和 H-14 的机制问题继续由本分支处理，不再以交接说明作
 | H-15 | 中 | `float`／`int` 标量注解遇到错误类型时报告内部 `AttributeError: ... to_string` | 已修复：常规与通用参数绑定的错误路径解析当前 dtype 别名，报告 `TaichiRuntimeTypeError`。覆盖首次调用、成功后调用、32/64 位默认 dtype 和错误后恢复；上游也存在该问题 |
 | H-16 | 中 | `default_fp/default_ip` 仅由 `assert` 校验，`python -O` 会接受错误类型 | 已修复：使用明确的 ValueError，保持原有允许类型集合。普通／优化 Python 均拒绝无效配置，并验证配置错误后的新 runtime 可用。Forge 与上游原先均接受错误组合 |
 | H-17 | 高 | 再次 `ti.init()` 时，配置错误先销毁旧 runtime，导致原数据、kernel、Tape/Graph 一同失效 | 已修复 Python 配置准备阶段：独立构建新配置，校验完成后才 reset 并提交。错误配置后原对象、数据、编译调用和新分配继续可用；成功 reinit 仍保留 reset 语义，原生设备创建失败的回滚尚未解决 |
+| H-18 | 高 | field 工厂构造失败后留下无法取得句柄的未放置成员或不完整 SNode，导致原有 kernel 也无法运行 | 已修复已确认的布局／成员声明路径：完整准备布局和内置复合类型，标量／矩阵成员构造成功后才登记。旧数据、pending 字段、正常调用、新分配及 AD 均有继续执行验证；直接手工 SNode 修改不在这项修复内 |
 
 ## 最小复现
 
@@ -219,6 +220,11 @@ update(values, values.view())  # 修复前 values[0, 0] == 2；修复后为 7。
 `kExternalOwnerNotAccepted`。`probe_fortran_affine_storage.py` 和
 `fortran-affine-storage-probe.log` 保存这个轻量判别结果；下一步沿现有机制检查所有权、
 步长绑定和调用期释放，而不是继续叠加逐参数副本或直接放开未经验证的资格限制。
+进一步源码核查确认 `Program::resolve_dense_storage_descriptor()` 还有第二层限制，
+明确要求 affine external storage 的访问期同步。现有 raw external-array setter 只填入
+canonical strides；`DenseStorage` setter 能填 affine strides，却必须经过上述 owner／lease
+路径。只解除 Python 或 qualification 检查不足以完成修复。下一步需要让调用期所有权、
+真实步长和别名一起进入现有绑定机制；尚未修改 native 限制，也未将其记作验证成功。
 建议目前在调用前选定一份共享的 C 连续数组，并在 kernel 内通过显式索引表达视图；
 不要分别转换每个别名并期待转换后的副本仍共享。不能把本次修复解释为支持任意重叠视图。
 
@@ -245,13 +251,56 @@ Graph 配置和 AOT 选项验证 **23 通过、7 跳过**，日志 `init-state-i
 两组有重叠，不累加。此处保证配置准备失败不破坏会话，尚未声称能够回滚新 Program／
 驱动创建失败或 hybrid session 进入失败。
 
+## H-18：字段声明失败后继续运行
+
+普通 field 工厂在 offset/order 检查前就登记了成员；矩阵／结构体逐成员创建，后续 dtype
+出错时留下前面已登记的字段。`shape=(2, 0)` 更会在 native 检查失败前把空 dense 节点
+接到 root 上。捕获原异常后，下次 kernel 仍被 `not placed` 或 `dense node must have at
+least one child` 阻断。上游 1.7.4 的 offset、混合梯度类型、结构体成员和零维度探针同样失败。
+
+修改将布局的 shape、offset、order 准备放在任何建树操作前；内置复合类型先准备完整成员
+类型树。成员表达式的构造与 runtime 登记分离，标量／矩阵工厂完成构造和放置后才登记。
+矩阵 compute-type 约束继续交给原生表达式构造器，不在 Python 复制一套 dtype 相等规则；
+共享 compute type 的不同量化存储类型仍能正常使用。
+
+```python
+old = ti.field(ti.i32, shape=())
+old[None] = 41
+try:
+    ti.field(ti.f32, shape=(2, 0))
+except RuntimeError:
+    pass
+old[None] += 1  # 仍为原分配，结果为 42；无需 reset。
+fresh = ti.field(ti.f32, shape=2)
+fresh.fill(3)
+```
+
+`tests/python/test_field_creation_recovery.py` 检查原 runtime、成员登记及 pending root
+不变，然后实际继续执行 kernel、读写旧数据、放置新字段。成功的未放置声明不会被清掉；
+仍可稍后显式 place。另验证 NumPy 整数／`__index__`、ordered SOA、混合量化成员，以及
+Tape 和 FwdMode 中构造失败后的 loss=9、梯度=6。
+
+- 原 13 项回归修复前全部失败，`field-creation-tests-before.log`；最终扩展为 **17 项通过**，
+  `field-creation-tests-final.log`。
+- field、matrix、struct、offset 和 materialization 回归 **379 通过、4 跳过**，
+  `field-creation-related-final.log`。该组含最终 17 项中的 16 项。
+- 初始化状态保留、结构体 offset、AD 和 ordered-dense AOT 相关检查 **80 通过、2 跳过**，
+  `field-creation-integration-final.log`。与其他组有重叠，计数不累加。
+- 独立复现为 `/workspace/scratch/probe_field_creation_recovery.py`，接受
+  `offset/order/grad/mixed/struct/shape` 参数；`TI_MODULE=taichi` 可切到上游。
+  原始／修复后／上游日志均保留为 `field-creation-*-{before,after,upstream}.log`。
+
+这里修的是字段工厂的失败边界，没有宣称任意手工 `SNode` 建树或 native 分配失败具备
+事务回滚能力；也没有通过 reset、删除已有声明或重建零值对象来恢复运行。
+
 ## 当前处置与持续工作
 
 本轮扩大检查覆盖 field／复合类型、外部数组、函数和装饰器参数、初始化与生命周期。
 H-05、H-07、H-09、H-10、H-12、H-13、H-15、H-16 的局部修复完成并有回归；
 H-08 完成旧测试调整。H-14 修复重复布局绑定，保留不同布局重叠视图的复现和建议。
 上述生命周期保护属于必要的失效边界，不应单独计为可恢复运行。
-H-17 已补上配置准备失败的状态保留。显式 reset/destroy 已释放的数据不能凭空恢复，
+H-17 已补上配置准备失败的状态保留，H-18 补上字段工厂失败后的继续运行能力。
+显式 reset/destroy 已释放的数据不能凭空恢复，
 不会自动创建零值资源来冒充原数据。
 
 持续目标保持运行，继续处理 H-06 和 H-14 的正常执行语义，并核查现有 affine binding
