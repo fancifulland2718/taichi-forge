@@ -521,6 +521,16 @@ class _FieldLayoutLifetime:
     live = True
 
 
+def _validate_default_fp(fp):
+    if fp not in (f16, f32, f64):
+        raise ValueError(f"default_fp must be ti.f16, ti.f32 or ti.f64, got {fp}")
+
+
+def _validate_default_ip(ip):
+    if ip not in (i32, i64):
+        raise ValueError(f"default_ip must be ti.i32 or ti.i64, got {ip}")
+
+
 class PyTaichi:
     def __init__(self, kernels=None):
         self.materialized = False
@@ -906,14 +916,12 @@ class PyTaichi:
         return self.src_info_stack[-1]
 
     def set_default_fp(self, fp):
-        if fp not in (f16, f32, f64):
-            raise ValueError(f"default_fp must be ti.f16, ti.f32 or ti.f64, got {fp}")
+        _validate_default_fp(fp)
         self.default_fp = fp
         default_cfg().default_fp = self.default_fp
 
     def set_default_ip(self, ip):
-        if ip not in (i32, i64):
-            raise ValueError(f"default_ip must be ti.i32 or ti.i64, got {ip}")
+        _validate_default_ip(ip)
         self.default_ip = ip
         self.default_up = u32 if ip == i32 else u64
         default_cfg().default_ip = self.default_ip

@@ -50,6 +50,12 @@ an explicit ValueError, also under `python -O`. Four argument-diagnostic and two
 initialization regressions pass. Accepted types, valid scalar conversions and default
 compiler settings are unchanged. FG-PYAPI-05/06 are source fixes awaiting release.
 
+FG-PYAPI-07: reinitialization prepares an independent configuration before replacing
+the runtime, so configuration failures no longer destroy existing data or compiled
+calls. Nine CPU regressions cover seven failure categories, retained Tape/Graph
+execution and successful reinit semantics. Native Program/driver creation rollback
+is not covered. See H-17 in the issue inventory.
+
 | ID | Affected version | Symptom and fix | Fixed in release |
 | --- | --- | --- | --- |
 | F070-1 | 0.7.0 | A method decorated with `@ti.kernel(opt_level=...)` inside a `@ti.data_oriented` class may require a type annotation for `self` at import. Fixed class-method detection for parameterized decorators, preserving bare `@ti.kernel` and template owner bindings. | 0.7.1 |

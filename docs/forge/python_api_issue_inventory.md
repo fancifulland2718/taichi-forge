@@ -4,10 +4,14 @@
 `c1d7167a5e84483f4b4c3f5a29936b1a1d0ee9cd`。本轮先记录可复现的问题，再逐项处置。
 参照上游 Taichi 1.7.4；验证继续使用 CPU、Forge 0.7.1 build 2 的发行 shim。
 
+**维护目标已重新打开：**错误诊断和生命周期保护不等于恢复能力。
+接续 `a92b048`，优先保证有效输入能正确执行、失败操作不破坏已有可用状态；
+H-06 和 H-14 的机制问题继续由本分支处理，不再以交接说明作为完成。
+
 | 编号 | 优先级 | 现象与影响 | 依据／处置状态 |
 | --- | --- | --- | --- |
 | H-05 | 高 | reset 后的旧 field 从 Python 读取导致进程段错误；常见于交互环境重新初始化后仍持有旧对象 | 已修复：沿用 runtime generation，在 Field 及保存的 host accessor 解引用前拒绝。8 个独立进程回归覆盖 reset 前后初始化、四种 field、梯度、保存的元素及旧 kernel；没有改变原生所有权 |
-| H-06 | 中 | `writeable=False` 的 NumPy 数组仍被 kernel 原地修改 | 本分支与上游均复现。现有 Graph effects 对返回值／AD kernel 不透明，不能安全承担全部只读检查。已通知用户，保留原行为及跨 owner 交接，见下节 |
+| H-06 | 中 | `writeable=False` 的 NumPy 数组仍被 kernel 原地修改 | 继续处理：需要保证合法只读读取可执行，并避免非法写入损坏原数据。现有 Graph effects 对返回值／AD kernel 不完整；不能把额外拒绝或跳过回写算作解决 |
 | H-07 | 中 | `ti.types.struct` 构造器静默忽略未知关键字、重复绑定和多余位置参数 | 已修复：Python/DSL 入口报 `TaichiSyntaxError`。7 项回归通过；保留省略成员置零、嵌套类型、混合位置／关键字、关键字顺序及隐式转换 |
 | H-08 | 低 | `test_matrix_ndarray_non_constant_index` 用 `mat2<f32>` 注解接收 `np.int32` | 已调整为 `np.float32` 并通过；保留原有动态索引数值检查，另一段 `vector<i32>` 测试仍使用整数输入 |
 | H-09 | 中 | 单独销毁 SNodeTree 后，保留的向量／矩阵／结构体元素访问器报内部 `IndexError: _Map_base::at` | 已修复：host accessor 保留现有 field-layout lifetime 标记，进入原生方法前报告树已销毁。3 项回归确认 tree id 复用不会使旧元素重新有效，且新分配及其他树不受影响 |
@@ -18,6 +22,7 @@
 | H-14 | 中 | 同一个 Fortran 连续 NumPy 数组作为两个 kernel 参数，转换副本相互独立，回写丢失修改 | 已修复同地址、shape、dtype 的重复绑定及完整 view：每次调用共用转换缓冲区并回写一次。上游也存在该问题。不同布局的重叠视图保留为明确限制，见下节 |
 | H-15 | 中 | `float`／`int` 标量注解遇到错误类型时报告内部 `AttributeError: ... to_string` | 已修复：常规与通用参数绑定的错误路径解析当前 dtype 别名，报告 `TaichiRuntimeTypeError`。覆盖首次调用、成功后调用、32/64 位默认 dtype 和错误后恢复；上游也存在该问题 |
 | H-16 | 中 | `default_fp/default_ip` 仅由 `assert` 校验，`python -O` 会接受错误类型 | 已修复：使用明确的 ValueError，保持原有允许类型集合。普通／优化 Python 均拒绝无效配置，并验证配置错误后的新 runtime 可用。Forge 与上游原先均接受错误组合 |
+| H-17 | 高 | 再次 `ti.init()` 时，配置错误先销毁旧 runtime，导致原数据、kernel、Tape/Graph 一同失效 | 已修复 Python 配置准备阶段：独立构建新配置，校验完成后才 reset 并提交。错误配置后原对象、数据、编译调用和新分配继续可用；成功 reinit 仍保留 reset 语义，原生设备创建失败的回滚尚未解决 |
 
 ## 最小复现
 
@@ -206,22 +211,52 @@ update(values, values.view())  # 修复前 values[0, 0] == 2；修复后为 7。
 
 不同 shape 的 Fortran reshape 和部分重叠的列切片仍可能丢失修改，Forge 与上游均复现。
 `probe_external_overlap.py`、`external-overlap-{forge,upstream}.log` 保留两个反例。
-这类输入不能直接共用 C 连续副本，因为各自的逻辑下标到物理位置的映射不同；
-完整支持需要外部数组绑定／代码生成提供步长语义，超出这里的局部转换修复。
+这类输入不能直接共用 C 连续副本，因为各自的逻辑下标到物理位置的映射不同。
+进一步检查发现仓库已有 runtime-affine descriptor 和正步长参数绑定，不能简单断言需要
+重写代码生成。发行 shim 的 DLPack 导入也能将 `(3, 4)`、strides `(4, 12)` 的 Fortran
+布局描述为 `kProvenUnique`，但普通 kernel 绑定在
+`qualify_runtime_storage()` 对 external-managed affine owner 的统一限制处返回
+`kExternalOwnerNotAccepted`。`probe_fortran_affine_storage.py` 和
+`fortran-affine-storage-probe.log` 保存这个轻量判别结果；下一步沿现有机制检查所有权、
+步长绑定和调用期释放，而不是继续叠加逐参数副本或直接放开未经验证的资格限制。
 建议目前在调用前选定一份共享的 C 连续数组，并在 kernel 内通过显式索引表达视图；
 不要分别转换每个别名并期待转换后的副本仍共享。不能把本次修复解释为支持任意重叠视图。
 
-## 本轮处置与后续建议
+## H-17：配置失败后保留可工作的会话
+
+此前 `init()` 在解析新 kwargs、dtype 和环境变量前先调用 `reset()`。即使错误只是
+拼错一个配置名，异常发生时原 Program 已释放。H-05 等生命周期检查只能让后续访问
+明确报错，无法保住计算状态。
+
+现在先用独立的 `CompileConfig` 构造配置、解析默认 dtype、环境变量、编译选项、日志
+级别和后端选择；准备成功后才替换 runtime。提交时保留编译选项来源，跳过只读的设备
+属性以及未显式设置的编译选项，避免把默认值变成用户覆盖。没有改变成功初始化的默认配置。
+
+`tests/python/test_init_state_preservation.py` 验证：
+
+- 七类配置失败前后的 runtime、generation、dtype 和选项来源保持一致；已有 field 和
+  ndarray 的非零数据保留，同一 kernel 继续更新它们，新建 field 仍可用。
+- 错误发生在 Tape 内部时，后续计算仍得到 loss=9、梯度=6；已编译 Graph 随后继续运行。
+- 成功 reinit 仍替换 runtime，保留从 `ti.cfg` 传入的新参数值；不会静默复活旧 field。
+
+原七项回归修复前全部失败；修复后连同初始化、dtype 和来源记录 **60 项通过**，
+日志 `init-state-preservation-after-v2.log`。追加 Tape/Graph、成功 reinit 与装饰器、
+Graph 配置和 AOT 选项验证 **23 通过、7 跳过**，日志 `init-state-integration-after.log`。
+两组有重叠，不累加。此处保证配置准备失败不破坏会话，尚未声称能够回滚新 Program／
+驱动创建失败或 hybrid session 进入失败。
+
+## 当前处置与持续工作
 
 本轮扩大检查覆盖 field／复合类型、外部数组、函数和装饰器参数、初始化与生命周期。
 H-05、H-07、H-09、H-10、H-12、H-13、H-15、H-16 的局部修复完成并有回归；
 H-08 完成旧测试调整。H-14 修复重复布局绑定，保留不同布局重叠视图的复现和建议。
-H-06 和 H-11 分别交接编译分析／外部数组绑定、原生发布验证；没有以拒绝全部只读输入、
-重写 JIT/AOT 或改变默认配置来绕过这些边界。
+上述生命周期保护属于必要的失效边界，不应单独计为可恢复运行。
+H-17 已补上配置准备失败的状态保留。显式 reset/destroy 已释放的数据不能凭空恢复，
+不会自动创建零值资源来冒充原数据。
 
-建议先由原生发布验收确认 H-11 和下述配套方法，再由绑定／编译分析维护者评估 H-06，
-以及是否值得为不同布局的重叠视图引入正式步长支持。本分支只保留可审阅的本地提交，
-没有合并主分支或推进 PR；这份清单不是全部公开 API 已兼容的声明。
+持续目标保持运行，继续处理 H-06 和 H-14 的正常执行语义，并核查现有 affine binding
+能否安全承接外部数组。原生验证的限制仍明确记录，不把它等同于根因已修复或停止理由。
+本分支只保留可审阅的本地提交，没有合并主分支或推进 PR。
 
 本次追加证据保存为 `python-api-maintenance-checkpoint-validation.tar.gz`，
 包含原始探针、前后／上游日志、提交差异和 SHA-256 manifest；此前证据包继续保留。

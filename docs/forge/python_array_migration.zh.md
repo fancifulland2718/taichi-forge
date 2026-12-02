@@ -100,7 +100,13 @@ Forge 使用 `import taichi_forge as ti` 和独立版本号。StructNdarray、st
 本任务保留这些选择，初始化选项、环境变量及显式覆盖已通过现有 CPU 回归。
 无效的 `default_fp/default_ip` 现在报告包含允许类型的 `ValueError`，并且在
 `python -O` 下也执行校验。允许集合仍为 `ti.f16/f32/f64` 和 `ti.i32/i64`；
-这不扩展各设备的实际 dtype 支持。处理初始化配置错误时应修正参数再重新 `ti.init()`。
+这不扩展各设备的实际 dtype 支持。
+
+再次 `ti.init()` 的 Python 配置准备现已放到替换 runtime 之前。如果配置名、dtype、
+环境变量解析、日志级别或后端选择失败，捕获该异常后原来的 field、ndarray、kernel、
+Tape 和 Graph 仍可继续使用；无需为一个配置错误重建整段计算状态。
+只有准备成功才执行原有 reset／初始化过程。原生 Program 或驱动创建失败的回滚尚未覆盖，
+显式 reset/destroy 的旧对象失效合同也没有变化。
 
 这些改动限于 Python 参数校验及数据访问前的有效性检查，不改变默认编译配置、JIT/AOT 机制或原生存储。
 CPU 验证、上游／示例依据，以及开发源码与发行 runtime 的配套限制，见

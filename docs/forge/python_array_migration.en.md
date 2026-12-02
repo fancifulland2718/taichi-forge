@@ -65,7 +65,12 @@ unsupported strided kernel arguments keep their existing behavior.
 Invalid `ti.init(default_fp=..., default_ip=...)` choices now raise `ValueError`
 listing the allowed types, including under `python -O`. The accepted sets remain
 `ti.f16/f32/f64` and `ti.i32/i64`; backend dtype capabilities are unchanged.
-Correct the arguments and call `ti.init()` again after a configuration error.
+Python configuration preparation now precedes runtime replacement. If option names,
+dtypes, environment parsing, logging level or backend selection fail, catching the
+error leaves the existing fields, ndarrays, kernels, Tape and Graph usable. Successful
+preparation still performs the original reset/init sequence. Rollback of native
+Program or driver creation failures is not covered; explicit reset/destroy still
+invalidates old resources.
 
 For scalar kernel parameters annotated with `float` or `int`, invalid values now
 raise `TaichiRuntimeTypeError` with the currently expected dtype instead of an
