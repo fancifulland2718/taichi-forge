@@ -1,11 +1,21 @@
 # 持续集成与发行前验证
 
-| 需要回答的问题 | 入口与范围 |
+CI 的作用是让作者和评审者在合入前知道，这次改动是否破坏了其他代码已经依赖的行为。双方看到的是同一提交、同一环境下的结果。开发者在本地复现问题、验证修复；公共检查交给 CI 跑一次，评审时直接使用该次运行的结果。
+
+## 评审一个改动时看什么
+
+| 改动 | 可以从哪项结果作判断 |
 | --- | --- |
-| 当前提交是否破坏源码合同？ | PR、`master` 或 `ci/**` 推送自动运行 Forge CI。Linux 检查 Python 语法、发行合同，以及源码中的 AOT 执行计划和数值布局。 |
-| Linux 与 Windows 能否运行基础原生用例？ | 原生代码、C++ 测试、子模块或该 CI 的构建入口变化时，两平台从 checkout 编译并运行现有 JSON 和 PrimitiveWorkspace 测试。只取固定的 GoogleTest 子模块，无需 LLVM。手动运行 Forge CI 可强制执行两平台。 |
-| 这次改动做出的 wheel 能否运行实际计算？ | 手动选择下述 Linux CPU 流程，以一个 CPython 3.12 shim 检查 ELF、安装及加载顺序、两档 NumPy、模板特化、编译缓存和独立进程 AOT 生产消费。 |
-| 是否具备发行资格？ | 用现有两个 wheel 工作流覆盖全部发行平台和 Python 版本并校验完整产物集。Windows 定向 shim 验证可选 `validation_platform=windows`。发行所需版本、产物重用和 Trusted Publisher 配置见[发行流程](../design/pypi_release.md)。 |
+| 文档、发行约束、AOT 执行计划或值编码 | PR 自动运行 `contracts`，从 checkout 检查发行约束，并对实际的 AOT 编码、解码和布局执行断言。例如改了数组布局，先看带填充的 NumPy 视图是否仍按预期编码。 |
+| C++ JSON 解析或 PrimitiveWorkspace 工作区管理 | 查看 Linux 和 Windows 的 `Host C++ tests`。两边都编译当前实现，能发现数值解析差异、工作区复用或并发行为回归。其他原生文件变化也可能触发该作业；它编译的范围见[主机测试目标](../../ci/host-tests/CMakeLists.txt)。 |
+| 编译器、JIT 缓存、AOT 生产消费或 runtime/shim 绑定 | 评审时看下文的 Linux CPU 候选及受影响用例。例如改了模板特化，主机 C++ 作业即使全绿，也还要看安装本次 shim 后，两个特化输入是否分别得到了预期数值。改动涉及原生实现时用本次构建的 runtime。 |
+| 准备发行 | 用完整平台和 Python 矩阵确认将交付的那组 wheel 可安装、可加载、能配对。单独验证 Windows shim 可选 `validation_platform=windows`。构建资格与正式上传分别操作。[发行流程](../design/pypi_release.md) |
+
+[Forge CI](../../.github/workflows/testing.yml) 在 PR、`master` 和 `ci/**` 推送时自动运行；手动运行可强制执行两平台的主机测试。只改文档时主机作业可能显示 `skipped`，表示本次没有取得新的跨平台执行结果。标题检查只反馈 PR 命名。
+
+看失败时先定位第一个失败步骤。测试给出错误数值，就用同一输入和后端复现；若失败在下载或来源校验，先修复产物链，数值结果仍待验证。修复后用包含修复的提交重新运行受影响的检查。
+
+决定一个用例要不要放进每个 PR 时，看它能否用很低的成本发现常见改动带来的具体错误。例如解析器把浮点数读错，两平台的小测试就能指出问题。完整 wheel 安装和实际设备执行各自回答不同的问题，在涉及这些行为的改动或发行前运行更合适。
 
 ## Linux CPU 候选
 
