@@ -2,6 +2,9 @@
 
 日期：2026-12-02。用户迁移说明：[中文](python_array_migration.zh.md) / [English](python_array_migration.en.md)。
 
+本分支按持续目标维护。下面保留第一轮对照结果；后续验证与当前剩余问题见文末。
+现有 PR 保持草稿，不以提交 PR 作为工作结束条件。
+
 ## 起点与环境
 
 - 远端：`fancifulland2718/taichi-forge`，固定起点
@@ -16,7 +19,7 @@
   同样配置的独立 baseline worktree 用于修复前对照。
 
 这组测试执行了真实 CPU kernel，不是模拟校验器。它不代表当前完整原生源码已构建，
-也不代表 CUDA/Vulkan、PyTorch/Paddle 或 GPU 性能已经实测。
+也不代表 CUDA/Vulkan、Paddle 或 GPU 性能已经实测。PyTorch CPU 已在后续验证中补充。
 
 ## 依据与选择
 
@@ -84,9 +87,67 @@ ti.ndarray(ti.f64, shape=3).fill(2.5)  # AttributeError: Program.fill_uint64
 ```
 
 这不是对成套发行 wheel 的缺陷判定。其余失败可直接用上表测试名作为 pytest selector。
-后续应在配套的原生构建中复核这三项执行/填充测试，并更新旧错误文本断言；
-本任务没有修改原生执行接口、生命周期或编译选项来适配旧 shim。
+后续检查已修正旧 launch 测试与错误文本断言，见下面持续维护记录。
+两项 64 位填充仍需要配套原生构建；没有修改原生执行接口或编译选项来适配旧 shim。
 
 源码语法检查、新回归文件的 Black 25.1.0（120 列）检查及 `git diff --check` 通过。
 原始探针、修复前后输出、相关测试及 baseline 失败日志保存在本次 Cloud 的
 `/workspace/scratch/ndarray-*.log`，并随交接提供压缩包。
+
+## 持续维护：发行 build 2、PyTorch 与 reset 后的数据操作
+
+后续环境使用官方 Release 中的成套 0.7.1 build 2 wheel，CPython shim 启动信息为
+`b9dafb2a`，仍使用 LLVM 20.1.7；另安装 `torch==2.5.1+cpu`，没有 CUDA runtime 依赖。
+环境位于 `/workspace/venvs/forge-build2`。本分支源码的被忽略 shim 链接现指向此环境，
+旧 PyPI 环境及第一轮 baseline 保留供对照。
+
+轻量检查确认：build 2 仍没有 `Program.fill_uint64`，但使用其成套前端时
+`ti.ndarray(ti.f64, 3).fill(2.5)` 正常。开发源码新增的 native fill 不能用发布 shim
+冒充验证，因此停止继续更换环境，保留这两个测试的明确配套限制。
+
+已落实的后续修改：
+
+- `test_arg_not_match` 保留错误类型、参数名、期望／实际类型信息检查，去掉对旧
+  `VectorType[...]`／`MatrixType[...]` 内部拼写的依赖。
+- stale-generation 测试使用正式实现当前的 `compile_and_launch_kernel` 入口；
+  仍注入过期 generation，确认它被拒绝且新分配的数据没有改变。两项旧失败均已通过。
+- `test_fused_kernels` 不再要求本可使用 native copy 的传输强制编译 kernel；
+  改为每个整体传输至多新增一个 helper，并增加非零数据、Torch 修改及回传结果的检查。
+- ndarray 数据操作在访问存储前检查 runtime 有效性。原先 reset 后的 host 读写、
+  填充与复制会触发 `NoneType` 属性错误或原生 null-pointer 错误；现在报告所属
+  runtime 已 reset。检查也覆盖保留的向量元素访问器和 StructNdarray 成员传输。
+  没有修改分配、释放、原生所有权或 JIT/AOT 机制。
+- ndarray 注解回归增加六项 PyTorch CPU 路径，覆盖 dtype 别名、只指定 ndim、
+  向量／矩阵标量 dtype，以及成功调用后更换错误参数。
+
+新增生命周期回归在修改前 **6 项全部失败**；修改后 **6 项全部通过**。
+其中结构数组使用 1 MiB payload，包含可进入 native host-transfer 路径的成员 view；
+分别检查 reset 后尚未 init、以及重新 init 后访问旧对象，并确认新对象不被破坏。
+注解与生命周期两组共 **23 项通过**（17 + 6）。
+
+```bash
+PYTHONPATH=python TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
+  python -m pytest tests/python/test_ndarray_annotation_compat.py \
+  tests/python/test_ndarray_runtime_errors.py -q
+```
+
+扩大的证据按实际运行记录，避免相加重复测试数：
+
+| 检查范围 | 结果 | 日志 |
+| --- | --- | --- |
+| 既有注解、kernel 装饰器、参数错误、参数绑定、data-oriented class、field、FieldsBuilder | 247 通过、1 跳过 | `python-api-followup-cpu.log` |
+| ndarray、参数 snapshot、external storage、Torch IO/AD；排除两项已确认缺少 native 方法的填充测试，以及名称含 gpu/cuda 的测试 | 177 通过、8 跳过、10 未选中 | `python-api-followup-related.log` |
+| 更新后的注解与生命周期专项 | 23 通过 | `ndarray-lifetime-and-annotations.log` |
+| 加入 1 MiB struct/member 后的生命周期复测 | 6 通过 | `ndarray-lifetime-final.log` |
+
+日志均在 `/workspace/scratch/`。旧 Torch 计数断言的失败保存在
+`python-api-torch-before.log`；生命周期修复前六项失败保存在
+`ndarray-lifetime-before.log`。
+
+另对 dense field 的轴顺序进行了上游／Forge CPU kernel 对照：scalar 与 vector field
+的 kernel 写入 → NumPy 读取、NumPy 上传 → kernel 读取、不同声明轴顺序之间的
+`copy_from()` 都保留逻辑坐标值，未发现退化；没有为这个已排除的候选增加兼容层。
+探针与输出是 `probe_field_layout.py`、`field-layout-{upstream,forge}.log`。
+
+当前继续关注有代表性的官方 CPU 程序与外部数组 AD 使用路径。GPU 与完整当前原生构建
+仍未实测；两项 64 位 native fill 的配套限制仍有效，不将其计入通过项。

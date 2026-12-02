@@ -1,4 +1,4 @@
-# Python ndarray 注解兼容性
+# Python ndarray 兼容性与生命周期诊断
 
 [English](python_array_migration.en.md) · [文档目录](index.zh.md)
 
@@ -10,7 +10,7 @@
 - `ti.types.ndarray(float/int)` 跟随当前 `default_fp/default_ip`，包括在
   `ti.init()` 前声明、reset 后复用的注解。Forge 此前把默认类型缓存于声明时。
   显式的 `ti.f32`、`ti.f64` 等仍然是固定类型。
-- NumPy kernel 参数支持上述 Python dtype 别名。类型不匹配时，错误包含参数名、
+- NumPy 和 PyTorch CPU kernel 参数支持上述 Python dtype 别名。类型不匹配时，错误包含参数名、
   期望类型和实际类型，不再产生内部 `AttributeError`。
 - 只指定 `ndim`、不指定 `dtype` 时也检查维数；向量和矩阵注解同时检查标量 dtype
   及每个已指定的元素维度。未指定的类型与维度仍可随输入变化。
@@ -18,6 +18,11 @@
 第一项是 Forge 的行为退化。外部数组的几处校验缺口在上游 1.7.4 也存在；
 这里拒绝不匹配的输入，依据的是其[公开文档约定](https://github.com/taichi-dev/taichi/blob/v1.7.4/docs/lang/articles/basic/ndarray.md#using-taichi-ndarrays-in-tikernel)，
 没有把意外接受错误输入的行为作为兼容合同。
+
+`ti.reset()` 后保留的旧 ndarray，在执行数据读写前会明确报告所属 runtime 已 reset。
+覆盖标量／向量传输、填充、`copy_from()`、Python 元素访问和 StructNdarray／成员传输；
+原先这些路径可能产生 `NoneType` 属性错误，或在原生层才报空指针错误。
+这项诊断改进没有延长数组的生命周期。
 
 ## 用法与迁移
 
@@ -48,6 +53,10 @@ ti.reset()
 仍允许 dtype 转换。NumPy 的 C 连续数组直接绑定、Fortran 连续数组复制回写、
 不支持的步长数组拒绝传入 kernel，均保留既有行为。
 
+reset 后复用注解与复用数组分配是两回事：再次 `ti.init()` 后应创建新数组。
+要保留数据，应在 reset 前调用 `to_numpy()`，再将主机副本载入新 ndarray。
+保存的向量元素访问器和 StructNdarray 成员 view 也属于旧分配，需要从新数组重新取得。
+
 ## 有意差异与剩余范围
 
 Forge 使用 `import taichi_forge as ti` 和独立版本号。StructNdarray、storage view、
@@ -55,6 +64,6 @@ Forge 使用 `import taichi_forge as ti` 和独立版本号。StructNdarray、st
 生命周期要求，不属于上游 1.7.4 的功能。参见 [StructNdarray](struct_ndarray_api.zh.md)、
 [互通](zero_copy_interop.zh.md)和 [Graph 迁移](graph_migration_guide.zh.md)。
 
-本次仅调整 Python 参数校验，不改变默认编译配置、JIT/AOT 机制或原生存储。
+这些改动限于 Python 参数校验及数据访问前的有效性检查，不改变默认编译配置、JIT/AOT 机制或原生存储。
 CPU 验证、上游／示例依据，以及开发源码与发行 runtime 的配套限制，见
 [验证记录](python_array_validation.md)。

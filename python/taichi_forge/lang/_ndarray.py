@@ -119,6 +119,7 @@ def _struct_host_copy_method():
 
 
 def _copy_struct_member_host(view, array, *, upload):
+    view.base._check_runtime()
     method = _struct_host_copy_method()
     if method is None or (view.offset | view.stride | view.element_size) % 4:
         return False
@@ -322,6 +323,12 @@ class Ndarray:
         self.grad = None
         self._runtime_storage_arguments.clear()
 
+    def _check_runtime(self):
+        if self.arr is None:
+            raise TaichiRuntimeError("Ndarray cannot be used after its Taichi runtime has been reset")
+        if self._runtime_prog is not impl.get_runtime().prog:
+            raise TaichiRuntimeError("Ndarray belongs to another Taichi runtime")
+
     def _runtime_storage_argument(self, consumer, mode):
         if self.arr is None:
             raise RuntimeError(
@@ -413,6 +420,7 @@ class Ndarray:
         Args:
             val (Union[int, float]): Value to fill.
         """
+        self._check_runtime()
         fast_fill_archs = (
             _ti_core.Arch.cuda,
             _ti_core.Arch.vulkan,
@@ -505,6 +513,7 @@ class Ndarray:
         Returns:
             numpy.ndarray: The result numpy array.
         """
+        self._check_runtime()
         arr = np.empty(shape=self.arr.total_shape(), dtype=to_numpy_type(self.dtype))
         if self._can_fast_host_copy(arr):
             if _native_bulk_copy_needs_sync():
@@ -525,6 +534,7 @@ class Ndarray:
         Returns:
             numpy.ndarray: The result numpy array.
         """
+        self._check_runtime()
         arr = np.empty(shape=self.arr.total_shape(), dtype=to_numpy_type(self.dtype))
         if self._can_fast_host_copy(arr):
             if _native_bulk_copy_needs_sync():
@@ -546,6 +556,7 @@ class Ndarray:
         Args:
             arr (numpy.ndarray): The source numpy array.
         """
+        self._check_runtime()
         if not isinstance(arr, np.ndarray):
             raise TypeError(f"{np.ndarray} expected, but {type(arr)} provided")
         if tuple(self.arr.total_shape()) != tuple(arr.shape):
@@ -570,6 +581,7 @@ class Ndarray:
         Args:
             arr (numpy.ndarray): The source numpy array.
         """
+        self._check_runtime()
         if not isinstance(arr, np.ndarray):
             raise TypeError(f"{np.ndarray} expected, but {type(arr)} provided")
         if tuple(self.arr.total_shape()) != tuple(arr.shape):
@@ -597,6 +609,7 @@ class Ndarray:
         Returns:
             Size in bytes.
         """
+        self._check_runtime()
         return self.arr.element_size()
 
     @python_scope
@@ -606,6 +619,7 @@ class Ndarray:
         Returns:
             Total number of elements.
         """
+        self._check_runtime()
         return self.arr.nelement()
 
     @python_scope
@@ -618,6 +632,8 @@ class Ndarray:
             other (Ndarray): The source ndarray.
         """
         assert isinstance(other, Ndarray)
+        self._check_runtime()
+        other._check_runtime()
         assert tuple(self.arr.shape) == tuple(other.arr.shape)
         if self._can_fast_copy_from(other) and _native_copy_ad_supported(other, self):
             runtime = impl.get_runtime()
@@ -693,6 +709,7 @@ class Ndarray:
 
     @python_scope
     def _initialize_host_accessor(self):
+        self._check_runtime()
         if self.host_accessor:
             return
         impl.get_runtime().materialize()
@@ -1019,6 +1036,7 @@ class StructNdarray(Ndarray):
         return view
 
     def _sync_pending_device_write(self):
+        self._check_runtime()
         if self._device_write_pending:
             impl.get_runtime().sync()
             self._device_write_pending = False
@@ -1139,6 +1157,7 @@ class StructNdarray(Ndarray):
 
     @python_scope
     def to_numpy_fields(self, *names):
+        self._check_runtime()
         if len(names) == 1:
             path = _normalize_struct_member_path(names[0])
             try:
@@ -1168,6 +1187,7 @@ class StructNdarray(Ndarray):
 
     @python_scope
     def from_numpy_fields(self, fields=None, **kwargs):
+        self._check_runtime()
         updates = {}
         if fields is not None:
             if not isinstance(fields, dict):

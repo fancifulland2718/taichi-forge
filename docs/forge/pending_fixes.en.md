@@ -11,10 +11,17 @@ the fixes below. The release column identifies the candidate that includes each 
 FG-PYAPI-01 (affected: PyPI 0.7.1 and development source at `c1d7167a5e84`):
 resolve Python `float`/`int` ndarray annotations against the active runtime;
 validate external-array rank, tensor scalar dtype and specified element extents.
-Eleven focused CPU regressions pass (nine fail at the fixed baseline).
+Seventeen focused CPU regressions pass, including six PyTorch cases (nine of
+the original eleven fail at the fixed baseline).
 This source fix is awaiting the next release. See [migration](python_array_migration.en.md)
 and the [validation record](python_array_validation.md) for stricter input checks
 and the published-shim limitations of the wider test run.
+
+FG-PYAPI-02 (development source at `a8e0126`): host data operations on ndarrays
+retained across `ti.reset()` now reject access with a runtime-lifetime error
+before Python dereferences or native calls. Scalar/vector arrays, saved element
+accessors, StructNdarray and retained member views are covered without changing
+native resource ownership. See the same migration and validation pages.
 
 | ID | Affected version | Symptom and fix | Fixed in release |
 | --- | --- | --- | --- |

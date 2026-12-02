@@ -1,4 +1,4 @@
-# Python ndarray annotation compatibility
+# Python ndarray compatibility and lifetime diagnostics
 
 [中文](python_array_migration.zh.md) · [Documentation](index.en.md)
 
@@ -12,7 +12,7 @@ is the reference.
   including annotations declared before `ti.init()` and reused after reset.
   Forge previously cached the defaults at declaration time. Explicit `ti.f32`,
   `ti.f64`, etc. remain fixed types.
-- NumPy kernel arguments now accept these Python dtype aliases. A wrong dtype
+- NumPy and PyTorch CPU kernel arguments now accept these Python dtype aliases. A wrong dtype
   reports the argument and expected/actual types instead of an internal
   `AttributeError`.
 - An explicit `ndim` is checked even when `dtype` is omitted. For vector/matrix
@@ -23,6 +23,13 @@ The first item repairs a Forge regression. The external-array validation gaps
 also exist in upstream 1.7.4; rejecting mismatches follows its
 [documented contract](https://github.com/taichi-dev/taichi/blob/v1.7.4/docs/lang/articles/basic/ndarray.md#using-taichi-ndarrays-in-tikernel),
 rather than preserving accidental acceptance of invalid inputs.
+
+Host data operations on an ndarray retained across `ti.reset()` now report that
+its runtime has been reset, before dereferencing retired storage. This includes
+scalar/vector transfers, fills, `copy_from()`, host element access and
+StructNdarray/member transfers. Previously these paths exposed `NoneType`
+attribute errors or a native null-pointer error. This diagnostic improvement
+does not extend the allocation's lifetime.
 
 ## Usage and migration
 
@@ -55,6 +62,12 @@ entries remain available; `field_dim` remains deprecated and rejected.
 NumPy C-contiguous direct binding, Fortran-contiguous copy-back and rejection of
 unsupported strided kernel arguments keep their existing behavior.
 
+Reusing an annotation after reset is different from reusing an allocation:
+create new arrays after the next `ti.init()`. To retain data, call `to_numpy()`
+before reset and load that host copy into the newly allocated ndarray. Saved
+vector element accessors and StructNdarray member views belong to the old
+allocation as well; reacquire them from the new array.
+
 ## Intentional differences and remaining scope
 
 Forge uses `import taichi_forge as ti` and independent package versions. Its
@@ -63,7 +76,7 @@ intentional additions, with their own shape, device and lifetime requirements;
 they are not upstream 1.7.4 features. See [StructNdarray (Chinese)](struct_ndarray_api.zh.md),
 [interop](zero_copy_interop.en.md) and [Graph migration](graph_migration_guide.en.md).
 
-This change is confined to Python argument validation. It does not change
+These changes are confined to Python argument validation and host-access guards. They do not change
 compilation defaults, JIT/AOT mechanisms or native storage. CPU evidence,
 upstream/example references, and the source/released-runtime pairing limitation
 are recorded in the [validation note](python_array_validation.md).
