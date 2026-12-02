@@ -220,7 +220,8 @@ def _syntax(definition, memo, portable=False):
     return (digest, decisions), sorted(names.difference(locals_))
 
 
-def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior_syntax=None):
+def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior_syntax=None,
+                  frozen_rows=None):
     root = kernel.func.__module__, kernel.func.__qualname__
     factory_entry = getattr(kernel, "_package_factory_entry", False)
     refs = {root}
@@ -238,6 +239,9 @@ def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior
             raise Unavailable("noncanonical receiver method")
     result = []
     for module, qualified in sorted(refs):
+        if frozen_rows is not None and (module, qualified) in frozen_rows:
+            result.append(frozen_rows[module, qualified])
+            continue
         local_entry = factory_entry and (module, qualified) == root
         if local_entry:
             fn, wrapper = kernel.func, kernel
@@ -262,6 +266,8 @@ def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior
                        getattr(wrapper, "opt_level", None), getattr(wrapper, "is_real_function", None),
                        getattr(wrapper, "pyfunc", None), _static_value(fn.__defaults__),
                        [(k, _static_value(v)) for k, v in (fn.__kwdefaults__ or {}).items()]))
+        if frozen_rows is not None:
+            frozen_rows[module, qualified] = result[-1]
     current = value_digest(result)
     if prior_syntax is None:
         return current

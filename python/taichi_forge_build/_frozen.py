@@ -31,26 +31,27 @@ def _install_cache_file(source, target):
         tmp.unlink(missing_ok=True)
 
 
-def _raise(error):
-    raise error
-
-
 def _entries(root, *, inputs=False):
     """Enumerate regular files and directories, including additions and removals."""
-    for directory, dirs, files in os.walk(root, onerror=_raise):
-        if inputs and "__pycache__" in dirs:
-            dirs.remove("__pycache__")
-        for name in sorted(dirs + files):
-            path = os.path.join(directory, name)
-            info = os.lstat(path)
+    pending = [("", root)]
+    while pending:
+        relative, directory = pending.pop()
+        with os.scandir(directory) as entries:
+            children = sorted(entries, key=lambda entry: entry.name)
+        for entry in children:
+            if inputs and entry.name == "__pycache__" and entry.is_dir():
+                continue
+            name = os.path.join(relative, entry.name)
+            info = entry.stat(follow_symlinks=False)
             if getattr(info, "st_file_attributes", 0) & 0x400 or stat.S_ISLNK(info.st_mode):
-                raise OSError(f"Untracked link in frozen tree: {path}")
+                raise OSError(f"Untracked link in frozen tree: {entry.path}")
             if stat.S_ISREG(info.st_mode):
-                yield os.path.relpath(path, root), path
+                yield name, entry.path
             elif stat.S_ISDIR(info.st_mode):
-                yield os.path.relpath(path, root), None
+                yield name, None
+                pending.append((name, entry.path))
             else:
-                raise OSError(f"Untracked special file in frozen tree: {path}")
+                raise OSError(f"Untracked special file in frozen tree: {entry.path}")
 
 
 def _copy_verified(previous, stage, expected):

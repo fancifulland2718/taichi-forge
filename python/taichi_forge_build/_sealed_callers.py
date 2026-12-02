@@ -4,6 +4,7 @@ import base64
 import hashlib
 import importlib
 import json
+import sys
 from types import SimpleNamespace
 import zlib
 
@@ -104,14 +105,22 @@ class SealedCallers:
                                 raise SliceUnavailable("Ambiguous helper implementation for this ABI")
 
         sources = {}
+        lexical_rows = {}
         successors = {}
+
+        def ensure_imported(module):
+            if module not in sys.modules:
+                importlib.import_module(module)
+                # Importing application code may rebind an already loaded global.
+                lexical_rows.clear()
+                sources.clear()
 
         def update(facts):
             maps = facts["maps"]
             bindings = {(m, q, k): tuple(ref) for m, q, k, ref in maps["functions"]}
             code = SimpleNamespace(functions=bindings)
             for ref, _, _ in facts["typed_leaves"]:
-                importlib.import_module(ref[0])
+                ensure_imported(ref[0])
             change = relocator.changes(facts, code)
             if change is None or set(change[0]) != {self.ident}:
                 raise SliceUnavailable("Helper ABI was not reproduced by the selected caller")
@@ -127,14 +136,14 @@ class SealedCallers:
             key = root, frozenset(refs), facts["sources"]
             if key not in sources:
                 for module, _ in refs:
-                    importlib.import_module(module)
+                    ensure_imported(module)
                 kernel = _callable(*root)._primal
                 # The frozen capture has already resolved method receivers. Give
                 # the normal source digester their canonical lexical targets.
                 lexical = SimpleNamespace(functions={(kernel.func, i): ref for i, ref in enumerate(refs)},
                                           constants={}, struct_types={}, methods={})
                 new, prior = _source_facts(kernel, lexical, relocator.syntax, None, None,
-                                           portable=True, prior_syntax=change[0])
+                                           portable=True, prior_syntax=change[0], frozen_rows=lexical_rows)
                 if prior != facts["sources"]:
                     raise SliceUnavailable("Caller lexical bindings changed")
                 sources[key] = new

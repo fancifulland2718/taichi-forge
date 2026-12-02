@@ -338,14 +338,15 @@ def link_replacements(old, part, mapping, targets, changed_modules, out, deps, c
     projections = set(changed_modules) | {source_module(old.manifest, d)
                                           for s in mapping for d in original[s]["definitions"]}
     host_paths = {"host/" + m.replace(".", "/") + suffix for m in projections for suffix in (".py", "/__init__.py")}
+    output_root, previous_root, partial_root = out.resolve(), old.path.resolve(), part.path.resolve()
     for name in old.manifest["files"]:
         src = old.path / name
         if name in host_paths:
             src = part.path / name
             old.manifest["files"][name] = part.manifest["files"][name]
         dest = out / name
-        if not dest.resolve().is_relative_to(out.resolve()) or not src.resolve().is_relative_to(
-                (part.path if name in host_paths else old.path).resolve()):
+        if not dest.resolve().is_relative_to(output_root) or not src.resolve().is_relative_to(
+                partial_root if name in host_paths else previous_root):
             raise ValueError("Out-of-tree package file: " + name)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)

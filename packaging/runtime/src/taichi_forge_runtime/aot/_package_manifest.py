@@ -16,8 +16,9 @@ _POOL = "entry_contract_records"
 _STORAGE_VERSION = 99
 
 
-def _json(value):
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+# Entry fragments all use the same wire encoding. encode() creates a fresh
+# traversal for each value and can reuse these encoder options across entries.
+_json = json.JSONEncoder(ensure_ascii=True, separators=(",", ":")).encode
 
 
 def _fragments(section):
