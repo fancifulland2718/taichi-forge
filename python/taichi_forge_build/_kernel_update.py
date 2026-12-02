@@ -306,7 +306,7 @@ def rebuild(work, request, recovery):
             stage = work / "complete"
             stage.mkdir()
             if structural:
-                digest, removed_symbols = _root_update.link(old, part, structural, report, ownership, deps, current_deps, stage)
+                file_manifest, removed_symbols = _root_update.link(old, part, structural, report, ownership, deps, current_deps, stage)
             elif dispatch:
                 if (current_deps["unreplayable_callables"] is None
                         or (callees - revisit).intersection(current_deps["unreplayable_callables"])):
@@ -336,8 +336,8 @@ def rebuild(work, request, recovery):
                             or deps["imports"][symbol] != current_deps["imports"][new]):
                         return False
             if not structural:
-                digest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps,
-                                           sealed=sealed.symbols if sealed else ())
+                file_manifest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps,
+                                                  sealed=sealed.symbols if sealed else ())
     if log:
         log.stage("write updated dependency records")
     if structural:
@@ -377,7 +377,10 @@ def rebuild(work, request, recovery):
                              sealed_rejections=len(sealed.negative),
                              helper_caller_relinks=partial_state["produce"]["helper_caller_relinks"] + len(sealed.symbols),
                              helper_rejection_reuses=partial_state["produce"]["helper_rejection_reuses"] + len(sealed.negative))
-    state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection), tcm_sha256=digest)
+    state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection),
+                 tcm_sha256=file_manifest["tcm_sha256"])
+    if request.get("files_only"):
+        (work / "file-manifest.json").write_bytes(encoded(file_manifest))
     state.pop("host_queries", None)
     if "host_queries" in partial_state:
         state["host_queries"] = partial_state["host_queries"]

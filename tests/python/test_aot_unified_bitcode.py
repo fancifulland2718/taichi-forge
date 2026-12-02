@@ -5,6 +5,7 @@ import subprocess
 import sys
 import textwrap
 import zipfile
+from pathlib import Path
 
 import pytest
 import taichi_forge as ti
@@ -866,8 +867,28 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
         index = FrozenBuildCache(tmp_path / (cache + "-receipt"), inputs=[src], toolchain=[], settings="value-helper",
                                  unified_library=(src, tmp_path / cache))
         try:
-            ti.aot.export_package(importlib.import_module(path.stem), tmp_path / label, arch=[ti.cpu],
-                                  artifact_format="unified-bc-library", source_root=src, build_cache=index)
+            output = tmp_path / label
+            files_only = label in ("body", "fresh")
+            with monkeypatch.context() as checks:
+                if label == "body":
+                    read_bytes = Path.read_bytes
+
+                    def read_without_reopening_manifest(file):
+                        assert file != output / "package.json"
+                        return read_bytes(file)
+
+                    checks.setattr(Path, "read_bytes", read_without_reopening_manifest)
+                manifest = ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
+                                                 artifact_format="unified-bc-library", source_root=src,
+                                                 build_cache=index, files_only=files_only)
+            published = json.loads((output / "package.json").read_bytes())
+            if files_only:
+                assert "entries" not in manifest["base"] and "entries" in published["base"]
+                assert manifest["base"]["files"] == published["base"]["files"]
+                assert manifest["tcm_sha256"] == published["tcm_sha256"]
+                assert manifest["targets"] == published["targets"]
+            else:
+                assert manifest == published
         finally:
             sys.modules.pop(path.stem, None)
         stats = json.loads((tmp_path / cache / "unified/latest.json").read_bytes())["produce"]

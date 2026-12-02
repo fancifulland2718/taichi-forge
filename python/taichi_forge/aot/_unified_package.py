@@ -604,9 +604,11 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
                       RuntimeWarning, stacklevel=2)
 
 
-def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None):
+def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None,
+                   files_only=False):
     from taichi_forge._lib import core
     from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._frozen import manifest_for_files
     from taichi_forge_build._build_log import build_log
     from taichi_forge_runtime.aot._package_manifest import encode_manifest
     from ._package import PackageExportError, _publish_package
@@ -636,7 +638,8 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             raise ValueError("The frozen numerical source root must match the export source root")
         # One recipe can request different roots, targets or compiler settings.
         build_cache = frozen.producer_cache
-        restored = frozen.restore_unified_export(output, root_files, targets, capability_sets, options)
+        restored = frozen.restore_unified_export(output, root_files, targets, capability_sets, options,
+                                                 files_only=files_only)
         if restored is not None:
             if log:
                 log.finish()
@@ -696,4 +699,4 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 shutil.rmtree(staging)
     if log:
         log.finish()
-    return document
+    return manifest_for_files(document) if files_only else document

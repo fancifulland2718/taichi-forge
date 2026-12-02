@@ -13,10 +13,18 @@ import zlib
 from taichi_forge.aot import _unified_package as linker
 from taichi_forge_runtime.aot._entry_blocks import ENTRY_PREFIX, pack_entry_blocks, read_entry
 from taichi_forge_runtime.aot._package_manifest import decode_manifest, encode_manifest, materialize_manifest
+from ._digests import file_digest
+from ._frozen import manifest_for_files
 
 
 def encoded(value):
     return json.dumps(value, separators=(",", ":")).encode()
+
+
+def write_linked_manifest(document, manifest, out):
+    result = dict(document, base=encode_manifest(manifest), tcm_sha256=file_digest(out / "code.tcm"))
+    (out / "package.json").write_bytes(encoded(result))
+    return manifest_for_files(result)
 
 
 class View:
@@ -352,7 +360,4 @@ def link_replacements(old, part, mapping, targets, changed_modules, out, deps, c
         shutil.copyfile(src, dest)
     _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm",
                    changed_arguments=changed_arguments, sealed=sealed)
-    result = dict(old.document, base=encode_manifest(old.manifest),
-                  tcm_sha256=hashlib.sha256((out / "code.tcm").read_bytes()).hexdigest())
-    (out / "package.json").write_bytes(encoded(result))
-    return result["tcm_sha256"]
+    return write_linked_manifest(old.document, old.manifest, out)

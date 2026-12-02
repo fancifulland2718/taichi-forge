@@ -21,6 +21,15 @@ def _encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
+def manifest_for_files(document):
+    """Project the published manifest fields needed to verify and package its files."""
+    base = document.get("base", document)
+    keys = ("version", "kind", "target", "target_capabilities", "artifact_format",
+            "module_roots", "files", "host_paths")
+    projected = {key: base[key] for key in keys if key in base}
+    return dict(document, base=projected) if "base" in document else projected
+
+
 def _install_cache_file(source, target):
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
         tmp = Path(stream.name)
@@ -122,7 +131,7 @@ class FrozenBuildCache:
         self._wheel_only = self.wheel_sources.intersection(self.last.get("wheel_only", ()))
         self.memo = self.last.get("toolchain", {})
 
-    def restore_unified_export(self, output, roots, targets, capabilities, options):
+    def restore_unified_export(self, output, roots, targets, capabilities, options, *, files_only=False):
         """Restore or update a complete unified export for this compiler request."""
         # A deterministic build script may already have checked its retained
         # output before importing the frontend. Bind that same input snapshot
@@ -136,11 +145,15 @@ class FrozenBuildCache:
             self.key = self._key(self.snapshot_files)
         if (self._declared_key is None or self.key == self.last.get("key")) and self.reuse(output):
             self._record_copy(output)
-        elif self.rebuild_kernel(output, options=options, worker_path=worker_path):
-            self._record(output, inputs_verified=True)
         else:
-            return None
-        return json.loads((output / "package.json").read_bytes())
+            rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only)
+            if not rebuilt:
+                return None
+            self._record(output, inputs_verified=True)
+            if isinstance(rebuilt, dict):
+                return rebuilt
+        document = json.loads((output / "package.json").read_bytes())
+        return manifest_for_files(document) if files_only else document
 
     def _snapshot(self):
         files = {}
@@ -382,7 +395,7 @@ class FrozenBuildCache:
             return root
         return None
 
-    def rebuild_kernel(self, output, *, options=None, worker_path=None):
+    def rebuild_kernel(self, output, *, options=None, worker_path=None, files_only=False):
         """Try local unified kernel edits using the previous complete frozen result."""
         if not self.last.get("producer_records"):
             return False
@@ -423,7 +436,7 @@ class FrozenBuildCache:
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
                            records=self.last["producer_records"], structural=structural, body_only=not host,
-                           host_query_builds=builds,
+                           host_query_builds=builds, files_only=files_only,
                            record_files=[str(p) for p in self._producer_inputs()])
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
@@ -465,6 +478,7 @@ class FrozenBuildCache:
             result.check_returncode()
             if self._snapshot() != self.key:
                 return False
+            file_manifest = json.loads((work / "file-manifest.json").read_bytes()) if files_only else None
             (work / "complete").rename(output)
             import warnings
 
@@ -485,7 +499,7 @@ class FrozenBuildCache:
             except OSError as error:
                 warnings.warn(f"Published the package but could not update its optional producer cache: {error}",
                               RuntimeWarning, stacklevel=2)
-            return True
+            return file_manifest if files_only else True
 
     def _stage_host_arguments(self, previous, stage, changes):
         from ._host_arguments import projected_argument_files

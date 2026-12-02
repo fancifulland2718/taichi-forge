@@ -2008,7 +2008,7 @@ def _publish_package(staging, output):
 
 
 def export_package(package, output, *, arch=None, caps=None, source_root=None, artifact_format=None,
-                   build_cache=True):
+                   build_cache=True, files_only=False):
     """Export decorated definitions without executing a model to discover coverage.
 
     ``check_package`` runs this same declaration phase without compilation.
@@ -2036,6 +2036,8 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     can reuse their compiled objects before capture after a local edit.
     Keep the referenced output for full-package
     hits. A missing optional object takes the ordinary compile path.
+    Set ``files_only=True`` to return the targets, module roots and file inventory
+    used for distribution. The output directory always contains the full package.
     """
     from ._package_compilation import PackageCompilation
 
@@ -2051,6 +2053,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     elif build_cache is False:
         build_cache = None
     from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._frozen import manifest_for_files
 
     frozen = isinstance(build_cache, FrozenBuildCache)
     if frozen and artifact_format != "unified-bc-library":
@@ -2061,7 +2064,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     if artifact_format == "unified-bc-library":
         from ._unified_package import export_library
 
-        return export_library(package, output, arch, caps, source_root, build_cache)
+        return export_library(package, output, arch, caps, source_root, build_cache, files_only=files_only)
     from taichi_forge_build._build_log import build_log
 
     log = build_log("producer")
@@ -2084,7 +2087,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
             if log:
                 log.write("up to date (whole package reused)")
                 log.finish()
-            return cached
+            return manifest_for_files(cached) if files_only else cached
     if log:
         mode = "incremental attempt" if cache and cache.previous else "cold"
         log.stage(f"{mode}: resolve declarations")
@@ -2095,7 +2098,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
                                  log=log)
     if log:
         log.finish()
-    return result
+    return manifest_for_files(result) if files_only else result
 
 
 def _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,

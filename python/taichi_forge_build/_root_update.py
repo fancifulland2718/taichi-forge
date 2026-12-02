@@ -3,7 +3,6 @@ import json
 import re
 import shutil
 
-from ._digests import file_digest
 
 
 def belongs(name, root):
@@ -135,8 +134,7 @@ def _replace(old, new, removed, added):
 
 
 def link(old, part, root, report, ownership, deps, current_deps, out):
-    from taichi_forge_runtime.aot._package_manifest import encode_manifest
-    from ._unified_relink import _write_entries, encoded
+    from ._unified_relink import _write_entries, write_linked_manifest
 
     prior, new = old.manifest, part.manifest
 
@@ -226,6 +224,4 @@ def link(old, part, root, report, ownership, deps, current_deps, out):
     _write_entries(old, part, roots, m, removed, added, signatures,
                    lambda name: "\n".join(lines).encode() if name == "__content__" else None,
                    deps, current_deps, out / "code.tcm")
-    digest = file_digest(out / "code.tcm")
-    (out / "package.json").write_bytes(encoded(dict(old.document, base=encode_manifest(m), tcm_sha256=digest)))
-    return digest, removed
+    return write_linked_manifest(old.document, m, out), removed
