@@ -7,7 +7,8 @@ import pytest
 from scripts.ci_candidate import verify_inputs
 
 
-def test_candidate_uses_producer_record_and_native_inputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native_path", ["taichi/python/binding.cpp", "python/taichi_forge_build/native.cpp"])
+def test_candidate_uses_producer_record_and_native_inputs(tmp_path, monkeypatch, native_path):
     monkeypatch.chdir(tmp_path)
     subprocess.run(["git", "init", "-q"], check=True)
 
@@ -26,7 +27,8 @@ def test_candidate_uses_producer_record_and_native_inputs(tmp_path, monkeypatch)
     verify_inputs(record, run, "123", native)
     shim = commit("python/taichi_forge/frontend.py")
     verify_inputs(record, run, "123", shim)
+    verify_inputs(record, run, "123", commit("python/taichi_forge_build/cache.py"))
     with pytest.raises(ValueError, match="producer"):
         verify_inputs(record, run, "456", shim)
     with pytest.raises(ValueError, match="changed inputs"):
-        verify_inputs(record, run, "123", commit("taichi/python/binding.cpp"))
+        verify_inputs(record, run, "123", commit(native_path))

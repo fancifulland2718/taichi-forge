@@ -9,6 +9,7 @@ Forge 的 PR 和发行资格由本仓库的源码、测试及发行产物判定�
 | 改动 | 可以从哪项结果作判断 |
 | --- | --- |
 | 文档、发行约束、AOT 执行计划或值编码 | PR 自动运行 `contracts`，从 checkout 检查发行约束，并对实际的 AOT 编码、解码和布局执行断言。例如改了数组布局，先看带填充的 NumPy 视图是否仍按预期编码。 |
+| 增量 AOT 构建 | PR 用源码检查换行符变化时 kernel 摘要覆盖的字节，以及已有 receiver 的模板特化何时还能复用。Linux CPU 候选还会修改两个公开模块中的一个，重新导出并运行：输入 7 经更新模块乘 3，再经另一模块加 1，结果须为 22。撤销改动后，导出目录逐文件与初次构建一致。 |
 | C++ JSON 解析或 PrimitiveWorkspace 工作区管理 | 查看 Linux 和 Windows 的 `Host C++ tests`。两边都编译当前实现，能发现数值解析差异、工作区复用或并发行为回归。其他原生文件变化也可能触发该作业；它编译的范围见[主机测试目标](../../ci/host-tests/CMakeLists.txt)。 |
 | 编译器、JIT 缓存、AOT 生产消费或 runtime/shim 绑定 | 评审时看下文的 Linux CPU 候选及受影响用例。例如改了模板特化，主机 C++ 作业即使全绿，也还要看安装本次 shim 后，两个特化输入是否分别得到了预期数值。改动涉及原生实现时用本次构建的 runtime。 |
 | 准备发行 | 用完整平台和 Python 矩阵确认将交付的那组 wheel 可安装、可加载、能配对。单独验证 Windows shim 可选 `validation_platform=windows`。构建资格与正式上传分别操作。[发行流程](../design/pypi_release.md) |

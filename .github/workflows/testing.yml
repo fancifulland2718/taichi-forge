@@ -44,14 +44,15 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install pytest==9.1.1 packaging==26.0 PyYAML==6.0.4 cmake==3.31.10 numpy==2.2.6
-      - run: python -m compileall -q python/taichi_forge packaging/runtime/src scripts
+      - run: python -m compileall -q python/taichi_forge python/taichi_forge_build packaging/runtime/src scripts
       - run: python -m pytest -q -rs tests/release
-      - name: Exercise source AOT plan and value-layout contracts
-        # These two suites use the pure runtime consumer. The common DSL
-        # conftest initializes the installed native extension for other suites.
+      - name: Test AOT build inputs, execution plans and value layout from source
+        # These suites work without initializing a native backend.
         env:
-          PYTHONPATH: packaging/runtime/src
-        run: python -m pytest --noconftest -q tests/python/test_aot_execution_plan.py tests/python/test_aot_value_encoding.py
+          PYTHONPATH: python:packaging/runtime/src
+        run: |
+          python -m pytest --noconftest -q tests/python/test_frozen_build_inputs.py \
+            tests/python/test_aot_execution_plan.py tests/python/test_aot_value_encoding.py
 
   host:
     needs: contracts

@@ -27,7 +27,7 @@ def verify_inputs(record, run, run_id, head):
     unsafe = [
         os.fsdecode(name) for name in changed if name and name not in ci_only
         and not name.startswith((b"tests/python/", b"tests/release/", b"docs/", b"ci/host-tests/"))
-        and not (name.startswith(b"python/taichi_forge/") and name.endswith(b".py"))
+        and not (name.startswith((b"python/taichi_forge/", b"python/taichi_forge_build/")) and name.endswith(b".py"))
     ]
     if unsafe:
         raise ValueError(f"Build a runtime from this checkout; changed inputs: {unsafe[:5]}")
