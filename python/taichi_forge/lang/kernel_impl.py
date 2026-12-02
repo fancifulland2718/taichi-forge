@@ -1961,6 +1961,7 @@ class Kernel:
 
         tmps = []
         callbacks = []
+        numpy_copies = {}
 
         launch_ctx = t_kernel.make_launch_context()
         if _grid_residency_waves is not None:
@@ -2068,11 +2069,17 @@ class Kernel:
                     )
                 elif v.flags.f_contiguous:
                     # TODO: A better way that avoids copying is saving strides info.
-                    tmp = np.ascontiguousarray(v)
-                    # Purpose: DO NOT GC |tmp|!
-                    tmps.append(tmp)
-
-                    callbacks.append(functools.partial(np.copyto, v, tmp))
+                    # Repeated bindings of the same Fortran layout must share
+                    # storage in the kernel and be copied back only once.
+                    # Include the full shape, before stripping element axes.
+                    copy_key = (v.ctypes.data, v.shape, v.dtype)
+                    tmp = numpy_copies.get(copy_key)
+                    if tmp is None:
+                        tmp = np.ascontiguousarray(v)
+                        numpy_copies[copy_key] = tmp
+                        # Purpose: DO NOT GC |tmp|!
+                        tmps.append(tmp)
+                        callbacks.append(functools.partial(np.copyto, v, tmp))
                     launch_ctx.set_arg_external_array_with_shape(
                         indices, int(tmp.ctypes.data), tmp.nbytes, array_shape, 0
                     )

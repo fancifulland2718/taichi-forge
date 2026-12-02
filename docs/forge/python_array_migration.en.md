@@ -68,6 +68,14 @@ before reset and load that host copy into the newly allocated ndarray. Saved
 vector element accessors and StructNdarray member views belong to the old
 allocation as well; reacquire them from the new array.
 
+Binding the same Fortran-contiguous array (or a full view with the same address,
+shape and dtype) to multiple arguments now preserves shared modifications instead
+of overwriting them during copy-back. Scalar/vector annotations and ArgPack members
+are covered. Differently shaped or partially overlapping Fortran views still do not
+preserve arbitrary aliasing; see H-14 in the issue inventory. For that use case,
+choose one shared C-contiguous array before calling the kernel and express the views
+through explicit indexing in the kernel.
+
 Fields also belong to their creating runtime. Recreate scalar/vector/matrix/struct
 fields and their gradient fields after reset. Old Fields, retained element accessors
 and recompiled kernels accessing them now report a lifetime error instead of the

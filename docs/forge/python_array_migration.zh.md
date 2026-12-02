@@ -52,6 +52,10 @@ ti.reset()
 `field_dim` 仍按现有弃用规则拒绝。`field.from_numpy()` 与 `ndarray.from_numpy()`
 仍允许 dtype 转换。NumPy 的 C 连续数组直接绑定、Fortran 连续数组复制回写、
 不支持的步长数组拒绝传入 kernel，均保留既有行为。
+同一个 Fortran 连续数组（或同地址、shape、dtype 的完整 view）绑定到多个参数时，
+现在保持共享修改，避免多个回写副本相互覆盖；标量／向量注解及 ArgPack 成员均覆盖。
+不同 shape 或部分重叠的 Fortran 视图仍不能保证共享修改，见问题清单 H-14。
+需要这类共享行为时，应在调用前选定一份 C 连续数组，在 kernel 内显式索引同一存储。
 
 reset 后复用注解与复用数组分配是两回事：再次 `ti.init()` 后应创建新数组。
 要保留数据，应在 reset 前调用 `to_numpy()`，再将主机副本载入新 ndarray。

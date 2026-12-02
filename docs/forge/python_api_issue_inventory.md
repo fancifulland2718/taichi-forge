@@ -15,7 +15,8 @@
 | H-11 | 高 | CPU 稀疏 struct-for 分块不整除时漏掉活动单元 | 成套 Forge build 2 和上游 1.7.4 均漏掉索引 510、511、1023。固定起点源码已有向上取整修复和回归；当前 wheel 无法验证这段源码，移交原生发布验收，未改本分支的 runtime 代码 |
 | H-12 | 高 | 单独销毁树后，保存的稀疏 SNode 调用 `deactivate_all()` 导致段错误 | 已修复：builder、构建期节点及最终树共享现有 lifetime 标记，销毁成功后拒绝访问。覆盖 finalize 前后取得的节点、独立树、tree id 复用和销毁失败；原始探针退出 139 |
 | H-13 | 中 | reset 后旧的未完成 FieldsBuilder 调用 `finalize()` 泄漏内部 `KeyError`，且错误修改 finalized 状态 | 已修复：在状态修改和读取新 runtime 配置前检查 builder 所属代际；覆盖 reset 后直接调用、重新 init 后调用及新 builder 正常工作 |
-| H-14 | 中 | 同一个 Fortran 连续 NumPy 数组作为两个 kernel 参数，转换副本相互独立，回写丢失修改 | Forge 和上游均复现：连续两次原地修改应得到 7，实际为 2；C 连续输入正常。准备检查同一布局共用转换缓冲区的局部修复 |
+| H-14 | 中 | 同一个 Fortran 连续 NumPy 数组作为两个 kernel 参数，转换副本相互独立，回写丢失修改 | 已修复同地址、shape、dtype 的重复绑定及完整 view：每次调用共用转换缓冲区并回写一次。上游也存在该问题。不同布局的重叠视图保留为明确限制，见下节 |
+| H-15 | 中 | `float`／`int` 标量注解遇到错误类型时报告内部 `AttributeError: ... to_string` | Forge 和上游均复现，包含首次调用、成功调用之后及 32/64 位默认 dtype。准备在错误路径解析 dtype 别名并报告 `TaichiRuntimeTypeError` |
 
 ## 最小复现
 
@@ -108,6 +109,10 @@ H-12：`fb.pointer(ti.i, 4).dense(ti.i, 8).place(x)` 后保存 pointer 节点，
   发现两处旧测试断言需要调整：销毁前保存诊断 ID、格式错误匹配不再固定完整格式列表。
   调整后合并运行 **73 通过、32 跳过**（GPU 用例未执行），日志
   `snode-builder-final-after.log`。包括 compile-only AOT 树的销毁／复用及导出后 JIT。
+- H-14 初始回归修复前 3 失败、2 通过；修复后数组／NumPy IO、ArgPack 及注解检查
+  49 通过、2 跳过，日志 `external-array-aliases-related-after.log`。
+  增补同一数组同时绑定为标量／向量注解、ArgPack 两成员，完整定向回归见
+  `tests/python/test_external_array_aliases.py` 和 `external-array-aliases-final.log`，7 项通过。
 
 回归入口（生命周期测试在子进程中执行，避免原生崩溃终止整个测试 worker）：
 
@@ -115,6 +120,7 @@ H-12：`fb.pointer(ti.i, 4).dense(ti.i, 8).place(x)` 后保存 pointer 节点，
 PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
   tests/python/test_field_runtime_errors.py \
   tests/python/test_snode_tree_lifetime.py \
+  tests/python/test_external_array_aliases.py \
   tests/python/test_struct_constructor_arguments.py \
   tests/python/test_matrix.py::test_matrix_ndarray_non_constant_index -q
 ```
@@ -151,9 +157,37 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
 本轮没有修改这段代码；单元范围的源码分析不能替代配套原生执行验证。
 建议原生构建／发布维护者把既有 uneven-splits 回归纳入 wheel 验收。
 
+## H-14：重复绑定修复与重叠视图边界
+
+[上游公共外部数组说明](https://github.com/taichi-dev/taichi/blob/v1.7.4/docs/lang/articles/basic/external.md)
+将 kernel 数组参数描述为引用传递。现有实现接受 Fortran 连续输入，但逐参数生成独立
+的 C 连续副本；同一输入绑定到两个参数时失去了共享存储语义。
+
+```python
+@ti.kernel
+def update(a: ti.types.ndarray(ti.i32, ndim=2), b: ti.types.ndarray(ti.i32, ndim=2)):
+    a[0, 0] = 5
+    b[0, 0] += 2
+
+values = np.zeros((3, 2), dtype=np.int32, order="F")
+update(values, values.view())  # 修复前 values[0, 0] == 2；修复后为 7。
+```
+
+本次在一次调用内按地址、完整 shape 和 dtype 共用转换副本，只回写一次。
+不跨调用缓存数据，不合并独立分配；不同的标量／向量注解和 ArgPack 成员也保持共享。
+探针 `probe_external_array_aliases.py` 及 `external-array-aliases-{forge-before,forge-after,upstream}.log`
+记录对照结果。
+
+不同 shape 的 Fortran reshape 和部分重叠的列切片仍可能丢失修改，Forge 与上游均复现。
+`probe_external_overlap.py`、`external-overlap-{forge,upstream}.log` 保留两个反例。
+这类输入不能直接共用 C 连续副本，因为各自的逻辑下标到物理位置的映射不同；
+完整支持需要外部数组绑定／代码生成提供步长语义，超出这里的局部转换修复。
+建议目前在调用前选定一份共享的 C 连续数组，并在 kernel 内通过显式索引表达视图；
+不要分别转换每个别名并期待转换后的副本仍共享。不能把本次修复解释为支持任意重叠视图。
+
 ## 下一步检查
 
-继续处置 H-14，并检查函数绑定与初始化错误恢复路径。
+继续处置 H-15，并检查函数绑定与初始化错误恢复路径。
 H-06 和 H-11 保留明确交接；持续目标保持运行。
 
 前一阶段的两项 `Program.fill_uint64` 配套验证仍保持原结论，见
