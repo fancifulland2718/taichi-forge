@@ -7,6 +7,13 @@
 
 ## 已修复，待发布
 
+FG-PYAPI-01（已确认影响 PyPI 0.7.1 与 `c1d7167a5e84` 开发源码）：
+Python `float`／`int` ndarray 注解改为跟随当前 runtime 默认类型；
+外部数组检查维数、向量／矩阵标量 dtype 及已指定的元素维度。
+11 项 CPU 定向回归通过，固定起点有 9 项失败。本源码修复待下一版本发布。
+输入检查收紧的迁移方法及扩大验证中的发行 shim 限制，见
+[迁移说明](python_array_migration.zh.md)和[验证记录](python_array_validation.md)。
+
 | 编号 | 受影响版本 | 症状与修复 | 修复发布版本 |
 | --- | --- | --- | --- |
 | F070-1 | 0.7.0 | `@ti.data_oriented` 类中的 `@ti.kernel(opt_level=...)` 方法可能在导入时要求给 `self` 添加类型标注。已修正参数化装饰器的类方法识别；保留裸 `@ti.kernel` 和模板 owner 绑定。 | 0.7.1 |

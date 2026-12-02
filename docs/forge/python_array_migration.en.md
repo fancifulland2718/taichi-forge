@@ -1,0 +1,69 @@
+# Python ndarray annotation compatibility
+
+[中文](python_array_migration.zh.md) · [Documentation](index.en.md)
+
+These are development-source fixes after 0.7.1, not changes already available
+by reinstalling the 0.7.1 wheels. Taichi 1.7.4's public ndarray programming model
+is the reference.
+
+## What changes
+
+- `ti.types.ndarray(float/int)` follows the active `default_fp/default_ip`,
+  including annotations declared before `ti.init()` and reused after reset.
+  Forge previously cached the defaults at declaration time. Explicit `ti.f32`,
+  `ti.f64`, etc. remain fixed types.
+- NumPy kernel arguments now accept these Python dtype aliases. A wrong dtype
+  reports the argument and expected/actual types instead of an internal
+  `AttributeError`.
+- An explicit `ndim` is checked even when `dtype` is omitted. For vector/matrix
+  annotations, both the scalar dtype and each specified element extent are
+  checked. Unspecified extents and dtypes remain polymorphic.
+
+The first item repairs a Forge regression. The external-array validation gaps
+also exist in upstream 1.7.4; rejecting mismatches follows its
+[documented contract](https://github.com/taichi-dev/taichi/blob/v1.7.4/docs/lang/articles/basic/ndarray.md#using-taichi-ndarrays-in-tikernel),
+rather than preserving accidental acceptance of invalid inputs.
+
+## Usage and migration
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+@ti.kernel
+def increment(values: ti.types.ndarray(float, ndim=1)):
+    for i in values:
+        values[i] += 1
+
+ti.init(arch=ti.cpu, default_fp=ti.f64)
+values = np.array([1, 2, 3], dtype=np.float64)
+increment(values)
+np.testing.assert_array_equal(values, [2, 3, 4])
+ti.reset()
+```
+
+For `ti.types.ndarray(ti.types.vector(3, ti.f32), ndim=1)`, supply an array of
+shape `(N, 3)` and dtype `np.float32`. `ndim` counts array axes, excluding the
+trailing vector/matrix axes. If the old code relied on a mismatched dtype,
+convert it explicitly (`values.astype(np.float32)`) or omit the constraint you
+intend to leave generic. If dimensionality is intentionally generic, omit
+`ndim`. Converting an array may allocate; kernel writes affect the passed array.
+
+`ti.types.ndarray()` stays generic. Historical `element_dim`/`element_shape`
+entries remain available; `field_dim` remains deprecated and rejected.
+`field.from_numpy()` and `ndarray.from_numpy()` still perform dtype conversion.
+NumPy C-contiguous direct binding, Fortran-contiguous copy-back and rejection of
+unsupported strided kernel arguments keep their existing behavior.
+
+## Intentional differences and remaining scope
+
+Forge uses `import taichi_forge as ti` and independent package versions. Its
+StructNdarray, storage views, managed DLPack interop and Graph extensions are
+intentional additions, with their own shape, device and lifetime requirements;
+they are not upstream 1.7.4 features. See [StructNdarray (Chinese)](struct_ndarray_api.zh.md),
+[interop](zero_copy_interop.en.md) and [Graph migration](graph_migration_guide.en.md).
+
+This change is confined to Python argument validation. It does not change
+compilation defaults, JIT/AOT mechanisms or native storage. CPU evidence,
+upstream/example references, and the source/released-runtime pairing limitation
+are recorded in the [validation note](python_array_validation.md).

@@ -8,6 +8,14 @@ the fixes below. The release column identifies the candidate that includes each 
 
 ## Fixed, awaiting release
 
+FG-PYAPI-01 (affected: PyPI 0.7.1 and development source at `c1d7167a5e84`):
+resolve Python `float`/`int` ndarray annotations against the active runtime;
+validate external-array rank, tensor scalar dtype and specified element extents.
+Eleven focused CPU regressions pass (nine fail at the fixed baseline).
+This source fix is awaiting the next release. See [migration](python_array_migration.en.md)
+and the [validation record](python_array_validation.md) for stricter input checks
+and the published-shim limitations of the wider test run.
+
 | ID | Affected version | Symptom and fix | Fixed in release |
 | --- | --- | --- | --- |
 | F070-1 | 0.7.0 | A method decorated with `@ti.kernel(opt_level=...)` inside a `@ti.data_oriented` class may require a type annotation for `self` at import. Fixed class-method detection for parameterized decorators, preserving bare `@ti.kernel` and template owner bindings. | 0.7.1 |

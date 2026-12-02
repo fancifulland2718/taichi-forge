@@ -1069,22 +1069,26 @@ class TaichiCallableTemplateMapper:
                         )
                 element_shape = shape[-anno.dtype.ndim :]
                 anno_element_shape = anno.dtype.get_shape()
-                if (
-                    None not in anno_element_shape
-                    and element_shape != anno_element_shape
+                if any(
+                    expected is not None and expected != actual
+                    for expected, actual in zip(anno_element_shape, element_shape)
                 ):
                     raise ValueError(
                         f"Invalid value for argument {arg_name} - required element_shape={anno_element_shape}, "
                         f"array with element shape of {element_shape} is provided"
                     )
-            elif anno.dtype is not None:
-                # User specified scalar dtype
-                if anno.dtype != dtype:
+            # Scalar constraints also apply to vector/matrix elements. Python
+            # int/float aliases must be resolved against the active runtime.
+            scalar_dtype = anno.dtype.dtype if isinstance(anno.dtype, MatrixType) else anno.dtype
+            if scalar_dtype is not None:
+                scalar_dtype = cook_dtype(scalar_dtype)
+                if scalar_dtype != dtype:
                     raise ValueError(
-                        f"Invalid value for argument {arg_name} - required array has dtype={anno.dtype.to_string()}, "
+                        f"Invalid value for argument {arg_name} - required array has dtype={scalar_dtype.to_string()}, "
                         f"array with dtype={dtype.to_string()} is provided"
                     )
 
+            if not isinstance(anno.dtype, MatrixType):
                 if anno.ndim is not None and len(shape) != anno.ndim:
                     raise ValueError(
                         f"Invalid value for argument {arg_name} - required array has ndim={anno.ndim}, "
