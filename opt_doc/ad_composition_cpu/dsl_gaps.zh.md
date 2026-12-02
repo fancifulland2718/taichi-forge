@@ -1,6 +1,6 @@
 # 从 Warp、Dr.Jit 和 JAX 看 Forge 的可微组合缺口
 
-**Forge 已能对单个 kernel 生成导数，也能跨多个 kernel 反传。最明确的缺口是复合调用的反向所有权。** Python 复合函数接管了 VJP，内部 native 算子仍可能录制第二份反向。另两个值得单独判断的问题是设备函数能否提供自己的导数或重放规则，以及求解器对外承诺哪个数学映射。它们涉及不同的调用者，用同一个回调接口并不能自然地一起解决。
+**Forge 已能跨多个 kernel 反传。现代 DSL 的实现有助于区分复合调用、设备函数和数值求解各自需要的导数合同。** Python 复合函数接管了 VJP，内部 native 算子仍可能录制第二份反向。另两个值得单独判断的问题是设备函数能否提供自己的导数或重放规则，以及求解器对外承诺哪个数学映射。它们涉及不同的调用者，用同一个回调接口并不能自然地一起解决。
 
 对照使用 Warp 1.20.0 CPU、Dr.Jit 1.5.0 LLVM 和 JAX 0.12.1 CPU。其中弹性形状优化、Warp jets 和整条流体轨迹的调度仅据对应版本源码。Forge 的版本、原型和部署测试见主报告。[Forge 基线](report.zh.md) · [对照脚本](reference_cpu.py) · [逐项数值](reference_cpu.json)
 
@@ -30,7 +30,7 @@ Warp 的 `Tape.record_func` 将回调追加到 launch 列表，数组参数用�
 - **前向模式。** Forge 的 `FwdMode` 已能传播普通 kernel 的 dual，但进入 `grad_replaced` 时只运行内部 primal，自定义 VJP 没有相配的 JVP 入口。Dr.Jit 的实例可分别实现两种方向。JAX 的 `custom_vjp` 明示排除前向变换，另有 `custom_jvp`。Warp 的隐式投影算例还展示了一个局部求导的例子，在设备函数内用一阶、二阶 jet 计算标量场的梯度和 Hessian。材料切线或局部 Newton 步若只需这类导数，应与跨 `SolvePlan` 的 JVP 分别评估。[Forge 前向测试](../../tests/python/test_ad_suppressed_kernel_mode.py#L9) · [JAX 自定义 VJP](https://github.com/jax-ml/jax/blob/jax-v0.12.1/jax/_src/custom_derivatives.py#L526-L542) · [Warp 局部 jet](https://github.com/NVIDIA/warp/blob/v1.20.0/warp/examples/optim/example_implicit_projection.py#L51-L106)
 - **Graph 与部署。** 在 Warp CPU 上，把已经捕获的 primal gather Graph 放进 Tape 回放，前向照常执行，Tape 新增 0 条记录，输入梯度为零。捕获时把 forward 和已生成的 adjoint 一起写入 Graph，再回放，得到 `[1,0,3]`。Forge 在活动 Tape 中明确拒绝普通 `Graph.run`，显式编排的梯度 Graph 和 AOT 已有 CPU 数值证据。对固定部署流程，优先核对反向入口、种子、缓冲绑定和状态寿命。只有应用确实需要对含运行时分支的任意 Graph 自动求导，才值得引入实际分支与写入版本的记录。这里的 Warp 对照使用进程内 CPU Graph。[Warp CPU replay](https://github.com/NVIDIA/warp/blob/v1.20.0/warp/_src/context.py#L14582-L14639) · [Forge Graph 的入口检查](../../python/taichi_forge/graph/_graph.py#L20165)
 
-**本阶段的判断。** 可直接定性的缺口是 native 的录制所有权，以及缺少同等层级的自定义 JVP 和设备函数局部导数入口。前向值的历史版本是所有可变缓冲方案都要面对的成本，具体保存或重放策略可以留给算子或模拟程序。Graph 自动反向和通用隐式求解仍是独立候选。若需要给 0.8.x 排第一项，修齐复合 VJP 所有权的证据最充分。这一步无需预先确定其余候选的架构。
+**对 Forge 的取舍。** Warp 的主机回调和设备重放解决不同尺度的问题，Dr.Jit 的每次调用实例适合借鉴保存值与种子传递，JAX 的方程规则适合借鉴隐式求解的前提。Forge 已有的 field AD 和矩形算子还给出另一条实际路线：从同一残差出发核对矩阵无关的方向作用、转置作用及参数收缩。录制所有权、写入语义、数值线性化、函数提升与部署应按各自的物理需求排期。主报告给出相应的 CPU 反例、负责层次与验收方式。[Forge 机制与候选路线](report.zh.md)
 
 ## 复现
 

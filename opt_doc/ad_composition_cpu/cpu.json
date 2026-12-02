@@ -140,7 +140,7 @@
     "one_step_residual": 0.14440828881994222
   },
   "repository_tests": {
-    "passed": 23,
+    "passed": 27,
     "failed": 0,
     "skipped": 0,
     "warning": "DeprecationWarning: locale.getdefaultlocale() in taichi_forge/_lib/utils.py"
