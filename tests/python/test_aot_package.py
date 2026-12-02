@@ -34952,6 +34952,7 @@ def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, mon
 
 def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     import os
+    import shutil
     import subprocess
     import sys
 
@@ -34993,7 +34994,10 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     assert report["rebuilt_public_root"] == "first"
     receipt = json.loads((cache / "frozen/last-build").read_bytes().split(b"\n", 1)[1])
     assert str(source.relative_to(src)) in receipt["kernel_modules"]
-    with Runtime("cpu") as runtime, load_package(runtime, changed) as code:
+    # Python can write Host bytecode on import. Keep the producer's retained
+    # output intact for the following incremental build.
+    deployed = shutil.copytree(changed, tmp_path / "deployed")
+    with Runtime("cpu") as runtime, load_package(runtime, deployed) as code:
         a = runtime.ndarray("i32", (1,))
         a.from_numpy(np.array([7], dtype=np.int32))
         code.module("first.support").scale(a)
