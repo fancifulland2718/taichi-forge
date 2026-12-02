@@ -319,7 +319,21 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
                 retained = [s for s in symbols if s not in removed and s in roots and s not in new_symbols]
                 if retained:
                     bindings.setdefault(name, []).append([slot, digest, retained])
-        linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings)
+        routes, implementations = {}, {}
+        if old.index["version"] == 5:
+            from ._value_functions import merge_routes, value_types
+
+            routes = json.loads(old.archive.source.read("value_routes.json"))
+            implementations = json.loads(old.archive.source.read("value_implementations.json"))
+            current_routes = getattr(part, "value_routes", None)
+            if current_routes is None:
+                current_routes = (json.loads(part.archive.source.read("value_routes.json"))
+                                  if part.index["version"] == 5 else {})
+            merge_routes(routes, removed | new_symbols, current_routes, new_symbols, implementations,
+                         sealed=getattr(part, "sealed_call_sites", (None, {})))
+            part.linked_value_types = value_types(routes)
+        linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings,
+                              value_routes=routes, implementations=implementations)
 
 
 def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=()):

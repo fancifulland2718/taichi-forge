@@ -126,7 +126,7 @@ def rebuild(work, request, recovery):
     if (state.get("preflight_without_kernels") is not True
             or Path(state["output"]) != Path(request.get("producer_output", baseline))):
         raise ValueError("Baseline has a different producer output or import-time kernel execution")
-    table = state.get("value_functions", {})
+    table = state.get("value_types", {})
     standalone = {}
     if (table.keys() & set(helpers) and not request.get("structural") and request.get("body_only", True)):
         from ._value_functions import compile_values, publish_values
@@ -134,8 +134,10 @@ def rebuild(work, request, recovery):
         standalone = compile_values(request, table)
         helpers = sorted(set(helpers) - standalone.keys())
         if not helpers and not kernels:
-            result = publish_values(baseline, work / "complete", table, standalone)
+            result = publish_values(baseline, work / "complete", table, standalone, source)
+            emissions = sum(len(variants) for variants in standalone.values())
             state.update(tcm_sha256=result["tcm_sha256"], produce=dict(rebuilt_helpers=sorted(standalone),
+                         standalone_value_functions=sorted(standalone), value_function_emissions=emissions,
                          compiled_definitions=[], rebuilt_kernels=[], helper_caller_relinks=0,
                          sealed_caller_relinks=0, unified_root_emissions=0))
             state.pop("link", None)
@@ -143,7 +145,7 @@ def rebuild(work, request, recovery):
                 (work / "file-manifest.json").write_bytes(encoded(result))
             (work / "next.json").write_bytes(encoded(state))
             if log:
-                log.write(f"updated {len(standalone)} value functions; reused all caller entries")
+                log.write(f"compiled {emissions} typed value implementations; reused all caller entries")
                 log.finish()
             return True
         # The compiler compared the actual input and inferred return types.
@@ -321,6 +323,15 @@ def rebuild(work, request, recovery):
             part = View(compiled, partial_archive)
             if sealed:
                 sealed.complete(old, part, current, work, request.get("options") or {})
+                if old.index["version"] == 5:
+                    # The sealed entries are added after the worker wrote its
+                    # archive. Include their actual typed call records at link.
+                    from ._value_functions import value_function_index
+
+                    excluded = set(partial_state.get("value_exclusions", ()))
+                    part.value_routes = value_function_index(current, part.manifest, excluded)
+                    part.sealed_call_sites = (".".join(sealed.ident), sealed.symbols)
+                    partial_state["value_exclusions"] = sorted(excluded)
                 direct_targets = sealed.bind_dispatch(old, part)
                 sealed.bind_host(old, part, direct_targets)
             current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
@@ -383,9 +394,9 @@ def rebuild(work, request, recovery):
         added = [r for p in rechecked for r in current_deps["rejection_records"][p]]
     committed = _commit_declarations(before, current, mapping, removed, added)
     records.write_bytes(encoded(committed))
-    from ._value_functions import update_value_index
-    update_value_index(table, set(mapping), partial_state.get("value_functions", {}),
-                       set(partial_state.get("value_exclusions", ())))
+    excluded = set(partial_state.get("value_exclusions", ()))
+    state["value_types"] = {name: variants for name, variants in getattr(part, "linked_value_types", {}).items()
+                            if name in table and name not in excluded}
     # Only the last transition is retained. The next build collects rows for
     # its live captures again, dropping any obsolete rows from this transition.
     packed = encoded(rows)
@@ -409,17 +420,18 @@ def rebuild(work, request, recovery):
     if standalone:
         # Rebuilt callers may already refer to the new helper or use a new ABI.
         # Apply the prepared implementations to the remaining typed bindings.
-        linked_table = state["value_functions"]
+        linked_table = state["value_types"]
         if any(name not in linked_table or set(linked_table[name]) - bodies.keys()
                for name, bodies in standalone.items()):
             raise _NeedsCallerBuild("Value function coverage changed in the rebuilt callers")
         next_stage = work / "bound"
         used = {name: {abi: bodies[abi] for abi in linked_table[name]} for name, bodies in standalone.items()}
-        file_manifest = publish_values(stage, next_stage, linked_table, used)
+        file_manifest = publish_values(stage, next_stage, linked_table, used, source)
         stage.rename(work / "unbound")
         next_stage.rename(stage)
         state["tcm_sha256"] = file_manifest["tcm_sha256"]
         state["produce"]["standalone_value_functions"] = sorted(standalone)
+        state["produce"]["value_function_emissions"] = sum(len(variants) for variants in standalone.values())
     if request.get("files_only"):
         (work / "file-manifest.json").write_bytes(encoded(file_manifest))
     state.pop("host_queries", None)

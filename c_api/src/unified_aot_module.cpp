@@ -106,7 +106,7 @@ class SelectedDirectory final : public VirtualDir {
       }
     } else {
       const int version = int(index["version"]);
-      if (version < 1 || version > 4)
+      if (version < 1 || version > 5)
         throw aot::ArtifactLoadError("Unsupported unified LLVM index");
       const auto &base = version >= 2 ? index : index["base"];
       for (auto name : {"entries", "members"}) {
@@ -132,6 +132,39 @@ class SelectedDirectory final : public VirtualDir {
               const auto &name = string_value(item);
               if (!entries.count(name) || !helper_bindings_[name].emplace(from, to).second)
                 throw aot::ArtifactLoadError("Conflicting unified value function binding");
+            }
+          }
+        }
+      }
+      if (version == 5) {
+        const auto implementations = liong::json::parse(read(*archive_, "value_implementations.json"));
+        if (!implementations.is_obj())
+          throw aot::ArtifactLoadError("Invalid unified value implementations");
+        if (implementations.size() != 0) {
+          const auto routes = liong::json::parse(read(*archive_, "value_routes.json"));
+          for (const auto &[helper, variants] : implementations.fields()) {
+            if (!variants.is_obj() || !routes.is_obj() || !routes.obj.inner.count(helper))
+              throw aot::ArtifactLoadError("Unknown unified value function");
+            const auto &abis = routes[helper];
+            for (const auto &[abi, implementation] : variants.fields()) {
+              const auto &digest = string_value(implementation);
+              if (!is_digest(digest) || !abis.is_obj() || !abis.obj.inner.count(abi))
+                throw aot::ArtifactLoadError("Invalid unified value function implementation");
+              value_units_.insert(digest);
+              const auto &slots = abis[abi];
+              if (!slots.is_obj())
+                throw aot::ArtifactLoadError("Invalid unified value function slots");
+              for (const auto &[slot, symbols] : slots.fields()) {
+                if (!is_digest(slot) || !symbols.is_arr())
+                  throw aot::ArtifactLoadError("Invalid unified value function slot");
+                if (slot == digest)
+                  continue;
+                for (const auto &symbol : symbols.elems()) {
+                  const auto &name = string_value(symbol);
+                  if (!entries.count(name) || !helper_bindings_[name].emplace(slot, digest).second)
+                    throw aot::ArtifactLoadError("Conflicting unified value function binding");
+                }
+              }
             }
           }
         }

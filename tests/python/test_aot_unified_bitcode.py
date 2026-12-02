@@ -996,11 +996,12 @@ def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, 
         """)
     second = initial.replace("return x + 1", "return x + 4", 1).replace(
         "left(x: ti.i64) -> ti.i32", "left(x: (ti.i64)) -> (ti.i32)")
-    changed_kernel = second.replace("return right(x)", "return right(x) + 2")
+    comment = second.replace("return x + 4", "# Same expression.\n    return x + 4") + "\n# Module note.\n"
+    changed_kernel = comment.replace("return right(x)", "return right(x) + 2")
     third = changed_kernel.replace("x + 4", "x + 7").replace("def right(x: ti.i64) -> ti.i32", "def right(x: ti.i64) -> ti.i64")
     value = 2**32 + 3
     for label, text, expected in (("seed", initial, (4, 4)), ("body", second, (7, 4)),
-                                  ("kernel", changed_kernel, (7, 6)), ("mixed", third, (10, value + 3)),
+                                  ("comment", comment, (7, 4)), ("kernel", changed_kernel, (7, 6)), ("mixed", third, (10, value + 3)),
                                   ("again", third.replace("x + 7", "x - 1"), (2, value + 3))):
         path.write_text(text, encoding="utf8")
         sys.modules.pop(path.stem, None)
@@ -1008,8 +1009,13 @@ def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, 
                                  unified_library=(src, tmp_path / "cache"))
         output = tmp_path / label
         try:
-            ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
-                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+            with monkeypatch.context() as scoped:
+                if label == "comment":
+                    def unexpected_worker(*args, **kwargs):
+                        raise AssertionError("A comment-only edit started a producer process")
+                    scoped.setattr("subprocess.Popen", unexpected_worker)
+                ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
+                                      artifact_format="unified-bc-library", source_root=src, build_cache=cache)
         finally:
             sys.modules.pop(path.stem, None)
         stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
@@ -1020,14 +1026,88 @@ def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, 
             assert stats["rebuilt_kernels"] == ["separate_values.b"]
         with zipfile.ZipFile(output / "code.tcm") as archive:
             roots = json.loads(archive.read("unified_llvm.json"))["entries"]
+            fixed = {name: archive.read(name) for name in archive.namelist()
+                     if name != "value_implementations.json" and not name.startswith("value_functions/")}
+            selected = json.loads(archive.read("value_implementations.json"))
         if label == "seed":
             original_roots = roots
+            original_fixed = fixed
         if label == "body":
             assert roots == original_roots
+            assert fixed == original_fixed
+            assert stats["value_function_emissions"] == 1
+            published = json.loads((output / "package.json").read_bytes())["base"]
+            assert published["sources"][path.stem] == hashlib.sha256(text.encode("utf8")).hexdigest()
+            assert list(selected) == ["separate_values.left"]
+            assert len(selected["separate_values.left"]) == 1
+        if label == "comment":
+            assert (output / "code.tcm").read_bytes() == (tmp_path / "body/code.tcm").read_bytes()
+            assert stats["standalone_value_functions"] == []
+            assert stats["value_function_emissions"] == 0
         ti.init(arch=ti.cpu, enable_fallback=False, offline_cache=True, offline_cache_file_path=str(tmp_path / "device-cache"))
         try:
             with ti.aot.borrow_runtime() as rt, load_package(rt, output) as pkg:
                 assert (pkg.host.a(value), pkg.host.b(value)) == expected
+        finally:
+            ti.reset()
+
+
+def test_unified_serial_and_parallel_calls_share_an_editable_value_function(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "shared_transform.py"
+    source = textwrap.dedent("""\
+        import taichi_forge as ti
+
+        @ti.func
+        def transform(q):
+            x = q[0] + q[1]
+            return ti.Vector([x, q[1]])
+
+        @ti.kernel
+        def serial(q: ti.types.vector(2, ti.f32)) -> ti.f32:
+            return transform(q)[0]
+
+        @ti.kernel
+        def both(q: ti.types.vector(2, ti.f32), n: ti.i32) -> ti.f32:
+            value = transform(q)[0]
+            for i in range(n):
+                value += transform(q)[0]
+            return value
+        """)
+    for label, text, value in (("base", source, 7), ("edit", source.replace("q[0] + q[1]", "q[0] * q[1]"), 12)):
+        path.write_text(text, encoding="utf8")
+        cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="serial-formula",
+                                 unified_library=(src, tmp_path / "cache"))
+        output = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        with zipfile.ZipFile(output / "code.tcm") as archive:
+            raw = archive.read("value_routes.json")
+            if label == "base":
+                original = raw
+                abis = json.loads(raw)["shared_transform.transform"]
+                (units,) = abis.values()
+                (symbols,) = units.values()
+                assert len(symbols) == 2
+            else:
+                assert raw == original
+                stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+                assert stats["rebuilt_helpers"] == ["shared_transform.transform"]
+                assert stats["helper_caller_relinks"] == stats["unified_root_emissions"] == 0
+        ti.init(arch=ti.cpu, enable_fallback=False)
+        try:
+            with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as package:
+                q = [3.0, 4.0]
+                assert package.host.serial(q) == value
+                assert package.host.both(q, 2) == 3 * value
         finally:
             ti.reset()
 

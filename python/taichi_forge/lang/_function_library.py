@@ -128,7 +128,13 @@ class FunctionLibrary:
                                 )
                             ):
                                 supported = False
-            self._function_templates[source] = (supported or infer_tensor, projection, infer_tensor)
+            serial_value = False
+            if self.infer_tensor_returns and (supported or infer_tensor):
+                from taichi_forge_build._kernel_edits import value_formula_interface
+
+                result = value_formula_interface(tree.body[0], known_tensor_constructor=infer_tensor)
+                serial_value = result == "value" or infer_tensor and result is not None
+            self._function_templates[source] = (supported or infer_tensor, projection, infer_tensor, serial_value)
         return self._function_templates[source]
 
     def library_function(self, source, args, *, dependencies=None, analysis=None):
@@ -138,10 +144,10 @@ class FunctionLibrary:
         A terminal projection retains its parameter types. A portable package
         may also declare a fresh tensor return from the typed DSL expression.
         """
-        if not self.function_library or not self.thread_local_call:
+        if not self.function_library or not (self.thread_local_call or self.infer_tensor_returns):
             return None
-        supported, projection, infer_tensor = self._function_template(source)
-        if not supported:
+        supported, projection, infer_tensor, serial_value = self._function_template(source)
+        if not supported or not self.thread_local_call and not serial_value:
             return None
 
         from taichi_forge.lang._local_tensor import ModelTensor, is_model_value
@@ -205,8 +211,14 @@ class FunctionLibrary:
             signature.append((index, str(dtype), shape))
         if not source._can_auto_promote(arguments, allow_spirv=self.allow_spirv):
             return None
-        if infer_tensor and any(id(arg.annotation) not in primitive_types.type_ids
-                                and not isinstance(arg.annotation, MatrixType) for arg in arguments):
+        if (infer_tensor or not self.thread_local_call) and any(
+                id(arg.annotation) not in primitive_types.type_ids and not isinstance(arg.annotation, MatrixType)
+                for arg in arguments):
+            return None
+        # A pure value helper has no loop or task-local resources. A serial
+        # device call may use the same outlined ABI as a parallel caller.
+        # Leave all-Python operands available to compile-time evaluation.
+        if not self.thread_local_call and not any(isinstance(arg, Expr) for arg in args):
             return None
         returns = source.return_type
         if projection:

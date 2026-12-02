@@ -105,7 +105,8 @@ class PackageCompilation(FunctionLibrary):
         return SimpleNamespace(_primal=self.kernels[source], _kernel_owner=getattr(entry, "_kernel_owner", None))
 
     def library_function(self, source, args, *, dependencies=None):
-        if not self.function_library or not self.thread_local_call:
+        if not self.function_library or not self.thread_local_call and not (
+                self.portable and self._function_template(source)[3]):
             return None
         if self.spirv_dependencies is not None:
             # The component records resource captures just as it does on LLVM.

@@ -250,6 +250,19 @@ def _worker(request):
     # Link the encoded documents directly after retiring the compiler. Passing
     # them through individual scratch files would require a second lookup and
     # read per entry even for a two-root incremental rebuild.
+    value_routes = {}
+    exclusions = set()
+    if cache is not None and cache.object_context is not None:
+        from taichi_forge_build._value_functions import value_function_index, value_types
+        value_routes = value_function_index(declarations, manifest, exclusions)
+    if projection.reused:
+        destination = projection.staging / "code.tcm"
+        with zipfile.ZipFile(destination) as archive:
+            stored = json.loads(archive.read("value_routes.json")) if "value_routes.json" in archive.namelist() else {}
+            selected = (json.loads(archive.read("value_implementations.json")) if stored else {})
+        if stored != value_routes or selected:
+            destination.replace(directory.parent / "baseline.tcm")
+            projection.reused = False
     if not projection.reused:
         if log:
             log.stage("link and write code.tcm")
@@ -263,7 +276,7 @@ def _worker(request):
             if not roots or len(roots) != len(rows):
                 raise ValueError("Invalid unified LLVM entry table")
             _write_library(archive, baseline, roots, _module_members(module, manifest, documents),
-                           directory.parent / "bodies", manifest)
+                           directory.parent / "bodies", manifest, value_routes=value_routes)
     elif log:
         log.write("reused complete code.tcm")
     if log:
@@ -274,9 +287,7 @@ def _worker(request):
             version=3, context=cache.object_context, native_context=cache.native_context,
             produce=counts, link_inputs=projection.link_inputs, preflight_without_kernels=preflight_without_kernels,
             entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))
-        from taichi_forge_build._value_functions import value_function_index
-        exclusions = set()
-        statistics["value_functions"] = value_function_index(declarations, manifest, exclusions)
+        statistics["value_types"] = value_types(value_routes)
         if selection is not None:
             statistics["value_exclusions"] = sorted(exclusions)
         if host_queries is not None:
@@ -397,7 +408,7 @@ class _CompressedMembers:
         return True
 
 
-def _write_library(archive, baseline, roots, records, directory, manifest, *, value_bindings=()):
+def _write_library(archive, baseline, roots, records, directory, manifest, *, value_bindings=(), value_routes=None, implementations=None):
     """Link logical records and numerical units in the same order for full and partial builds."""
     members = {}
     written = set()
@@ -422,7 +433,15 @@ def _write_library(archive, baseline, roots, records, directory, manifest, *, va
             member = f"value_functions/{digest}.bc"
             if not baseline.copy_to(archive, member):
                 raise ValueError("Missing bound value function " + digest)
+    if value_routes:
+        if value_bindings:
+            raise ValueError("Cannot mix legacy and fixed unified helper bindings")
+        index.update(version=5, unit_blocks=blocks)
+        _write_member(archive, "value_routes.json", _bytes(value_routes, sort_keys=True))
     _write_member(archive, "unified_llvm.json", _bytes(index))
+    if value_routes:
+        from taichi_forge_build._value_functions import write_implementations
+        write_implementations(archive, baseline, implementations or {}, {})
 
 
 def _write_units(archive, directory, baseline, roots, manifest):

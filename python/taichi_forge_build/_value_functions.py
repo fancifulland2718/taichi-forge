@@ -62,29 +62,40 @@ def value_function_index(records, manifest, exclusions=None):
             for name, variants in rows.items() if name not in blocked and variants}
 
 
-def update_value_index(table, removed, partial, blocked):
-    """Only recompute receipts belonging to the replaced definitions."""
-    for name in list(table):
-        if name in blocked:
-            del table[name]
-            continue
-        variants = table[name]
+def value_types(routes):
+    """Keep only concrete ABIs and their base implementations in the scheduler."""
+    return {name: {abi: sorted(units) for abi, units in variants.items()}
+            for name, variants in routes.items()}
+
+
+def merge_routes(routes, removed, partial, incoming, implementations, *, sealed):
+    """Entry replacement changes call sites. Ordinary value edits never enter here."""
+    edited_helper, sealed_symbols = sealed
+    for name, variants in list(routes.items()):
         for abi, units in list(variants.items()):
             for slot, symbols in list(units.items()):
-                if not removed.isdisjoint(symbols):
-                    kept = sorted(set(symbols) - removed)
-                    if kept:
-                        units[slot] = kept
-                    else:
-                        del units[slot]
+                kept = set(symbols) - removed
+                if name != edited_helper:
+                    # Sealing redirects one callee. The other call sites retain
+                    # their original slots, including any active implementation.
+                    kept.update(sealed_symbols[s] for s in symbols if s in sealed_symbols)
+                if kept:
+                    units[slot] = sorted(kept)
+                else:
+                    del units[slot]
             if not units:
                 del variants[abi]
+                implementations.get(name, {}).pop(abi, None)
         for abi, units in partial.get(name, {}).items():
             for slot, symbols in units.items():
-                by_slot = variants.setdefault(abi, {})
-                by_slot[slot] = sorted(set(by_slot.get(slot, ())) | set(symbols))
+                selected = incoming.intersection(symbols)
+                if selected:
+                    by_slot = variants.setdefault(abi, {})
+                    by_slot[slot] = sorted(set(by_slot.get(slot, ())) | selected)
         if not variants:
-            del table[name]
+            del routes[name]
+        if not implementations.get(name):
+            implementations.pop(name, None)
 
 
 def _parameter(ti, descriptor):
@@ -186,9 +197,10 @@ def compile_values(request, table):
     return result
 
 
-def publish_values(baseline, stage, table, compiled):
-    from taichi_forge.aot._unified_package import _CompressedMembers, _write_member
+def publish_values(baseline, stage, table, compiled, source_root):
+    from taichi_forge.aot._unified_package import _CompressedMembers
     from ._frozen import manifest_for_files
+    from ._host_arguments import _source_digest
     from ._unified_relink import encoded, file_digest
 
     stage.mkdir()
@@ -198,39 +210,46 @@ def publish_values(baseline, stage, table, compiled):
         elif p.name not in ("code.tcm", "package.json"):
             shutil.copyfile(p, stage / p.name)
     with zipfile.ZipFile(baseline / "code.tcm") as src, zipfile.ZipFile(stage / "code.tcm", "w") as dst:
-        index = json.loads(src.read("unified_llvm.json"))
+        # The cold linker installed the immutable call-site table. Only this
+        # small per-function implementation directory changes on a body edit.
+        implementations = json.loads(src.read("value_implementations.json"))
         members = _CompressedMembers(src)
-        bindings = dict(index.get("value_bindings", {}))
         units = {}
         for name, variants in compiled.items():
-            replacement = []
+            selected = implementations.setdefault(name, {})
             for abi, body in variants.items():
                 digest = hashlib.sha256(body).hexdigest()
-                units[digest] = body
-                for slot, symbols in table[name][abi].items():
-                    if slot != digest:
-                        replacement.append([slot, digest, symbols])
-            if replacement:
-                bindings[name] = sorted(replacement)
-            else:
-                bindings.pop(name, None)
+                if table[name][abi] == [digest]:
+                    selected.pop(abi, None)
+                else:
+                    selected[abi] = digest
+                    units[digest] = body
+            if not selected:
+                del implementations[name]
         for member in src.namelist():
-            if member != "unified_llvm.json" and not member.startswith("value_functions/"):
+            if member != "value_implementations.json" and not member.startswith("value_functions/"):
                 members.copy_to(dst, member)
-        for digest in sorted({row[1] for rows in bindings.values() for row in rows}):
-            member = f"value_functions/{digest}.bc"
-            if not members.copy_to(dst, member):
-                _write_member(dst, member, units[digest])
-        if bindings:
-            index.update(version=4, value_bindings=bindings)
-            index.setdefault("unit_blocks", [])
-        else:
-            index.pop("value_bindings", None)
-            index["version"] = 3 if index.get("unit_blocks") else 2
-            if index["version"] == 2:
-                index.pop("unit_blocks", None)
-        _write_member(dst, "unified_llvm.json", encoded(index))
+        write_implementations(dst, members, implementations, units)
     doc = json.loads((baseline / "package.json").read_bytes())
+    base = doc["base"]
+    for module in {name.rpartition(".")[0] for name in compiled}:
+        relative = Path(*module.split(".")).with_suffix(".py")
+        raw = (source_root / relative).read_bytes()
+        if module in base["sources"]:
+            base["sources"][module] = _source_digest(raw)
+        dependency = base["dependencies"]["missing_modules"].get(module)
+        if dependency is not None:
+            dependency["sha256"] = hashlib.sha256(raw).hexdigest()
     doc["tcm_sha256"] = file_digest(stage / "code.tcm")
     (stage / "package.json").write_bytes(encoded(doc))
     return manifest_for_files(doc)
+
+
+def write_implementations(archive, previous, implementations, fresh):
+    from taichi_forge.aot._unified_package import _bytes, _write_member
+
+    for digest in sorted({digest for variants in implementations.values() for digest in variants.values()}):
+        member = f"value_functions/{digest}.bc"
+        if not previous.copy_to(archive, member):
+            _write_member(archive, member, fresh[digest])
+    _write_member(archive, "value_implementations.json", _bytes(implementations, sort_keys=True))
