@@ -23,7 +23,7 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Select host checks for changes to native code or their build
+      - name: Check whether to run the standalone C++ tests
         id: scope
         shell: bash
         env:
@@ -32,7 +32,8 @@ jobs:
           set -euo pipefail
           host=true
           if [[ -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            if git diff --quiet "$BASE" HEAD -- taichi tests/cpp ci/host-tests external .gitmodules .github/workflows/testing.yml; then
+            # This standalone CMake target has no repository Python build steps.
+            if git diff --quiet --no-renames "$BASE" HEAD -- . ':(exclude)*.py' ':(exclude)*.md'; then
               host=false
             else
               rc=$?
