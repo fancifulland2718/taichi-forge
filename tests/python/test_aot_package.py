@@ -26210,6 +26210,38 @@ class Model:
 """
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_capture_survives_dense_placement_source_move(tmp_path, monkeypatch):
+    path = tmp_path / "dense_placement.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+    moved = EXPLICIT_GROUP_SOURCE.replace("        other = scope.dense", "\n        other = scope.dense")
+    for label, source in (("seed", EXPLICIT_GROUP_SOURCE), ("moved", moved), ("fresh", moved)):
+        path.write_text(source, encoding="utf8")
+        module = importlib.import_module(path.stem)
+        cache = tmp_path / ("fresh-cache" if label == "fresh" else "cache")
+        try:
+            if label == "seed":
+                model = module.Model(7, 3)
+                model.step(2.0)
+                expected = {name: getattr(model, name).to_numpy() for name in ("a", "v", "extra", "total", "ordinary")}
+            ti.aot.export_package(
+                module, tmp_path / label, arch=ti.cpu, artifact_format="unified-bc-library", build_cache=cache
+            )
+        finally:
+            sys.modules.pop(path.stem)
+        if label == "moved":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["unified_root_emissions"] == 0
+            assert stats["unified_capture_restores"] == 2
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / label) as package:
+            model = package.host.Model(7, 3)
+            model.step(2.0)
+            for name, value in expected.items():
+                np.testing.assert_array_equal(getattr(model, name).to_numpy(), value)
+    for name in ("code.tcm", "package.json"):
+        assert (tmp_path / "moved" / name).read_bytes() == (tmp_path / "fresh" / name).read_bytes()
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_explicit_groups_preserve_placement_and_lifetime(tmp_path, monkeypatch):
     from tests.python.test_aot_dense_snode_group import _compiled_nodes

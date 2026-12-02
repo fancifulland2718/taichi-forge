@@ -79,6 +79,10 @@ def _capture_declaration(item):
     if "group_builder" in result:
         result["group_builder"] = {k: v for k, v in result["group_builder"].items()
                                    if k not in ("allocation", "finalization")}
+    if "placement" in result:
+        # The Host builder locates this dense node by source position. Its
+        # resolved binding and layout are already part of numerical capture.
+        result["placement"] = {k: v for k, v in result["placement"].items() if k != "declaration"}
     if "storage_nodes" in result:
         # Host projection locates each assignment by line and column. Device
         # capture depends on the ordered named nodes and their layout.
