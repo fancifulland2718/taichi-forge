@@ -1,6 +1,8 @@
 """Identify kernel implementation edits and arithmetic edits to shared functions."""
 import ast
 import hashlib
+import io
+import tokenize
 from collections import Counter
 
 
@@ -127,21 +129,27 @@ def _local_signature(fn):
                for expr in (*annotations, fn.returns) if expr is not None for node in ast.walk(expr))
 
 
-def module_bodies(path, expected_digest, *, host_arguments=None, helper_scope=None):
+def module_bodies(path, expected_digest, *, host_arguments=None, helper_scope=None, syntax=None):
     raw = path.read_bytes()
-    if not any(tag in raw for tag in (b".kernel", b".func", b".real_func")):
+    if syntax is None and not any(tag in raw for tag in (b".kernel", b".func", b".real_func")):
         return None
     if hashlib.sha256(raw).hexdigest() != expected_digest:
         return None
-    return source_bodies(raw, host_arguments=host_arguments, helper_scope=helper_scope)
+    return source_bodies(raw, host_arguments=host_arguments, helper_scope=helper_scope, syntax=syntax)
 
 
-def source_bodies(raw, *, host_arguments=None, helper_scope=None):
+def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
     try:
         text = raw.decode("utf-8-sig")
         functions = ast.parse(text).body
+        projected_utf8 = syntax is not None and tokenize.detect_encoding(io.BytesIO(raw).readline)[0] in (
+            "utf-8", "utf-8-sig")
     except (SyntaxError, ValueError, UnicodeError):
         return None
+    if projected_utf8:
+        # Capture the original syntax before deriving the numerical outline below.
+        # A coding cookie can change how the interpreter imports the same bytes.
+        syntax.append(hashlib.sha256(ast.dump(ast.Module(body=functions, type_ignores=[])).encode()).hexdigest())
     code = text.encode("utf8")
     if host_arguments is not None and code == raw:
         from ._host_arguments import source_arguments
@@ -181,7 +189,8 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None):
         outside.update(b"\0")
         definition_start = offsets[fn.lineno - 1] + fn.col_offset
         kind = "kernel" if decorator.attr == "kernel" else "func"
-        bodies[name] = [kind, hashlib.sha256(code[definition_start:end]).hexdigest()]
+        definition = ast.dump(fn).encode() if projected_utf8 else code[definition_start:end]
+        bodies[name] = [kind, hashlib.sha256(definition).hexdigest()]
         # This identifies a candidate. The producer still compiles the exact
         # edited body and compares its bindings, requirements and imports.
         if formula is not None:

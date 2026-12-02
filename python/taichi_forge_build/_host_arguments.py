@@ -191,18 +191,29 @@ def projected_argument_files(previous, root, changes, manifest_digest):
     updates = {}
     for filename, (old_digest, new_digest, proof, outline) in changes.items():
         path = Path(filename)
-        module = ".".join(path.with_suffix("").parts)
+        module = ".".join(path.with_suffix("").parts).removesuffix(".__init__")
         rel = "host/" + path.as_posix()
-        if (module not in base["sources"] or rel not in base["files"] or module in base.get("host_contexts", {})
-                or any(row["definition"].rpartition(".")[0] == module for row in base.get("declaration_factories", ()))):
+        if module not in base["sources"] or rel not in base["files"]:
             return None
         raw = (root / path).read_bytes()
         if hashlib.sha256(raw).hexdigest() != new_digest:
             return None
+        dependency = base["dependencies"]["missing_modules"].get(module)
+        if proof is None:
+            # FrozenBuildCache compared the complete parsed module. Its published
+            # Host projection comes from the same syntax and can be reused as-is.
+            base["sources"][module] = _source_digest(raw)
+            if dependency is not None:
+                if dependency["path"] != path.as_posix():
+                    return None
+                dependency["sha256"] = new_digest
+            continue
+        if (module in base.get("host_contexts", {}) or any(row["definition"].rpartition(".")[0] == module
+                                                          for row in base.get("declaration_factories", ()))):
+            return None
         host = (previous / rel).read_bytes()
         if hashlib.sha256(host).hexdigest() != base["files"][rel]:
             return None
-        dependency = base["dependencies"]["missing_modules"].get(module)
         if dependency is not None:
             if dependency != {"path": path.as_posix(), "sha256": old_digest}:
                 return None

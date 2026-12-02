@@ -34553,6 +34553,21 @@ def test_frozen_source_spans_follow_python_newlines(tmp_path, newline):
     assert arguments == [["run", "twice", 0, 0, 0, "123"]]
 
 
+def test_frozen_projected_syntax_distinguishes_comments_from_data():
+    from taichi_forge_build._kernel_edits import source_bodies
+
+    def syntax(source):
+        record = []
+        source_bodies(source.encode("utf8"), syntax=record)
+        return record
+
+    source = 'def label():\n    """API text"""\n    return "# label"\n'
+    assert syntax(source) == syntax("# comment\n" + source + "# another comment\n")
+    assert syntax(source) != syntax(source.replace("# label", "# name"))
+    assert syntax(source) != syntax(source.replace("API text", "new API text"))
+    assert syntax("# coding: latin-1\n" + source) == []
+
+
 def test_frozen_kernel_edit_tracks_ndarray_dtype_per_definition(tmp_path):
     import hashlib
     from taichi_forge_build._kernel_edits import module_bodies

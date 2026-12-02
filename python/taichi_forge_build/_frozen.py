@@ -265,20 +265,27 @@ class FrozenBuildCache:
             root = str(self.kernel_root)
             resolved, rows = self.snapshot_files[root]
             saved = self.last["kernel_modules"]
-            changed = [name for name, (digest, _) in saved.items() if rows.get(name) != digest]
+            syntax_records = self.last.get("projected_syntax", {})
+            previous_digests = {name: row[0] for name, row in saved.items()}
+            previous_digests.update((name, row[0]) for name, row in syntax_records.items())
+            changed = [name for name, digest in previous_digests.items() if rows.get(name) != digest]
             if not changed:
                 return None
             # Only these files may differ from the complete frozen input.
             restored = dict(self.snapshot_files)
-            restored[root] = (resolved, {**rows, **{name: saved[name][0] for name in changed}})
+            restored[root] = (resolved, {**rows, **{name: previous_digests[name] for name in changed}})
             if self._key(restored) != self.last["key"]:
                 return None
             edits = {"kernel": [], "func": []}
             host = {}
             for name in changed:
-                before = saved[name][1]
+                syntax = [] if name in syntax_records else None
                 scope = []
-                after = module_bodies(self.kernel_root / name, rows[name], helper_scope=scope)
+                after = module_bodies(self.kernel_root / name, rows[name], helper_scope=scope, syntax=syntax)
+                if syntax and syntax[0] == syntax_records[name][1]:
+                    host[name] = (previous_digests[name], rows[name], None, None)
+                    continue
+                before = saved[name][1]
                 if not after or before[1].keys() != after[1].keys():
                     return None
                 # Unchanged enclosing source confines a signature or inferred
@@ -445,7 +452,8 @@ class FrozenBuildCache:
             request = dict(previous=str(baseline), producer_output=self.last.get("producer_output", str(previous)),
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
-                           records=self.last["producer_records"], structural=structural, body_only=not host,
+                           records=self.last["producer_records"], structural=structural,
+                           body_only=all(proof is None for _, _, proof, _ in host.values()),
                            interface_edits=getattr(self, "_helper_interface_edits", []),
                            host_query_builds=builds, files_only=files_only,
                            record_files=[str(p) for p in self._producer_inputs()])
@@ -548,6 +556,8 @@ class FrozenBuildCache:
             if not self._stage_host_arguments(previous, stage, changes) or self._snapshot() != self.key:
                 return False
             state["output"] = str(output)
+            state["produce"] = dict(compiled_definitions=[], rebuilt_kernels=[], rebuilt_helpers=[],
+                                    unified_root_emissions=0, standalone_value_functions=[], value_function_emissions=0)
             next_record = work / "next.json"
             next_record.write_bytes(_encoded(state))
             stage.rename(output)
@@ -642,22 +652,33 @@ class FrozenBuildCache:
                 # A full build can follow a compiler or interpreter change:
                 # recompute its structural fingerprints from the current source.
                 previous = self.last.get("kernel_modules", {}) if inputs_verified else {}
+                prior_syntax = self.last.get("projected_syntax", {}) if inputs_verified else {}
+                projected = {str(Path(path).relative_to("host")) for path in files
+                             if Path(path).parts[0] == "host" and path.endswith(".py")}
+                syntax_records = {}
                 modules = {}
                 host_arguments = {}
                 helper_scopes = {}
-                for name in (previous.keys() | self._changed_module_paths if inputs_verified else rows):
-                    digest = rows[name]
+                for name in (previous.keys() | projected | self._changed_module_paths if inputs_verified else rows):
+                    digest = rows.get(name)
                     if not name.endswith(".py") or digest is None:
                         continue
                     prior = previous.get(name)
-                    if prior and prior[0] == digest and "helper_scopes" in self.last:
-                        bodies = prior[1]
+                    syntax = [] if name in projected else None
+                    cached = prior_syntax.get(name) if syntax is not None else prior
+                    if cached and cached[0] == digest and "helper_scopes" in self.last:
+                        bodies = prior[1] if prior else None
                         scope = self.last["helper_scopes"].get(name)
                         arguments = self.last["host_arguments"].get(name)
+                        if syntax is not None:
+                            syntax.append(cached[1])
                     else:
                         arguments = []
                         scope = []
-                        bodies = module_bodies(self.kernel_root / name, digest, host_arguments=arguments, helper_scope=scope)
+                        bodies = module_bodies(self.kernel_root / name, digest, host_arguments=arguments,
+                                               helper_scope=scope, syntax=syntax)
+                    if syntax:
+                        syntax_records[name] = [digest, syntax[0]]
                     if bodies:
                         modules[name] = [digest, bodies]
                         if scope:
@@ -665,6 +686,7 @@ class FrozenBuildCache:
                         if arguments:
                             host_arguments[name] = arguments
                 record["kernel_modules"] = modules
+                record["projected_syntax"] = syntax_records
                 record["host_arguments"] = host_arguments
                 record["helper_scopes"] = helper_scopes
                 cache = self.producer_cache
