@@ -10,6 +10,33 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_cpu_export_without_standalone_runtime(tmp_path):
+    """The Python producer must work without a separate AOT C runtime."""
+
+    @ti.kernel
+    def fill(out: ti.types.ndarray(ti.i32, ndim=1)):
+        for i in out:
+            out[i] = i + 3
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(fill)
+    path = tmp_path / "fill.tcm"
+    producer.archive(str(path))
+    with zipfile.ZipFile(path) as archive:
+        roots = {row["key"]: row["value"] for row in json.loads(archive.read("unified_llvm.json"))}
+        assert set(roots) == {"fill"}
+        assert archive.read(f'code_units/{roots["fill"]}.bc').startswith(b"BC\xc0\xde")
+        signatures = {row["key"]: row["value"] for row in json.loads(archive.read("unified_abi.json"))}
+        assert set(signatures) == {"fill"}
+        assert json.loads(archive.read(f'signatures/{signatures["fill"]}.json'))
+
+    # Exporting must leave ordinary Python/JIT use available in this session.
+    output = ti.ndarray(ti.i32, shape=4)
+    fill(output)
+    assert output.to_numpy().tolist() == [3, 4, 5, 6]
+
+
 def test_shared_array_contract_key_survives_producer_cache_round_trip():
     from taichi_forge.aot._component import _ComponentCode, _digest
 

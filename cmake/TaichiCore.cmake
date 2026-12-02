@@ -1401,6 +1401,12 @@ if(TI_WITH_PYTHON)
     endif()
 
     foreach(_ti_pybind_target IN LISTS _ti_pybind_compile_targets)
+      # core.h keeps assertions enabled by undefining NDEBUG. Without an
+      # explicit setting, pybind's arg_v layout then depends on whether a
+      # translation unit includes core.h or pybind first, causing ODR violations
+      # during module initialization. Cover both the module and split bindings.
+      target_compile_definitions(${_ti_pybind_target}
+        PRIVATE PYBIND11_DETAILED_ERROR_MESSAGES)
       target_include_directories(${_ti_pybind_target}
         PRIVATE
           ${PROJECT_SOURCE_DIR}

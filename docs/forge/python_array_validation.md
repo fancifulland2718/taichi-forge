@@ -280,7 +280,8 @@ CPU Python native 库从本分支源码构建，runtime bitcode 也来自本分�
 本分支补齐 CPU-only 配置中缺失的 backend 条件编译和三个 !Vulkan 方法定义；
 开启相应 GPU 后端的实现保持原样。
 
-两个共享构建问题通过本地 CMake overlay 完成验证，尚未修改仓库 CMake：
+H-14 验证时，两个共享构建问题通过本地 CMake overlay 处理，当时尚未修改仓库 CMake
+（后续正式修复及无 overlay 验证见本文 H-19/H-20）：
 
 - 单体构建的 `llvm_runtime`／`llvm_codegen` 静态库循环依赖缺少反向边，导致 import
   出现未解析的 Taichi 符号。overlay 声明实际静态库依赖，没有使用发行二进制或替代符号。
@@ -391,3 +392,53 @@ PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_COMPILE_TIER=full
 本阶段没有支持递归效果不动点、ti.ref 来源追踪、AD 或未知内部调用的完整只读证明。
 这些路径仍可能使用旧的 Fortran 暂存／回写。对已证实的 CPU 普通调用，本轮完成的是
 合法读取、真实共享与失败后的继续执行，不是只增加一个拒绝入口。
+
+## H-19/H-20：Forge 构建修复
+
+接续 `a9ef477`，优先处理 Forge 当前实现的问题，不继续扩展上游遗留的输入兼容范围。
+本阶段不改变 Python／DSL 公共合同或 kernel 默认编译选项，无需修改用户程序。
+
+- **H-19：静态库依赖。** `llvm_runtime` 的 AOT builder/loader 调用 Forge 增加的
+  `unified_bitcode` 和 `cuda_graph_gate`，但 CMake 原先只声明反方向依赖。
+  正式声明 `llvm_runtime → llvm_codegen`，由 CMake 处理已有静态库环的重复扫描。
+  仅在 `STATIC_LIBRARY` 目标上声明；split runtime 直接汇集 OBJECT libraries，
+  不给它引入 CMake 不支持的非静态目标环。没有移动实现或改写 JIT/AOT。
+- **H-20：绑定类型布局。** `core.h` 取消 `NDEBUG`，使 pybind 的 `arg_v` 是否包含
+  `std::string` 成员依赖头文件顺序，模块初始化时可能调用另一布局的析构函数。
+  正式为 `_ti_pybind_compile_targets` 统一定义 `PYBIND11_DETAILED_ERROR_MESSAGES`，
+  覆盖普通模块、split bindings 和 prebuilt-runtime shim 的相应编译目标。
+  这是 Forge 中已定位的缺陷；没有以本次证据断言上游相同构建条件下不存在该问题。
+
+本次复用已有 CPU 构建目录及 SDK，清空 `CMAKE_PROJECT_INCLUDE` 后重新配置、增量构建。
+没有替换 native 符号或使用发行 runtime。配置仍为 GCC 14.2、LLVM 20.1.7、pybind11 3.1.0、
+Python 3.12.14，宿主使用此前的 `-O0 -g0 -DNDEBUG` 和 `-include utility`。
+这验证正式 CMake 中的两项修复，不代表默认 Release 优化、所有发行依赖组合或 GPU 已验证。
+split runtime 只完成独立配置／生成，没有执行其二进制；独立 AOT C runtime 仍未验收。
+
+| 检查 | 结果 | 日志（`/workspace/scratch/`） |
+| --- | --- | --- |
+| 无 overlay 的单体 CPU 原生配置与构建 | 成功，模块无未解析的 `taichi::` 符号 | `cpu-no-overlay-configure.log`、`cpu-no-overlay-build.log`、`cpu-no-overlay-unresolved.txt` |
+| 单体／split 编译命令 | 各 14 个绑定编译单元均具有统一 pybind 定义；overlay 为空 | `cpu-no-overlay-build-audit.json` |
+| split runtime 独立 CMake 配置／生成 | 成功，没有 OBJECT target 循环依赖 | `cpu-split-configure-check.log` |
+| Python 原生回归及进程正常退出 | **52 通过** | `cpu-no-overlay-regression.log` |
+
+新增 `test_unified_cpu_export_without_standalone_runtime` 实际导出 unified bitcode、核对归档中的
+kernel 与签名，并在同一会话继续 JIT 执行得到 `[3, 4, 5, 6]`；不依赖独立 AOT C runtime。
+其余回归复测普通 AOT 导出、storage view、数组共享、real_func 只读输入、返回值／断言边界，
+以及 init／field 声明失败后的状态保留。
+
+```bash
+PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
+  python -m pytest -q \
+  tests/python/test_aot_unified_bitcode.py::test_unified_cpu_export_without_standalone_runtime \
+  tests/python/test_aot.py::test_llvm_aot_declares_bitcode_payload \
+  tests/python/test_aot.py::test_llvm_aot_dense_resource_contract \
+  tests/python/test_storage_view.py::test_storage_view_describes_existing_dense_storage_without_copy \
+  tests/python/test_storage_view.py::test_storage_view_shadow_checks_existing_algorithm_descriptors \
+  tests/python/test_external_array_aliases.py tests/python/test_readonly_numpy_real_func.py \
+  tests/python/test_readonly_numpy_kernel_boundaries.py \
+  tests/python/test_init_state_preservation.py tests/python/test_field_creation_recovery.py
+```
+
+配置脚本、前后证据、补丁和 SHA-256 manifest 另存于
+`/workspace/artifacts/python-api-forge-build-repair-validation.tar.gz`。
