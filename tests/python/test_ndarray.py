@@ -1393,6 +1393,10 @@ def test_compiled_functions():
 
 
 def _test_arg_not_match():
+    # Report the argument and both types without requiring upstream's private
+    # VectorType/MatrixType spelling instead of Forge's tensor descriptions.
+    element_mismatch = r"Invalid value for argument a - required element type: .+, but .+ is provided"
+
     @ti.kernel
     def func1(a: ti.types.ndarray(dtype=ti.types.vector(2, ti.i32))):
         pass
@@ -1400,14 +1404,14 @@ def _test_arg_not_match():
     x = ti.Matrix.ndarray(2, 3, ti.i32, shape=(4, 7))
     with pytest.raises(
         ValueError,
-        match=r"Invalid value for argument a - required element type: VectorType\[2, i32\], but .* is provided",
+        match=element_mismatch,
     ):
         func1(x)
 
     x = ti.Matrix.ndarray(2, 1, ti.i32, shape=(4, 7))
     with pytest.raises(
         ValueError,
-        match=r"Invalid value for argument a - required element type: VectorType\[2, i32\], but .* is provided",
+        match=element_mismatch,
     ):
         func1(x)
 
@@ -1418,7 +1422,7 @@ def _test_arg_not_match():
     x = ti.Vector.ndarray(2, ti.i32, shape=(4, 7))
     with pytest.raises(
         ValueError,
-        match=r"Invalid value for argument a - required element type: MatrixType\[2,2, i32\], but .* is provided",
+        match=element_mismatch,
     ):
         func2(x)
 
@@ -1429,7 +1433,7 @@ def _test_arg_not_match():
     x = ti.Vector.ndarray(2, ti.i32, shape=(4, 7))
     with pytest.raises(
         ValueError,
-        match=r"Invalid value for argument a - required element type: MatrixType\[2,1, i32\], but .* is provided",
+        match=element_mismatch,
     ):
         func3(x)
 
@@ -1828,7 +1832,7 @@ def test_ndarray_launch_context_rejects_stale_resource_generation():
     key = primal.ensure_compiled(old)
     kernel_cpp = primal.compiled_kernels[key]
     prog = impl.get_runtime().prog
-    compiled = prog.compile_kernel(
+    prog.compile_kernel(
         prog.config(), prog.get_device_caps(), kernel_cpp
     )
     old_identity = prog._debug_ndarray_resource_identity(old.arr)
@@ -1859,7 +1863,9 @@ def test_ndarray_launch_context_rejects_stale_resource_generation():
     )
     replacement.fill(17)
     with pytest.raises(RuntimeError, match="stale or retired Ndarray"):
-        prog.launch_kernel(compiled, launch_ctx)
+        prog.compile_and_launch_kernel(
+            prog.config(), prog.get_device_caps(), kernel_cpp, launch_ctx
+        )
     assert replacement.to_numpy()[0] == 17
 
 

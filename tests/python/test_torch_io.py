@@ -201,11 +201,19 @@ def test_io_struct():
 def test_fused_kernels():
     n = 12
     X = ti.Matrix.field(3, 2, ti.f32, shape=(n, n, n))
+    source = np.arange(n * n * n * 6, dtype=np.float32).reshape(n, n, n, 3, 2)
+    X.from_numpy(source)
     s = impl.get_runtime().get_num_compiled_functions()
     t = X.to_torch()
-    assert impl.get_runtime().get_num_compiled_functions() == s + 1
+    # A bulk transfer may use Forge's native path without compiling a kernel.
+    # The fallback must still fuse all components into at most one kernel.
+    after_read = impl.get_runtime().get_num_compiled_functions()
+    assert s <= after_read <= s + 1
+    np.testing.assert_array_equal(t.numpy(), source)
+    t.add_(3)
     X.from_torch(t)
-    assert impl.get_runtime().get_num_compiled_functions() == s + 2
+    assert after_read <= impl.get_runtime().get_num_compiled_functions() <= after_read + 1
+    np.testing.assert_array_equal(X.to_numpy(), source + 3)
 
 
 @pytest.mark.skipif(not has_pytorch(), reason="Pytorch not installed.")

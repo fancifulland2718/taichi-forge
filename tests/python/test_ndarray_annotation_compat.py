@@ -7,6 +7,12 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+def _external_array(values, provider):
+    if provider == "torch":
+        return pytest.importorskip("torch").from_numpy(values)
+    return values
+
+
 @pytest.mark.parametrize("alias", [float, int])
 def test_builtin_annotation_follows_runtime_defaults(alias):
     ti.reset()
@@ -40,44 +46,47 @@ def test_builtin_annotation_follows_runtime_defaults(alias):
 
 
 @pytest.mark.parametrize("alias,np_dtype", [(float, np.float64), (int, np.int64)])
+@pytest.mark.parametrize("provider", ["numpy", "torch"])
 @test_utils.test(arch=ti.cpu, default_fp=ti.f64, default_ip=ti.i64)
-def test_external_builtin_dtype_alias(alias, np_dtype):
+def test_external_builtin_dtype_alias(alias, np_dtype, provider):
     @ti.kernel
     def increment(values: ti.types.ndarray(alias, ndim=1)):
         for i in values:
             values[i] += 1
 
-    values = np.array([2, 5, 9], dtype=np_dtype)
+    values = _external_array(np.array([2, 5, 9], dtype=np_dtype), provider)
     increment(values)
     increment(values)
     np.testing.assert_array_equal(values, [4, 7, 11])
 
-    wrong = np.array([2, 5, 9], dtype=np.float32 if alias is float else np.int32)
+    wrong = _external_array(np.array([2, 5, 9], dtype=np.float32 if alias is float else np.int32), provider)
     with pytest.raises(ValueError, match=r"argument values.*required array has dtype="):
         increment(wrong)
     np.testing.assert_array_equal(wrong, [2, 5, 9])
 
 
 @pytest.mark.parametrize("ndim,shape", [(0, ()), (1, (3,))])
+@pytest.mark.parametrize("provider", ["numpy", "torch"])
 @test_utils.test(arch=ti.cpu)
-def test_external_rank_without_dtype(ndim, shape):
+def test_external_rank_without_dtype(ndim, shape, provider):
     @ti.kernel
     def increment(values: ti.types.ndarray(ndim=ndim)):
         for index in ti.grouped(values):
             values[index] += 1
 
-    valid = np.zeros(shape, dtype=np.int32)
+    valid = _external_array(np.zeros(shape, dtype=np.int32), provider)
     increment(valid)
     np.testing.assert_array_equal(valid, np.ones(shape, dtype=np.int32))
-    invalid = np.zeros((2, 3), dtype=np.int32)
+    invalid = _external_array(np.zeros((2, 3), dtype=np.int32), provider)
     with pytest.raises(ValueError, match=rf"argument values.*required array has ndim={ndim}"):
         increment(invalid)
     np.testing.assert_array_equal(invalid, np.zeros_like(invalid))
 
 
 @pytest.mark.parametrize("element_shape", [(3,), (2, 3)])
+@pytest.mark.parametrize("provider", ["numpy", "torch"])
 @test_utils.test(arch=ti.cpu)
-def test_external_tensor_dtype_checked_after_successful_call(element_shape):
+def test_external_tensor_dtype_checked_after_successful_call(element_shape, provider):
     dtype = ti.types.vector(3, ti.f32) if len(element_shape) == 1 else ti.types.matrix(2, 3, ti.f32)
 
     @ti.kernel
@@ -85,10 +94,10 @@ def test_external_tensor_dtype_checked_after_successful_call(element_shape):
         for i in values:
             values[i] += 1
 
-    valid = np.zeros((4,) + element_shape, dtype=np.float32)
+    valid = _external_array(np.zeros((4,) + element_shape, dtype=np.float32), provider)
     increment(valid)
     np.testing.assert_array_equal(valid, np.ones_like(valid))
-    invalid = np.zeros(valid.shape, dtype=np.float64)
+    invalid = _external_array(np.zeros(valid.shape, dtype=np.float64), provider)
     with pytest.raises(ValueError, match=r"argument values.*required array has dtype=f32.*dtype=f64"):
         increment(invalid)
     np.testing.assert_array_equal(invalid, np.zeros_like(invalid))
