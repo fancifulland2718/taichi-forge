@@ -76,6 +76,11 @@ that the tree was destroyed; reusing its tree id does not revive those elements.
 A separately retained `node = field.snode` also belongs to the old runtime;
 after reset its shape, parent and node operations reject access. Reacquire it
 from the replacement field.
+Destroying an individual tree also invalidates retained SNodes, including nodes
+obtained from a FieldsBuilder before finalization. Do not read node metadata or call
+`deactivate_all()` after destruction; save diagnostic IDs beforehand if needed.
+Recreate FieldsBuilders after reset. Finalization, placement and layout construction
+on old builders now fail explicitly without incorrectly marking them finalized.
 
 `ti.types.struct(...)` / `@ti.dataclass` constructors now reject unknown keywords,
 duplicate bindings and excess positional arguments with `TaichiSyntaxError` in

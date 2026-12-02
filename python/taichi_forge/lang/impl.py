@@ -719,7 +719,18 @@ class PyTaichi:
             self._runtime_submission_owners.clear()
 
     def field_layout_lifetime(self, field):
-        tree_id = field.snode._snode_tree_id
+        return field.snode._lifetime
+
+    def snode_layout_lifetime(self, ptr):
+        root = ptr
+        while root.parent is not None:
+            root = root.parent
+        # A node can be retained before finalize() assigns a tree id. Reuse
+        # its builder's token instead of treating the provisional id as live.
+        for builder in self.unfinalized_fields_builder:
+            if builder.ptr == root:
+                return builder._lifetime
+        tree_id = root.get_snode_tree_id()
         lifetime = self._field_layout_lifetimes.get(tree_id)
         if lifetime is None:
             lifetime = self._field_layout_lifetimes[tree_id] = _FieldLayoutLifetime()

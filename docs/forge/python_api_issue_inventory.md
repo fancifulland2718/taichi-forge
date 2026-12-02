@@ -13,6 +13,9 @@
 | H-09 | 中 | 单独销毁 SNodeTree 后，保留的向量／矩阵／结构体元素访问器报内部 `IndexError: _Map_base::at` | 已修复：host accessor 保留现有 field-layout lifetime 标记，进入原生方法前报告树已销毁。3 项回归确认 tree id 复用不会使旧元素重新有效，且新分配及其他树不受影响 |
 | H-10 | 高 | reset 后独立保留的 SNode 包装器访问 `shape` 导致段错误，绕过 Field 的检查 | 已修复：SNode 原生指针访问增加 runtime generation 检查。2 项子进程回归覆盖 leaf/parent、shape、parent、deactivate 和字符串显示，以及新分配不受影响 |
 | H-11 | 高 | CPU 稀疏 struct-for 分块不整除时漏掉活动单元 | 成套 Forge build 2 和上游 1.7.4 均漏掉索引 510、511、1023。固定起点源码已有向上取整修复和回归；当前 wheel 无法验证这段源码，移交原生发布验收，未改本分支的 runtime 代码 |
+| H-12 | 高 | 单独销毁树后，保存的稀疏 SNode 调用 `deactivate_all()` 导致段错误 | 已修复：builder、构建期节点及最终树共享现有 lifetime 标记，销毁成功后拒绝访问。覆盖 finalize 前后取得的节点、独立树、tree id 复用和销毁失败；原始探针退出 139 |
+| H-13 | 中 | reset 后旧的未完成 FieldsBuilder 调用 `finalize()` 泄漏内部 `KeyError`，且错误修改 finalized 状态 | 已修复：在状态修改和读取新 runtime 配置前检查 builder 所属代际；覆盖 reset 后直接调用、重新 init 后调用及新 builder 正常工作 |
+| H-14 | 中 | 同一个 Fortran 连续 NumPy 数组作为两个 kernel 参数，转换副本相互独立，回写丢失修改 | Forge 和上游均复现：连续两次原地修改应得到 7，实际为 2；C 连续输入正常。准备检查同一布局共用转换缓冲区的局部修复 |
 
 ## 最小复现
 
@@ -68,6 +71,13 @@ H-11 的现有回归为
 `/workspace/scratch/probe_sparse_uneven_iteration.py` 是可切换包名的独立复现，
 输出为 `sparse-uneven-{released,upstream}.log`。
 
+H-12：`fb.pointer(ti.i, 4).dense(ti.i, 8).place(x)` 后保存 pointer 节点，
+`tree = fb.finalize()`、`tree.destroy()`、建立复用该 tree id 的新树，再调用旧节点的
+`deactivate_all()`。独立探针 `probe_snode_destroy_deactivate.py` 退出 139，
+修复后报告 `SNode's tree has been destroyed`。H-13 的
+`probe_old_builder.py` 在 reset 前建立但不 finalize，reset 后 `fb.finalize()`
+从内部 `KeyError` 改为明确的 runtime 失效错误。
+
 ## 当前证据
 
 - 结构类型、嵌套结构、offset、函数参数／返回值和基础类型：150 项通过。
@@ -93,12 +103,18 @@ H-11 的现有回归为
 - `ti.template()` field、data-oriented owner 和显式替换成员的 reset 探针通过：
   旧 field 被拒绝，新 owner、同一个 kernel 接收新 field、旧 owner 显式换上新 field
   都继续工作。探针／输出：`probe_template_field_reset.py`、`template-field-reset-after.log`。
+- H-12/H-13：新增 3 项子进程回归，与已有 Field/FieldsBuilder 生命周期检查共
+  35 项通过。相关稀疏激活／停用、SNode、host accessor 和 CPU AOT 导出检查中，
+  发现两处旧测试断言需要调整：销毁前保存诊断 ID、格式错误匹配不再固定完整格式列表。
+  调整后合并运行 **73 通过、32 跳过**（GPU 用例未执行），日志
+  `snode-builder-final-after.log`。包括 compile-only AOT 树的销毁／复用及导出后 JIT。
 
 回归入口（生命周期测试在子进程中执行，避免原生崩溃终止整个测试 worker）：
 
 ```bash
 PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
   tests/python/test_field_runtime_errors.py \
+  tests/python/test_snode_tree_lifetime.py \
   tests/python/test_struct_constructor_arguments.py \
   tests/python/test_matrix.py::test_matrix_ndarray_non_constant_index -q
 ```
@@ -121,6 +137,10 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
 
 详细探针和输出：`/workspace/scratch/probe_readonly_effects.py`、
 `readonly-effects-cpu.log`。当前仍存在写入只读数组的缺口，不能宣称已修复。
+进一步对照发现只读 Fortran 连续数组即使只读取，也因无条件 copy-back 报
+`ValueError: assignment destination is read-only`；C 连续只读输入可读。
+输出见 `external-array-aliases-{forge-before,upstream}.log`。这同样需要区分读写，
+不能单靠跳过回写来处理，因为那会静默丢弃对只读输入的写入。
 
 ## H-11：已有源码修复的原生发布验收
 
@@ -133,8 +153,7 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
 
 ## 下一步检查
 
-继续检查单独销毁树后保存的 SNode 包装器，以及相关初始化／资源入口的剩余候选。
-当前代际检查已覆盖 reset，不能据此推断同一 runtime 内所有 SNode 对象的失效都已处理。
+继续处置 H-14，并检查函数绑定与初始化错误恢复路径。
 H-06 和 H-11 保留明确交接；持续目标保持运行。
 
 前一阶段的两项 `Program.fill_uint64` 配套验证仍保持原结论，见

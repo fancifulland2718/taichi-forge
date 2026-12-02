@@ -63,6 +63,10 @@ field 同样属于创建它的 runtime：reset 后应重新创建 scalar/vector/
 报告树已销毁；tree id 被新分配复用不会使旧元素重新有效。
 reset 前独立取得的 `node = field.snode` 也属于旧 runtime，之后访问其 shape、parent
 或操作该节点会报告过期错误，应从新 field 重新取得。
+单独销毁树也会使保存的 SNode 失效，包括 finalize 前从 FieldsBuilder 取得的节点。
+不要在销毁后继续读取节点信息或调用 `deactivate_all()`；若需要诊断 ID，应在销毁前保存。
+reset 后应重建 FieldsBuilder，旧 builder 的 finalize、place 和建树操作会明确拒绝，
+且不会把未完成的 builder 错误标记成已完成。
 
 `ti.types.struct(...)`／`@ti.dataclass` 构造现在拒绝未知关键字、重复绑定和多余位置参数，
 Python 和 kernel 内调用都报告 `TaichiSyntaxError`。例如 `Particle(mas=1)` 不会再

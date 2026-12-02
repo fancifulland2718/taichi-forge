@@ -120,14 +120,17 @@ class SNode:
         ptr (pointer): The C++ side SNode pointer.
     """
 
-    def __init__(self, ptr):
+    def __init__(self, ptr, *, _lifetime=None):
         self._runtime_generation = impl.runtime_generation()
         self.ptr = ptr
+        self._lifetime = impl.get_runtime().snode_layout_lifetime(ptr) if _lifetime is None else _lifetime
 
     @property
     def ptr(self):
         if self._runtime_generation != impl.runtime_generation():
             raise TaichiRuntimeError("SNode cannot be used after its Taichi runtime has been reset")
+        if not self._lifetime.live:
+            raise TaichiRuntimeError("SNode's tree has been destroyed; rebuild the SNode tree.")
         return self._ptr
 
     @ptr.setter
@@ -146,7 +149,7 @@ class SNode:
         """
         if isinstance(dimensions, numbers.Number):
             dimensions = [dimensions] * len(axes)
-        return SNode(self.ptr.dense(axes, dimensions, _ti_core.DebugInfo(get_traceback())))
+        return SNode(self.ptr.dense(axes, dimensions, _ti_core.DebugInfo(get_traceback())), _lifetime=self._lifetime)
 
     def pointer(self, axes, dimensions, vk_max_active=None):
         """Adds a pointer SNode as a child component of `self`.
@@ -178,12 +181,12 @@ class SNode:
             dimensions = [dimensions] * len(axes)
         dbg = _ti_core.DebugInfo(get_traceback())
         if vk_max_active is None:
-            return SNode(self.ptr.pointer(axes, dimensions, dbg))
+            return SNode(self.ptr.pointer(axes, dimensions, dbg), _lifetime=self._lifetime)
         if not isinstance(vk_max_active, numbers.Integral) or vk_max_active <= 0:
             raise TaichiRuntimeError(
                 f"vk_max_active must be a positive integer, got {vk_max_active!r}."
             )
-        return SNode(self.ptr.pointer_with_hint(axes, dimensions, int(vk_max_active), dbg))
+        return SNode(self.ptr.pointer_with_hint(axes, dimensions, int(vk_max_active), dbg), _lifetime=self._lifetime)
 
     def hash(
         self,
@@ -263,9 +266,10 @@ class SNode:
             return SNode(
                 self.ptr.hash_with_capacity_and_active_hint(
                     axes, dimensions, int(table_capacity), int(active_hint), dbg
-                )
+                ),
+                _lifetime=self._lifetime,
             )
-        return SNode(self.ptr.hash_with_capacity(axes, dimensions, int(table_capacity), dbg))
+        return SNode(self.ptr.hash_with_capacity(axes, dimensions, int(table_capacity), dbg), _lifetime=self._lifetime)
 
     def _hash(self, axes, dimensions, **kwargs):
         return self.hash(axes, dimensions, **kwargs)
@@ -286,7 +290,10 @@ class SNode:
         assert len(axis) == 1
         if chunk_size is None:
             chunk_size = dimension
-        return SNode(self.ptr.dynamic(axis[0], dimension, chunk_size, _ti_core.DebugInfo(get_traceback())))
+        return SNode(
+            self.ptr.dynamic(axis[0], dimension, chunk_size, _ti_core.DebugInfo(get_traceback())),
+            _lifetime=self._lifetime,
+        )
 
     def bitmasked(self, axes, dimensions):
         """Adds a bitmasked SNode as a child component of `self`.
@@ -302,7 +309,7 @@ class SNode:
             raise TaichiRuntimeError("Bitmasked SNode is not supported on this backend.")
         if isinstance(dimensions, numbers.Number):
             dimensions = [dimensions] * len(axes)
-        return SNode(self.ptr.bitmasked(axes, dimensions, _ti_core.DebugInfo(get_traceback())))
+        return SNode(self.ptr.bitmasked(axes, dimensions, _ti_core.DebugInfo(get_traceback())), _lifetime=self._lifetime)
 
     def quant_array(self, axes, dimensions, max_num_bits):
         """Adds a quant_array SNode as a child component of `self`.
@@ -317,7 +324,10 @@ class SNode:
         """
         if isinstance(dimensions, numbers.Number):
             dimensions = [dimensions] * len(axes)
-        return SNode(self.ptr.quant_array(axes, dimensions, max_num_bits, _ti_core.DebugInfo(get_traceback())))
+        return SNode(
+            self.ptr.quant_array(axes, dimensions, max_num_bits, _ti_core.DebugInfo(get_traceback())),
+            _lifetime=self._lifetime,
+        )
 
     def place(self, *args, offset=None):
         """Places a list of Taichi fields under the `self` container.
@@ -389,7 +399,7 @@ class SNode:
         if p.type == _ti_core.SNodeType.root:
             return impl.root
 
-        return SNode(p)
+        return SNode(p, _lifetime=self._lifetime)
 
     def _path_from_root(self):
         """Gets the path from root to `self` in the SNode tree.
@@ -472,7 +482,7 @@ class SNode:
         """
         children = []
         for i in range(self.ptr.get_num_ch()):
-            children.append(SNode(self.ptr.get_ch(i)))
+            children.append(SNode(self.ptr.get_ch(i), _lifetime=self._lifetime))
         return children
 
     @property

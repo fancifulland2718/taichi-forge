@@ -35,8 +35,10 @@ class FieldsBuilder:
     """
 
     def __init__(self):
+        self._runtime_generation = impl.runtime_generation()
+        self._lifetime = impl._FieldLayoutLifetime()
         self.ptr = _snode_registry.create_root(impl.get_runtime().prog)
-        self.root = snode.SNode(self.ptr)
+        self.root = snode.SNode(self.ptr, _lifetime=self._lifetime)
         self.finalized = False
         self.empty = True
         impl.get_runtime().initialize_fields_builder(self)
@@ -57,6 +59,7 @@ class FieldsBuilder:
     # TODO: move this to SNodeTree class.
     def deactivate_all(self):
         """Same as :func:`taichi_forge.lang.snode.SNode.deactivate_all`"""
+        self._check_runtime()
         if self.finalized:
             self.root.deactivate_all()
         else:
@@ -79,9 +82,9 @@ class FieldsBuilder:
         vk_max_active: Optional[int] = None,
     ):
         """Same as :func:`taichi_forge.lang.snode.SNode.pointer`"""
+        self._check_not_finalized()
         if not _ti_core.is_extension_supported(impl.current_cfg().arch, _ti_core.Extension.sparse):
             raise TaichiRuntimeError("Pointer SNode is not supported on this backend.")
-        self._check_not_finalized()
         self.empty = False
         return self.root.pointer(indices, dimensions, vk_max_active=vk_max_active)
 
@@ -117,6 +120,7 @@ class FieldsBuilder:
         chunk_size: Optional[int] = None,
     ):
         """Same as :func:`taichi_forge.lang.snode.SNode.dynamic`"""
+        self._check_not_finalized()
         if not _ti_core.is_extension_supported(impl.current_cfg().arch, _ti_core.Extension.sparse):
             raise TaichiRuntimeError("Dynamic SNode is not supported on this backend.")
 
@@ -129,7 +133,6 @@ class FieldsBuilder:
                 f"Chunk size cannot exceed the maximum value of a 32-bit signed integer: Got {chunk_size} > 2**31-1"
             )
 
-        self._check_not_finalized()
         self.empty = False
         return self.root.dynamic(index, dimension, chunk_size)
 
@@ -139,9 +142,9 @@ class FieldsBuilder:
         dimensions: Union[Sequence[int], int],
     ):
         """Same as :func:`taichi_forge.lang.snode.SNode.bitmasked`"""
+        self._check_not_finalized()
         if not _ti_core.is_extension_supported(impl.current_cfg().arch, _ti_core.Extension.sparse):
             raise TaichiRuntimeError("Bitmasked SNode is not supported on this backend.")
-        self._check_not_finalized()
         self.empty = False
         return self.root.bitmasked(indices, dimensions)
 
@@ -200,10 +203,16 @@ class FieldsBuilder:
         self.finalized = True
         impl.get_runtime().finalize_fields_builder(self)
         tree = SNodeTree(_ti_core.finalize_snode_tree(_snode_registry, self.ptr, impl.get_runtime().prog, compile_only))
+        impl.get_runtime()._field_layout_lifetimes[tree.id] = self._lifetime
         if compile_only:
             impl.get_runtime()._pending_aot_snode_trees.append(tree)
         return tree
 
     def _check_not_finalized(self):
+        self._check_runtime()
         if self.finalized:
             raise TaichiRuntimeError("FieldsBuilder finalized")
+
+    def _check_runtime(self):
+        if self._runtime_generation != impl.runtime_generation():
+            raise TaichiRuntimeError("FieldsBuilder cannot be used after its Taichi runtime has been reset")
