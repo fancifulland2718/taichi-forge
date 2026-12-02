@@ -1,0 +1,27 @@
+[
+  {
+    "python": "3.10",
+    "numpy_min": "1.23.5",
+    "numpy_min_major": "1"
+  },
+  {
+    "python": "3.11",
+    "numpy_min": "1.23.5",
+    "numpy_min_major": "1"
+  },
+  {
+    "python": "3.12",
+    "numpy_min": "1.26.0",
+    "numpy_min_major": "1"
+  },
+  {
+    "python": "3.13",
+    "numpy_min": "2.1.0",
+    "numpy_min_major": "2"
+  },
+  {
+    "python": "3.14",
+    "numpy_min": "2.3.4",
+    "numpy_min_major": "2"
+  }
+]

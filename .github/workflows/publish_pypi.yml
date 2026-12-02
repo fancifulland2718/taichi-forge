@@ -37,9 +37,9 @@ on:
         options: [index, artifact]
         default: index
       validation_platform:
-        description: "Validation scope; Windows-only runs never publish"
+        description: "Scope: all for publishing, windows for existing validation, linux-cpu for one CPython regression"
         type: choice
-        options: [all, windows]
+        options: [all, windows, linux-cpu]
         default: all
       runtime_run_id:
         description: "Actions run ID, e.g. 35196322756, NOT a version; only for runtime_source=artifact"
@@ -93,6 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.set.outputs.version }}
+      shim_matrix: ${{ steps.set.outputs.shim_matrix }}
       runtime_version: ${{ steps.set.outputs.runtime_version }}
       runtime_source: ${{ steps.set.outputs.runtime_source }}
       target: ${{ steps.set.outputs.target }}
@@ -114,11 +115,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          case "$VALIDATION_PLATFORM" in all|windows) ;; *) echo "Invalid validation platform"; exit 1 ;; esac
+          case "$VALIDATION_PLATFORM" in all|windows|linux-cpu) ;; *) echo "Invalid validation platform"; exit 1 ;; esac
           case "$RUNTIME_SOURCE" in index|artifact) ;; *) echo "Invalid runtime source; build native runtime separately"; exit 1 ;; esac
           case "$TARGET" in pypi|testpypi) ;; *) echo "Invalid package index"; exit 1 ;; esac
           if [[ "$VALIDATION_PLATFORM" != all && ( "$REQUEST_PUBLISH" == true || "$GITHUB_REF" == refs/tags/forge-v* ) ]]; then
             echo "Platform-scoped validation cannot publish"; exit 1
+          fi
+          if [[ "$VALIDATION_PLATFORM" == linux-cpu && "$RUNTIME_SOURCE" != artifact ]]; then
+            echo "linux-cpu needs runtime_source=artifact and its producer run ID"; exit 1
           fi
           if [[ "$RUNTIME_SOURCE" == artifact ]]; then
             [[ "$RUNTIME_RUN_ID" =~ ^[0-9]+$ ]] || { echo "runtime_run_id must be an Actions run ID (e.g. 35196322756), not a version; put 0.7.0 in runtime_version"; exit 1; }
@@ -151,6 +155,9 @@ jobs:
           runtime_ver="${runtime_ver#forge-v}"
           runtime_ver="${runtime_ver#v}"
           python -c "from scripts.sync_runtime_dependency import _version_parts; import sys; [_version_parts(v) for v in sys.argv[1:]]" "$ver" "$runtime_ver"
+          jq -ce --arg scope "$VALIDATION_PLATFORM" \
+            'if $scope == "linux-cpu" then map(select(.python == "3.12")) else . end | select(length > 0)' \
+            packaging/constraints/shim-matrix.json | sed 's/^/shim_matrix=/' >> "$GITHUB_OUTPUT"
           echo "Resolved version: $ver"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "runtime_version=$runtime_ver" >> "$GITHUB_OUTPUT"
@@ -176,7 +183,7 @@ jobs:
         run: python -m pytest -q tests/release/test_documented_contracts.py tests/release/test_source_include_paths.py
       - name: Select validated shim candidate
         id: candidate
-        if: ${{ inputs.validation_platform != 'windows' }}
+        if: ${{ !inputs.validation_platform || inputs.validation_platform == 'all' }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.set.outputs.version }}
@@ -192,25 +199,11 @@ jobs:
     if: ${{ inputs.validation_platform != 'windows' && !needs.resolve_version.outputs.wheel_run_id }}
     needs: resolve_version
     runs-on: ubuntu-22.04
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python: "3.10"
-            numpy_min: "1.23.5"
-            numpy_min_major: "1"
-          - python: "3.11"
-            numpy_min: "1.23.5"
-            numpy_min_major: "1"
-          - python: "3.12"
-            numpy_min: "1.26.0"
-            numpy_min_major: "1"
-          - python: "3.13"
-            numpy_min: "2.1.0"
-            numpy_min_major: "2"
-          - python: "3.14"
-            numpy_min: "2.3.4"
-            numpy_min_major: "2"
+        include: ${{ fromJSON(needs.resolve_version.outputs.shim_matrix) }}
     env:
       PY: ${{ matrix.python }}
       # No CMAKE_POLICY_VERSION_MINIMUM shim: we instead pin cmake<4 in the
@@ -352,6 +345,13 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.runtime_run_id || github.run_id }}
 
+      - name: Verify Linux CPU candidate producer and native inputs
+        if: inputs.validation_platform == 'linux-cpu'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNTIME_RUN: ${{ inputs.runtime_run_id }}
+        run: python -m scripts.ci_candidate
+
       - name: Verify reused runtime is published before publishing a shim
         if: ${{ inputs.publish && needs.resolve_version.outputs.runtime_source == 'artifact' }}
         shell: bash
@@ -465,6 +465,17 @@ jobs:
             --label "minimum-numpy" \
             --output "$GITHUB_WORKSPACE/numpy-compat-results/minimum.json"
 
+      - name: Run current checkout compiler, cache and AOT regression on CPU
+        if: inputs.validation_platform == 'linux-cpu'
+        env:
+          TI_WANTED_ARCHS: cpu
+        run: |
+          python -m pip install pytest==9.1.1 pytest-rerunfailures==16.1
+          python -I -c "import json, pathlib, taichi_forge as ti; expected = json.loads(pathlib.Path('runtime-wheel/build-info-linux.json').read_text())['commit']; assert ti._lib.core.get_commit_hash() == expected, expected"
+          python -m pytest -q -rs tests/python/test_ast_template.py \
+            tests/python/test_offline_cache.py::test_offline_cache_disabled_does_not_touch_locked_cache \
+            tests/python/test_aot_cpu_owner_isolation.py -k "not cuda and not vulkan"
+
       - name: Upload artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -477,28 +488,13 @@ jobs:
 
   build_windows:
     name: Windows wheel (py${{ matrix.python }})
-    if: ${{ !needs.resolve_version.outputs.wheel_run_id }}
+    if: ${{ inputs.validation_platform != 'linux-cpu' && !needs.resolve_version.outputs.wheel_run_id }}
     needs: resolve_version
     runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python: "3.10"
-            numpy_min: "1.23.5"
-            numpy_min_major: "1"
-          - python: "3.11"
-            numpy_min: "1.23.5"
-            numpy_min_major: "1"
-          - python: "3.12"
-            numpy_min: "1.26.0"
-            numpy_min_major: "1"
-          - python: "3.13"
-            numpy_min: "2.1.0"
-            numpy_min_major: "2"
-          - python: "3.14"
-            numpy_min: "2.3.4"
-            numpy_min_major: "2"
+        include: ${{ fromJSON(needs.resolve_version.outputs.shim_matrix) }}
     env:
       PY: ${{ matrix.python }}
       CMAKE_GENERATOR: Ninja
@@ -741,7 +737,7 @@ jobs:
   validate_wheel_set:
     name: Validate shim wheel set
     # A platform-scoped audit produces per-shim artifacts, not a release set.
-    if: ${{ !cancelled() && needs.resolve_version.result == 'success' && inputs.validation_platform != 'windows' && (needs.resolve_version.outputs.wheel_run_id || (needs.build_linux.result == 'success' && needs.build_windows.result == 'success')) }}
+    if: ${{ !cancelled() && needs.resolve_version.result == 'success' && (!inputs.validation_platform || inputs.validation_platform == 'all') && (needs.resolve_version.outputs.wheel_run_id || (needs.build_linux.result == 'success' && needs.build_windows.result == 'success')) }}
     needs: [resolve_version, build_linux, build_windows]
     runs-on: ubuntu-latest
     permissions:
