@@ -506,6 +506,7 @@ jobs:
           path: |
             wheelhouse/*.whl
             numpy-compat-results/*.json
+            cpu-tests.xml
           if-no-files-found: error
 
   build_windows:
