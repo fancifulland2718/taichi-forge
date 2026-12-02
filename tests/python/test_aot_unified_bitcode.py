@@ -785,6 +785,49 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
         ti.reset()
 
 
+def test_frozen_host_query_dependencies():
+    from taichi_forge_build._numerical_slice import HostDeclarationQueries
+
+    def allocate():
+        pass
+
+    sources = [("model",)]
+    edited = f"{allocate.__module__}.{allocate.__qualname__}"
+    work = []
+
+    def run(key, previous, *, reads_helper=False):
+        queries = HostDeclarationQueries(key, edited, sources, previous)
+        receivers, guards = {allocate: set()}, {}
+
+        def observe(sources, imported, *, preparation_receivers, preparation_guards, resource_inventory, consulted):
+            work.append(resource_inventory or "guards")
+            if resource_inventory:
+                if reads_helper:
+                    consulted.add(allocate)
+                return {("model.Body", ("force",))}, []
+            preparation_receivers[allocate].add(("body", "model.Body"))
+            preparation_guards[allocate, "model.Body"] = {"enabled"}
+            return {}, []
+
+        assert queries.discover(observe, sources, {}, receivers, guards, None) == ({}, [])
+        assert receivers == {allocate: {("body", "model.Body")}}
+        assert guards == {(allocate, "model.Body"): {"enabled"}}
+        fields, failures = queries.discover(observe, sources, {}, None, None, ("model.Body", "record"))
+        assert fields == {("model.Body", ("force",))} and not failures
+        return json.loads(json.dumps(queries.record))
+
+    record = run("first inputs", None)
+    assert len(work) == 2
+    assert run("first inputs", record) == record and len(work) == 2
+    changed = run("changed host", record, reads_helper=True)
+    assert len(work) == 4
+    run("changed host", changed, reads_helper=True)
+    assert len(work) == 5 and work[-1] == ("model.Body", "record")
+    sources.append(("other",))
+    run("changed host", changed)
+    assert len(work) == 7
+
+
 def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot import load_package
     from taichi_forge_build import FrozenBuildCache

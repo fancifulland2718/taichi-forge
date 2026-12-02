@@ -108,10 +108,12 @@ _declaration_syntax = ContextVar("aot_declaration_syntax", default=None)
 
 
 @contextmanager
-def reuse_declaration_syntax():
+def reuse_declaration_syntax(host_queries=None):
     # A projected body has its own AST identity. In-place constructor
     # normalization invalidates that body. Live bindings are resolved per pass.
-    token = _declaration_syntax.set(_DeclarationSyntax())
+    syntax = _DeclarationSyntax()
+    syntax.host_queries = host_queries
+    token = _declaration_syntax.set(syntax)
     try:
         yield
     finally:
@@ -494,6 +496,18 @@ def _bind_template(entry_definitions, identity, receiver, parameters):
 
 def discover(sources, imported, *, preparation_receivers=None, preparation_guards=None, resource_inventory=None,
              template_calls=None):
+    syntax = _declaration_syntax.get()
+    if syntax is not None and syntax.host_queries is not None and (
+            resource_inventory is not None or preparation_receivers is not None):
+        return syntax.host_queries.discover(_discover, sources, imported, preparation_receivers,
+                                           preparation_guards, resource_inventory)
+    return _discover(sources, imported, preparation_receivers=preparation_receivers,
+                     preparation_guards=preparation_guards, resource_inventory=resource_inventory,
+                     template_calls=template_calls)
+
+
+def _discover(sources, imported, *, preparation_receivers=None, preparation_guards=None, resource_inventory=None,
+              template_calls=None, consulted=None):
     from taichi_forge.types.annotations import Template
     from taichi_forge.graph import GraphBuilder
     from taichi_forge.lang.field import ScalarField
@@ -1632,6 +1646,8 @@ def discover(sources, imported, *, preparation_receivers=None, preparation_guard
                                 source_only_calls.add(id(expression))
                                 return None
                         callee, receiver = call_target(expression.func, visiting, bindings)
+                        if consulted is not None:
+                            consulted.add(callee)
                         if resource_inventory is not None and receiver is None and callee in functions and callee not in kernels:
                             factory = scope_factory(callee, expression)
                             if factory is not None:
@@ -1930,6 +1946,8 @@ def discover(sources, imported, *, preparation_receivers=None, preparation_guard
                                 inventory_input(fact)
 
                 def forward_call(callee, receiver, call, selected_values=None):
+                    if consulted is not None:
+                        consulted.add(callee)
                     if resource_inventory is not None and receiver is None and callee not in kernels:
                         if scope_factory(callee, call) is not None:
                             return  # Reuse the existing proof; construction performs no device work.

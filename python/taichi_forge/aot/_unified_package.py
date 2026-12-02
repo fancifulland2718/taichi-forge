@@ -189,9 +189,15 @@ def _worker(request):
             else:
                 mode = "cold"
             log.stage(f"{mode}: resolve declarations")
+        host_queries = None
+        if selection is not None and selection.host_query_key and cache is not None:
+            from taichi_forge_build._numerical_slice import HostDeclarationQueries
+
+            host_queries = HostDeclarationQueries(selection.host_query_key, selection.edited_helper, files,
+                                                  (previous or {}).get("host_queries"))
         declarations = _preflight_package(
             roots, inputs=inputs, build_cache=cache, portable=True, preflight_cache=cache_dir,
-            template_calls=selection.template_calls if selection else None)
+            template_calls=selection.template_calls if selection else None, host_queries=host_queries)
         del inputs, files, modules
     # Import and declaration code may call a kernel and bake its result into a
     # different root. Device call edges cannot describe that Host dependency.
@@ -264,10 +270,13 @@ def _worker(request):
         log.stage("write manifest and producer statistics")
     if cache is not None and cache.object_context is not None:
         from taichi_forge_runtime.aot._entry_blocks import RUNTIME_REQUIREMENT
-        (directory.parent / "portable-statistics.json").write_bytes(_bytes(dict(
+        statistics = dict(
             version=3, context=cache.object_context, native_context=cache.native_context,
             produce=counts, link_inputs=projection.link_inputs, preflight_without_kernels=preflight_without_kernels,
-            entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))))
+            entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))
+        if host_queries is not None:
+            statistics["host_queries"] = host_queries.record
+        (directory.parent / "portable-statistics.json").write_bytes(_bytes(statistics))
     (directory / "view.json").write_bytes(_bytes(manifest))
     if log:
         log.finish()

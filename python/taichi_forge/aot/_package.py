@@ -1802,12 +1802,12 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None):
 
 
 def _preflight_package(package, *, arch=None, source_root=None, inputs=None, build_cache=None, portable=False,
-                       preflight_cache=None, template_calls=None):
+                       preflight_cache=None, template_calls=None, host_queries=None):
     if preflight_cache is None and build_cache is not None:
         preflight_cache = build_cache.directory
     if inputs is None:
         inputs = _package_source_inputs(package, arch, source_root, build_cache=preflight_cache)
-    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax():
+    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax(host_queries):
         return _resolve_declarations(inputs, build_cache, portable, template_calls)
 
 

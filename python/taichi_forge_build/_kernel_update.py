@@ -217,6 +217,9 @@ def rebuild(work, request, recovery):
                     sealed = candidate
                     recovery.push(_retry_with_callers)
                     actions = sealed.actions
+                    if request.get("helper_query_key"):
+                        selection["host_query_key"] = request["helper_query_key"]
+                        selection["edited_helper"] = helpers[0]
                     # Keep the original declaration roots. An uncompiled importer can
                     # supply a concrete receiver for a remaining numerical action.
                     rejected_origins &= set(actions)
@@ -375,6 +378,9 @@ def rebuild(work, request, recovery):
                              helper_caller_relinks=partial_state["produce"]["helper_caller_relinks"] + len(sealed.symbols),
                              helper_rejection_reuses=partial_state["produce"]["helper_rejection_reuses"] + len(sealed.negative))
     state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection), tcm_sha256=digest)
+    state.pop("host_queries", None)
+    if "host_queries" in partial_state:
+        state["host_queries"] = partial_state["host_queries"]
     state.pop("link", None)
     (work / "next.json").write_bytes(encoded(state))
     if log:

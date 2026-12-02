@@ -14,9 +14,59 @@ class SliceUnavailable(ValueError):
     """The selected declarations cannot be linked against this baseline."""
 
 
+class HostDeclarationQueries:
+    """Results of successful Host queries on the same ordered declaration scope."""
+
+    def __init__(self, key, helper, sources, previous):
+        self.helper = helper
+        scope = [key, [row[0] for row in sources]]
+        self.record = {"scope": scope, "queries": []}
+        self.previous = previous["queries"] if previous and previous.get("scope") == scope else ()
+
+    def discover(self, analyze, sources, imported, receivers, guards, inventory):
+        # Input resolution can restart after a schema changes. Replay its queries
+        # in order, so an intermediate resource domain never supplies a later one.
+        queries = self.record["queries"]
+        functions = {(fn.__module__, fn.__qualname__): fn for fn in receivers or ()}
+        names = sorted(functions)
+        if inventory is not None:
+            key = ["inventory", *inventory]
+        else:
+            key = ["receivers" if guards is None else "guards", [list(n) for n in names]]
+        unique = receivers is None or len(names) == len(receivers)
+        if unique and len(queries) < len(self.previous):
+            previous = self.previous[len(queries)]
+            if previous is not None and previous[0] == key:
+                queries.append(previous)
+                if inventory is not None:
+                    return {(owner, tuple(path)) for owner, path in previous[1]}, []
+                for name, values in zip(names, previous[1]):
+                    receivers[functions[name]].update(map(tuple, values))
+                for name, owner, conditions in previous[2]:
+                    guards[functions[tuple(name)], owner] = set(conditions)
+                return {}, []
+        self.previous = ()
+        consulted = set()
+        result = analyze(sources, imported, preparation_receivers=receivers, preparation_guards=guards,
+                         resource_inventory=inventory, consulted=consulted)
+        # A recording graph may inspect numerical bodies while deriving its
+        # resource inventory. A typed caller alone cannot prove that query reusable.
+        if not unique or result[1] or any(
+                inspect.isfunction(fn) and f"{fn.__module__}.{fn.__qualname__}" == self.helper for fn in consulted):
+            queries.append(None)
+        elif inventory is not None:
+            queries.append([key, sorted(result[0])])
+        else:
+            queries.append([key, [sorted(receivers[functions[n]]) for n in names],
+                            sorted(([fn.__module__, fn.__qualname__], owner, sorted(values))
+                                   for (fn, owner), values in (guards or {}).items())])
+        return result
+
+
 class NumericalSlice:
     def __init__(self, baseline, modules, definitions, template_calls=None, retained_functions=None,
-                 receiver_families=(), external_calls=False, package_roots=(), source_root=None):
+                 receiver_families=(), external_calls=False, package_roots=(), source_root=None,
+                 host_query_key=None, edited_helper=None):
         self.host = Path(baseline) / "host"
         self.modules = frozenset(modules)
         self.definitions = None if definitions is None else frozenset(definitions)
@@ -26,6 +76,8 @@ class NumericalSlice:
         self.external_calls = external_calls
         self.package_roots = package_roots
         self.source_root = source_root
+        self.host_query_key = host_query_key
+        self.edited_helper = edited_helper
 
     def family_roots(self, imported):
         """Select concrete consumers after ordinary discovery has loaded all classes."""
