@@ -1088,8 +1088,8 @@ class PyTaichi:
         # wrappers never perform their final native release after finalize().
         # Live user objects remain untouched and are reset through
         # ``old_kernels`` below.
-        gc.collect()
         if self.prog:
+            gc.collect()
             self.prog.finalize()
             self.prog = None
         self._signal_handler_registry = None
