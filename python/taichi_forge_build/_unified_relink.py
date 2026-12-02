@@ -183,13 +183,13 @@ def _rename_values(table, mapping):
     return dict(table, types=[json.loads(t) for t in types], kernels=kernels)
 
 
-def _native_metadata(name, old, part, mapping):
+def _native_metadata(name, old, part, mapping, sealed):
     if name == "unified_absent_inputs.json":
         original = json.loads(old.read(name))
         current = json.loads(part.read(name)) if name in part.index["members"] else {}
         for device in original.keys() | current.keys():
             before, after = original.get(device, {}), current.get(device, {})
-            if any(before.get(s) != after.get(new) for s, new in mapping.items()):
+            if any(before.get(s) != after.get(new) for s, new in mapping.items() if s not in sealed):
                 raise ValueError("Changed optional input layout for " + device)
         return encoded({device: dict(sorted((mapping.get(s, s), inputs) for s, inputs in rows.items()))
                         for device, rows in original.items()})
@@ -203,7 +203,7 @@ def _native_metadata(name, old, part, mapping):
         table = json.loads(old.read(name))
         before = _value_types(table)
         after = _value_types(json.loads(part.read(name))) if name in part.index["members"] else {}
-        if any(before.get(a) != after.get(b) for a, b in mapping.items()):
+        if any(before.get(a) != after.get(b) for a, b in mapping.items() if a not in sealed):
             raise ValueError("Kernel value layout changed")
         return encoded(_rename_values(table, mapping))
     return None
@@ -221,7 +221,9 @@ def _stage_units(old, part, new_units, retired, directory):
             if digest in existing:
                 index.write(f"{digest} baseline\n")
             else:
-                raw = part.archive.read_unit(digest)
+                relocated = getattr(part, "relocated_units", None)
+                path = relocated / digest if relocated is not None else None
+                raw = path.read_bytes() if path is not None and path.is_file() else part.archive.read_unit(digest)
                 index.write(f"{digest} {body.tell()} {len(raw)}\n")
                 body.write(raw)
 
@@ -244,16 +246,19 @@ def _linked_signatures(rows, current, mapping, *, changed_arguments):
     return sorted(linked, key=lambda r: r["key"])
 
 
-def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_arguments):
+def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_arguments, sealed):
     index = old.index
     new_symbols = set(mapping.values())
     roots = dict(sorted((mapping.get(s, s), part.index["entries"][mapping[s]] if s in mapping else unit)
                         for s, unit in index["entries"].items()))
     current = {r["key"]: r["value"] for r in json.loads(part.read("unified_abi.json"))}
-    signatures = _linked_signatures(
-        json.loads(old.read("unified_abi.json")), current, mapping, changed_arguments=changed_arguments)
+    previous = json.loads(old.read("unified_abi.json"))
+    for row in previous:
+        if row["key"] in sealed:
+            current[mapping[row["key"]]] = row["value"]
+    signatures = _linked_signatures(previous, current, mapping, changed_arguments=changed_arguments)
     _write_entries(old, part, roots, old.manifest, set(mapping), new_symbols, signatures,
-                   lambda name: _native_metadata(name, old, part, mapping), deps, current_deps, out)
+                   lambda name: _native_metadata(name, old, part, mapping, sealed), deps, current_deps, out)
 
 
 def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures, metadata, deps, current_deps, out):
@@ -303,7 +308,7 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
         linker._write_library(target, old.archive, roots, records(), directory, manifest)
 
 
-def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps):
+def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=()):
     """Replace compiled entries and retain the complete package surrounding them."""
     original = old.manifest["entries"]
     changed_arguments = {new for s, new in mapping.items()
@@ -344,7 +349,8 @@ def link_replacements(old, part, mapping, targets, changed_modules, out, deps, c
             raise ValueError("Out-of-tree package file: " + name)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
-    _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm", changed_arguments=changed_arguments)
+    _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm",
+                   changed_arguments=changed_arguments, sealed=sealed)
     result = dict(old.document, base=encode_manifest(old.manifest),
                   tcm_sha256=hashlib.sha256((out / "code.tcm").read_bytes()).hexdigest())
     (out / "package.json").write_bytes(encoded(result))

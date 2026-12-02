@@ -416,7 +416,7 @@ class FrozenBuildCache:
             request = dict(previous=str(baseline), producer_output=self.last.get("producer_output", str(previous)),
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
-                           records=self.last["producer_records"], structural=structural,
+                           records=self.last["producer_records"], structural=structural, body_only=not host,
                            record_files=[str(p) for p in self._producer_inputs()])
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
@@ -427,6 +427,13 @@ class FrozenBuildCache:
             command = [sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m", "taichi_forge_build._kernel_update"]
             (work / "request.json").write_bytes(_encoded(request))
             result = subprocess.run([*command, str(work)], env=env)
+            if result.returncode == 5:
+                if log:
+                    log.write("typed implementation or binding changed; rebuilding affected callers")
+                work = work / "caller-build"
+                work.mkdir()
+                (work / "request.json").write_bytes(_encoded(dict(request, body_only=False)))
+                result = subprocess.run([*command, str(work)], env=env)
             # A declaration or binding can outgrow the selected entries.
             # Retry once from the published baseline, in a fresh staging tree.
             if result.returncode == 4 and not structural:

@@ -1,4 +1,5 @@
 """Build independent entries together against a complete frozen unified library."""
+from contextlib import ExitStack
 import hashlib
 import importlib
 import json
@@ -10,6 +11,7 @@ from zipfile import BadZipFile, ZipFile
 from . import _root_update
 from ._helper_relink import affected_entries, numerical_actions, replacement_symbols
 from ._numerical_slice import SliceUnavailable
+from ._sealed_callers import SealedCallers
 from ._unified_relink import (
     View, _same_array_slots, dependency_index, encoded, link_replacements, source_module, standalone_entries,
 )
@@ -94,7 +96,19 @@ def _check_other_bindings(view, symbols, handled_tables):
             raise ValueError("Unsupported native symbol reference in " + name)
 
 
-def rebuild(work, request):
+class _NeedsCallerBuild(SliceUnavailable):
+    """Retry the ordinary affected-entry action against the original baseline."""
+
+
+def _retry_with_callers(exc_type, error, traceback):
+    from taichi_forge.aot._package import PackageExportError
+
+    if (isinstance(error, (AttributeError, KeyError, TypeError, ValueError, BadZipFile))
+            and not isinstance(error, PackageExportError)):
+        raise _NeedsCallerBuild(str(error)) from error
+
+
+def rebuild(work, request, recovery):
     from taichi_forge.aot._unified_package import export_library
     from ._build_log import build_log
 
@@ -162,6 +176,7 @@ def rebuild(work, request):
         selection = {}
         structural = request.get("structural")
         selected_templates = None
+        sealed = None
         if dispatch and not structural:
             callees = set(helpers) | edited
             try:
@@ -194,6 +209,20 @@ def rebuild(work, request):
                         for refs in row.get("dependencies", {}).values() for _, ref in refs):
                     return False
             modules, actions, rejected_origins = numerical_actions(old.manifest, original, deps, callees)
+            all_actions = actions
+            if (len(helpers) == 1 and not kernels and request.get("body_only", True)
+                    and not old.manifest["closure_entries"].keys() & actions):
+                candidate = SealedCallers(old, before, deps, helpers[0], original, actions)
+                if candidate.positive and candidate.actions:
+                    sealed = candidate
+                    recovery.push(_retry_with_callers)
+                    actions = sealed.actions
+                    # Keep the original declaration roots. An uncompiled importer can
+                    # supply a concrete receiver for a remaining numerical action.
+                    rejected_origins &= set(actions)
+                    if log:
+                        log.write(f"compile {len(actions)} of {len(all_actions)} definitions; "
+                                  f"relink {len(sealed.positive)} sealed caller records")
             templates = functions.keys() & actions
             # Successful captures of the same definition supply its concrete
             # callers. Replay their choices, then compare every rejection in
@@ -230,6 +259,13 @@ def rebuild(work, request):
             actions = kernels
             if functions.keys().isdisjoint(kernels):
                 selected_templates = ()
+        if sealed:
+            # Discovery uses all declaration roots, but only the residual
+            # modules need their owners visited and their Host projected.
+            modules = sorted({source_module(old.manifest, n) for n in (*actions, *helpers)})
+            if selected_templates:
+                modules = sorted(set(modules) | {source_module(old.manifest, owner) for name in selected_templates
+                                                 for owner in functions[name]["owners"]})
         if selected_templates is not None and functions:
             # A sibling kernel may get all its template arguments from a Host
             # caller outside the slice. Keep its known declaration; only the
@@ -255,9 +291,13 @@ def rebuild(work, request):
                 or any(partial_state[k] != state[k] for k in ("context", "native_context"))):
             return False
         current = json.loads(records.read_bytes())
-        current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
         with ZipFile(compiled / "code.tcm") as partial_archive:
             part = View(compiled, partial_archive)
+            if sealed:
+                sealed.complete(old, part, current, work, request.get("options") or {})
+                direct_targets = sealed.bind_dispatch(old, part)
+                sealed.bind_host(old, part, direct_targets)
+            current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
             if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
                 return False
             stage = work / "complete"
@@ -293,7 +333,8 @@ def rebuild(work, request):
                             or deps["imports"][symbol] != current_deps["imports"][new]):
                         return False
             if not structural:
-                digest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps)
+                digest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps,
+                                           sealed=sealed.symbols if sealed else ())
     if log:
         log.stage("write updated dependency records")
     if structural:
@@ -327,7 +368,12 @@ def rebuild(work, request):
     if structural:
         selection = {"rebuilt_public_root": structural}
     elif helpers:
-        selection = dict(rebuilt_helpers=helpers, rebuilt_kernels=actions)
+        selection = dict(rebuilt_helpers=helpers, rebuilt_kernels=all_actions)
+        if sealed:
+            selection.update(compiled_definitions=actions, sealed_caller_relinks=len(sealed.symbols),
+                             sealed_rejections=len(sealed.negative),
+                             helper_caller_relinks=partial_state["produce"]["helper_caller_relinks"] + len(sealed.symbols),
+                             helper_rejection_reuses=partial_state["produce"]["helper_rejection_reuses"] + len(sealed.negative))
     state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection), tcm_sha256=digest)
     state.pop("link", None)
     (work / "next.json").write_bytes(encoded(state))
@@ -346,7 +392,9 @@ if __name__ == "__main__":
     gc.disable()
     work = Path(sys.argv[1])
     try:
-        success = rebuild(work, json.loads((work / "request.json").read_bytes()))
+        with ExitStack() as recovery:
+            if not rebuild(work, json.loads((work / "request.json").read_bytes()), recovery):
+                raise ValueError("The selected entries do not cover the required bindings")
     except PackageExportError as error:
         (work / "export-error.txt").write_text(str(error), encoding="utf8")
         sys.exit(1)
@@ -355,5 +403,4 @@ if __name__ == "__main__":
         log = build_log("incremental")
         if log:
             log.write(str(error))
-        sys.exit(4 if isinstance(error, SliceUnavailable) else 3)
-    sys.exit(0 if success else 3)
+        sys.exit(5 if isinstance(error, _NeedsCallerBuild) else 4 if isinstance(error, SliceUnavailable) else 3)

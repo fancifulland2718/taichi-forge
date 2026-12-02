@@ -6,6 +6,7 @@ import sys
 import textwrap
 import zipfile
 
+import pytest
 import taichi_forge as ti
 from tests import test_utils
 
@@ -828,6 +829,8 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
         stats = json.loads((tmp_path / cache / "unified/latest.json").read_bytes())["produce"]
         if label == "body":
             assert stats["rebuilt_helpers"] == [path.stem + ".amount"]
+            assert len(stats["compiled_definitions"]) == 1
+            assert stats["sealed_caller_relinks"] == 1
             assert stats["helper_caller_relinks"] == 1
         if label == "abi":
             assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
@@ -842,7 +845,9 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
         assert (tmp_path / "abi" / name).read_bytes() == (tmp_path / "fresh" / name).read_bytes()
 
 
-def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("frozen", [False, True], ids=["producer", "scheduler"])
+def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monkeypatch, frozen):
+    from taichi_forge_build import FrozenBuildCache
     from taichi_forge_build._kernel_edits import source_bodies
     from taichi_forge_runtime.aot import load_package
 
@@ -853,7 +858,7 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
     source = textwrap.dedent("""\
         import taichi_forge as ti
         @ti.func
-        def scale(x):
+        def scale(x: ti.types.vector(1, ti.i32)):
             return ti.Vector([x[0] * 2])
         @ti.kernel
         def first(x: ti.types.vector(1, ti.i32)) -> ti.f32:
@@ -868,19 +873,29 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
                 result = 3 * scale(x)[i]
             return result
         """)
+    if not frozen:
+        source = source.replace("def scale(x: ti.types.vector(1, ti.i32)):", "def scale(x):")
     edited = source.replace("x[0] * 2", "x[0] * 0.5")
     assert source_bodies(source.encode())[0] == source_bodies(edited.encode())[0]
     for label, text in (("seed", source), ("same-type", source.replace("x[0] * 2", "x[0] * 11")), ("hot", edited)):
         path.write_text(text, encoding="utf8")
+        cache = tmp_path / "cache"
+        if frozen:
+            cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="inferred",
+                                     unified_library=(src, cache))
         try:
             ti.aot.export_package(importlib.import_module(path.stem), tmp_path / label, arch=[ti.cpu],
-                                  artifact_format="unified-bc-library", source_root=src, build_cache=tmp_path / "cache")
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
         finally:
             sys.modules.pop(path.stem, None)
         if label == "same-type":
             stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
             assert stats["helper_caller_relinks"] == 1
+            if frozen:
+                assert stats["sealed_caller_relinks"] == 1 and len(stats["compiled_definitions"]) == 1
     stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+    if frozen:
+        assert stats["rebuilt_helpers"] == [path.stem + ".scale"] and "sealed_caller_relinks" not in stats
     assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
     ti.init(arch=ti.cpu, enable_fallback=False)
     try:
