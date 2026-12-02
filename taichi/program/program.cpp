@@ -7760,16 +7760,20 @@ StreamSemaphore Program::flush() {
 
 StreamSemaphore Program::flush_if_pending() {
   ensure_runtime_submission_allowed("Program flush");
+#if defined(TI_WITH_METAL) || defined(TI_WITH_OPENGL) || defined(TI_WITH_DX11) || defined(TI_WITH_VULKAN)
   if (auto *gfx_program = dynamic_cast<GfxProgramImpl *>(program_impl_.get())) {
     return gfx_program->flush_if_pending();
   }
+#endif
   return program_impl_->flush();
 }
 
 bool Program::has_pending_gfx_command_list() const {
+#if defined(TI_WITH_METAL) || defined(TI_WITH_OPENGL) || defined(TI_WITH_DX11) || defined(TI_WITH_VULKAN)
   if (auto *gfx_program = dynamic_cast<GfxProgramImpl *>(program_impl_.get())) {
     return gfx_program->has_pending_command_list();
   }
+#endif
   return false;
 }
 
@@ -8673,9 +8677,11 @@ Texture *Program::create_texture(BufferFormat buffer_format,
   view->bind_runtime_resource_handle(handle);
   bool inserted = false;
   try {
+#ifdef TI_WITH_VULKAN
     if (compile_config().arch == Arch::vulkan)
       if (auto *runtime = get_gfx_runtime_for_borrowing())
         runtime->register_managed_image(view->get_device_allocation(), handle);
+#endif
     if (texture_view_slots_.size() <= handle.index) {
       texture_view_slots_.resize(static_cast<std::size_t>(handle.index) + 1);
     }

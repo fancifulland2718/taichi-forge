@@ -20452,6 +20452,28 @@ std::string Program::vulkan_radix_sort_cpu_profile_report() const {
   return "{}";
 }
 
+// Preserve the bindings in CPU-only builds, using the same unavailable-backend
+// behavior as their checked counterparts. These definitions are in !Vulkan.
+std::size_t Program::vulkan_transform_affine_ndarray_trusted(
+    Ndarray *src, Ndarray *dst, int value_type, double scale, double bias) {
+  return vulkan_transform_affine_ndarray(src, dst, value_type, scale, bias);
+}
+
+std::size_t Program::vulkan_transform_affine_strided_ndarray_trusted(
+    Ndarray *src, Ndarray *dst, int value_type, std::size_t src_offset,
+    std::size_t src_stride, std::size_t dst_offset, std::size_t dst_stride,
+    double scale, double bias) {
+  return vulkan_transform_affine_strided_ndarray(
+      src, dst, value_type, src_offset, src_stride, dst_offset, dst_stride,
+      scale, bias);
+}
+
+std::size_t Program::vulkan_transform_affine_dense_field_trusted(
+    SNode *src, SNode *dst, int value_type, std::size_t n,
+    double scale, double bias) {
+  return vulkan_transform_affine_dense_field(src, dst, value_type, n, scale, bias);
+}
+
 }  // namespace taichi::lang
 
 #endif

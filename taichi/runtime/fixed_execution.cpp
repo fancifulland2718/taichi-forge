@@ -488,6 +488,7 @@ FixedExecution::FixedExecution(
   validate = [&](const std::vector<Operation> &operations,
                  NativeRecordingState &recording_state, bool inside_control) {
     for (const auto &operation : operations) {
+#ifdef TI_WITH_VULKAN
       if (vulkan_binding) {
         if (std::holds_alternative<std::shared_ptr<const Branch>>(operation))
           throw std::invalid_argument(
@@ -515,6 +516,7 @@ FixedExecution::FixedExecution(
           }
         }
       }
+#endif
 
       if (const auto *value =
               std::get_if<std::shared_ptr<const Branch>>(&operation)) {

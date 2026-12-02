@@ -18,6 +18,7 @@
 #include "taichi/python/export.h"
 #include "taichi/rhi/arch.h"
 #include "taichi/rhi/interop/cuda_external_interop.h"
+#include "taichi/rhi/llvm/llvm_device.h"
 #ifdef TI_WITH_VULKAN
 #include "taichi/rhi/vulkan/vulkan_device.h"
 #include "taichi/rhi/vulkan/vulkan_external_access.h"
@@ -33,7 +34,6 @@
 #endif
 #if defined(TI_WITH_CUDA)
 #include "taichi/rhi/cuda/cuda_device.h"
-#include "taichi/rhi/llvm/llvm_device.h"
 #include "taichi/rhi/cuda/cuda_driver.h"
 #endif
 
