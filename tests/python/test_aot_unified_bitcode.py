@@ -894,9 +894,8 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
         stats = json.loads((tmp_path / cache / "unified/latest.json").read_bytes())["produce"]
         if label == "body":
             assert stats["rebuilt_helpers"] == [path.stem + ".amount"]
-            assert len(stats["compiled_definitions"]) == 1
-            assert stats["sealed_caller_relinks"] == 1
-            assert stats["helper_caller_relinks"] == 1
+            assert stats["compiled_definitions"] == []
+            assert stats["sealed_caller_relinks"] == stats["helper_caller_relinks"] == 0
         if label == "abi":
             assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
         ti.init(arch=ti.cpu, enable_fallback=False)
@@ -955,9 +954,11 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
             sys.modules.pop(path.stem, None)
         if label == "same-type":
             stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
-            assert stats["helper_caller_relinks"] == 1
             if frozen:
-                assert stats["sealed_caller_relinks"] == 1 and len(stats["compiled_definitions"]) == 1
+                assert stats["sealed_caller_relinks"] == stats["helper_caller_relinks"] == 0
+                assert stats["compiled_definitions"] == []
+            else:
+                assert stats["helper_caller_relinks"] == 1
     stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
     if frozen:
         assert stats["rebuilt_helpers"] == [path.stem + ".scale"] and "sealed_caller_relinks" not in stats
@@ -968,6 +969,67 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
             assert (pkg.host.first([5]), pkg.host.second([5])) == (2.5, 7.5)
     finally:
         ti.reset()
+
+
+def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "separate_values.py"
+    initial = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.real_func
+        def left(x: ti.i64) -> ti.i32:
+            return x + 1
+        @ti.real_func
+        def right(x: ti.i64) -> ti.i32:
+            return x + 1
+        @ti.kernel
+        def a(x: ti.i64) -> ti.i64:
+            return left(x)
+        @ti.kernel
+        def b(x: ti.i64) -> ti.i64:
+            return right(x)
+        """)
+    second = initial.replace("return x + 1", "return x + 4", 1).replace(
+        "left(x: ti.i64) -> ti.i32", "left(x: (ti.i64)) -> (ti.i32)")
+    changed_kernel = second.replace("return right(x)", "return right(x) + 2")
+    third = changed_kernel.replace("x + 4", "x + 7").replace("def right(x: ti.i64) -> ti.i32", "def right(x: ti.i64) -> ti.i64")
+    value = 2**32 + 3
+    for label, text, expected in (("seed", initial, (4, 4)), ("body", second, (7, 4)),
+                                  ("kernel", changed_kernel, (7, 6)), ("mixed", third, (10, value + 3)),
+                                  ("again", third.replace("x + 7", "x - 1"), (2, value + 3))):
+        path.write_text(text, encoding="utf8")
+        sys.modules.pop(path.stem, None)
+        cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="value-edits",
+                                 unified_library=(src, tmp_path / "cache"))
+        output = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+        if label in ("body", "again"):
+            assert stats["compiled_definitions"] == []
+        if label == "mixed":
+            assert stats["standalone_value_functions"] == ["separate_values.left"]
+            assert stats["rebuilt_kernels"] == ["separate_values.b"]
+        with zipfile.ZipFile(output / "code.tcm") as archive:
+            roots = json.loads(archive.read("unified_llvm.json"))["entries"]
+        if label == "seed":
+            original_roots = roots
+        if label == "body":
+            assert roots == original_roots
+        ti.init(arch=ti.cpu, enable_fallback=False, offline_cache=True, offline_cache_file_path=str(tmp_path / "device-cache"))
+        try:
+            with ti.aot.borrow_runtime() as rt, load_package(rt, output) as pkg:
+                assert (pkg.host.a(value), pkg.host.b(value)) == expected
+        finally:
+            ti.reset()
 
 
 def test_unified_incremental_capture_preserves_helper_closures(tmp_path, monkeypatch):

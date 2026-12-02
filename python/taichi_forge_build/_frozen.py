@@ -258,6 +258,7 @@ class FrozenBuildCache:
             return None
         from ._kernel_edits import module_bodies
 
+        self._helper_interface_edits = []
         try:
             if previous.resolve() != Path(self.last["output"]) or not previous.is_dir():
                 return None
@@ -276,10 +277,16 @@ class FrozenBuildCache:
             host = {}
             for name in changed:
                 before = saved[name][1]
-                after = module_bodies(self.kernel_root / name, rows[name])
+                scope = []
+                after = module_bodies(self.kernel_root / name, rows[name], helper_scope=scope)
                 if not after or before[1].keys() != after[1].keys():
                     return None
-                if before[0] != after[0]:
+                # Unchanged enclosing source confines a signature or inferred
+                # return edit to the same named helpers. Let typed compilation
+                # distinguish it from an ordinary implementation change.
+                prior_scope = self.last.get("helper_scopes", {}).get(name, [])
+                isolated_helpers = scope and len(prior_scope) == 2 and scope[0] == prior_scope[0]
+                if before[0] != after[0] and not isolated_helpers:
                     arguments = self.last.get("host_arguments", {}).get(name)
                     if not arguments:
                         return None
@@ -292,7 +299,10 @@ class FrozenBuildCache:
                 parts = module.parent.parts if module.name == "__init__" else module.parts
                 for k, (kind, digest) in after[1].items():
                     if before[1][k] != [kind, digest]:
-                        edits[kind].append(".".join((*parts, k)))
+                        qualname = ".".join((*parts, k))
+                        edits[kind].append(qualname)
+                        if isolated_helpers and kind == "func" and scope[1].get(k) != prior_scope[1].get(k):
+                            self._helper_interface_edits.append(qualname)
             if host:
                 # The Host action verifies the complete baseline while staging
                 # its projected files. Numerical actions can use that same tree.
@@ -436,6 +446,7 @@ class FrozenBuildCache:
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
                            records=self.last["producer_records"], structural=structural, body_only=not host,
+                           interface_edits=getattr(self, "_helper_interface_edits", []),
                            host_query_builds=builds, files_only=files_only,
                            record_files=[str(p) for p in self._producer_inputs()])
             # Never import a timestamp-valid pyc of the edited source, including
@@ -488,12 +499,17 @@ class FrozenBuildCache:
                 catalog = state["catalog"] + ".tcb"
                 src = work / "cache" / "unified" / catalog
                 dst = self.producer_cache / "unified" / catalog
-                if not dst.exists() or file_digest(dst) != state["catalog"]:
+                if src.exists() and (not dst.exists() or file_digest(dst) != state["catalog"]):
                     _install_cache_file(src, dst)
-                _install_cache_file(work / "cache/portable/declarations/latest.json",
-                                    self.producer_cache / "portable/declarations/latest.json")
-                _install_cache_file(work / "cache/unified/dependency-rows.json",
-                                    self.producer_cache / "unified/dependency-rows.json")
+                declarations = work / "cache/portable/declarations/latest.json"
+                if not declarations.is_file():
+                    declarations = self._producer_inputs()[1]
+                live = self.producer_cache / "portable/declarations/latest.json"
+                if not live.exists() or not live.samefile(declarations):
+                    _install_cache_file(declarations, live)
+                rows = work / "cache/unified/dependency-rows.json"
+                if rows.is_file():
+                    _install_cache_file(rows, self.producer_cache / "unified/dependency-rows.json")
                 (work / "next.json").write_bytes(_encoded(state))
                 _install_cache_file(work / "next.json", self.producer_cache / "unified/latest.json")
             except OSError as error:
@@ -628,23 +644,29 @@ class FrozenBuildCache:
                 previous = self.last.get("kernel_modules", {}) if inputs_verified else {}
                 modules = {}
                 host_arguments = {}
+                helper_scopes = {}
                 for name in (previous.keys() | self._changed_module_paths if inputs_verified else rows):
                     digest = rows[name]
                     if not name.endswith(".py") or digest is None:
                         continue
                     prior = previous.get(name)
-                    if prior and prior[0] == digest and "host_arguments" in self.last:
+                    if prior and prior[0] == digest and "helper_scopes" in self.last:
                         bodies = prior[1]
+                        scope = self.last["helper_scopes"].get(name)
                         arguments = self.last["host_arguments"].get(name)
                     else:
                         arguments = []
-                        bodies = module_bodies(self.kernel_root / name, digest, host_arguments=arguments)
+                        scope = []
+                        bodies = module_bodies(self.kernel_root / name, digest, host_arguments=arguments, helper_scope=scope)
                     if bodies:
                         modules[name] = [digest, bodies]
+                        if scope:
+                            helper_scopes[name] = scope
                         if arguments:
                             host_arguments[name] = arguments
                 record["kernel_modules"] = modules
                 record["host_arguments"] = host_arguments
+                record["helper_scopes"] = helper_scopes
                 cache = self.producer_cache
                 if all((cache / rel).is_file() for rel in _PRODUCER_RECORDS):
                     self._pin_producer_records(record)

@@ -39,5 +39,19 @@ TI_DLL_EXPORT std::unique_ptr<Kernel> read_unified_kernel(
     const std::vector<int> &absent_inputs = {},
     bool *needs_bound_device = nullptr);
 
+TI_DLL_EXPORT std::unique_ptr<Kernel> read_bound_unified_kernel(
+    Program &program,
+    const std::string &name,
+    const std::string &bitcode,
+    const std::string &signature,
+    const std::map<std::vector<int>, int> &constant_int_args,
+    const DeviceCapabilityConfig &device_caps,
+    const UnifiedUnitLoader &load_helper,
+    const std::vector<std::vector<SNode *>> &storage,
+    const std::vector<int> &absent_inputs,
+    bool *needs_bound_device,
+    const std::string &source_identity,
+    const std::map<std::string, std::string> &bindings);
+
 }  // namespace LLVM
 }  // namespace taichi::lang

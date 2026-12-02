@@ -313,7 +313,13 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
     with tempfile.TemporaryDirectory(dir=out.parent) as directory, zipfile.ZipFile(out, "w") as target:
         directory = Path(directory)
         _stage_units(old, part, new_units, old_units - live, directory)
-        linker._write_library(target, old.archive, roots, records(), directory, manifest)
+        bindings = {}
+        for name, rows in old.index.get("value_bindings", {}).items():
+            for slot, digest, symbols in rows:
+                retained = [s for s in symbols if s not in removed and s in roots and s not in new_symbols]
+                if retained:
+                    bindings.setdefault(name, []).append([slot, digest, retained])
+        linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings)
 
 
 def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=()):

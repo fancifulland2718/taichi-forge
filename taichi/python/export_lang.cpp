@@ -27,6 +27,7 @@
 #include "taichi/runtime/llvm/llvm_aot_module_builder.h"
 #include "taichi/runtime/llvm/unified_aot_module_builder.h"
 #include "taichi/codegen/llvm/unified_kernel_reader.h"
+#include "taichi/codegen/llvm/unified_bitcode.h"
 #include "llvm/Config/llvm-config.h"
 #endif
 
@@ -8058,6 +8059,11 @@ void export_lang(py::module &m) {
       .def("get_struct_ret_float", &LaunchContextBuilder::get_struct_ret_float);
 
   py::class_<Function>(m, "Function")
+#if TI_WITH_LLVM
+      .def("_emit_unified_value_function", [](Function &fn, bool simplify) {
+        return py::bytes(LLVM::emit_unified_value_function(fn, simplify));
+      })
+#endif
       // Definition-package builders own private functions whose callers have
       // already been serialized. Retire their IR without deleting the stable
       // Program-owned function shell or touching executable/library payloads.

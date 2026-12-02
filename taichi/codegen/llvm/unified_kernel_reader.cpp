@@ -216,7 +216,8 @@ bool fold_device_query(llvm::Function &fn, llvm::StringRef name, Evaluate evalua
 // calls do not cause repeated reads.
 void import_helpers(llvm::Module &module, llvm::Function &entry,
                     const UnifiedUnitLoader &loader, Arch arch,
-                    const DeviceCapabilityConfig &caps) {
+                    const DeviceCapabilityConfig &caps,
+                    const std::map<std::string, std::string> &bindings) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.import_helpers");
   std::unordered_set<std::string> active;
   llvm::Linker linker(module);
@@ -252,6 +253,8 @@ void import_helpers(llvm::Module &module, llvm::Function &entry,
         TI_ERROR_IF(!loader || digest.size() != 64 ||
                         digest.find_first_not_of("0123456789abcdef") != std::string::npos,
                     "Missing unified LLVM helper {}", name);
+        if (auto bound = bindings.find(digest); bound != bindings.end())
+          digest = bound->second;
         auto bytes = loader(digest);
         if (aot_artifact_sha256(bytes) != digest)
           throw aot::ArtifactLoadError("Changed unified LLVM helper " + digest);
@@ -1368,12 +1371,14 @@ std::unique_ptr<Kernel> declare_unified_kernel(
   return kernel;
 }
 
-std::unique_ptr<Kernel> read_unified_kernel(
+std::unique_ptr<Kernel> read_bound_unified_kernel(
     Program &program, const std::string &name, const std::string &bitcode,
     const std::string &signature, const std::map<std::vector<int>, int> &constant_int_args,
     const DeviceCapabilityConfig &device_caps,
     const UnifiedUnitLoader &load_helper, const std::vector<std::vector<SNode *>> &storage,
-    const std::vector<int> &absent_inputs, bool *needs_bound_device) {
+    const std::vector<int> &absent_inputs, bool *needs_bound_device,
+    const std::string &source_identity,
+    const std::map<std::string, std::string> &bindings) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.read_kernel");
   llvm::LLVMContext context;
   auto module = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bitcode, name), context);
@@ -1383,13 +1388,13 @@ std::unique_ptr<Kernel> read_unified_kernel(
   TI_ERROR_IF(!entry || entry->isDeclaration() || entry->arg_size() != 1 ||
               !entry->getReturnType()->isVoidTy() || llvm::verifyModule(**module),
               "Invalid unified LLVM kernel {}", name);
-  auto kernel = declare_unified_kernel(program, name, aot_artifact_sha256(bitcode),
+  auto kernel = declare_unified_kernel(program, name, source_identity.empty() ? aot_artifact_sha256(bitcode) : source_identity,
                                        signature, constant_int_args, device_caps, storage);
   const auto arch = kernel->arch;
   substitute_bound_arguments(*entry, *kernel, constant_int_args);
   if (!constant_int_args.empty())
     fold_empty_ranges(*entry);
-  import_helpers(**module, *entry, load_helper, arch, device_caps);
+  import_helpers(**module, *entry, load_helper, arch, device_caps, bindings);
   // A helper can contain a folded break or continue. Remove impossible
   // edges before computing loop exits and branch convergence.
   for (auto &bb : *entry)
@@ -1434,4 +1439,14 @@ std::unique_ptr<Kernel> read_unified_kernel(
   }
   return kernel;
 }
+std::unique_ptr<Kernel> read_unified_kernel(
+    Program &program, const std::string &name, const std::string &bitcode,
+    const std::string &signature, const std::map<std::vector<int>, int> &constant_int_args,
+    const DeviceCapabilityConfig &device_caps,
+    const UnifiedUnitLoader &load_helper, const std::vector<std::vector<SNode *>> &storage,
+    const std::vector<int> &absent_inputs, bool *needs_bound_device) {
+  return read_bound_unified_kernel(program, name, bitcode, signature, constant_int_args, device_caps,
+                                   load_helper, storage, absent_inputs, needs_bound_device, {}, {});
+}
+
 }  // namespace taichi::lang::LLVM

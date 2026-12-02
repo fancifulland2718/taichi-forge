@@ -126,6 +126,29 @@ def rebuild(work, request, recovery):
     if (state.get("preflight_without_kernels") is not True
             or Path(state["output"]) != Path(request.get("producer_output", baseline))):
         raise ValueError("Baseline has a different producer output or import-time kernel execution")
+    table = state.get("value_functions", {})
+    standalone = {}
+    if (table.keys() & set(helpers) and not request.get("structural") and request.get("body_only", True)):
+        from ._value_functions import compile_values, publish_values
+        sys.path.insert(0, str(source))
+        standalone = compile_values(request, table)
+        helpers = sorted(set(helpers) - standalone.keys())
+        if not helpers and not kernels:
+            result = publish_values(baseline, work / "complete", table, standalone)
+            state.update(tcm_sha256=result["tcm_sha256"], produce=dict(rebuilt_helpers=sorted(standalone),
+                         compiled_definitions=[], rebuilt_kernels=[], helper_caller_relinks=0,
+                         sealed_caller_relinks=0, unified_root_emissions=0))
+            state.pop("link", None)
+            if request.get("files_only"):
+                (work / "file-manifest.json").write_bytes(encoded(result))
+            (work / "next.json").write_bytes(encoded(state))
+            if log:
+                log.write(f"updated {len(standalone)} value functions; reused all caller entries")
+                log.finish()
+            return True
+        # The compiler compared the actual input and inferred return types.
+        # The ordinary affected-entry action now checks the incompatible uses.
+        request["body_only"] = False
     declarations = declarations_file.read_bytes()
     if hashlib.sha256(declarations).hexdigest() != declarations_digest:
         raise ValueError("Declaration cache record does not belong to the frozen baseline")
@@ -358,7 +381,11 @@ def rebuild(work, request, recovery):
         rechecked = {proof for name in edited.union(helpers) for proof in deps["rejected"].get(name, ())}
         removed = [r for p in rechecked for r in deps["rejection_records"][p]]
         added = [r for p in rechecked for r in current_deps["rejection_records"][p]]
-    records.write_bytes(encoded(_commit_declarations(before, current, mapping, removed, added)))
+    committed = _commit_declarations(before, current, mapping, removed, added)
+    records.write_bytes(encoded(committed))
+    from ._value_functions import update_value_index
+    update_value_index(table, set(mapping), partial_state.get("value_functions", {}),
+                       set(partial_state.get("value_exclusions", ())))
     # Only the last transition is retained. The next build collects rows for
     # its live captures again, dropping any obsolete rows from this transition.
     packed = encoded(rows)
@@ -379,6 +406,20 @@ def rebuild(work, request, recovery):
                              helper_rejection_reuses=partial_state["produce"]["helper_rejection_reuses"] + len(sealed.negative))
     state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection),
                  tcm_sha256=file_manifest["tcm_sha256"])
+    if standalone:
+        # Rebuilt callers may already refer to the new helper or use a new ABI.
+        # Apply the prepared implementations to the remaining typed bindings.
+        linked_table = state["value_functions"]
+        if any(name not in linked_table or set(linked_table[name]) - bodies.keys()
+               for name, bodies in standalone.items()):
+            raise _NeedsCallerBuild("Value function coverage changed in the rebuilt callers")
+        next_stage = work / "bound"
+        used = {name: {abi: bodies[abi] for abi in linked_table[name]} for name, bodies in standalone.items()}
+        file_manifest = publish_values(stage, next_stage, linked_table, used)
+        stage.rename(work / "unbound")
+        next_stage.rename(stage)
+        state["tcm_sha256"] = file_manifest["tcm_sha256"]
+        state["produce"]["standalone_value_functions"] = sorted(standalone)
     if request.get("files_only"):
         (work / "file-manifest.json").write_bytes(encoded(file_manifest))
     state.pop("host_queries", None)

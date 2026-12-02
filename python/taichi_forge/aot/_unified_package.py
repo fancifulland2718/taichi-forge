@@ -274,6 +274,11 @@ def _worker(request):
             version=3, context=cache.object_context, native_context=cache.native_context,
             produce=counts, link_inputs=projection.link_inputs, preflight_without_kernels=preflight_without_kernels,
             entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))
+        from taichi_forge_build._value_functions import value_function_index
+        exclusions = set()
+        statistics["value_functions"] = value_function_index(declarations, manifest, exclusions)
+        if selection is not None:
+            statistics["value_exclusions"] = sorted(exclusions)
         if host_queries is not None:
             statistics["host_queries"] = host_queries.record
         (directory.parent / "portable-statistics.json").write_bytes(_bytes(statistics))
@@ -392,7 +397,7 @@ class _CompressedMembers:
         return True
 
 
-def _write_library(archive, baseline, roots, records, directory, manifest):
+def _write_library(archive, baseline, roots, records, directory, manifest, *, value_bindings=()):
     """Link logical records and numerical units in the same order for full and partial builds."""
     members = {}
     written = set()
@@ -411,6 +416,12 @@ def _write_library(archive, baseline, roots, records, directory, manifest):
     index = dict(version=3 if blocks else 2, entries=roots, members=members)
     if blocks:
         index["unit_blocks"] = blocks
+    if value_bindings:
+        index.update(version=4, unit_blocks=blocks, value_bindings=value_bindings)
+        for digest in sorted({row[1] for group in value_bindings.values() for row in group}):
+            member = f"value_functions/{digest}.bc"
+            if not baseline.copy_to(archive, member):
+                raise ValueError("Missing bound value function " + digest)
     _write_member(archive, "unified_llvm.json", _bytes(index))
 
 

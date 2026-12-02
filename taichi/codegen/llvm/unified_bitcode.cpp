@@ -1095,6 +1095,20 @@ std::string body_identity(Callable &callable, bool simplify, LocalFunctions *clo
 }
 }  // namespace
 
+std::string emit_unified_value_function(Function &fn, bool simplify) {
+  TI_ERROR_IF(!fn.ir || fn.ir_stage() != Function::IRStage::AST,
+              "Expected typed frontend AST for standalone helper");
+  llvm::LLVMContext context;
+  llvm::Module unit("forge.unified.helper", context);
+  UnitMap helpers, identities;
+  LocalFunctions functions;
+  auto ir = lower_body(fn, true);
+  UnitWriter(unit, helpers, identities, {}, {}, functions, simplify, {}, nullptr, &fn)
+      .write(*ir->as<Block>());
+  TI_ERROR_IF(!helpers.empty(), "Standalone value function has an undeclared helper dependency");
+  return serialize(unit, simplify);
+}
+
 std::string unified_root_identity(Kernel &kernel, bool simplify, UnifiedFunctionOrder *order) {
   LocalFunctions closure;
   if (!order)

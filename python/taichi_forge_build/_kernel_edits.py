@@ -108,16 +108,35 @@ def _kernel_source_inputs(node):
             yield from _kernel_source_inputs(child)
 
 
-def module_bodies(path, expected_digest, *, host_arguments=None):
+def _call_parameters(args):
+    """Names, binding kinds and defaults affect how existing calls bind."""
+    return [[a.arg for a in args.posonlyargs], [a.arg for a in args.args],
+            args.vararg.arg if args.vararg else None, [a.arg for a in args.kwonlyargs],
+            args.kwarg.arg if args.kwarg else None, [ast.dump(x) for x in args.defaults],
+            [ast.dump(x) if x is not None else None for x in args.kw_defaults]]
+
+
+def _local_signature(fn):
+    # Arbitrary Python calls in annotations can run at module import. Only
+    # ignore spelling changes in simple type references.
+    annotations = [arg.annotation for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)]
+    defaults = (*fn.args.defaults, *fn.args.kw_defaults)
+    if any(x is not None and not isinstance(x, ast.Constant) for x in defaults):
+        return False
+    return all(isinstance(node, (ast.Name, ast.Attribute, ast.Load, ast.Constant))
+               for expr in (*annotations, fn.returns) if expr is not None for node in ast.walk(expr))
+
+
+def module_bodies(path, expected_digest, *, host_arguments=None, helper_scope=None):
     raw = path.read_bytes()
     if not any(tag in raw for tag in (b".kernel", b".func", b".real_func")):
         return None
     if hashlib.sha256(raw).hexdigest() != expected_digest:
         return None
-    return source_bodies(raw, host_arguments=host_arguments)
+    return source_bodies(raw, host_arguments=host_arguments, helper_scope=helper_scope)
 
 
-def source_bodies(raw, *, host_arguments=None):
+def source_bodies(raw, *, host_arguments=None, helper_scope=None):
     try:
         text = raw.decode("utf-8-sig")
         functions = ast.parse(text).body
@@ -133,6 +152,9 @@ def source_bodies(raw, *, host_arguments=None):
         offsets.append(offsets[-1] + len(line))
     outside = hashlib.sha256()
     bodies = {}
+    helper_outline = hashlib.sha256()
+    helper_cursor = 0
+    headers = {}
     cursor = 0
     # A redefined method cannot be identified by its qualified name alone.
     # Leave both definitions in the enclosing source fingerprint; their
@@ -163,6 +185,13 @@ def source_bodies(raw, *, host_arguments=None):
         # This identifies a candidate. The producer still compiles the exact
         # edited body and compares its bindings, requirements and imports.
         if formula is not None:
+            if helper_scope is not None:
+                helper_outline.update(code[helper_cursor:definition_start])
+                helper_outline.update(b"\0" + name.encode() + b"\0")
+                helper_cursor = end
+                headers[name] = _call_parameters(fn.args)
+                if not _local_signature(fn):
+                    helper_outline.update(code[definition_start:start])
             outside.update(repr(("local formula", formula)).encode())
             cursor = end
             continue
@@ -181,5 +210,8 @@ def source_bodies(raw, *, host_arguments=None):
             else:
                 outside.update(ast.dump(stmt).encode())
         cursor = end
+    if helper_scope is not None and helper_cursor:
+        helper_outline.update(code[helper_cursor:])
+        helper_scope.extend((helper_outline.hexdigest(), headers))
     outside.update(code[cursor:])
     return [outside.hexdigest(), bodies] if bodies else None
