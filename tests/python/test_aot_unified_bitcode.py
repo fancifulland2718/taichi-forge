@@ -869,6 +869,78 @@ def test_independent_kernel_ignores_unrelated_storage_accessors():
         _independent(view, deps, [name], accessors)
 
 
+def test_unused_helper_edit_then_first_caller(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    name = "unused_helper_example"
+    path = src / (name + ".py")
+    index = tmp_path / "index"
+
+    def build(label, factor, caller=False, *, reference=False):
+        code = f"import taichi_forge as ti\n@ti.func\ndef scale(x):\n    return x * {factor}\n"
+        code += "@ti.kernel\ndef active(x: ti.i32) -> ti.i32:\n    return x + 1\n"
+        if caller:
+            code += "@ti.kernel\ndef apply(x: ti.i32) -> ti.i32:\n    return scale(x)\n"
+        path.write_text(code)
+        cache = tmp_path / "reference-index" if reference else index
+        frozen = FrozenBuildCache(cache / "frozen", inputs=[src], toolchain=[], settings="helper",
+                                  unified_library=(src, cache))
+        destination = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), destination, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=frozen)
+        finally:
+            sys.modules.pop(name, None)
+        with Runtime("cpu") as rt, load_package(rt, destination) as pkg:
+            assert pkg.module(name).active(7) == 8
+            if caller:
+                assert pkg.module(name).apply(7) == 7 * factor
+        return destination, json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    initial, _ = build("initial", 2)
+    changed, report = build("changed", 3)
+    assert report["compiled_definitions"] == [] and report["unified_root_emissions"] == 0
+    assert (changed / "code.tcm").read_bytes() == (initial / "code.tcm").read_bytes()
+    used, report = build("used", 3, caller=True)
+    assert report["unified_root_emissions"] == 1
+    reference, _ = build("reference", 3, caller=True, reference=True)
+    assert (used / "code.tcm").read_bytes() == (reference / "code.tcm").read_bytes()
+
+
+def test_unused_helper_requires_complete_device_and_host_evidence(tmp_path):
+    from taichi_forge_build._helper_relink import unused_helper
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (tmp_path / "host").mkdir()
+    (tmp_path / "host/mathlib.py").write_text("__all__ = ['scale']")
+    (src / "mathlib.py").write_text("import taichi_forge as ti\n@ti.func\ndef scale(x):\n    return 3*x\n")
+    (src / "consumer.py").write_text("from mathlib import another")
+    modules = {"mathlib": {}, "consumer": {}}
+    imports = dict(missing_modules={m: {"path": m + ".py"} for m in modules}, wildcard_import_sites=[],
+                   import_edges=[dict(importer="consumer", module="mathlib", kind="from")])
+    manifest = dict(sources=modules, files={"host/mathlib.py": ""}, entries={}, closure_entries={}, dependencies=imports)
+    deps = dict(uncaptured_imports=[], unreplayable_callables=[], users={}, rejected={})
+    name = "mathlib.scale"
+
+    def unused(**changes):
+        return unused_helper(manifest, {**deps, **changes}, name, src, tmp_path)
+
+    assert unused()
+    assert not unused(rejected={name: ["failed configuration"]})
+    assert not unused(unreplayable_callables=[name])
+    assert not unused(uncaptured_imports=["unmapped native dependency"])
+    (src / "consumer.py").write_text("from mathlib import scale as graph_callback")
+    assert not unused()
+    (src / "consumer.py").write_text("import mathlib as lib")
+    imports["import_edges"][0]["kind"] = "import"
+    assert not unused()
+
+
 def test_frozen_host_switches_published_kernel_calls(tmp_path, monkeypatch):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import Runtime, load_package

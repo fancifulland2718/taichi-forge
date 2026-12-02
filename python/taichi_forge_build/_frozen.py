@@ -278,6 +278,7 @@ class FrozenBuildCache:
         from ._kernel_edits import module_bodies
 
         self._helper_interface_edits = []
+        self._helper_source_edit = None
         self._added_kernels = []
         try:
             if previous.resolve() != Path(self.last["output"]) or not previous.is_dir():
@@ -354,6 +355,9 @@ class FrozenBuildCache:
                     if before[1][k] != [kind, digest]:
                         qualname = ".".join((*parts, k))
                         edits[kind].append(qualname)
+                        if (len(changed) == 1 and kind == "func" and "." not in k
+                                and syntax and before[0] == after[0]):
+                            self._helper_source_edit = (name, previous_digests[name], rows[name])
                         if isolated_helpers and kind == "func" and scope[1].get(k) != prior_scope[1].get(k):
                             self._helper_interface_edits.append(qualname)
             if host:
@@ -502,6 +506,8 @@ class FrozenBuildCache:
                            body_only=all(proof is None or isinstance(proof, (bytes, dict))
                                          for _, _, proof, _ in host.values()),
                            interface_edits=getattr(self, "_helper_interface_edits", []),
+                           check_unused_helper=bool(getattr(self, "_helper_source_edit", None)
+                                                    and len(helpers) == 1 and not kernels and not host),
                            added_kernels=getattr(self, "_added_kernels", []),
                            host_query_builds=builds, files_only=files_only,
                            record_files=[str(p) for p in self._producer_inputs()])
@@ -514,6 +520,9 @@ class FrozenBuildCache:
             command = [sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m", "taichi_forge_build._kernel_update"]
             (work / "request.json").write_bytes(_encoded(request))
             result = subprocess.run([*command, str(work)], env=env)
+            if result.returncode == 0 and request["check_unused_helper"] and (work / "unused-helper").is_file():
+                name, old, new = self._helper_source_edit
+                return self._update_host_arguments(previous, output, work, {name: (old, new, None, None)})
             if result.returncode == 5:
                 if log:
                     log.write("typed implementation or binding changed; rebuilding affected callers")

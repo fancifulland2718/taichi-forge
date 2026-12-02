@@ -9,7 +9,7 @@ import sys
 from zipfile import BadZipFile, ZipFile
 
 from . import _root_update
-from ._helper_relink import affected_entries, numerical_actions, replacement_symbols
+from ._helper_relink import affected_entries, numerical_actions, replacement_symbols, unused_helper
 from ._numerical_slice import SliceUnavailable
 from ._sealed_callers import SealedCallers
 from ._unified_relink import (
@@ -176,23 +176,8 @@ def rebuild(work, request, recovery):
         raise ValueError("Declaration cache record does not belong to the frozen baseline")
     local = work / "cache"
     catalog = local / "unified"
-    catalog.mkdir(parents=True)
-    for field in ("catalog", "helpers", "calls"):
-        if field in state:
-            digest = state[field]
-            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-                return False
-            name = digest + ".tcb"
-            shutil.copyfile(cache / "unified" / name, catalog / name)
-    # A whole-result hit may have copied the verified definition tree to a new slot.
-    # Pin the partial worker to the complete tree owned by this frozen receipt.
-    state["output"] = str(baseline)
-    (catalog / "latest.json").write_bytes(encoded(state))
     records = local / "portable/declarations/latest.json"
-    records.parent.mkdir(parents=True)
-    records.write_bytes(declarations)
     before = json.loads(declarations)
-    del declarations
     sys.path.insert(0, str(source))
     compiled = work / "partial"
     with ZipFile(baseline / "code.tcm") as archive:
@@ -218,6 +203,14 @@ def rebuild(work, request, recovery):
         rows = {}
         edited = set(kernels) if dispatch else set()
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited)
+        if (request.get("check_unused_helper") and not request.get("structural") and request.get("body_only")
+                and len(helpers) == 1 and not kernels
+                and unused_helper(old.manifest, deps, helpers[0], source, baseline)):
+            if log:
+                log.write(f"no published or rejected callers of {helpers[0]}; reusing the numerical library")
+                log.finish()
+            (work / "unused-helper").write_text(helpers[0], encoding="utf8")
+            return True
         selection = {}
         structural = request.get("structural")
         if added_kernels and dispatch and not structural:
@@ -328,6 +321,20 @@ def rebuild(work, request, recovery):
             }
         if log:
             log.stage("build selected definitions")
+        catalog.mkdir(parents=True)
+        for field in ("catalog", "helpers", "calls"):
+            if field in state:
+                digest = state[field]
+                if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                    return False
+                name = digest + ".tcb"
+                shutil.copyfile(cache / "unified" / name, catalog / name)
+        # Only a selected build needs a writable copy of the producer records.
+        state["output"] = str(baseline)
+        (catalog / "latest.json").write_bytes(encoded(state))
+        records.parent.mkdir(parents=True)
+        records.write_bytes(declarations)
+        del declarations
         try:
             export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                            old.document["target_capabilities"], source, local, options=request.get("options"),
