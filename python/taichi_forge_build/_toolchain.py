@@ -1,5 +1,8 @@
-"""Forge sources used exclusively to assemble the public Host wheel."""
+"""Inputs to the definition producer and public Host wheel writer."""
 import importlib.util
+import os
+import sys
+import sysconfig
 from pathlib import Path
 
 
@@ -18,3 +21,51 @@ def wheel_only_sources():
         if spec and spec.submodule_search_locations:
             for directory in spec.submodule_search_locations:
                 yield Path(directory).resolve() / filename
+
+
+def unified_toolchain(cache, source_root, extra):
+    """Locate the interpreter, installed producer and any declared external inputs."""
+    base = Path(sys.base_prefix)
+    libraries = {Path(sysconfig.get_path(name)).resolve() for name in ("purelib", "platlib")}
+    stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+    toolchain = set(libraries)
+    toolchain.update(p for p in stdlib.iterdir() if p.name not in {"__pycache__", "site-packages", "dist-packages"})
+    toolchain.update(Path(p) for p in sys.path if p and Path(p).is_dir()
+                     and Path(p).name in {"site-packages", "dist-packages"})
+    toolchain.update(p for p in (base / "DLLs", Path(sys.prefix) / "pyvenv.cfg", base / "python.exe")
+                     if p.exists())
+    toolchain.update(base.glob("*.dll"))
+    libdir, libname = sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("LDLIBRARY")
+    if libdir and libname and (Path(libdir) / libname).is_file():
+        toolchain.add(Path(libdir) / libname)
+    toolchain.add(Path(sys.executable))
+    for module in ("taichi_forge", "taichi_forge_runtime", "taichi_forge_build"):
+        spec = importlib.util.find_spec(module)
+        if spec is None:
+            raise ModuleNotFoundError(f"Missing frozen producer package: {module}")
+        for path in spec.submodule_search_locations or ():
+            root = Path(path).resolve()
+            if not any(root.is_relative_to(parent.resolve()) for parent in toolchain):
+                toolchain.add(root)
+    for name in ("TI_LIB_DIR", "TAICHI_RUNTIME_DIR"):
+        if os.environ.get(name):
+            toolchain.add(Path(os.environ[name]))
+    if os.environ.get("TAICHI_NATIVE_RUNTIME_DIR"):
+        directory = Path(os.environ["TAICHI_NATIVE_RUNTIME_DIR"])
+        toolchain.update(directory.glob("libtaichi_runtime*.so"))
+        toolchain.update(directory.glob("taichi_runtime.dll"))
+    # Account for importable overlays as well as the installed interpreter.
+    # The application source tree already participates as a recipe input.
+    if not sys.flags.ignore_environment and os.environ.get("PYTHONPATH"):
+        for item in os.environ["PYTHONPATH"].split(os.pathsep):
+            path = Path(item or ".").resolve()
+            if cache.is_relative_to(path):
+                return None
+            if path.exists() and not path.is_relative_to(source_root):
+                toolchain.add(path)
+    toolchain.update(map(Path, extra))
+    roots = []
+    for path in sorted({p.resolve() for p in toolchain}, key=lambda p: (len(p.parts), p)):
+        if not any(path.is_relative_to(parent) for parent in roots):
+            roots.append(path)
+    return roots

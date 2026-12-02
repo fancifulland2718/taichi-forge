@@ -46,11 +46,13 @@ For a deterministic unified library, pass the recipe directly to the exporter. C
 ```python
 from taichi_forge_build import FrozenBuildCache
 
-recipe = FrozenBuildCache(".cache/recipe", inputs=[src, config], toolchain=compiler_inputs,
-                          settings=build_settings, unified_library=(src, ".cache/producer"))
+recipe = FrozenBuildCache.for_unified(".cache/producer", src, inputs=[config],
+                                      settings=build_settings)
 ti.aot.export_package(modules, destination, source_root=src,
                       artifact_format="unified-bc-library", build_cache=recipe)
 ```
+
+Keep the cache outside the source and toolchain directories. The factory tracks the current Python environment, Forge installation and import overlays. Pass additional compiler or plugin paths in `toolchain` and build script inputs in `inputs`. If the cache falls inside a tracked directory, the factory returns `None` and the export can proceed without a frozen recipe.
 
 The exporter checks the requested roots, targets, capabilities and compile options. Eligible edits to free kernels and shared device helpers rebuild their affected entries together. Arithmetic edits to a class kernel can also reuse the recorded receiver and template bindings. Changes to resource declarations or template choices can require the full producer. A successful export records the complete baseline for the next edit. If the recipe fixes the entire invocation, it can first call `recipe.reuse(previous_output)` before importing the engine. On a miss, pass that same recipe to the exporter at the new destination. Recipes that use numerical source text or annotations to configure other entries should pass a cache directory for those builds.
 

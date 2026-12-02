@@ -786,6 +786,28 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
         ti.reset()
 
 
+def test_standard_unified_recipe_tracks_declared_external_inputs(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    source = tmp_path / "src"
+    source.mkdir()
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    plugin = tmp_path / "compiler-plugin"
+    plugin.mkdir()
+    cache = tmp_path / "producer"
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    recipe = FrozenBuildCache.for_unified(cache, source, inputs=[config], toolchain=[str(plugin)])
+    assert recipe.kernel_root == source.resolve()
+    assert recipe.producer_cache == cache.resolve()
+    assert config.resolve() in recipe.inputs
+    assert plugin.resolve() in recipe.toolchain
+    assert FrozenBuildCache.for_unified(source / "cache", source) is None
+    assert FrozenBuildCache.for_unified(plugin / "cache", source, toolchain=[plugin]) is None
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    assert FrozenBuildCache.for_unified(cache, source) is None
+
+
 def test_frozen_independent_kernel_insertions_follow_names(tmp_path, monkeypatch):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import Runtime, load_package

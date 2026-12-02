@@ -88,6 +88,25 @@ class FrozenBuildCache:
     trees. Source bytecode caches are excluded; use source-based producers.
     """
 
+    @classmethod
+    def for_unified(cls, directory, source_root, *, inputs=(), toolchain=(), settings=None, wheel_sources=()):
+        """Use the standard producer toolchain for a deterministic source-based package.
+
+        Declare additional recipe files in inputs and external installations in
+        toolchain. Return None when a cache inside an input cannot be tracked.
+        """
+        from ._toolchain import unified_toolchain
+
+        directory, source_root = Path(directory).resolve(), Path(source_root).resolve()
+        sources = (source_root, *inputs)
+        if any(directory.is_relative_to(Path(p).resolve()) for p in sources):
+            return None
+        tools = unified_toolchain(directory, source_root, toolchain)
+        if tools is None or any(directory.is_relative_to(p) for p in tools):
+            return None
+        return cls(directory / "frozen", inputs=sources, toolchain=tools, settings=settings,
+                   unified_library=(source_root, directory), wheel_sources=wheel_sources)
+
     def __init__(self, directory, *, inputs, toolchain, settings, unified_library=None, wheel_sources=()):
         self.directory = Path(directory).resolve()
         self.inputs = tuple(Path(p).absolute() for p in inputs)
