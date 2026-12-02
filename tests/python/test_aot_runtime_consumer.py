@@ -11,9 +11,11 @@ from taichi_forge._lib import utils as runtime_utils
 from tests import test_utils
 
 
-@pytest.mark.parametrize("artifact_format", ["bc", "unified-bc-library"])
+@pytest.mark.parametrize("artifact_format", ["bc", "unified-bc-library", "x64-bitcode", "unified-bitcode-library"])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_cpu_aot_real_function_references_in_standalone_process(tmp_path, artifact_format):
+    if artifact_format == "x64-bitcode" and ti.cfg.arch != ti.x64:
+        pytest.skip("x64 format requires an x64 producer")
     @ti.real_func
     def add_one(value: ti.i32) -> ti.i32:
         return value + 1

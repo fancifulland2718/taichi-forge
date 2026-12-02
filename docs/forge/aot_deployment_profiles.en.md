@@ -8,12 +8,37 @@ structure, supported providers and resource ownership remain separate choices.
 
 ## Choose a target profile
 
-| Deployment | Module configuration | Producer work | Consumer work |
-| --- | --- | --- | --- |
-| CPU | `artifact_format="bc"` | Forge lowering and LLVM bitcode export | LLVM backend compilation and runtime preparation |
-| CUDA, PTX target | `artifact_format="ptx"` with explicit target capabilities | LLVM backend compilation and PTX generation | Driver compilation of application PTX, then preparation |
-| CUDA, known binary target | `artifact_format="cubin"` with explicit target capabilities | PTX generation and external `ptxas` assembly | Load compatible application machine code, then prepare |
-| Vulkan | Omit `artifact_format`; declare the capabilities the kernels require | SPIR-V generation | Driver pipeline creation and runtime preparation |
+| Target | Public `artifact_format` | Existing encoding / legacy alias |
+| --- | --- | --- |
+| x64 CPU (x86-64) | `x64-bitcode` | `bc` |
+| arm64 CPU (AArch64) | `arm64-bitcode` | `bc` |
+| CUDA | `cuda-bitcode` | `bc` |
+| x64 CPU / CUDA, shared helper units | `x64-bitcode-library` / `cuda-bitcode-library` | `bc-library` |
+| CUDA PTX / machine code | `cuda-ptx` / `cuda-cubin` | `ptx` / `cubin` |
+| Vulkan SPIR-V | `vulkan-spirv` | Omit the format on Vulkan |
+| Portable numerical library | `unified-bitcode-library` | `unified-bc-library` |
+
+These names are accepted by `ti.aot.Module` and `ti.aot.export_package`.
+A device-qualified name must match the export target; it does not select a new
+backend or enable cross-compilation. The old spellings remain valid. Archive
+markers, cache keys and default compiler options are unchanged; switching aliases
+can reuse the same package cache. Low-level archive inspection still reports the
+existing encoding together with its target metadata.
+
+CPU bitcode uses the native target's data layout and lowered runtime ABI.
+`x64` means x86-64, not 32-bit x86; there is no x86 backend. `arm64-bitcode`
+names the existing native arm64 path, not cross-compilation from x64. Shared
+bitcode libraries currently support x64 and CUDA, so there is no
+`arm64-bitcode-library` yet. Architecture names do not replace the platform,
+ABI, capabilities and runtime compatibility checks in the archive.
+
+Device bitcode still needs consumer LLVM compilation. PTX moves that work to
+export, but retains driver compilation; cubin moves assembly to the producer
+as well. Vulkan produces SPIR-V and leaves pipeline creation to the driver.
+Unified bitcode is captured before target lowering; consumers restore its
+logical IR and compile for an allowed backend. The current unified capture and
+consumer target set is x64/CUDA/Vulkan; the name does not promise every operation
+on every device. See the [IR lifecycle investigation](aot_format_ir_lifecycle.md).
 
 The general CPU/CUDA default remains bitcode. For a fixed CUDA deployment whose
 target has been qualified, cubin can move application compilation to the producer.
@@ -36,7 +61,7 @@ Program:
 
 ```python
 # Application-owned configuration; 120 identifies this deployment's GPU target.
-deployment = {"artifact_format": "cubin", "cuda_compute_capability": 120}
+deployment = {"artifact_format": "cuda-cubin", "cuda_compute_capability": 120}
 
 module = ti.aot.Module(
     artifact_format=deployment["artifact_format"],

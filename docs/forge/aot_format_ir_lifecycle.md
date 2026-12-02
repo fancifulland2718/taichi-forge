@@ -1,19 +1,22 @@
 # H-24：unified 与设备专用 AOT 的函数定义复用
 
-接续 `2ddbfdc`，使用同一分支已构建的 CPU split runtime 做检查。本阶段没有改编译器或
-运行时实现，也没有重新构建原生库。结论应区分产物格式、生产接口和消费端所有权。
+接续 `2ddbfdc`，使用同一分支已构建的 CPU split runtime 做检查。后续维护补充了格式公开
+名称和延迟内联对照；没有改编译器或运行时实现，也没有重新构建原生库。
+结论应区分产物格式、生产接口和消费端所有权。
 
 ## 格式合同
 
 | 格式 | 生产端保存什么 | 消费端仍需做什么 |
 | --- | --- | --- |
-| `bc` | 已按 CPU／CUDA 后端降低的 kernel LLVM bitcode，含该后端的任务与调用 ABI | LLVM 后端编译、装载与运行准备 |
-| `bc-library` | 同样属于设备／后端专用 bitcode；将相容的函数体拆成共享单元 | 链接需要的 helper、特化和后端编译 |
-| `unified-bc-library` | 在任务调度、SNode 访问和目标数据布局降低前保存的通用语义，以 LLVM bitcode 作为载体 | 恢复逻辑 IR，按实际后端降低、编译与特化 |
+| `x64-bitcode`／`arm64-bitcode`／`cuda-bitcode`（旧名 `bc`） | 已按对应后端降低的 kernel LLVM bitcode，含该后端的任务与调用 ABI | LLVM 后端编译、装载与运行准备 |
+| `x64-bitcode-library`／`cuda-bitcode-library`（旧名 `bc-library`） | 同样属于设备／后端专用 bitcode；将相容的函数体拆成共享单元 | 链接需要的 helper、特化和后端编译 |
+| `unified-bitcode-library`（旧名 `unified-bc-library`） | 在任务调度、SNode 访问和目标数据布局降低前保存的通用语义，以 LLVM bitcode 作为载体 | 恢复逻辑 IR，按实际后端降低、编译与特化 |
 
 `bc-library` 的共享存储方式不使它成为 unified。文件都以 `.bc` 结尾，也不表示其语义阶段相同。
 实际归档中，前两者有 `aot_metadata.json` 的 `kernel_format`、`runtime_context_v2` 调用合同；
 unified 具有 `unified_llvm.json`、`unified_abi.json` 及逻辑签名／代码单元。
+公开名称在生产入口归一化为既有编码，归档和缓存格式不改。
+完整名称、CPU 架构边界及迁移方式见[产物格式指南](aot_deployment_profiles.zh.md)。
 
 统一 writer 的 `lower_body()` 在克隆上工作，`UnitWriter` 明确工作在 offload、SNode lowering、
 target data layout 之前；例如数组／存储操作保留逻辑索引，由消费者决定地址与 ABI。
@@ -58,9 +61,43 @@ SPIR-V 也属于设备专用路线；本轮未执行这些 GPU 格式。统一�
 七个进程最后的普通 JIT 调用均正确。这里确认的是共享 `real_func` 变体的阶段污染，
 没有由单个内联例子推断所有 `ti.func`、自动函数提取、模板或递归路径都不受影响。
 
+### 补充：延迟内联与只有一次 helper 调用的 kernel
+
+开启既有可选项 `jit_function_library=True` 后，普通 `ti.func` 在符合条件的线程内调用
+位置会生成带 `_backend_inline_function=True` 的私有函数变体。外层只有 `fill(out)` 的
+kernel 中，`fill` 循环调用标量 `leaf` 并写入数组；编译 profile 确认 `leaf` 经过一次
+`python.func.real_transform`。此时 **JIT → unified** 也出现相同 helper 阶段错误。
+这把已确认影响范围扩展到延迟内联变体，不限于显式 `ti.real_func`；没有修改该选项默认值。
+
+薄包装不等于无计算：
+
+```python
+@ti.real_func
+def set_value(out: ti.types.ndarray(ti.i32, 1), value: ti.i32):
+    out[0] = value + 7
+
+@ti.kernel
+def thin(out: ti.types.ndarray(ti.i32, 1)):
+    set_value(out, 5)
+```
+
+此 kernel 在 JIT、首次 unified 导出消费及设备专用 bitcode 消费中均把 `out[0]` 写为 12。
+另一个 `mixed` kernel 在调用后再写 `out[1] = out[0] + 10`，得到 `[12, 22]`；它在先 JIT
+后导出 unified 时仍失败。循环 helper 的薄包装同样实际写出 `[1, 4, 7, 10]`。
+内联可以消去调用边界，必须保留这些可观察效果。
+
+只有无可观察副作用且结果不被使用的调用才可能被死代码消除。补充用例也验证了这种
+纯计算未使用结果的 kernel 可作为 no-op 执行；它不能解释上述有副作用用例的失败。
+因此没有新增“kernel 只含函数调用就拒绝”的规则。
+
+四组新进程对照（显式 real_func、带额外写入的 caller、开启延迟内联、先 unified 后设备
+导出再 unified）都复现预期顺序依赖；每次失败之后普通 JIT 仍正确。延迟内联的第三次
+unified 导出先通过未提取 helper 的 `thin`／`mixed`，再在包含提取后 `leaf` 的 `wrapper`
+处失败，进一步定位到函数定义阶段，而不是整个 Module 无内容。
+
 ## 高层包导出已有隔离
 
-`export_package(..., artifact_format="unified-bc-library")` 在
+`export_package(..., artifact_format="unified-bitcode-library")` 在
 [`export_library`](../../python/taichi_forge/aot/_unified_package.py) 中启动独立 worker，
 重新加载源码并建立自己的 Program；`PackageCompilation` 和 deployment capture 另外管理
 构建拥有的 kernel／函数变体。
@@ -115,3 +152,19 @@ bash /workspace/artifacts/cpu-aot-validation/run-validation.sh \
 `consumer-ownership.log` 分别保留高层包和借用验证。最初在生产进程中新建独立 runtime 的
 实验保存在 `initial-same-process-consumer/`，其入口查找失败不计为 unified 导出失败。
 所有结果来自 x64 CPU，未验证 GPU 执行或跨设备数值一致性。
+
+后续命名与延迟内联证据保存在 `/workspace/artifacts/aot-format-naming/`：
+
+```bash
+python /workspace/artifacts/aot-format-naming/run_probes.py
+bash /workspace/artifacts/cpu-aot-validation/run-validation.sh -m pytest -q \
+  tests/python/test_aot_artifact_format.py \
+  tests/python/test_aot_runtime_consumer.py::test_cpu_aot_real_function_references_in_standalone_process \
+  tests/python/test_aot.py::test_aot_ptx_rejects_other_backends
+```
+
+上述 9 项通过，包含新旧名称的独立消费、统一包导出、包缓存命中及归档编码保留。
+另外运行了既有 CPU 包对象增量复用和延迟内联嵌套控制流测试，4 项通过，总计 13 项。
+命名归一化只发生在导出入口，不进入 kernel 调用、编译 pass 或 runtime 执行热路径。
+没有据此推断任何性能提升；arm64／CUDA／Vulkan 的名称约束来自既有实现，本机没有执行
+这些后端。H-24 的 IR 所有权问题仍未修复。

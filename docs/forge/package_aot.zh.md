@@ -24,12 +24,14 @@ import small_engine
 import taichi_forge as ti
 
 ti.aot.export_package(
-    small_engine, "dist/small-engine", artifact_format="unified-bc-library",
+    small_engine, "dist/small-engine", artifact_format="unified-bitcode-library",
     build_cache="build/producer-cache",
 )
 ```
 
-要导出**单后端包**，将通用格式参数换成 `arch="cuda", artifact_format="bc-library"`、`arch="x64"` 或 `arch="vulkan"`。在**通用包**模式下指定 `arch` 可以限制允许消费的设备。包中保存可移植数值代码和相容的共享 helper，prepare 根据实际设备生成可执行代码。使用设备专有操作的入口仍需要相应能力和 provider。
+要导出**单后端包**，将通用格式参数换成 `arch="cuda", artifact_format="cuda-bitcode-library"`、`arch="x64"` 或 `arch="vulkan"`。在**通用包**模式下指定 `arch` 可以限制允许消费的设备。包中保存可移植数值代码和相容的共享 helper，prepare 根据实际设备生成可执行代码。使用设备专有操作的入口仍需要相应能力和 provider。
+
+目标限定格式及旧名称映射见[产物格式指南](aot_deployment_profiles.zh.md)。CPU bitcode 区分 `x64`（x86-64）与 `arm64`；`cpu` 仍表示本机架构。
 
 通用包可以将同一定义的多个变体放进一个压缩块。使用这种存储方式的包需要能读取统一 LLVM 索引 v3 的 Forge Runtime。Runtime 在需要某个入口的代码时才解压对应块，每个变体保留自己的内容哈希。
 
@@ -49,7 +51,7 @@ from taichi_forge_build import FrozenBuildCache
 recipe = FrozenBuildCache(".cache/recipe", inputs=[src, config], toolchain=compiler_inputs,
                           settings=build_settings, unified_library=(src, ".cache/producer"))
 ti.aot.export_package(modules, destination, source_root=src,
-                      artifact_format="unified-bc-library", build_cache=recipe)
+                      artifact_format="unified-bitcode-library", build_cache=recipe)
 ```
 
 导出器会核对本次请求的入口、目标、能力和编译选项。对独立 Kernel 或共享设备 Helper 的适用修改会一起重建受影响入口。类方法 Kernel 的算术修改也可沿用已记录的接收对象和模板绑定。资源声明或模板选择改变时可能需要完整构建。导出成功后会登记完整输出，供下一次修改使用。如果配方已固定整次调用，可以在导入引擎前先调用 `recipe.reuse(previous_output)`。未命中时，把同一配方交给导出器写入新目录。若配方使用数值函数的源码文本或注解来配置其他入口，此类修改应传入普通缓存目录。
@@ -99,7 +101,7 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 def build(output):
     return ti.aot.export_package(
         roots, output, arch=["x64", "cuda", "vulkan"],
-        source_root="path/to/src", artifact_format="unified-bc-library",
+        source_root="path/to/src", artifact_format="unified-bitcode-library",
         build_cache="build/unified-cache",
     )
 

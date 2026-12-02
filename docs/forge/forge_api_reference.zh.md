@@ -1913,6 +1913,11 @@ print(err.to_float())
 `TaichiRuntimeError`。Forge 不会静默替换请求的 target，当前也不声明支持 cross-arch
 编译。
 
+格式采用目标限定名称：`x64-bitcode`、`arm64-bitcode`、`cuda-bitcode`、
+`x64-bitcode-library`、`cuda-bitcode-library`、`cuda-ptx`、`cuda-cubin` 与
+`vulkan-spirv`。可移植 IR 使用 `unified-bitcode-library`。旧名继续有效，归档与缓存
+身份不变；架构与支持范围见[产物格式说明](aot_deployment_profiles.zh.md)。
+
 CUDA AOT 使用显式 artifact target，不把构建机 GPU 当作发行合同。默认 target 为 compute
 capability 80、PTX 70，面向 Ampere 及更新设备；可通过例如
 `caps=[ti.DeviceCapability.cuda_compute_capability(86)]` 选择更高的精确 target。target 必须
@@ -1923,7 +1928,7 @@ device 及其选定 PTX target。更高 target 可以开放 target-specific code
 此 metadata 合同建立前生成的 CUDA LLVM AOT artifact 必须重新构建；loader 会拒绝缺失
 sidecar 的产物，而不会根据构建机猜测能力要求。
 
-`artifact_format="ptx"` 在导出端完成 CUDA 用户 kernel 的 LLVM 优化和 PTX 生成；
+`artifact_format="cuda-ptx"` 在导出端完成 CUDA 用户 kernel 的 LLVM 优化和 PTX 生成；
 消费端直接加载 PTX，驱动编译与 runtime 初始化仍会发生。CPU/CUDA 默认表示仍为 LLVM
 bitcode。`compile_options` 提供固定的导出专用编译覆盖，部署、完整性校验和支持边界见
 [独立 AOT SDK](aot_sdk.zh.md)。

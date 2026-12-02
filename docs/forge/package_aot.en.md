@@ -24,12 +24,14 @@ import small_engine
 import taichi_forge as ti
 
 ti.aot.export_package(
-    small_engine, "dist/small-engine", artifact_format="unified-bc-library",
+    small_engine, "dist/small-engine", artifact_format="unified-bitcode-library",
     build_cache="build/producer-cache",
 )
 ```
 
-For a **device-specific** build, use `arch="cuda", artifact_format="bc-library"`, `arch="x64"`, or `arch="vulkan"` in place of the unified format. In the **unified** format, passing `arch` restricts the allowed consumers. The archive carries portable numerical code and compatible shared helpers. Prepare lowers that code for the selected device. Device-specific operations still require the corresponding capabilities and providers.
+For a **device-specific** build, use `arch="cuda", artifact_format="cuda-bitcode-library"`, `arch="x64"`, or `arch="vulkan"` in place of the unified format. In the **unified** format, passing `arch` restricts the allowed consumers. The archive carries portable numerical code and compatible shared helpers. Prepare lowers that code for the selected device. Device-specific operations still require the corresponding capabilities and providers.
+
+Target-qualified names and their legacy aliases are listed in the [artifact format guide](aot_deployment_profiles.en.md). CPU bitcode distinguishes `x64` (x86-64) from `arm64`; `cpu` still selects the native architecture.
 
 A unified archive can store variants of one definition in a shared compressed block. Archives using these blocks require a Forge Runtime that reads unified LLVM index version 3. The runtime decompresses the block on demand when it first needs the code for an entry. Each variant keeps its own content hash.
 
@@ -49,7 +51,7 @@ from taichi_forge_build import FrozenBuildCache
 recipe = FrozenBuildCache(".cache/recipe", inputs=[src, config], toolchain=compiler_inputs,
                           settings=build_settings, unified_library=(src, ".cache/producer"))
 ti.aot.export_package(modules, destination, source_root=src,
-                      artifact_format="unified-bc-library", build_cache=recipe)
+                      artifact_format="unified-bitcode-library", build_cache=recipe)
 ```
 
 The exporter checks the requested roots, targets, capabilities and compile options. Eligible edits to free kernels and shared device helpers rebuild their affected entries together. Arithmetic edits to a class kernel can also reuse the recorded receiver and template bindings. Changes to resource declarations or template choices can require the full producer. A successful export records the complete baseline for the next edit. If the recipe fixes the entire invocation, it can first call `recipe.reuse(previous_output)` before importing the engine. On a miss, pass that same recipe to the exporter at the new destination. Recipes that use numerical source text or annotations to configure other entries should pass a cache directory for those builds.
@@ -101,7 +103,7 @@ a clean baseline and then rebuild after editing one of its definitions,
 def build(output):
     return ti.aot.export_package(
         roots, output, arch=["x64", "cuda", "vulkan"],
-        source_root="path/to/src", artifact_format="unified-bc-library",
+        source_root="path/to/src", artifact_format="unified-bitcode-library",
         build_cache="build/unified-cache",
     )
 

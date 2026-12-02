@@ -8,7 +8,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("arch", choices=("cpu", "cuda", "vulkan"))
     parser.add_argument("output")
-    parser.add_argument("--artifact-format", choices=("bc", "ptx", "cubin"))
+    parser.add_argument("--artifact-format", choices=(
+        "x64-bitcode", "arm64-bitcode", "cuda-bitcode", "cuda-ptx", "cuda-cubin", "vulkan-spirv",
+        "bc", "ptx", "cubin",
+    ))
     parser.add_argument("--cuda-target", type=int)
     args = parser.parse_args()
     ti.init(arch=getattr(ti, args.arch), offline_cache=False)
