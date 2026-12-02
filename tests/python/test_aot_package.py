@@ -35083,8 +35083,29 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
                 "    a[0] += 1\n")
     first = src / "first"
     first.mkdir()
-    (first / "__init__.py").write_text(original, encoding="utf8")
-    (src / "second.py").write_text(original, encoding="utf8")
+    (src / "shared.py").write_text(textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.data_oriented
+        class Meter:
+            def __init__(self):
+                scope = ti.experimental.ResourceScope(self)
+                scope.value = scope.field(ti.i32, shape=())
+            @ti.kernel
+            def read(self, bias: ti.template()) -> ti.i32:
+                return self.value[None] + bias
+        """), encoding="utf8")
+    caller = textwrap.dedent("""\
+        from shared import Meter
+        @ti.data_oriented
+        class Scene:
+            def __init__(self):
+                scope = ti.experimental.ResourceScope(self)
+                scope.meter = Meter()
+            def sample(self):
+                return self.meter.read(3)
+        """)
+    (first / "__init__.py").write_text(original + caller, encoding="utf8")
+    (src / "second.py").write_text(original + caller.replace("read(3)", "read(7)"), encoding="utf8")
     source = first / "support.py"
     host = "import taichi_forge as ti\n@ti.func\ndef dormant(x):\n    return x + 1\n"
     source.write_text(host, encoding="utf8")
@@ -35100,10 +35121,11 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
         "build_cache=frozen, artifact_format='unified-bc-library')\n"
     )
 
-    def export(label):
+    def export(label, index=None):
         output = tmp_path / label
-        subprocess.run([sys.executable, "-B", "-c", script, str(src), str(cache), str(output)], check=True)
-        return output, json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        index = cache if index is None else index
+        subprocess.run([sys.executable, "-B", "-c", script, str(src), str(index), str(output)], check=True)
+        return output, json.loads((index / "unified/latest.json").read_bytes())["produce"]
 
     def files(path):
         return {p.relative_to(path): p.read_bytes() for p in path.rglob("*") if p.is_file()}
@@ -35121,6 +35143,8 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
         code.module("first.support").scale(a)
         code.module("second").apply(a)
         assert a.to_numpy().tolist() == [22]
+        assert code.module("first").Scene().sample() == 3
+        assert code.module("second").Scene().sample() == 7
     source.write_text(host.replace("x + 1", "x + 2") + kernel, encoding="utf8")
     _, report = export("helper-without-captured-callers")
     assert report["rebuilt_public_root"] == "first"
@@ -35129,6 +35153,13 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     reverted, report = export("reverted")
     assert report["rebuilt_public_root"] == "first"
     assert files(reverted) == files(baseline)
+
+    # Removing the last caller of bias=3 really changes the shared library.
+    (first / "__init__.py").write_text(original + caller.replace("read(3)", "read(7)"), encoding="utf8")
+    source.write_text(host + kernel, encoding="utf8")
+    removed, _ = export("removed-call")
+    reference, _ = export("clean", tmp_path / "independent")
+    assert files(removed) == files(reference)
 
 @pytest.mark.parametrize("public_variants", [False, True])
 def test_frozen_method_resource_change_uses_public_variants_or_owning_root(tmp_path, monkeypatch, public_variants):
@@ -35244,6 +35275,11 @@ def test_structural_slice_preserves_shared_receiver_domain(tmp_path):
                 owner_inputs={}, field_inputs={})
     calls = {"shared.State": [call]}
     assert selection.select_sources(sources, calls, {}, None) == [("edited",)]
+    # Seeing a package initializer does not bring its unvisited children
+    # into this root. A class declared by the initializer itself still counts.
+    selection.retained_functions["shared.peer.solve"] = {
+        "receiver": "state", "owners": {"shared.peer.State": [{"values": {"axis": 7}}]}}
+    assert selection.select_sources(sources, calls, {"shared.peer.State": [object()]}, None) == [("edited",)]
     call["templates"] = {"axis": 1}
     with pytest.raises(ValueError, match="template calls outside"):
         selection.select_sources(sources, calls, {}, None)

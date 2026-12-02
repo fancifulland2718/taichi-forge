@@ -1,9 +1,10 @@
 """Private numerical inputs for a reference-qualified partial producer link."""
 
-from pathlib import Path
+import importlib
 import inspect
 import json
 import re
+from pathlib import Path
 
 
 _SYMBOL = re.compile(r"'([A-Za-z_][A-Za-z_0-9]*)'")
@@ -15,7 +16,7 @@ class SliceUnavailable(ValueError):
 
 class NumericalSlice:
     def __init__(self, baseline, modules, definitions, template_calls=None, retained_functions=None,
-                 receiver_families=(), external_calls=False):
+                 receiver_families=(), external_calls=False, package_roots=(), source_root=None):
         self.host = Path(baseline) / "host"
         self.modules = frozenset(modules)
         self.definitions = None if definitions is None else frozenset(definitions)
@@ -23,6 +24,8 @@ class NumericalSlice:
         self.retained_functions = retained_functions
         self.receiver_families = receiver_families
         self.external_calls = external_calls
+        self.package_roots = package_roots
+        self.source_root = source_root
 
     def family_roots(self, imported):
         """Select concrete consumers after ordinary discovery has loaded all classes."""
@@ -55,13 +58,10 @@ class NumericalSlice:
             shared = {name for name, *_ in sources} - self.modules
 
             def shared_owner(owner):
-                while owner:
-                    if owner in self.modules:
-                        return False
-                    if owner in shared:
-                        return True
-                    owner = owner.rpartition(".")[0]
-                return False
+                # Discovery keys a receiver by its source module and declared
+                # class. Importing a package initializer does not visit every
+                # sibling module below that package.
+                return owner.rpartition(".")[0] in shared
 
             if any(calls and shared_owner(owner) for owner, calls in factory_calls.items()):
                 raise SliceUnavailable("Imported receiver uses a factory-generated kernel")
@@ -73,17 +73,60 @@ class NumericalSlice:
                          c.get("inputs", {}), c.get("fields", {}))
                      for identity, row in self.retained_functions.items()
                      for owner, cases in row["owners"].items() if shared_owner(owner) for c in cases}
-            current = set()
-            for owner, calls in function_inputs.items():
-                if shared_owner(owner):
-                    for call in calls:
-                        fields = {k: owner_graph.input_field_type(v["owner_type"], v["path"])
-                                  if "owner_type" in v else v for k, v in call["field_inputs"].items()}
-                        current.add(key(call["definition"], owner, call["receiver"], call["templates"],
-                                        call["resources"], call["owner_inputs"], fields))
+
+            def domain(inputs, field_type):
+                result = set()
+                for owner, calls in inputs.items():
+                    if shared_owner(owner):
+                        for call in calls:
+                            fields = {k: field_type(v["owner_type"], v["path"])
+                                      if "owner_type" in v else v for k, v in call["field_inputs"].items()}
+                            result.add(key(call["definition"], owner, call["receiver"], call["templates"],
+                                           call["resources"], call["owner_inputs"], fields))
+                return result
+
+            current = domain(function_inputs, owner_graph.input_field_type if owner_graph else None)
+            if current < prior and self.package_roots:
+                # Other public roots may supply the apparently missing calls.
+                # Resolve declarations only. Keep Host projection, captures,
+                # LLVM emission and linking scoped to the edited root.
+                current = self._package_call_domain(owner_graph, domain)
             if current != prior:
                 raise SliceUnavailable("Changed or shared template calls outside the selected root")
         return [source for source in sources if source[0] in self.modules]
+
+    def _package_call_domain(self, local_graph, domain):
+        from ._build_log import build_log
+        from taichi_forge.aot._package import _preflight_package
+        from taichi_forge.aot._package_owner_graph import OwnerGraph
+        from taichi_forge.aot._unified_package import _preflight_gc
+        from taichi_forge.lang import impl
+
+        runtime = impl.get_runtime()
+        program = runtime.prog
+        log = build_log("shared declarations")
+        if log:
+            log.stage("resolve callers outside the selected root")
+        with _preflight_gc():
+            roots = [importlib.import_module(name) for name in self.package_roots]
+            sources, _, _, _, imported, _, inputs, _, _, _ = _preflight_package(
+                roots, arch=local_graph.module._arch, source_root=self.source_root, portable=True)
+            # Most calls carry their full ABI. Build a package-wide owner
+            # graph only when a call actually refers to a declared field.
+            graph = None
+
+            def field_type(owner, path):
+                nonlocal graph
+                if graph is None:
+                    graph = OwnerGraph(sources, imported, local_graph.module, field_trees=local_graph.field_trees)
+                return graph.input_field_type(owner, path)
+
+            result = domain(inputs, field_type)
+        if runtime is not impl.get_runtime() or runtime.prog is not program or runtime.get_num_compiled_functions():
+            raise SliceUnavailable("Package declaration resolution changed the producer runtime or executed a kernel")
+        if log:
+            log.finish()
+        return result
 
     def needs(self, module, definition):
         return (self.definitions is None or module + "." + definition["name"] in self.definitions

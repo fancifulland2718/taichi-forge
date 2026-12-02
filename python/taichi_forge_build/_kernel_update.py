@@ -171,6 +171,8 @@ def rebuild(work, request):
             ownership = _root_update.plan(old, structural, deps)
             report = _root_update.discover(source, cache, old.manifest, structural)
             selection["retained_functions"] = old.manifest.get("function_entries", {})
+            selection["package_roots"] = old.manifest["module_roots"]
+            selection["source_root"] = str(source)
             roots = [structural]
             modules = [m for m in report["visited"] if _root_update.belongs(m, structural)]
             actions = None  # Include inherited and newly declared definitions.
