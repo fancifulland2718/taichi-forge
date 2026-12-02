@@ -996,7 +996,8 @@ def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, 
         """)
     second = initial.replace("return x + 1", "return x + 4", 1).replace(
         "left(x: ti.i64) -> ti.i32", "left(x: (ti.i64)) -> (ti.i32)")
-    comment = second.replace("return x + 4", "# Same expression.\n    return x + 4") + "\n# Module note.\n"
+    second = second.replace("return x + 4", "return (\n        x + 4\n    )") + "\n# Module note.\n"
+    comment = second.replace("return (", "# Same expression.\n    return (", 1) + "# Another note.\n"
     changed_kernel = comment.replace("return right(x)", "return right(x) + 2")
     third = changed_kernel.replace("x + 4", "x + 7").replace("def right(x: ti.i64) -> ti.i32", "def right(x: ti.i64) -> ti.i64")
     value = 2**32 + 3

@@ -1,5 +1,6 @@
 """Identify kernel implementation edits and arithmetic edits to shared functions."""
 import ast
+import copy
 import hashlib
 import io
 import tokenize
@@ -36,6 +37,11 @@ def _value_operands(expr):
         yield expr
 
 
+def formula_return(fn):
+    """Find a return in the function's own straight-line suite."""
+    return next((stmt for stmt in fn.body if isinstance(stmt, ast.Return)), None)
+
+
 def value_formula_interface(fn, *, known_tensor_constructor=False):
     """Describe the result of straight-line local arithmetic, before types are known."""
     names = {arg.arg for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}
@@ -54,10 +60,18 @@ def value_formula_interface(fn, *, known_tensor_constructor=False):
         return (isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult))
                 and local(expr.left) and local(expr.right))
 
-    for stmt in fn.body[:-1]:
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+    returned = formula_return(fn)
+    if returned is None or returned.value is None:
+        return None
+    after_return = False
+    for stmt in fn.body:
+        if stmt is returned:
+            after_return = True
             continue
-        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not local(stmt.value):
+        if isinstance(stmt, ast.Pass) or (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+                                         and isinstance(stmt.value.value, str)):
+            continue
+        if after_return or not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not local(stmt.value):
             return None
         target, = stmt.targets
         targets = target.elts if isinstance(target, (ast.List, ast.Tuple)) else (target,)
@@ -65,9 +79,7 @@ def value_formula_interface(fn, *, known_tensor_constructor=False):
             return None
         names.update(item.id for item in targets)
 
-    if not isinstance(fn.body[-1], ast.Return):
-        return None
-    result = fn.body[-1].value
+    result = returned.value
     if not isinstance(result, ast.Call):
         return "value" if not isinstance(result, (ast.Tuple, ast.List)) and local(result) else None
     if len(result.args) != 1 or result.keywords:
@@ -129,6 +141,19 @@ def _local_signature(fn):
                for expr in (*annotations, fn.returns) if expr is not None for node in ast.walk(expr))
 
 
+def _scope_digest(nodes, replacements):
+    def project(node):
+        if node in replacements:
+            return replacements[node]
+        if isinstance(node, ast.ClassDef):
+            node = copy.copy(node)
+            node.body = [project(child) for child in node.body]
+        return node
+
+    tree = ast.Module(body=[project(node) for node in nodes], type_ignores=[])
+    return hashlib.sha256(ast.dump(tree).encode()).hexdigest()
+
+
 def module_bodies(path, expected_digest, *, host_arguments=None, helper_scope=None, syntax=None):
     raw = path.read_bytes()
     if syntax is None and not any(tag in raw for tag in (b".kernel", b".func", b".real_func")):
@@ -158,12 +183,10 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
     offsets = [0]
     for line in code.splitlines(keepends=True):
         offsets.append(offsets[-1] + len(line))
-    outside = hashlib.sha256()
+    outside = {}
     bodies = {}
-    helper_outline = hashlib.sha256()
-    helper_cursor = 0
+    helper_outline = {}
     headers = {}
-    cursor = 0
     # A redefined method cannot be identified by its qualified name alone.
     # Leave both definitions in the enclosing source fingerprint; their
     # unambiguous neighbours can still be updated independently.
@@ -175,38 +198,37 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         if not isinstance(decorator, ast.Attribute) or decorator.attr not in ("kernel", "func", "real_func"):
             continue
         formula = value_formula_interface(fn) if decorator.attr != "kernel" else None
-        if decorator.attr == "real_func" and formula is None:
-            continue
         method = "." in name
-        start = offsets[fn.body[0].lineno - 1] + fn.body[0].col_offset
         end = offsets[fn.end_lineno - 1] + fn.end_col_offset
-        for dtype in _array_dtypes(fn) if decorator.attr == "kernel" and not method else ():
-            stop = offsets[dtype.end_lineno - 1] + dtype.end_col_offset
-            outside.update(code[cursor:stop - len(dtype.attr)])
-            outside.update(b"\0dtype\0")
-            cursor = stop
-        outside.update(code[cursor:start])
-        outside.update(b"\0")
+        header = copy.copy(fn)
+        if decorator.attr == "kernel" and not method and next(_array_dtypes(fn), None) is not None:
+            # Copy annotations before normalizing. The definition digest below
+            # must still distinguish the actual element types.
+            header.args = copy.deepcopy(fn.args)
+            for element in _array_dtypes(header):
+                element.attr = "__element_dtype__"
         definition_start = offsets[fn.lineno - 1] + fn.col_offset
         kind = "kernel" if decorator.attr == "kernel" else "func"
         definition = ast.dump(fn).encode() if projected_utf8 else code[definition_start:end]
         bodies[name] = [kind, hashlib.sha256(definition).hexdigest()]
         # This identifies a candidate. The producer still compiles the exact
         # edited body and compares its bindings, requirements and imports.
+        if kind == "func" and helper_scope is not None:
+            headers[name] = _call_parameters(fn.args)
+            interface = copy.copy(header)
+            if _local_signature(fn):
+                interface.args = None
+                interface.returns = None
+            interface.body = []
+            helper_outline[fn] = interface
         if formula is not None:
-            if helper_scope is not None:
-                helper_outline.update(code[helper_cursor:definition_start])
-                helper_outline.update(b"\0" + name.encode() + b"\0")
-                helper_cursor = end
-                headers[name] = _call_parameters(fn.args)
-                if not _local_signature(fn):
-                    helper_outline.update(code[definition_start:start])
-            outside.update(repr(("local formula", formula)).encode())
-            cursor = end
+            header.body = [ast.Constant(value=repr(("local formula", formula)))]
+            outside[fn] = header
             continue
+        contract = []
         for stmt in fn.body:
             for node in ast.walk(stmt):
-                if (decorator.attr == "func" and isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return))
+                if (kind == "func" and isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return))
                         and node.value is not None):
                     # Wrap every value, including a lone operand. A tuple in
                     # the source remains one operand, distinct from this list.
@@ -215,12 +237,11 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
                     node.value = type(node.value)(0)
             if decorator.attr == "kernel":
                 for item in _kernel_source_inputs(stmt):
-                    outside.update(item)
+                    contract.append(ast.Constant(value=item))
             else:
-                outside.update(ast.dump(stmt).encode())
-        cursor = end
-    if helper_scope is not None and helper_cursor:
-        helper_outline.update(code[helper_cursor:])
-        helper_scope.extend((helper_outline.hexdigest(), headers))
-    outside.update(code[cursor:])
-    return [outside.hexdigest(), bodies] if bodies else None
+                contract.append(stmt)
+        header.body = contract
+        outside[fn] = header
+    if helper_outline:
+        helper_scope.extend((_scope_digest(functions, {**outside, **helper_outline}), headers))
+    return [_scope_digest(functions, outside), bodies] if bodies else None

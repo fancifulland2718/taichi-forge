@@ -13,7 +13,7 @@ from ._build_log import build_environment, build_log
 from ._digests import _hash, checked_file_digest, file_digest
 from ._toolchain import wheel_only_sources
 
-_RECORD_VERSION = 5
+_RECORD_VERSION = 6
 _PRODUCER_RECORDS = ("unified/latest.json", "portable/declarations/latest.json")
 
 

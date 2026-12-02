@@ -121,7 +121,7 @@ def compile_values(request, table):
     from taichi_forge.aot._package_capture_cache import _annotation
     from taichi_forge.lang import impl
     from taichi_forge.lang.kernel_impl import KernelArgument
-    from ._kernel_edits import value_formula_interface
+    from ._kernel_edits import formula_return, value_formula_interface
 
     options = dict(request.get("options") or {})
     for key in ("default_fp", "default_ip"):
@@ -143,8 +143,8 @@ def compile_values(request, table):
             continue
         tree, _ = source._definition.acquire(cache=True)
         node = tree.body[0]
-        returned = node.body[-1]
-        call = returned.value if isinstance(returned, ast.Return) else None
+        returned = formula_return(node)
+        call = returned.value if returned else None
         ctor = call.func if isinstance(call, ast.Call) else None
         known = False
         if isinstance(ctor, ast.Attribute) and isinstance(ctor.value, ast.Name):
