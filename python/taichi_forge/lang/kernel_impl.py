@@ -2289,7 +2289,7 @@ class Kernel:
             if id(needed) in primitive_types.real_type_ids:
                 if not isinstance(v, (float, int, np.floating, np.integer)):
                     raise TaichiRuntimeTypeError.get(
-                        indices, needed.to_string(), provided
+                        indices, cook_dtype(needed).to_string(), provided
                     )
                 if in_argpack:
                     return 1
@@ -2298,7 +2298,7 @@ class Kernel:
             if id(needed) in primitive_types.integer_type_ids:
                 if not isinstance(v, (int, np.integer)):
                     raise TaichiRuntimeTypeError.get(
-                        indices, needed.to_string(), provided
+                        indices, cook_dtype(needed).to_string(), provided
                     )
                 if in_argpack:
                     return 1
@@ -2468,13 +2468,13 @@ class Kernel:
             if kind == "real":
                 if not isinstance(value, (float, int, np.floating, np.integer)):
                     raise TaichiRuntimeTypeError.get(
-                        indices, annotation.to_string(), type(value)
+                        indices, cook_dtype(annotation).to_string(), type(value)
                     )
                 launch_ctx.set_arg_float(indices, float(value))
             elif kind in ("signed", "unsigned"):
                 if not isinstance(value, (int, np.integer)):
                     raise TaichiRuntimeTypeError.get(
-                        indices, annotation.to_string(), type(value)
+                        indices, cook_dtype(annotation).to_string(), type(value)
                     )
                 if kind == "signed":
                     launch_ctx.set_arg_int(indices, int(value))

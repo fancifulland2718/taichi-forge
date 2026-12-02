@@ -14,6 +14,9 @@
   期望类型和实际类型，不再产生内部 `AttributeError`。
 - 只指定 `ndim`、不指定 `dtype` 时也检查维数；向量和矩阵注解同时检查标量 dtype
   及每个已指定的元素维度。未指定的类型与维度仍可随输入变化。
+- 普通 kernel 的 `float`／`int` 标量注解遇到错误类型时，现在报告
+  `TaichiRuntimeTypeError` 及当前期望的 `f32/f64`、`i32/i64` 等 dtype，
+  避免错误处理自身触发内部 `AttributeError`；合法参数的转换规则不变。
 
 第一项是 Forge 的行为退化。外部数组的几处校验缺口在上游 1.7.4 也存在；
 这里拒绝不匹配的输入，依据的是其[公开文档约定](https://github.com/taichi-dev/taichi/blob/v1.7.4/docs/lang/articles/basic/ndarray.md#using-taichi-ndarrays-in-tikernel)，

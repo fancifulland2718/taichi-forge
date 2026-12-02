@@ -62,6 +62,11 @@ entries remain available; `field_dim` remains deprecated and rejected.
 NumPy C-contiguous direct binding, Fortran-contiguous copy-back and rejection of
 unsupported strided kernel arguments keep their existing behavior.
 
+For scalar kernel parameters annotated with `float` or `int`, invalid values now
+raise `TaichiRuntimeTypeError` with the currently expected dtype instead of an
+internal `AttributeError` while formatting the error. Valid scalar conversions
+are unchanged.
+
 Reusing an annotation after reset is different from reusing an allocation:
 create new arrays after the next `ti.init()`. To retain data, call `to_numpy()`
 before reset and load that host copy into the newly allocated ndarray. Saved

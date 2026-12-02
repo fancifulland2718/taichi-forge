@@ -16,7 +16,7 @@
 | H-12 | 高 | 单独销毁树后，保存的稀疏 SNode 调用 `deactivate_all()` 导致段错误 | 已修复：builder、构建期节点及最终树共享现有 lifetime 标记，销毁成功后拒绝访问。覆盖 finalize 前后取得的节点、独立树、tree id 复用和销毁失败；原始探针退出 139 |
 | H-13 | 中 | reset 后旧的未完成 FieldsBuilder 调用 `finalize()` 泄漏内部 `KeyError`，且错误修改 finalized 状态 | 已修复：在状态修改和读取新 runtime 配置前检查 builder 所属代际；覆盖 reset 后直接调用、重新 init 后调用及新 builder 正常工作 |
 | H-14 | 中 | 同一个 Fortran 连续 NumPy 数组作为两个 kernel 参数，转换副本相互独立，回写丢失修改 | 已修复同地址、shape、dtype 的重复绑定及完整 view：每次调用共用转换缓冲区并回写一次。上游也存在该问题。不同布局的重叠视图保留为明确限制，见下节 |
-| H-15 | 中 | `float`／`int` 标量注解遇到错误类型时报告内部 `AttributeError: ... to_string` | Forge 和上游均复现，包含首次调用、成功调用之后及 32/64 位默认 dtype。准备在错误路径解析 dtype 别名并报告 `TaichiRuntimeTypeError` |
+| H-15 | 中 | `float`／`int` 标量注解遇到错误类型时报告内部 `AttributeError: ... to_string` | 已修复：常规与通用参数绑定的错误路径解析当前 dtype 别名，报告 `TaichiRuntimeTypeError`。覆盖首次调用、成功后调用、32/64 位默认 dtype 和错误后恢复；上游也存在该问题 |
 
 ## 最小复现
 
@@ -113,6 +113,10 @@ H-12：`fb.pointer(ti.i, 4).dense(ti.i, 8).place(x)` 后保存 pointer 节点，
   49 通过、2 跳过，日志 `external-array-aliases-related-after.log`。
   增补同一数组同时绑定为标量／向量注解、ArgPack 两成员，完整定向回归见
   `tests/python/test_external_array_aliases.py` 和 `external-array-aliases-final.log`，7 项通过。
+- H-15 的 4 项回归修复前全部失败；修复后与函数参数、装饰器、初始化、按值传递及
+  real_func field 绑定共 **80 项通过**，日志 `scalar-alias-and-callable-after.log`。
+  可切换包名的 `probe_scalar_alias_errors.py` 覆盖 16 种调用情况，记录在
+  `scalar-alias-errors-{forge-before,forge-after,upstream}.log`。
 
 回归入口（生命周期测试在子进程中执行，避免原生崩溃终止整个测试 worker）：
 
@@ -121,6 +125,7 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
   tests/python/test_field_runtime_errors.py \
   tests/python/test_snode_tree_lifetime.py \
   tests/python/test_external_array_aliases.py \
+  tests/python/test_scalar_annotation_errors.py \
   tests/python/test_struct_constructor_arguments.py \
   tests/python/test_matrix.py::test_matrix_ndarray_non_constant_index -q
 ```
@@ -187,7 +192,7 @@ update(values, values.view())  # 修复前 values[0, 0] == 2；修复后为 7。
 
 ## 下一步检查
 
-继续处置 H-15，并检查函数绑定与初始化错误恢复路径。
+继续检查初始化参数校验及错误恢复路径，并复核本轮问题的处置边界。
 H-06 和 H-11 保留明确交接；持续目标保持运行。
 
 前一阶段的两项 `Program.fill_uint64` 配套验证仍保持原结论，见
