@@ -11,7 +11,7 @@ H-06 和 H-14 的机制问题继续由本分支处理，不再以交接说明作
 | 编号 | 优先级 | 现象与影响 | 依据／处置状态 |
 | --- | --- | --- | --- |
 | H-05 | 高 | reset 后的旧 field 从 Python 读取导致进程段错误；常见于交互环境重新初始化后仍持有旧对象 | 已修复：沿用 runtime generation，在 Field 及保存的 host accessor 解引用前拒绝。8 个独立进程回归覆盖 reset 前后初始化、四种 field、梯度、保存的元素及旧 kernel；没有改变原生所有权 |
-| H-06 | 中 | `writeable=False` 的 NumPy 数组仍被 kernel 原地修改 | 继续处理：需要保证合法只读读取可执行，并避免非法写入损坏原数据。现有 Graph effects 对返回值／AD kernel 不完整；不能把额外拒绝或跳过回写算作解决 |
+| H-06 | 中 | 只读 Fortran 输入的合法读取也因回写失败；C 连续只读输入仍可能被修改 | 部分修复并继续处理：现有 IR 摘要完整时，合法只读输入、归约、mmap 和同布局可写别名可执行；已知写入在启动前失败，其他 field／NumPy 数据保留。返回值、debug 断言及 real_func／AD 等不完整摘要路径尚未解决 |
 | H-07 | 中 | `ti.types.struct` 构造器静默忽略未知关键字、重复绑定和多余位置参数 | 已修复：Python/DSL 入口报 `TaichiSyntaxError`。7 项回归通过；保留省略成员置零、嵌套类型、混合位置／关键字、关键字顺序及隐式转换 |
 | H-08 | 低 | `test_matrix_ndarray_non_constant_index` 用 `mat2<f32>` 注解接收 `np.int32` | 已调整为 `np.float32` 并通过；保留原有动态索引数值检查，另一段 `vector<i32>` 测试仍使用整数输入 |
 | H-09 | 中 | 单独销毁 SNodeTree 后，保留的向量／矩阵／结构体元素访问器报内部 `IndexError: _Map_base::at` | 已修复：host accessor 保留现有 field-layout lifetime 标记，进入原生方法前报告树已销毁。3 项回归确认 tree id 复用不会使旧元素重新有效，且新分配及其他树不受影响 |
@@ -157,7 +157,7 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
   tests/python/test_matrix.py::test_matrix_ndarray_non_constant_index -q
 ```
 
-## H-06：只读输入的分析边界与交接
+## H-06：只读读取与共享回写已推进，native 分析继续处理
 
 期望行为是允许读取只读输入、在 kernel 写入前拒绝对它的写入。仅查看 NumPy 的
 `flags.writeable` 不足以区分两种调用；为了绕过问题而强制所有输入可写，会破坏合法读取。
@@ -168,17 +168,43 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
 没有完整 effects。源码 `taichi/analysis/graph_kernel_metadata.cpp` 在 kernel 带返回值
 或处于 AD 模式时提前返回，这是 Graph 分析的现有用途边界。
 
-建议编译分析／外部数组绑定维护者提供独立于 Graph 可组合性的每参数读写摘要，明确未知
-访问的处理，再让 Python 参数绑定对只读 NumPy 输入使用它。应同时验证普通只读、写入、
-原子、返回值、real_func、AD，以及成功调用后把同一数组改成只读；不能用首次调用缓存
-替代每次检查 `writeable`。本任务不为这项检查改写原生分析或引入静默复制策略。
+当前绑定复用这套正式摘要：每次读取实参的 `writeable`，每次调用至多查询一次摘要。
+只有摘要完整且该参数无写入，才免去对只读输入的回写；已知的 store、read_write、atomic
+在启动 kernel 前报告错误。没有强制输入变可写、通过比较运行前后数据猜测写入，或把
+未知效果当作只读。没有新增跨调用数组／flags 缓存。
+
+同地址、shape、dtype 的 Fortran 参数仍共用一个转换缓冲区。若其中一个是只读 view、
+另一个可写，则回写目标选可写 view，不取决于绑定顺序。kernel 通过可写参数更新后，
+从只读参数读取能看到刚才的修改。独立输出和 `mmap_mode="r"` 文件输入也已实测。
+
+`tests/python/test_readonly_numpy_inputs.py` 覆盖 C/F 输入、ArgPack/template 参数编号、
+归约到 field、向量元素的只读 mmap、两种别名顺序，以及失败前的数据保留和同一 kernel
+随后使用可写参数继续执行。原 10 项中 **8 失败、2 通过**，
+`readonly-numpy-tests-before.log`；扩展后 **11 项通过**，`readonly-numpy-tests-final.log`。
+相邻数组／NumPy IO／dtype／ArgPack 检查 **76 通过、5 跳过**，
+`readonly-numpy-related-final.log`；显式 full 编译档位的只读／别名检查 **18 项通过**，
+`readonly-numpy-full-after.log`。各组有重叠，不累加。
+
+相邻测试曾有一项停在内部 API 类型错误：`compile_kernel()` 的 CompiledKernelData 被
+传给需要 KernelExecutionHandle 的 `launch_kernel()`。测试改用现有
+`compile_and_launch_kernel()` 后实际验证过期 ArgPack generation，并确认合法对象仍返回
+17；没有更改生产启动 API 或跳过该检查。首次失败日志 `readonly-numpy-related-after.log`
+继续保留。
 
 详细探针和输出：`/workspace/scratch/probe_readonly_effects.py`、
-`readonly-effects-cpu.log`。当前仍存在写入只读数组的缺口，不能宣称已修复。
-进一步对照发现只读 Fortran 连续数组即使只读取，也因无条件 copy-back 报
-`ValueError: assignment destination is read-only`；C 连续只读输入可读。
-输出见 `external-array-aliases-{forge-before,upstream}.log`。这同样需要区分读写，
-不能单靠跳过回写来处理，因为那会静默丢弃对只读输入的写入。
+`readonly-effects-cpu.log`；绑定前后探针为 `probe_readonly_numpy_binding.py` 和
+`readonly-numpy-binding-{before,after}.log`。
+
+**仍未解决的实际调用：**带返回值的 Fortran 只读求和仍在回写处失败；带返回值的 C
+连续写入 kernel 仍可能修改只读数组。`debug=True` 插入的断言也会让摘要变成 opaque，
+使独立只读 Fortran 输入的普通复制仍失败。对应探针／日志为
+`probe_readonly_numpy_remaining.py`、`readonly-numpy-remaining.log`、
+`readonly-numpy-binding-debug.log`。本次没有把未知调用改成一律拒绝，也没有宣称完整只读保护。
+
+后续在本分支处理 native 摘要：保留返回值／断言等 Graph 组合限制，同时继续收集能够确定
+的内存读写；real_func 需要沿现有参数来源传播机制汇总效果，不能只去掉 opaque 标记。
+H-14 的真实步长绑定仍是另一处必要修复。现有发行 runtime 无法验证新的 native 分析，
+需要局部构建或配套产物验证，不通过改 Python flags 来掩盖这个边界。
 
 ## H-11：已有源码修复的原生发布验收
 

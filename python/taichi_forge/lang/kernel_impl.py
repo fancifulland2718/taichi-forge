@@ -1962,6 +1962,35 @@ class Kernel:
         tmps = []
         callbacks = []
         numpy_copies = {}
+        numpy_effects = None
+
+        def readonly_numpy_argument(indices):
+            nonlocal numpy_effects
+            if numpy_effects is None:
+                numpy_effects = self.runtime.prog._kernel_resource_effects(t_kernel)
+            if not numpy_effects.get("available", False):
+                return False
+            for effect in numpy_effects.get("effects", ()):
+                if (
+                    effect["resource_kind"] != "argument"
+                    or tuple(effect["arg_id"]) != indices
+                    or effect["is_grad"]
+                ):
+                    continue
+                if effect["access"] in ("write", "read_write", "atomic"):
+                    raise TaichiRuntimeTypeError(
+                        f"NumPy array argument {indices} is read-only, but this kernel writes to it."
+                    )
+                if effect["access"] != "read":
+                    return False
+            # A fusion blocker (e.g. a reduction) need not make effects opaque.
+            # Conversely, missing effects on an opaque kernel prove nothing.
+            return not numpy_effects.get("opaque", True)
+
+        def copy_back_numpy(staged):
+            temporary, destination = staged
+            if destination is not None:
+                np.copyto(destination, temporary)
 
         launch_ctx = t_kernel.make_launch_context()
         if _grid_residency_waves is not None:
@@ -2063,6 +2092,7 @@ class Kernel:
                     )
                     return
             if isinstance(v, np.ndarray):
+                read_only_binding = not v.flags.writeable and readonly_numpy_argument(indices)
                 if v.flags.c_contiguous:
                     launch_ctx.set_arg_external_array_with_shape(
                         indices, int(v.ctypes.data), v.nbytes, array_shape, 0
@@ -2073,13 +2103,19 @@ class Kernel:
                     # storage in the kernel and be copied back only once.
                     # Include the full shape, before stripping element axes.
                     copy_key = (v.ctypes.data, v.shape, v.dtype)
-                    tmp = numpy_copies.get(copy_key)
-                    if tmp is None:
-                        tmp = np.ascontiguousarray(v)
-                        numpy_copies[copy_key] = tmp
-                        # Purpose: DO NOT GC |tmp|!
-                        tmps.append(tmp)
-                        callbacks.append(functools.partial(np.copyto, v, tmp))
+                    staged = numpy_copies.get(copy_key)
+                    if staged is None:
+                        staged = [np.ascontiguousarray(v), None]
+                        numpy_copies[copy_key] = staged
+                        # Retain the staging buffer through kernel completion.
+                        tmps.append(staged[0])
+                        callbacks.append(functools.partial(copy_back_numpy, staged))
+                    # A read-only view may share storage with a writable
+                    # argument. Keep the shared temporary, but copy back via
+                    # the writable view regardless of argument order.
+                    if v.flags.writeable or (not read_only_binding and staged[1] is None):
+                        staged[1] = v
+                    tmp = staged[0]
                     launch_ctx.set_arg_external_array_with_shape(
                         indices, int(tmp.ctypes.data), tmp.nbytes, array_shape, 0
                     )

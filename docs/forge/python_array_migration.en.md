@@ -62,6 +62,17 @@ entries remain available; `field_dim` remains deprecated and rejected.
 NumPy C-contiguous direct binding, Fortran-contiguous copy-back and rejection of
 unsupported strided kernel arguments keep their existing behavior.
 
+When native IR resource effects are complete, valid reads from read-only Fortran
+inputs no longer fail during unconditional copy-back. CPU checks cover separate
+outputs, reductions to fields and read-only NumPy mmap inputs. A read-only view and
+a writable alias with the same address, shape and dtype share a staging buffer;
+copy-back uses the writable view regardless of argument order. Known writes to a
+read-only argument raise `TaichiRuntimeTypeError` before launching; corrected
+writable arguments can use the same kernel afterward. Writability is checked on
+each call. This is not complete read-only protection: return values, debug
+assertions, real_func and AD paths still have incomplete effect summaries and
+confirmed gaps, tracked under H-06 in the issue inventory.
+
 Invalid `ti.init(default_fp=..., default_ip=...)` choices now raise `ValueError`
 listing the allowed types, including under `python -O`. The accepted sets remain
 `ti.f16/f32/f64` and `ti.i32/i64`; backend dtype capabilities are unchanged.

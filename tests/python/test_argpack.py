@@ -474,7 +474,7 @@ def test_argpack_launch_context_rejects_mismatched_resource_generation():
     key = primal.ensure_compiled(old)
     kernel_cpp = primal.compiled_kernels[key]
     prog = impl.get_runtime().prog
-    compiled = prog.compile_kernel(
+    prog.compile_kernel(
         prog.config(), prog.get_device_caps(), kernel_cpp
     )
     old_native = old._ArgPack__argpack
@@ -499,4 +499,7 @@ def test_argpack_launch_context_rejects_mismatched_resource_generation():
         replacement_identity["generation"] + 1,
     )
     with pytest.raises(RuntimeError, match="stale or retired ArgPack"):
-        prog.launch_kernel(compiled, launch_ctx)
+        prog.compile_and_launch_kernel(
+            prog.config(), prog.get_device_caps(), kernel_cpp, launch_ctx
+        )
+    assert read(replacement) == 17

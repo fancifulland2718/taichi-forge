@@ -60,6 +60,13 @@ ti.reset()
 不同 shape 或部分重叠的 Fortran 视图仍不能保证共享修改，见问题清单 H-14。
 需要这类共享行为时，应在调用前选定一份 C 连续数组，在 kernel 内显式索引同一存储。
 
+现有 IR 读写摘要完整时，只读 Fortran 输入的合法读取不再因无条件回写而失败，包括
+写入独立输出、归约到 field 和只读 NumPy mmap。只读 view 与同布局的可写别名共享
+转换缓冲区，并经可写 view 回写，不受参数顺序影响。已知的非法写入在 kernel 启动前
+报告 `TaichiRuntimeTypeError`；修正为可写实参后，同一 kernel 可继续调用。
+这还不是完整的只读保护：返回值、debug 断言、real_func／AD 等摘要不完整的路径仍有
+已复现缺口，见问题清单 H-06。输入 flags 每次调用重新读取，不缓存第一次调用的可写性。
+
 reset 后复用注解与复用数组分配是两回事：再次 `ti.init()` 后应创建新数组。
 要保留数据，应在 reset 前调用 `to_numpy()`，再将主机副本载入新 ndarray。
 保存的向量元素访问器和 StructNdarray 成员 view 也属于旧分配，需要从新数组重新取得。
