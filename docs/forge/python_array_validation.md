@@ -334,3 +334,60 @@ PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_COMPILE_TIER=full
 仍保留暂存的两种路径是同时关闭两项 scalarization，以及调用含有未知效果的只读
 Fortran 参数；这些路径尚不保证不同布局共享。real_func／AD 效果传播继续维护，
 native Program 初始化失败回滚与任意手工 SNode 建树事务不在已验证范围内。
+
+## H-06：CPU real_func 的合法只读调用与失败恢复
+
+接续 `ee5d55b`，沿用上节 CPU 原生构建，只增量编译效果分析、数组来源分析、缓存 key
+和 compilation manager；没有重新搭建工具链或启用其他后端。
+`graph_kernel_metadata.cpp` 现在逐调用点映射非递归 CPU 函数的真实读写效果，
+复用既有 descriptor-origin 证明及参数展开顺序。摘要识别函数访问降低后的 dense field
+存储，并保留 call 同步、非逐元素 footprint 及融合边界。Python 绑定没有新增特殊豁免。
+CPU cache schema 从 107 升为 108，GPU 保持 106 和原有 side-effect 判定。
+
+| 检查 | 结果 | 日志（`/workspace/scratch/`） |
+| --- | --- | --- |
+| 首组 6 项公开复现，修复前 | 5 失败、1 通过 | `readonly-real-func-before.log` |
+| dense field 捕获路径，补齐 lowered storage 前 | 1 失败 | `readonly-real-func-dense-before.log` |
+| 最终 9 项新回归 | 全部通过 | `readonly-real-func-final.log` |
+| 函数、Graph 效果、field 绑定、返回值、共享／只读数组 | 86 通过、1 项未运行 | `readonly-real-func-related-final.log` |
+| full 档新回归 + H-14 + 返回／断言边界 | 24 通过 | `readonly-real-func-full-final.log` |
+| full 档跨进程缓存 | 冷／热各 6 用例通过，热运行 9 次磁盘加载 | `readonly-real-func-cache-{cold,warm}.log` |
+| 既有局部原生效果分析测试 | 7 通过 | `readonly-real-func-ir-tests-final.log` |
+| 递归／ti.ref 剩余边界 | 两个正常可写调用通过，摘要仍 opaque | `readonly-real-func-opaque-boundaries.log` |
+| H-17/H-18 用同一份匹配 CPU 库验收 | 初始化／field 构造失败恢复 27 通过 | `python-api-recovery-current-native-final.log` |
+
+各组有重叠，不累加。唯一未运行项为
+`test_real_function_bodies_distinguish_memory_and_aot_code_identity` 的独立 AOT runtime
+加载：当前 CPU Python 构建没有启用 C API，原始运行在模块加载时报 native runtime
+缺失，日志 `readonly-real-func-related.log` 保留。最终命令只排除此项，没有增加 skip／xfail，
+也没有混入发行 runtime 来宣称匹配构建通过。
+
+新回归 `tests/python/test_readonly_numpy_real_func.py` 覆盖嵌套调用、结构体参数展开、
+不同调用点的参数重排与多重角色、矩阵返回／mmap、ArgPack 和不同布局只读别名。
+失败前 field=19、原数组及前一个函数调用的输出保持不变；改成可写实参后同一 kernel
+继续执行。dense vector field 连续两次累加得到期望结果。Graph 回归同时验证完整
+资源摘要仍保留同步和不透明 footprint，不能将两个相关调用并行或按逐元素融合。
+
+```bash
+PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
+  python -m pytest tests/python/test_readonly_numpy_real_func.py \
+  tests/python/test_graph_resource_effects.py tests/python/test_real_func_field_binding.py \
+  tests/python/test_real_func_return_lifetime.py tests/python/test_function.py \
+  tests/python/test_cpu_fortran_storage.py tests/python/test_readonly_numpy_inputs.py \
+  tests/python/test_readonly_numpy_kernel_boundaries.py \
+  -k 'not test_real_function_bodies_distinguish_memory_and_aot_code_identity' -q --tb=short
+
+PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_COMPILE_TIER=full \
+  python -m pytest tests/python/test_readonly_numpy_real_func.py \
+  tests/python/test_cpu_fortran_storage.py \
+  tests/python/test_readonly_numpy_kernel_boundaries.py -q --tb=short
+```
+
+本环境使用同一个 `/workspace/scratch/run-cpu-validation.sh`，独立缓存探针为
+`probe_readonly_real_func_cache.py`，剩余机制探针为 `probe_real_func_effect_boundaries.py`。
+源码差异、前后日志、命令与二进制身份保留在
+`/workspace/artifacts/python-api-real-func-effects-validation.tar.gz`。
+
+本阶段没有支持递归效果不动点、ti.ref 来源追踪、AD 或未知内部调用的完整只读证明。
+这些路径仍可能使用旧的 Fortran 暂存／回写。对已证实的 CPU 普通调用，本轮完成的是
+合法读取、真实共享与失败后的继续执行，不是只增加一个拒绝入口。

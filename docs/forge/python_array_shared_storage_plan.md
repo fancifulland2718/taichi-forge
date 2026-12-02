@@ -57,7 +57,7 @@ Fortran 连续布局的分量步长可由外层 shape 和已知元素 shape 推�
 实现限定在 CPU 入口；CUDA／Vulkan 的布局解释、绑定路径和默认编译选项保持原样。
 CPU 使用既有布局槽的值 2 表示 Fortran 模式；字段数量和默认编译选项不变。
 矩阵分量保留逻辑坐标，组件步长由完整 Fortran shape 推导。
-CPU 缓存 schema 使用 107；CUDA／Vulkan 仍为 106。
+布局修复使用 CPU schema 107；后续 CPU real_func 效果传播升为 108。CUDA／Vulkan 仍为 106。
 若该模式不能在现有机制中清楚表达，应先报告实际阻碍，不继续叠加特殊转换规则。
 
 两个既有路径仍保留暂存：显式同时关闭 `real_matrix_scalarize` 和
@@ -77,3 +77,6 @@ CPU 缓存 schema 使用 107；CUDA／Vulkan 仍为 106。
   full 档跨进程缓存冷／热各 7 个用例通过；上述测试有重叠，不累加。
 - 环境、局部 CMake overlay 和未修改的共享构建问题见
   [验证记录](python_array_validation.md)；没有将局部 IR 检查当作端到端执行证据。
+
+后续 H-06 已补齐可追溯的非递归 CPU real_func 效果传播。这些调用的只读参数不再进入
+未知效果暂存路径；递归、ti.ref 和 AD 等仍有边界，见[问题清单](python_api_issue_inventory.md)。

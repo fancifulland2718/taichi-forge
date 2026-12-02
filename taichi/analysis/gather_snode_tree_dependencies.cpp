@@ -242,39 +242,6 @@ class SNodeTreeDependencyCollector : public BasicStmtVisitor {
     }
   }
 
-  // Match the same recursive leaf order as LLVM set_struct_to_buffer. Logical
-  // parameter indices cannot index FuncCallStmt::args after tensor/record and
-  // ndarray descriptors have been flattened.
-  static bool argument_leaves(
-      const Type *type, const std::vector<Stmt *> &args, std::size_t &offset,
-      std::vector<int> path, std::map<std::vector<int>, Stmt *> &leaves) {
-    if (auto *structure = type->cast<StructType>()) {
-      for (int index = 0; index < structure->elements().size(); ++index) {
-        auto child = path;
-        child.push_back(index);
-        if (!argument_leaves(structure->elements()[index].type, args, offset,
-                             std::move(child), leaves))
-          return false;
-      }
-      return true;
-    }
-    if (auto *tensor = type->cast<TensorType>()) {
-      for (int index = 0; index < tensor->get_num_elements(); ++index) {
-        auto child = path;
-        child.push_back(index);
-        if (!argument_leaves(tensor->get_element_type(), args, offset,
-                             std::move(child), leaves))
-          return false;
-      }
-      return true;
-    }
-    if ((!type->is<PrimitiveType>() && !type->is<PointerType>()) ||
-        offset >= args.size() || (const Type *)args[offset]->ret_type != type)
-      return false;
-    leaves.emplace(std::move(path), args[offset++]);
-    return true;
-  }
-
   void merge_function_array_layouts(FuncCallStmt *call) {
     const auto &summary = function_array_layouts_.at(call->func);
     if (!summary.known) {
@@ -305,7 +272,7 @@ class SNodeTreeDependencyCollector : public BasicStmtVisitor {
             return;
           }
           origins.emplace(std::vector<int>{i}, source->arg_id);
-        } else if (!argument_leaves(types->elements()[i].type, call->args,
+        } else if (!flattened_argument_leaves(types->elements()[i].type, call->args,
                                     offset, {i}, leaves)) {
           arrays_.known = false;
           return;

@@ -5,14 +5,14 @@
 参照上游 Taichi 1.7.4。前期使用 Forge 0.7.1 build 2 发行 shim；H-14 阶段已构建并执行
 本分支匹配的 CPU x64 原生产物，未使用 GPU。以下历史日志保留原版本说明。
 
-**维护目标已重新打开：**错误诊断和生命周期保护不等于恢复能力。
+**本轮维护标准：**错误诊断和生命周期保护不等于恢复能力。
 接续 `a92b048`，优先保证有效输入能正确执行、失败操作不破坏已有可用状态；
-H-06 和 H-14 的机制问题继续由本分支处理，不再以交接说明作为完成。
+H-06 和 H-14 的机制问题由本分支直接修复，不以交接说明作为完成。
 
 | 编号 | 优先级 | 现象与影响 | 依据／处置状态 |
 | --- | --- | --- | --- |
 | H-05 | 高 | reset 后的旧 field 从 Python 读取导致进程段错误；常见于交互环境重新初始化后仍持有旧对象 | 已修复：沿用 runtime generation，在 Field 及保存的 host accessor 解引用前拒绝。8 个独立进程回归覆盖 reset 前后初始化、四种 field、梯度、保存的元素及旧 kernel；没有改变原生所有权 |
-| H-06 | 中 | 只读 Fortran 输入的合法读取也因回写失败；C 连续只读输入仍可能被修改 | 部分修复并继续处理：完整摘要下的合法读取及共享回写已有 CPU 执行证据；返回值／断言的 native 摘要已修正，7 项局部原生测试及匹配 CPU 构建的 4 项公共回归通过。real_func／AD 等不完整摘要路径尚未解决 |
+| H-06 | 中 | 只读 Fortran 输入的合法读取也因回写失败；C 连续只读输入仍可能被修改 | 已修复 CPU 返回值／断言和可追溯的非递归 real_func 读写：合法只读输入、共享存储、失败前状态保留及改用可写实参后的继续执行均有回归。递归、ti.ref、AD 等不完整摘要路径仍有限制 |
 | H-07 | 中 | `ti.types.struct` 构造器静默忽略未知关键字、重复绑定和多余位置参数 | 已修复：Python/DSL 入口报 `TaichiSyntaxError`。7 项回归通过；保留省略成员置零、嵌套类型、混合位置／关键字、关键字顺序及隐式转换 |
 | H-08 | 低 | `test_matrix_ndarray_non_constant_index` 用 `mat2<f32>` 注解接收 `np.int32` | 已调整为 `np.float32` 并通过；保留原有动态索引数值检查，另一段 `vector<i32>` 测试仍使用整数输入 |
 | H-09 | 中 | 单独销毁 SNodeTree 后，保留的向量／矩阵／结构体元素访问器报内部 `IndexError: _Map_base::at` | 已修复：host accessor 保留现有 field-layout lifetime 标记，进入原生方法前报告树已销毁。3 项回归确认 tree id 复用不会使旧元素重新有效，且新分配及其他树不受影响 |
@@ -158,7 +158,7 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
   tests/python/test_matrix.py::test_matrix_ndarray_non_constant_index -q
 ```
 
-## H-06：只读读取与共享回写已推进，native 分析继续处理
+## H-06：只读读取、共享存储与 CPU 函数效果传播
 
 期望行为是允许读取只读输入、在 kernel 写入前拒绝对它的写入。仅查看 NumPy 的
 `flags.writeable` 不足以区分两种调用；为了绕过问题而强制所有输入可写，会破坏合法读取。
@@ -219,9 +219,42 @@ H-14 阶段取得匹配的 CPU 原生产物后，这 **4 项公共回归全部�
 日志见 `cpu-fortran-regression-final.log` 和 `cpu-fortran-full-tier-final.log`。
 局部构建和端到端执行的前后证据见[验证记录](python_array_validation.md)。
 
-real_func 仍需要沿现有参数来源传播机制汇总效果，不能只去掉 opaque 标记。
+后续 real_func 修复已沿现有参数来源机制汇总效果，见下节；没有只去掉 opaque 标记。
 H-14 已沿用 CPU 调用期 raw external-array 绑定实现真实共享；没有改写外部存储的
 所有权或访问 epoch。只读 Fortran 参数含未知效果时，整次调用仍保留旧的共享暂存路径。
+
+
+### CPU real_func：映射实际读写，保留调用边界
+
+接续 `ee5d55b`。首组新增公开复现 **5 失败、1 通过**：只读 Fortran 输入在正常计算后
+因回写失败；real_func 的 C 连续非法写入没有被识别；不同布局的只读别名和矩阵 mmap
+也不能正常使用。修复代码仍位于正式 `graph_kernel_metadata.cpp`，Python 绑定没有
+新增特判或放宽只读条件。
+
+函数摘要按函数自身的参数编号保存，每个调用点单独映射回调用者。复用现有
+`forwarded_ndarray` 证明 shape、stride、布局模式及数据／梯度指针来自同一个实参；
+参数叶子展开顺序由既有布局分析和效果分析共用，避免把结构体／矩阵参数误当作一个
+物理参数。重复调用点、同一实参的多个角色以及嵌套调用均合并真实读写效果。
+
+函数内的 dense field 已经过访问降低，因此继续沿 `GetChStmt` 的实际 SNode 存储标识
+记录读写；动态向量分量覆盖物理兄弟成员。稀疏激活、量化／子字节存储及未知指针仍保守。
+返回复合值的提取读取调用局部值，不抹掉函数本体的资源效果。
+完整摘要仍保留 call 同步及融合边界，没有把它升级成逐元素访问或允许并行执行。
+该传播仅用于 CPU；GPU 保留原有 side-effect 判定。CPU 缓存 schema 为 108，GPU 仍为 106。
+
+`test_readonly_numpy_real_func.py` 的 **9 项回归通过**，包含只读 C/F 输入、结构体参数、
+嵌套及重复调用、矩阵 mmap、ArgPack、不同布局别名、dense field 和 Graph 顺序执行。
+失败恢复用例验证 field 值 19、两个数组及前一个调用点的输出均保留，然后使用同一 kernel
+传入可写实参正常完成。额外相关回归 **86 通过、1 项未运行**；未运行项是需要独立 C runtime
+的 AOT 模块加载，原始 ImportError 日志保留。full 档定向检查 **24 通过**；
+6 个缓存探针冷／热各通过一次，热运行记录 9 次实际磁盘加载；已有原生效果测试 7 项通过。
+这些组相互重叠，不累加。日志及复现命令见[验证记录](python_array_validation.md)。
+
+剩余机制问题：递归 SCC 尚未计算效果不动点；`ti.ref` 传递的元素指针尚未映射回外部数组；
+AD、未知内部调用及特殊 SNode 存储仍保留 opaque。独立探针确认递归／ref 的正常可写调用
+继续正确执行，摘要没有被误报完整；其只读 Fortran 路径仍可能沿旧暂存后回写失败。
+若继续扩展，应沿现有参数来源处理引用指针，再单独评估递归不动点和 AD 阶段的读写关系，
+不把未知效果默认成只读。
 
 ## H-11：已有源码修复的原生发布验收
 
@@ -260,7 +293,7 @@ assert values[1, 3] == 7
 1 affine、2 CPU Fortran；不增加字段。CPU 普通 kernel 直接绑定实际 NumPy 指针，
 填入外层 Fortran 步长，矩阵降低保留逻辑分量坐标，LLVM 从完整 shape 推导内部步长。
 调用期所有权与同步仍沿用原有 external-array 路径。GPU 绑定、布局解释、编译默认值不变；
-CPU 缓存 schema 107，GPU 仍为 106。
+本阶段 CPU 缓存 schema 为 107；后续 real_func 效果修复升为 108，GPU 仍为 106。
 
 `full` 档额外暴露了独立的优化错误：数组已更新为 12，返回的 flat view 值却为 10。
 CPU 别名分析原来把不同参数编号当成不共享存储；CFG 因而转发了另一个参数写入前的旧值。
@@ -369,9 +402,13 @@ H-17 已补上配置准备失败的状态保留，H-18 补上字段工厂失败�
 显式 reset/destroy 已释放的数据不能凭空恢复，
 不会自动创建零值资源来冒充原数据。
 
-持续目标保持运行。下一项优先处理 H-06 的 real_func 效果传播，让合法只读输入正常执行；
-AD 需单独验证，不能把未知效果当作只读。匹配的 CPU 原生构建现已可用，
-标准构建中的静态库依赖与 pybind ODR 问题另有具体复现和构建 owner 交接。
+本轮鲁棒性目标已达到约定的交付条件：H-17/H-18 修复失败后的状态保留，H-14 恢复 CPU
+连续数组真实共享，H-06 恢复返回值、断言及可追溯 CPU real_func 的合法只读调用。
+上述路径均有实际继续执行证据，不以异常文案作为完成。剩余递归／ref／AD、原生 Program
+初始化回滚和手工 SNode 事务仍明确保留；没有宣称所有兼容性缺口已解决。匹配 CPU 构建
+已可用，通用构建的静态库依赖与 pybind ODR 问题另有具体复现和 owner 交接。
+最终还以同一份匹配 CPU 库复测 H-17/H-18：初始化／field 构造失败恢复 **27 项通过**，
+见 `python-api-recovery-current-native-final.log`。
 本分支只保留可审阅的本地提交，没有合并主分支或推进 PR。
 
 本次追加证据保存为 `python-api-maintenance-checkpoint-validation.tar.gz`，

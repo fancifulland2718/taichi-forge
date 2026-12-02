@@ -81,8 +81,13 @@ writable aliases retain shared updates regardless of argument order. Known write
 read-only argument raise `TaichiRuntimeTypeError` before launching; corrected
 writable arguments can use the same kernel afterward. Writability is checked on
 each call. Returns and debug assertions now pass public regressions using this
-branch's matching CPU native build. This is not complete read-only protection:
-real_func and AD effect propagation still have gaps, tracked under H-06.
+branch's matching CPU native build. Traceable nonrecursive CPU `real_func` calls
+also support valid read-only inputs,
+including nested calls, record arguments, matrix returns, ArgPacks, mmap and writes
+to captured dense fields. Each call site maps its inputs and outputs separately.
+Known write failures preserve existing fields and arrays; writable arguments can
+then use the same kernel. Recursive calls, `ti.ref`, AD and unknown effects still
+have gaps, tracked under H-06.
 
 Invalid `ti.init(default_fp=..., default_ip=...)` choices now raise `ValueError`
 listing the allowed types, including under `python -O`. The accepted sets remain

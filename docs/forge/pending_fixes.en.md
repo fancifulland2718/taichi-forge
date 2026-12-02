@@ -57,6 +57,13 @@ calls. Nine CPU regressions cover seven failure categories, retained Tape/Graph
 execution and successful reinit semantics. Native Program/driver creation rollback
 is not covered. See H-17 in the issue inventory.
 
+FG-PYAPI-08: CPU nonrecursive real_func effects are mapped back at each call site
+using the existing descriptor-origin proof. Valid read-only inputs, matrix mmap,
+shared views and dense-field updates execute correctly. Known write failures keep
+existing state, and writable arguments can then use the same kernel. Nine new
+regressions pass; call synchronization and fusion barriers remain. See H-06 for
+recursive-call, ti.ref and AD limits.
+
 | ID | Affected version | Symptom and fix | Fixed in release |
 | --- | --- | --- | --- |
 | F070-1 | 0.7.0 | A method decorated with `@ti.kernel(opt_level=...)` inside a `@ti.data_oriented` class may require a type annotation for `self` at import. Fixed class-method detection for parameterized decorators, preserving bare `@ti.kernel` and template owner bindings. | 0.7.1 |
