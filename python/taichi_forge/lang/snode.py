@@ -121,7 +121,18 @@ class SNode:
     """
 
     def __init__(self, ptr):
+        self._runtime_generation = impl.runtime_generation()
         self.ptr = ptr
+
+    @property
+    def ptr(self):
+        if self._runtime_generation != impl.runtime_generation():
+            raise TaichiRuntimeError("SNode cannot be used after its Taichi runtime has been reset")
+        return self._ptr
+
+    @ptr.setter
+    def ptr(self, value):
+        self._ptr = value
 
     def dense(self, axes, dimensions):
         """Adds a dense SNode as a child component of `self`.

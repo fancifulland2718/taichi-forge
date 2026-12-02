@@ -4,7 +4,7 @@ import taichi_forge.lang
 from taichi_forge._lib import core as _ti_core
 from taichi_forge._logging import warn
 from taichi_forge.lang import impl
-from taichi_forge.lang.exception import TaichiSyntaxError
+from taichi_forge.lang.exception import TaichiRuntimeError, TaichiSyntaxError
 from taichi_forge.lang.util import (
     in_python_scope,
     python_scope,
@@ -297,10 +297,15 @@ class Field:
 
     def __init__(self, _vars):
         assert all(_vars)
+        self._runtime_generation = impl.runtime_generation()
         self.vars = _vars
         self.host_accessors = None
         self.grad = None
         self.dual = None
+
+    def _check_runtime(self):
+        if self._runtime_generation != impl.runtime_generation():
+            raise TaichiRuntimeError("Field cannot be used after its Taichi runtime has been reset")
 
     @property
     def snode(self):
@@ -318,6 +323,7 @@ class Field:
         Returns:
             SNode: Representative SNode (SNode of first field member).
         """
+        self._check_runtime()
         return taichi_forge.lang.snode.SNode(self.vars[0].ptr.snode())
 
     @property
@@ -364,6 +370,7 @@ class Field:
         Returns:
             List[Expr]: Field members.
         """
+        self._check_runtime()
         return self.vars
 
     def _loop_range(self):
@@ -372,6 +379,7 @@ class Field:
         Returns:
             taichi_python.SNode: SNode of representative (first) field member.
         """
+        self._check_runtime()
         return self.vars[0].ptr.snode()
 
     def _set_grad(self, grad):
@@ -550,10 +558,14 @@ class Field:
         return key + ((0,) * (_ti_core.get_max_num_indices() - len(key)))
 
     def _initialize_host_accessors(self):
+        self._check_runtime()
         if self.host_accessors:
             return
         taichi_forge.lang.impl.get_runtime().materialize()
-        self.host_accessors = [SNodeHostAccessor(e.ptr.snode()) for e in self.vars]
+        runtime = impl.get_runtime()
+        self.host_accessors = [
+            SNodeHostAccessor(e.ptr.snode(), runtime.field_layout_lifetime(ScalarField(e))) for e in self.vars
+        ]
 
     def _host_access(self, key):
         return [SNodeHostAccess(e, key) for e in self.host_accessors]
@@ -575,6 +587,7 @@ class ScalarField(Field):
     def fill(self, val):
         """Fills this scalar field with a specified value."""
         if in_python_scope():
+            self._check_runtime()
             if self._try_native_dense_fill(val):
                 return
             from taichi_forge._kernels import fill_field  # pylint: disable=C0415
@@ -848,7 +861,17 @@ class ScalarField(Field):
 
 
 class SNodeHostAccessor:
-    def __init__(self, snode):
+    def __init__(self, snode, lifetime):
+        runtime_generation = impl.runtime_generation()
+
+        def check_runtime():
+            # Saved vector/struct elements can outlive their Field wrapper.
+            # Check before calling the native SNode methods captured below.
+            if runtime_generation != impl.runtime_generation():
+                raise TaichiRuntimeError("Field cannot be used after its Taichi runtime has been reset")
+            if not lifetime.live:
+                raise TaichiRuntimeError("Field's SNodeTree has been destroyed; rebuild the Field.")
+
         if _ti_core.is_real(snode.data_type()):
             write_func = snode.write_float
             read_func = snode.read_float
@@ -866,10 +889,12 @@ class SNodeHostAccessor:
                 read_func = snode.read_uint
 
         def getter(*key):
+            check_runtime()
             assert len(key) == _ti_core.get_max_num_indices()
             return read_func(key)
 
         def setter(value, *key):
+            check_runtime()
             assert len(key) == _ti_core.get_max_num_indices()
             write_func(key, value)
             # same as above

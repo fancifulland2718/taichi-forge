@@ -1182,6 +1182,7 @@ class MatrixField(Field):
         Returns:
             ScalarField: The result ScalarField.
         """
+        self._check_runtime()
         assert len(indices) in [1, 2]
         i = indices[0]
         j = 0 if len(indices) == 1 else indices[1]
