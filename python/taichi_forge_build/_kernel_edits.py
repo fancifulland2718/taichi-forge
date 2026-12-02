@@ -34,6 +34,59 @@ def _value_operands(expr):
         yield expr
 
 
+def value_formula_interface(fn, *, known_tensor_constructor=False):
+    """Describe the result of straight-line local arithmetic, before types are known."""
+    names = {arg.arg for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}
+
+    def local(expr):
+        if isinstance(expr, ast.Name):
+            return expr.id in names
+        if isinstance(expr, ast.Constant):
+            return type(expr.value) in (int, float)
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            return all(map(local, expr.elts))
+        if isinstance(expr, ast.Subscript):
+            return local(expr.value) and isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is int
+        if isinstance(expr, ast.UnaryOp):
+            return isinstance(expr.op, (ast.UAdd, ast.USub)) and local(expr.operand)
+        return (isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult))
+                and local(expr.left) and local(expr.right))
+
+    for stmt in fn.body[:-1]:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not local(stmt.value):
+            return None
+        target, = stmt.targets
+        targets = target.elts if isinstance(target, (ast.List, ast.Tuple)) else (target,)
+        if not all(isinstance(item, ast.Name) for item in targets):
+            return None
+        names.update(item.id for item in targets)
+
+    if not isinstance(fn.body[-1], ast.Return):
+        return None
+    result = fn.body[-1].value
+    if not isinstance(result, ast.Call):
+        return "value" if not isinstance(result, (ast.Tuple, ast.List)) and local(result) else None
+    if len(result.args) != 1 or result.keywords:
+        return None
+    literal, = result.args
+    if not isinstance(literal, (ast.Tuple, ast.List)) or not local(literal):
+        return None
+    if not known_tensor_constructor and not (
+        isinstance(result.func, ast.Attribute) and result.func.attr in ("Vector", "Matrix")
+        and isinstance(result.func.value, ast.Name) and result.func.value.id not in names
+        and len(fn.decorator_list) == 1 and isinstance(fn.decorator_list[0], ast.Attribute)
+        and ast.dump(result.func.value) == ast.dump(fn.decorator_list[0].value)
+    ):
+        return None
+    # The producer resolves the constructor and the actual element dtype.
+    def shape(node):
+        return tuple(shape(item) for item in node.elts) if isinstance(node, (ast.Tuple, ast.List)) else 0
+
+    return (ast.dump(result.func), shape(literal))
+
+
 def _definitions(nodes):
     for node in nodes:
         if isinstance(node, ast.FunctionDef):
@@ -57,7 +110,9 @@ def _kernel_source_inputs(node):
 
 def module_bodies(path, expected_digest, *, host_arguments=None):
     raw = path.read_bytes()
-    if (b".kernel" not in raw and b".func" not in raw) or hashlib.sha256(raw).hexdigest() != expected_digest:
+    if not any(tag in raw for tag in (b".kernel", b".func", b".real_func")):
+        return None
+    if hashlib.sha256(raw).hexdigest() != expected_digest:
         return None
     return source_bodies(raw, host_arguments=host_arguments)
 
@@ -87,7 +142,10 @@ def source_bodies(raw, *, host_arguments=None):
         if counts[name] != 1 or len(fn.decorator_list) != 1:
             continue
         decorator, = fn.decorator_list
-        if not isinstance(decorator, ast.Attribute) or decorator.attr not in ("kernel", "func"):
+        if not isinstance(decorator, ast.Attribute) or decorator.attr not in ("kernel", "func", "real_func"):
+            continue
+        formula = value_formula_interface(fn) if decorator.attr != "kernel" else None
+        if decorator.attr == "real_func" and formula is None:
             continue
         method = "." in name
         start = offsets[fn.body[0].lineno - 1] + fn.body[0].col_offset
@@ -100,9 +158,14 @@ def source_bodies(raw, *, host_arguments=None):
         outside.update(code[cursor:start])
         outside.update(b"\0")
         definition_start = offsets[fn.lineno - 1] + fn.col_offset
-        bodies[name] = [decorator.attr, hashlib.sha256(code[definition_start:end]).hexdigest()]
+        kind = "kernel" if decorator.attr == "kernel" else "func"
+        bodies[name] = [kind, hashlib.sha256(code[definition_start:end]).hexdigest()]
         # This identifies a candidate. The producer still compiles the exact
         # edited body and compares its bindings, requirements and imports.
+        if formula is not None:
+            outside.update(repr(("local formula", formula)).encode())
+            cursor = end
+            continue
         for stmt in fn.body:
             for node in ast.walk(stmt):
                 if (decorator.attr == "func" and isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return))

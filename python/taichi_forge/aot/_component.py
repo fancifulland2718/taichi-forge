@@ -2284,7 +2284,7 @@ class _Capture:
         # Functions retain real call boundaries. Each callable has its own
         # parameter expressions while dependency facts remain in this capture.
         self._real_functions = {}
-        self.outlined_tensors = set()
+        self.outlined_values = set()
         self.inline_functions = set()
         self._current_real_function = None
         self.workspaces = {}
@@ -2522,8 +2522,14 @@ class _Capture:
             state["dependencies"].merge(self)
         if self._current_real_function is not None:
             self._current_real_function["definitions"].update(state["definitions"])
-        if getattr(function, "_infer_tensor_return", False) and compilation.capture_cache is not None:
-            self.outlined_tensors.add((function, state["key"].instance_id, state["inferred_return"][0]))
+        if (compilation is not None and compilation.capture_cache is not None
+                and compilation.capture_cache.relinker is not None and not state["compiling"] and not state["captures"]):
+            returns = state.get("inferred_return") or function.return_type
+            if (returns and len(returns) == 1
+                    and (id(returns[0]) in primitive_types.type_ids or isinstance(returns[0], MatrixType))
+                    and all(id(arg.annotation) in primitive_types.type_ids or isinstance(arg.annotation, MatrixType)
+                            for arg in function.arguments)):
+                self.outlined_values.add((function, state["key"].instance_id, returns[0]))
         values, arguments = [], []
         for name in state["captures"]:
             if name is _LOCAL_TENSOR_INDEX:
@@ -3419,7 +3425,7 @@ class _FunctionDependencies:
         "fixed_dependencies", "resource_templates",
     )
     _sets = ("record_equalities", "static_templates", "model_static_ranges", "model_blocks",
-             "outlined_tensors", "inline_functions")
+             "outlined_values", "inline_functions")
 
     @classmethod
     def isolate(cls, context):
@@ -3502,7 +3508,7 @@ class _ComponentCode:
         compilation = getattr(kernel, "_package_compilation", None)
         self._function_states = dict(context._real_functions) if compilation else {}
         if compilation and compilation.portable and compilation.capture_scope is not None:
-            self._helper_observations = context.outlined_tensors, context.inline_functions
+            self._helper_observations = context.outlined_values, context.inline_functions
         self.semantic_key = self.contract_key(context.contract)
         # Copy plain dependency facts, never the lowering context/owner/Exprs.
         self.entry_definition = context.entry_definition

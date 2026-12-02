@@ -740,7 +740,8 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
                     y = edited(x)[i] + ti.static(self.offset)
                 return y
         """)
-    edited = original.replace("x[0] + 2", "x[0] + 19", 1)
+    edited = original.replace("return ti.Vector([x[0] + 2])",
+                              "result = 19 + x[0]\n    return ti.Vector([result])", 1)
     for label, source, cache in (("old", original, "cache"), ("recaptured", original, "cache"),
                                  ("hot", edited, "cache"), ("warm", edited, "cache"),
                                  ("fresh", edited, "fresh-cache"), ("reverted", original, "cache")):
@@ -760,6 +761,7 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
         if label in ("hot", "reverted"):
             stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
             assert stats["helper_caller_relinks"] == 3
+            assert stats["entry_projection_reuses"] >= 3
             assert stats["unified_root_emissions"] == 2  # First typed compile and the caller of both helpers.
             assert stats["entry_family_reuses"] == 1
         if label == "warm":
@@ -778,6 +780,112 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
             assert pkg.host.other([5]) == 72
             assert pkg.host.together([5]) == 17
             assert [pkg.host.Model(n).shifted([5]) for n in (1, 3)] == [25, 27]
+    finally:
+        ti.reset()
+
+
+def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import load_package
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._kernel_edits import source_bodies
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "typed_value_edit.py"
+    initial = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.real_func
+        def amount(x: ti.i64) -> ti.i32:
+            return x + 1
+        @ti.kernel
+        def first(x: ti.i64) -> ti.i64:
+            return amount(x)
+        @ti.kernel
+        def second(x: ti.i64) -> ti.i64:
+            return 2 * amount(x)
+        """)
+    edit = initial.replace("return x + 1", "delta = x * 3\n    return 2 + delta")
+    wide = edit.replace("-> ti.i32:", "-> ti.i64:")
+    interface, old = source_bodies(initial.encode())
+    current, new = source_bodies(edit.encode())
+    assert interface == current and old["amount"] != new["amount"]
+    for changed in (wide, edit.replace("amount(x: ti.i64)", "amount(x: ti.i32)"),
+                    edit.replace("delta = x * 3", "field[0] = x\n    delta = x * 3")):
+        assert interface != source_bodies(changed.encode())[0]
+
+    for label, text, cache, expected in (("seed", initial, "cache", 6), ("body", edit, "cache", 17),
+                                         ("abi", wide, "cache", 3 * 2**32 + 17),
+                                         ("fresh", wide, "fresh-cache", 3 * 2**32 + 17)):
+        path.write_text(text, encoding="utf8")
+        index = FrozenBuildCache(tmp_path / (cache + "-receipt"), inputs=[src], toolchain=[], settings="value-helper",
+                                 unified_library=(src, tmp_path / cache))
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), tmp_path / label, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=index)
+        finally:
+            sys.modules.pop(path.stem, None)
+        stats = json.loads((tmp_path / cache / "unified/latest.json").read_bytes())["produce"]
+        if label == "body":
+            assert stats["rebuilt_helpers"] == [path.stem + ".amount"]
+            assert stats["helper_caller_relinks"] == 1
+        if label == "abi":
+            assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
+        ti.init(arch=ti.cpu, enable_fallback=False)
+        try:
+            with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / label) as pkg:
+                assert pkg.host.first(2**32 + 5) == expected
+                assert pkg.host.second(2**32 + 5) == 2 * expected
+        finally:
+            ti.reset()
+    for name in ("code.tcm", "package.json"):
+        assert (tmp_path / "abi" / name).read_bytes() == (tmp_path / "fresh" / name).read_bytes()
+
+
+def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monkeypatch):
+    from taichi_forge_build._kernel_edits import source_bodies
+    from taichi_forge_runtime.aot import load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "inferred_result.py"
+    source = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.func
+        def scale(x):
+            return ti.Vector([x[0] * 2])
+        @ti.kernel
+        def first(x: ti.types.vector(1, ti.i32)) -> ti.f32:
+            result = 0.0
+            for i in range(1):
+                result = scale(x)[i]
+            return result
+        @ti.kernel
+        def second(x: ti.types.vector(1, ti.i32)) -> ti.f32:
+            result = 0.0
+            for i in range(1):
+                result = 3 * scale(x)[i]
+            return result
+        """)
+    edited = source.replace("x[0] * 2", "x[0] * 0.5")
+    assert source_bodies(source.encode())[0] == source_bodies(edited.encode())[0]
+    for label, text in (("seed", source), ("same-type", source.replace("x[0] * 2", "x[0] * 11")), ("hot", edited)):
+        path.write_text(text, encoding="utf8")
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), tmp_path / label, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=tmp_path / "cache")
+        finally:
+            sys.modules.pop(path.stem, None)
+        if label == "same-type":
+            stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+            assert stats["helper_caller_relinks"] == 1
+    stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+    assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
+    ti.init(arch=ti.cpu, enable_fallback=False)
+    try:
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / "hot") as pkg:
+            assert (pkg.host.first([5]), pkg.host.second([5])) == (2.5, 7.5)
     finally:
         ti.reset()
 

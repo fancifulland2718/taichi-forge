@@ -2899,10 +2899,12 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 previous_version = manifest["version"]
                 if (compilation.portable and cache is not None and identity not in shared_entries
                         and not object_key and "function_kernel" not in definition and "closure_kernel" not in definition):
-                    projection_key = cache.projection_key(compilation.entry_scopes.get(environment), code, resources,
-                                                          environment, definition_name, argument_schema, constraints, dimensions)
+                    projection_key, previous_key = cache.projection_keys(
+                        compilation.entry_scopes.get(environment), code, resources, environment,
+                        definition_name, argument_schema, constraints, dimensions)
                 if projection_key is not None:
-                    cached = cache.previous_projection(projection_key)
+                    cached = cache.previous_projection(projection_key, relocated_from=previous_key,
+                                                       symbol=compilation.symbol(code), functions=contract["functions"])
                     if cached is not None:
                         entry_manifest, selection, version = cached
                         symbol = entry_manifest["symbol"]

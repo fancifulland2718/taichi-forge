@@ -34499,6 +34499,14 @@ def update(x, y, z):
     for old, new in (("mode == 1", "mode == 2"), ("self.adjust", "self.other"), ("x = self", "self.x = self")):
         assert shape(bound) != shape(bound.replace(old, new))
 
+    tensor = "@ti.func\ndef vec(x):\n    return ti.Vector([x[0] + 1, x[1]])\n"
+    outline = shape(tensor)
+    assert outline == shape(tensor.replace("return ti.Vector([x[0] + 1", "a = 1 + x[0]\n    return ti.Vector([a"))
+    for changed in (tensor.replace(", x[1]", ""), tensor.replace("Vector", "Matrix"),
+                    tensor.replace("x[0] + 1", "coefficients[0]"), tensor.replace("ti.Vector", "foreign.Vector"),
+                    tensor.replace("return ti.Vector", "x[0] = 7\n    return ti.Vector")):
+        assert outline != shape(changed)
+
     kernel = source.replace("@ti.func", "@ti.kernel")
     rewritten = kernel.replace("if y[i] + 1 > 0:", "positive = y[i] > 0\n        if positive:")
     assert shape(kernel) == shape(rewritten)
