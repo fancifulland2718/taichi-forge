@@ -19407,7 +19407,8 @@ def test_dense_member_relocation_preserves_alias_classes():
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-def test_unified_incremental_rebinds_moved_dense_members(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fixed_tree", (False, True))
+def test_unified_incremental_rebinds_moved_dense_members(tmp_path, monkeypatch, fixed_tree):
     path = tmp_path / "moved_members.py"
     monkeypatch.syspath_prepend(str(tmp_path))
     source = """import taichi_forge as ti
@@ -19425,6 +19426,12 @@ class Model:
         self.right[None] = x + 10
 """
     left = "        scope.left = scope.field(ti.i32, shape=())"
+    if fixed_tree:
+        source = source.replace("self.tree = fields.finalize()", """self.tree = fields.finalize()
+        fixed = ti.experimental.ResourceScope(self)
+        self.cells = ti.root.pointer(ti.i, 4)
+        fixed.active = fixed.field(ti.i32, shape=(4,), placement=self.cells)""")
+        source += "        self.active[2] = x + 20\n"
     right = left.replace("scope.left", "scope.right")
     unused = left.replace("scope.left", "scope.spare")
     moved = source.replace(left + "\n" + right, "\n".join((right, unused, left)))
@@ -19439,11 +19446,15 @@ class Model:
         finally:
             sys.modules.pop(path.stem)
         if label in ("moved", "original"):
-            assert json.loads((cache / "unified/latest.json").read_bytes())["produce"]["unified_capture_restores"] == 1
+            counts = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert counts["unified_capture_restores"] >= 1
+            assert counts["unified_root_emissions"] == 0
         with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / label) as package:
             model = package.host.Model()
             model.write(7)
             assert model.left[None] == 7 and model.right[None] == 17
+            if fixed_tree:
+                assert model.active.to_numpy()[2] == 27
     for name in ("code.tcm", "package.json"):
         for pair in (("moved", "reference"), ("original", "seed")):
             assert (tmp_path / pair[0] / name).read_bytes() == (tmp_path / pair[1] / name).read_bytes()

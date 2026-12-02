@@ -3350,9 +3350,11 @@ class _Capture:
             rebound = None
             for name, (member_group, paths) in self.member_paths.items():
                 if member_group == group and members.get(name) != paths:
-                    if allocation_updates is None or self.fixed_groups:
+                    if allocation_updates is None:
                         return f"member {name!r} in group {group!r}"
-                    # Unified dense accesses receive descriptors at binding.
+                    # Fixed trees above retain their own physical layout.
+                    # Moving a member of this descriptor-backed group only
+                    # changes its binding, even in a kernel using both.
                     # Include unchanged members in the alias comparison too.
                     rebound = {
                         slot: (group, members.get(slot))

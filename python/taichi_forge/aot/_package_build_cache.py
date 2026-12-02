@@ -79,6 +79,12 @@ def _capture_declaration(item):
     if "group_builder" in result:
         result["group_builder"] = {k: v for k, v in result["group_builder"].items()
                                    if k not in ("allocation", "finalization")}
+    if "storage_nodes" in result:
+        # Host projection locates each assignment by line and column. Device
+        # capture depends on the ordered named nodes and their layout.
+        result["storage_nodes"] = [
+            {k: v for k, v in node.items() if k != "declaration"} for node in result["storage_nodes"]
+        ]
     if "_device_declarations" in result:
         result["_device_declarations"] = {
             target: _capture_declaration(view) if view is not None else None
