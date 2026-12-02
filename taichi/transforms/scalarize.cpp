@@ -1300,9 +1300,12 @@ class FuseMatrixPtr : public BasicStmtVisitor {
   using BasicStmtVisitor::visit;
   ImmediateIRModifier uses_;
   DelayedIRModifier modifier_;
+  bool preserve_external_tensor_shape_;
 
  public:
-  explicit FuseMatrixPtr(IRNode *node) : uses_(node) {
+  explicit FuseMatrixPtr(IRNode *node, bool preserve_external_tensor_shape)
+      : uses_(node),
+        preserve_external_tensor_shape_(preserve_external_tensor_shape) {
   }
 
   void visit(MatrixPtrStmt *stmt) override {
@@ -1315,22 +1318,46 @@ class FuseMatrixPtr : public BasicStmtVisitor {
         return;
 
       std::vector<Stmt *> indices = origin->indices;
-      indices.push_back(stmt->offset);
-
-      // MatrixPtrStmt has flattened indices, linearization of which is done
-      // during IndexExpression::flatten() Here we need to modify the
-      // element_dim and element_shape a little bit.
-      std::vector<int> element_shape = {
-          std::accumulate(begin(origin->element_shape),
-                          end(origin->element_shape), 1, std::multiplies<>())};
+      std::vector<int> element_shape;
+      if (preserve_external_tensor_shape_ && origin->runtime_affine &&
+          origin->element_shape.size() > 1) {
+        // CPU layouts may place matrix components in Fortran order. Recover
+        // their logical coordinates before discarding the matrix pointer;
+        // its flattened offset alone no longer determines a byte offset.
+        element_shape = origin->element_shape;
+        std::vector<Stmt *> coordinates(element_shape.size());
+        VecStatement unpack;
+        Stmt *remaining = stmt->offset;
+        for (int axis = static_cast<int>(element_shape.size()) - 1;
+             axis > 0; --axis) {
+          auto *extent = unpack.push_back<ConstStmt>(
+              TypedConstant(remaining->ret_type, element_shape[axis]));
+          auto *component = unpack.push_back<BinaryOpStmt>(
+              BinaryOpType::mod, remaining, extent);
+          component->ret_type = remaining->ret_type;
+          coordinates[axis] = component;
+          auto *quotient = unpack.push_back<BinaryOpStmt>(
+              BinaryOpType::div, remaining, extent);
+          quotient->ret_type = remaining->ret_type;
+          remaining = quotient;
+        }
+        coordinates[0] = remaining;
+        indices.insert(indices.end(), coordinates.begin(), coordinates.end());
+        modifier_.insert_before(stmt, std::move(unpack));
+      } else {
+        indices.push_back(stmt->offset);
+        element_shape = {
+            std::accumulate(begin(origin->element_shape),
+                            end(origin->element_shape), 1, std::multiplies<>())};
+      }
 
       auto fused = std::make_unique<ExternalPtrStmt>(
           origin->base_ptr, indices, origin->ndim, element_shape,
           origin->is_grad);
       fused->runtime_affine = origin->runtime_affine;
       fused->ret_type = stmt->ret_type;
-      // Note: Update base_ptr's ret_type so that it matches the ExternalPtrStmt
-      // with flattened indices. Main goal is to keep all the hacks in a single
+      // Note: Update base_ptr's ret_type so that it matches the scalar
+      // ExternalPtrStmt. Main goal is to keep all the hacks in a single
       // place so that they're easier to remove
       auto members = origin->base_ptr->as<ArgLoadStmt>()
                          ->ret_type.ptr_removed()
@@ -1374,9 +1401,9 @@ class FuseMatrixPtr : public BasicStmtVisitor {
     }
   }
 
-  static bool run(IRNode *node) {
+  static bool run(IRNode *node, bool preserve_external_tensor_shape) {
     TI_AUTO_PROF;
-    FuseMatrixPtr pass(node);
+    FuseMatrixPtr pass(node, preserve_external_tensor_shape);
     node->accept(&pass);
     return pass.modifier_.modify_ir();
   }
@@ -1575,7 +1602,10 @@ class SparseMatrixUpdates : public BasicStmtVisitor {
 
 namespace irpass {
 
-bool scalarize(IRNode *root, bool half2_optimization_enabled, bool fast_math) {
+bool scalarize(IRNode *root,
+               bool half2_optimization_enabled,
+               bool fast_math,
+               bool preserve_external_tensor_shape) {
   TI_AUTO_PROF;
   bool modified = false;
 
@@ -1588,7 +1618,7 @@ bool scalarize(IRNode *root, bool half2_optimization_enabled, bool fast_math) {
   auto scalarizable_allocas = GatherScalarizableLocalPointers::run(root);
   modified |= ScalarizePointers::run(root, scalarizable_allocas);
   modified |= ExtractLocalPointers::run(root);
-  modified |= FuseMatrixPtr::run(root);
+  modified |= FuseMatrixPtr::run(root, preserve_external_tensor_shape);
   modified |= DedupMatrixPtr::run(root);
   return modified;
 }

@@ -29,9 +29,10 @@ FG-PYAPI-04：结构体构造拒绝未知关键字、重复绑定和多余位置
 嵌套类型及隐式转换。7 项 Python/DSL 回归通过。迁移影响、剩余只读数组问题和扩大验证，
 见[问题清单](python_api_issue_inventory.md)。以上两项均为待发布源码修复。
 
-FG-PYAPI-05：同地址、shape、dtype 的 Fortran 连续 NumPy 参数共用调用期转换缓冲区，
-避免重复参数或完整 view 的回写覆盖。7 项 CPU 回归涵盖重复调用、独立分配、
-标量／向量注解和 ArgPack。不同布局的重叠视图仍有限制，见问题清单 H-14。
+FG-PYAPI-05：CPU 普通 kernel 的 C／Fortran 连续 NumPy 参数保留真实共享存储，
+覆盖不同 shape、连续列切片及 flat／向量／矩阵参数。修正 CPU 别名分析，使 `full`
+档不会返回另一个共享参数写入前的旧值。11 项新增公共回归、8 项局部原生测试及
+冷／热磁盘缓存执行通过；GPU 路径不变。两种保留暂存的配置边界见问题清单 H-14。
 
 FG-PYAPI-06：`float/int` 标量注解的类型错误解析当前 dtype，避免内部 AttributeError；
 初始化默认 dtype 使用明确的 ValueError 校验，在 `python -O` 下同样生效。

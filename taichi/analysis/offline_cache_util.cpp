@@ -220,7 +220,7 @@ std::string get_hashed_offline_cache_key_impl(
   picosha2::hash256_one_by_one hasher;
   std::string schema_tag =
       std::string(include_optimization_spec ? "tcs:" : "tcs-semantic:") +
-      std::to_string(kOfflineCacheSchemaVersion);
+      std::to_string(offline_cache_schema_version(config.arch));
   hasher.process(schema_tag.begin(), schema_tag.end());
   hasher.process(compile_config_key.begin(), compile_config_key.end());
   hasher.process(device_caps_key.begin(), device_caps_key.end());
@@ -265,7 +265,7 @@ std::string get_hashed_offline_cache_key_context_impl(
   std::string schema_tag = std::string(include_optimization_spec
                                            ? "tcs-ctx:"
                                            : "tcs-ctx-semantic:") +
-                           std::to_string(kOfflineCacheSchemaVersion);
+                           std::to_string(offline_cache_schema_version(config.arch));
   hasher.process(schema_tag.begin(), schema_tag.end());
   hasher.process(compile_config_key.begin(), compile_config_key.end());
   hasher.process(device_caps_key.begin(), device_caps_key.end());

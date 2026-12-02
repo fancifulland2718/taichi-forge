@@ -8014,6 +8014,8 @@ void export_lang(py::module &m) {
            &LaunchContextBuilder::set_struct_arg<double>)
       .def("set_arg_external_array_with_shape",
            &LaunchContextBuilder::set_arg_external_array_with_shape)
+      .def("set_arg_external_array_fortran",
+           &LaunchContextBuilder::set_arg_external_array_fortran)
       .def("set_arg_argpack", &LaunchContextBuilder::set_arg_argpack)
       .def("_debug_set_argpack_resource_handle",
            [](LaunchContextBuilder &ctx, const std::vector<int> &arg_id,

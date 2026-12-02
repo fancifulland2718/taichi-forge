@@ -53,19 +53,23 @@ ti.reset()
 
 `ti.types.ndarray()` 仍然泛型化；历史 `element_dim`／`element_shape` 入口保留，
 `field_dim` 仍按现有弃用规则拒绝。`field.from_numpy()` 与 `ndarray.from_numpy()`
-仍允许 dtype 转换。NumPy 的 C 连续数组直接绑定、Fortran 连续数组复制回写、
-不支持的步长数组拒绝传入 kernel，均保留既有行为。
-同一个 Fortran 连续数组（或同地址、shape、dtype 的完整 view）绑定到多个参数时，
-现在保持共享修改，避免多个回写副本相互覆盖；标量／向量注解及 ArgPack 成员均覆盖。
-不同 shape 或部分重叠的 Fortran 视图仍不能保证共享修改，见问题清单 H-14。
-需要这类共享行为时，应在调用前选定一份 C 连续数组，在 kernel 内显式索引同一存储。
+仍允许 dtype 转换。CPU 普通 kernel 现在直接绑定 C／Fortran 连续 NumPy 存储，
+不同 shape 的 Fortran reshape、连续列切片，以及同一存储的 flat／向量／矩阵参数
+能在调用中看到彼此的更新。动态分量索引、整元素赋值、ArgPack 和 real_func 均有
+CPU 执行回归；`full` 编译档也保留共享写入后的重新读取。原有调用无需改写。
+这不新增任意步长、负步长或广播视图支持，GPU 仍使用原有绑定和寻址规则。
+
+两种情况仍沿用暂存：显式同时关闭 `real_matrix_scalarize` 与 `force_scalarize_matrix`，
+以及调用含有读写效果不完整的只读 Fortran 参数。后一种情况整次调用的 Fortran 参数
+保留共享暂存，避免分裂已有的同布局别名；不同布局的共享不在这两种路径的保证范围内。
+需要这些特殊配置时，可以选定一份共享 C 连续数组，在 kernel 内显式索引同一存储。
 
 现有 IR 读写摘要完整时，只读 Fortran 输入的合法读取不再因无条件回写而失败，包括
-写入独立输出、归约到 field 和只读 NumPy mmap。只读 view 与同布局的可写别名共享
-转换缓冲区，并经可写 view 回写，不受参数顺序影响。已知的非法写入在 kernel 启动前
+写入独立输出、归约到 field 和只读 NumPy mmap。只读 view 与可写别名保持共享，
+不受参数顺序影响。已知的非法写入在 kernel 启动前
 报告 `TaichiRuntimeTypeError`；修正为可写实参后，同一 kernel 可继续调用。
-这还不是完整的只读保护：返回值和 debug 断言的原生分析已修正并通过局部 IR 测试，
-但公共调用仍待匹配构建验证；real_func／AD 路径也有未解决缺口，见问题清单 H-06。
+返回值和 debug 断言路径已用本分支匹配的 CPU 原生产物通过公共回归。
+real_func／AD 的效果传播仍有缺口，尚不能承诺完整只读保护，见问题清单 H-06。
 输入 flags 每次调用重新读取，不缓存第一次调用的可写性。
 
 reset 后复用注解与复用数组分配是两回事：再次 `ti.init()` 后应创建新数组。

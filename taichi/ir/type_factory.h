@@ -70,6 +70,12 @@ class TypeFactory {
   constexpr static int GRAD_PTR_POS_IN_NDARRAY = 2;
   constexpr static int DATA_PTR_POS_IN_ARGPACK = 0;
 
+  // Values stored in the existing ndarray affine-mode slot. Fortran mode is
+  // consumed only by CPU external-array bindings and CPU address lowering.
+  constexpr static int NDARRAY_LAYOUT_CANONICAL = 0;
+  constexpr static int NDARRAY_LAYOUT_AFFINE = 1;
+  constexpr static int NDARRAY_LAYOUT_FORTRAN_CPU = 2;
+
   static int ndarray_shape_member_count(int ndim);
   static int stride_pos_in_ndarray(int ndim, int axis);
   static int affine_mode_pos_in_ndarray(int ndim);

@@ -59,20 +59,30 @@ intend to leave generic. If dimensionality is intentionally generic, omit
 `ti.types.ndarray()` stays generic. Historical `element_dim`/`element_shape`
 entries remain available; `field_dim` remains deprecated and rejected.
 `field.from_numpy()` and `ndarray.from_numpy()` still perform dtype conversion.
-NumPy C-contiguous direct binding, Fortran-contiguous copy-back and rejection of
-unsupported strided kernel arguments keep their existing behavior.
+Ordinary CPU kernels now bind C/Fortran-contiguous NumPy storage directly.
+Fortran reshapes, contiguous column slices, and flat/vector/matrix arguments over
+the same storage observe each other's updates during the call. Dynamic components,
+whole-element assignments, ArgPacks and real_func have CPU execution coverage.
+The `full` compilation tier also preserves reloads after potentially aliased writes.
+Existing calls need no changes. GPU binding and addressing retain their previous
+behavior; arbitrary strides, negative strides and broadcast views are not added.
+
+Staging remains when both `real_matrix_scalarize` and `force_scalarize_matrix` are
+explicitly disabled, or a call contains a read-only Fortran argument with incomplete
+resource effects. In the latter case all Fortran arguments keep shared staging to
+preserve existing same-layout aliases. Different-layout sharing is not guaranteed
+on these two paths. For these configurations, use one shared C-contiguous array and
+express views through explicit indexing inside the kernel.
 
 When native IR resource effects are complete, valid reads from read-only Fortran
 inputs no longer fail during unconditional copy-back. CPU checks cover separate
-outputs, reductions to fields and read-only NumPy mmap inputs. A read-only view and
-a writable alias with the same address, shape and dtype share a staging buffer;
-copy-back uses the writable view regardless of argument order. Known writes to a
+outputs, reductions to fields and read-only NumPy mmap inputs. Read-only views and
+writable aliases retain shared updates regardless of argument order. Known writes to a
 read-only argument raise `TaichiRuntimeTypeError` before launching; corrected
 writable arguments can use the same kernel afterward. Writability is checked on
-each call. This is not complete read-only protection: native analysis of returns
-and debug assertions has been corrected and tested at the IR level, but public
-calls still need validation with a matching build. real_func and AD gaps also
-remain, tracked under H-06 in the issue inventory.
+each call. Returns and debug assertions now pass public regressions using this
+branch's matching CPU native build. This is not complete read-only protection:
+real_func and AD effect propagation still have gaps, tracked under H-06.
 
 Invalid `ti.init(default_fp=..., default_ip=...)` choices now raise `ValueError`
 listing the allowed types, including under `python -O`. The accepted sets remain
@@ -94,14 +104,6 @@ create new arrays after the next `ti.init()`. To retain data, call `to_numpy()`
 before reset and load that host copy into the newly allocated ndarray. Saved
 vector element accessors and StructNdarray member views belong to the old
 allocation as well; reacquire them from the new array.
-
-Binding the same Fortran-contiguous array (or a full view with the same address,
-shape and dtype) to multiple arguments now preserves shared modifications instead
-of overwriting them during copy-back. Scalar/vector annotations and ArgPack members
-are covered. Differently shaped or partially overlapping Fortran views still do not
-preserve arbitrary aliasing; see H-14 in the issue inventory. For that use case,
-choose one shared C-contiguous array before calling the kernel and express the views
-through explicit indexing in the kernel.
 
 Fields also belong to their creating runtime. Recreate scalar/vector/matrix/struct
 fields and their gradient fields after reset. Old Fields, retained element accessors

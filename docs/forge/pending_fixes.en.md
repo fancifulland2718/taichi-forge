@@ -38,11 +38,12 @@ Seven Python/DSL regressions pass. Both are source fixes awaiting release. See t
 [issue inventory (Chinese)](python_api_issue_inventory.md) for migration impact,
 expanded evidence and the unresolved read-only input issue.
 
-FG-PYAPI-05: Fortran-contiguous NumPy arguments with the same address, shape and
-dtype share one per-call conversion buffer, preventing repeated arguments or full
-views from overwriting each other's changes during copy-back. Seven CPU tests cover
-repeated calls, independent allocations, scalar/vector annotations and ArgPacks.
-Differently laid-out overlapping views remain limited; see H-14 in the inventory.
+FG-PYAPI-05: ordinary CPU kernels preserve shared C/Fortran-contiguous NumPy
+storage across reshapes, contiguous column slices and flat/vector/matrix arguments.
+CPU alias analysis also preserves reloads after another shared parameter is written
+under the `full` tier. Eleven new public regressions, eight local native tests and
+cold/warm disk-cache execution pass. GPU paths are unchanged. Two configurations
+retain staging; see H-14 in the inventory for their limits.
 
 FG-PYAPI-06: type errors for scalar `float/int` annotations resolve the active dtype
 instead of raising an internal AttributeError. Invalid initialization dtypes raise

@@ -2,7 +2,8 @@
 
 接续 `codex/public-python-array-compat` 的 `9e171f4`；远端基线仍是
 `c1d7167a5e84483f4b4c3f5a29936b1a1d0ee9cd`。本轮先记录可复现的问题，再逐项处置。
-参照上游 Taichi 1.7.4；验证继续使用 CPU、Forge 0.7.1 build 2 的发行 shim。
+参照上游 Taichi 1.7.4。前期使用 Forge 0.7.1 build 2 发行 shim；H-14 阶段已构建并执行
+本分支匹配的 CPU x64 原生产物，未使用 GPU。以下历史日志保留原版本说明。
 
 **维护目标已重新打开：**错误诊断和生命周期保护不等于恢复能力。
 接续 `a92b048`，优先保证有效输入能正确执行、失败操作不破坏已有可用状态；
@@ -11,15 +12,15 @@ H-06 和 H-14 的机制问题继续由本分支处理，不再以交接说明作
 | 编号 | 优先级 | 现象与影响 | 依据／处置状态 |
 | --- | --- | --- | --- |
 | H-05 | 高 | reset 后的旧 field 从 Python 读取导致进程段错误；常见于交互环境重新初始化后仍持有旧对象 | 已修复：沿用 runtime generation，在 Field 及保存的 host accessor 解引用前拒绝。8 个独立进程回归覆盖 reset 前后初始化、四种 field、梯度、保存的元素及旧 kernel；没有改变原生所有权 |
-| H-06 | 中 | 只读 Fortran 输入的合法读取也因回写失败；C 连续只读输入仍可能被修改 | 部分修复并继续处理：完整摘要下的合法读取及共享回写已有 CPU 执行证据；返回值／断言的 native 摘要已修改，7 项局部原生测试通过，端到端仍待匹配构建验证。real_func／AD 等不完整摘要路径尚未解决 |
+| H-06 | 中 | 只读 Fortran 输入的合法读取也因回写失败；C 连续只读输入仍可能被修改 | 部分修复并继续处理：完整摘要下的合法读取及共享回写已有 CPU 执行证据；返回值／断言的 native 摘要已修正，7 项局部原生测试及匹配 CPU 构建的 4 项公共回归通过。real_func／AD 等不完整摘要路径尚未解决 |
 | H-07 | 中 | `ti.types.struct` 构造器静默忽略未知关键字、重复绑定和多余位置参数 | 已修复：Python/DSL 入口报 `TaichiSyntaxError`。7 项回归通过；保留省略成员置零、嵌套类型、混合位置／关键字、关键字顺序及隐式转换 |
 | H-08 | 低 | `test_matrix_ndarray_non_constant_index` 用 `mat2<f32>` 注解接收 `np.int32` | 已调整为 `np.float32` 并通过；保留原有动态索引数值检查，另一段 `vector<i32>` 测试仍使用整数输入 |
 | H-09 | 中 | 单独销毁 SNodeTree 后，保留的向量／矩阵／结构体元素访问器报内部 `IndexError: _Map_base::at` | 已修复：host accessor 保留现有 field-layout lifetime 标记，进入原生方法前报告树已销毁。3 项回归确认 tree id 复用不会使旧元素重新有效，且新分配及其他树不受影响 |
 | H-10 | 高 | reset 后独立保留的 SNode 包装器访问 `shape` 导致段错误，绕过 Field 的检查 | 已修复：SNode 原生指针访问增加 runtime generation 检查。2 项子进程回归覆盖 leaf/parent、shape、parent、deactivate 和字符串显示，以及新分配不受影响 |
-| H-11 | 高 | CPU 稀疏 struct-for 分块不整除时漏掉活动单元 | 成套 Forge build 2 和上游 1.7.4 均漏掉索引 510、511、1023。固定起点源码已有向上取整修复和回归；当前 wheel 无法验证这段源码，移交原生发布验收，未改本分支的 runtime 代码 |
+| H-11 | 高 | CPU 稀疏 struct-for 分块不整除时漏掉活动单元 | 成套 Forge build 2 和上游 1.7.4 均漏掉索引 510、511、1023。固定起点源码已有向上取整修复和回归；匹配的 CPU 原生构建现已通过 uneven-splits 回归，未改本分支的 runtime 代码 |
 | H-12 | 高 | 单独销毁树后，保存的稀疏 SNode 调用 `deactivate_all()` 导致段错误 | 已修复：builder、构建期节点及最终树共享现有 lifetime 标记，销毁成功后拒绝访问。覆盖 finalize 前后取得的节点、独立树、tree id 复用和销毁失败；原始探针退出 139 |
 | H-13 | 中 | reset 后旧的未完成 FieldsBuilder 调用 `finalize()` 泄漏内部 `KeyError`，且错误修改 finalized 状态 | 已修复：在状态修改和读取新 runtime 配置前检查 builder 所属代际；覆盖 reset 后直接调用、重新 init 后调用及新 builder 正常工作 |
-| H-14 | 中 | 同一个 Fortran 连续 NumPy 数组作为两个 kernel 参数，转换副本相互独立，回写丢失修改 | 已修复同地址、shape、dtype 的重复绑定及完整 view：每次调用共用转换缓冲区并回写一次。上游也存在该问题。不同布局的重叠视图保留为明确限制，见下节 |
+| H-14 | 中 | 同一个 Fortran 连续 NumPy 数组作为两个 kernel 参数，转换副本相互独立，回写丢失修改 | 已修复 CPU C／Fortran 连续存储的不同 shape、列切片及标量／向量／矩阵共享，并修复 full 档的陈旧读取。11 项新增公共回归和冷／热缓存执行通过；两种暂存配置及任意步长仍有限制，见下节 |
 | H-15 | 中 | `float`／`int` 标量注解遇到错误类型时报告内部 `AttributeError: ... to_string` | 已修复：常规与通用参数绑定的错误路径解析当前 dtype 别名，报告 `TaichiRuntimeTypeError`。覆盖首次调用、成功后调用、32/64 位默认 dtype 和错误后恢复；上游也存在该问题 |
 | H-16 | 中 | `default_fp/default_ip` 仅由 `assert` 校验，`python -O` 会接受错误类型 | 已修复：使用明确的 ValueError，保持原有允许类型集合。普通／优化 Python 均拒绝无效配置，并验证配置错误后的新 runtime 可用。Forge 与上游原先均接受错误组合 |
 | H-17 | 高 | 再次 `ti.init()` 时，配置错误先销毁旧 runtime，导致原数据、kernel、Tape/Graph 一同失效 | 已修复 Python 配置准备阶段：独立构建新配置，校验完成后才 reset 并提交。错误配置后原对象、数据、编译调用和新分配继续可用；成功 reinit 仍保留 reset 语义，原生设备创建失败的回滚尚未解决 |
@@ -173,9 +174,9 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
 在启动 kernel 前报告错误。没有强制输入变可写、通过比较运行前后数据猜测写入，或把
 未知效果当作只读。没有新增跨调用数组／flags 缓存。
 
-同地址、shape、dtype 的 Fortran 参数仍共用一个转换缓冲区。若其中一个是只读 view、
-另一个可写，则回写目标选可写 view，不取决于绑定顺序。kernel 通过可写参数更新后，
-从只读参数读取能看到刚才的修改。独立输出和 `mmap_mode="r"` 文件输入也已实测。
+早期修复让同地址、shape、dtype 的 Fortran 参数共用转换缓冲区，并选择可写 view 回写。
+H-14 阶段在摘要完整的 CPU 路径直接绑定真实存储；同样保证 kernel 经可写参数更新后，
+从只读参数读取能看到修改，且与参数顺序无关。独立输出和 `mmap_mode="r"` 文件输入也已实测。
 
 `tests/python/test_readonly_numpy_inputs.py` 覆盖 C/F 输入、ArgPack/template 参数编号、
 归约到 field、向量元素的只读 mmap、两种别名顺序，以及失败前的数据保留和同一 kernel
@@ -214,11 +215,13 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
 公共回归 `tests/python/test_readonly_numpy_kernel_boundaries.py` 包含返回求和／独立输出、
 debug 断言读取，以及返回写入失败后原 field／数组保留并用可写实参继续执行。
 旧发行 runtime 的 **4 项全部失败**，日志 `readonly-boundaries-released-native.log`；
-不能将局部 IR 测试当作这些公共调用已经通过。端到端验收仍留在本分支，需匹配原生产物。
-局部构建脚本和前后日志见[验证记录](python_array_validation.md)。
+H-14 阶段取得匹配的 CPU 原生产物后，这 **4 项公共回归全部通过**，默认／full 档均覆盖。
+日志见 `cpu-fortran-regression-final.log` 和 `cpu-fortran-full-tier-final.log`。
+局部构建和端到端执行的前后证据见[验证记录](python_array_validation.md)。
 
 real_func 仍需要沿现有参数来源传播机制汇总效果，不能只去掉 opaque 标记。
-H-14 的真实步长绑定仍是另一处必要修复；本轮没有改变外部存储的所有权或访问 epoch。
+H-14 已沿用 CPU 调用期 raw external-array 绑定实现真实共享；没有改写外部存储的
+所有权或访问 epoch。只读 Fortran 参数含未知效果时，整次调用仍保留旧的共享暂存路径。
 
 ## H-11：已有源码修复的原生发布验收
 
@@ -226,47 +229,61 @@ H-14 的真实步长绑定仍是另一处必要修复；本轮没有改变外部
 512 个单元分为 5 份时只能覆盖 510 个位置，与实际遗漏吻合。本分支固定起点已在
 `taichi/runtime/llvm/runtime_module/runtime.cpp` 使用
 `1 + (element_size - 1) / element_split`，末端同时由 leaf 上界截断。
-本轮没有修改这段代码；单元范围的源码分析不能替代配套原生执行验证。
-建议原生构建／发布维护者把既有 uneven-splits 回归纳入 wheel 验收。
+H-14 阶段用匹配 CPU 原生产物执行 `test_cpu_sparse_struct_for_uneven_splits`，
+**1 项通过**，见 `cpu-uneven-splits-current-native.log`。本轮没有修改这段代码；
+建议发行 wheel 继续纳入这一现有回归。
 
-## H-14：重复绑定修复与重叠视图边界
+## H-14：CPU 连续数组的真实共享与优化语义
 
 [上游公共外部数组说明](https://github.com/taichi-dev/taichi/blob/v1.7.4/docs/lang/articles/basic/external.md)
-将 kernel 数组参数描述为引用传递。现有实现接受 Fortran 连续输入，但逐参数生成独立
-的 C 连续副本；同一输入绑定到两个参数时失去了共享存储语义。
+将 kernel 数组参数描述为引用传递。逐参数生成 Fortran→C 副本会分裂共享存储，
+即使接受参数并完成回写，计算结果也会错误。
 
 ```python
 @ti.kernel
 def update(a: ti.types.ndarray(ti.i32, ndim=2), b: ti.types.ndarray(ti.i32, ndim=2)):
-    a[0, 0] = 5
-    b[0, 0] += 2
+    a[1, 3] = 5
+    b[1, 2] += 2
 
-values = np.zeros((3, 2), dtype=np.int32, order="F")
-update(values, values.view())  # 修复前 values[0, 0] == 2；修复后为 7。
+values = np.zeros((2, 6), dtype=np.int32, order="F")
+update(values, values.reshape((3, 4), order="F"))
+assert values[1, 3] == 7
 ```
 
-本次在一次调用内按地址、完整 shape 和 dtype 共用转换副本，只回写一次。
-不跨调用缓存数据，不合并独立分配；不同的标量／向量注解和 ArgPack 成员也保持共享。
-探针 `probe_external_array_aliases.py` 及 `external-array-aliases-{forge-before,forge-after,upstream}.log`
-记录对照结果。
+初步修复曾按地址、完整 shape 和 dtype 共用暂存，但不能覆盖上面的不同 shape、
+连续列切片或同一存储的 flat／向量／矩阵视图。仅放开 managed storage 的 owner
+限制也不够：既有 affine 描述符只保存外层步长，矩阵分量仍按 C 顺序寻址。
+原始探针 `probe_external_overlap.py`、`probe_external_component_aliases.py` 和
+`probe_fortran_affine_storage.py` 保留了这些判别依据。
 
-不同 shape 的 Fortran reshape 和部分重叠的列切片仍可能丢失修改，Forge 与上游均复现。
-`probe_external_overlap.py`、`external-overlap-{forge,upstream}.log` 保留两个反例。
-这类输入不能直接共用 C 连续副本，因为各自的逻辑下标到物理位置的映射不同。
-进一步检查发现仓库已有 runtime-affine descriptor 和正步长参数绑定，不能简单断言需要
-重写代码生成。发行 shim 的 DLPack 导入也能将 `(3, 4)`、strides `(4, 12)` 的 Fortran
-布局描述为 `kProvenUnique`，但普通 kernel 绑定在
-`qualify_runtime_storage()` 对 external-managed affine owner 的统一限制处返回
-`kExternalOwnerNotAccepted`。`probe_fortran_affine_storage.py` 和
-`fortran-affine-storage-probe.log` 保存这个轻量判别结果；下一步沿现有机制检查所有权、
-步长绑定和调用期释放，而不是继续叠加逐参数副本或直接放开未经验证的资格限制。
-进一步源码核查确认 `Program::resolve_dense_storage_descriptor()` 还有第二层限制，
-明确要求 affine external storage 的访问期同步。现有 raw external-array setter 只填入
-canonical strides；`DenseStorage` setter 能填 affine strides，却必须经过上述 owner／lease
-路径。只解除 Python 或 qualification 检查不足以完成修复。下一步需要让调用期所有权、
-真实步长和别名一起进入现有绑定机制；尚未修改 native 限制，也未将其记作验证成功。
-建议目前在调用前选定一份共享的 C 连续数组，并在 kernel 内通过显式索引表达视图；
-不要分别转换每个别名并期待转换后的副本仍共享。不能把本次修复解释为支持任意重叠视图。
+用户已批准局部布局扩展，并明确限定 CPU。当前实现复用描述符的布局槽：0 canonical、
+1 affine、2 CPU Fortran；不增加字段。CPU 普通 kernel 直接绑定实际 NumPy 指针，
+填入外层 Fortran 步长，矩阵降低保留逻辑分量坐标，LLVM 从完整 shape 推导内部步长。
+调用期所有权与同步仍沿用原有 external-array 路径。GPU 绑定、布局解释、编译默认值不变；
+CPU 缓存 schema 107，GPU 仍为 106。
+
+`full` 档额外暴露了独立的优化错误：数组已更新为 12，返回的 flat view 值却为 10。
+CPU 别名分析原来把不同参数编号当成不共享存储；CFG 因而转发了另一个参数写入前的旧值。
+现在 CPU 对不同数组参数保留可能别名关系，同一参数内仍可精确比较地址。
+目标架构既从 Callable 取得，也从临时块内的 OffloadedStmt 取得，覆盖后端晚期优化。
+GPU 的既有别名判定未改变，没有降低 `full` 的优化设置来绕过问题。
+
+证据：
+
+- `probe_cpu_fortran_storage.py` 的 7 个反例在上游 1.7.4 和成套发行 build 2 均失败。
+- 新公共回归 `test_cpu_fortran_storage.py` 共 11 项，覆盖改变 shape／数据的重复调用、
+  动态分量、整向量／矩阵赋值、零外层 rank、ArgPack、real_func 和既有暂存配置。
+- 匹配 CPU 构建的相关回归 **240 通过、14 跳过**；显式 full 的定向回归 **15 通过**。
+  这两组有重叠，不累加。先前 full 的两项失败日志也保留。
+- 新增 8 项局部原生测试通过；布局绑定、分量 lowering、参数别名以及 detached offload
+  均有对应检查。GPU／ARM 条件仅作元数据和 IR 对照，未声称设备执行。
+- full 档跨进程冷／热磁盘缓存各 7 个用例通过，热运行有实际磁盘命中日志。
+
+两种调用仍保留暂存：显式同时关闭两项矩阵 scalarization，以及存在效果不完整的
+只读 Fortran 参数。后一种整次调用保留 Fortran 共享暂存，保护原有同布局别名；
+不同布局共享仍不保证。任意 strided、负步长、broadcast 视图不在本次范围内。
+详细方案见 [CPU 共享存储记录](python_array_shared_storage_plan.md)，构建与复现命令见
+[验证记录](python_array_validation.md)。
 
 ## H-17：配置失败后保留可工作的会话
 
@@ -346,14 +363,15 @@ Tape 和 FwdMode 中构造失败后的 loss=9、梯度=6。
 
 本轮扩大检查覆盖 field／复合类型、外部数组、函数和装饰器参数、初始化与生命周期。
 H-05、H-07、H-09、H-10、H-12、H-13、H-15、H-16 的局部修复完成并有回归；
-H-08 完成旧测试调整。H-14 修复重复布局绑定，保留不同布局重叠视图的复现和建议。
+H-08 完成旧测试调整。H-14 完成 CPU 连续数组真实共享及 full 档别名修复，保留两种暂存配置边界。
 上述生命周期保护属于必要的失效边界，不应单独计为可恢复运行。
 H-17 已补上配置准备失败的状态保留，H-18 补上字段工厂失败后的继续运行能力。
 显式 reset/destroy 已释放的数据不能凭空恢复，
 不会自动创建零值资源来冒充原数据。
 
-持续目标保持运行，继续处理 H-06 和 H-14 的正常执行语义，并核查现有 affine binding
-能否安全承接外部数组。原生验证的限制仍明确记录，不把它等同于根因已修复或停止理由。
+持续目标保持运行。下一项优先处理 H-06 的 real_func 效果传播，让合法只读输入正常执行；
+AD 需单独验证，不能把未知效果当作只读。匹配的 CPU 原生构建现已可用，
+标准构建中的静态库依赖与 pybind ODR 问题另有具体复现和构建 owner 交接。
 本分支只保留可审阅的本地提交，没有合并主分支或推进 PR。
 
 本次追加证据保存为 `python-api-maintenance-checkpoint-validation.tar.gz`，

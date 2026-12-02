@@ -225,6 +225,12 @@ class Function;
 // 106 - Retain complete memory effects across kernel returns and assertions.
 constexpr std::uint32_t kOfflineCacheSchemaVersion = 106;
 
+// CPU array lowering also understands the Fortran-contiguous layout mode.
+// Keep GPU keys and metadata shards unchanged by this CPU-only contract.
+inline std::uint32_t offline_cache_schema_version(Arch arch) {
+  return kOfflineCacheSchemaVersion + (arch_is_cpu(arch) ? 1 : 0);
+}
+
 // Fast sufficient check for identical serialized configuration inputs. A
 // reordered disabled-pass list may conservatively return false; hashing still
 // canonicalizes it. Resolved target capabilities are compared separately.

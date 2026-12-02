@@ -255,5 +255,82 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
 
 返回读取、带断言读取应正确产生输出且能重复调用；非法写入应保留原 field 和数组，
 再换入可写实参继续执行。发行 runtime 上的失败证明问题仍能复现，不能算修复后验证。
-当前源码的公共端到端验收尚未完成；不添加 xfail 或替换 metadata 来掩盖这个差距。
-real_func／AD 以及不同布局共享存储继续留在本分支维护，目标保持运行。
+该阶段尚未完成公共端到端验收；下一节记录匹配 CPU 构建的实际执行结果。
+没有添加 xfail 或替换 metadata。real_func／AD 的效果传播继续留在本分支维护。
+
+## H-14：匹配源码的 CPU 原生执行
+
+接续 `fa19a42`，用户批准有界的 Fortran 布局扩展，限定只影响 CPU。
+直接绑定 C／Fortran 连续 NumPy 的实际指针，沿用同步调用期所有权。
+布局槽增加 CPU 模式 2，矩阵分量 lowering 和 LLVM 地址形成保留真实物理布局；
+不同 CPU 数组参数不再被误判为一定不共享存储。后者覆盖后端临时块中的 offload，
+否则 full 档仍会返回其他参数写入前的旧值。GPU 路径和默认编译选项不变。
+
+### 构建身份与范围
+
+Cloud 仅有 x64 CPU，Python 3.12.14、GCC 14.2、NumPy 2.5.5。
+使用仓库公开 release `llvm20` 的 LLVM 20.1.7 预编译 SDK，SHA256：
+`b17e5e711a7e8b98ee99419fa79b3c7cc305d9a35ffa62ae2658ea8ecb4395ba`。
+CPU Python native 库从本分支源码构建，runtime bitcode 也来自本分支，使用 clang 19.1.7。
+独立验证 venv 不安装发行版 native/runtime wheel；Python runtime 辅助模块来自
+`packaging/runtime/src`。日志 banner 的 `fa19a42f` 是配置时父提交，实际含本阶段源码改动。
+
+构建仅启用 LLVM／CPU Python target，未重编译 LLVM，未启用 GPU、C API 或 GGUI。
+宿主 C++ 使用 `-O0 -g0` 降低构建成本，这不是 DSL kernel 的编译选项。
+本分支补齐 CPU-only 配置中缺失的 backend 条件编译和三个 !Vulkan 方法定义；
+开启相应 GPU 后端的实现保持原样。
+
+两个共享构建问题通过本地 CMake overlay 完成验证，尚未修改仓库 CMake：
+
+- 单体构建的 `llvm_runtime`／`llvm_codegen` 静态库循环依赖缺少反向边，导致 import
+  出现未解析的 Taichi 符号。overlay 声明实际静态库依赖，没有使用发行二进制或替代符号。
+- `core.h` 取消 `NDEBUG`，pybind 头文件先后顺序使 `arg_v` 在不同翻译单元具有不同布局。
+  宿主 O0 构建在 import 时发生 invalid free；统一 `taichi_python` target 的
+  `PYBIND11_DETAILED_ERROR_MESSAGES` 后解决。保留 backtrace 和构建 owner 交接，
+  不宣称标准单体构建已完全修好。
+
+环境记录、overlay、配置命令、局部原生构建脚本和诊断日志包含在
+`/workspace/artifacts/python-api-cpu-shared-storage-validation.tar.gz`。
+
+### 必要证据
+
+| 检查 | 结果 | 日志（`/workspace/scratch/`） |
+| --- | --- | --- |
+| 7 个新共享视图反例，上游 1.7.4／发行 build 2 | 两者均 7 失败 | `cpu-fortran-{upstream,release}-before.log` |
+| 初始布局修复后，full 档 | 2 失败、13 通过；内存正确但返回旧值 | `cpu-fortran-full-tier.log` |
+| 修正 CPU 别名分析和 detached offload 后，full 档 | 15 通过 | `cpu-fortran-full-tier-final.log` |
+| 数组共享、只读、NumPy IO、ndarray、ArgPack、参数快照、init 保留 | 240 通过、14 跳过 | `cpu-fortran-regression-final.log` |
+| full 档独立进程冷／热缓存 | 各 7 个用例通过；热运行 11 次磁盘命中 | `cpu-fortran-cache-{cold,warm}-final.log` |
+| 局部原生布局绑定、矩阵分量、CPU 参数别名 | 5 + 1 + 2 通过 | `fortran-binding-tests.log`、`cpu-component-index-tests.log`、`cpu-array-alias-tests.log` |
+| H-11 已有 CPU sparse uneven-splits 回归 | 1 通过 | `cpu-uneven-splits-current-native.log` |
+
+各组有重叠，不累加。14 个跳过保留现有依赖／能力条件，没有新加 skip 或 xfail。
+240 项包含此前因发行 shim 不配套而无法验证的 native zero/64-bit fill，以及 H-06
+返回值／debug 断言的 4 项公共回归。H-11 使用固定起点已有修复，未另改 runtime。
+GPU／ARM 分支只有元数据及 IR 单元对照，没有设备执行或性能测量。
+
+在已有匹配 CPU 构建的 checkout 中：
+
+```bash
+PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
+  python -m pytest tests/python/test_cpu_fortran_storage.py \
+  tests/python/test_readonly_numpy_inputs.py \
+  tests/python/test_readonly_numpy_kernel_boundaries.py \
+  tests/python/test_external_array_aliases.py tests/python/test_numpy.py \
+  tests/python/test_numpy_io.py tests/python/test_ndarray.py \
+  tests/python/test_argpack.py tests/python/test_ndarray_argument_snapshot.py \
+  tests/python/test_init_state_preservation.py -q --tb=short
+
+PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_COMPILE_TIER=full \
+  python -m pytest tests/python/test_cpu_fortran_storage.py \
+  tests/python/test_readonly_numpy_kernel_boundaries.py -q --tb=short
+```
+
+此 Cloud 的环境封装为 `/workspace/scratch/run-cpu-validation.sh`；缓存探针为
+`probe_cpu_fortran_cache_final.py`，独立运行两次并检查实际 disk-cache 日志。
+新增公共测试中的整向量／矩阵别名用例显式指定 full，防止默认 fast 掩盖优化错误。
+布局绑定、分量、别名原生用例也由既有 CMake glob 纳入 `taichi_cpp_tests`。
+
+仍保留暂存的两种路径是同时关闭两项 scalarization，以及调用含有未知效果的只读
+Fortran 参数；这些路径尚不保证不同布局共享。real_func／AD 效果传播继续维护，
+native Program 初始化失败回滚与任意手工 SNode 建树事务不在已验证范围内。

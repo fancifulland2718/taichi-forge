@@ -778,7 +778,8 @@ void compile_to_offloads(IRNode *ir,
 
   if (config.force_scalarize_matrix) {
     TI_COMPILE_PROFILER("cpp.ir.scalarize.force_matrix");
-    irpass::scalarize(ir, false /*half2_optimization_enabled*/);
+    irpass::scalarize(ir, false /*half2_optimization_enabled*/, false,
+                     arch_is_cpu(config.arch));
 
     irpass::die(ir);
     print("Scalarized");
@@ -1182,7 +1183,8 @@ void offload_to_executable(IRNode *ir,
        !get_custom_cuda_library_path().empty());
   if (config.real_matrix_scalarize) {
     TI_COMPILE_PROFILER("cpp.ir.exec.scalarize.real_matrix");
-    if (irpass::scalarize(ir, half2_optimization_enabled, config.fast_math)) {
+    if (irpass::scalarize(ir, half2_optimization_enabled, config.fast_math,
+                         arch_is_cpu(config.arch))) {
       irpass::die(ir);
       print("DIE");
 
@@ -1324,7 +1326,8 @@ void compile_function(IRNode *ir,
   }
 
   if (config.force_scalarize_matrix) {
-    irpass::scalarize(ir, false /*half2_optimization_enabled*/);
+    irpass::scalarize(ir, false /*half2_optimization_enabled*/, false,
+                     arch_is_cpu(config.arch));
   }
 
   if (target_stage >= Function::IRStage::OptimizedIR &&
@@ -1349,7 +1352,7 @@ void compile_function(IRNode *ir,
 
     if (config.real_matrix_scalarize) {
       if (irpass::scalarize(ir, false /*half2_optimization_enabled*/,
-                            config.fast_math)) {
+                            config.fast_math, arch_is_cpu(config.arch))) {
         // Remove redundant MatrixInitStmt inserted during scalarization
         irpass::die(ir);
         print("Scalarized");

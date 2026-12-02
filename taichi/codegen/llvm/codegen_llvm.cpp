@@ -2366,11 +2366,42 @@ void TaskCodeGenLLVM::visit(ExternalPtrStmt *stmt) {
       auto *index = builder->CreateSExt(llvm_val[stmt->indices[axis]], i64);
       offset = builder->CreateAdd(offset, builder->CreateMul(index, stride));
     }
+    llvm::Value *fortran_mode = nullptr;
+    std::vector<llvm::Value *> fortran_strides;
+    if (arch_is_cpu(current_arch()) && num_element_indices > 0) {
+      auto *mode = load_descriptor(
+          {TypeFactory::SHAPE_POS_IN_NDARRAY,
+           TypeFactory::affine_mode_pos_in_ndarray(stmt->ndim)},
+          tlctx->get_data_type(PrimitiveType::i32));
+      fortran_mode = builder->CreateICmpEQ(
+          mode, tlctx->get_constant(TypeFactory::NDARRAY_LAYOUT_FORTRAN_CPU));
+      // Fortran components follow all outer array axes in physical storage.
+      // Their strides are determined by the outer shape and element shape;
+      // no extra descriptor fields or producer allocation are required.
+      llvm::Value *stride = tlctx->get_constant(
+          get_data_type<int64>(), data_type_size(arg_type));
+      for (int axis = 0; axis < num_array_args; ++axis) {
+        auto *extent = load_descriptor(
+            {TypeFactory::SHAPE_POS_IN_NDARRAY, axis},
+            tlctx->get_data_type(PrimitiveType::i32));
+        stride = builder->CreateMul(stride, builder->CreateSExt(extent, i64));
+      }
+      for (int axis = 0; axis < num_element_indices; ++axis) {
+        fortran_strides.push_back(stride);
+        stride = builder->CreateMul(
+            stride, tlctx->get_constant(get_data_type<int64>(),
+                                       stmt->element_shape[axis]));
+      }
+    }
     int64 inner_stride = data_type_size(arg_type);
     for (int axis = num_element_indices - 1; axis >= 0; --axis) {
       auto *index = builder->CreateSExt(
           llvm_val[stmt->indices[num_array_args + axis]], i64);
-      auto *stride = tlctx->get_constant(get_data_type<int64>(), inner_stride);
+      llvm::Value *stride =
+          tlctx->get_constant(get_data_type<int64>(), inner_stride);
+      if (fortran_mode != nullptr) {
+        stride = builder->CreateSelect(fortran_mode, fortran_strides[axis], stride);
+      }
       offset = builder->CreateAdd(offset, builder->CreateMul(index, stride));
       inner_stride *= stmt->element_shape[axis];
     }
