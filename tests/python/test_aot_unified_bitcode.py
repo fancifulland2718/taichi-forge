@@ -853,6 +853,22 @@ def test_frozen_independent_kernel_insertions_follow_names(tmp_path, monkeypatch
     assert (changed / "host" / path.name).read_bytes() == (reference / "host" / path.name).read_bytes()
 
 
+def test_independent_kernel_ignores_unrelated_storage_accessors():
+    from types import SimpleNamespace
+    from taichi_forge_build._kernel_update import _independent
+
+    name, symbol = "mod.offset", "definition_offset"
+    view = SimpleNamespace(manifest={"entries": {symbol: {"definition": name, "definitions": [name], "captures": []}},
+                                     "entry_families": {}}, index={"members": {}})
+    deps = {"imports": {symbol: []}, "users": {}, "missing": {}}
+    accessors = {"storage_key": {"native": "{}", "digest": "unused-in-entry-link"}}
+    assert _independent(view, deps, (), accessors) == {}
+    assert _independent(view, deps, [name], accessors) == {name: symbol}
+    deps["imports"].clear()
+    with pytest.raises(ValueError, match="independently captured"):
+        _independent(view, deps, [name], accessors)
+
+
 def test_frozen_host_switches_published_kernel_calls(tmp_path, monkeypatch):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import Runtime, load_package

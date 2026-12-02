@@ -62,7 +62,12 @@ def _independent(view, deps, kernels, objects):
     from taichi_forge.lang._build_cache import value_digest
 
     wanted = set(kernels)
+    if not wanted:
+        return {}
     for key, record in objects.items():
+        if "native" in record:
+            # Storage accessor records have no public entry or call bindings.
+            continue
         native, entry, _ = record["payload"]
         symbol = entry["symbol"]
         if (entry["definition"] in wanted and symbol not in deps["imports"]
