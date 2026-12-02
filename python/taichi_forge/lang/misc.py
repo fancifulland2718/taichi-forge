@@ -567,6 +567,12 @@ def init(
         _logging.info(f"Following TI_ARCH setting up for arch={env_arch}")
         arch = _ti_core.arch_from_name(env_arch)
     cfg.arch = adaptive_arch_select(arch, enable_fallback)
+    if not _test_mode:
+        # This setter performs native bool conversion. Apply it only after
+        # configuration preparation, but before retiring the live Program so
+        # an invalid value cannot destroy its resources. reset() does not
+        # change this process-wide flag.
+        _ti_core.set_core_trigger_gdb_when_crash(spec_cfg.gdb_trigger)
     startup_profile_mark("ti_init.configuration_ready")
 
     startup_profile_mark("ti_init.reset.begin")
@@ -577,7 +583,6 @@ def init(
 
     # dispatch configurations that are not in ti.cfg:
     if not _test_mode:
-        _ti_core.set_core_trigger_gdb_when_crash(spec_cfg.gdb_trigger)
         impl.get_runtime().short_circuit_operators = spec_cfg.short_circuit_operators
         impl.get_runtime().print_full_traceback = spec_cfg.print_full_traceback
         impl.get_runtime().unrolling_limit = spec_cfg.unrolling_limit

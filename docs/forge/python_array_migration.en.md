@@ -148,8 +148,8 @@ choices. Existing CPU tests cover initialization options, environment settings a
 explicit overrides.
 
 Reinitialization prepares Python configuration before replacing the runtime.
-Configuration parsing, dtype, logging or backend-selection failures leave existing
-fields, ndarrays and compiled calls usable. Successful reinitialization still resets
+Configuration parsing, dtype, logging, debugger-flag conversion or backend-selection
+failures leave existing fields, ndarrays and compiled calls usable. Successful reinitialization still resets
 the session; native Program/device creation failures are not covered by this guarantee.
 
 Field factories now prepare the full layout and built-in member types before

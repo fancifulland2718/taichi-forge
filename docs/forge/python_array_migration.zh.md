@@ -111,7 +111,7 @@ Forge 使用 `import taichi_forge as ti` 和独立版本号。StructNdarray、st
 这不扩展各设备的实际 dtype 支持。
 
 再次 `ti.init()` 的 Python 配置准备现已放到替换 runtime 之前。如果配置名、dtype、
-环境变量解析、日志级别或后端选择失败，捕获该异常后原来的 field、ndarray、kernel、
+环境变量解析、日志级别、调试器开关转换或后端选择失败，捕获该异常后原来的 field、ndarray、kernel、
 Tape 和 Graph 仍可继续使用；无需为一个配置错误重建整段计算状态。
 只有准备成功才执行原有 reset／初始化过程。原生 Program 或驱动创建失败的回滚尚未覆盖，
 显式 reset/destroy 的旧对象失效合同也没有变化。

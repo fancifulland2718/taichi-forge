@@ -7,7 +7,7 @@ from tests import test_utils
 
 @pytest.mark.parametrize(
     "failure",
-    ["unknown", "dtype", "environment", "native_option", "special_option", "logging", "backend"],
+    ["unknown", "dtype", "environment", "native_option", "special_option", "logging", "debugger", "backend"],
 )
 @test_utils.test(arch=ti.cpu, default_fp=ti.f64, default_ip=ti.i64, offline_cache=False)
 def test_rejected_init_preserves_working_session(monkeypatch, failure):
@@ -38,6 +38,8 @@ def test_rejected_init_preserves_working_session(monkeypatch, failure):
         options["kernel_specialization_limit"] = 0
     elif failure == "logging":
         options["log_level"] = "not_a_level"
+    elif failure == "debugger":
+        options["gdb_trigger"] = "not_a_boolean"
     else:
         # Empty backend list tests strict selection without probing a GPU.
         options.update(arch=[], enable_fallback=False)

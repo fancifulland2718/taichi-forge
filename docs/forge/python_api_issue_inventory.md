@@ -280,7 +280,7 @@ canonical strides；`DenseStorage` setter 能填 affine strides，却必须经�
 
 `tests/python/test_init_state_preservation.py` 验证：
 
-- 七类配置失败前后的 runtime、generation、dtype 和选项来源保持一致；已有 field 和
+- 八类配置失败前后的 runtime、generation、dtype 和选项来源保持一致；已有 field 和
   ndarray 的非零数据保留，同一 kernel 继续更新它们，新建 field 仍可用。
 - 错误发生在 Tape 内部时，后续计算仍得到 loss=9、梯度=6；已编译 Graph 随后继续运行。
 - 成功 reinit 仍替换 runtime，保留从 `ti.cfg` 传入的新参数值；不会静默复活旧 field。
@@ -290,6 +290,15 @@ canonical strides；`DenseStorage` setter 能填 affine strides，却必须经�
 Graph 配置和 AOT 选项验证 **23 通过、7 跳过**，日志 `init-state-integration-after.log`。
 两组有重叠，不累加。此处保证配置准备失败不破坏会话，尚未声称能够回滚新 Program／
 驱动创建失败或 hybrid session 进入失败。
+
+后续复查补上 `gdb_trigger`：这个特殊选项的 native bool 转换原先仍在 reset 之后，
+`ti.init(gdb_trigger="not_a_boolean")` 会销毁旧会话再抛 TypeError。
+现在在所有配置准备完成后、reset 前执行原 setter；沿用同一原生类型转换，不新增
+Python 接受／拒绝规则。reset 不修改该进程级标志，成功初始化的行为不变。
+新增用例修复前失败于 runtime 已被替换；修复后实际保留非零 field／ndarray 数据、
+继续调用旧 kernel 并新建 field。包含 Tape/Graph、配置、dtype 和选项来源的相关检查
+**63 项通过**，日志为 `init-debugger-recovery-before.log`、
+`init-debugger-recovery-after-v2.log`。
 
 ## H-18：字段声明失败后继续运行
 
