@@ -934,6 +934,7 @@ void compile_to_offloads(IRNode *ir,
   }
 
   if (graph_metadata != nullptr) {
+    TI_COMPILE_PROFILER("cpp.analysis.graph_kernel_metadata");
     *graph_metadata = analyze_graph_kernel_metadata(ir, kernel);
   }
   if (stop_before_offload) {

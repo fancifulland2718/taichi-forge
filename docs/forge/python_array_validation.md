@@ -392,6 +392,7 @@ PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_COMPILE_TIER=full
 本阶段没有支持递归效果不动点、ti.ref 来源追踪、AD 或未知内部调用的完整只读证明。
 这些路径仍可能使用旧的 Fortran 暂存／回写。对已证实的 CPU 普通调用，本轮完成的是
 合法读取、真实共享与失败后的继续执行，不是只增加一个拒绝入口。
+上述为 `a9ef477` 阶段的边界；后续标量引用与反向 AD 的结果见本文最后一节。
 
 ## H-19/H-20：Forge 构建修复
 
@@ -442,3 +443,83 @@ PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
 
 配置脚本、前后证据、补丁和 SHA-256 manifest 另存于
 `/workspace/artifacts/python-api-forge-build-repair-validation.tar.gz`。
+
+## CPU 标量引用与反向 AD：上游遗留问题
+
+接续 `05152b5`，修复 H-06 的两类正常用法，并补齐 H-21：
+
+- 非递归 `real_func` 的 `ti.ref` 从形式参数沿 `ReferenceStmt` 追溯实际资源，
+  保留结构体／向量参数展开、调用点参数重排和嵌套引用；局部变量不会被误算成外部数组。
+  合法只读输入与可写别名继续共享真实 CPU 存储；已知写入在启动前报告错误并保留已有状态。
+- CPU 的反向 AD 在求导后收集 primal／gradient 的独立读写，局部 AD 栈不会造成假外部写入。
+  保留 AD 的同步和融合边界，未知副作用仍为 opaque。没有新增执行时复制或改变 kernel 默认选项。
+- dense field 元素作为 CPU real_func 的引用实参时，补齐其地址 lowering，避免未降低的
+  `GlobalPtrStmt` 进入 LLVM codegen。仅覆盖已常驻的 dense 存储，不扩展稀疏激活规则。
+
+官方 1.7.4 的只读数组／AD 证据沿用此前对照。新增 dense 引用探针在官方 wheel 中报
+`Global Ptrs should have been lowered` 后进程退出 -6；修复前 Forge 抛 RuntimeError，修复后
+局部变量返回 5、field 从 4 更新到 9。新增的前向 AD 外部数组探针在两者中均报类型断言；
+上游在打印异常结果后还退出 -11，不能将其记为正常完成。该前向路径尚未修复。
+
+### 必要验证
+
+仍使用匹配源码的 x64 CPU native 构建、LLVM 20.1.7 和宿主 O0；未使用发行 runtime，未执行 GPU。
+增量构建发现本环境 Ninja 的记录反复触发 119 个目标重建，停止重复构建后，直接复用实际
+`compile_commands.json` 和 CMake 生成的链接命令重编译修改的分析／lowering 文件。
+完整首次构建、局部命令和库的 SHA-256 均保留；没有用外部实现替换符号。
+版本 banner 仍显示原配置时的 `a9ef477`，实际原生身份以本阶段源码、命令和 SHA-256 为准。
+CPU 缓存 schema 从 108 升为 109，GPU 保持 106。
+
+| 检查 | 结果 | 日志（`/workspace/scratch/`） |
+| --- | --- | --- |
+| 最终 7 项新回归，修复前匹配原生库 | 6 失败、1 通过 | `reference-ad-before-final-tests.log` |
+| 同一组新回归，当前原生库 | 7 通过 | `reference-ad-after-final.log` |
+| full 档同组回归 | 7 通过 | `reference-ad-full.log` |
+| 相邻数组、Graph、函数和 ndarray AD | 128 通过、46 跳过；1 项因缺少独立 AOT C runtime 失败 | `reference-ad-related.log` |
+| 局部 C++ 效果测试 | 9 通过；包括 primal／gradient 分离、局部 AD 栈及未知副作用 | `reference-ad-native-tests-final.log` |
+| 独立进程 full 档冷／热缓存 | 各 7 通过；热运行 23 次磁盘加载（含 field accessor） | `reference-ad-cache-{cold,warm}.log` |
+
+128 项中包含新回归，以上组不累加。未添加 skip／xfail 掩盖独立 AOT runtime 缺失。
+测试中将 `np.ascontiguousarray` 替换为立即报错的探针，确认引用共享和反向 AD 的正常调用
+不依赖偷偷复制输入；真实结果、重复调用以及失败后改用可写实参的恢复同时得到验证。
+
+```bash
+PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
+  python -m pytest -q tests/python/test_readonly_numpy_reference_ad.py
+TI_COMPILE_TIER=full PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu \
+  python -m pytest -q tests/python/test_readonly_numpy_reference_ad.py
+```
+
+### 编译与调用成本
+
+保留修复前 native 库（SHA-256 `278736466e81ddc5efbac10a04448a5e43fc2207988c1f882d23d5b966ed08ab`），
+用同一探针交替启动前后版本，单 CPU 工作线程、64×64 f32 数组、关闭磁盘缓存。
+每个进程预热后做 7 批、每批 250 次调用。最终原生库在无并发构建／测试时完成 5 对进程；
+下表取各进程批次中位数的中位数。此前采样也保留，但不与最终数据混合。
+
+| 用法 | 首次调用 ms：前 → 后 | 热调用 µs：前 → 后 |
+| --- | --- | --- |
+| 普通读取（对照） | 12.06 → 11.93 | 263.49 → 256.21 |
+| 嵌套标量引用 | 16.58 → 14.54 | 241.37 → 244.58 |
+| AD primal | 61.74 → 84.11 | 286.84 → 285.58 |
+| AD reverse | 74.19 → 63.66 | 305.89 → 296.33 |
+| 引用读取只读 C 数组 | 10.80 → 10.75 | 236.70 → 242.84 |
+| reverse 读取只读 C 数组 | 37.94 → 60.10 | 291.89 → 292.71 |
+
+这些数据没有显示稳定的热调用退化，也不足以宣称加速。首次调用包含编译与首次执行，
+不是纯编译计时；primal 首调的前后范围为 58.67–104.35 ms 和 58.53–147.93 ms。
+另做 5 对无热循环的进程 CPU 时间对照，reverse 首调 CPU 中位数为 67.36→85.87 ms，
+只读 C 的 reverse 变体为 62.59→35.00 ms，仍没有一致方向。不能据此认定总编译成本不变，
+整体冷编译增量仍需在更稳定的发行优化构建中复验。宿主 O0 的结果不代表发行编译器或 GPU 性能。
+
+另用可选 compile profile 测量效果分析本身：普通读取 18 µs、嵌套引用 39 µs、
+简单 reverse 45 µs，16 层静态展开的 tanh reverse 为 226 µs；所测 6 个 kernel 中，
+分析总耗时占首调耗时约 0.05%–0.32%。这包括既有分析，并非所有时间都是本次增量。
+每个非递归函数仍在一次 kernel 分析中只扫描一次；6 个热调用窗口均没有再次执行分析。
+`cpp.analysis.graph_kernel_metadata` 仅在启用 compile profile 时记录，不在 Python 热路径增加遍历。
+
+递归需要处理调用环上的效果不动点，未采用反复扫描 IR 的临时方案；前向 AD 应先区分
+只读外部系数与需要传播 dual 的外部中间结果，不能把所有外部导数默认为零来绕过断言。
+两者保留为后续独立工作。
+复现、前后原生身份、构建命令、原始性能数据和补丁保存于
+`/workspace/artifacts/python-api-reference-ad-validation.tar.gz`。

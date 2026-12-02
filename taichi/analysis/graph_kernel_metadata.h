@@ -108,10 +108,12 @@ struct GraphKernelMetadata {
 // part of AOT CGraph v1.
 GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
                                                   const Kernel *kernel);
-// IR-only entry point: effect analysis needs the callable boundary facts,
-// not a live Program or backend. The kernel overload supplies these facts.
+// IR-only entry point: the kernel overload supplies callable boundary facts
+// and opts CPU kernels into post-autodiff memory analysis. Other backends keep
+// the existing opaque AD boundary.
 GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
                                                   AutodiffMode autodiff_mode,
-                                                  bool has_returns);
+                                                  bool has_returns,
+                                                  bool analyze_cpu_autodiff = false);
 
 }  // namespace taichi::lang

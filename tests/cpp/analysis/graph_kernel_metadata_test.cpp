@@ -144,5 +144,44 @@ TEST(GraphKernelMetadata, AutodiffBoundaryRemainsConservative) {
   }
 }
 
+TEST(GraphKernelMetadata, CpuAutodiffSeparatesPrimalAndGradientEffects) {
+  Block root;
+  root.push_back<GlobalLoadStmt>(array_element(root, 0));
+  auto *gradient = array_element(root, 0)->cast<ExternalPtrStmt>();
+  gradient->is_grad = true;
+  auto *one = root.push_back<ConstStmt>(TypedConstant(1));
+  root.push_back<GlobalStoreStmt>(gradient, one);
+  auto *stack = root.push_back<AdStackAllocaStmt>(PrimitiveType::i32, 8);
+  root.push_back<AdStackPushStmt>(stack, one);
+  root.push_back<AdStackAccAdjointStmt>(stack, one);
+  auto *top = root.push_back<AdStackLoadTopStmt>(stack, true);
+  root.push_back<GlobalLoadStmt>(top);
+  root.push_back<AdStackPopStmt>(stack);
+  for (auto mode : {AutodiffMode::kForward, AutodiffMode::kReverse}) {
+    const auto metadata = analyze_graph_kernel_metadata(&root, mode, false, true);
+    EXPECT_FALSE(metadata.opaque);
+    EXPECT_TRUE(metadata.synchronization);
+    EXPECT_FALSE(metadata.elementwise);
+    EXPECT_EQ(metadata.blocker, "callable_boundary");
+    ASSERT_EQ(metadata.effects.size(), 2);
+    for (const auto &effect : metadata.effects) {
+      EXPECT_EQ(effect.resource_kind, "argument");
+      EXPECT_EQ(effect.arg_id, std::vector<int>{0});
+      EXPECT_EQ(effect.access, effect.is_grad ? "write" : "read");
+    }
+  }
+}
+
+TEST(GraphKernelMetadata, CpuAutodiffDoesNotHideUnknownSideEffects) {
+  Block root;
+  root.push_back<GlobalLoadStmt>(array_element(root, 0));
+  root.push_back<RandStmt>(PrimitiveType::f32);
+  const auto metadata =
+      analyze_graph_kernel_metadata(&root, AutodiffMode::kReverse, false, true);
+  EXPECT_TRUE(metadata.opaque);
+  EXPECT_TRUE(metadata.synchronization);
+  EXPECT_FALSE(metadata.elementwise);
+}
+
 }  // namespace
 }  // namespace taichi::lang

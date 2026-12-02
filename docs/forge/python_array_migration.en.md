@@ -86,8 +86,16 @@ also support valid read-only inputs,
 including nested calls, record arguments, matrix returns, ArgPacks, mmap and writes
 to captured dense fields. Each call site maps its inputs and outputs separately.
 Known write failures preserve existing fields and arrays; writable arguments can
-then use the same kernel. Recursive calls, `ti.ref`, AD and unknown effects still
-have gaps, tracked under H-06.
+then use the same kernel. Nonrecursive CPU scalar `ti.ref` arguments now retain
+their actual array, dense-field or local origin, including shared C/F contiguous
+views with different shapes. Dense-field elements can be passed directly by reference.
+CPU reverse-mode `.grad()` analyzes the differentiated memory accesses, including
+local AD stacks, so valid read-only NumPy inputs no longer fail during copyback.
+These paths add no input copies and do not change the default compilation tier.
+The CPU cache revision changes, so old kernel entries rebuild on first use;
+the GPU cache revision is unchanged.
+Recursive calls, forward-mode external arrays and unknown effects still have gaps,
+tracked under H-06.
 
 Invalid `ti.init(default_fp=..., default_ip=...)` choices now raise `ValueError`
 listing the allowed types, including under `python -O`. The accepted sets remain

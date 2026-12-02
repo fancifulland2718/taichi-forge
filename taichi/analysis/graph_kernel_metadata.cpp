@@ -282,14 +282,22 @@ struct FunctionEffects {
 };
 using FunctionEffectsMap = std::unordered_map<Function *, FunctionEffects>;
 
+bool scalar_reference_parameter(const CallableBase::Parameter &parameter) {
+  // insert_pointer_param retains the pointee dtype in Parameter; finalize_params
+  // creates the pointer type in the physical argument structure.
+  return parameter.is_array && parameter.total_dim == 0 &&
+         parameter.get_dtype()->is<PrimitiveType>();
+}
+
 class MetadataVisitor final : public BasicStmtVisitor {
  public:
   MetadataVisitor(RangeForStmt *loop,
                   const GraphKernelIterationDomain &domain,
                   FunctionEffectsMap &functions,
-                  bool lowered_cpu_function = false)
+                  Function *cpu_function = nullptr,
+                  bool cpu_autodiff = false)
       : loop_(loop), domain_(domain), functions_(functions),
-        lowered_cpu_function_(lowered_cpu_function) {
+        cpu_function_(cpu_function), cpu_autodiff_(cpu_autodiff) {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
   }
@@ -309,10 +317,18 @@ class MetadataVisitor final : public BasicStmtVisitor {
       return;
     }
     if (auto *lookup = stmt->cast<SNodeLookupStmt>();
-        lowered_cpu_function_ && lookup && lookup->snode &&
+        cpu_function_ && lookup && lookup->snode &&
         lookup->snode->is_path_all_dense) {
       // Dense nodes are permanently resident, also after a callee's access
       // lowering. Sparse activation keeps the ordinary side-effect barrier.
+      return;
+    }
+    if (cpu_autodiff_ &&
+        (stmt->is<AdStackPushStmt>() || stmt->is<AdStackPopStmt>() ||
+         stmt->is<AdStackAccAdjointStmt>())) {
+      // These instructions mutate invocation-local AD stacks. Their IR
+      // side-effect flag prevents motion across control flow, not host-array
+      // access. The AD callable boundary still prevents Graph reordering.
       return;
     }
     if (stmt->has_global_side_effect()) {
@@ -366,7 +382,7 @@ class MetadataVisitor final : public BasicStmtVisitor {
     note_side_effect("call");
     if (functions_.try_emplace(function).second) {
       GraphKernelIterationDomain domain;
-      MetadataVisitor callee(nullptr, domain, functions_, true);
+      MetadataVisitor callee(nullptr, domain, functions_, function);
       function->ir->accept(&callee);
       functions_.at(function) = {callee.effects_complete(), callee.effects(),
                                 callee.side_effects()};
@@ -389,7 +405,13 @@ class MetadataVisitor final : public BasicStmtVisitor {
       return;
     }
     std::map<std::vector<int>, std::vector<int>> origins;
+    std::map<std::vector<int>, Stmt *> references;
     for (const auto &[id, parameter] : function->nested_parameters) {
+      if (scalar_reference_parameter(parameter)) {
+        const auto leaf = leaves.find(id);
+        if (leaf != leaves.end())
+          references.emplace(id, leaf->second);
+      }
       if (parameter.ptype != ParameterType::kNdarray)
         continue;
       const auto leaf = [&](const std::vector<int> &suffix) -> Stmt * {
@@ -409,6 +431,15 @@ class MetadataVisitor final : public BasicStmtVisitor {
     for (const auto &effect : summary.effects) {
       auto argument = effect.arg_id;
       if (effect.resource_kind == "argument") {
+        const auto reference = references.find(argument);
+        if (reference != references.end()) {
+          // A scalar reference can point into an array, a field, a caller's
+          // reference parameter, or a local. Use the actual pointer's origin;
+          // neither the flattened ABI slot nor its logical parameter number
+          // identifies the caller's resource.
+          record(reference->second, effect.access, true);
+          continue;
+        }
         const auto origin = origins.find(argument);
         if (origin == origins.end()) {
           block("unknown_function_arguments", "opaque_access");
@@ -751,9 +782,37 @@ class MetadataVisitor final : public BasicStmtVisitor {
     return true;
   }
 
-  void record(Stmt *pointer, const std::string &access) {
+  void record(Stmt *pointer, const std::string &access,
+              bool from_reference = false) {
+    if (from_reference) {
+      while (auto *reference = pointer ? pointer->cast<ReferenceStmt>() : nullptr)
+        pointer = reference->var;
+    }
+    if ((cpu_function_ || cpu_autodiff_ || from_reference) &&
+        is_thread_private_pointer(pointer))
+      return;
     const bool component_pointer = pointer && pointer->is<MatrixPtrStmt>();
     pointer = pointer_origin(pointer);
+    if (cpu_autodiff_) {
+      auto *top = pointer ? pointer->cast<AdStackLoadTopStmt>() : nullptr;
+      if (top && top->return_ptr)
+        return;
+    }
+    if (cpu_function_) {
+      auto *argument = pointer ? pointer->cast<ArgLoadStmt>() : nullptr;
+      if (argument) {
+        const auto parameter =
+            cpu_function_->nested_parameters.find(argument->arg_id);
+        if (parameter != cpu_function_->nested_parameters.end() &&
+            scalar_reference_parameter(parameter->second) &&
+            argument->ret_type->is<PointerType>() &&
+            argument->ret_type.ptr_removed() == parameter->second.get_dtype()) {
+          add_effect({"argument", argument->arg_id, -1, -1, false}, access, false);
+          block_fusion("callable_boundary");
+          return;
+        }
+      }
+    }
     if (auto *external =
             pointer ? pointer->cast<ExternalPtrStmt>() : nullptr) {
       auto *base = external->base_ptr->cast<ArgLoadStmt>();
@@ -779,7 +838,7 @@ class MetadataVisitor final : public BasicStmtVisitor {
       return;
     }
     auto *global = pointer ? pointer->cast<GlobalPtrStmt>() : nullptr;
-    auto *child = lowered_cpu_function_ && pointer
+    auto *child = cpu_function_ && pointer
                       ? pointer->cast<GetChStmt>() : nullptr;
     if (global || child) {
       auto *storage = global ? global->snode : child->output_snode;
@@ -849,7 +908,8 @@ class MetadataVisitor final : public BasicStmtVisitor {
   RangeForStmt *loop_{nullptr};
   const GraphKernelIterationDomain &domain_;
   FunctionEffectsMap &functions_;
-  bool lowered_cpu_function_{false};
+  Function *cpu_function_{nullptr};
+  bool cpu_autodiff_{false};
   std::map<ResourceKey, EffectSummary> effects_;
   std::set<std::vector<int>> acceleration_structure_reads_;
   std::vector<std::int64_t> logical_origin_;
@@ -865,12 +925,14 @@ GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
   return analyze_graph_kernel_metadata(
       kernel == nullptr ? nullptr : root,
       kernel == nullptr ? AutodiffMode::kNone : kernel->autodiff_mode,
-      kernel != nullptr && !kernel->rets.empty());
+      kernel != nullptr && !kernel->rets.empty(),
+      kernel != nullptr && arch_is_cpu(kernel->arch));
 }
 
 GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
                                                   AutodiffMode autodiff_mode,
-                                                  bool has_returns) {
+                                                  bool has_returns,
+                                                  bool analyze_cpu_autodiff) {
   GraphKernelMetadata result;
   result.available = true;
   result.blocker.clear();
@@ -878,7 +940,8 @@ GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
     result.blocker = "invalid_ir";
     return result;
   }
-  if (autodiff_mode != AutodiffMode::kNone) {
+  const bool autodiff = autodiff_mode != AutodiffMode::kNone;
+  if (autodiff && !analyze_cpu_autodiff) {
     result.blocker = "callable_boundary";
     return result;
   }
@@ -920,16 +983,19 @@ GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
     }
   }
 
-  if (has_returns) {
+  if (has_returns || autodiff) {
     result.blocker = "callable_boundary";
   }
 
   FunctionEffectsMap functions;
-  MetadataVisitor visitor(loop, result.iteration_domain, functions);
+  MetadataVisitor visitor(loop, result.iteration_domain, functions, nullptr,
+                          autodiff);
   root->accept(&visitor);
   visitor.finalize(&result.iteration_domain);
   result.effects = visitor.effects();
   result.side_effects = visitor.side_effects();
+  if (autodiff)
+    result.side_effects.push_back("autodiff");
   result.synchronization = !result.side_effects.empty();
   if (!visitor.effects_complete()) {
     if (result.blocker.empty())

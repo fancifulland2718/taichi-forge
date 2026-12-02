@@ -228,8 +228,10 @@ constexpr std::uint32_t kOfflineCacheSchemaVersion = 106;
 // CPU array lowering also understands the Fortran-contiguous layout mode.
 // Keep GPU keys and metadata shards unchanged by this CPU-only contract.
 // CPU revision 2 also preserves resource effects across real-function calls.
+// CPU revision 3 tracks scalar-reference origins and post-autodiff effects,
+// and lowers dense-field addresses passed by reference.
 inline std::uint32_t offline_cache_schema_version(Arch arch) {
-  return kOfflineCacheSchemaVersion + (arch_is_cpu(arch) ? 2 : 0);
+  return kOfflineCacheSchemaVersion + (arch_is_cpu(arch) ? 3 : 0);
 }
 
 // Fast sufficient check for identical serialized configuration inputs. A
