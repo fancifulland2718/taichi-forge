@@ -305,6 +305,14 @@ class FrozenBuildCache:
                             else:
                                 host[name] = (previous_digests[name], rows[name], {"kernel_order": groups}, None)
                             continue
+                if syntax and (after[1] if after else {}) == before[1]:
+                    from ._host_arguments import projected_kernel_calls
+
+                    projection = projected_kernel_calls((self.kernel_root / name).read_bytes(), previous,
+                                                        name, syntax_records[name][1])
+                    if projection is not None:
+                        host[name] = (previous_digests[name], rows[name], projection, None)
+                        continue
                 if not after or before[1].keys() != after[1].keys():
                     return None
                 # Unchanged enclosing source confines a signature or inferred
@@ -472,7 +480,8 @@ class FrozenBuildCache:
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
                            records=self.last["producer_records"], structural=structural,
-                           body_only=all(proof is None for _, _, proof, _ in host.values()),
+                           body_only=all(proof is None or isinstance(proof, (bytes, dict))
+                                         for _, _, proof, _ in host.values()),
                            interface_edits=getattr(self, "_helper_interface_edits", []),
                            added_kernels=getattr(self, "_added_kernels", []),
                            host_query_builds=builds, files_only=files_only,

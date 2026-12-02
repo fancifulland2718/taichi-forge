@@ -831,6 +831,75 @@ def test_frozen_independent_kernel_insertions_follow_names(tmp_path, monkeypatch
     assert (changed / "host" / path.name).read_bytes() == (reference / "host" / path.name).read_bytes()
 
 
+def test_frozen_host_switches_published_kernel_calls(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    kernels = src / "routing_kernels.py"
+    adapter = src / "routing_script.py"
+    functions = """import taichi_forge as ti
+@ti.kernel
+def forward(x: ti.i32) -> ti.i32:
+    return x + 1
+@ti.kernel
+def backward(x: ti.i32) -> ti.i32:
+    return x - 4
+"""
+    index = tmp_path / "cache"
+    previous_tcm = None
+    for label, target, expected in (("seed", "forward", 11), ("switch", "backward", 6), ("restore", "forward", 11)):
+        call = f"def step(x):\n    return {target}(x)\n"
+        kernels.write_text(functions + call)
+        adapter.write_text(f"from routing_kernels import {target} as active\n"
+                           f"from routing_kernels import {target}\n"
+                           "import routing_kernels as ops\n" + call +
+                           f"def qualified(x):\n    return ops.{target}(x)\n"
+                           "def via_import(x):\n    return active(x)\n")
+        roots = [importlib.import_module(n.stem) for n in (kernels, adapter)]
+        cache = FrozenBuildCache(index / "frozen", inputs=[src], toolchain=[], settings="host-routing",
+                                 unified_library=(src, index))
+        output = tmp_path / label
+        try:
+            with monkeypatch.context() as scoped:
+                if previous_tcm is not None:
+                    def no_device_worker(*args, **kwargs):
+                        raise AssertionError("Switching ordinary Host calls launched the numerical producer")
+                    scoped.setattr(subprocess, "Popen", no_device_worker)
+                ti.aot.export_package(roots, output, arch=[ti.cpu], source_root=src,
+                                      artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            for n in (kernels, adapter):
+                sys.modules.pop(n.stem, None)
+        current = (output / "code.tcm").read_bytes()
+        if previous_tcm is not None:
+            assert current == previous_tcm
+        previous_tcm = current
+        with Runtime("cpu") as rt, load_package(rt, output) as pkg:
+            assert pkg.module(kernels.stem).step(10) == pkg.module(adapter.stem).step(10) == expected
+            assert pkg.module(adapter.stem).qualified(10) == pkg.module(adapter.stem).via_import(10) == expected
+
+
+def test_host_dispatch_projection_respects_python_scope(tmp_path):
+    import ast
+
+    from taichi_forge_build._host_arguments import projected_kernel_calls
+
+    host = tmp_path / "host"
+    host.mkdir()
+    bindings = "first = _forge_package_runtime.entry('definition_first')\n"
+    bindings += "second = _forge_package_runtime.entry('definition_second')\n"
+    for fn in ("def run(first, x):\n    return first(x)\n",
+               "def run(x=first(4)):\n    return x\n",
+               "def run(x):\n    first = x.callback\n    return first(x)\n"):
+        (host / "dispatch.py").write_text(bindings + fn)
+        digest = hashlib.sha256(ast.dump(ast.parse(fn)).encode()).hexdigest()
+        edited = fn.replace("first(", "second(").encode()
+        assert projected_kernel_calls(edited, tmp_path, "dispatch.py", digest) is None
+
+
 def test_frozen_host_query_dependencies():
     from taichi_forge_build._numerical_slice import HostDeclarationQueries
 

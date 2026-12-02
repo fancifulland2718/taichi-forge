@@ -1,4 +1,4 @@
-"""Update literal inputs to already bound Host calls in a frozen unified export."""
+"""Project local edits to published Host calls and ordinary kernel bindings."""
 import ast
 from collections import Counter
 import hashlib
@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from ._kernel_edits import _SCALAR_DTYPES, source_bodies
+from ._kernel_edits import _SCALAR_DTYPES, _definitions, source_bodies
 
 
 def _attribute(node, owner, name):
@@ -174,6 +174,137 @@ def _ordinary_annotation(node):
                     for k in node.keywords))
 
 
+def projected_kernel_calls(raw, previous, filename, old_syntax):
+    """Change only ordinary Host dispatch to entries already present in the published library."""
+    source = ast.parse(raw)
+    host_root = previous / "host"
+    host = ast.parse((host_root / filename).read_bytes())
+    local = kernel_bindings(host.body)
+    classes = {n.name: kernel_bindings(n.body) for n in host.body if isinstance(n, ast.ClassDef)}
+    imported, module_aliases = {}, {}
+    for n in host.body:
+        if (not isinstance(n, ast.Assign) or len(n.targets) != 1 or not isinstance(n.targets[0], ast.Name)
+                or not isinstance(n.value, ast.Call)
+                or not all(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in n.value.args)):
+            continue
+        if _attribute(n.value.func, "_forge_package_runtime", "import_from") and len(n.value.args) == 2:
+            imported[n.targets[0].id] = n
+        elif _attribute(n.value.func, "_forge_package_runtime", "import_module") and len(n.value.args) == 1:
+            module_aliases[n.targets[0].id] = n.value.args[0].value
+    external = {}
+
+    def external_symbol(module, member):
+        if not all(p.isidentifier() for p in module.split(".")):
+            return None
+        if module not in external:
+            path = host_root.joinpath(*module.split("."))
+            file = path.with_suffix(".py")
+            if not file.is_file():
+                file = path / "__init__.py"
+            external[module] = kernel_bindings(ast.parse(file.read_bytes()).body) if file.is_file() else {}
+        return external[module].get(member)
+
+    published = dict(_definitions(host.body))
+    names = Counter(name for name, _ in _definitions(source.body))
+    import_edges = None
+    changed = False
+    # A leaf Host script may also keep its call spelled run(x) and switch
+    # "from ops import first as run" to another published kernel in ops.
+    imports = [s for s in source.body if isinstance(s, ast.ImportFrom) and not s.level and s.module]
+    source_names = {a.asname or a.name for s in imports for a in s.names}
+    removed = {name: n for name, n in imported.items() if name not in source_names}
+    for stmt in imports:
+        for alias in stmt.names:
+            local_name = alias.asname or alias.name
+            binding = imported.get(local_name)
+            if binding is None and not alias.asname:
+                candidates = [n for name, n in removed.items() if n.value.args[0].value == stmt.module
+                              and n.value.args[1].value == name]
+                if len(candidates) == 1:
+                    binding, = candidates
+            if binding is None:
+                continue
+            old_module, old_member = binding.value.args
+            if old_module.value != stmt.module or old_member.value == alias.name:
+                continue
+            if not all((external_symbol(stmt.module, member) or "").startswith("definition_")
+                       for member in (old_member.value, alias.name)):
+                return None
+            host_functions = [n for n in source.body if isinstance(n, ast.FunctionDef) and not n.decorator_list]
+            if any(n not in host_functions and not isinstance(n, (ast.Import, ast.ImportFrom))
+                   and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+                            and isinstance(n.value.value, str)) for n in source.body):
+                return None
+            uses = {n.func for fn in host_functions for s in fn.body for n in ast.walk(s)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == local_name}
+            if not uses or any(n not in uses for n in ast.walk(source) if isinstance(n, ast.Name) and n.id == local_name):
+                return None
+            module = ".".join(Path(filename).with_suffix("").parts).removesuffix(".__init__")
+            if import_edges is None:
+                import_edges = json.loads((previous / "package.json").read_bytes())["base"]["dependencies"]["import_edges"]
+            if any(edge["module"] == module and edge["importer"] for edge in import_edges):
+                return None
+            removed.pop(binding.targets[0].id, None)
+            imported[local_name] = binding
+            binding.targets[0].id = local_name
+            old_member.value, alias.name = alias.name, old_member.value
+            changed = True
+    for name, fn in _definitions(source.body):
+        prior = published.get(name)
+        if names[name] != 1 or not prior or fn.decorator_list or prior.decorator_list or ast.dump(prior) == ast.dump(fn):
+            continue
+        # Match lexical sites only. A local named like a kernel, a nested
+        # function or an overridden template method can have another binding.
+        nodes = [node for stmt in fn.body for node in ast.walk(stmt)]
+        if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.Match,
+                              ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal)) for n in nodes):
+            continue
+        assigned = {n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
+        assigned.update(n.name for n in nodes if isinstance(n, ast.ExceptHandler))
+        shadowed = assigned | {n.arg for n in ast.walk(fn.args) if isinstance(n, ast.arg)}
+        params = [*fn.args.posonlyargs, *fn.args.args]
+
+        def direct(expr):
+            if isinstance(expr, ast.Name) and expr.id not in shadowed:
+                binding = imported.get(expr.id)
+                if binding is not None:
+                    module, member = binding.value.args
+                    return external_symbol(module.value, member.value)
+                return local.get(expr.id)
+            if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id not in shadowed:
+                if expr.value.id in module_aliases:
+                    return external_symbol(module_aliases[expr.value.id], expr.attr)
+            if (params and params[0].arg not in assigned and "." in name and isinstance(expr, ast.Attribute)
+                    and isinstance(expr.value, ast.Name) and expr.value.id == params[0].arg):
+                return classes.get(name.partition(".")[0], {}).get(expr.attr)
+            return None
+
+        old_calls = [n for stmt in prior.body for n in ast.walk(stmt) if isinstance(n, ast.Call)]
+        new_calls = [n for n in nodes if isinstance(n, ast.Call)]
+        if len(new_calls) != len(old_calls):
+            continue
+        replacements = []
+        for old, new in zip(old_calls, new_calls):
+            if ast.dump(old.func) != ast.dump(new.func):
+                # A family or method_entry may depend on template arguments
+                # supplied by this very Host call during Produce.
+                if not all((direct(expr) or "").startswith("definition_") for expr in (old.func, new.func)):
+                    break
+                replacements.append((old, new, old.func, new.func))
+        else:
+            if replacements:
+                for old, new, original, _ in replacements:
+                    new.func = original
+                if ast.dump(prior) != ast.dump(fn):
+                    return None
+                for old, _, _, current in replacements:
+                    old.func = current
+                changed = True
+    if changed and hashlib.sha256(ast.dump(source).encode()).hexdigest() == old_syntax:
+        return (ast.unparse(host) + "\n").encode()
+    return None
+
+
 def _project(raw, proof, old_digest, published_digest, host, module, entries, outline):
     functions = ast.parse(raw.decode("utf8")).body
     kernels = _kernels(functions)
@@ -272,7 +403,9 @@ def projected_argument_files(previous, root, changes, manifest_digest):
                 return None
         elif outline is not None and old_digest != base["sources"][module]:
             return None
-        if isinstance(proof, dict) and "kernel_order" in proof:
+        if isinstance(proof, bytes):
+            projected = proof
+        elif isinstance(proof, dict) and "kernel_order" in proof:
             tree = ast.parse(host)
             for group in proof["kernel_order"]:
                 nodes = {name: n for n in tree.body for name in kernel_bindings([n]) if name in group}
