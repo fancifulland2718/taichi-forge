@@ -699,6 +699,16 @@ class StructType(CompoundType):
 
     def __call__(self, *args, **kwargs):
         """Create an instance of this struct type."""
+        if len(args) > len(self.members):
+            raise TaichiSyntaxError(
+                f"Struct constructor expected at most {len(self.members)} arguments, got {len(args)}"
+            )
+        for name in kwargs:
+            if name not in self.members:
+                raise TaichiSyntaxError(f"Unexpected argument '{name}' for struct constructor")
+        for name in tuple(self.members)[:len(args)]:
+            if name in kwargs:
+                raise TaichiSyntaxError(f"Multiple values for argument '{name}'")
         d = {}
         items = self.members.items()
         # iterate over the members of this struct
