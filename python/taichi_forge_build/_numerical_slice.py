@@ -1,5 +1,6 @@
 """Private numerical inputs for a reference-qualified partial producer link."""
 
+import ast
 import importlib
 import inspect
 import json
@@ -69,7 +70,7 @@ class HostDeclarationQueries:
 class NumericalSlice:
     def __init__(self, baseline, modules, definitions, template_calls=None, retained_functions=None,
                  receiver_families=(), external_calls=False, package_roots=(), source_root=None,
-                 host_query_builds=None, edited_helper=None):
+                 host_query_builds=None, edited_helper=None, added_entries=False):
         self.host = Path(baseline) / "host"
         self.modules = frozenset(modules)
         self.definitions = None if definitions is None else frozenset(definitions)
@@ -81,6 +82,7 @@ class NumericalSlice:
         self.source_root = source_root
         self.host_query_builds = host_query_builds
         self.edited_helper = edited_helper
+        self.added_entries = added_entries
 
     def family_roots(self, imported):
         """Select concrete consumers after ordinary discovery has loaded all classes."""
@@ -196,6 +198,12 @@ class NumericalSlice:
         # Recover only the unvisited slots from the previously published Host
         # template. Compare every intervening literal, including its suffix.
         previous = (self.host / relative).read_bytes().decode("utf8")
+        if self.added_entries:
+            from ._host_arguments import kernel_bindings
+
+            prior = {n: {"symbol": s} for n, s in kernel_bindings(ast.parse(previous).body).items()}
+            if set(projected.names) <= prior.keys() | entries.keys():
+                return projected.bind({**prior, **entries})
         old_pos = new_pos = 0
         prior = {}
         for start, end, slot in projected.offsets:

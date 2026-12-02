@@ -259,6 +259,7 @@ class FrozenBuildCache:
         from ._kernel_edits import module_bodies
 
         self._helper_interface_edits = []
+        self._added_kernels = []
         try:
             if previous.resolve() != Path(self.last["output"]) or not previous.is_dir():
                 return None
@@ -285,7 +286,25 @@ class FrozenBuildCache:
                 if syntax and syntax[0] == syntax_records[name][1]:
                     host[name] = (previous_digests[name], rows[name], None, None)
                     continue
-                before = saved[name][1]
+                before = saved[name][1] if name in saved else [None, {}]
+                if (syntax and after and before[1].keys() <= after[1].keys()
+                        and all(after[1][k] == v for k, v in before[1].items())):
+                    from ._host_arguments import independent_kernel_edit
+
+                    added = after[1].keys() - before[1].keys()
+                    if all(after[1][k][0] == "kernel" and "." not in k for k in added):
+                        groups = independent_kernel_edit(
+                            (self.kernel_root / name).read_bytes(), (previous / "host" / name).read_bytes(),
+                            syntax_records[name][1], added)
+                        if groups is not None:
+                            if added:
+                                module = ".".join(Path(name).with_suffix("").parts).removesuffix(".__init__")
+                                qualified = sorted(module + "." + k for k in added)
+                                edits["kernel"].extend(qualified)
+                                self._added_kernels.extend(qualified)
+                            else:
+                                host[name] = (previous_digests[name], rows[name], {"kernel_order": groups}, None)
+                            continue
                 if not after or before[1].keys() != after[1].keys():
                     return None
                 # Unchanged enclosing source confines a signature or inferred
@@ -455,6 +474,7 @@ class FrozenBuildCache:
                            records=self.last["producer_records"], structural=structural,
                            body_only=all(proof is None for _, _, proof, _ in host.values()),
                            interface_edits=getattr(self, "_helper_interface_edits", []),
+                           added_kernels=getattr(self, "_added_kernels", []),
                            host_query_builds=builds, files_only=files_only,
                            record_files=[str(p) for p in self._producer_inputs()])
             # Never import a timestamp-valid pyc of the edited source, including

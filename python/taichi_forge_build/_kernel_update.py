@@ -56,7 +56,21 @@ def _commit_declarations(before, after, mapping, removed_rejections, new_rejecti
     return before
 
 
-def _independent(view, deps, kernels):
+def _independent(view, deps, kernels, objects):
+    # Scalar kernels may have a complete object record instead of a capture.
+    # Use its native imports only for the exact currently published root.
+    from taichi_forge.lang._build_cache import value_digest
+
+    wanted = set(kernels)
+    for key, record in objects.items():
+        native, entry, _ = record["payload"]
+        symbol = entry["symbol"]
+        if (entry["definition"] in wanted and symbol not in deps["imports"]
+                and entry == view.manifest["entries"].get(symbol) and not entry["captures"]
+                and not any(entry["dependencies"].values()) and record["digest"] == value_digest((key, record["payload"]))):
+            native = json.loads(native)
+            if native["unit"] == view.index["entries"][symbol]:
+                deps["imports"][symbol] = native["imports"]
     entries = standalone_entries(view.manifest, deps, kernels)
     symbols = set(entries.values())
     if (any(view.manifest["entries"][s]["captures"] for s in symbols)
@@ -117,6 +131,7 @@ def rebuild(work, request, recovery):
         log.stage("load baseline and select affected definitions")
     baseline, cache, source = (Path(request[key]) for key in ("previous", "cache", "source"))
     kernels, helpers = request["kernels"], request.get("helpers", [])
+    added_kernels = set(request.get("added_kernels", ()))
     state_digest, declarations_digest = request["records"]
     state_file, declarations_file = map(Path, request["record_files"])
     raw = state_file.read_bytes()
@@ -200,6 +215,8 @@ def rebuild(work, request, recovery):
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited)
         selection = {}
         structural = request.get("structural")
+        if added_kernels and dispatch and not structural:
+            raise SliceUnavailable("Additional standalone entries need an independent declaration scope")
         selected_templates = None
         sealed = None
         if dispatch and not structural:
@@ -282,9 +299,11 @@ def rebuild(work, request, recovery):
                               for case in cases for kind in case.get("inputs", {}).values()}
                     roots = sorted(set(modules) | {source_module(old.manifest, kind) for kind in inputs})
         else:
-            original = _independent(old, deps, kernels)
+            original = _independent(old, deps, set(kernels) - added_kernels, before["objects"])
             roots = modules = changed_modules
             actions = kernels
+            if added_kernels:
+                selection["added_entries"] = True
             if functions.keys().isdisjoint(kernels):
                 selected_templates = ()
         if sealed:
@@ -357,10 +376,13 @@ def rebuild(work, request, recovery):
                        or part.index["entries"][s] != old.index["entries"].get(s) for s in retained):
                     return False
             else:
-                updated = _independent(part, current_deps, kernels)
+                updated = _independent(part, current_deps, kernels, current["objects"])
                 if set(part.manifest["entries"]) != set(updated.values()):
                     return False
-                targets = mapping = {original[k]: updated[k] for k in kernels}
+                targets = mapping = {sym: updated[k] for k, sym in original.items()}
+                additions = {updated[k] for k in added_kernels}
+                if additions.intersection(old.manifest["entries"]):
+                    raise SliceUnavailable("New kernel collides with an existing entry")
                 for symbol, new in mapping.items():
                     row = old.manifest["entries"][symbol]
                     replacement = part.manifest["entries"][new]
@@ -371,7 +393,8 @@ def rebuild(work, request, recovery):
                         return False
             if not structural:
                 file_manifest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps,
-                                                  sealed=sealed.symbols if sealed else ())
+                                                  sealed=sealed.symbols if sealed else (),
+                                                  additions=additions if added_kernels else ())
     if log:
         log.stage("write updated dependency records")
     if structural:

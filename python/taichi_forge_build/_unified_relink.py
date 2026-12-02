@@ -138,7 +138,7 @@ def standalone_entries(manifest, deps, kernels):
         if wanted.isdisjoint(row["definitions"]):
             continue
         name = row["definition"]
-        if row["definitions"] != [name] or name in result or symbol not in deps["captures"]:
+        if row["definitions"] != [name] or name in result or symbol not in deps["imports"]:
             raise ValueError("Expected one independently captured entry for " + name)
         result[name] = symbol
     if result.keys() != wanted:
@@ -171,49 +171,52 @@ def source_module(manifest, definition):
     return definition
 
 
-def _rename_rows(rows, mapping):
-    return sorted((dict(row, key=mapping.get(row["key"], row["key"])) for row in rows), key=lambda r: r["key"])
-
-
 def _value_types(table):
     return {r["key"]: [(s["indices"], table["types"][s["type"]]) for s in r["value"]] for r in table["kernels"]}
 
 
-def _rename_values(table, mapping):
+def _rename_values(table, mapping, extra):
     # The C++ writer interns types on first use in the sorted new kernel order.
+    rows = {mapping.get(name, name): values for name, values in _value_types(table).items()}
+    rows.update(extra)
     types, kernels = {}, []
-    for row in _rename_rows(table["kernels"], mapping):
-        values = []
-        for value in row["value"]:
-            ty = encoded(table["types"][value["type"]])
-            values.append(dict(value, type=types.setdefault(ty, len(types))))
-        kernels.append(dict(row, value=values))
+    for name, values in sorted(rows.items()):
+        kernels.append(dict(key=name, value=[dict(indices=i, type=types.setdefault(encoded(t), len(types)))
+                                             for i, t in values]))
     return dict(table, types=[json.loads(t) for t in types], kernels=kernels)
 
 
-def _native_metadata(name, old, part, mapping, sealed):
+def _native_metadata(name, old, part, mapping, sealed, additions):
     if name == "unified_absent_inputs.json":
-        original = json.loads(old.read(name))
+        original = json.loads(old.read(name)) if name in old.index["members"] else {}
         current = json.loads(part.read(name)) if name in part.index["members"] else {}
         for device in original.keys() | current.keys():
             before, after = original.get(device, {}), current.get(device, {})
             if any(before.get(s) != after.get(new) for s, new in mapping.items() if s not in sealed):
                 raise ValueError("Changed optional input layout for " + device)
-        return encoded({device: dict(sorted((mapping.get(s, s), inputs) for s, inputs in rows.items()))
-                        for device, rows in original.items()})
+        result = {device: dict(sorted((mapping.get(s, s), inputs) for s, inputs in rows.items()))
+                  for device, rows in original.items()}
+        for device, rows in current.items():
+            if any(s in rows for s in additions):
+                result.setdefault(device, {}).update((s, rows[s]) for s in sorted(additions) if s in rows)
+        return encoded(result)
     if name == "__content__":
         lines = []
         for line in old.read(name).decode().splitlines():
             kind, sep, sym = line.partition(":")
             lines.append(kind + sep + mapping.get(sym, sym))
+        if additions:
+            lines.extend(line for line in part.read(name).decode().splitlines() if line.partition(":")[2] in additions)
         return "\n".join(sorted(lines)).encode()
     if name == "value_parameters.json":
-        table = json.loads(old.read(name))
+        table = json.loads((old if name in old.index["members"] else part).read(name))
+        if name not in old.index["members"]:
+            table["kernels"] = []
         before = _value_types(table)
         after = _value_types(json.loads(part.read(name))) if name in part.index["members"] else {}
         if any(before.get(a) != after.get(b) for a, b in mapping.items() if a not in sealed):
             raise ValueError("Kernel value layout changed")
-        return encoded(_rename_values(table, mapping))
+        return encoded(_rename_values(table, mapping, {s: after[s] for s in additions if s in after}))
     return None
 
 
@@ -254,22 +257,29 @@ def _linked_signatures(rows, current, mapping, *, changed_arguments):
     return sorted(linked, key=lambda r: r["key"])
 
 
-def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_arguments, sealed):
+def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_arguments, sealed, additions):
     index = old.index
     new_symbols = set(mapping.values())
     roots = dict(sorted((mapping.get(s, s), part.index["entries"][mapping[s]] if s in mapping else unit)
                         for s, unit in index["entries"].items()))
     current = {r["key"]: r["value"] for r in json.loads(part.read("unified_abi.json"))}
+    roots.update((s, part.index["entries"][s]) for s in additions)
     previous = json.loads(old.read("unified_abi.json"))
     for row in previous:
         if row["key"] in sealed:
             current[mapping[row["key"]]] = row["value"]
     signatures = _linked_signatures(previous, current, mapping, changed_arguments=changed_arguments)
-    _write_entries(old, part, roots, old.manifest, set(mapping), new_symbols, signatures,
-                   lambda name: _native_metadata(name, old, part, mapping, sealed), deps, current_deps, out)
+    if additions:
+        signatures.extend(dict(key=s, value=current[s]) for s in additions)
+        signatures.sort(key=lambda row: row["key"])
+    extra = {"value_parameters.json", "unified_absent_inputs.json"} & part.index["members"].keys() if additions else ()
+    _write_entries(old, part, roots, old.manifest, set(mapping), new_symbols | set(additions), signatures,
+                   lambda name: _native_metadata(name, old, part, mapping, sealed, additions), deps, current_deps, out,
+                   extra_tables=extra)
 
 
-def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures, metadata, deps, current_deps, out):
+def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures, metadata, deps, current_deps, out,
+                   *, extra_tables=()):
     """Seal a complete library from retained and freshly produced entry records."""
     index = old.index
     old_units = {index["entries"][s] for s in removed}
@@ -299,12 +309,12 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
 
         ordered = [ENTRY_PREFIX + quote(s, safe="-_.") + ".json" for s in linker._ordered_entries(manifest)]
         yield from pack_entry_blocks(ordered, read_entry_document, level=linker._COMPRESSION_LEVEL)
-        names = (index["members"].keys() - (previous_records - required_records)) | required_records
+        names = (index["members"].keys() - (previous_records - required_records)) | required_records | set(extra_tables)
         for name in sorted(names):
             if not name.startswith(("component_entry_blocks/", ENTRY_PREFIX)):
                 if name == "unified_abi.json":
                     raw = encoded(signatures)
-                elif name in index["members"]:
+                elif name in index["members"] or name in extra_tables:
                     raw = metadata(name)
                 else:
                     raw = part.read(name)
@@ -336,13 +346,14 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
                               value_routes=routes, implementations=implementations)
 
 
-def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=()):
+def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=(), additions=()):
     """Replace compiled entries and retain the complete package surrounding them."""
     original = old.manifest["entries"]
     changed_arguments = {new for s, new in mapping.items()
                          if original[s]["arguments"] != part.manifest["entries"][new]["arguments"]}
     old.manifest["entries"] = {mapping.get(s, s): part.manifest["entries"][mapping[s]] if s in mapping else row
                                for s, row in original.items()}
+    old.manifest["entries"].update((s, part.manifest["entries"][s]) for s in sorted(additions))
     for table in ("entry_bindings", "entry_families"):
         if table in old.manifest:
             old.manifest[table] = {targets.get(s, s): part.manifest[table][targets[s]] if s in targets else row
@@ -379,5 +390,5 @@ def link_replacements(old, part, mapping, targets, changed_modules, out, deps, c
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
     _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm",
-                   changed_arguments=changed_arguments, sealed=sealed)
+                   changed_arguments=changed_arguments, sealed=sealed, additions=additions)
     return write_linked_manifest(old.document, old.manifest, out)

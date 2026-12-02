@@ -118,6 +118,62 @@ def _source_digest(raw):
     return hashlib.sha256(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
 
 
+def kernel_bindings(tree):
+    return {n.targets[0].id: n.value.args[0].value for n in tree if isinstance(n, ast.Assign)
+            and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Call)
+            and _attribute(n.value.func, "_forge_package_runtime", "entry") and len(n.value.args) == 1
+            and isinstance(n.value.args[0], ast.Constant)}
+
+
+def independent_kernel_edit(raw, previous_host, previous_syntax, added):
+    """Undo only insertions and permutations of ordinary free kernels, then compare the entire module."""
+    tree = ast.parse(raw)
+    kernels = _kernels(tree.body)
+    prior = kernel_bindings(ast.parse(previous_host).body)
+    if not kernels or not prior or not added.issubset(kernels) or added.intersection(prior):
+        return None
+    groups, group = [], []
+    original = []
+    order = {name: i for i, name in enumerate(prior)}
+    for node in [*tree.body, None]:
+        if isinstance(node, ast.FunctionDef) and kernels.get(node.name) is node:
+            # Defaults and arbitrary type constructors can observe definition order.
+            args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+            annotations = [a.annotation for a in args] + [node.returns]
+            if (not node.args.defaults and not node.args.kw_defaults and not node.args.vararg and not node.args.kwarg
+                    and all(_ordinary_annotation(a) for a in annotations)):
+                group.append(node)
+                continue
+        if group:
+            names = [fn.name for fn in group]
+            if any(name not in prior and name not in added for name in names):
+                return None
+            groups.append(names)
+            original.extend(sorted((fn for fn in group if fn.name not in added), key=lambda fn: order[fn.name]))
+            group = []
+        if node is not None:
+            original.append(node)
+    tree.body = original
+    if added.intersection(n.id for n in ast.walk(tree) if isinstance(n, ast.Name)):
+        return None
+    if hashlib.sha256(ast.dump(tree).encode()).hexdigest() == previous_syntax:
+        return groups
+    return None
+
+
+def _ordinary_annotation(node):
+    if node is None or isinstance(node, ast.Name) and node.id in ("int", "float", "bool"):
+        return True
+    if isinstance(node, ast.Attribute):
+        return isinstance(node.value, ast.Name) and node.value.id == "ti" and node.attr in _SCALAR_DTYPES
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("ndarray", "vector", "matrix")
+            and _attribute(node.func.value, "ti", "types")
+            and all(isinstance(x, ast.Constant) or _ordinary_annotation(x) for x in node.args)
+            and all(k.arg and (isinstance(k.value, ast.Constant) or _ordinary_annotation(k.value))
+                    for k in node.keywords))
+
+
 def _project(raw, proof, old_digest, published_digest, host, module, entries, outline):
     functions = ast.parse(raw.decode("utf8")).body
     kernels = _kernels(functions)
@@ -139,10 +195,7 @@ def _project(raw, proof, old_digest, published_digest, host, module, entries, ou
     elif hashlib.sha256(with_old_literals).hexdigest() != old_digest or _source_digest(with_old_literals) != published_digest:
         return None
     projected = ast.parse(host.decode("utf8")).body
-    bindings = {n.targets[0].id: n.value.args[0].value for n in projected if isinstance(n, ast.Assign)
-                and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Call)
-                and _attribute(n.value.func, "_forge_package_runtime", "entry") and len(n.value.args) == 1
-                and isinstance(n.value.args[0], ast.Constant)}
+    bindings = kernel_bindings(projected)
     bound = _sites(projected, bindings, ("_forge_package_runtime", "tensor"))
     offsets = _spans(host, bound)
     replacements = []
@@ -219,7 +272,17 @@ def projected_argument_files(previous, root, changes, manifest_digest):
                 return None
         elif outline is not None and old_digest != base["sources"][module]:
             return None
-        projected = _project(raw, proof, old_digest, base["sources"][module], host, module, base["entries"], outline)
+        if isinstance(proof, dict) and "kernel_order" in proof:
+            tree = ast.parse(host)
+            for group in proof["kernel_order"]:
+                nodes = {name: n for n in tree.body for name in kernel_bindings([n]) if name in group}
+                if nodes.keys() != set(group):
+                    return None
+                ordered = iter(nodes[name] for name in group)
+                tree.body = [next(ordered) if n in nodes.values() else n for n in tree.body]
+            projected = (ast.unparse(tree) + "\n").encode()
+        else:
+            projected = _project(raw, proof, old_digest, base["sources"][module], host, module, base["entries"], outline)
         if projected is None:
             return None
         updates[rel] = projected

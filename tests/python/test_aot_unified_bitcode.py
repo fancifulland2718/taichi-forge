@@ -786,6 +786,51 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
         ti.reset()
 
 
+def test_frozen_independent_kernel_insertions_follow_names(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    name = "kernel_insertions"
+    path = src / (name + ".py")
+    index = tmp_path / "index"
+
+    def build(label, order, *, cold=False):
+        path.write_text("import taichi_forge as ti\n" + "".join(
+            f"@ti.kernel\ndef {k}(x: ti.i32) -> ti.i32:\n    return x + {v}\n" for k, v in order))
+        sys.modules.pop(name, None)
+        cache = index if not cold else tmp_path / "reference-index"
+        frozen = FrozenBuildCache(cache / "frozen", inputs=[src], toolchain=[], settings="insert",
+                                  unified_library=(src, cache))
+        destination = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), destination, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=frozen)
+        finally:
+            sys.modules.pop(name, None)
+        with zipfile.ZipFile(destination / "code.tcm") as archive:
+            library = json.loads(archive.read("unified_llvm.json"))
+        with Runtime("cpu") as rt, load_package(rt, destination) as pkg:
+            assert [getattr(pkg.module(name), k)(10) for k, _ in order] == [10 + v for _, v in order]
+        return destination, library, json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    a, b, c = ("first", 1), ("second", 2), ("third", 3)
+    _, seed, _ = build("seed", [a, b])
+    inserted, linked, report = build("insert", [b, c, a])
+    assert report["rebuilt_kernel"] == name + ".third" and report["unified_root_emissions"] == 1
+    assert seed["entries"].items() <= linked["entries"].items()
+    reordered, _, report = build("rotate", [a, c, b])
+    assert report["unified_root_emissions"] == 0 and report["compiled_definitions"] == []
+    assert (reordered / "code.tcm").read_bytes() == (inserted / "code.tcm").read_bytes()
+    changed, _, report = build("update", [a, ("third", 4), b])
+    assert report["rebuilt_kernel"] == name + ".third"
+    reference, _, _ = build("reference", [a, ("third", 4), b], cold=True)
+    assert (changed / "code.tcm").read_bytes() == (reference / "code.tcm").read_bytes()
+    assert (changed / "host" / path.name).read_bytes() == (reference / "host" / path.name).read_bytes()
+
+
 def test_frozen_host_query_dependencies():
     from taichi_forge_build._numerical_slice import HostDeclarationQueries
 
