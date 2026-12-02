@@ -149,5 +149,69 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
 `copy_from()` 都保留逻辑坐标值，未发现退化；没有为这个已排除的候选增加兼容层。
 探针与输出是 `probe_field_layout.py`、`field-layout-{upstream,forge}.log`。
 
-当前继续关注有代表性的官方 CPU 程序与外部数组 AD 使用路径。GPU 与完整当前原生构建
+这一阶段的官方 CPU 程序与外部数组 AD 后续结果见下节。GPU 与完整当前原生构建
 仍未实测；两项 64 位 native fill 的配套限制仍有效，不将其计入通过项。
+
+## 官方数值程序、直接 tensor AD 与初始化复查
+
+继续使用同一分支和 build 2 环境；没有合并主分支、重新搭建原生系统或推进 PR。
+本轮数值检查没有调低示例规模，也没有修改 kernel、编译档位或数值算法：
+
+- 上游 `autodiff/jacobian.py`：50 个参数、100 个输出，完整计算前向及反向 Jacobian；
+  去掉 Matplotlib，明确 `arch=ti.cpu`。两种模式都与解析正弦外积比较。
+  上游 1.7.4 与 Forge 的最大绝对误差均为 `1.3692363584338896e-6`。
+- 上游 `simulation/mpm88.py`：保留 8192 粒子、128×128 网格、随机初始化和全部
+  P2G/grid/G2P 数值代码；用 10 个 substep 替换 GUI 无限循环，并改用 CPU。
+  每步检查有限值、正体积、粒子仍在域内和总质量；最终平均竖直位移应为负。
+  两个版本均通过。脚本记录中 Forge 的质量为 `0.1249999925494194`、上游为 `0.125`，
+  预期为 `0.125`；使用容差检查，没有逐位或性能比较。
+
+可复现入口已加入分支：[`misc/validate_python_api_examples.py`](../../misc/validate_python_api_examples.py)。
+它从固定上游提交 `53fd5f9d299b82ad4c6f2382a5a15e4d364b525b` 读取原始源码，
+仅替换 import、设备选择和展示／终止部分，再加数值断言。脚本不依赖 Matplotlib 或 GPU。
+
+```bash
+# 只需取得一次上游 Git 对象，不改当前分支。
+git fetch https://github.com/taichi-dev/taichi.git tag v1.7.4
+
+# 在 taichi==1.7.4 环境运行；两个环境均需 NumPy。
+python misc/validate_python_api_examples.py --package taichi
+# 在与本分支配套的 Forge 环境运行。
+PYTHONPATH=python python misc/validate_python_api_examples.py --package taichi_forge
+```
+
+两份完整输出为 `/workspace/scratch/official-examples-{upstream,forge}.log`。
+这是无界面数值部分的执行，不代表 GUI、长期仿真稳定性或 GPU 已验证。
+
+| 检查范围 | 结果 | 日志（`/workspace/scratch/`） |
+| --- | --- | --- |
+| 直接 ndarray/Torch 自动微分，含解析梯度、gradcheck、Tape、向量和循环控制流 | 89 通过、1 跳过 | `python-api-ndarray-ad.log` |
+| 初始化参数、环境选项、显式覆盖、错误参数及版本要求 | 49 通过 | `python-api-init-runtime.log` |
+| 更新后的注解、生命周期及既有 deepcopy／copy_from | 30 通过、160 未选中 | `ndarray-copy-and-typed-ad-after.log` |
+
+AD 输出中的 PyTorch non-leaf `.grad` 和调用非 Taichi 函数的警告有保留，
+没有隐藏警告来换取通过数。数值／梯度断言均通过。额外的 `float` 注解探针与新增回归
+确认手动 `.grad()`、`Tape` 的梯度正确；新增回归要求两条路径均得到 `[2, -4, 6]`。
+新增两项纳入 `test_ndarray_annotation_compat.py`，现为 19 项，其中 8 项使用 Torch CPU。
+
+生命周期复审发现原补丁遗漏了公开的 `copy.deepcopy()`：源 ndarray 已 reset 时，
+实现先创建目标，尚未 init 会产生 `NoneType.create_ndarray`，重新 init 后会先做无用分配。
+在 scalar/vector/matrix/struct 的四个 deepcopy 入口提前检查源 runtime；没有改变复制算法。
+回归加入 matrix 和 deepcopy 后，修复前 **4 失败、4 通过**，修复后 **8 通过**，
+且既有有效数组复制测试通过。修复前日志为 `ndarray-deepcopy-before.log`。
+
+确认并保留的行为：
+
+- 对外 dtype/ndim/元素 shape 的检查在梯度路径仍适用；泛型输入与 dtype 转换保留。
+- Forge 普通 primal 调用延迟创建 Torch `.grad`；上游 1.7.4 在 primal 中也创建零梯度。
+  手动反向需要设置输出种子，Tape 自行设置 loss 种子。迁移说明补充这一既有差异。
+- `require_version` 对照 Forge 自身版本，`compile_tier="fast"` 是当前前端有意默认值。
+  本任务不把它们改成上游版本号或编译默认值。
+- 轴顺序传输、装饰器／data-oriented 绑定、初始化和本轮官方数值路径均未发现需要修复的退化。
+
+剩余交接仍集中于同一个原生配套问题：运行当前源码中的
+`test_ndarray_native_zero_fill` 和 `test_ndarray_64bit_scalar_fill_no_compile`，需要
+包含 `Program.fill_uint64` 的配套 shim。对应定义／导出位于
+`taichi/program/program.{h,cpp}` 和 `taichi/python/export_lang.cpp`，由原生构建／发布维护者
+用当前源码产物复测；最小复现见上节。没有据此认定成套 0.7.1 wheel 存在填充缺陷。
+GPU、当前完整原生构建以及长期模拟尚未实测。本分支的改动可以独立审阅，既有 PR 保持草稿。

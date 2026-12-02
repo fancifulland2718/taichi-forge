@@ -2069,6 +2069,7 @@ class MatrixNdarray(Ndarray):
 
     @python_scope
     def __deepcopy__(self, memo=None):
+        self._check_runtime()
         ret_arr = MatrixNdarray(self.n, self.m, self.dtype, self.shape)
         ret_arr.copy_from(self)
         return ret_arr
@@ -2184,6 +2185,7 @@ class VectorNdarray(Ndarray):
 
     @python_scope
     def __deepcopy__(self, memo=None):
+        self._check_runtime()
         ret_arr = VectorNdarray(self.n, self.dtype, self.shape)
         ret_arr.copy_from(self)
         return ret_arr

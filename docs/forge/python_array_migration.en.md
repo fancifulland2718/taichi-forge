@@ -26,7 +26,7 @@ rather than preserving accidental acceptance of invalid inputs.
 
 Host data operations on an ndarray retained across `ti.reset()` now report that
 its runtime has been reset, before dereferencing retired storage. This includes
-scalar/vector transfers, fills, `copy_from()`, host element access and
+scalar/vector/matrix transfers, fills, `copy_from()`, `copy.deepcopy()`, host element access and
 StructNdarray/member transfers. Previously these paths exposed `NoneType`
 attribute errors or a native null-pointer error. This diagnostic improvement
 does not extend the allocation's lifetime.
@@ -68,6 +68,13 @@ before reset and load that host copy into the newly allocated ndarray. Saved
 vector element accessors and StructNdarray member views belong to the old
 allocation as well; reacquire them from the new array.
 
+For direct PyTorch tensor autodiff, an ordinary Forge primal call does not
+allocate `.grad` just because `requires_grad=True`. Before manually calling
+`kernel.grad()`, set the output seed explicitly, for example
+`output.grad = torch.ones_like(output)`. `ti.ad.Tape(loss)` seeds the loss.
+Do not rely on upstream 1.7.4's incidental creation of zero gradients during
+primal calls. The `float` annotation fix is also checked through both gradient paths.
+
 ## Intentional differences and remaining scope
 
 Forge uses `import taichi_forge as ti` and independent package versions. Its
@@ -75,6 +82,13 @@ StructNdarray, storage views, managed DLPack interop and Graph extensions are
 intentional additions, with their own shape, device and lifetime requirements;
 they are not upstream 1.7.4 features. See [StructNdarray (Chinese)](struct_ndarray_api.zh.md),
 [interop](zero_copy_interop.en.md) and [Graph migration](graph_migration_guide.en.md).
+
+`ti.init(require_version=...)` checks Forge's own version; an upstream version
+such as `1.7.4` is not a Forge version requirement. Development source deliberately
+defaults to `compile_tier="fast"`, with different compilation options from upstream;
+see [compilation tradeoffs](compilation_tradeoffs.en.md). This task preserves those
+choices. Existing CPU tests cover initialization options, environment settings and
+explicit overrides.
 
 These changes are confined to Python argument validation and host-access guards. They do not change
 compilation defaults, JIT/AOT mechanisms or native storage. CPU evidence,

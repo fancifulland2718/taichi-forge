@@ -809,6 +809,7 @@ class ScalarNdarray(Ndarray):
         self._ndarray_from_numpy(arr)
 
     def __deepcopy__(self, memo=None):
+        self._check_runtime()
         ret_arr = ScalarNdarray(self.dtype, self.shape)
         ret_arr.copy_from(self)
         return ret_arr
@@ -1269,6 +1270,7 @@ class StructNdarray(Ndarray):
         self._device_write_pending = False
 
     def __deepcopy__(self, memo=None):
+        self._check_runtime()
         ret_arr = StructNdarray(self.struct_type, self.shape)
         ret_arr.copy_from(self)
         return ret_arr

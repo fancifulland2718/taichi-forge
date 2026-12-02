@@ -10,13 +10,14 @@
 FG-PYAPI-01（已确认影响 PyPI 0.7.1 与 `c1d7167a5e84` 开发源码）：
 Python `float`／`int` ndarray 注解改为跟随当前 runtime 默认类型；
 外部数组检查维数、向量／矩阵标量 dtype 及已指定的元素维度。
-17 项 CPU 定向回归通过（含 6 项 PyTorch 用例；最初 11 项中，固定起点有 9 项失败）。本源码修复待下一版本发布。
+19 项 CPU 定向回归通过（含 8 项 PyTorch 用例与显式梯度／Tape；最初 11 项中，固定起点有 9 项失败）。本源码修复待下一版本发布。
 输入检查收紧的迁移方法及扩大验证中的发行 shim 限制，见
 [迁移说明](python_array_migration.zh.md)和[验证记录](python_array_validation.md)。
 
 FG-PYAPI-02（`a8e0126` 开发源码）：`ti.reset()` 后保留的 ndarray，在 Python 解引用
-或进入原生数据操作前明确报告 runtime 生命周期错误。覆盖标量／向量数组、保存的元素访问器、
-StructNdarray 和成员 view；不改变底层资源所有权。迁移和验证见同上页面。
+或进入原生数据操作前明确报告 runtime 生命周期错误。覆盖标量／向量／矩阵数组、保存的元素访问器、
+StructNdarray 和成员 view；`deepcopy` 也在新分配前检查源数组。8 项生命周期回归通过，
+不改变底层资源所有权。迁移和验证见同上页面。
 
 | 编号 | 受影响版本 | 症状与修复 | 修复发布版本 |
 | --- | --- | --- | --- |

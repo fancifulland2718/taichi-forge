@@ -20,7 +20,7 @@
 没有把意外接受错误输入的行为作为兼容合同。
 
 `ti.reset()` 后保留的旧 ndarray，在执行数据读写前会明确报告所属 runtime 已 reset。
-覆盖标量／向量传输、填充、`copy_from()`、Python 元素访问和 StructNdarray／成员传输；
+覆盖标量／向量／矩阵传输、填充、`copy_from()`、`copy.deepcopy()`、Python 元素访问和 StructNdarray／成员传输；
 原先这些路径可能产生 `NoneType` 属性错误，或在原生层才报空指针错误。
 这项诊断改进没有延长数组的生命周期。
 
@@ -57,12 +57,23 @@ reset 后复用注解与复用数组分配是两回事：再次 `ti.init()` 后�
 要保留数据，应在 reset 前调用 `to_numpy()`，再将主机副本载入新 ndarray。
 保存的向量元素访问器和 StructNdarray 成员 view 也属于旧分配，需要从新数组重新取得。
 
+直接使用 PyTorch tensor 的自动微分时，Forge 的普通 primal 调用不会仅因
+`requires_grad=True` 而分配 `.grad`。手动调用 `kernel.grad()` 前应显式设置输出种子，
+例如 `output.grad = torch.ones_like(output)`；`ti.ad.Tape(loss)` 会设置 loss 种子。
+不要依赖上游 1.7.4 在 primal 调用时顺带创建零梯度这一实现细节。
+本次 `float` 注解修复也经这两种梯度路径验证。
+
 ## 有意差异与剩余范围
 
 Forge 使用 `import taichi_forge as ti` 和独立版本号。StructNdarray、storage view、
 受管理的 DLPack 互通以及 Graph 扩展是有意新增的能力，具有各自的 shape、设备及
 生命周期要求，不属于上游 1.7.4 的功能。参见 [StructNdarray](struct_ndarray_api.zh.md)、
 [互通](zero_copy_interop.zh.md)和 [Graph 迁移](graph_migration_guide.zh.md)。
+
+`ti.init(require_version=...)` 检查 Forge 自身版本；迁移时不能把上游版本号
+`1.7.4` 当成 Forge 的版本要求。当前源码有意默认 `compile_tier="fast"`，
+其编译选项与上游并不相同，见[编译权衡](compilation_tradeoffs.zh.md)。
+本任务保留这些选择，初始化选项、环境变量及显式覆盖已通过现有 CPU 回归。
 
 这些改动限于 Python 参数校验及数据访问前的有效性检查，不改变默认编译配置、JIT/AOT 机制或原生存储。
 CPU 验证、上游／示例依据，以及开发源码与发行 runtime 的配套限制，见

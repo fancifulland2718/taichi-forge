@@ -160,3 +160,28 @@ def test_untyped_data_oriented_particle_input():
         source = np.arange(12, dtype=dtype).reshape(4, 3) * 0.25
         particles.load(source)
         np.testing.assert_array_equal(particles.positions.to_numpy(), source.astype(np.float32))
+
+
+@pytest.mark.parametrize("use_tape", [False, True])
+@test_utils.test(arch=ti.cpu, default_fp=ti.f64)
+def test_external_builtin_dtype_alias_with_gradients(use_tape):
+    torch = pytest.importorskip("torch")
+
+    @ti.kernel
+    def squared_norm(values: ti.types.ndarray(float, ndim=1), loss: ti.types.ndarray(float, ndim=1)):
+        for i in values:
+            loss[0] += values[i] * values[i]
+
+    values = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float64, requires_grad=True)
+    loss = torch.zeros(1, dtype=torch.float64, requires_grad=True)
+    if use_tape:
+        with ti.ad.Tape(loss):
+            squared_norm(values, loss)
+    else:
+        squared_norm(values, loss)
+        # Forge deliberately allocates external gradients only when needed.
+        assert values.grad is None and loss.grad is None
+        loss.grad = torch.ones_like(loss)
+        squared_norm.grad(values, loss)
+    torch.testing.assert_close(loss.detach(), torch.tensor([14.0], dtype=torch.float64))
+    torch.testing.assert_close(values.grad, 2 * values.detach())

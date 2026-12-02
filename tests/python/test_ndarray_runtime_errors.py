@@ -1,12 +1,14 @@
 """Retired arrays report their lifetime error before host or native access."""
 
+import copy
+
 import numpy as np
 import pytest
 
 import taichi_forge as ti
 
 
-@pytest.mark.parametrize("kind", ["scalar", "vector", "struct"])
+@pytest.mark.parametrize("kind", ["scalar", "vector", "matrix", "struct"])
 @pytest.mark.parametrize("reinitialize", [False, True])
 def test_ndarray_host_access_after_reset(kind, reinitialize):
     ti.init(arch=ti.cpu, offline_cache=False)
@@ -14,6 +16,7 @@ def test_ndarray_host_access_after_reset(kind, reinitialize):
         dtype = {
             "scalar": ti.f32,
             "vector": ti.types.vector(2, ti.f32),
+            "matrix": ti.types.matrix(2, 2, ti.f32),
             "struct": ti.types.struct(x=ti.f32, index=ti.i32),
         }[kind]
         # A structured payload of 1 MiB also exercises retained member views
@@ -22,10 +25,11 @@ def test_ndarray_host_access_after_reset(kind, reinitialize):
         old = ti.ndarray(dtype, shape=size)
         values = old.to_numpy()
         old.from_numpy(values)
-        saved_value = old[0] if kind == "vector" else None
+        saved_value = old[0] if kind in ("vector", "matrix") else None
+        component = (0, 0) if kind == "matrix" else 0
         member = old.field("x") if kind == "struct" else None
         if saved_value is not None:
-            assert saved_value[0] == 0  # Populate the host accessor before reset.
+            assert saved_value[component] == 0  # Populate the host accessor before reset.
 
         ti.reset()
         if reinitialize:
@@ -36,13 +40,14 @@ def test_ndarray_host_access_after_reset(kind, reinitialize):
             lambda: old.from_numpy(values),
             lambda: old.fill(0),
             lambda: old.copy_from(old),
+            lambda: copy.deepcopy(old),
         ]
         if kind != "struct":
             operations.append(lambda: old.fill(1))
         if kind == "scalar":
             operations.extend([lambda: old[0], lambda: old.__setitem__(0, 1)])
         if saved_value is not None:
-            operations.extend([lambda: saved_value[0], lambda: saved_value.__setitem__(0, 1)])
+            operations.extend([lambda: saved_value[component], lambda: saved_value.__setitem__(component, 1)])
         if member is not None:
             operations.extend([member.to_numpy, lambda: member.from_numpy(np.zeros(size, np.float32))])
         for operation in operations:
