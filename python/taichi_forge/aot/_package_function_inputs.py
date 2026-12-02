@@ -102,6 +102,7 @@ class _DeclarationSyntax:
         self.imports = WeakKeyDictionary()
         self.functions = WeakKeyDictionary()
         self.calls = WeakKeyDictionary()
+        self.module_calls = {}
 
 
 _declaration_syntax = ContextVar("aot_declaration_syntax", default=None)
@@ -126,6 +127,17 @@ def invalidate_declaration_syntax(node):
         cache.imports.pop(node, None)
         cache.functions.pop(node, None)
         cache.calls.pop(node, None)
+
+
+def module_call_sites(tree):
+    """Calls in normalized module syntax, shared by the final declaration passes."""
+    cache = _declaration_syntax.get()
+    if cache is not None and tree in cache.module_calls:
+        return cache.module_calls[tree]
+    sites = tuple(node for node in ast.walk(tree) if isinstance(node, ast.Call))
+    if cache is not None:
+        cache.module_calls[tree] = sites
+    return sites
 
 
 def _local_imports(node):
@@ -511,7 +523,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
     from taichi_forge.types.annotations import Template
     from taichi_forge.graph import GraphBuilder
     from taichi_forge.lang.field import ScalarField
-    from taichi_forge.lang.matrix import MatrixField
+    from taichi_forge.lang.matrix import Matrix, MatrixField, Vector
     from taichi_forge.lang.struct import StructField
 
     descriptors = {}
@@ -529,6 +541,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
 
     owners, classes, functions, kernels, kernel_definitions = {}, {}, {}, {}, {}
     cached_sources = set()
+    tensor_formulas = {}
     class_nodes, member_writes = {}, {}
     for module, _, _, _, tree, _, schemas, definitions in sources:
         namespace = vars(imported[module])
@@ -578,6 +591,18 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                 entry = static_member(cls, definition["node"].name, None) if inspect.isclass(cls) else None
             if resource_inventory is not None and inspect.isfunction(entry):
                 functions[entry] = (module, definition["node"])
+                if definition["kind"] in ("func", "real_func"):
+                    from taichi_forge_build._kernel_edits import value_formula_interface
+
+                    node = definition["node"]
+                    args = node.args
+                    result = node.body[-1]
+                    if (not (args.vararg or args.kwarg or args.kwonlyargs or args.defaults)
+                            and isinstance(result, ast.Return) and isinstance(result.value, ast.Call)
+                            and value_formula_interface(node) is not None):
+                        constructor = _source_value(result.value.func, namespace)
+                        if constructor is Matrix or constructor is Vector:
+                            tensor_formulas[entry] = len(args.posonlyargs) + len(args.args)
             kernel = getattr(entry, "_primal", None)
             if kernel is None:
                 continue
@@ -1646,6 +1671,14 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 source_only_calls.add(id(expression))
                                 return None
                         callee, receiver = call_target(expression.func, visiting, bindings)
+                        # Local arithmetic on ordinary device values produces no
+                        # resource identity. Evaluate the operands first: a Field,
+                        # owner or a forwarded resource still needs ordinary tracing.
+                        if (callee in tensor_formulas and receiver is None and not expression.keywords
+                                and len(expression.args) == tensor_formulas[callee]
+                                and all(not isinstance(arg, ast.Starred) and child(arg) is None
+                                        for arg in expression.args)):
+                            return None
                         if consulted is not None:
                             consulted.add(callee)
                         if resource_inventory is not None and receiver is None and callee in functions and callee not in kernels:
@@ -1946,10 +1979,10 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 inventory_input(fact)
 
                 def forward_call(callee, receiver, call, selected_values=None):
-                    if consulted is not None:
-                        consulted.add(callee)
                     if resource_inventory is not None and receiver is None and callee not in kernels:
                         if scope_factory(callee, call) is not None:
+                            if consulted is not None:
+                                consulted.add(callee)
                             return  # Reuse the existing proof; construction performs no device work.
                     values = [receiver] if receiver is not None else []
                     unknown_expansion = any(k.arg is None for k in call.keywords)
@@ -1973,6 +2006,11 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                         positional, keywords = selected_values
                         values = ([receiver] if receiver is not None else []) + list(positional)
                         kwargs = dict(keywords)
+                    if (callee in tensor_formulas and receiver is None and not kwargs and not unknown_expansion
+                            and len(values) == tensor_formulas[callee] and all(item is None for item in values)):
+                        return
+                    if consulted is not None:
+                        consulted.add(callee)
                     signature = inspect.signature(callee)
                     try:
                         # A successful ordinary Host call preserves its explicit

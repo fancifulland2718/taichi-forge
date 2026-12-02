@@ -9685,6 +9685,30 @@ class Model:
 '''
 
 
+@test_utils.test(arch=[ti.cpu], offline_cache=False)
+@pytest.mark.parametrize("argument, independent", [("ti.Vector([self.values[i]])", True), ("self.values", False)])
+def test_graph_inventory_tracks_tensor_formula_resource_arguments(tmp_path, monkeypatch, argument, independent):
+    from taichi_forge.aot._package import _package_source_inputs, _preflight_package
+    from taichi_forge_build._numerical_slice import HostDeclarationQueries
+
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def first_value(q):
+    return ti.Vector([q[0]])
+""").replace("self.values[i] += 1", f"self.values[i] += first_value({argument})[0]")
+    package = _source_package(tmp_path, monkeypatch, source)
+    inputs = _package_source_inputs(package, ti.cpu, None)
+    helper = package.model.first_value
+    queries = HostDeclarationQueries("test", f"{helper.__module__}.{helper.__qualname__}", inputs[0], None)
+    _preflight_package(package, inputs=inputs, portable=True, host_queries=queries)
+    record, = queries.record["queries"]
+    if independent:
+        assert record[0][0] == "inventory"
+        assert (package.Model.__module__ + ".Model", ("values",)) in record[1]
+    else:
+        assert record is None
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 @pytest.mark.parametrize('source_form', ['direct', 'repeated', 'mapping', 'prepared', 'preparation', 'tuple', 'generator'])
 def test_package_write_inventory_resolves_before_its_own_checkpoint(tmp_path, monkeypatch, source_form):

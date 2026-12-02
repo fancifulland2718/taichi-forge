@@ -1926,11 +1926,18 @@ def scope_declarations(
             module, owner_node, declarations, namespace, fail, constructor=constructor, owner_class=owner_class
         )
 
+    def finish(result):
+        # These recursive visitors share the constructor, its ASTs and all
+        # preceding fields. Release that work as soon as the facts are returned.
+        nonlocal dimension, optional_arm, statements, unconditional_statements, source_expression
+        dimension = optional_arm = statements = unconditional_statements = source_expression = None
+        return result
+
     if declaration_constants_only:
         # Preparation-domain discovery needs the parent's fixed definitions
         # before its full schema can use the preparation's boolean domains.
         # This projection does not admit resources or execute either Host path.
-        return {name: item for name, item in declarations.items() if item["kind"] == "constant"}
+        return finish({name: item for name, item in declarations.items() if item["kind"] == "constant"})
 
     for statement in unconditional_statements(constructor.body):
         if isinstance(statement, ast.Expr):
@@ -1941,7 +1948,7 @@ def scope_declarations(
     if declaration_domains_only:
         # A discovery input, not an admitted schema. The complete owner and
         # preparation passes must still validate every allocation and use.
-        return {name: item for name, item in declarations.items() if item["kind"] == "static"}
+        return finish({name: item for name, item in declarations.items() if item["kind"] == "static"})
 
     from ._package_native_storage import owner_member, read_node
 
@@ -3015,4 +3022,4 @@ def scope_declarations(
             "require_le",
         ):
             call._package_resource_metadata = True
-    return declarations
+    return finish(declarations)

@@ -183,6 +183,7 @@ def _owner_schema(
     include_preparation=False,
     functions=None,
     earlier=None,
+    extend_earlier=False,
     inherited=None,
     owner_class=None,
     external_dependencies=None,
@@ -190,7 +191,7 @@ def _owner_schema(
     """Infer types from syntax, never run __init__ or select a model branch."""
     if node.keywords:
         _fail(module, node, "custom owner metaclasses require further support")
-    schema = copy.deepcopy(earlier) if earlier is not None else {}
+    schema = (earlier if extend_earlier else copy.deepcopy(earlier)) if earlier is not None else {}
     for function in construction_functions(node) if functions is None else functions:
         if getattr(function, "_package_preparation_method", False) and not include_preparation:
             continue
@@ -312,6 +313,7 @@ def _owner_schema(
     for name, declaration in schema.items():
         if declaration["kind"] == "dimension":
             check_relation(name, ())
+    del check_relation  # Its recursive closure owns the entire schema.
     return schema
 
 

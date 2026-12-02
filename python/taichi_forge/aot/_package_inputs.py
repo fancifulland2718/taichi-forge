@@ -112,17 +112,17 @@ def resolve_inputs(sources, imported, *, partial=False):
     # syntax. Keep the source sites and Python signatures for these restarts.
     # A later preparation pass gets a fresh index after Host AST normalization.
     from ._package_factories import _source_value
+    from ._package_function_inputs import module_call_sites
 
     @lru_cache(maxsize=1)
     def constructor_sites():
         sites = []
         for name, _, _, _, tree, *_ in sources:
             namespace = vars(imported[name])
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    cls = _source_value(node.func, namespace)
-                    if inspect.isclass(cls):
-                        sites.append(((name, node.lineno, node.col_offset), cls))
+            for node in module_call_sites(tree):
+                cls = _source_value(node.func, namespace)
+                if inspect.isclass(cls):
+                    sites.append(((name, node.lineno, node.col_offset), cls))
         return sites
 
     signature = lru_cache(maxsize=None)(inspect.signature)
