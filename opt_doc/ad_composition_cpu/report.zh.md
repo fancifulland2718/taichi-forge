@@ -1,6 +1,6 @@
-# K｜Forge 可微计算的第一个组合边界
+# K｜Forge 可微组合的能力缺口
 
-**建议 0.8.x 先把一个 CPU 复合算子的 VJP 做对，让一次前向调用只有一个反向负责方，并能保留这次调用所需的数据。** 现有 Tape 已能把普通 kernel 和单个 native 算子接起来。但外层自定义反向与内部 native 反向会重复累加。即使只执行一次反向，重用索引或更新求解器系数也会让它对另一次前向求导。这两个问题都出现在 kernel IR 之外。
+**Forge 已能跨多个普通 kernel 求导。当前最明确的缺口是复合调用能否独占反向，以及它如何保留这一次前向的索引或求解系数。** CPU 反例把这两件事分开了。Warp、Dr.Jit 与 JAX 的实测说明，录制所有权已可定性，DSL 函数与 JVP 能力值得分别调查，求解器的数值语义则需要模拟程序作出选择。[现代 DSL 对照、源码与数据](dsl_gaps.zh.md)
 
 ## 两个会改变设计的实验
 
@@ -36,9 +36,9 @@
 | 算子提供导数 | Python 复合函数已有自定义 VJP，native 有 backward record。在 FwdMode 下，其策略按能力退回 kernel 或显式拒绝。已有 FwdMode 测试表明，被 `grad_replaced` 包住的 kernel 执行 primal，外层没有对应的自定义 JVP 回调。 | AD 层负责一次记录、种子和梯度累加，算子作者提供 VJP/JVP 与所需前向数据。手写 JVP 可用方向差分及转置内积独立验证。求解器可在这层复用转置求解，额外工作是一遍伴随求解和参数收缩。[自定义反向](../../python/taichi_forge/ad/_ad.py#L545) · [FwdMode 对照](../../tests/python/test_ad_suppressed_kernel_mode.py#L9) |
 | 显式反向 Graph / AOT | 普通 `Graph.run` 拒绝活动 Tape/FwdMode。CPU 显式 field 梯度 Graph 可运行。普通 JIT Graph 对需要梯度绑定的 ndarray 调用另有拒绝检查。AOT 可导出 `kernel.grad`，在执行计划中写明顺序、清零、种子与 gradient bindings。实跑的独立消费者和 borrowed runtime 均得到 $d(u^2)/du=2u$。现有 solve-plan 用例的反向到达求解输出 $u$。 | 固定步骤适合部署已知的前后向。要自动反转 Graph，Graph owner 还要处理写入和别名、实际分支、循环次数与前向状态版本。序列化现有计划不会自动产生 $\partial u/\partial b$。[Graph 入口](../../python/taichi_forge/graph/_graph.py#L20128) · [AOT 导出](../../python/taichi_forge/aot/module.py#L52) · [部署用例](../../tests/python/test_aot_solve_plan.py#L111) |
 
-三个参考实现给出了不同层级的落点。Warp 的 `Tape.backward` 逆序处理 launch 和 callable，`record_func` 的数组列表用于梯度清零，保留旧值仍需调用者安排。JAX 将每次前向的 residual 与输出余切一起送给 `bwd`。其线性求解 JVP 组装 $\dot b-\dot A u$，反向要求 transpose solve。Enzyme 在 LLVM 调用点允许 augmented-forward 产生 tape 值并交给 reverse handler，适合函数 ABI 内的计算。Forge 的 Python launch 序列和运行时资源版本还需各自的 owner。三者仅作源码对照。[Warp 1.9.1](https://github.com/NVIDIA/warp/blob/v1.9.1/warp/tape.py#L118-L188) · [JAX 0.5.3 自定义 VJP](https://github.com/jax-ml/jax/blob/jax-v0.5.3/jax/_src/custom_derivatives.py#L841-L856) · [JAX 线性求解](https://github.com/jax-ml/jax/blob/jax-v0.5.3/jax/_src/lax/control_flow/solves.py#L353-L406) · [Enzyme 0.0.180](https://github.com/EnzymeAD/Enzyme/blob/v0.0.180/enzyme/Enzyme/CApi.cpp#L343-L370)
+另一条候选是在 LLVM 调用点生成导数。Enzyme 允许 augmented forward 产生 tape 值并交给 reverse handler，这与 Forge 的设备函数 ABI 相关。它处理的调用点看不到 Python 侧的多次 launch 和外部资源代际。Warp、Dr.Jit 与 JAX 的同输入对照以及物理算例见专项调查。[Enzyme 0.0.180 实现](https://github.com/EnzymeAD/Enzyme/blob/v0.0.180/enzyme/Enzyme/CApi.cpp#L343-L370) · [DSL 缺口调查](dsl_gaps.zh.md)
 
-## 0.8.x 第一项工作的验收点
+## 候选的第一项 0.8.x 工作
 
 建议由 AD 与 primitive 维护者用 **gather → 加权观测** 打通一条路径。外层接管 VJP 时内部 kernel 与 native 服从同一录制决定。使用普通 native 时保留其现有反向。每次调用明确选择只读借用、保存所需值，或用可复现的前向输入重算。在同一 Tape 上调用两次、两次之间重用工作索引，验收两次贡献恰好各累加一次。这样即可判断现有 Tape record 是否够用，再决定是否值得公开 residual 或 JVP 接口。
 
