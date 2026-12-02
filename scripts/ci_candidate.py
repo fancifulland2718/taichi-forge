@@ -19,8 +19,15 @@ def verify_inputs(record, run, run_id, head):
     changed = subprocess.check_output([
         "git", "diff", "--no-renames", "--name-only", "-z", native, head,
     ]).split(b"\0")
-    unsafe = [os.fsdecode(name) for name in changed if name and
-              not name.startswith((b"python/taichi_forge/", b"tests/python/", b"docs/"))]
+    ci_only = {
+        b".github/workflows/testing.yml", b".github/workflows/publish_pypi.yml",
+        b"scripts/ci_candidate.py", b"packaging/constraints/shim-matrix.json",
+    }
+    unsafe = [
+        os.fsdecode(name) for name in changed if name and name not in ci_only
+        and not name.startswith((b"tests/python/", b"tests/release/", b"docs/", b"ci/host-tests/"))
+        and not (name.startswith(b"python/taichi_forge/") and name.endswith(b".py"))
+    ]
     if unsafe:
         raise ValueError(f"Build a runtime from this checkout; changed inputs: {unsafe[:5]}")
     print(f"Linux runtime {native} (run {run_id}); shim checkout {head}")
