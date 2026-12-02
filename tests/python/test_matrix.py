@@ -200,7 +200,7 @@ def test_matrix_ndarray_non_constant_index():
             for j, k in ti.ndrange(2, 2):
                 a[i][j, k] = j * j + k * k
 
-    m = np.empty((5, 2, 2), dtype=np.int32)
+    m = np.empty((5, 2, 2), dtype=np.float32)
     func1(m)
     assert m[1][0, 1] == 1
     assert m[2][1, 0] == 1

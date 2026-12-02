@@ -68,6 +68,23 @@ before reset and load that host copy into the newly allocated ndarray. Saved
 vector element accessors and StructNdarray member views belong to the old
 allocation as well; reacquire them from the new array.
 
+Fields also belong to their creating runtime. Recreate scalar/vector/matrix/struct
+fields and their gradient fields after reset. Old Fields, retained element accessors
+and recompiled kernels accessing them now report a lifetime error instead of the
+observed process crash. After `SNodeTree.destroy()`, saved element accessors report
+that the tree was destroyed; reusing its tree id does not revive those elements.
+A separately retained `node = field.snode` also belongs to the old runtime;
+after reset its shape, parent and node operations reject access. Reacquire it
+from the replacement field.
+
+`ti.types.struct(...)` / `@ti.dataclass` constructors now reject unknown keywords,
+duplicate bindings and excess positional arguments with `TaichiSyntaxError` in
+both Python and kernels. A misspelled `Particle(mas=1)` no longer silently leaves
+`mass` at zero. Filter unrelated configuration keys before expanding a dictionary
+into constructor arguments. Omitted members still default to zero; valid mixed
+positional/keyword calls, nested construction and implicit numeric conversions remain
+supported. This tightens diagnostics for behavior also silently accepted by 1.7.4.
+
 For direct PyTorch tensor autodiff, an ordinary Forge primal call does not
 allocate `.grad` just because `requires_grad=True`. Before manually calling
 `kernel.grad()`, set the output seed explicitly, for example
@@ -94,3 +111,5 @@ These changes are confined to Python argument validation and host-access guards.
 compilation defaults, JIT/AOT mechanisms or native storage. CPU evidence,
 upstream/example references, and the source/released-runtime pairing limitation
 are recorded in the [validation note](python_array_validation.md).
+Further findings, individual status and the unresolved read-only NumPy input issue
+are tracked in the [public API issue inventory (Chinese)](python_api_issue_inventory.md).

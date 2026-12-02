@@ -34,6 +34,7 @@ vendor 库及 Vulkan shader 编译 addon 另有显式依赖。
 | 执行 kernel 并复用 Graph | [快速开始](quickstart.zh.md) |
 | 理解分支变量合并规则 | [语言语义](language_semantics.zh.md) |
 | 迁移 Python ndarray 注解与 NumPy 输入 | [数组兼容性](python_array_migration.zh.md) |
+| 查看公开 Python API 问题与逐项修复状态 | [问题清单](python_api_issue_inventory.md) |
 | 在 kernel 内求解局部方阵 | [局部矩阵求解](local_matrix_solve.zh.md) |
 | 脱离 Python 部署 AOT | [独立 C/C++ SDK](aot_sdk.zh.md) |
 | 导出 Python 数值模块并在 x64、CUDA 或 Vulkan 上调用 | [开发版按定义导出与调用示例](package_aot.zh.md#从一个数值模块到实际调用) |

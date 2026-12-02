@@ -24,6 +24,18 @@ accessors, StructNdarray and retained member views are covered; `deepcopy` check
 its source before a new allocation. Eight lifetime regressions pass without changing
 native resource ownership. See the same migration and validation pages.
 
+FG-PYAPI-03: Field access after reset checks the runtime generation; retained
+element accessors also reuse the existing tree lifetime token. This prevents the
+observed process crash and internal map error after tree destruction. Retained
+SNode wrappers also check the runtime generation. Thirteen subprocess regressions
+cover four field kinds, gradients, saved elements, SNodes and tree-id reuse.
+
+FG-PYAPI-04: struct constructors reject unknown keywords, duplicate bindings and
+excess positional arguments, preserving zero defaults, nesting and implicit casts.
+Seven Python/DSL regressions pass. Both are source fixes awaiting release. See the
+[issue inventory (Chinese)](python_api_issue_inventory.md) for migration impact,
+expanded evidence and the unresolved read-only input issue.
+
 | ID | Affected version | Symptom and fix | Fixed in release |
 | --- | --- | --- | --- |
 | F070-1 | 0.7.0 | A method decorated with `@ti.kernel(opt_level=...)` inside a `@ti.data_oriented` class may require a type annotation for `self` at import. Fixed class-method detection for parameterized decorators, preserving bare `@ti.kernel` and template owner bindings. | 0.7.1 |

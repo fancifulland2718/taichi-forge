@@ -19,6 +19,15 @@ FG-PYAPI-02（`a8e0126` 开发源码）：`ti.reset()` 后保留的 ndarray，�
 StructNdarray 和成员 view；`deepcopy` 也在新分配前检查源数组。8 项生命周期回归通过，
 不改变底层资源所有权。迁移和验证见同上页面。
 
+FG-PYAPI-03：field 在 reset 后的旧对象访问增加 runtime generation 检查，
+保存的元素访问器同时复用现有 tree lifetime 标记。修复已复现的进程段错误及树销毁后的
+内部 map 错误；SNode 包装器独立保存后也检查 reset 代际。13 项子进程回归覆盖四种 field、
+梯度、保存的元素、SNode 及 tree id 复用。
+
+FG-PYAPI-04：结构体构造拒绝未知关键字、重复绑定和多余位置参数，保留省略成员置零、
+嵌套类型及隐式转换。7 项 Python/DSL 回归通过。迁移影响、剩余只读数组问题和扩大验证，
+见[问题清单](python_api_issue_inventory.md)。以上两项均为待发布源码修复。
+
 | 编号 | 受影响版本 | 症状与修复 | 修复发布版本 |
 | --- | --- | --- | --- |
 | F070-1 | 0.7.0 | `@ti.data_oriented` 类中的 `@ti.kernel(opt_level=...)` 方法可能在导入时要求给 `self` 添加类型标注。已修正参数化装饰器的类方法识别；保留裸 `@ti.kernel` 和模板 owner 绑定。 | 0.7.1 |

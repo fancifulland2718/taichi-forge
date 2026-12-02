@@ -1,0 +1,141 @@
+# Python 公共接口：扩大检查与问题清单
+
+接续 `codex/public-python-array-compat` 的 `9e171f4`；远端基线仍是
+`c1d7167a5e84483f4b4c3f5a29936b1a1d0ee9cd`。本轮先记录可复现的问题，再逐项处置。
+参照上游 Taichi 1.7.4；验证继续使用 CPU、Forge 0.7.1 build 2 的发行 shim。
+
+| 编号 | 优先级 | 现象与影响 | 依据／处置状态 |
+| --- | --- | --- | --- |
+| H-05 | 高 | reset 后的旧 field 从 Python 读取导致进程段错误；常见于交互环境重新初始化后仍持有旧对象 | 已修复：沿用 runtime generation，在 Field 及保存的 host accessor 解引用前拒绝。8 个独立进程回归覆盖 reset 前后初始化、四种 field、梯度、保存的元素及旧 kernel；没有改变原生所有权 |
+| H-06 | 中 | `writeable=False` 的 NumPy 数组仍被 kernel 原地修改 | 本分支与上游均复现。现有 Graph effects 对返回值／AD kernel 不透明，不能安全承担全部只读检查。已通知用户，保留原行为及跨 owner 交接，见下节 |
+| H-07 | 中 | `ti.types.struct` 构造器静默忽略未知关键字、重复绑定和多余位置参数 | 已修复：Python/DSL 入口报 `TaichiSyntaxError`。7 项回归通过；保留省略成员置零、嵌套类型、混合位置／关键字、关键字顺序及隐式转换 |
+| H-08 | 低 | `test_matrix_ndarray_non_constant_index` 用 `mat2<f32>` 注解接收 `np.int32` | 已调整为 `np.float32` 并通过；保留原有动态索引数值检查，另一段 `vector<i32>` 测试仍使用整数输入 |
+| H-09 | 中 | 单独销毁 SNodeTree 后，保留的向量／矩阵／结构体元素访问器报内部 `IndexError: _Map_base::at` | 已修复：host accessor 保留现有 field-layout lifetime 标记，进入原生方法前报告树已销毁。3 项回归确认 tree id 复用不会使旧元素重新有效，且新分配及其他树不受影响 |
+| H-10 | 高 | reset 后独立保留的 SNode 包装器访问 `shape` 导致段错误，绕过 Field 的检查 | 已修复：SNode 原生指针访问增加 runtime generation 检查。2 项子进程回归覆盖 leaf/parent、shape、parent、deactivate 和字符串显示，以及新分配不受影响 |
+| H-11 | 高 | CPU 稀疏 struct-for 分块不整除时漏掉活动单元 | 成套 Forge build 2 和上游 1.7.4 均漏掉索引 510、511、1023。固定起点源码已有向上取整修复和回归；当前 wheel 无法验证这段源码，移交原生发布验收，未改本分支的 runtime 代码 |
+
+## 最小复现
+
+H-05 必须先在独立进程运行：旧版本可能崩溃。
+
+```python
+import taichi_forge as ti
+ti.init(arch=ti.cpu)
+old = ti.field(ti.i32, shape=4)
+old[0] = 17
+ti.reset()
+ti.init(arch=ti.cpu)
+fresh = ti.field(ti.i32, shape=4)
+fresh.fill(23)
+print(old[0])
+```
+
+H-06（把 `increment` 换为仅求和的 kernel，读取应继续可用）：
+
+```python
+import numpy as np
+import taichi_forge as ti
+ti.init(arch=ti.cpu)
+
+@ti.kernel
+def increment(a: ti.types.ndarray()):
+    for i in a:
+        a[i] += 1
+
+a = np.arange(3, dtype=np.int32)
+a.setflags(write=False)
+increment(a)
+print(a)  # 当前为 [1, 2, 3]，writeable 仍为 False。
+```
+
+H-07：
+
+```python
+record = ti.types.struct(x=ti.i32, y=ti.f32)
+record(x=3, typo=7)  # typo 被忽略，y 仍为 0
+record(3, x=7)       # x=7 被忽略
+record(3, 4, 5)      # 第三个值被忽略
+```
+
+H-10 可在 H-05 的 reset 前保存 `node = old.snode`，reset 后改为访问
+`node.shape`。独立进程原始探针 `probe_saved_snode.py` 退出 139，输出在
+`/workspace/scratch/saved-snode-after-reset.log`。
+
+H-11 的现有回归为
+`tests/python/test_struct_for.py::test_cpu_sparse_struct_for_uneven_splits`。
+使用 `ti.root.pointer(ti.i, 125).bitmasked(ti.i, 512)`，激活首个 leaf 全部单元和
+第二个 leaf 的奇数索引，再对活动 field 遍历计数；上游及发行 Forge 均遗漏上述三项。
+`/workspace/scratch/probe_sparse_uneven_iteration.py` 是可切换包名的独立复现，
+输出为 `sparse-uneven-{released,upstream}.log`。
+
+## 当前证据
+
+- 结构类型、嵌套结构、offset、函数参数／返回值和基础类型：150 项通过。
+  日志：`/workspace/scratch/python-api-expanded-contracts.log`。
+- 矩阵、切片、构造、布尔参数、类型检查和提升：149 通过、4 跳过、H-08 一项失败。
+  日志：`/workspace/scratch/python-api-expanded-values.log`。
+- H-05 探针：`/workspace/scratch/probe_field_lifetime.py`；输出：
+  `field-lifetime-reset-{forge,released,upstream}.log`。
+- H-06/H-07 探针：`/workspace/scratch/probe_public_candidates.py`；输出：
+  `public-candidates-{forge,upstream}.log`。
+- H-05/H-07/H-08 首轮修复：16 项通过。日志：`python-api-inventory-targeted-after.log`。
+  相关 field、FieldsBuilder、NumPy IO、结构体、offset、矩阵和 bulk assignment：
+  388 通过、6 跳过。日志：`python-api-field-struct-related.log`。
+- H-07 修改前：6 失败、1 通过，日志 `struct-constructor-before.log`。
+- H-09 修改前：3 失败，日志 `field-tree-lifetime-before.log`；探针
+  `probe_saved_field_tree.py` 和 `saved-field-tree-before.log` 保留原始内部异常。
+- 加入 H-09 后复测生命周期、结构体参数、FieldsBuilder、结构体 offset 和 H-08：
+  **42 项通过**，日志 `python-api-inventory-final-targeted.log`。
+- 结构体经函数参数、返回值及 AD 的相邻路径：29 通过、52 未选中，
+  日志 `struct-calls-and-ad-after.log`。
+- 加入 H-10 后复测生命周期、FieldsBuilder、offset 和 struct-for：52 通过、H-11
+  一项失败。日志 `python-api-snode-and-field-after.log`；不把这次运行写成全通过。
+- `ti.template()` field、data-oriented owner 和显式替换成员的 reset 探针通过：
+  旧 field 被拒绝，新 owner、同一个 kernel 接收新 field、旧 owner 显式换上新 field
+  都继续工作。探针／输出：`probe_template_field_reset.py`、`template-field-reset-after.log`。
+
+回归入口（生命周期测试在子进程中执行，避免原生崩溃终止整个测试 worker）：
+
+```bash
+PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
+  tests/python/test_field_runtime_errors.py \
+  tests/python/test_struct_constructor_arguments.py \
+  tests/python/test_matrix.py::test_matrix_ndarray_non_constant_index -q
+```
+
+## H-06：只读输入的分析边界与交接
+
+期望行为是允许读取只读输入、在 kernel 写入前拒绝对它的写入。仅查看 NumPy 的
+`flags.writeable` 不足以区分两种调用；为了绕过问题而强制所有输入可写，会破坏合法读取。
+
+已在 CPU 查询正式 `Program._kernel_resource_effects`：普通赋值 kernel 报
+`access="write"`，原子加报 `access="atomic"`；返回数组求和结果的只读 kernel 和
+调用 real_func 的返回值 kernel 均报 `opaque=true`、`blocker="callable_boundary"`，
+没有完整 effects。源码 `taichi/analysis/graph_kernel_metadata.cpp` 在 kernel 带返回值
+或处于 AD 模式时提前返回，这是 Graph 分析的现有用途边界。
+
+建议编译分析／外部数组绑定维护者提供独立于 Graph 可组合性的每参数读写摘要，明确未知
+访问的处理，再让 Python 参数绑定对只读 NumPy 输入使用它。应同时验证普通只读、写入、
+原子、返回值、real_func、AD，以及成功调用后把同一数组改成只读；不能用首次调用缓存
+替代每次检查 `writeable`。本任务不为这项检查改写原生分析或引入静默复制策略。
+
+详细探针和输出：`/workspace/scratch/probe_readonly_effects.py`、
+`readonly-effects-cpu.log`。当前仍存在写入只读数组的缺口，不能宣称已修复。
+
+## H-11：已有源码修复的原生发布验收
+
+上游 `cpu_struct_for_block_helper` 使用 `element_size / element_split` 向下取整。
+512 个单元分为 5 份时只能覆盖 510 个位置，与实际遗漏吻合。本分支固定起点已在
+`taichi/runtime/llvm/runtime_module/runtime.cpp` 使用
+`1 + (element_size - 1) / element_split`，末端同时由 leaf 上界截断。
+本轮没有修改这段代码；单元范围的源码分析不能替代配套原生执行验证。
+建议原生构建／发布维护者把既有 uneven-splits 回归纳入 wheel 验收。
+
+## 下一步检查
+
+继续检查单独销毁树后保存的 SNode 包装器，以及相关初始化／资源入口的剩余候选。
+当前代际检查已覆盖 reset，不能据此推断同一 runtime 内所有 SNode 对象的失效都已处理。
+H-06 和 H-11 保留明确交接；持续目标保持运行。
+
+前一阶段的两项 `Program.fill_uint64` 配套验证仍保持原结论，见
+[验证记录](python_array_validation.md)。本清单不将其重复算作新发现。

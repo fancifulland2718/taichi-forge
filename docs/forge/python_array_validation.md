@@ -215,3 +215,7 @@ AD 输出中的 PyTorch non-leaf `.grad` 和调用非 Taichi 函数的警告有�
 `taichi/program/program.{h,cpp}` 和 `taichi/python/export_lang.cpp`，由原生构建／发布维护者
 用当前源码产物复测；最小复现见上节。没有据此认定成套 0.7.1 wheel 存在填充缺陷。
 GPU、当前完整原生构建以及长期模拟尚未实测。本分支的改动可以独立审阅，既有 PR 保持草稿。
+
+用户要求继续扩大检查后，新一轮问题与逐项修复记录移至
+[公开接口问题清单](python_api_issue_inventory.md)，包括 field 过期访问崩溃、
+结构体参数诊断和只读 NumPy 输入的分析边界。前面的阶段计数保留为历史证据。

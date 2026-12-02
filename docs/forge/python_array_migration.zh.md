@@ -57,6 +57,19 @@ reset 后复用注解与复用数组分配是两回事：再次 `ti.init()` 后�
 要保留数据，应在 reset 前调用 `to_numpy()`，再将主机副本载入新 ndarray。
 保存的向量元素访问器和 StructNdarray 成员 view 也属于旧分配，需要从新数组重新取得。
 
+field 同样属于创建它的 runtime：reset 后应重新创建 scalar/vector/matrix/struct field
+及其梯度对象。旧 Field、保留的元素访问器和再次编译的旧 kernel 访问会报告生命周期错误，
+避免原先的进程段错误。单独调用 `SNodeTree.destroy()` 后，保存的元素访问器也会明确
+报告树已销毁；tree id 被新分配复用不会使旧元素重新有效。
+reset 前独立取得的 `node = field.snode` 也属于旧 runtime，之后访问其 shape、parent
+或操作该节点会报告过期错误，应从新 field 重新取得。
+
+`ti.types.struct(...)`／`@ti.dataclass` 构造现在拒绝未知关键字、重复绑定和多余位置参数，
+Python 和 kernel 内调用都报告 `TaichiSyntaxError`。例如 `Particle(mas=1)` 不会再
+因拼错 `mass` 而静默得到零值；把含其他配置项的字典展开为参数前，应先选出成员键。
+省略成员仍置零，合法的位置／关键字混合调用、嵌套构造及隐式数值转换保留。
+这项错误诊断收紧也修补了上游 1.7.4 的静默忽略行为。
+
 直接使用 PyTorch tensor 的自动微分时，Forge 的普通 primal 调用不会仅因
 `requires_grad=True` 而分配 `.grad`。手动调用 `kernel.grad()` 前应显式设置输出种子，
 例如 `output.grad = torch.ones_like(output)`；`ti.ad.Tape(loss)` 会设置 loss 种子。
@@ -78,3 +91,5 @@ Forge 使用 `import taichi_forge as ti` 和独立版本号。StructNdarray、st
 这些改动限于 Python 参数校验及数据访问前的有效性检查，不改变默认编译配置、JIT/AOT 机制或原生存储。
 CPU 验证、上游／示例依据，以及开发源码与发行 runtime 的配套限制，见
 [验证记录](python_array_validation.md)。
+后续扩大检查、逐项状态及只读 NumPy 输入的未解决问题，见
+[公开接口问题清单](python_api_issue_inventory.md)。
