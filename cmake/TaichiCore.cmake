@@ -974,23 +974,20 @@ if(TI_WITH_PYTHON)
             message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
             message("LLVM include dirs ${LLVM_INCLUDE_DIRS}")
             add_definitions(${LLVM_DEFINITIONS})
-
-            if(LINUX)
-                # The prebuilt Linux shim consumes LLVM header-only ADTs but
-                # deliberately has no DT_NEEDED edge to libLLVM/LLVMSupport.
-                # LLVM's generated abi-breaking.h explicitly supports this
-                # mode; otherwise every binding translation unit retains an
-                # unresolved Enable/DisableABIBreakingChecks sentinel. The
-                # native runtime build remains fully ABI-checked.
-                foreach(_ti_pybind_target IN LISTS _ti_pybind_compile_targets)
-                    target_compile_definitions(${_ti_pybind_target}
-                        PRIVATE LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING=1)
-                endforeach()
-            endif()
         endif()
     endif()
 
     if(TI_WITH_SPLIT_PYTHON_RUNTIME)
+        if(LINUX AND TI_WITH_LLVM)
+            # Both source-built and prebuilt-runtime shims use LLVM header-only
+            # ADTs without linking libLLVM/LLVMSupport. LLVM explicitly supports
+            # this mode; otherwise bindings retain an unresolved ABI sentinel.
+            # The native runtime itself remains fully ABI-checked.
+            foreach(_ti_pybind_target IN LISTS _ti_pybind_compile_targets)
+                target_compile_definitions(${_ti_pybind_target}
+                    PRIVATE LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING=1)
+            endforeach()
+        endif()
         foreach(_ti_pybind_target IN LISTS _ti_pybind_compile_targets)
             target_compile_definitions(${_ti_pybind_target}
                 PRIVATE TI_WITH_SPLIT_PYTHON_RUNTIME)
@@ -1137,8 +1134,6 @@ if(TI_WITH_PYTHON)
                 gfx_program_impl
                 opengl_program_impl
                 vulkan_program_impl
-                spirv_codegen
-                gfx_runtime
                 common_rhi
                 interop_rhi
                 cpu_rhi
@@ -1147,6 +1142,13 @@ if(TI_WITH_PYTHON)
                 llvm_rhi
                 opengl_rhi
                 vulkan_rhi)
+
+            # These targets exist even when no SPIR-V backend is enabled.
+            # Pulling their objects into a CPU-only runtime also pulls in the
+            # SPIR-V creator, conflicting with the disabled-backend stub.
+            if(TI_WITH_OPENGL OR TI_WITH_VULKAN OR TI_WITH_DX11 OR TI_WITH_METAL)
+                list(APPEND _ti_runtime_native_targets spirv_codegen gfx_runtime)
+            endif()
 
             if(TI_WITH_RUNTIME_C_API)
                 include(cmake/TaichiCAPISources.cmake)

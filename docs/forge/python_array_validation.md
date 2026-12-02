@@ -523,3 +523,87 @@ TI_COMPILE_TIER=full PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu
 两者保留为后续独立工作。
 复现、前后原生身份、构建命令、原始性能数据和补丁保存于
 `/workspace/artifacts/python-api-reference-ad-validation.tar.gz`。
+
+## 独立 CPU AOT runtime：构建、导出与消费
+
+接续 `4ab435f`，补齐此前缺少独立 runtime 的验证。仍在
+`codex/public-python-array-compat`，没有推送或推进 PR。此前的缺库失败记录保留；
+本阶段已构建匹配源码的 `libtaichi_runtime.so` 和 Python shim，并安装公共 C API SDK。
+
+### 构建中确认并修复的 H-23
+
+- `TI_WITH_C_API=OFF`、`TI_WITH_RUNTIME_C_API=ON` 时，SDK 脚本依赖另一路径间接加载
+  `CMakePackageConfigHelpers`，直接配置失败。现在由使用它的 SDK 脚本明确加载。
+- split runtime 强制汇集了始终存在的 `spirv_codegen`／`gfx_runtime` OBJECT targets，
+  CPU-only 配置的空 creator 与真实 SPIR-V creator 因此重复定义。现在沿用 core 已有的
+  OpenGL／Vulkan／DX11／Metal 启用条件选择这些对象，未启用 GPU 后端。
+- CPU AOT loader 的 CUDA metadata 查询缺少 `TI_WITH_CUDA` 条件，链接出的共享库仍引用
+  `CUDAContext::get_instance()`，加载失败。现在 CUDA include 与查询一起受同一条件控制。
+- 源码构建的 Linux split shim 未使用已有的 LLVM header-only 设置，导入时报
+  `llvm::DisableABIBreakingChecks` 未解析。将预编译-runtime shim 已用的设置移到两种
+  split 构建的共同位置；14 个绑定编译单元一致，原生 runtime 的 LLVM ABI 校验仍开启。
+
+这些改动修复构建依赖与编译边界，没有改 kernel 默认选项、缓存格式或执行时热路径。
+初次构建复用了 LLVM SDK，未重新构建 LLVM；后续修复只重编译受影响目标并链接。
+SDK 安装需要的三份未初始化子模块许可证按仓库 gitlink 的固定提交补齐，来源和哈希记录在
+`/workspace/artifacts/cpu-aot-validation/sdk-license-sources.json`，未改变子模块版本。
+
+配置为 Linux x86_64、GCC 14.2、LLVM 20.1.7、clang 19.1.7 runtime bitcode、Python 3.12、
+pybind11 3.1.0，宿主 `-O0 -g0 -DNDEBUG`。CUDA／Vulkan／其他 GPU 后端关闭。
+这不是发行优化构建，不据此判断发行性能。CPU AOT 消费者仍包含 LLVM；加载／prepare
+可能编译 bitcode，独立消费并不表示消费端完全没有编译工作。
+
+最终 native SHA-256 为
+`f85473ceea94fcee5534e8c5ea670d0a57a5e1897511962c9c9ac4814815ff24`；安装后的库哈希相同。
+源码配置身份为 `4ab435f` 加本阶段补丁，完整命令、shim／runtime bitcode 哈希和导出审计
+保存在 `build-identity.json`。ELF 审计通过：1612 个导出，含 118 个公共 C API；
+没有未解析的 Taichi 符号，也没有导出被禁止的第三方 API。
+
+### 执行证据与复现
+
+| 检查 | 结果 | 日志（`/workspace/artifacts/cpu-aot-validation/`） |
+| --- | --- | --- |
+| 此前缺库的 real_func identity 测试＋两项新进程回归 | 3 通过 | `targeted-aot.log` |
+| AOT/JIT 共存、借用与销毁、显式梯度、ArgPack、unified 动态尺寸及相邻数组／引用／AD | 45 通过，无跳过 | `related-tests.log` |
+| 已有 LLVM shim 配置回归 | 1 通过 | `packaging-test.log` |
+| SDK 安装及原有 C++ 示例构建 | 通过 | `sdk-install-final.log`、`cpp-consumer-build.log` |
+| C++ 直接调用和 Graph 前向／反向 | 通过 | `bundle-run.log` |
+| 普通／unified `.tcm`，仅 runtime 的 Python 子进程 | 均通过，禁止导入 DSL／NumPy | `bundle-run.log` |
+| 打包并解压到另一目录后的相同消费入口 | C++／Python 均通过，实际加载解压目录内的 runtime | `relocated-run.log` |
+
+3 项定向测试包含在 45 项中，不累加。新增
+`test_cpu_aot_real_function_references_in_standalone_process` 在 `python -S` 子进程里确认
+两个不同函数体不会混用，局部／ndarray 标量引用正确，prepare 后重复执行正确，资源正常销毁。
+已有共存回归另行覆盖 pure、AOT-first 和 JIT-first 三种进程路径。
+
+```bash
+bash /workspace/artifacts/cpu-aot-validation/run-related-tests.sh
+bash /workspace/artifacts/cpu-aot-bundle/run.sh
+```
+
+可下载的运行包为 `/workspace/artifacts/cpu-aot-bundle.tar.gz`，证据包为
+`/workspace/artifacts/cpu-aot-validation.tar.gz`，包含补丁、命令、原始日志与 SHA-256。
+
+交付包包含 SDK、C++ 程序、runtime-only Python 源码、生产／消费脚本和以下产物：
+
+- `modules/forward_reverse/`：`y = x*x + 2*x`，`x=[1,2,3,4]`，得到
+  `y=[3,8,15,24]`、`dx=[4,6,8,10]`；C++ 还验证负梯度种子的 Graph 调用。
+- `modules/references-bc.tcm` 与 `modules/references-unified-bc-library.tcm`：
+  标量返回、两个 real_func 函数体和标量引用更新。直接执行一次、prepare 后执行两次，
+  结果为 `[19,22,25,28]`，输入保持 `[1,2,3,4]`。
+
+### 新确认但未修复的 H-24
+
+同一会话先普通 bc 导出，再为相同 `real_func` 导出 unified bitcode，会报告
+`Unified LLVM requires a pre-device helper body`。每种格式在新进程内导出和消费均通过。
+这不是含义不明的输入：普通导出将 `Function::ir` 降到 `InitialIR` 之后，而 unified
+writer 要求较早阶段的定义。最小复现及失败后 JIT 仍返回正确结果的证据为：
+
+```bash
+bash /workspace/artifacts/cpu-aot-validation/run-validation.sh \
+  /workspace/artifacts/cpu-aot-validation/repro_real_func_export_order.py
+```
+
+建议下一步由编译／AOT 的函数定义生命周期路径处理这个顺序依赖，比较按需再生成与保留
+原始 IR 的成本。这里没有为所有函数新增常驻 IR 副本，也没有改写 JIT/AOT 生命周期。
+本次两个格式分别在新进程导出，未将导出顺序问题记为通过；原始失败和复现日志都保留。

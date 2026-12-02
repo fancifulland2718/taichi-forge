@@ -12,6 +12,13 @@ cmake --build BUILD --target taichi_c_api
 cmake --install BUILD --prefix SDK --component TaichiSDK
 ```
 
+For a shared Python/runtime build configured with
+`TI_WITH_SPLIT_PYTHON_RUNTIME=ON` and `TI_WITH_RUNTIME_C_API=ON`, build
+`taichi_runtime` instead of `taichi_c_api`. The same `TaichiSDK` install command
+exports its public C API, headers and LLVM runtime resources; a second C API
+library is not required. Build `taichi_python` as well to use the matching Python
+producer from that build.
+
 Generate an artifact separately for each backend, using the matching Forge build:
 
 ```sh

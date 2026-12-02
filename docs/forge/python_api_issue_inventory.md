@@ -42,6 +42,8 @@ H-06 和 H-14 的机制问题由本分支直接修复，不以交接说明作为
 | H-20 | 高 | Python 绑定初始化时 `arg_v` 析构发生 invalid free | 已修复当前构建：普通／split 绑定编译目标统一 `PYBIND11_DETAILED_ERROR_MESSAGES`，不再依赖包含顺序；两种配置均覆盖 14 个编译单元。CPU 原生执行回归 52 通过。此为 Forge 已定位缺陷，未判定为上游不存在的独有问题 |
 | H-21 | 高 | 把 dense field 元素传给 real_func 的标量 ti.ref，报 Global Ptrs should have been lowered | 已修复 CPU dense 引用地址 lowering。官方 1.7.4 的最小复现因此终止进程（退出 -6），修复前 Forge 报 RuntimeError；修复后引用更新 field、局部变量及数组读取均正确，冷／热缓存通过。稀疏引用的激活语义未扩展 |
 | H-22 | 中 | 前向 AD 即使只读取外部常量数组，也在 GlobalPtr 类型断言处失败 | 官方 1.7.4 和 Forge 均已复现；与 H-06 的末尾回写不同，失败发生在 forward AD IR 变换。暂不改变 external dual 传播合同，也不把忽略数组导数作为修复；见 `probe_forward_ad_external_array.py` |
+| H-23 | 高 | 从源码构建的 CPU split runtime／公共 C API 无法完成配置、链接或导入 | 已修复四个构建缺口：SDK 缺少 CMake helper、禁用的 SPIR-V 对象被强制链接、CPU AOT loader 残留 CUDA 符号、源码构建 shim 漏用已有 LLVM header-only 设置。匹配 CPU 库、SDK 安装、独立 C++／Python 消费、45 项相邻回归均通过；见验证记录的独立 AOT 阶段 |
+| H-24 | 中 | 同一会话先普通 bc 导出，再用相同 real_func 导出 unified bitcode，报 requires a pre-device helper body | 已确认、未修复。两种格式单独导出／独立执行通过；顺序复用时 Function IR 已超过 InitialIR，unified helper 无法取得原始函数体。失败后普通 JIT 仍可执行。这是合法输入下的 Forge 导出复用问题，需在编译／AOT owner 内协调函数定义保留或再生成策略，避免无条件增加每个函数的 IR 副本 |
 
 ## 最小复现
 
