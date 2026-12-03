@@ -8436,8 +8436,10 @@ Ndarray *Program::create_ndarray_impl(
             program_impl_->get_compute_device()->get_compute_stream();
         auto [cmdlist, res] = stream->new_command_list_unique();
         TI_ASSERT(res == RhiResult::success);
-        cmdlist->buffer_fill(view->ndarray_alloc_.get_ptr(0),
-                             view->get_element_size() * view->get_nelement(),
+        const auto bytes = arch == Arch::vulkan ? kBufferSizeEntireSize
+                                                : view->get_element_size() *
+                                                      view->get_nelement();
+        cmdlist->buffer_fill(view->ndarray_alloc_.get_ptr(0), bytes,
                              /*data=*/0);
         stream->submit_synced(cmdlist.get());
       }
@@ -8937,6 +8939,53 @@ void Program::fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val) {
   // This is a temporary solution to bypass device api on LLVM backends.
   program_impl_->fill_ndarray(
       ndarray->ndarray_alloc_, bytes / sizeof(uint32_t), val);
+}
+
+RuntimeCompletion Program::submit_vulkan_readback(
+    const std::vector<const Ndarray *> &sources,
+    Ndarray *staging) {
+  auto guard = acquire_runtime_resource_submission_guard();
+  TI_ERROR_IF(
+      compile_config().arch != Arch::vulkan || !staging || sources.empty(),
+      "Batched readback requires Vulkan sources and host-readable staging");
+  auto owners = sources;
+  owners.push_back(staging);
+  auto leases = acquire_ndarray_leases(owners);
+  TI_ERROR_IF(!staging->is_host_readable(),
+              "Readback staging must be host readable");
+  const auto capacity = staging->get_nelement() * staging->get_element_size();
+  std::vector<std::pair<DevicePtr, std::size_t>> ranges;
+  std::size_t bytes = 0;
+  for (const auto *source : sources) {
+    TI_ERROR_IF(!source || source == staging,
+                "Invalid batched readback source");
+    const auto size = source->get_nelement() * source->get_element_size();
+    TI_ERROR_IF(size > capacity - bytes, "Readback exceeds staging capacity");
+    ranges.emplace_back(source->ndarray_alloc_.get_ptr(), size);
+    bytes += size;
+  }
+  TI_ERROR_IF(bytes != capacity || !bytes, "Readback staging size mismatch");
+  const auto target = staging->ndarray_alloc_;
+  pin_ndarray_launch_leases(leases);
+  enqueue_compute_op_lambda(
+      [ranges = std::move(ranges), target, bytes](Device *, CommandList *cmd) {
+        cmd->memory_barrier();
+        std::size_t offset = 0;
+        for (const auto &[source, size] : ranges) {
+          if (size)
+            cmd->buffer_copy(target.get_ptr(offset), source, size);
+          offset += size;
+        }
+        // Complete transfer reads before a later dispatch overwrites a source.
+        cmd->memory_barrier();
+        cmd->buffer_transition(
+            target.get_ptr(), bytes,
+            {BufferBarrierStage::Transfer, BufferBarrierAccess::TransferWrite,
+             BufferBarrierStage::Host, BufferBarrierAccess::HostRead});
+      },
+      {});
+  mark_runtime_submission_pending();
+  return record_runtime_completion();
 }
 
 void Program::copy_ndarray_fast(Ndarray *dst, Ndarray *src) {

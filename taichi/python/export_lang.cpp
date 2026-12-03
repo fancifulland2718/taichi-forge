@@ -3288,6 +3288,8 @@ void export_lang(py::module &m) {
           py::arg("layout") = ExternalArrayLayout::kNull,
           py::return_value_policy::reference,
           py::call_guard<py::gil_scoped_release>())
+      .def("_submit_vulkan_readback", &Program::submit_vulkan_readback,
+           py::call_guard<py::gil_scoped_release>())
       .def("delete_ndarray", &Program::delete_ndarray,
            py::call_guard<py::gil_scoped_release>())
       .def(
