@@ -195,5 +195,29 @@ class InlineSyntax(ast.NodeVisitor):
         return tuple(dependencies)
 
 
+class IndependentValueSyntax(InlineSyntax):
+    """Check a helper that receives only scalar/tensor values by copy."""
+
+    def __init__(self, tree, tensor_return):
+        self.tensor_return = tensor_return
+        super().__init__(tree)
+
+    def visit_Subscript(self, expr):
+        if not isinstance(expr.ctx, ast.Load):
+            self.safe = False
+        self.visit(expr.value)
+        self.visit(expr.slice)
+
+    def visit_Call(self, expr):
+        if expr is self.tensor_return:
+            # The caller already resolved the terminal Vector/Matrix constructor.
+            for arg in expr.args:
+                self.visit(arg)
+            for keyword in expr.keywords:
+                self.visit(keyword)
+        else:
+            super().visit_Call(expr)
+
+
 class UnsupportedInlineResult(Exception):
     """An otherwise pure body returned a Python object instead of a scalar."""

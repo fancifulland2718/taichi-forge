@@ -1,5 +1,4 @@
 """Update independently outlined value functions using their recorded typed call contracts."""
-import ast
 import copy
 import hashlib
 import importlib
@@ -9,7 +8,6 @@ import shutil
 import zipfile
 from collections import defaultdict
 from pathlib import Path
-from types import ModuleType
 
 from ._sealed_callers import _payload
 
@@ -120,8 +118,9 @@ def compile_values(request, table):
     from taichi_forge._lib import core
     from taichi_forge.aot._package_capture_cache import _annotation
     from taichi_forge.lang import impl
+    from taichi_forge.lang._function_library import resolves_tensor_constructor
     from taichi_forge.lang.kernel_impl import KernelArgument
-    from ._kernel_edits import formula_return, value_formula_interface
+    from ._kernel_edits import formula_return, independent_value_body
 
     options = dict(request.get("options") or {})
     for key in ("default_fp", "default_ip"):
@@ -144,19 +143,8 @@ def compile_values(request, table):
         tree, _ = source._definition.acquire(cache=True)
         node = tree.body[0]
         returned = formula_return(node)
-        call = returned.value if returned else None
-        ctor = call.func if isinstance(call, ast.Call) else None
-        known = False
-        if isinstance(ctor, ast.Attribute) and isinstance(ctor.value, ast.Name):
-            owner = source.func.__globals__.get(ctor.value.id)
-            constructor = vars(owner).get(ctor.attr) if isinstance(owner, ModuleType) else None
-            shadowed = (ctor.value.id in {arg.name for arg in source.arguments} or any(
-                isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store) and item.id == ctor.value.id
-                for item in ast.walk(node)))
-            known = not shadowed and (constructor is ti.Vector or constructor is ti.Matrix)
-        if isinstance(call, ast.Call) and not known:
-            continue
-        if value_formula_interface(node, known_tensor_constructor=known) is None:
+        known = returned is not None and resolves_tensor_constructor(source, returned.value)
+        if not independent_value_body(source, tree, tensor_constructor=known):
             continue
         typed = {}
         for abi in table[name]:

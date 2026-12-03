@@ -11,14 +11,11 @@ from ._package_capture_cache import _annotation, _callable, _syntax
 
 
 def _local_formula(function):
-    from taichi_forge_build._kernel_edits import value_formula_interface
+    from taichi_forge_build._kernel_edits import independent_value_body
 
     tree, _ = function._definition.acquire(cache=True)
     inferred = getattr(function, "_infer_tensor_return", False)
-    interface = value_formula_interface(tree.body[0], known_tensor_constructor=inferred)
-    # Only inferred tensor returns have resolved their constructor to Forge's
-    # Vector/Matrix. Explicit value returns can reuse straight arithmetic.
-    return interface is not None and (inferred or interface == "value")
+    return independent_value_body(function, tree, tensor_constructor=inferred)
 
 
 def _map(pairs):

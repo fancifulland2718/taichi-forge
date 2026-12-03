@@ -6,9 +6,24 @@ import inspect
 from types import ModuleType
 
 
-def _fresh_tensor_return(source, body, value):
+def resolves_tensor_constructor(source, value):
     from taichi_forge.lang.matrix import Matrix, Vector
 
+    if not isinstance(value, ast.Call):
+        return False
+    target = value.func
+    base = target.value if isinstance(target, ast.Attribute) else target
+    if not isinstance(base, ast.Name) or base.id in source.func.__code__.co_varnames + source.func.__code__.co_cellvars:
+        return False
+    obj = source._definition.scope().get(base.id)
+    if isinstance(target, ast.Attribute):
+        # Inspect imported modules without evaluating descriptors on user objects.
+        obj = vars(obj).get(target.attr) if isinstance(obj, ModuleType) else None
+    return obj is Matrix or obj is Vector
+
+
+def _fresh_tensor_return(source, tree, value):
+    body = tree.body[0].body
     # A straight-line value helper returning a tensor literal owns its result.
     # Keep arbitrary calls (including recursion) on their normal inline path.
     if not isinstance(value, ast.Call) or len(value.args) != 1:
@@ -25,17 +40,13 @@ def _fresh_tensor_return(source, body, value):
                 isinstance(node, (ast.Attribute, ast.Subscript))
                 for target in stmt.targets for node in ast.walk(target)):
             return False
+    if not resolves_tensor_constructor(source, value):
+        return False
     if any(isinstance(node, ast.Call) and node is not value for stmt in body for node in ast.walk(stmt)):
-        return False
-    target = value.func
-    base = target.value if isinstance(target, ast.Attribute) else target
-    if not isinstance(base, ast.Name) or base.id in source.func.__code__.co_varnames + source.func.__code__.co_cellvars:
-        return False
-    obj = source._definition.scope().get(base.id)
-    if isinstance(target, ast.Attribute):
-        # Inspect imported modules without evaluating descriptors on user objects.
-        obj = vars(obj).get(target.attr) if isinstance(obj, ModuleType) else None
-    return obj is Matrix or obj is Vector
+        from taichi_forge_build._kernel_edits import independent_value_body
+
+        return independent_value_body(source, tree, tensor_constructor=True)
+    return True
 
 
 class FunctionLibrary:
@@ -68,7 +79,7 @@ class FunctionLibrary:
                 values = value.elts if isinstance(value, ast.Tuple) else [value]
                 parameters = {arg.name: i for i, arg in enumerate(source.arguments)}
                 infer_tensor = (supported and self.infer_tensor_returns and len(returns) == 1
-                                and returns[0] is body[-1] and _fresh_tensor_return(source, body, value))
+                                and returns[0] is body[-1] and _fresh_tensor_return(source, tree, value))
                 origins = parameters.copy()
                 # A leading "result = operand" declares a DSL local of the
                 # operand's type, including its tensor shape and precision.
@@ -130,10 +141,9 @@ class FunctionLibrary:
                                 supported = False
             serial_value = False
             if self.infer_tensor_returns and (supported or infer_tensor):
-                from taichi_forge_build._kernel_edits import value_formula_interface
+                from taichi_forge_build._kernel_edits import independent_value_body
 
-                result = value_formula_interface(tree.body[0], known_tensor_constructor=infer_tensor)
-                serial_value = result == "value" or infer_tensor and result is not None
+                serial_value = independent_value_body(source, tree, tensor_constructor=infer_tensor)
             self._function_templates[source] = (supported or infer_tensor, projection, infer_tensor, serial_value)
         return self._function_templates[source]
 

@@ -50,15 +50,26 @@ def value_formula_interface(fn, *, known_tensor_constructor=False):
         if isinstance(expr, ast.Name):
             return expr.id in names
         if isinstance(expr, ast.Constant):
-            return type(expr.value) in (int, float)
+            return type(expr.value) in (bool, int, float)
         if isinstance(expr, (ast.List, ast.Tuple)):
             return all(map(local, expr.elts))
         if isinstance(expr, ast.Subscript):
-            return local(expr.value) and isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is int
+            return local(expr.value) and local(expr.slice)
         if isinstance(expr, ast.UnaryOp):
-            return isinstance(expr.op, (ast.UAdd, ast.USub)) and local(expr.operand)
-        return (isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult))
-                and local(expr.left) and local(expr.right))
+            return local(expr.operand)
+        if isinstance(expr, ast.BinOp):
+            # The outlined ABI admits only scalar and tensor values. Changing
+            # the operation on those operands cannot introduce a resource.
+            # The compiler still lowers the exact expression and checks its result type.
+            return local(expr.left) and local(expr.right)
+        if isinstance(expr, ast.Compare):
+            return (all(isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in expr.ops)
+                    and local(expr.left) and all(map(local, expr.comparators)))
+        if isinstance(expr, ast.BoolOp):
+            return all(map(local, expr.values))
+        if isinstance(expr, ast.IfExp):
+            return all(map(local, (expr.test, expr.body, expr.orelse)))
+        return False
 
     returned = formula_return(fn)
     if returned is None or returned.value is None:
@@ -99,6 +110,27 @@ def value_formula_interface(fn, *, known_tensor_constructor=False):
         return tuple(shape(item) for item in node.elts) if isinstance(node, (ast.Tuple, ast.List)) else 0
 
     return (ast.dump(result.func), shape(literal))
+
+
+def independent_value_body(source, tree, *, tensor_constructor=False):
+    """Can this body run with just the recorded scalar/tensor call ABI?"""
+    node = tree.body[0]
+    interface = value_formula_interface(node, known_tensor_constructor=tensor_constructor)
+    if interface == "value" or tensor_constructor and interface is not None:
+        return True
+
+    # Use the frontend's existing identity-based proof for pure DSL operations.
+    # It also checks aliases and local shadowing without executing user code.
+    from taichi_forge.lang.ast._inline_ir import IndependentValueSyntax
+
+    returned = formula_return(node) if tensor_constructor else None
+    proof = IndependentValueSyntax(tree, returned.value if returned is not None else None)
+    if not proof.safe:
+        return False
+    dependencies = proof.dependency_key(source._definition.scope())
+    # A global numerical value needs its own invalidation record. Intrinsics
+    # and primitive types are already covered by the toolchain identity.
+    return dependencies is not None and all(key[0] in ("call", "dtype") for _, _, key in dependencies)
 
 
 def _definitions(nodes):

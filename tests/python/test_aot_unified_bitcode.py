@@ -1365,7 +1365,15 @@ def test_unified_serial_and_parallel_calls_share_an_editable_value_function(tmp_
                 value += transform(q)[0]
             return value
         """)
-    for label, text, value in (("base", source, 7), ("edit", source.replace("q[0] + q[1]", "q[0] * q[1]"), 12)):
+    formula = "q[0] + q[1]"
+    for label, expression, value in (
+        ("base", formula, 7),
+        ("multiply", "q[0] * q[1]", 12),
+        ("divide", "q[0] / q[1]", 0.75),
+        ("select", "q[1] % q[0] if q[0] < q[1] else q[0]", 1),
+        ("intrinsic", "ti.sqrt(q[1]) + ti.abs(q[0])", 5),
+    ):
+        text = source.replace(formula, expression)
         path.write_text(text, encoding="utf8")
         cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="serial-formula",
                                  unified_library=(src, tmp_path / "cache"))
