@@ -1,25 +1,52 @@
 """Shared typed function boundaries for package builds and JIT compilation."""
 
 import ast
+import builtins
 import copy
 import inspect
 from types import ModuleType
 
 
-def resolves_tensor_constructor(source, value):
-    from taichi_forge.lang.matrix import Matrix, Vector
-
-    if not isinstance(value, ast.Call):
-        return False
-    target = value.func
+def _global_callable(source, target):
     base = target.value if isinstance(target, ast.Attribute) else target
     if not isinstance(base, ast.Name) or base.id in source.func.__code__.co_varnames + source.func.__code__.co_cellvars:
-        return False
-    obj = source._definition.scope().get(base.id)
+        return None
+    obj = source._definition.scope().get(base.id, vars(builtins).get(base.id))
     if isinstance(target, ast.Attribute):
         # Inspect imported modules without evaluating descriptors on user objects.
         obj = vars(obj).get(target.attr) if isinstance(obj, ModuleType) else None
-    return obj is Matrix or obj is Vector
+    return obj
+
+
+def resolves_tensor_constructor(source, value):
+    from taichi_forge.lang.matrix import Matrix, Vector
+
+    constructor = _global_callable(source, value.func) if isinstance(value, ast.Call) else None
+    return constructor is Matrix or constructor is Vector
+
+
+def _numeric_return_expression(source, tree, value):
+    """A numerical operation on value parameters can keep its own result ABI."""
+    from taichi_forge.lang import ops
+    from taichi_forge.types import primitive_types
+
+    if isinstance(value, ast.Call):
+        callee = _global_callable(source, value.func)
+        # An explicit DSL cast produces a typed value even if its operand was
+        # computed earlier in the function. Compile that expression to learn its dtype.
+        return callee is ops.cast or id(callee) in primitive_types.type_ids
+    if not isinstance(value, (ast.BinOp, ast.UnaryOp)):
+        return False
+    # A single arithmetic expression on value parameters is also a device
+    # value. Keep wholly Python results and sequence arithmetic available for static use.
+    body = tree.body[0].body
+    if len(body) > 1 and not (len(body) == 2 and ast.get_docstring(tree.body[0]) is not None):
+        return False
+    parameters = {arg.name for arg in source.arguments}
+    terms = tuple(ast.walk(value))
+    return (any(isinstance(n, ast.Name) and n.id in parameters for n in terms)
+            and all(isinstance(n, (ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop,
+                                   ast.Constant, ast.Name, ast.Load)) for n in terms))
 
 
 def _fresh_tensor_return(source, tree, value):
@@ -53,7 +80,7 @@ class FunctionLibrary:
     # A consumer that lowers typed array references can retain the descriptor
     # across a helper call. Native LLVM calls use their ordinary expanded ABI.
     array_descriptor_arguments = False
-    infer_tensor_returns = False
+    infer_value_returns = False
 
     def __init__(self):
         self.functions = {}
@@ -68,7 +95,8 @@ class FunctionLibrary:
             tree, _ = source._definition.acquire(cache=True)
             returns = [node for node in ast.walk(tree) if isinstance(node, ast.Return)]
             projection = ()
-            infer_tensor = False
+            numeric_expression = False
+            tensor_constructor = False
             supported = not any(
                 isinstance(node, ast.Attribute) and node.attr in ("simt", "SharedArray", "loop_config")
                 for node in ast.walk(tree)
@@ -78,8 +106,9 @@ class FunctionLibrary:
                 value = returns[0].value
                 values = value.elts if isinstance(value, ast.Tuple) else [value]
                 parameters = {arg.name: i for i, arg in enumerate(source.arguments)}
-                infer_tensor = (supported and self.infer_tensor_returns and len(returns) == 1
-                                and returns[0] is body[-1] and _fresh_tensor_return(source, tree, value))
+                if supported and self.infer_value_returns and len(returns) == 1 and returns[0] is body[-1]:
+                    tensor_constructor = _fresh_tensor_return(source, tree, value)
+                    numeric_expression = not tensor_constructor and _numeric_return_expression(source, tree, value)
                 origins = parameters.copy()
                 # A leading "result = operand" declares a DSL local of the
                 # operand's type, including its tensor shape and precision.
@@ -140,11 +169,12 @@ class FunctionLibrary:
                             ):
                                 supported = False
             serial_value = False
-            if self.infer_tensor_returns and (supported or infer_tensor):
+            if self.infer_value_returns and (supported or tensor_constructor or numeric_expression):
                 from taichi_forge_build._kernel_edits import independent_value_body
 
-                serial_value = independent_value_body(source, tree, tensor_constructor=infer_tensor)
-            self._function_templates[source] = (supported or infer_tensor, projection, infer_tensor, serial_value)
+                serial_value = independent_value_body(source, tree, tensor_constructor=tensor_constructor)
+            infer_value = tensor_constructor or (numeric_expression and serial_value)
+            self._function_templates[source] = (supported or infer_value, projection, infer_value, serial_value)
         return self._function_templates[source]
 
     def library_function(self, source, args, *, dependencies=None, analysis=None):
@@ -152,11 +182,11 @@ class FunctionLibrary:
 
         Infer value parameters from DSL operands, never from a model sample.
         A terminal projection retains its parameter types. A portable package
-        may also declare a fresh tensor return from the typed DSL expression.
+        may also infer a value return from the lowered DSL expression.
         """
-        if not self.function_library or not (self.thread_local_call or self.infer_tensor_returns):
+        if not self.function_library or not (self.thread_local_call or self.infer_value_returns):
             return None
-        supported, projection, infer_tensor, serial_value = self._function_template(source)
+        supported, projection, infer_value, serial_value = self._function_template(source)
         if not supported or not self.thread_local_call and not serial_value:
             return None
 
@@ -221,13 +251,15 @@ class FunctionLibrary:
             signature.append((index, str(dtype), shape))
         if not source._can_auto_promote(arguments, allow_spirv=self.allow_spirv):
             return None
-        if (infer_tensor or not self.thread_local_call) and any(
+        if (infer_value or not self.thread_local_call) and any(
                 id(arg.annotation) not in primitive_types.type_ids and not isinstance(arg.annotation, MatrixType)
                 for arg in arguments):
             return None
         # A pure value helper has no loop or task-local resources. A serial
         # device call may use the same outlined ABI as a parallel caller.
         # Leave all-Python operands available to compile-time evaluation.
+        if infer_value and all(type(arg) in (int, float, bool) for arg in args):
+            return None
         if not self.thread_local_call and not any(isinstance(arg, Expr) for arg in args):
             return None
         returns = source.return_type
@@ -275,7 +307,7 @@ class FunctionLibrary:
             Func.function_counter += 1
             function.arguments = arguments
             function.return_type = returns
-            function._infer_tensor_return = infer_tensor
+            function._infer_value_return = infer_value
             function.is_real_function = True
             function._copy_value_arguments = True
             function.compiled = None

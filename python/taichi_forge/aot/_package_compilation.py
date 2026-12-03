@@ -28,7 +28,7 @@ class PackageCompilation(FunctionLibrary):
     def __init__(self, *, portable=False):
         super().__init__()
         self.portable = portable
-        self.infer_tensor_returns = portable
+        self.infer_value_returns = portable
         self.module = None
         self.kernels = {}
         self.candidate_indices = {}

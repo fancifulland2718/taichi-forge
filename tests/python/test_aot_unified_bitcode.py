@@ -1194,8 +1194,9 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
         assert (tmp_path / "abi" / name).read_bytes() == (tmp_path / "fresh" / name).read_bytes()
 
 
-@pytest.mark.parametrize("frozen", [False, True], ids=["producer", "scheduler"])
-def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monkeypatch, frozen):
+@pytest.mark.parametrize(("frozen", "tuple_result"), [(False, False), (True, False), (True, True)],
+                         ids=["producer", "scheduler", "tensor-to-tuple"])
+def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monkeypatch, frozen, tuple_result):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_build._kernel_edits import source_bodies
     from taichi_forge_runtime.aot import load_package
@@ -1224,8 +1225,13 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
         """)
     if not frozen:
         source = source.replace("def scale(x: ti.types.vector(1, ti.i32)):", "def scale(x):")
+    if tuple_result:
+        source = source.replace("scale(x)[i]", "scale(x)[0]")
     edited = source.replace("x[0] * 2", "x[0] * 0.5")
-    assert source_bodies(source.encode())[0] == source_bodies(edited.encode())[0]
+    if tuple_result:
+        edited = edited.replace("ti.Vector([x[0] * 0.5])", "(x[0] * 0.5, x[0])")
+    else:
+        assert source_bodies(source.encode())[0] == source_bodies(edited.encode())[0]
     for label, text in (("seed", source), ("same-type", source.replace("x[0] * 2", "x[0] * 11")), ("hot", edited)):
         path.write_text(text, encoding="utf8")
         cache = tmp_path / "cache"
@@ -1254,6 +1260,62 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
             assert (pkg.host.first([5]), pkg.host.second([5])) == (2.5, 7.5)
     finally:
         ti.reset()
+
+
+def test_unified_scalar_return_cast_only_rebuilds_users_when_result_type_changes(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "scalar_result.py"
+    source = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.func
+        def amount(x: ti.i32):
+            return x
+        @ti.kernel
+        def first(x: ti.i32) -> ti.f32:
+            return amount(x)
+        @ti.kernel
+        def second(x: ti.i32) -> ti.f32:
+            return 2.0 * amount(x)
+        @ti.kernel
+        def unrelated(x: ti.i32) -> ti.i32:
+            return x + 4
+        """)
+    for label, expression, expected in (
+        ("seed", "x", 7),
+        ("cast_to_int", "ti.cast(x * 0.5, ti.i32)", 3),
+        ("float_result", "x * 0.5", 3.5),
+        ("still_float", "ti.cast(x * 0.25, ti.f32)", 1.75),
+        ("int_again", "int(x * 0.5)", 3),
+        ("still_int", "int(x + 0.75)", 7),
+    ):
+        path.write_text(source.replace("return x\n", f"return {expression}\n"), encoding="utf8")
+        cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="scalar-result",
+                                 unified_library=(src, tmp_path / "cache"))
+        out = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), out, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+        if label in ("cast_to_int", "still_float", "still_int"):
+            assert stats["standalone_value_functions"] == ["scalar_result.amount"]
+            assert stats["helper_caller_relinks"] == stats["unified_root_emissions"] == 0
+        elif label in ("float_result", "int_again"):
+            assert set(stats["rebuilt_kernels"]) == {"scalar_result.first", "scalar_result.second"}
+            assert stats["unified_root_emissions"] == 2
+        ti.init(arch=ti.cpu, enable_fallback=False)
+        try:
+            with ti.aot.borrow_runtime() as runtime, load_package(runtime, out) as package:
+                assert (package.host.first(7), package.host.second(7), package.host.unrelated(7)) == (
+                    expected, 2 * expected, 11)
+        finally:
+            ti.reset()
 
 
 def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, monkeypatch):

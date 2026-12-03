@@ -24,6 +24,7 @@ from taichi_forge.lang.ast._uniform_schedule import (
     _bound, scalar_statement, snapshot_schedule_arguments, uniform_range_schedule,
 )
 from taichi_forge.lang.exception import (
+    _UnsupportedValueReturn,
     TaichiIndexError,
     TaichiSyntaxError,
     TaichiTypeError,
@@ -976,12 +977,25 @@ class ASTTransformer(Builder):
                 ctx.returned = ReturnStatus.ReturnedVoid
             return None
         if ctx.is_kernel or ctx.is_real_function:
-            if ctx.is_real_function and getattr(ctx.func, "_infer_tensor_return", False):
+            if ctx.is_real_function and getattr(ctx.func, "_infer_value_return", False):
                 value = node.value.ptr
-                shape, dtype = value.get_shape(), value.element_type()
-                result = matrix.VectorType(shape[0], dtype) if len(shape) == 1 else MatrixType(*shape, 2, dtype)
+                if type(value) in (bool, int, float):
+                    value = Expr(value)
+                if not isinstance(value, Expr):
+                    raise _UnsupportedValueReturn("Expected a scalar or tensor value from an outlined helper")
+                if value.is_tensor():
+                    shape, dtype = value.get_shape(), value.element_type()
+                    if len(shape) not in (1, 2):
+                        raise _UnsupportedValueReturn(f"Unsupported outlined tensor return shape: {shape}")
+                    result = matrix.VectorType(shape[0], dtype) if len(shape) == 1 else MatrixType(*shape, 2, dtype)
+                else:
+                    # The scalar rvalue type already includes any cast performed by the helper.
+                    dtype = value.ptr.get_rvalue_type()
+                    result = next((t for t in primitive_types.all_types if t == dtype), None)
+                    if result is None:
+                        raise _UnsupportedValueReturn(f"Unsupported outlined value return type: {dtype}")
                 kernel_arguments.decl_ret(result)
-                ctx.inferred_tensor_return = (result,)
+                ctx.inferred_value_return = (result,)
                 ctx.ast_builder.create_kernel_exprgroup_return(
                     expr.make_expr_group([value]), _ti_core.DebugInfo(ctx.get_pos_info(node))
                 )

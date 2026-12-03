@@ -6,16 +6,19 @@ import zipfile
 from collections import defaultdict
 from functools import cached_property
 
+from taichi_forge.lang._function_library import resolves_tensor_constructor
+
 from ._component import _definition
 from ._package_capture_cache import _annotation, _callable, _syntax
 
 
 def _local_formula(function):
-    from taichi_forge_build._kernel_edits import independent_value_body
+    from taichi_forge_build._kernel_edits import formula_return, independent_value_body
 
     tree, _ = function._definition.acquire(cache=True)
-    inferred = getattr(function, "_infer_tensor_return", False)
-    return independent_value_body(function, tree, tensor_constructor=inferred)
+    returned = formula_return(tree.body[0])
+    tensor = returned is not None and resolves_tensor_constructor(function, returned.value)
+    return independent_value_body(function, tree, tensor_constructor=tensor)
 
 
 def _map(pairs):

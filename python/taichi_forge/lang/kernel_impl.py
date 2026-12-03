@@ -681,7 +681,7 @@ class Func:
         self.taichi_functions[key.instance_id] = fn
         self.compiled[key.instance_id] = func_body
         self.taichi_functions[key.instance_id].set_function_body(func_body)
-        return getattr(ctx, "inferred_tensor_return", None)
+        return getattr(ctx, "inferred_value_return", None)
 
     def extract_arguments(self):
         sig = self._definition.signature

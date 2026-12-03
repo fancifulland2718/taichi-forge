@@ -31,6 +31,10 @@ class TaichiTypeError(TaichiCompilationError, TypeError):
     pass
 
 
+class _UnsupportedValueReturn(TaichiTypeError):
+    """The helper's result cannot use the single scalar/tensor call ABI."""
+
+
 class TaichiRuntimeError(RuntimeError):
     """Thrown when the compiled program cannot be executed due to unspecified reasons."""
 

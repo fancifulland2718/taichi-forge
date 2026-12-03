@@ -119,6 +119,7 @@ def compile_values(request, table):
     from taichi_forge.aot._package_capture_cache import _annotation
     from taichi_forge.lang import impl
     from taichi_forge.lang._function_library import resolves_tensor_constructor
+    from taichi_forge.lang.exception import _UnsupportedValueReturn
     from taichi_forge.lang.kernel_impl import KernelArgument
     from ._kernel_edits import formula_return, independent_value_body
 
@@ -160,12 +161,15 @@ def compile_values(request, table):
             fn = copy.copy(source)
             fn.arguments = [KernelArgument(t, a.name, a.default) for t, a in zip(args, source.arguments)]
             fn.is_real_function = fn._copy_value_arguments = True
-            fn._infer_tensor_return = source.return_type is None
+            fn._infer_value_return = source.return_type is None
             fn.compiled, fn.taichi_functions = {}, {}
             before = rt.inside_kernel
             rt.inside_kernel = True
             try:
                 inferred = fn.do_compile(core.FunctionKey(attr, source.func_id, len(typed)), [None] * len(args), [None] * len(args))
+            except _UnsupportedValueReturn:
+                # The edited helper needs the caller's ordinary return handling.
+                break
             finally:
                 rt.inside_kernel = before
             ret = source.return_type or inferred
