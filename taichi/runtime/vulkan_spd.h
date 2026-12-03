@@ -21,6 +21,10 @@ struct VulkanSpdCommands {
   std::unordered_map<std::string, uint64_t> statistics;
 };
 
+bool fits_vulkan_spd_layout(const ImageParams &source,
+                            const ImageParams &output,
+                            bool clamp);
+
 VulkanSpdCommands prepare_vulkan_spd(vulkan::VulkanDevice &device,
                                      const ImageParams &source_parameters,
                                      DeviceAllocation source,

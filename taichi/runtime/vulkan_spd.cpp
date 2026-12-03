@@ -13,6 +13,26 @@ struct SpdResources final : vkapi::DeviceObj {
 };
 }  // namespace
 
+bool fits_vulkan_spd_layout(const ImageParams &src, const ImageParams &dst,
+                            bool clamp) {
+  const auto levels = dst.mip_levels;
+  if (!src.x || !src.y || src.x > 4096 || src.y > 4096 ||
+      levels < 1 || levels > 12)
+    return false;
+  if (!clamp)
+    return dst.x == src.x / 2 && dst.y == src.y / 2 &&
+           (src.x >> levels) && (src.y >> levels);
+  const auto physical_base = [](uint32_t n) {
+    uint32_t result = 1;
+    while (result * 2 < n)
+      result *= 2;
+    return result;
+  };
+  return std::max(src.x, src.y) > 1 && dst.x == physical_base(src.x) &&
+         dst.y == physical_base(src.y) &&
+         (std::max(dst.x, dst.y) >> (levels - 1));
+}
+
 VulkanSpdCommands prepare_vulkan_spd(vulkan::VulkanDevice &device,
                                      const ImageParams &src_params,
                                      DeviceAllocation src,
@@ -29,12 +49,9 @@ VulkanSpdCommands prepare_vulkan_spd(vulkan::VulkanDevice &device,
                   src_params.z != 1 || dst_params.z != 1,
               "SPD requires distinct local 2D images and retained owners.");
   // This is the standalone SPD 2.0 algorithm contract, not an allocation cap.
-  TI_ERROR_IF(width < 2 || height < 2 || width > 4096 || height > 4096 ||
-                  dst_params.x != width / 2 || dst_params.y != height / 2 ||
-                  levels < 1 || levels > 12 || (width >> levels) < 1 ||
-                  (height >> levels) < 1,
-              "SPD requires half-size output and 2D mip levels within a "
-              "2..4096 source.");
+  TI_ERROR_IF(!fits_vulkan_spd_layout(src_params, dst_params, false) &&
+                  !fits_vulkan_spd_layout(src_params, dst_params, true),
+              "SPD source, output extent or mip level count is incompatible.");
   TI_ERROR_IF(!((src_params.format == BufferFormat::r32f &&
                  dst_params.format == BufferFormat::r32f) ||
                 ((src_params.format == BufferFormat::rgba8 ||
@@ -79,7 +96,10 @@ VulkanSpdCommands prepare_vulkan_spd(vulkan::VulkanDevice &device,
   resources->bindings->rw_buffer(1, *resources->counter);
   for (uint32_t mip = 0; mip < levels; ++mip)
     resources->bindings->rw_image(mip + 2, dst, mip);
-  const uint32_t groups_x = (width + 63) / 64, groups_y = (height + 63) / 64;
+  // The source callback clamps to the real image. Cover all physical output
+  // texels, including padded tiles later consumed by the final workgroup.
+  const uint32_t groups_x = (std::max(width, 2u * dst_params.x) + 63) / 64;
+  const uint32_t groups_y = (std::max(height, 2u * dst_params.y) + 63) / 64;
   VulkanSpdCommands prepared;
   prepared.record_inline = [resources, groups_x, groups_y,
                             levels](CommandList *commands) {

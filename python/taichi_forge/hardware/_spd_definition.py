@@ -15,16 +15,17 @@ class SpdDefinition:
     source_layout: tuple
     output_layout: tuple
     shader: SpirvShader
+    boundary: str = "crop"
     native: NativeDefinition = field(init=False)
 
     @classmethod
-    def from_images(cls, source, output, reduction, words):
+    def from_images(cls, source, output, reduction, words, boundary="crop"):
         def layout(image):
             fmt, shape, levels, _ = image._creation_metadata
             return fmt.name, tuple(shape), levels
 
         shader = SpirvShader(struct.pack(f"<{len(words)}I", *words), "compute")
-        return cls(reduction, layout(source), layout(output), shader)
+        return cls(reduction, layout(source), layout(output), shader, boundary)
 
     def __post_init__(self):
         digest = hashlib.sha256()
@@ -37,6 +38,10 @@ class SpdDefinition:
         # Preserve the native expected-plan certificate byte for byte.
         text("forge.spd.plan.v1")
         text(self.reduction)
+        parameters = dict(reduction=self.reduction)
+        if self.boundary != "crop":
+            text(self.boundary)
+            parameters["boundary"] = self.boundary
         for fmt, shape, levels in (self.source_layout, self.output_layout):
             text(fmt)
             digest.update(struct.pack("<4Q", *shape, 1, levels))
@@ -44,7 +49,7 @@ class SpdDefinition:
         object.__setattr__(
             self,
             "native",
-            NativeDefinition("spd", "plan", dict(reduction=self.reduction, expected_plan=digest.hexdigest())),
+            NativeDefinition("spd", "plan", dict(parameters, expected_plan=digest.hexdigest())),
         )
 
     @property

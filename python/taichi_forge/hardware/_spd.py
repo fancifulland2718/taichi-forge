@@ -21,11 +21,13 @@ from taichi_forge.lang.exception import TaichiRuntimeError
 class VulkanSpdPlan:
     """Prepare standalone FidelityFX SPD against fixed source/output textures.
 
-    Source level zero is read on device. Output level zero is half its size;
-    all allocated output levels are written in one dispatch. The supported
-    source formats are R32F, RGBA8 and RGBA32F; output is matching-channel FP32.
-    Width/height are 2..4096, with no additional 1D tail after the short axis
-    reaches one. Odd trailing texels are cropped at each reduction level.
+    One dispatch reduces source level zero into all allocated output levels.
+    Sources can be R32F, RGBA8 or RGBA32F. Output has matching FP32 channels.
+    The default crop mode takes source axes of 2..4096, halves them with floor
+    division, and stops when the shorter axis reaches one. With boundary="clamp",
+    MIN/MAX accept axes of 1..4096 with at least one axis larger than one.
+    They retain odd edges and the 1D tail in a power-of-two output. level_shapes
+    gives the logical rectangle at each output LOD. Extra texels are edge padding.
     No gamma conversion or NaN propagation policy is implied.
 
     ``source_path`` names the official standalone v2.0 ``ffx-spd`` directory;
@@ -36,7 +38,21 @@ class VulkanSpdPlan:
 
     graph_runtime_lifetime_check_required = False
 
-    def __init__(self, source, output, *, source_path, compiler_path, reduction="mean"):
+    @staticmethod
+    def output_layout(shape, *, boundary="crop"):
+        """Return the required physical base size and maximum output mip count."""
+        if len(shape) != 2 or any(type(n) is not int or not 1 <= n <= 4096 for n in shape):
+            raise ValueError("SPD requires a 2D source of size 1..4096")
+        if boundary == "crop":
+            if min(shape) < 2:
+                raise ValueError("SPD crop requires source dimensions in 2..4096")
+            return tuple(n // 2 for n in shape), min(shape).bit_length() - 1
+        if boundary != "clamp" or max(shape) == 1:
+            raise ValueError("SPD requires crop or clamp and at least one output level")
+        physical = tuple(1 << max(0, (n - 1).bit_length() - 1) for n in shape)
+        return physical, (max(shape) - 1).bit_length()
+
+    def __init__(self, source, output, *, source_path, compiler_path, reduction="mean", boundary="crop"):
         self._closed = True
         program = impl.get_runtime().prog
         if program is None or active_backend() != "vulkan":
@@ -51,12 +67,15 @@ class VulkanSpdPlan:
                 or image.num_dims != 2
             ):
                 raise ValueError("SPD requires live 2D textures from the active runtime")
-        if source is output or any(size < 2 or size > 4096 for size in source.shape):
-            raise ValueError("SPD requires distinct source/output and source dimensions in 2..4096")
-        if output.shape != tuple(size // 2 for size in source.shape):
-            raise ValueError("SPD output level zero must be half the source dimensions")
-        if output.mip_levels > min(source.shape).bit_length() - 1:
-            raise ValueError("SPD output levels cannot extend past the source's shorter axis")
+        physical, max_levels = self.output_layout(source.shape, boundary=boundary)
+        if boundary == "clamp" and reduction == "mean":
+            raise ValueError("SPD clamp supports min or max")
+        if source is output or output.shape != physical or output.mip_levels > max_levels:
+            raise ValueError(f"SPD requires a distinct output of shape {physical} with at most {max_levels} levels")
+        self.level_shapes = tuple(
+            tuple((n + (1 << i) - 1) >> i if boundary == "clamp" else n >> i for n in source.shape)
+            for i in range(1, output.mip_levels + 1)
+        )
         formats = {
             Format.r32f: "r32f",
             Format.rgba8: "rgba8",
@@ -79,7 +98,7 @@ class VulkanSpdPlan:
         self._runtime_prog = program
         self._runtime_generation = int(impl.runtime_generation())
         self._source, self._output = source, output
-        self._definition = SpdDefinition.from_images(source, output, reduction, shader)
+        self._definition = SpdDefinition.from_images(source, output, reduction, shader, boundary)
         self._handle = create(source.tex, output.tex, self._definition.shader_words)
         self._closed = False
         try:
@@ -93,7 +112,7 @@ class VulkanSpdPlan:
                     formats[output.fmt],
                     output.mip_levels,
                     reduction,
-                    "floor-crop",
+                    "floor-crop" if boundary == "crop" else "ceil-clamp",
                 )
             )
             # Paths and live allocations are observations, not physical strategy.
@@ -124,6 +143,8 @@ class VulkanSpdPlan:
             **self._statistics,
             **self._facts,
             "reduction": self._definition.reduction,
+            "boundary": self._definition.boundary,
+            "logical_level_shapes": self.level_shapes,
             "physical_plan_id": self._physical_id,
             "graph_integration": "root_ordered",
             "gpu_sequence": "retained_secondary_commands",

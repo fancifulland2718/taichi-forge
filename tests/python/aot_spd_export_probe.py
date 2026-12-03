@@ -1,6 +1,7 @@
 """Consume exported SPD Graphs without producer Python or compiler dependencies."""
 
 import json
+import os
 from pathlib import Path
 import statistics
 import sys
@@ -17,11 +18,11 @@ def main(mode, artifact):
         ti.init(arch=ti.vulkan, offline_cache=False)
         runtime = ti.aot.borrow_runtime()
     else:
-        runtime = Runtime("vulkan")
+        runtime = Runtime("vulkan", device_index=int(os.environ.get("TI_TEST_VULKAN_DEVICE_INDEX", "0")))
     folder = Path(artifact).parent
     spec = json.loads((folder / "spec.json").read_text())
     width, height = spec["shape"]
-    total = sum((width >> (i + 1)) * (height >> (i + 1)) for i in range(spec["levels"]))
+    total = sum(w * h for w, h in spec["sizes"])
     costs = []
     with runtime:
         start = time.perf_counter()
@@ -41,13 +42,13 @@ def main(mode, artifact):
                 parameters=dict(format="r32f", storage=True, shape=shape, mip_levels=levels),
                 bindings=dict(pixels=frame["seed"]) if levels == 1 else {},
             )
-            for shape, levels in (([width, height], 1), ([width // 2, height // 2], spec["levels"]))
+            for shape, levels in (([width, height], 1), (spec["physical"], spec["levels"]))
         ]
         blob = runtime.host_blob((folder / "shader.spv").read_bytes())
         spd = runtime.native_resource(
             "spd",
             "plan",
-            parameters=dict(reduction=spec["reduction"], expected_plan=spec["expected_plan"]),
+            parameters={k: spec[k] for k in ("reduction", "boundary", "expected_plan") if k in spec},
             bindings=dict(source=images[0], output=images[1], shader=blob),
         )
         blob.close()
@@ -69,7 +70,7 @@ def main(mode, artifact):
                     write(frame["scale"], [scale])
                     call()
                     pixels = [scale * ((x * 17 + y * 31) % 251) / 256 for y in range(height) for x in range(width)]
-                    expected = pyramid(pixels, width, height, spec["levels"], spec["reduction"])
+                    expected = pyramid(pixels, width, height, spec["levels"], spec["reduction"], spec.get("boundary", "crop"))
                     assert read(frame["result"]) == read(frame["dresult"]) == expected
                     loss = sum(x * x / 2 for x in expected)
                     assert abs(read(frame["loss"])[0] - loss) < max(3e-6, loss * 3e-5)

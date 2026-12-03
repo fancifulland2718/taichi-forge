@@ -19,7 +19,7 @@ struct SpdDescription {
   static constexpr uint32_t version = 1;
   std::shared_ptr<NativeSampledImage> source, output;
   std::shared_ptr<NativeHostBlobResource> shader;
-  std::string reduction, expected;
+  std::string reduction, expected, boundary;
 };
 
 std::string expected_contract(const Json &p) {
@@ -70,6 +70,8 @@ std::string contract(const SpdDescription &d) {
   };
   text("forge.spd.plan.v1");
   text(d.reduction);
+  if (d.boundary != "crop")
+    text(d.boundary);
   for (const auto &image : {d.source, d.output}) {
     const auto &p = image->parameters();
     text(format(p.format));
@@ -87,6 +89,11 @@ void validate_plan(Device &device, const SpdDescription &d) {
   local(device, d.source);
   local(device, d.output);
   local(device, d.shader);
+#ifdef TI_WITH_VULKAN
+  if (!fits_vulkan_spd_layout(d.source->parameters(), d.output->parameters(),
+                              d.boundary == "clamp"))
+    throw std::invalid_argument("SPD image layout contract mismatch");
+#endif
   const auto &bytes = d.shader->bytes();
   if (bytes.size() < 5 * sizeof(uint32_t) || bytes.size() % sizeof(uint32_t))
     throw std::invalid_argument("SPD requires complete SPIR-V words");
@@ -274,17 +281,21 @@ void register_spd_operations(NativeOperationRegistry &registry) {
   registry.register_schema<SpdDescription>(
       "spd", "plan", {"source", "output", "shader"},
       [](const Json &p) -> NativeOperationRegistry::Binder<SpdDescription> {
-        operation_json::fields(p, {"reduction", "expected_plan"});
+        operation_json::fields(p, {"reduction", "expected_plan", "boundary"});
         const auto reduction = operation_json::name(p["reduction"]);
         if (reduction != "mean" && reduction != "min" && reduction != "max")
           throw std::invalid_argument("SPD reduction must be mean, min or max");
         const auto expected = expected_contract(p);
-        return [reduction, expected](const NativeOperationBindings &b) {
+        const auto boundary = p.obj.inner.count("boundary") ?
+            operation_json::name(p["boundary"]) : std::string("crop");
+        if (boundary != "crop" && (boundary != "clamp" || reduction == "mean"))
+          throw std::invalid_argument("SPD clamp requires min or max");
+        return [reduction, expected, boundary](const NativeOperationBindings &b) {
           return SpdDescription{
               b.at("source").resource<NativeSampledImage>(),
               b.at("output").resource<NativeSampledImage>(),
               b.at("shader").resource<NativeHostBlobResource>(), reduction,
-              expected};
+              expected, boundary};
         };
       });
   registry.define<SpdRun>([](Device &device, const SpdRun &d) {

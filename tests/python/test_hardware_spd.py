@@ -46,6 +46,41 @@ def _next(values, reduction):
     return {"mean": np.mean, "min": np.min, "max": np.max}[reduction](np.stack(parts), axis=0)
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spd_clamped_extrema_and_one_dimensional_tail():
+    dependencies = _dependencies()
+    factory = ti.hardware.image.VulkanSpdPlan
+
+    @ti.kernel
+    def upload(image: ti.types.rw_texture(2, fmt=ti.Format.r32f), data: ti.types.ndarray(ti.f32, ndim=2)):
+        for x, y in data:
+            image.store(ti.math.ivec2(x, y), ti.math.vec4(data[x, y]))
+
+    for shape in ((1, 1003), (65, 1), (257, 193), (2049, 1537), (2, 2)):
+        physical, levels = factory.output_layout(shape, boundary="clamp")
+        src = ti.Texture(ti.Format.r32f, shape)
+        dst = ti.Texture(ti.Format.r32f, physical, mip_levels=levels)
+        data = ti.ndarray(ti.f32, shape)
+        for op in ("min", "max"):
+            with factory(src, dst, boundary="clamp", reduction=op, **dependencies) as plan:
+                for seed in (17, 91):
+                    values = np.random.default_rng(seed).standard_normal(shape, dtype=np.float32)
+                    values[-1, -1] = -100 if op == "min" else 100
+                    data.from_numpy(values)
+                    upload(src, data)
+                    plan.run()
+                    for lod, logical in enumerate(plan.level_shapes):
+                        values = np.pad(values, [(0, n % 2) for n in values.shape], mode="edge")
+                        w, h = values.shape
+                        values = getattr(np, op)(values.reshape(w // 2, 2, h // 2, 2), axis=(1, 3))
+                        assert values.shape == logical
+                        actual = _read(dst, lod)
+                        np.testing.assert_array_equal(actual[:logical[0], :logical[1], 0], values)
+                assert plan.statistics()["dispatch_count"] == 1
+        with pytest.raises(ValueError, match="clamp supports min or max"):
+            factory(src, dst, boundary="clamp", reduction="mean", **dependencies)
+
+
 @pytest.mark.parametrize(
     "fmt,reduction",
     [(ti.Format.rgba8, "mean"), (ti.Format.r32f, "min"), (ti.Format.rgba32f, "max")],

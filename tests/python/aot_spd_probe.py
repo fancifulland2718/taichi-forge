@@ -60,16 +60,18 @@ def plan_parts(spec, key, byte_size, private=True):
     )
 
 
-def pyramid(values, width, height, levels, reduction):
+def pyramid(values, width, height, levels, reduction, boundary="crop"):
     result = []
     for _ in range(levels):
         following = []
-        for y in range(height // 2):
-            for x in range(width // 2):
-                v = [values[(2 * y + dy) * width + 2 * x + dx] for dy in (0, 1) for dx in (0, 1)]
+        w, h = (width + (boundary == "clamp")) // 2, (height + (boundary == "clamp")) // 2
+        for y in range(h):
+            for x in range(w):
+                v = [values[min(2 * y + dy, height - 1) * width + min(2 * x + dx, width - 1)]
+                     for dy in (0, 1) for dx in (0, 1)]
                 following.append(min(v) if reduction == "min" else max(v) if reduction == "max" else sum(v) / 4)
         result += following
-        values, width, height = following, width // 2, height // 2
+        values, width, height = following, w, h
     return result
 
 

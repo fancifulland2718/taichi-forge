@@ -14,18 +14,20 @@ from tests.python.test_hardware_spd import _dependencies
 from tests.python.test_aot_binding_recipe_export import selected
 
 
+@pytest.mark.parametrize("boundary", ["crop", "clamp"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_aot_spd_graph_export_fixed_images_and_gradients(tmp_path, monkeypatch):
-    shape, levels = (17, 19), 4
-    sizes = [(shape[0] >> (i + 1), shape[1] >> (i + 1)) for i in range(levels)]
-    offsets = [sum(w * h for w, h in sizes[:i]) for i in range(levels)]
+def test_aot_spd_graph_export_fixed_images_and_gradients(tmp_path, monkeypatch, boundary):
+    shape = (17, 19)
+    physical, levels = ti.hardware.image.VulkanSpdPlan.output_layout(shape, boundary=boundary)
     source = ti.Texture(ti.Format.r32f, shape)
-    pyramid = ti.Texture(ti.Format.r32f, sizes[0], mip_levels=levels)
+    pyramid = ti.Texture(ti.Format.r32f, physical, mip_levels=levels)
     start = time.perf_counter()
-    spd = ti.hardware.image.VulkanSpdPlan(source, pyramid, reduction="max", **_dependencies())
+    spd = ti.hardware.image.VulkanSpdPlan(source, pyramid, reduction="max", boundary=boundary, **_dependencies())
+    sizes = spd.level_shapes
+    offsets = [sum(w * h for w, h in sizes[:i]) for i in range(levels)]
     spd_ms = (time.perf_counter() - start) * 1000
     spec = spd._definition.native.parameter_dict()
-    spec.update(shape=shape, levels=levels)
+    spec.update(shape=shape, levels=levels, physical=physical, sizes=sizes)
     (tmp_path / "spec.json").write_text(json.dumps(spec))
     (tmp_path / "shader.spv").write_bytes(spd._definition.shader.code)
     import taichi_forge.hardware._spd as spd_module
