@@ -456,20 +456,22 @@ class PreparedPass final : public NativeOperation {
       }
       std::optional<VulkanGraphicsIndirectPacket> indirect;
       if (input.indirect) {
-        const auto command_view = [&](uint32_t index) {
+        const auto command_view = [&](uint32_t index, bool count) {
           const auto &a = array(index);
-          if (a.scalar_type != PrimitiveType::u32)
+          if (a.scalar_type != PrimitiveType::u32 &&
+              !(count && a.scalar_type == PrimitiveType::i32))
             throw std::invalid_argument(
-                "Graphics indirect command/count arrays must use u32");
+                count ? "Graphics indirect count must use u32 or nonnegative i32"
+                      : "Graphics indirect command arrays must use u32");
           return DeviceBufferRange{a.pointer, size_t(a.bytes)};
         };
         const auto &spec = *input.indirect;
         std::optional<DeviceBufferRange> count;
         if (spec.count)
-          count = command_view(*spec.count);
+          count = command_view(*spec.count, true);
         indirect = prepare_vulkan_graphics_indirect(
             device_, input.draw.indexed, spec.parameters,
-            command_view(spec.commands), count);
+            command_view(spec.commands, false), count);
         accesses.add_indirect(input.draw.indexed, *indirect);
         payload_->indirect_draws.push_back(payload_->draws.size());
       }

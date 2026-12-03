@@ -1,6 +1,7 @@
 #include "taichi/python/export_torch_vulkan.h"
 
 #if defined(TI_WITH_VULKAN) && defined(TI_WITH_CUDA)
+#include <algorithm>
 #include <unordered_set>
 
 #include "pybind11/stl.h"
@@ -12,6 +13,7 @@
 #include "taichi/rhi/interop/cuda_external_interop.h"
 #include "taichi/rhi/interop/vulkan_cuda_interop.h"
 #include "taichi/rhi/vulkan/vulkan_device.h"
+#include "taichi/rhi/vulkan/vulkan_external_buffer.h"
 
 namespace taichi {
 namespace {
@@ -50,6 +52,7 @@ class TorchVulkanBuffer
     storage_ =
         program.acquire_ndarray_external_lease(array.runtime_resource_handle());
     alloc_ = array.get_device_allocation();
+    graphics_ = int(vk_->allocation_usage(alloc_) & AllocUsage::Vertex) != 0;
     interop_ = VulkanCudaExternalAllocation::create(vk_, device_.get(), alloc_);
     shape_.assign(array.total_shape().begin(), array.total_shape().end());
     const auto type = array.get_element_data_type();
@@ -120,7 +123,14 @@ class TorchVulkanBuffer
           "Grouped buffers must be distinct Vulkan-owned mappings of one "
           "Program");
     }
-    program_.flush_if_pending();
+    const bool graphics = graphics_ || std::any_of(
+        others.begin(), others.end(), [](const auto &b) { return b->graphics_; });
+    // A graphics-only submission may still be pending without a compute list.
+    // Bridge its completion onto the compute queue before signaling CUDA.
+    if (graphics)
+      program_.flush();
+    else
+      program_.flush_if_pending();
     // Publish even a deferred Forge batch before this stream signals CUDA.
     vk_->get_compute_stream()->flush_submission_batch();
     auto commands = transfer(false, others);
@@ -157,6 +167,13 @@ class TorchVulkanBuffer
     if (interop_->access_state() == State::kCudaOwned)
       interop_->release_from_consumer(cuda_stream_);
     interop_->acquire_vulkan_from_cuda(*stream_, commands.get());
+    if (graphics_ || std::any_of(members_.begin(), members_.end(),
+                                 [](const auto &b) { return b->graphics_; })) {
+      // The external acquire lives on a separate wrapper of the compute queue.
+      // Give an immediately following graphics pass a tracked predecessor.
+      program_.enqueue_compute_op_lambda(
+          [](Device *, CommandList *list) { list->memory_barrier(); }, {});
+    }
     program_.mark_runtime_submission_pending();
     for (const auto &member : members_) {
       member->group_leader_.reset();
@@ -196,15 +213,21 @@ class TorchVulkanBuffer
     TI_ERROR_IF(status != RhiResult::success || !list,
                 "Cannot record external queue-family transfer");
     auto &commands = static_cast<vulkan::VulkanCommandList &>(*list);
-    commands.external_buffer_ownership(vk_->get_vkbuffer(alloc_), VK_WHOLE_SIZE,
-                                       acquire);
+    auto barrier = [&](const TorchVulkanBuffer &buffer) {
+      const bool concurrent = buffer.graphics_ &&
+          vk_->compute_queue_family_index() != vk_->graphics_queue_family_index();
+      vulkan::record_external_buffer_ownership(
+          commands, vk_->get_vkbuffer(buffer.alloc_), VK_WHOLE_SIZE, acquire,
+          concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE);
+    };
+    barrier(*this);
     for (const auto &member : others) {
-      commands.external_buffer_ownership(vk_->get_vkbuffer(member->alloc_),
-                                         VK_WHOLE_SIZE, acquire);
+      barrier(*member);
     }
     return std::move(list);
   }
   Program &program_;
+  bool graphics_{false};
   vulkan::VulkanDevice *vk_;
   std::unique_ptr<vulkan::VulkanStream> stream_;
   StreamSemaphore release_;
@@ -233,28 +256,39 @@ void export_torch_vulkan(py::module &m) {
     result["device_name"] = props.deviceName;
     result["external_memory"] = device->vk_caps().external_memory;
     result["external_semaphore"] = device->vk_caps().external_semaphore;
+    result["graphics_buffers"] = props.vendorID == 0x10de &&
+                                 device->graphics_queue() != VK_NULL_HANDLE &&
+                                 device->vk_caps().external_memory &&
+                                 device->vk_caps().external_semaphore;
     return result;
   });
   m.def(
       "_allocate_vulkan_shared_ndarray",
-      [](Program &program, DataType dtype, const std::vector<int> &shape) {
+      [](Program &program, DataType dtype, const std::vector<int> &shape,
+         bool graphics) {
         auto *device =
             dynamic_cast<vulkan::VulkanDevice *>(program.get_compute_device());
         TI_ERROR_IF(!device || !device->vk_caps().external_memory ||
                         !device->vk_caps().external_semaphore,
                     "Vulkan external memory and semaphore support required");
+        TI_ERROR_IF(graphics && !device->graphics_queue(),
+                    "Shared graphics buffers require a Vulkan graphics queue");
         return program.create_ndarray_with_allocator(
             dtype, shape, [&](size_t bytes) {
               DeviceAllocation alloc;
+              const auto usage = graphics ? AllocUsage::Storage | AllocUsage::Vertex |
+                                                AllocUsage::Index | AllocUsage::Uniform |
+                                                AllocUsage::Indirect
+                                          : AllocUsage::Storage;
               auto status = device->allocate_buffer(
-                  {bytes, false, false, true, AllocUsage::Storage}, &alloc,
-                  true);
+                  {bytes, false, false, true, usage}, &alloc, !graphics);
               TI_ERROR_IF(status != RhiResult::success,
                           "Vulkan shared allocation failed");
               return alloc;
             });
       },
-      py::return_value_policy::reference);
+      py::arg("program"), py::arg("dtype"), py::arg("shape"),
+      py::arg("graphics") = false, py::return_value_policy::reference);
   py::class_<TorchVulkanBuffer, std::shared_ptr<TorchVulkanBuffer>>(
       m, "_TorchVulkanBuffer")
       .def(py::init<Program &, Ndarray &, int>())

@@ -249,13 +249,24 @@ void VulkanExternalBuffer::record_transfer(VulkanCommandList &commands,
 void VulkanCommandList::external_buffer_ownership(vkapi::IVkBuffer owner,
                                                   VkDeviceSize bytes,
                                                   bool acquire) {
-  auto command = vk_command_buffer();
+  record_external_buffer_ownership(*this, std::move(owner), bytes, acquire,
+                                   VK_SHARING_MODE_EXCLUSIVE);
+}
+
+void record_external_buffer_ownership(VulkanCommandList &commands,
+                                      vkapi::IVkBuffer owner,
+                                      VkDeviceSize bytes,
+                                      bool acquire,
+                                      VkSharingMode sharing) {
+  auto command = commands.vk_command_buffer();
   if (!command || !owner || command->device != owner->device ||
       !command->ref_pool)
     throw std::invalid_argument(
         "External Vulkan buffer command belongs to another device");
   command->refs.push_back(owner);
-  const auto family = command->ref_pool->queue_family_index;
+  const auto family = sharing == VK_SHARING_MODE_CONCURRENT
+                          ? VK_QUEUE_FAMILY_IGNORED
+                          : command->ref_pool->queue_family_index;
   VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
   barrier.srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_EXTERNAL : family;
   barrier.dstQueueFamilyIndex = acquire ? family : VK_QUEUE_FAMILY_EXTERNAL;

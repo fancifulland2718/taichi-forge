@@ -2,6 +2,7 @@ import gc
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 import numpy as np
 import pytest
@@ -21,6 +22,52 @@ def matching_torch():
     if uuid.UUID(str(torch_uuid)).hex != vk_uuid:
         pytest.skip("Torch CUDA and Vulkan must select the same physical GPU")
     return torch
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_torch_direct_graphics_buffers_and_device_draw_count():
+    from tests.python.test_aot_graphics_sync import _storage_write_pipeline
+
+    torch = matching_torch()
+    gfx = ti.hardware.graphics
+    if not gfx.is_indirect_available(count_buffer=True):
+        pytest.skip("graphics indirect count is unavailable")
+    with ExitStack() as owners:
+        pipeline = owners.enter_context(_storage_write_pipeline())
+        buffers = [owners.enter_context(ti.interop.TorchVulkanBuffer(dtype, n, graphics=True))
+                   for dtype, n in ((ti.f32, 6), (ti.u32, 4), (ti.u32, 4), (ti.u32, 1), (ti.f32, 64))]
+        vertices, params, commands, count, state = buffers
+        target = ti.Texture(ti.Format.rgba8, (8, 8))
+        draw = pipeline.pass_draw(gfx.IndirectDraw(1, vertex_record_limit=3, count_offset=0),
+                                  vertex_buffers={0: "vertices"}, indirect_buffer="commands", count_buffer="count",
+                                  shader_buffers={(0, 0): "params", (0, 1): "state"})
+        recording = pipeline.record_pass((draw,), color="target")
+        args = dict(target=target, vertices=vertices.ndarray, params=params.ndarray,
+                    commands=commands.ndarray, count=count.ndarray, state=state.ndarray)
+        with ti.interop.TorchVulkanBuffer(ti.f32, 64) as compute_only:
+            with pytest.raises(RuntimeError, match="graphics=True"):
+                recording.execute(dict(args, state=compute_only.ndarray))
+        builder = ti.graph.GraphBuilder()
+        builder.append_native(recording, admission="auto")
+        graph = builder.compile()
+        owners.callback(graph.close)
+        bound = graph.bind(args)
+        stream = torch.cuda.Stream()
+        for i, draws in enumerate((1, 0, 1, 0, 1, 1)):
+            with ti.interop.torch_access(buffers, stream) as (v, p, cmd, length, result):
+                v.copy_(v.new_tensor([-1, -1, 3, -1, -1, 3]))
+                p.fill_(11 + i)
+                cmd.copy_(cmd.new_tensor([3, 1, 0, 0]))
+                length.fill_(draws)
+                result.fill_(-1)
+            if i % 2:
+                graph.run(bound)
+            else:
+                recording.execute(args)
+            with state.torch_access(stream) as result:
+                actual = result.cpu().numpy()
+            expected = np.arange(64, dtype=np.float32) + 11 + i if draws else np.full(64, -1, np.float32)
+            np.testing.assert_array_equal(actual, expected)
 
 
 @test_utils.test(arch=ti.vulkan)

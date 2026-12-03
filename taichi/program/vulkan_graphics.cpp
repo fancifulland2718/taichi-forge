@@ -746,22 +746,25 @@ std::shared_ptr<PreparedVulkanGraphicsPass> Program::prepare_vulkan_graphics_pas
     }
     if (command.indirect.has_value()) {
       const auto &indirect = *command.indirect;
-      auto array_range = [&](Ndarray *array, const char *role) {
+      auto array_range = [&](Ndarray *array, const char *role, bool count) {
         TI_ERROR_IF(array == nullptr || array->owning_program() != this ||
                         array->get_device_allocation().device != device,
                     "Vulkan graphics {} buffer belongs to another runtime "
                     "or device.",
                     role);
-        TI_ERROR_IF(array->get_element_data_type() != PrimitiveType::u32,
-                    "Vulkan graphics {} buffer must use u32.", role);
+        const auto dtype = array->get_element_data_type();
+        TI_ERROR_IF(dtype != PrimitiveType::u32 &&
+                        !(count && dtype == PrimitiveType::i32),
+                    "Vulkan graphics {} buffer must use {}.", role,
+                    count ? "u32 or nonnegative i32" : "u32");
         return DeviceBufferRange{array->get_device_allocation().get_ptr(),
                                  ndarray_bytes(array, role)};
       };
       const auto command_range =
-          array_range(indirect.command_buffer, "indirect command");
+          array_range(indirect.command_buffer, "indirect command", false);
       std::optional<DeviceBufferRange> count_range;
       if (indirect.count_buffer != nullptr) {
-        count_range = array_range(indirect.count_buffer, "indirect count");
+        count_range = array_range(indirect.count_buffer, "indirect count", true);
       }
       recorded.indirect = prepare_vulkan_graphics_indirect(
           *device, draw.indexed,

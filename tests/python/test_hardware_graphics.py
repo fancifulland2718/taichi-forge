@@ -1311,6 +1311,14 @@ def test_vulkan_graphics_indirect_draw_abis_and_gpu_count_graph():
         assert image[32, 52].max() == 0
         assert graph._debug_info["optimization"]["backend_command_nodes"] == 1
 
+        extent = ti.DeviceExtent(1)
+        for requested in (0, 1, 7):
+            extent.set(requested)
+            recording.execute(dict(target=target, vertices=vertices, commands=command, count=extent.state))
+            result = _texture_rgb(target)
+            assert bool(result[32, 20, 1] > 32) == bool(requested)
+        assert extent.snapshot().overflow
+
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_vulkan_graphics_pass_load_and_depth_semantics():

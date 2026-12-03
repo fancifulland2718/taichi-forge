@@ -39,6 +39,11 @@ from taichi_forge.lang._texture import Texture
 from taichi_forge.lang.exception import TaichiRuntimeError
 
 
+def _check_shared_graphics_binding(array):
+    if not getattr(array, "_torch_vulkan_graphics", True):
+        raise TaichiRuntimeError("Create the TorchVulkanBuffer with graphics=True for graphics bindings")
+
+
 _TOPOLOGIES = {"triangles": 0, "lines": 1, "points": 2}
 _POLYGON_MODES = {"fill": 0, "line": 1, "point": 2}
 _BLEND_OPS = {name: index for index, name in enumerate(
@@ -298,7 +303,9 @@ class IndirectDraw:
     The command buffer contains ``VkDrawIndirectCommand`` records for a
     non-indexed pass or ``VkDrawIndexedIndirectCommand`` records when an index
     buffer is bound.  Bounds are caller/producer promises used to validate the
-    backing geometry without reading commands back to the host.
+    backing geometry without reading commands back to the host. A count
+    buffer can also hold nonnegative i32 counts, including DeviceExtent.state
+    at offset zero. Its overflow word remains available to the producer.
     """
 
     max_draw_count: int
@@ -757,6 +764,10 @@ class VulkanGraphicsDrawRecording(BackendCommandRecording):
         index = None if self.index_buffer is None else bindings[self.index_buffer]
         if index is not None and not isinstance(index, Ndarray):
             raise TaichiRuntimeError("graphics index binding must be a Taichi ndarray")
+        for name in self.vertex_buffers.values():
+            _check_shared_graphics_binding(bindings[name])
+        if index is not None:
+            _check_shared_graphics_binding(index)
 
     def execute(self, bindings):
         if not graph_bindings_are_validated(bindings):
@@ -1096,6 +1107,9 @@ class VulkanGraphicsPassRecording(BackendCommandRecording):
                 "graphics vertex, index, shader, and indirect bindings must be "
                 "Taichi ndarrays"
             )
+
+        for name in self._ndarray_names:
+            _check_shared_graphics_binding(bindings[name])
 
     def _prepare_packet(self, bindings):
         validate_exact_bindings(self, bindings, "Vulkan graphics pass")

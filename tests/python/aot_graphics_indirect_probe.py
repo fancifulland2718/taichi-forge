@@ -1,7 +1,9 @@
 """Source-free indirect command/count consumption with exact view ranges."""
 
 import copy
+from contextlib import closing
 import json
+import os
 from pathlib import Path
 import statistics
 import sys
@@ -18,7 +20,7 @@ def main(mode, artifact):
         ti.init(arch=ti.vulkan, offline_cache=False)
         runtime = ti.aot.borrow_runtime()
     else:
-        runtime = Runtime("vulkan")
+        runtime = Runtime("vulkan", device_index=int(os.environ.get("TI_TEST_VULKAN_DEVICE_INDEX", "0")))
     costs = []
     with runtime:
         module = runtime.load_module(artifact)
@@ -107,6 +109,22 @@ def main(mode, artifact):
                     complete_us=statistics.median(complete),
                 )
             )
+        if indexed:
+            # Consume an externally populated DeviceExtent layout without
+            # running the u32 count producer in the exported fixture.
+            doc = json.loads(module.execution_plan("export").to_json())
+            first_draw = next(i for i, op in enumerate(doc["operations"]) if op.get("provider") == "vulkan_graphics")
+            doc["operations"] = doc["operations"][first_draw:]
+            doc["operations"][0]["parameters"]["draws"][1]["indirect"]["count_offset"] = 0
+            plan = ExecutionPlan.from_json(json.dumps(doc))
+            with closing(runtime.ndarray("i32", 2, usage=("storage", "indirect"))) as signed:
+                args = dict(frame, count=signed)
+                with closing(plan.prepare(module, {name: args[name] for name in plan.argument_names})) as call:
+                    for n in (0, 1):
+                        write(signed, [n, 1], "i")
+                        call()
+                        runtime.wait()
+                        assert read(frame["output"]) == ([1, 0, 0, 1] if n else [0, 0, 1, 1])
         replacement = runtime.ndarray("u32", 32, usage=("storage", "indirect"))
         write(replacement, [0] * 32, "I")
         write(frame["bank"], [0] * 32, "I")

@@ -22,6 +22,7 @@ def capabilities():
                           and facts["external_memory"] and facts["external_semaphore"]),
         "requires_at_open": ("exportable_handle_types", "matching_device_uuid", "same_cuda_context"),
         "grouped_access": hasattr(getattr(core, "_TorchVulkanBuffer", None), "begin_group"),
+        "graphics_buffers": bool(facts.get("graphics_buffers", False)),
         "copy_fallback": False,
     }
 
@@ -29,7 +30,10 @@ def capabilities():
 class TorchVulkanBuffer:
     """Allocate once, then alternate ordinary Vulkan launches and Torch access scopes."""
 
-    def __init__(self, dtype, shape, *, device=None):
+    def __init__(self, dtype, shape, *, device=None, graphics=False):
+        """Set graphics=True to use the same storage in ordered Vulkan graphics passes."""
+        if type(graphics) is not bool:
+            raise TypeError("graphics must be bool")
         runtime = impl.get_runtime()
         if runtime.prog is None or impl.current_cfg().arch != core.Arch.vulkan:
             raise RuntimeError("TorchVulkanBuffer requires an active Vulkan Program")
@@ -42,7 +46,7 @@ class TorchVulkanBuffer:
         scalar_type = dtype.dtype if compound else cook_dtype(dtype)
         element_type = dtype.tensor_type if compound else scalar_type
         scalar = np.dtype(to_numpy_type(scalar_type))
-        if scalar.name not in ("int8", "int16", "int32", "int64", "uint8", "float16", "float32", "float64"):
+        if scalar.name not in ("int8", "int16", "int32", "int64", "uint8", "uint32", "float16", "float32", "float64"):
             raise ValueError("Unsupported Torch shared scalar type")
         shape = _normalize_shape(shape, "shape")
         elements = dtype.n * dtype.m if compound else 1
@@ -73,8 +77,13 @@ class TorchVulkanBuffer:
                 array.layout = core.Layout.AOS
             array.dtype = scalar_type
             array.element_type = element_type
-            array.arr = core._allocate_vulkan_shared_ndarray(runtime.prog, element_type, shape)
+            allocate = core._allocate_vulkan_shared_ndarray
+            if graphics:
+                array.arr = allocate(runtime.prog, element_type, shape, True)
+            else:
+                array.arr = allocate(runtime.prog, element_type, shape)
             array.shape = shape
+            array._torch_vulkan_graphics = graphics
             array._register_runtime_object()
             self._array = array
             self._native = core._TorchVulkanBuffer(runtime.prog, array.arr, self._device.index)
@@ -88,7 +97,7 @@ class TorchVulkanBuffer:
 
     @property
     def ndarray(self):
-        """Use this ndarray on the Vulkan Program's ordered compute queue."""
+        """Use on the Program's compute queue or, for graphics allocations, its ordered graphics passes."""
         with self._lock:
             if self._native is None or self._active:
                 raise RuntimeError("Shared buffer is closed or owned by Torch")

@@ -11,6 +11,12 @@ namespace taichi::lang::vulkan {
 class VulkanDevice;
 class VulkanCommandList;
 
+void record_external_buffer_ownership(VulkanCommandList &commands,
+                                      vkapi::IVkBuffer buffer,
+                                      VkDeviceSize size,
+                                      bool acquire,
+                                      VkSharingMode sharing);
+
 // Actual producer facts, not consumer guesses. The first route accepts a
 // dedicated, exclusive, whole buffer with bind offset zero. No live OS handles
 // enter this description. Import does not acquire access to the payload.
