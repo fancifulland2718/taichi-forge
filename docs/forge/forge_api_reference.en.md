@@ -339,7 +339,12 @@ grid = ti.Texture(ti.Format.r32f, (nx, ny), sampler=sampler)
 ```
 
 The current choices are `nearest`/`linear` filtering and `repeat`,
-`mirrored_repeat`, or `clamp_to_edge` independently per axis. Vulkan sampler
+`mirrored_repeat`, or `clamp_to_edge` independently per axis. On Vulkan,
+`SamplerConfig(reduction_mode="min")` or `"max"` returns component-wise
+extrema over texels with nonzero filter weight. For a 2×2 bound, use linear
+filtering and sample halfway between adjacent texel centres on each axis.
+Creation checks the enabled device feature and optimal-tiling format feature.
+Depth comparison requires the default `"weighted_average"` mode. Vulkan sampler
 objects are cached by immutable configuration. 2D Vulkan textures can explicitly
 allocate `ti.Texture(fmt, (width, height), mip_levels=N)`; the default remains one
 level. `mip_shape(level)` returns each allocated extent, rounding odd dimensions

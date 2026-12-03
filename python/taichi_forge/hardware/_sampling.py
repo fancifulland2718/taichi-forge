@@ -15,6 +15,7 @@ _ADDRESS_MODES = {
     "mirrored_repeat": _ti_core.ImageAddressMode.mirrored_repeat,
     "clamp_to_edge": _ti_core.ImageAddressMode.clamp_to_edge,
 }
+_REDUCTION_MODES = {"weighted_average": 0, "min": 1, "max": 2}
 _COMPARE_OPS = {name: index for index, name in enumerate(
     ("never", "less", "equal", "less_equal", "greater", "not_equal", "greater_equal", "always")
 )}
@@ -33,6 +34,10 @@ def _choice(value, choices, label):
 @dataclass(frozen=True)
 class SamplerConfig:
     """Immutable texture sampling state.
+
+    Vulkan reduction modes "min" and "max" take the component-wise extrema
+    of the nonzero-weight texels in the filter footprint. The selected device
+    and image format must support sampler min/max filtering.
 
     Sampling uses normalized coordinates. Textures default to one mip level;
     managed 2D Vulkan textures may allocate multiple levels explicitly. Vulkan
@@ -57,6 +62,7 @@ class SamplerConfig:
     max_lod: float | None = None
     max_anisotropy: float = 1.0
     compare_op: str | None = None
+    reduction_mode: str = "weighted_average"
 
     def __post_init__(self):
         _choice(self.min_filter, _FILTERS, "min_filter")
@@ -65,6 +71,9 @@ class SamplerConfig:
         _choice(self.address_mode_v, _ADDRESS_MODES, "address_mode_v")
         _choice(self.address_mode_w, _ADDRESS_MODES, "address_mode_w")
         _choice(self.mip_filter, _FILTERS, "mip_filter")
+        _choice(self.reduction_mode, _REDUCTION_MODES, "reduction_mode")
+        if self.compare_op is not None and self.reduction_mode != "weighted_average":
+            raise ValueError("comparison sampling requires weighted_average reduction")
         if self.compare_op is not None:
             _choice(self.compare_op, _COMPARE_OPS, "compare_op")
         for label in ("lod_bias", "min_lod", "max_lod", "max_anisotropy"):
@@ -97,6 +106,8 @@ class SamplerConfig:
         config.max_lod = -1.0 if self.max_lod is None else self.max_lod
         config.max_anisotropy = self.max_anisotropy
         config.compare_op = -1 if self.compare_op is None else _COMPARE_OPS[self.compare_op]
+        if self.reduction_mode != "weighted_average":
+            config.reduction_mode = _REDUCTION_MODES[self.reduction_mode]
         return config
 
 

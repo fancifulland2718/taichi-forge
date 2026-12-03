@@ -6297,7 +6297,8 @@ void export_lang(py::module &m) {
       .def_readwrite("min_lod", &ImageSamplerConfig::min_lod)
       .def_readwrite("max_lod", &ImageSamplerConfig::max_lod)
       .def_readwrite("max_anisotropy", &ImageSamplerConfig::max_anisotropy)
-      .def_readwrite("compare_op", &ImageSamplerConfig::compare_op);
+      .def_readwrite("compare_op", &ImageSamplerConfig::compare_op)
+      .def_readwrite("reduction_mode", &ImageSamplerConfig::reduction_mode);
 
   py::class_<Texture>(m, "Texture")
       .def("device_allocation_ptr", &Texture::get_device_allocation_ptr_as_int)

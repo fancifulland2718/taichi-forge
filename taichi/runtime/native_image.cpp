@@ -255,7 +255,7 @@ ImageParams parameters(const liong::json::JsonValue &p,
     const auto &s = p["sampler"];
     fields(s, {"min_filter", "mag_filter", "mip_filter", "address_mode_u",
                "address_mode_v", "address_mode_w", "lod_bias", "min_lod",
-               "max_lod", "max_anisotropy", "compare_op"});
+               "max_lod", "max_anisotropy", "compare_op", "reduction_mode"});
     auto &target = result.sampler_config;
     for (auto entry : {std::make_pair("min_filter", &target.min_filter),
                        std::make_pair("mag_filter", &target.mag_filter),
@@ -278,6 +278,16 @@ ImageParams parameters(const liong::json::JsonValue &p,
     }
     target.max_anisotropy =
         optional_f32(s, "max_anisotropy", target.max_anisotropy);
+    if (s.obj.inner.count("reduction_mode")) {
+      const auto mode = name(s["reduction_mode"]);
+      if (mode == "min") {
+        target.reduction_mode = 1;
+      } else if (mode == "max") {
+        target.reduction_mode = 2;
+      } else if (mode != "weighted_average") {
+        throw std::invalid_argument("Unsupported sampler reduction_mode");
+      }
+    }
     if (s.obj.inner.count("compare_op") && !s["compare_op"].is_null()) {
       const auto op = name(s["compare_op"]);
       const std::vector<std::string> ops{

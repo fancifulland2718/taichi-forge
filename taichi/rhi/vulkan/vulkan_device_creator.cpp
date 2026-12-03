@@ -1195,6 +1195,7 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
 #define CHECK_VERSION(major, minor) \
   vk_api_version >= VK_MAKE_API_VERSION(0, major, minor, 0)
 
+    ti_device_->vk_caps().sampler_filter_minmax = CHECK_EXTENSION(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
     if (CHECK_VERSION(1, 2)) {
       features2.pNext = &core12_features;
       query_physical_device_features2(&features2);
@@ -1213,8 +1214,8 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       if (CHECK_EXTENSION(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME))
         core12_features.samplerMirrorClampToEdge =
             supported.samplerMirrorClampToEdge;
-      if (CHECK_EXTENSION(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME))
-        core12_features.samplerFilterMinmax = supported.samplerFilterMinmax;
+      core12_features.samplerFilterMinmax = supported.samplerFilterMinmax;
+      ti_device_->vk_caps().sampler_filter_minmax = core12_features.samplerFilterMinmax;
       if (CHECK_EXTENSION(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME)) {
         core12_features.shaderOutputViewportIndex =
             supported.shaderOutputViewportIndex;

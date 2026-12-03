@@ -1,3 +1,4 @@
+import json
 import numpy as np
 import pytest
 
@@ -12,6 +13,11 @@ def _config(**kwargs):
 
 def test_sampler_config_validation():
     assert _config().min_filter == "linear"
+    assert _config().reduction_mode == "weighted_average"
+    with pytest.raises(ValueError, match="reduction_mode"):
+        _config(reduction_mode="sum")
+    with pytest.raises(ValueError, match="comparison"):
+        _config(reduction_mode="min", compare_op="less")
     assert _config(address_mode_w="mirrored_repeat").address_mode_w == (
         "mirrored_repeat"
     )
@@ -39,6 +45,31 @@ def test_sampler_config_validation():
             _config(**invalid)
     with pytest.raises(TypeError, match="finite real"):
         _config(max_anisotropy=True)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_minmax_sampler_cache_and_signed_values():
+    diagnostics = impl.get_runtime().prog._vulkan_runtime_diagnostics()
+    if not json.loads(diagnostics["device_json"])["sampler_filter_minmax"]:
+        pytest.skip("Vulkan sampler min/max reduction is unavailable")
+
+    @ti.kernel
+    def fill(tex: ti.types.rw_texture(2, fmt=ti.Format.r32f)):
+        for x, y in ti.ndrange(2, 2):
+            tex.store(ti.math.ivec2(x, y), ti.math.vec4(4*x + 2*y - 3))
+
+    @ti.kernel
+    def sample(tex: ti.types.texture(2)) -> ti.f32:
+        return tex.sample_lod(ti.math.vec2(0.5, 0.5), 0.0).x
+
+    images = [
+        ti.Texture(ti.Format.r32f, (2, 2), sampler=_config(reduction_mode=mode))
+        for mode in ("max", "weighted_average", "min")
+    ]
+    for tex in images:
+        fill(tex)
+    for _ in range(2):
+        assert [sample(tex) for tex in images] == [3, 0, -3]
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

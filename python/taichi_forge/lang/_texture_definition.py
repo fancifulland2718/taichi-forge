@@ -47,6 +47,8 @@ class TextureDefinition:
             if sampler == self.basic_sampler
             else dict(sampler=asdict(sampler))
         )
+        if "sampler" in sampling and sampler.reduction_mode == "weighted_average":
+            del sampling["sampler"]["reduction_mode"]
         return NativeDefinition(
             "image",
             "sampled" if sampled else "storage",

@@ -70,6 +70,7 @@ std::string vulkan_device_identity_json(const VulkanDevice &device) {
   r["api_version"] = JsonValue(props.apiVersion);
   r["driver_version"] = JsonValue(props.driverVersion);
   r["subgroup_size"] = JsonValue(subgroup.subgroupSize);
+  r["sampler_filter_minmax"] = JsonValue(device.vk_caps().sampler_filter_minmax);
   r["subgroup_operations"] = JsonValue(subgroup.supportedOperations);
   r["subgroup_stages"] = JsonValue(subgroup.supportedStages);
   r["max_workgroup_invocations"] =

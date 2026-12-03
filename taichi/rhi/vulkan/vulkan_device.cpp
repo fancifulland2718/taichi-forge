@@ -4657,6 +4657,12 @@ vkapi::IVkSampler VulkanDevice::get_sampler(
   TI_ERROR_IF(config.compare_op < -1 || config.compare_op > 7,
               "Invalid sampler compare_op");
 
+  TI_ERROR_IF(config.reduction_mode < 0 || config.reduction_mode > 2,
+              "Invalid sampler reduction mode");
+  TI_ERROR_IF(config.reduction_mode && !vk_caps().sampler_filter_minmax,
+              "Sampler min/max reduction is not enabled on this Vulkan device");
+  TI_ERROR_IF(config.reduction_mode && config.compare_op >= 0,
+              "Comparison sampling requires weighted-average reduction");
   const auto to_filter = [](ImageFilter filter) {
     return filter == ImageFilter::nearest ? VK_FILTER_NEAREST
                                           : VK_FILTER_LINEAR;
@@ -4675,6 +4681,12 @@ vkapi::IVkSampler VulkanDevice::get_sampler(
 
   VkSamplerCreateInfo sampler_info{};
   sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+  VkSamplerReductionModeCreateInfo reduction{};
+  if (config.reduction_mode) {
+    reduction.sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO;
+    reduction.reductionMode = static_cast<VkSamplerReductionMode>(config.reduction_mode);
+    sampler_info.pNext = &reduction;
+  }
   sampler_info.magFilter = to_filter(config.mag_filter);
   sampler_info.minFilter = to_filter(config.min_filter);
   sampler_info.addressModeU = to_address_mode(config.address_mode_u);
@@ -4777,15 +4789,20 @@ DeviceAllocation VulkanDevice::create_image(const ImageParams &params) {
       TI_ERROR_IF(!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT),
                   "Vulkan device cannot sample depth32f images");
     }
-    if (params.sampler_config.mip_filter == ImageFilter::linear ||
-        params.sampler_config.max_anisotropy > 1.0f) {
+    const bool needs_linear = !params.sampler_config.reduction_mode &&
+                              (params.sampler_config.mip_filter == ImageFilter::linear ||
+                               params.sampler_config.max_anisotropy > 1.0f);
+    if (needs_linear || params.sampler_config.reduction_mode) {
       const auto [result, format] = buffer_format_ti_to_vk(params.format);
       TI_ERROR_IF(result != RhiResult::success,
                   "Unsupported Vulkan sampler image format");
       VkFormatProperties properties{};
       device_.instance_functions().vkGetPhysicalDeviceFormatProperties(
           physical_device_, format, &properties);
-      TI_ERROR_IF(!(properties.optimalTilingFeatures &
+      TI_ERROR_IF(params.sampler_config.reduction_mode &&
+                      !(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT),
+                  "Vulkan image format does not support min/max filtering");
+      TI_ERROR_IF(needs_linear && !(properties.optimalTilingFeatures &
                     VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT),
                   "Vulkan image format does not support linear mip or "
                   "anisotropic filtering");

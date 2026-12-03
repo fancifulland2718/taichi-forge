@@ -280,6 +280,8 @@ sampler = ti.hardware.sampling.SamplerConfig(
 grid = ti.Texture(ti.Format.r32f, (nx, ny), sampler=sampler)
 ```
 
+Vulkan 的 `SamplerConfig(reduction_mode="min")` 或 `"max"` 对过滤范围内权重非零的 texel 逐通道取极值。使用线性过滤并在两个轴上取相邻 texel 中心的中点，即可计算 2×2 区域的界。创建纹理时核对已启用的设备能力和最优平铺格式能力。深度比较要求默认的 `"weighted_average"`。
+
 filter 可选 `nearest`/`linear`，各轴 address 可选 `repeat`、`mirrored_repeat` 或
 `clamp_to_edge`；Vulkan sampler object 按 immutable 配置在 device 内缓存。二维 Vulkan texture
 可用 `ti.Texture(fmt, (width, height), mip_levels=N)` 显式分配 mip 链，默认仍为一级。
