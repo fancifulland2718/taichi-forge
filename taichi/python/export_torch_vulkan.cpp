@@ -1,6 +1,8 @@
 #include "taichi/python/export_torch_vulkan.h"
 
 #if defined(TI_WITH_VULKAN) && defined(TI_WITH_CUDA)
+#include <unordered_set>
+
 #include "pybind11/stl.h"
 #include "taichi/program/program.h"
 #include "taichi/python/dlpack_compat.h"
@@ -25,7 +27,8 @@ struct TensorLease {
   dl::ManagedTensor tensor{};
 };
 
-class TorchVulkanBuffer {
+class TorchVulkanBuffer
+    : public std::enable_shared_from_this<TorchVulkanBuffer> {
  public:
   TorchVulkanBuffer(Program &program, Ndarray &array, int ordinal)
       : program_(program), device_(std::make_shared<cuda::CudaDevice>()) {
@@ -93,33 +96,83 @@ class TorchVulkanBuffer {
   }
 
   void begin(uintptr_t stream_id) {
-    TI_ERROR_IF(!interop_ ||
+    begin_group(stream_id, {});
+  }
+
+  // All members use the same physical VkQueue. The first member lends its
+  // binary semaphore pair to the epoch; the other mappings stay independent.
+  void begin_group(uintptr_t stream_id,
+                   std::vector<std::shared_ptr<TorchVulkanBuffer>> others) {
+    TI_ERROR_IF(!interop_ || !group_leader_.expired() ||
                     interop_->access_state() !=
                         VulkanCudaExternalAllocation::AccessState::kVulkanOwned,
                 "Shared buffer is closed or already acquired");
     auto guard = program_.acquire_runtime_resource_submission_guard();
+    std::unordered_set<TorchVulkanBuffer *> unique;
+    for (const auto &member : others) {
+      TI_ERROR_IF(
+          !member || member.get() == this ||
+              !unique.insert(member.get()).second ||
+              !member->group_leader_.expired() ||
+              &member->program_ != &program_ || !member->interop_ ||
+              member->interop_->access_state() !=
+                  VulkanCudaExternalAllocation::AccessState::kVulkanOwned,
+          "Grouped buffers must be distinct Vulkan-owned mappings of one "
+          "Program");
+    }
     program_.flush_if_pending();
     // Publish even a deferred Forge batch before this stream signals CUDA.
     vk_->get_compute_stream()->flush_submission_batch();
-    auto commands = transfer(false);
+    auto commands = transfer(false, others);
+    auto self = weak_from_this();
     release_ = interop_->release_vulkan_to_cuda(*stream_, commands.get());
+    members_ = std::move(others);
+    for (const auto &member : members_) {
+      member->group_leader_ = self;
+    }
     cuda_stream_ = ExternalStreamDomain::cuda(
         interop_->identity(), stream_id ? stream_id : 1,
         reinterpret_cast<void *>(stream_id));
-    interop_->acquire_for_consumer(cuda_stream_);
+    try {
+      interop_->acquire_for_consumer(cuda_stream_);
+    } catch (...) {
+      // No consumer work was admitted. Drain the published release on the
+      // default stream and restore the whole group before reporting failure.
+      cuda_stream_ =
+          ExternalStreamDomain::cuda(interop_->identity(), 1, nullptr);
+      interop_->acquire_for_consumer(cuda_stream_);
+      end();
+      throw;
+    }
   }
 
   void end() {
+    using State = VulkanCudaExternalAllocation::AccessState;
+    TI_ERROR_IF(!interop_ ||
+                    (interop_->access_state() != State::kCudaOwned &&
+                     interop_->access_state() != State::kAwaitingVulkanAcquire),
+                "CUDA access must end on its acquiring buffer");
     auto guard = program_.acquire_runtime_resource_submission_guard();
-    auto commands = transfer(true);
-    interop_->release_from_consumer(cuda_stream_);
+    auto commands = transfer(true, members_);
+    if (interop_->access_state() == State::kCudaOwned)
+      interop_->release_from_consumer(cuda_stream_);
     interop_->acquire_vulkan_from_cuda(*stream_, commands.get());
     program_.mark_runtime_submission_pending();
+    for (const auto &member : members_) {
+      member->group_leader_.reset();
+    }
+    members_.clear();
   }
 
   void close() {
     if (!interop_)
       return;
+    // Program reset can invalidate any member first. Submit the acquire of
+    // every member before retiring its first allocation or command pool.
+    if (auto leader = group_leader_.lock())
+      leader->end();
+    if (!members_.empty())
+      end();
     // Escaped Torch slices become the sole users after close. Publish even
     // Vulkan writes queued since the last Torch scope before retiring its
     // final CUDA wait and the binary semaphore pair.
@@ -136,18 +189,27 @@ class TorchVulkanBuffer {
   }
 
  private:
-  std::unique_ptr<CommandList> transfer(bool acquire) {
+  std::unique_ptr<CommandList> transfer(
+      bool acquire,
+      const std::vector<std::shared_ptr<TorchVulkanBuffer>> &others) {
     auto [list, status] = stream_->new_command_list_unique();
     TI_ERROR_IF(status != RhiResult::success || !list,
                 "Cannot record external queue-family transfer");
-    static_cast<vulkan::VulkanCommandList &>(*list).external_buffer_ownership(
-        vk_->get_vkbuffer(alloc_), VK_WHOLE_SIZE, acquire);
+    auto &commands = static_cast<vulkan::VulkanCommandList &>(*list);
+    commands.external_buffer_ownership(vk_->get_vkbuffer(alloc_), VK_WHOLE_SIZE,
+                                       acquire);
+    for (const auto &member : others) {
+      commands.external_buffer_ownership(vk_->get_vkbuffer(member->alloc_),
+                                         VK_WHOLE_SIZE, acquire);
+    }
     return std::move(list);
   }
   Program &program_;
   vulkan::VulkanDevice *vk_;
   std::unique_ptr<vulkan::VulkanStream> stream_;
   StreamSemaphore release_;
+  std::vector<std::shared_ptr<TorchVulkanBuffer>> members_;
+  std::weak_ptr<TorchVulkanBuffer> group_leader_;
   std::shared_ptr<cuda::CudaDevice> device_;
   Program::NdarrayResourceLease storage_;
   DeviceAllocation alloc_{};
@@ -193,12 +255,14 @@ void export_torch_vulkan(py::module &m) {
             });
       },
       py::return_value_policy::reference);
-  py::class_<TorchVulkanBuffer>(m, "_TorchVulkanBuffer")
+  py::class_<TorchVulkanBuffer, std::shared_ptr<TorchVulkanBuffer>>(
+      m, "_TorchVulkanBuffer")
       .def(py::init<Program &, Ndarray &, int>())
       .def("capsule", &TorchVulkanBuffer::capsule)
       .def_property_readonly("device_uuid", &TorchVulkanBuffer::device_uuid)
       .def("begin", &TorchVulkanBuffer::begin)
       .def("end", &TorchVulkanBuffer::end)
+      .def("begin_group", &TorchVulkanBuffer::begin_group)
       .def("close", &TorchVulkanBuffer::close,
            py::call_guard<py::gil_scoped_release>());
 }

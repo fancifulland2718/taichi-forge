@@ -1,6 +1,6 @@
 """A Vulkan-owned compact ndarray with a stream-ordered PyTorch CUDA alias."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import math
 import threading
 
@@ -21,6 +21,7 @@ def capabilities():
         "candidate": bool(facts and facts["vendor_id"] == 0x10DE
                           and facts["external_memory"] and facts["external_semaphore"]),
         "requires_at_open": ("exportable_handle_types", "matching_device_uuid", "same_cuda_context"),
+        "grouped_access": hasattr(getattr(core, "_TorchVulkanBuffer", None), "begin_group"),
         "copy_fallback": False,
     }
 
@@ -137,3 +138,44 @@ class TorchVulkanBuffer:
 
     def __exit__(self, *_):
         self.close()
+
+
+@contextmanager
+def torch_access(buffers, stream=None):
+    """Give one eager Torch CUDA stream access to several Vulkan buffers.
+
+    Yields a tuple in input order. One semaphore pair covers all ownership
+    barriers in both directions. Join any other CUDA streams before leaving.
+    """
+    import torch
+
+    buffers = tuple(buffers)
+    if not buffers or not all(isinstance(b, TorchVulkanBuffer) for b in buffers):
+        raise ValueError("Expected a nonempty sequence of TorchVulkanBuffer objects")
+    if len(set(map(id, buffers))) != len(buffers):
+        raise ValueError("Each shared buffer must appear only once")
+    first = buffers[0]
+    stream = torch.cuda.current_stream(first._device) if stream is None else stream
+    if any(b._device != stream.device for b in buffers):
+        raise ValueError("All buffers and the stream must use the same CUDA device")
+    with ExitStack() as locks, torch.cuda.stream(stream):
+        for b in sorted(buffers, key=id):
+            # Never block while holding a subset of the requested buffers.
+            if not b._lock.acquire(blocking=False):
+                raise RuntimeError("Shared buffer is busy")
+            locks.callback(b._lock.release)
+            if b._native is None or b._active:
+                raise RuntimeError("Shared buffer is closed or owned by Torch")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Torch Vulkan handoffs require an eager CUDA stream")
+        tensors = tuple(b._tensor for b in buffers)
+        first._native.begin_group(stream.cuda_stream, [b._native for b in buffers[1:]])
+        for b in buffers:
+            b._active = True
+        try:
+            yield tensors
+        finally:
+            if first._native is not None:
+                first._native.end()
+            for b in buffers:
+                b._active = False

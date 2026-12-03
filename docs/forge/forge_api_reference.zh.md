@@ -1007,6 +1007,10 @@ Torch 在 `with buffer.torch_access(stream) as tensor` 内使用同一份显存�
 可用上下文管理器或 `close()` 释放。硬件预检使用
 `capabilities()["providers"]["torch_vulkan"]["candidate"]`，创建时还会校验外部句柄、设备 UUID 和 CUDA context。
 
+### `ti.interop.torch_access(buffers, stream=None)`
+
+把同一 Vulkan Program、同一 CUDA 设备上的多个 `TorchVulkanBuffer` 交给一条 eager CUDA 流。每个缓冲区须处于打开状态且只出现一次。上下文按输入顺序返回张量元组，每个缓冲区分别记录所有权屏障，整组在每个方向共用一次发信号和一次等待。已被其他访问域占用的缓冲区会报错。退出前须让所选流等待其他参与计算的 CUDA 流。`torch_vulkan` 的 `grouped_access` 字段报告当前绑定是否提供此接口。
+
 ### `ti.interop.capabilities()`
 
 保留 schema-v1 顶层 DLPack 字段，同时新增 `interop_schema_version=2` 和

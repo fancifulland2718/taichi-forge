@@ -1251,6 +1251,10 @@ to Vulkan kernels and use the same storage in Torch with
 `close()` for retirement. Check `capabilities()["providers"]["torch_vulkan"]["candidate"]`
 for hardware eligibility. Opening the buffer validates handles, device UUID and CUDA context.
 
+### `ti.interop.torch_access(buffers, stream=None)`
+
+Give one eager CUDA stream access to distinct open `TorchVulkanBuffer` objects from the same Vulkan Program and CUDA device. The context yields a tuple in input order. Each buffer has its own ownership barrier. The group shares one signal and one wait in each direction. Overlapping groups reject busy members. Join work on side streams before exiting. The `torch_vulkan` provider reports binding support in `grouped_access`.
+
 ### `ti.interop.capabilities()`
 
 Preserves the schema-v1 top-level DLPack fields and adds

@@ -171,6 +171,15 @@ with ti.interop.TorchVulkanBuffer(ti.math.vec3, n) as shared:
     consume(shared.ndarray)              # GPU 队列等待 Torch 的写入
 ```
 
+CUDA 算子同时使用多份共享分配时，可在一个访问域内取得全部张量。各缓冲区独立持有存储并各自记录所有权屏障，整组复用首个缓冲区的信号量对。
+
+```python
+with ti.interop.torch_access((keys, indices), stream) as (k, i):
+    torch.sort(k, stable=True, out=(sorted_values, i))
+```
+
+`keys` 和 `indices` 为共享缓冲区。`sorted_values` 在循环前分配到同一 CUDA 设备。各轮复用这些存储，并在退出访问域前将参与计算的 CUDA 侧流汇入所选流。[Khronos 多缓冲区互操作测试](https://github.com/KhronosGroup/OpenCL-CTS/blob/d338b42e8f97da34dfcaf71683acb1bd31c09fcc/test_conformance/vulkan/test_vulkan_interop_buffer.cpp#L553-L605)
+
 硬件预检入口是 `ti.interop.capabilities()["providers"]["torch_vulkan"]`。它给出当前 Vulkan 设备名称、厂商以及 external memory 和 semaphore 的启用状态。打开缓冲区时进一步检查句柄类型的实际导出能力、Vulkan/CUDA 物理设备 UUID 及 Torch CUDA context。成功后可以读取 `shared.device_uuid`。CPU 回读与 CUDA 消费分别按各自需要的能力准入。
 
 分配方选择 Vulkan，因为它能在创建专用 buffer 时声明外部共享方式、设备本地内存和计算队列独占所有权。Forge 把这块内存导入 CUDA 一次，以 DLPack 将紧密排列的映射交给 Torch。Torch 的张量和切片保留 CUDA 映射与其设备的所有权。关闭共享缓冲区时等待最后一次相关交接，已经派生的 Torch 切片可以跨过 Forge reset 保存。已有普通 Torch 张量要进入这条路径，可以让上游写入共享 tensor，或显式计入一次 `copy_`。DLPack 的作用是描述已映射的 CUDA 存储和管理释放。显存导出及跨 API 同步由平台和 RHI 提供。[NVIDIA simpleVulkan 的分配与句柄导出](https://github.com/NVIDIA/cuda-samples/blob/v12.5/Samples/5_Domain_Specific/simpleVulkan/VulkanBaseApp.cpp) · [PyTorch 的 DLPack 共享语义](https://docs.pytorch.org/docs/stable/generated/torch.from_dlpack.html)

@@ -172,6 +172,15 @@ with ti.interop.TorchVulkanBuffer(ti.math.vec3, n) as shared:
     consume(shared.ndarray)
 ```
 
+When a CUDA operation needs several shared allocations together, give them to the same stream in one scope. Each allocation retains its own lifetime and ownership barrier. Forge uses the first buffer's semaphore pair for the group.
+
+```python
+with ti.interop.torch_access((keys, indices), stream) as (k, i):
+    torch.sort(k, stable=True, out=(sorted_values, i))
+```
+
+Here `keys` and `indices` are shared buffers. Allocate `sorted_values` on the same CUDA device before the loop. Reuse the buffers and join any CUDA side streams before leaving the scope. [Khronos multi-buffer interop test](https://github.com/KhronosGroup/OpenCL-CTS/blob/d338b42e8f97da34dfcaf71683acb1bd31c09fcc/test_conformance/vulkan/test_vulkan_interop_buffer.cpp#L553-L605)
+
 Vulkan owns a dedicated, exportable, device-local buffer with exclusive compute queue access. Forge checks the external handle capabilities, physical device UUID and active CUDA context, then imports one CUDA mapping. DLPack gives PyTorch a compact tensor whose storage deleter retains that mapping independently of the Vulkan Program. A CUDA slice can survive owner close or Program reset. The hardware candidate and enabled extensions are available in `ti.interop.capabilities()["providers"]["torch_vulkan"]`. An opened buffer exposes its qualified `device_uuid`. [NVIDIA simpleVulkan](https://github.com/NVIDIA/cuda-samples/blob/v12.5/Samples/5_Domain_Specific/simpleVulkan/VulkanBaseApp.cpp) · [PyTorch DLPack](https://docs.pytorch.org/docs/stable/generated/torch.from_dlpack.html)
 
 The two binary semaphores bracket an eager CUDA access scope. The Vulkan queue flushes pending producers, releases the whole buffer and signals the selected Torch stream. That stream waits, runs the tensor operations and signals the Vulkan queue before its acquire. Submit all work on that stream or explicitly join side streams before leaving the scope. Use cached aliases only during the corresponding owner's access. Reuse buffers across iterations and account separately for cold creation, retirement, and copying an existing ordinary Torch tensor into the shared allocation. The interface supports compact scalar, vector and matrix elements. DSL kernels keep their ordinary ndarray ABI. [CUDA graphics interoperability](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/graphics-interop.html)

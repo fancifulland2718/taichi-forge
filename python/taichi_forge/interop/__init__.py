@@ -6,7 +6,7 @@ kernel-argument APIs retain their historical copy fallbacks.
 """
 
 from ._readback import ReadbackTicket, capabilities as _readback_capabilities, readback_batch
-from ._torch_vulkan import TorchVulkanBuffer, capabilities as _torch_vulkan_capabilities
+from ._torch_vulkan import TorchVulkanBuffer, capabilities as _torch_vulkan_capabilities, torch_access
 from ._dlpack import (
     ExternalDenseView,
     capabilities as _dlpack_capabilities,
@@ -71,6 +71,7 @@ def capabilities():
 __all__ = [
     "ReadbackTicket",
     "TorchVulkanBuffer",
+    "torch_access",
     "readback_batch",
     "ExternalDenseView",
     "VulkanCudaExternalAllocation",

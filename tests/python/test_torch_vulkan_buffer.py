@@ -108,3 +108,52 @@ def test_buffer_outlives_creating_thread():
         tensor.fill_(19)
     np.testing.assert_array_equal(shared.ndarray.to_numpy(), np.full(9, 19))
     shared.close()
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_grouped_access_reorders_reuses_and_releases_members():
+    torch = matching_torch()
+    assert ti.interop.capabilities()["providers"]["torch_vulkan"]["grouped_access"]
+    a, b, c = (ti.interop.TorchVulkanBuffer(ti.i32, 17) for _ in range(3))
+    streams = [torch.cuda.Stream(), torch.cuda.current_stream()]
+    a.ndarray.fill(3)
+    b.ndarray.fill(0)
+    c.ndarray.fill(0)
+
+    def overlap():
+        with ti.interop.torch_access([c, a], streams[0]):
+            pass
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with ti.interop.torch_access([a, b], streams[1]):
+            with pytest.raises(RuntimeError, match="busy"):
+                pool.submit(overlap).result(timeout=10)
+
+    for step in range(4):
+        with ti.interop.torch_access((a, b, c), streams[step % 2]) as (x, y, z):
+            y.copy_(x).add_(1)
+            z.copy_(y).add_(1)
+            with pytest.raises(RuntimeError):
+                with b.torch_access():
+                    pass
+        with ti.interop.torch_access([c, a], streams[(step + 1) % 2]) as (z, x):
+            x.copy_(z)
+    with pytest.raises(ValueError, match="only once"):
+        with ti.interop.torch_access([a, a]):
+            pass
+    with pytest.raises(KeyError):
+        with ti.interop.torch_access([a, b]) as (_, y):
+            y.add_(10)
+            raise KeyError("inside")
+    out = ti.interop.readback_batch([a.ndarray, b.ndarray, c.ndarray]).wait()
+    for array, expected in zip(out, (11, 20, 11)):
+        np.testing.assert_equal(array, expected)
+    # b was created after a; reset invalidates the follower a before leader b.
+    with ti.interop.torch_access([b, a], streams[0]) as (y, x):
+        alias = x[1:]
+        x.copy_(y)
+        ti.reset()
+    np.testing.assert_equal(alias.cpu().numpy(), 20)
+    with pytest.raises(RuntimeError, match="closed"):
+        with ti.interop.torch_access([c]):
+            pass
