@@ -1,4 +1,5 @@
 import gc
+import sys
 
 import numpy as np
 import pytest
@@ -65,3 +66,24 @@ def test_readback_reset_and_invalid_batches():
     with pytest.raises(RuntimeError, match="reset"):
         pending.wait()
     np.testing.assert_array_equal(observed.wait()[0], result[0])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda])
+def test_vulkan_interop_backend_guards(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    providers = ti.interop.capabilities()["providers"]
+    assert not providers["vulkan_readback"]["available"]
+    assert not providers["torch_vulkan"]["candidate"]
+    with pytest.raises(RuntimeError, match="Vulkan Program"):
+        ti.interop.readback_batch([])
+    with pytest.raises(RuntimeError, match="Vulkan Program"):
+        ti.interop.TorchVulkanBuffer(ti.i32, 1)
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_readback_without_torch(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    assert ti.interop.capabilities()["providers"]["vulkan_readback"]["available"]
+    array = ti.ndarray(ti.i32, 1)
+    array.fill(42)
+    np.testing.assert_array_equal(ti.interop.readback_batch([array]).wait()[0], [42])

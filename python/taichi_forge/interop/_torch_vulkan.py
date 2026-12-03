@@ -29,14 +29,14 @@ class TorchVulkanBuffer:
     """Allocate once, then alternate ordinary Vulkan launches and Torch access scopes."""
 
     def __init__(self, dtype, shape, *, device=None):
-        import numpy as np
-        import torch
-
         runtime = impl.get_runtime()
         if runtime.prog is None or impl.current_cfg().arch != core.Arch.vulkan:
             raise RuntimeError("TorchVulkanBuffer requires an active Vulkan Program")
         if not hasattr(core, "_TorchVulkanBuffer"):
             raise RuntimeError("Forge must be built with both CUDA and Vulkan")
+        import numpy as np
+        import torch
+
         compound = isinstance(dtype, MatrixType)
         scalar_type = dtype.dtype if compound else cook_dtype(dtype)
         element_type = dtype.tensor_type if compound else scalar_type
