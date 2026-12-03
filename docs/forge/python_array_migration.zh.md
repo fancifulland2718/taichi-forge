@@ -77,8 +77,17 @@ CPU 的可追溯、非递归 `real_func` 现在也支持合法只读输入，包
 CPU 反向 AD 的 `.grad()` 依据求导后的实际读写处理只读 NumPy 输入，包括局部 AD 栈，
 合法读取不再因无条件回写而失败。这里没有引入新的输入复制或修改默认编译档位。
 CPU 编译缓存版本已更新，旧 kernel 缓存会在首次调用时自动重建；GPU 缓存版本不变。
-递归调用、前向 AD 外部数组及未知效果仍有缺口，见问题清单 H-06；不承诺完整只读保护。
+递归调用及未知效果仍有缺口，见问题清单 H-06；不承诺完整只读保护。
 输入 flags 每次调用重新读取，不缓存第一次调用的可写性。
+
+`ti.ad.FwdMode` 现在允许 kernel 读取 NumPy／`ti.ndarray` 的标量、向量和矩阵元素作为
+固定系数，对 `param` field 正常传播 JVP。这里“只读”指 kernel 不写该实数数组，不要求
+NumPy 的 `writeable` flag 必须为 False；每次调用都读取实参的当前值。
+数组原有 `.grad` 仍属于 reverse AD，不作为 forward 种子或 dual，也不会被这条路径改写。
+整数外部索引和输出保持无切向量的行为。实数外部数组写入的 forward AD 尚未支持，
+会在执行前明确报告缺少 dual 存储；可微中间量应使用 `needs_dual=True` 的 field，
+不能通过忽略写入导数获得正确 JVP。
+此修复位于 CPU／CUDA／Vulkan 共用 AD 变换；本轮执行验证为 CPU，GPU 实机结果待补。
 
 reset 后复用注解与复用数组分配是两回事：再次 `ti.init()` 后应创建新数组。
 要保留数据，应在 reset 前调用 `to_numpy()`，再将主机副本载入新 ndarray。

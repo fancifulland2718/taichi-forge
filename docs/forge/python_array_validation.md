@@ -607,3 +607,53 @@ bash /workspace/artifacts/cpu-aot-validation/run-validation.sh \
 建议下一步由编译／AOT 的函数定义生命周期路径处理这个顺序依赖，比较按需再生成与保留
 原始 IR 的成本。这里没有为所有函数新增常驻 IR 副本，也没有改写 JIT/AOT 生命周期。
 本次两个格式分别在新进程导出，未将导出顺序问题记为通过；原始失败和复现日志都保留。
+
+## H-22：前向 AD 的外部系数读取
+
+接续 `e0522a9`，只处理前向 AD，暂缓 Fortran 共享的剩余扩展。
+匹配本分支的 CPU split runtime 在原探针仍报 `GlobalPtrStmt` 类型断言；新增首组
+9 项在修复前全部失败，修复后全部通过。原因是 `MakeDual` 的 load/store/atomic
+分支直接将指针当作 field，未区分 `ExternalPtrStmt` 及其矩阵分量。
+
+正式变换现为固定外部系数读取生成对应 dtype／shape 的零切向量，保留其 primal
+load 和对 field 的链式求导；外部矩阵分量不再创建错误的局部切向量指针。
+整数外部索引和输出无需 dual。实数外部写入仍缺少 forward dual 存储合同，
+在编译时报告该边界，不借用 reverse `.grad`、不静默截断中间量的导数。
+这没有新增 Python 接口、编译默认选项、数组复制或运行时切向数组分配。
+
+修复位于公共 `MakeDual`：LLVM 的 CPU/CUDA 路径调用 `compile_to_offloads`，
+SPIR-V/Vulkan 经 `compile_to_executable` 进入同一 AD 变换。新增测试登记这三个后端，
+本机仍无 GPU，以下执行证据仅来自 x64 CPU，不代表 GPU 编译／执行或性能已实测。
+
+必要回归共 **37 项通过**，其中 10 项为本次新增：
+
+- fast/full 档读取 NumPy 与 `ti.ndarray` 系数，核对解析 JVP 和 primal 有限差分；
+  改变系数后重复执行，readonly NumPy 数据及已存在的 reverse `.grad` 保持原值。
+- 向量／矩阵元素、整体算术和动态分量读取；`sqrt(0)` 与负底数整数次幂的被动输入
+  不产生伪 NaN；整数间接索引和整数写入的 primal／dual 均正确。
+- 实数外部中间量的 store/atomic 在提交前报告缺少 dual，原 field／数组保持原值，
+  同一个 kernel 随后仍可普通 primal 执行。
+- 相邻 field seed、归约、局部矩阵切向量、单目边界及 reverse ndarray 回归通过。
+
+```bash
+bash /workspace/artifacts/cpu-aot-validation/run-validation.sh -m pytest -q \
+  tests/python/test_ad_external_fwd.py tests/python/test_ad_basics_fwd.py \
+  tests/python/test_ad_atomic_fwd.py tests/python/test_ad_local_matrix_fwd.py \
+  tests/python/test_ad_unary_boundary_fwd.py \
+  tests/python/test_ad_ndarray.py::test_ndarray_needs_grad_false
+```
+
+有对应设备与构建时，可用 `TI_WANTED_ARCHS=cuda` 或 `TI_WANTED_ARCHS=vulkan`
+直接运行 `tests/python/test_ad_external_fwd.py`；不要使用上面的 CPU 限定 wrapper。
+
+编译成本采用同一修复后原生库、256 元素的等价 field／ndarray 系数计算，各跑三个
+新进程。首次 `cpp.ir.autodiff.transform` 中位数为 0.379／0.414 ms，首次 FwdMode
+上下文为 44.6／48.9 ms；后续 16 次上下文调用均为零次 AD 变换。
+这是两种输入表示的有界对照，不是修复前后速度比较；宿主库为现有 O0 验证构建，
+没有由此推断 GPU 性能。代码仅在既有 visitor 中增加常数复杂度的指针分类，
+没有新的全程序分析、跨调用缓存或热路径扫描。
+
+详细证据保存在 `/workspace/artifacts/h22-forward-external/`：原始与修复后探针、
+修复前后测试日志、原生构建日志、`profile_forward.py`、六组 JSON／CSV 和
+`profile-summary.json`。外部数组作为 forward 参数／loss 或实数 dual 中间存储，
+仍需独立定义其 API 与资源合同，本阶段未将这项新能力混入固定系数修复。

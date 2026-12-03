@@ -1047,6 +1047,12 @@ Taichi Forge 0.6.0 允许把一个 dense `ScalarField`、`VectorField` 或
 一个 scalar value 时才提供默认 seed。每个 `FwdMode` context 仍只接受一个参数组；多个
 参数组应分别运行多个 context。loss entry 仍须为 scalar field。
 
+kernel 可以读取 NumPy／`ti.ndarray` 的标量、向量、矩阵系数；这些输入相对于
+`param` field 的切向量为零，field 的导数链照常传播。数组的 reverse `.grad` 不充当
+forward dual。实数外部数组的可写中间量仍不支持前向 AD，应使用带 dual 的 field；
+整数外部索引和输出无需 dual。外部系数修复共用于 CPU／CUDA／Vulkan，当前新增
+执行证据为 CPU，见[迁移说明](python_array_migration.zh.md)。
+
 ### 自动微分阶数边界
 
 Forge 当前支持通过 `ti.ad.Tape()` 或手工 `kernel.grad()` 执行一阶 reverse AD，并支持

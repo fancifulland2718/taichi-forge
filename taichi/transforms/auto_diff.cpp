@@ -1853,6 +1853,24 @@ class MakeDual : public ADTransform {
     current_block = block;
   }
 
+  static bool is_external_pointer(Stmt *pointer) {
+    if (auto *component = pointer->cast<MatrixPtrStmt>())
+      pointer = component->origin;
+    return pointer->is<ExternalPtrStmt>();
+  }
+
+  static bool external_write(Stmt *pointer, Stmt *operation) {
+    if (!is_external_pointer(pointer))
+      return false;
+    // Integer outputs have no tangent. Real-valued intermediates need actual
+    // tangent storage: an ndarray's reverse-mode grad buffer is not a dual.
+    TI_ERROR_IF(is_real(pointer->ret_type.ptr_removed().get_element_type()),
+                "Forward-mode autodiff cannot write a real-valued external "
+                "array without dual storage. Use a field with needs_dual=True "
+                "for differentiable intermediates.\n{}", operation->get_tb());
+    return true;
+  }
+
   static void run(Block *block) {
     auto p = MakeDual(block);
     block->accept(&p);
@@ -2142,6 +2160,13 @@ class MakeDual : public ADTransform {
 
   void visit(GlobalLoadStmt *stmt) override {
     // issue global store to dual
+    if (is_external_pointer(stmt->src)) {
+      // FwdMode seeds fields. External arrays are fixed coefficient inputs;
+      // writes that could turn them into active intermediates are handled
+      // separately. Record a typed zero, not an uninitialized local tangent.
+      dual_stmt[stmt] = insert_const_for_grad(stmt->ret_type, stmt, 0);
+      return;
+    }
     GlobalPtrStmt *src = nullptr;
     bool is_ptr_offset = false;
     if (stmt->src->is<MatrixPtrStmt>()) {
@@ -2171,6 +2196,8 @@ class MakeDual : public ADTransform {
   }
 
   void visit(GlobalStoreStmt *stmt) override {
+    if (external_write(stmt->dest, stmt))
+      return;
     GlobalPtrStmt *dest = nullptr;
     bool is_ptr_offset = false;
     if (stmt->dest->is<MatrixPtrStmt>()) {
@@ -2196,6 +2223,8 @@ class MakeDual : public ADTransform {
   }
 
   void visit(AtomicOpStmt *stmt) override {
+    if (external_write(stmt->dest, stmt))
+      return;
     GlobalPtrStmt *dest = nullptr;
     bool is_ptr_offset = false;
     if (stmt->dest->is<MatrixPtrStmt>()) {
@@ -2234,7 +2263,8 @@ class MakeDual : public ADTransform {
   }
 
   void visit(MatrixPtrStmt *stmt) override {
-    if (stmt->origin->is<GlobalPtrStmt>()) {
+    if (stmt->origin->is<GlobalPtrStmt>() ||
+        stmt->origin->is<ExternalPtrStmt>()) {
       // Handled in GlobalLoadStmt and GlobalStoreStmt
       return;
     }

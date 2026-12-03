@@ -41,7 +41,7 @@ H-06 和 H-14 的机制问题由本分支直接修复，不以交接说明作为
 | H-19 | 高 | 单体 CPU native 模块链接后仍含未解析的 unified AOT／graph-gate 符号，无法导入 | 已修复：Forge 新增调用的静态库依赖未声明完整。正式 CMake 补上 `llvm_runtime → llvm_codegen`；仅对静态库声明。无 overlay 的 CPU 构建／导入／导出／执行通过，未解析 Taichi 符号为 0；split OBJECT 配置生成通过 |
 | H-20 | 高 | Python 绑定初始化时 `arg_v` 析构发生 invalid free | 已修复当前构建：普通／split 绑定编译目标统一 `PYBIND11_DETAILED_ERROR_MESSAGES`，不再依赖包含顺序；两种配置均覆盖 14 个编译单元。CPU 原生执行回归 52 通过。此为 Forge 已定位缺陷，未判定为上游不存在的独有问题 |
 | H-21 | 高 | 把 dense field 元素传给 real_func 的标量 ti.ref，报 Global Ptrs should have been lowered | 已修复 CPU dense 引用地址 lowering。官方 1.7.4 的最小复现因此终止进程（退出 -6），修复前 Forge 报 RuntimeError；修复后引用更新 field、局部变量及数组读取均正确，冷／热缓存通过。稀疏引用的激活语义未扩展 |
-| H-22 | 中 | 前向 AD 即使只读取外部常量数组，也在 GlobalPtr 类型断言处失败 | 官方 1.7.4 和 Forge 均已复现；与 H-06 的末尾回写不同，失败发生在 forward AD IR 变换。暂不改变 external dual 传播合同，也不把忽略数组导数作为修复；见 `probe_forward_ad_external_array.py` |
+| H-22 | 中 | 前向 AD 即使只读取外部常量数组，也在 GlobalPtr 类型断言处失败 | 已修复外部系数读取：公共 MakeDual 区分 ExternalPtr 与 field，保留 field 导数链；scalar/vector/matrix、动态分量和整数索引均有回归。未借用 reverse `.grad` 作为 dual，也不静默截断实数外部中间量的导数。CPU 原生 37 项通过，包含有限差分；CUDA/Vulkan 共用变换且已登记回归，实机待验证。见验证记录 H-22 |
 | H-23 | 高 | 从源码构建的 CPU split runtime／公共 C API 无法完成配置、链接或导入 | 已修复四个构建缺口：SDK 缺少 CMake helper、禁用的 SPIR-V 对象被强制链接、CPU AOT loader 残留 CUDA 符号、源码构建 shim 漏用已有 LLVM header-only 设置。匹配 CPU 库、SDK 安装、独立 C++／Python 消费、45 项相邻回归均通过；见验证记录的独立 AOT 阶段 |
 | H-24 | 中 | 低层 Module 在同一 Program 中先 JIT／设备专用导出，再用相同 real_func 或延迟内联变体导出 unified，报 requires a pre-device helper body | 已修复：在 master 3e09cf3 基线上，Function 首次设备 lowering 前留存源 IR，unified 按同一捕获定义导出；随定义退休释放。CPU 原生顺序、嵌套／共享、静态值、数组／引用及独立消费回归通过。新稳定调用槽和实现绑定不变，未增加薄包装限制。成本及增量验证见 [定义所有权](aot_helper_definition_ownership.md)，格式与独立 Program 边界见 [调查](aot_format_ir_lifecycle.md) |
 | H-25 | 中 | 正常消费 unified Host 包生成 __pycache__，使 FrozenBuildCache 判断产物已改动，下一次 helper 算术修改退回普通 producer | 已修复包加载副作用：HostProjection 不向发布目录写入字节码缓存，保留普通缓存读取与外部 pycache_prefix；未放宽产物校验或改 Python 全局选项。该问题在新主分支源码中已存在，与 H-24 无因果关系；复现、caller 字节不变及实际新实现执行证据见 [定义所有权](aot_helper_definition_ownership.md) |
@@ -276,7 +276,8 @@ H-14 已沿用 CPU 调用期 raw external-array 绑定实现真实共享；没�
 新增 7 项公共回归由修复前的 6 失败／1 通过变为全部通过，full 档及冷／热缓存也通过。
 效果分析只在编译阶段执行；性能对照及保留范围见[验证记录](python_array_validation.md)。
 
-剩余机制问题：递归 SCC 尚未计算效果不动点；前向 AD 外部数组在更早的 IR 变换中失败；
+剩余机制问题：递归 SCC 尚未计算效果不动点；前向 AD 的外部系数读取已由 H-22 修复，
+实数外部数组作为可写求导中间量仍缺少 dual 存储合同；
 未知内部调用和特殊 SNode 存储仍保留 opaque。递归需要调用环上的效果传播，不应反复扫描整个
 函数 IR 或把不完整摘要当作只读。原生初始化回滚和手工 SNode 事务也未纳入本阶段。
 
@@ -429,7 +430,8 @@ H-17 已补上配置准备失败的状态保留，H-18 补上字段工厂失败�
 本轮鲁棒性目标已达到约定的交付条件：H-17/H-18 修复失败后的状态保留，H-14 恢复 CPU
 连续数组真实共享，H-06 恢复返回值、断言及可追溯 CPU real_func 的合法只读调用。
 上述路径均有实际继续执行证据，不以异常文案作为完成。后续又完成 CPU 标量引用、dense field
-引用地址和反向 AD 只读输入修复。剩余递归、前向 AD 外部数组、原生 Program
+引用地址和反向 AD 只读输入修复。H-22 已补齐前向 AD 外部系数读取；剩余递归、
+前向 AD 实数外部中间量、原生 Program
 初始化回滚和手工 SNode 事务仍明确保留；没有宣称所有兼容性缺口已解决。匹配 CPU 构建
 已可用。接续的 H-19/H-20 已将静态库依赖与 pybind ODR 修复纳入正式 CMake，
 无 overlay 的 CPU 原生验证及 split 配置验证见 [验证记录](python_array_validation.md#h-19h-20forge-构建修复)。

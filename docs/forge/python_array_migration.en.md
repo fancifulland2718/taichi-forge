@@ -94,8 +94,20 @@ local AD stacks, so valid read-only NumPy inputs no longer fail during copyback.
 These paths add no input copies and do not change the default compilation tier.
 The CPU cache revision changes, so old kernel entries rebuild on first use;
 the GPU cache revision is unchanged.
-Recursive calls, forward-mode external arrays and unknown effects still have gaps,
+Recursive calls and unknown effects still have gaps,
 tracked under H-06.
+
+`ti.ad.FwdMode` now accepts NumPy/`ti.ndarray` scalar, vector and matrix elements
+as fixed coefficient inputs while propagating the JVP of the parameter field.
+Read-only here means the kernel does not write the real-valued array; NumPy's
+`writeable` flag need not be False. Each call reads the current argument values.
+An array's existing `.grad` remains reverse-mode storage: it is neither a forward
+seed nor a dual, and this path does not modify it. Integer external indices and
+outputs remain nondifferentiable. Forward AD through real-valued external writes
+is still unsupported and reports missing dual storage before execution; use a
+field with `needs_dual=True` for differentiable intermediates.
+The fix uses the common CPU/CUDA/Vulkan AD transform. CPU execution is verified;
+GPU hardware validation is pending.
 
 Invalid `ti.init(default_fp=..., default_ip=...)` choices now raise `ValueError`
 listing the allowed types, including under `python -O`. The accepted sets remain
