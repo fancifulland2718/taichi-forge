@@ -1177,6 +1177,10 @@ class TI_DLL_EXPORT Program {
 
   void delete_ndarray(Ndarray *ndarray);
 
+  RuntimeCompletion submit_vulkan_readback(
+      const std::vector<const Ndarray *> &sources,
+      Ndarray *staging);
+
   void delete_argpack(ArgPack *argpack);
 
   // Cold snapshot of compiled pure-value windows. Never publishes pointer or

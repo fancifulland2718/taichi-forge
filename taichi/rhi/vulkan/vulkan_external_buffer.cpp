@@ -242,11 +242,19 @@ VulkanExternalBuffer::~VulkanExternalBuffer() {
 
 void VulkanExternalBuffer::record_transfer(VulkanCommandList &commands,
                                            bool acquire) {
-  auto command = commands.vk_command_buffer();
-  if (!command || command->device != device || !command->ref_pool)
+  commands.external_buffer_ownership(shared_from_this(), description_.size,
+                                     acquire);
+}
+
+void VulkanCommandList::external_buffer_ownership(vkapi::IVkBuffer owner,
+                                                  VkDeviceSize bytes,
+                                                  bool acquire) {
+  auto command = vk_command_buffer();
+  if (!command || !owner || command->device != owner->device ||
+      !command->ref_pool)
     throw std::invalid_argument(
         "External Vulkan buffer command belongs to another device");
-  command->refs.push_back(shared_from_this());
+  command->refs.push_back(owner);
   const auto family = command->ref_pool->queue_family_index;
   VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
   barrier.srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_EXTERNAL : family;
@@ -255,12 +263,12 @@ void VulkanExternalBuffer::record_transfer(VulkanCommandList &commands,
       acquire ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
   barrier.dstAccessMask =
       acquire ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0;
-  barrier.buffer = buffer;
-  barrier.size = description_.size;
-  device.functions().vkCmdPipelineBarrier(command->buffer,
-                                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                                          0, nullptr, 1, &barrier, 0, nullptr);
+  barrier.buffer = owner->buffer;
+  barrier.size = bytes;
+  owner->device.functions().vkCmdPipelineBarrier(
+      command->buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1, &barrier, 0,
+      nullptr);
 }
 
 void VulkanExternalBuffer::record_acquire(VulkanCommandList &commands) {

@@ -91,16 +91,24 @@ Ndarray::Ndarray(Program *prog,
     usage = usage | AllocUsage::Indirect | AllocUsage::Vertex |
             AllocUsage::Index | AllocUsage::Uniform;
   }
+  std::size_t allocation_bytes = element_size_ * nelement_;
+  if (zero_fill && prog->compile_config().arch == Arch::vulkan) {
+    // vkCmdFillBuffer writes whole words. Pad only the backing allocation;
+    // the ndarray's shape and accessible byte range remain the logical size.
+    TI_ERROR_IF(allocation_bytes > std::numeric_limits<std::size_t>::max() - 3,
+                "Vulkan ndarray allocation size overflow");
+    allocation_bytes = (allocation_bytes + 3) & ~std::size_t(3);
+  }
   if (allocator) {
     TI_ERROR_IF(host_read,
                 "Graph storage allocator cannot supply host readback storage");
-    ndarray_alloc_ = allocator(element_size_ * nelement_);
+    ndarray_alloc_ = allocator(allocation_bytes);
   } else if (host_read) {
     ndarray_alloc_ = prog->allocate_host_read_memory_on_device(
         nelement_ * element_size_, usage);
   } else {
     ndarray_alloc_ = prog->allocate_memory_on_device(
-        nelement_ * element_size_, prog->result_buffer, usage, zero_fill);
+        allocation_bytes, prog->result_buffer, usage, zero_fill);
   }
 }
 

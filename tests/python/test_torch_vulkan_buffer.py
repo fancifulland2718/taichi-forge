@@ -1,0 +1,110 @@
+import gc
+import json
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+
+import taichi_forge as ti
+from tests import test_utils
+
+
+def matching_torch():
+    torch = pytest.importorskip("torch")
+    caps = ti.interop.capabilities()["providers"]["torch_vulkan"]
+    if not torch.cuda.is_available() or not caps["candidate"]:
+        pytest.skip("requires Torch CUDA and a Vulkan/CUDA Forge build")
+    prog = ti.lang.impl.get_runtime().prog
+    vk_uuid = json.loads(prog._vulkan_runtime_diagnostics()["device_json"])["device_uuid"]
+    torch_uuid = torch.cuda.get_device_properties(torch.cuda.current_device()).uuid
+    if uuid.UUID(str(torch_uuid)).hex != vk_uuid:
+        pytest.skip("Torch CUDA and Vulkan must select the same physical GPU")
+    return torch
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_torch_vulkan_streams_aliases_and_retirement():
+    torch = matching_torch()
+
+    @ti.kernel
+    def update(a: ti.types.ndarray(dtype=ti.i32, ndim=1), seed: ti.i32):
+        for i in a:
+            a[i] += seed + i
+
+    buf = ti.interop.TorchVulkanBuffer(ti.i32, 257)
+    buf.ndarray.fill(0)
+    custom = torch.cuda.Stream()
+    ref = np.zeros(257, dtype=np.int32)
+    indices = np.arange(257, dtype=np.int32)
+    address = None
+    for seed in range(8):
+        update(buf.ndarray, seed)
+        ref += indices + seed
+        with buf.torch_access(custom if seed % 2 else None) as tensor:
+            assert tensor.is_cuda and tensor.dtype == torch.int32
+            assert tensor.shape == (257,)
+            if address is None:
+                address = tensor.data_ptr()
+            assert tensor.data_ptr() == address
+            tensor.mul_(2)
+            alias = tensor[1::3]
+            alias.add_(3)
+            with pytest.raises(RuntimeError):
+                _ = buf.ndarray
+        ref *= 2
+        ref[1::3] += 3
+    np.testing.assert_array_equal(ti.interop.readback_batch([buf.ndarray]).wait()[0], ref)
+    with pytest.raises(ValueError, match="user exception"):
+        with buf.torch_access(custom) as tensor:
+            tensor.add_(1)
+            raise ValueError("user exception")
+    ref += 1
+    np.testing.assert_array_equal(ti.interop.readback_batch([buf.ndarray]).wait()[0], ref)
+    cached_array = buf.ndarray
+    update(cached_array, 9)
+    ref += indices + 9
+    buf.close()
+    assert cached_array.arr is None
+    buf.close()
+    del buf, tensor
+    ti.reset()
+    gc.collect()
+    np.testing.assert_array_equal(alias.cpu().numpy(), ref[1::3])
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_compact_tensor_elements_and_reset_with_live_alias():
+    torch = matching_torch()
+    matrix = ti.interop.TorchVulkanBuffer(ti.types.matrix(2, 3, ti.f32), 7)
+    vector = ti.interop.TorchVulkanBuffer(ti.math.vec3, 7)
+    with matrix.torch_access() as tensor:
+        tensor.copy_(torch.arange(42, device="cuda").reshape(7, 2, 3))
+        alias = tensor[:, 1]
+
+    @ti.kernel
+    def select(src: ti.types.ndarray(dtype=ti.types.matrix(2, 3, ti.f32), ndim=1),
+               dst: ti.types.ndarray(dtype=ti.math.vec3, ndim=1)):
+        for i in dst:
+            for j in ti.static(range(3)):
+                dst[i][j] = src[i][1, j]
+
+    select(matrix.ndarray, vector.ndarray)
+    expected = np.arange(42, dtype=np.float32).reshape(7, 2, 3)[:, 1]
+    with vector.torch_access() as result:
+        torch.testing.assert_close(result, alias)
+    ti.reset()
+    np.testing.assert_array_equal(alias.cpu().numpy(), expected)
+    with pytest.raises(RuntimeError):
+        _ = matrix.ndarray
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_buffer_outlives_creating_thread():
+    matching_torch()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        shared = executor.submit(ti.interop.TorchVulkanBuffer, ti.i32, 9).result()
+    with shared.torch_access() as tensor:
+        tensor.fill_(19)
+    np.testing.assert_array_equal(shared.ndarray.to_numpy(), np.full(9, 19))
+    shared.close()

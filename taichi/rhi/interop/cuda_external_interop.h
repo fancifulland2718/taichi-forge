@@ -91,6 +91,9 @@ class RHI_DLL_EXPORT CudaExternalAllocation final
   // releasing the mapping and CUDA-side semaphores. The prefix remains valid
   // after stream destruction; driver object cleanup is a cold operation.
   void close();
+  // Seal and retire the access prefix while tensor storage still owns the
+  // mapping.
+  void retire_access();
 
  private:
   class Impl;

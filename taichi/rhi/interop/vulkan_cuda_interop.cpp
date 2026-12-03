@@ -677,6 +677,12 @@ class VulkanCudaExternalAllocation::Impl {
     return allocation_size_;
   }
 
+  std::shared_ptr<CudaExternalAllocation> retain_cuda_mapping() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    require_open();
+    return cuda_import_;
+  }
+
   AccessState access_state() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return state_;
@@ -841,8 +847,12 @@ class VulkanCudaExternalAllocation::Impl {
 
   void destroy_resources() {
     // A failed CUDA prefix drain must retain both APIs' semaphore handles.
-    if (cuda_import_ != nullptr)
-      cuda_import_->close();
+    if (cuda_import_) {
+      if (cuda_import_.use_count() == 1)
+        cuda_import_->close();
+      else
+        cuda_import_->retire_access();
+    }
     std::exception_ptr failure;
     const auto attempt = [&failure](auto &&action) {
       try {
@@ -922,6 +932,11 @@ DeviceAllocation VulkanCudaExternalAllocation::cuda_allocation()
 
 std::size_t VulkanCudaExternalAllocation::allocation_size() const noexcept {
   return impl_->allocation_size();
+}
+
+std::shared_ptr<CudaExternalAllocation>
+VulkanCudaExternalAllocation::retain_cuda_mapping() const {
+  return impl_->retain_cuda_mapping();
 }
 
 VulkanCudaExternalAllocation::AccessState
@@ -1059,6 +1074,12 @@ DeviceAllocation VulkanCudaExternalAllocation::cuda_allocation()
 }
 std::size_t VulkanCudaExternalAllocation::allocation_size() const noexcept {
   return 0;
+}
+
+std::shared_ptr<CudaExternalAllocation>
+VulkanCudaExternalAllocation::retain_cuda_mapping() const {
+  TI_NOT_IMPLEMENTED;
+  return {};
 }
 VulkanCudaExternalAllocation::AccessState
 VulkanCudaExternalAllocation::access_state() const noexcept {

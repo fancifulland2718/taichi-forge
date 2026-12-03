@@ -153,6 +153,62 @@ print(stats["last_render_zero_copy"])
 通过显示统计区分共享与 staging 提交，分别记录独占/共享 GPU 内存和 host 内存。
 不能仅凭指针相同或 capability 查询就认定实际执行没有传输。
 
+## Vulkan 批量快照
+
+`ticket = ti.interop.readback_batch([counts, colors])` 在当前 Vulkan 计算队列上捕获两个数组在这一时点的值。提交返回后可以继续改写源数组，也可以先取后一批的结果。`ticket.done()` 查询这一批的队列完成状态。`counts_np, colors_np = ticket.wait()` 首次等待并取回 NumPy 数组，后续调用复用同一结果。
+
+每批使用一块独立的 host-visible staging buffer。原生代码在同一次提交事务内保留源和目标资源，记录按输入顺序排列的复制、传输写到主机读的可见性屏障，并取得 Forge 的队列前缀完成凭据。首次取结果时映射一次，在主机缓存失效处理后把整块数据复制到 NumPy 所有的内存。各数组保留各自的 dtype、索引形状及紧密排列的向量或矩阵元素形状。GPU 完成与主机开始读取是两个可分别观察的时点。[Khronos 的计算到主机读取示例](https://docs.vulkan.org/guide/latest/synchronization_examples.html)
+
+每批总大小为 1 至 2³¹−1 字节。未消费的凭据要在 `ti.reset()` 前取结果。已取回的 NumPy 数组可以独立保存。多个未完成批次各占一份 staging 空间，流水线可以用有限个在途批次控制显存和主机可见内存占用。
+
+## Torch CUDA 与 Vulkan 共用显存
+
+```python
+with ti.interop.TorchVulkanBuffer(ti.math.vec3, n) as shared:
+    project(shared.ndarray)              # 普通 Vulkan DSL kernel
+    with shared.torch_access(stream) as xyz:
+        xyz.mul_(2)                      # Torch CUDA, shape (n, 3)
+    consume(shared.ndarray)              # GPU 队列等待 Torch 的写入
+```
+
+硬件预检入口是 `ti.interop.capabilities()["providers"]["torch_vulkan"]`。它给出当前 Vulkan 设备名称、厂商以及 external memory 和 semaphore 的启用状态。打开缓冲区时进一步检查句柄类型的实际导出能力、Vulkan/CUDA 物理设备 UUID 及 Torch CUDA context。成功后可以读取 `shared.device_uuid`。CPU 回读与 CUDA 消费分别按各自需要的能力准入。
+
+分配方选择 Vulkan，因为它能在创建专用 buffer 时声明外部共享方式、设备本地内存和计算队列独占所有权。Forge 把这块内存导入 CUDA 一次，以 DLPack 将紧密排列的映射交给 Torch。Torch 的张量和切片保留 CUDA 映射与其设备的所有权。关闭共享缓冲区时等待最后一次相关交接，已经派生的 Torch 切片可以跨过 Forge reset 保存。已有普通 Torch 张量要进入这条路径，可以让上游写入共享 tensor，或显式计入一次 `copy_`。DLPack 的作用是描述已映射的 CUDA 存储和管理释放。显存导出及跨 API 同步由平台和 RHI 提供。[NVIDIA simpleVulkan 的分配与句柄导出](https://github.com/NVIDIA/cuda-samples/blob/v12.5/Samples/5_Domain_Specific/simpleVulkan/VulkanBaseApp.cpp) · [PyTorch 的 DLPack 共享语义](https://docs.pytorch.org/docs/stable/generated/torch.from_dlpack.html)
+
+每个 scope 使用一对可复用的二进制信号量。Forge 先提交已记录的 Vulkan 工作，释放整个 buffer 给外部队列并发出信号。指定 Torch 流先等信号，再执行 scope 内的算子，最后在同一条流上发出返回信号。Vulkan 计算队列等待并取得所有权后即可继续。这个过程中线程可以继续提交后续工作。普通具名流和默认流都可使用。应用须将其他 CUDA 流上的依赖汇入所选流，并在对应 scope 内使用已缓存的数组和切片。首次分配、关闭和主机观察均应计作独立成本。[CUDA 外部内存与信号量协议](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/graphics-interop.html)
+
+该接口用于 eager、同一物理 GPU 的紧密 scalar/vector/matrix ndarray。每个 buffer 对应一份专用分配，适合跨多轮复用。编译后的 DSL 仍只接收原有 ndarray 参数。运行时创建的地址、OS 句柄、信号量与 Torch stream 归进程所有。
+
+### 5090 上的取舍
+
+Windows、Python 3.14.3、Torch 2.11.0+cu130，两个独立进程各预热 5 次，再取 40 次中位数。四个数组合计 1 MiB，原同步批读两轮都是 0.982 ms，带凭据批读后立即等待为 1.081–1.100 ms。单测提交调用为 0.129–0.135 ms，调用方可以把其余等待移到真正消费数据的时点。每个在途凭据都有独立的 staging 分配。当调用方马上需要 CPU 结果时，原同步接口仍有优势。
+
+同样 1 MiB 的单数组，在 Vulkan 和 Torch 间做一轮读写并等待完成，主机中转为 4.264–4.343 ms，共享显存为 0.428 ms。另一次 Nsight Systems 只捕获预热后的 20 轮交换，得到 20 个 CUDA kernel、20 次外部信号量等待、20 次发信号，捕获窗口中 CUDA memcpy 计数为零。gswarp 的独立功能验证将 4096 个点送入 Vulkan Morton 编码、Torch CUDA 稳定排序、Vulkan gather，同卡 Forge CUDA 运行相同 DSL kernel 作为对照。Vulkan 批量回读和 CUDA 的编码、排列及坐标均与独立 NumPy 参考逐项相同。以上时间衡量互操作边界，完整渲染帧需要单独计时。[可复现的微基准](../../benchmarks/vulkan_torch_interop_bench.py)
+
+### 消费时机与复用次数
+
+在同一张 RTX 5090 上用两个新进程按相反顺序执行，每组预热后各取 9 个样本的中位数。回读每个样本连续提交 8 帧，每帧更新每个数组一次，计时到最后一个结果已取回。下表单位为 ms/批，范围为两轮中位数。同步基线使用默认的 `copy_ndarrays_to_host` 和预分配的 NumPy 目标。
+
+| 每批总量 / 数组数 | 同步批读 | 凭据立即等待 | 最多三批在途 |
+| --- | ---: | ---: | ---: |
+| 4 KiB / 16 | 0.867–0.886 | 0.860–0.927 | 0.848–0.857 |
+| 1 MiB / 4 | 0.914–0.967 | 1.001–1.023 | 0.733–0.739 |
+| 8 MiB / 4 | 6.350–6.381 | 7.175–7.352 | 5.653–5.677 |
+
+日志、诊断快照或可延迟消费的输出能把等待移出生产者的关键路径。若本轮控制流取决于本轮 CPU 结果，应比较同步批读。每个未消费批次都保留整份 staging，流水深度应同时考虑消费延迟和内存预算。
+
+共享显存对照复用了 pinned host 和 CUDA 临时缓冲。下表为预热进程中每轮样本的总时间（ms），含新建 Vulkan 数组、指定次数的双向交换、每次完成等待及释放。
+
+| 每个数组 / 交换次数 | pinned 中转 | 共享显存 |
+| --- | ---: | ---: |
+| 4 KiB / 1 | 1.005–1.015 | 1.536–1.555 |
+| 4 KiB / 16 | 9.528–10.389 | 7.392–7.689 |
+| 64 KiB / 4 | 3.166–3.421 | 2.601–2.751 |
+| 1 MiB / 1 | 3.757–3.803 | 1.548–1.570 |
+| 8 MiB / 1 | 22.858–22.977 | 1.528–1.594 |
+
+能让上游直接写入共享数组并跨轮复用时，固定的导出、导入和关闭成本最容易摊薄。小数据只交换一次时，主机中转更快。已有 Torch tensor 的迁移、额外流同步以及实际算子执行时间会改变交叉点。上述数值只用于这套硬件与软件组合，接口由应用显式选择。[回读深度与交换次数基准](../../benchmarks/vulkan_interop_scope_bench.py)
+
 ## 支持边界
 
 当前合同不提供 raw Vulkan DLPack import、Vulkan-on-Vulkan raw allocation import、
