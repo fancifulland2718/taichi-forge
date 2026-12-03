@@ -25,13 +25,18 @@ def sampler_parameters(kind):
         max_lod=0.0,
         max_anisotropy=1.0,
         compare_op="less" if kind == "compare" else None,
+        **({"reduction_mode": kind} if kind in ("min", "max") else {}),
     )
 
 
 def expected(kind, flip=False):
-    values = [0, 0, 1, 1] if kind == "compare" else [0.375, 1, 0.75, 1]
+    if kind == "compare":
+        return [1, 1, 1, 0] if flip else [0, 0, 1, 1]
+    first = {"color": 0.375, "min": 0.25, "max": 0.5}
+    opposite = {"color": "color", "min": "max", "max": "min"}
+    values = [first[opposite[kind] if flip else kind], 1, 0.75, 1]
     if flip:
-        values = [1, 1, 1, 0] if kind == "compare" else [1 - v for v in values]
+        values = [1 - v for v in values]
     return values
 
 
@@ -41,7 +46,7 @@ def check(frame, values):
     assert abs(read(frame["loss"])[0] - sum(v * v * 0.5 for v in values)) < 1e-6
 
 
-def main(mode, artifact, output):
+def main(mode, artifact, output, kinds="color,compare"):
     if mode == "borrowed":
         import taichi_forge as ti
 
@@ -52,7 +57,7 @@ def main(mode, artifact, output):
     costs = {}
     with runtime:
         module = runtime.load_module(artifact)
-        for kind in ("color", "compare"):
+        for kind in kinds.split(","):
             fmt = "depth32f" if kind == "compare" else "r32f"
             params = dict(shape=[4, 2], format=fmt, sampler=sampler_parameters(kind))
             for recipe in ("ordinary", "selected"):

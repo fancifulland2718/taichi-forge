@@ -23,6 +23,7 @@ def test_aot_cuda_rejects_unqualified_sampler_options():
             (dict(mip_filter="linear"), "basic sampler"),
             (dict(min_filter="nearest", mag_filter="linear"), "matching min and mag"),
             (dict(compare_op="less"), "basic sampler"),
+            (dict(reduction_mode="min"), "basic sampler"),
         ):
             with pytest.raises(RuntimeError, match=message):
                 runtime.native_resource(
@@ -65,7 +66,11 @@ def test_aot_extended_image_sampler_and_gradients(tmp_path):
 
     start = time.perf_counter()
     module = ti.aot.Module()
-    for kind, query in (("color", color), ("compare", compare)):
+    queries = {"color": color, "compare": compare}
+    diagnostics = ti.lang.impl.get_runtime().prog._vulkan_runtime_diagnostics()
+    if json.loads(diagnostics["device_json"])["sampler_filter_minmax"]:
+        queries.update(min=color, max=color)
+    for kind, query in queries.items():
         sampler = ti.hardware.sampling.SamplerConfig(**sampler_parameters(kind))
         texture = ti.Texture(ti.Format.depth32f if kind == "compare" else ti.Format.r32f, (4, 2), sampler=sampler)
         pixels = ti.ndarray(ti.f32, (4, 2))
@@ -101,7 +106,11 @@ def test_aot_extended_image_sampler_and_gradients(tmp_path):
                 kind + "_" + recipe + "_private", graph, **options, resource_bindings={texture: dict(pixels="pixels")}
             )
             resource = next(r for r in json.loads(plan.to_json())["resources"] if r.get("operation") == "sampled")
-            assert resource["parameters"]["sampler"] == asdict(sampler)
+            expected_sampler = asdict(sampler)
+            if kind in ("color", "compare"):
+                # Legacy descriptors keep the implicit weighted-average default.
+                del expected_sampler["reduction_mode"]
+            assert resource["parameters"]["sampler"] == expected_sampler
             module.add_execution_plan(
                 kind + "_" + recipe + "_public", graph, **options, resource_bindings={texture: "public_image"}
             )
@@ -126,6 +135,7 @@ def test_aot_extended_image_sampler_and_gradients(tmp_path):
                 mode,
                 str(artifact),
                 str(tmp_path / (mode + ".json")),
+                ",".join(queries),
             ],
             env=os.environ.copy(),
             capture_output=True,
