@@ -52,6 +52,29 @@ def test_shared_array_contract_key_survives_producer_cache_round_trip():
     assert _ComponentCode.contract_key(stored) != cold_key
 
 
+def test_unified_host_projection_preserves_external_bytecode_cache(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot._unified_library import HostProjection
+
+    package = tmp_path / "package"
+    host = package / "host"
+    host.mkdir(parents=True)
+    source = host / "__init__.py"
+    source.write_text("value = 37\n")
+    external = tmp_path / "bytecode"
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.setattr(sys, "pycache_prefix", str(external))
+    projection = HostProjection("_test_host_cache", package, {"files": {"host/__init__.py": ""}})
+    spec = projection.find_spec("_test_host_cache")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.value == 37
+    assert not list(package.rglob("*.pyc"))
+    cached, = external.rglob("*.pyc")
+    before = cached.read_bytes(), cached.stat().st_mtime_ns
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    assert (cached.read_bytes(), cached.stat().st_mtime_ns) == before
+
+
 def test_incremental_catalog_publication_repairs_only_changed_files(tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package as producer
 
@@ -1226,6 +1249,10 @@ def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, 
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import load_package
 
+    # Consumers must leave published files intact even when Python normally
+    # writes .pyc files. Otherwise the next edit silently loses caller reuse.
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
     src = tmp_path / "src"
     src.mkdir()
     monkeypatch.syspath_prepend(str(src))
@@ -1296,12 +1323,16 @@ def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, 
             assert (output / "code.tcm").read_bytes() == (tmp_path / "body/code.tcm").read_bytes()
             assert stats["standalone_value_functions"] == []
             assert stats["value_function_emissions"] == 0
+        published_files = {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()}
         ti.init(arch=ti.cpu, enable_fallback=False, offline_cache=True, offline_cache_file_path=str(tmp_path / "device-cache"))
         try:
             with ti.aot.borrow_runtime() as rt, load_package(rt, output) as pkg:
                 assert (pkg.host.a(value), pkg.host.b(value)) == expected
         finally:
             ti.reset()
+        assert not sys.dont_write_bytecode
+        assert not list(output.rglob("__pycache__"))
+        assert {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()} == published_files
 
 
 def test_unified_serial_and_parallel_calls_share_an_editable_value_function(tmp_path, monkeypatch):

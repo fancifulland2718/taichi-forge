@@ -1302,6 +1302,7 @@ void compile_function(IRNode *ir,
 
   if (target_stage >= Function::IRStage::BeforeLowerAccess &&
       current_stage < Function::IRStage::BeforeLowerAccess) {
+    func->preserve_source_ir();
     const auto parameter_copies = loop_parameter_copies(ir, autodiff_mode);
     if (autodiff_mode == AutodiffMode::kReverse) {
       irpass::reverse_segments(ir);

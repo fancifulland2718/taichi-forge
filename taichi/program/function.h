@@ -67,6 +67,19 @@ class Function : public Callable {
     return ir_stage_;
   }
 
+  // Preserve this specialization's captured definition before destructive
+  // device lowering. Shared callers keep using the existing device IR cache;
+  // unified export reads the pre-device body without recapturing Python state.
+  void preserve_source_ir();
+
+  IRNode *source_ir() const {
+    return source_ir_ ? source_ir_.get() : ir.get();
+  }
+
+  IRStage source_ir_stage() const {
+    return source_ir_ ? source_ir_stage_ : ir_stage_;
+  }
+
   std::unordered_set<Stmt *> store_dests;
 
   const std::vector<int> &source_snode_tree_dependencies() const {
@@ -84,6 +97,8 @@ class Function : public Callable {
   bool inline_returns_lvalue_{false};
   bool backend_inline_{false};
   IRStage ir_stage_{IRStage::None};
+  std::unique_ptr<IRNode> source_ir_;
+  IRStage source_ir_stage_{IRStage::None};
   std::optional<std::string> ast_serialization_data_;  // For generating AST-Key
   std::vector<int> source_snode_tree_dependencies_;
 };

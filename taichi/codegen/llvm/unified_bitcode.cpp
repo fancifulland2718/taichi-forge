@@ -40,7 +40,7 @@ struct CallOrder {
   std::ostringstream aliases;
 };
 
-std::string body_identity(Callable &callable, bool simplify, LocalFunctions *closure,
+std::string body_identity(Callable &callable, IRNode *source, bool simplify, LocalFunctions *closure,
                           CallOrder *order = nullptr);
 
 void record_call_offsets(UnifiedCallIndex *calls, const std::string &digest,
@@ -167,8 +167,8 @@ std::string serialize(llvm::Module &module, bool simplify) {
   return bytes;
 }
 
-std::unique_ptr<IRNode> lower_body(Callable &callable, bool ast) {
-  auto root = irpass::analysis::clone(callable.ir.get());
+std::unique_ptr<IRNode> lower_body(Callable &callable, IRNode *source, bool ast) {
+  auto root = irpass::analysis::clone(source);
   if (ast) {
     irpass::frontend_type_check(root.get());
     irpass::lower_ast(root.get(), true);
@@ -592,12 +592,14 @@ class UnitWriter final : public IRVisitor {
                   fn.get_name());
       return it->second;
     }
-    TI_ERROR_IF(!fn.ir || fn.ir_stage() > Function::IRStage::InitialIR,
+    auto *source = fn.source_ir();
+    const auto stage = fn.source_ir_stage();
+    TI_ERROR_IF(!source || stage > Function::IRStage::InitialIR,
                 "Unified LLVM requires a pre-device helper body: {}",
                 fn.get_name());
     functions_.emplace(&fn, std::string{});
-    auto key = fn.ir_stage() == Function::IRStage::AST
-                   ? body_identity(fn, simplify_, nullptr)
+    auto key = stage == Function::IRStage::AST
+                   ? body_identity(fn, source, simplify_, nullptr)
                    : std::string{};
     if (!key.empty())
       key = "helper:" + key;
@@ -609,7 +611,7 @@ class UnitWriter final : public IRVisitor {
     } else {
       llvm::LLVMContext context;
       llvm::Module unit("forge.unified.helper", context);
-      auto ir = lower_body(fn, fn.ir_stage() == Function::IRStage::AST);
+      auto ir = lower_body(fn, source, stage == Function::IRStage::AST);
       UnitWriter(unit, helpers_, identities_, tree_ids_, node_ordinals_,
                  functions_, simplify_, restore_unit_, calls_, &fn)
           .write(*ir->as<Block>());
@@ -1045,10 +1047,10 @@ class UnitWriter final : public IRVisitor {
     b_.CreateRetVoid();
   }
 };
-std::string body_identity(Callable &callable, bool simplify, LocalFunctions *closure, CallOrder *order) {
+std::string body_identity(Callable &callable, IRNode *source, bool simplify, LocalFunctions *closure, CallOrder *order) {
   std::ostringstream ast;
   std::vector<Function *> callees;
-  if (!serialize_portable_leaf(callable.ir.get(), ast, closure ? &callees : nullptr))
+  if (!serialize_portable_leaf(source, ast, closure ? &callees : nullptr))
     return {};
   BinaryOutputSerializer serializer;
   serializer.initialize();
@@ -1070,13 +1072,13 @@ std::string body_identity(Callable &callable, bool simplify, LocalFunctions *clo
         order->names.push_back(callee->func_key.get_full_name());
       order->aliases << it->second << ',';
     }
-    if (!callee->ir || callee->ir_stage() != Function::IRStage::AST)
+    if (!callee->source_ir() || callee->source_ir_stage() != Function::IRStage::AST)
       return {};
     auto found = closure->find(callee);
     if (found == closure->end()) {
       // The marker also rejects recursion. Keys live only for this root.
       closure->emplace(callee, std::string{});
-      auto key = body_identity(*callee, simplify, closure, order);
+      auto key = body_identity(*callee, callee->source_ir(), simplify, closure, order);
       found = closure->find(callee);
       found->second = std::move(key);
     }
@@ -1096,13 +1098,13 @@ std::string body_identity(Callable &callable, bool simplify, LocalFunctions *clo
 }  // namespace
 
 std::string emit_unified_value_function(Function &fn, bool simplify) {
-  TI_ERROR_IF(!fn.ir || fn.ir_stage() != Function::IRStage::AST,
+  TI_ERROR_IF(!fn.source_ir() || fn.source_ir_stage() != Function::IRStage::AST,
               "Expected typed frontend AST for standalone helper");
   llvm::LLVMContext context;
   llvm::Module unit("forge.unified.helper", context);
   UnitMap helpers, identities;
   LocalFunctions functions;
-  auto ir = lower_body(fn, true);
+  auto ir = lower_body(fn, fn.source_ir(), true);
   UnitWriter(unit, helpers, identities, {}, {}, functions, simplify, {}, nullptr, &fn)
       .write(*ir->as<Block>());
   TI_ERROR_IF(!helpers.empty(), "Standalone value function has an undeclared helper dependency");
@@ -1112,9 +1114,9 @@ std::string emit_unified_value_function(Function &fn, bool simplify) {
 std::string unified_root_identity(Kernel &kernel, bool simplify, UnifiedFunctionOrder *order) {
   LocalFunctions closure;
   if (!order)
-    return body_identity(kernel, simplify, &closure);
+    return body_identity(kernel, kernel.ir.get(), simplify, &closure);
   CallOrder calls;
-  auto key = body_identity(kernel, simplify, &closure, &calls);
+  auto key = body_identity(kernel, kernel.ir.get(), simplify, &closure, &calls);
   if (!key.empty() && !calls.names.empty()) {
     order->names = std::move(calls.names);
     order->aliases = aot_artifact_sha256(calls.aliases.str());
@@ -1135,7 +1137,7 @@ std::string emit_indexed_unified_bitcode(
     UnifiedCallIndex *calls) {
   TI_ERROR_IF(!kernel.ir || !kernel.ir_is_ast(),
               "Unified LLVM requires live frontend IR");
-  auto root = lower_body(kernel, true);
+  auto root = lower_body(kernel, kernel.ir.get(), true);
   effects = analyze_graph_kernel_metadata(root.get(), &kernel);
   llvm::LLVMContext context;
   llvm::Module module("forge.unified", context);

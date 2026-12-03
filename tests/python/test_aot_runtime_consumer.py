@@ -43,6 +43,15 @@ def test_cpu_aot_real_function_references_in_standalone_process(tmp_path, artifa
             add_ref(temporary, source[i])
             add_ref(destination[i], temporary)
 
+    # Export from already-lowered definitions, then consume without the Python
+    # frontend. This also exercises reference arguments in retained helper IR.
+    assert first(8) == 9
+    assert second(8) == 18
+    source, destination = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+    source[0], destination[0] = 3, 5
+    references(source, destination)
+    assert destination[0] == 10
+
     module = ti.aot.Module(artifact_format=artifact_format)
     for kernel in (first, second, references):
         module.add_kernel(kernel)
