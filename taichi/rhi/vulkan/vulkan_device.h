@@ -713,6 +713,9 @@ class VulkanCommandList : public CommandList {
   vkapi::IVkCommandBuffer finalize();
 
   vkapi::IVkCommandBuffer vk_command_buffer();
+  void external_buffer_ownership(vkapi::IVkBuffer buffer,
+                                 VkDeviceSize bytes,
+                                 bool acquire);
 
   // External compute recording changes the bound pipeline. Keep the external
   // objects with the command buffer and invalidate only recording-time state.
@@ -1158,6 +1161,9 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
 
   void set_default_pipeline_cache(PipelineCache *cache) noexcept;
 
+  RhiResult allocate_buffer(const AllocParams &params,
+                            DeviceAllocation *out,
+                            bool exclusive_compute);
   RhiResult allocate_memory(const AllocParams &params,
                             DeviceAllocation *out_devalloc) override;
   void dealloc_memory(DeviceAllocation handle) override;

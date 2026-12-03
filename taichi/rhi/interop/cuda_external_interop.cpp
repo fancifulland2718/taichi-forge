@@ -236,6 +236,7 @@ class CudaExternalAllocation::Impl {
                 "External CUDA allocation size must be positive");
     TI_ERROR_IF(device_uuid_ != query_cuda_device_uuid(),
                 "External allocation and CUDA devices have different UUIDs");
+    device_ordinal_ = CUDAContext::get_instance().get_device();
 
     static std::atomic<std::uint64_t> next_identity{1};
     identity_ = next_identity.fetch_add(1, std::memory_order_relaxed);
@@ -364,6 +365,20 @@ class CudaExternalAllocation::Impl {
       return;
     }
 
+    retire_access_locked();
+    auto context_guard = CUDAContext::get_instance().get_guard();
+    destroy_resources();
+    closed_ = true;
+  }
+
+  void retire_access() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!closed_)
+      retire_access_locked();
+  }
+
+ private:
+  void retire_access_locked() {
     TI_ERROR_IF(unsealed_access_,
                 "Cannot safely retire an unsealed external CUDA access");
     if (cuda_owned_) {
@@ -382,11 +397,8 @@ class CudaExternalAllocation::Impl {
     // Failed completion is not permission to destroy memory or semaphores.
     completion_recorded_ = false;
     retiring_ = true;
-    destroy_resources();
-    closed_ = true;
   }
 
- private:
   void require_open() const {
     TI_ERROR_IF(closed_ || retiring_,
                 "External CUDA allocation is closed or retiring");
@@ -594,6 +606,10 @@ void CudaExternalAllocation::close() {
   impl_->close();
 }
 
+void CudaExternalAllocation::retire_access() {
+  impl_->retire_access();
+}
+
 std::array<std::uint8_t, 16> current_cuda_external_device_uuid() {
   return query_cuda_device_uuid();
 }
@@ -675,6 +691,10 @@ void CudaExternalAllocation::release_from_consumer(
 }
 
 void CudaExternalAllocation::close() {
+  TI_NOT_IMPLEMENTED;
+}
+
+void CudaExternalAllocation::retire_access() {
   TI_NOT_IMPLEMENTED;
 }
 

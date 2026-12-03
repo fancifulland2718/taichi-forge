@@ -69,6 +69,7 @@
 #include "taichi/program/storage_view.h"
 #include "taichi/python/export_storage_view.h"
 #include "taichi/python/export_vulkan_ray_program.h"
+#include "taichi/python/export_torch_vulkan.h"
 #include "taichi/python/export_external_cuda_call.h"
 #include "taichi/program/vulkan_ray_program.h"
 #include "taichi/python/export.h"
@@ -1641,6 +1642,7 @@ void export_lang(py::module &m) {
               has_snode_tree_dependencies);
 
   export_vulkan_ray_program(m);
+  export_torch_vulkan(m);
   export_external_cuda_call(m);
   py::class_<VulkanRayInstanceInfo>(m, "VulkanRayInstanceInfo")
       .def(py::init<>())

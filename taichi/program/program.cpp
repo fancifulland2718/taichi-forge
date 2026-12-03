@@ -8358,8 +8358,10 @@ Ndarray *Program::create_ndarray_with_allocator(
     DataType type,
     const std::vector<int> &shape,
     const std::function<DeviceAllocation(std::size_t)> &allocator) {
-  return create_ndarray_impl(type, shape, ExternalArrayLayout::kNull, true,
-                             DebugInfo(), false, allocator);
+  const auto layout = type->is<TensorType>() ? ExternalArrayLayout::kAOS
+                                             : ExternalArrayLayout::kNull;
+  return create_ndarray_impl(type, shape, layout, true, DebugInfo(), false,
+                             allocator);
 }
 
 Ndarray *Program::create_ndarray_impl(

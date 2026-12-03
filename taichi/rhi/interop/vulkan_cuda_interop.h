@@ -10,6 +10,8 @@
 
 namespace taichi::lang {
 
+class CudaExternalAllocation;
+
 namespace cuda {
 class CudaDevice;
 }
@@ -55,6 +57,7 @@ class RHI_DLL_EXPORT VulkanCudaExternalAllocation final
     return true;
   }
   DeviceAllocation cuda_allocation() const noexcept;
+  std::shared_ptr<CudaExternalAllocation> retain_cuda_mapping() const;
   std::size_t allocation_size() const noexcept;
   AccessState access_state() const noexcept;
   // The released producer domain, until Vulkan consumes its signal.

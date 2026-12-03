@@ -3100,6 +3100,12 @@ void VulkanDevice::set_default_pipeline_cache(PipelineCache *cache) noexcept {
 
 RhiResult VulkanDevice::allocate_memory(const AllocParams &params,
                                         DeviceAllocation *out_devalloc) {
+  return allocate_buffer(params, out_devalloc, false);
+}
+
+RhiResult VulkanDevice::allocate_buffer(const AllocParams &params,
+                                        DeviceAllocation *out_devalloc,
+                                        bool exclusive_compute) {
   AllocationInternal &alloc = allocations_.acquire();
   alloc.generation =
       allocation_generation_counter_.fetch_add(1, std::memory_order_relaxed);
@@ -3169,7 +3175,8 @@ RhiResult VulkanDevice::allocate_memory(const AllocParams &params,
   uint32_t queue_family_indices[] = {compute_queue_family_index_,
                                      graphics_queue_family_index_};
 
-  if (compute_queue_family_index_ == graphics_queue_family_index_) {
+  if (exclusive_compute ||
+      compute_queue_family_index_ == graphics_queue_family_index_) {
     buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   } else {
     buffer_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
