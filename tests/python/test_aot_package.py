@@ -1287,6 +1287,75 @@ class Model:
             code.host.Model(values, 1)
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_paths_bind_nested_fields_on_each_instance(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    source = '''
+from functools import reduce
+from typing import Final
+import taichi_forge as ti
+PATHS: Final = ((("base",),), (("base",), ("child", "counter")))
+@ti.func
+def weight(x: ti.i32) -> ti.i32:
+    return x * 2
+@ti.data_oriented
+class Child:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.counter = scope.field(ti.i32, shape=())
+        scope.alternate = scope.field(ti.i32, shape=())
+@ti.data_oriented
+class Model:
+    def __init__(self, enabled):
+        self.enabled = enabled
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("enabled", choices=(False, True))
+        scope.base = scope.field(ti.i32, shape=())
+        if self.enabled:
+            scope.child = Child()
+        else:
+            scope.record("child", None, optional=True)
+    @ti.kernel
+    def read(self) -> ti.i32:
+        total = 0
+        for path in ti.static(PATHS[self.enabled]):
+            field = ti.static(reduce(getattr, path, self))
+            total += weight(field[None])
+        return total
+'''
+    src = tmp_path / "src"
+    src.mkdir()
+    module = _source_package(src, monkeypatch, source)
+    divided = source.replace("x * 2", "x // 2")
+    ti.reset()  # Use the same producer configuration before and after standalone consumption.
+    for label, code, expected in (
+        ("base", source, (26, 12, 20, 62)),
+        ("formula", divided, (6, 3, 5, 15)),
+        ("resource", divided.replace('("child", "counter")', '("child", "alternate")'), (7, 8, 5, 7)),
+    ):
+        (src / "definition_fixture/model.py").write_text(code, encoding="utf8")
+        cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="paths",
+                                 unified_library=(src, tmp_path / "cache"))
+        out = tmp_path / label
+        ti.aot.export_package(module, out, arch=[ti.cpu], artifact_format="unified-bc-library",
+                              source_root=src, build_cache=cache)
+        if label == "formula":
+            stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+            assert stats["rebuilt_helpers"] == ["definition_fixture.model.weight"]
+            assert stats["helper_caller_relinks"] == stats["unified_root_emissions"] == 0
+        ti.reset()
+        with Runtime("x64") as runtime, load_package(runtime, out) as package:
+            first, second, absent = [package.host.Model(enabled) for enabled in (True, True, False)]
+            for model in (first, second, absent):
+                model.base[None] = 10
+            first.child.counter[None], second.child.counter[None] = 3, -4
+            first.child.alternate[None], second.child.alternate[None] = 4, 6
+            assert (first.read(), second.read(), absent.read()) == expected[:3]
+            first.child.counter[None] = 21
+            assert first.read() == expected[3]
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_package_nested_external_query_preserves_parent_guard(tmp_path, monkeypatch):
     source = '''

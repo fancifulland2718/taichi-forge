@@ -1,6 +1,7 @@
 import ast
 import collections.abc
 import copy
+import functools
 import itertools
 import operator
 import re
@@ -608,6 +609,10 @@ class ASTTransformer(Builder):
                 ):
                     raise TaichiCompilationError("Model-sized static range requires immutable integer begin/end")
                 node.ptr = _Ndrange((0, args[0]) if len(args) == 1 else tuple(args))
+                return node.ptr
+            if (func is functools.reduce and ctx.is_in_static_scope()
+                    and len(args) == 3 and not keywords and args[0] is getattr):
+                node.ptr = ctx.deployment.resource_path(ctx, args[2], args[1])
                 return node.ptr
             if func is getattr or func is hasattr:
                 node.ptr = ctx.deployment.named_attribute(ctx, args, keywords, presence=func is hasattr)

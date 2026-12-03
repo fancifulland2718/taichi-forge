@@ -1,6 +1,7 @@
 """Portable, owner-free dependency facts for the producer package object cache."""
 
 import ast
+import functools
 import inspect
 import json
 import sys
@@ -86,7 +87,7 @@ def _binding(value):
         if getattr(value, "_is_taichi_function", False):
             if _callable(fn.__module__, fn.__qualname__) is not value:
                 raise Unavailable("local helper")
-        elif not (fn.__module__ == "builtins" or fn.__module__.startswith("taichi_forge.")):
+        elif not (fn is functools.reduce or fn.__module__ == "builtins" or fn.__module__.startswith("taichi_forge.")):
             raise Unavailable("host callable")
         return ("callable", fn.__module__, fn.__qualname__)
     return ("value", _static_value(value))

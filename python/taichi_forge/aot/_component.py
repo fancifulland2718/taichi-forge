@@ -7,6 +7,7 @@ deliberately not converted to unrelated ndarrays here.
 """
 
 import ast
+import functools
 import hashlib
 import inspect
 import json
@@ -3029,6 +3030,14 @@ class _Capture:
         self.field_metadata[(name, key)] = str(result) if key == "dtype" else result
         return result
 
+    def resource_path(self, ctx, owner, path):
+        """Follow a static tuple of member names through the ordinary capture ABI."""
+        if type(path) is not tuple or not path or not all(type(part) is str and part.isidentifier() for part in path):
+            raise TaichiCompilationError("A static resource path requires a nonempty tuple of member names")
+        for part in path:
+            owner = self.named_attribute(ctx, (owner, part), {})
+        return owner
+
     def named_attribute(self, ctx, args, keywords, *, presence=False):
         """Resolve builtin getattr through the same declared attribute path."""
         if keywords or len(args) not in ((2,) if presence else (2, 3)) or type(args[1]) is not str:
@@ -3104,6 +3113,8 @@ class _Capture:
         if node.id not in ctx.global_vars:
             return  # Builtins are checked at their call site.
         value = ctx.global_vars[node.id]
+        if value is functools.reduce:
+            return  # Only reduce(getattr, path, owner) is admitted at the call site.
         if isinstance(value, ModuleType):
             if value.__name__ == "taichi_forge" or value.__name__.startswith("taichi_forge."):
                 return
