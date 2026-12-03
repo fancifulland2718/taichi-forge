@@ -1193,6 +1193,10 @@ def _compose(environment, schema, children):
                 transformed["input_record"] = names[item["input_record"]]
             if "input_conditions" in item:
                 transformed["input_conditions"] = [names[key] for key in item["input_conditions"]]
+            if "excluded_static_pairs" in item:
+                transformed["excluded_static_pairs"] = [
+                    (names[guard], when, value) for guard, when, value in item["excluded_static_pairs"]
+                ]
             if item.get("external"):
                 transformed["shape_expressions"] = [expression(axis) for axis in item["shape_expressions"]]
             if "reference_path" in item:

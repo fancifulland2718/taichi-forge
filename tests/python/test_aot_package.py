@@ -30483,6 +30483,48 @@ def test_package_rejects_unproven_static_domains(tmp_path, monkeypatch, choices)
     assert not (tmp_path / "sdk").exists()
 
 
+@pytest.mark.parametrize("history_without_seed", [True, False])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_conditional_boolean_choices(tmp_path, monkeypatch, history_without_seed):
+    false_choices = "(False, True)" if history_without_seed else "(False,)"
+    source = STATIC_DOMAIN_SOURCE.replace(
+        "'second', choices=(False, True), kernel_only=True", f"'second', choices=(True,) if self.first else {false_choices}"
+    )
+    source = source.replace("        self.values = ti.field", """        scope.anchor = scope.field(ti.i32, shape=())
+        if self.first:
+            scope.seed = scope.field(ti.i32, shape=(), initialization="zero")
+        if self.second:
+            scope.history = scope.field(ti.i32, shape=(), initialization="zero")
+        self.values = ti.field""")
+    source = source.replace("result = 10", "result = 10 + self.seed[None] + self.history[None]")
+    source = source.replace("result = 20", "result = self.unreachable_input")
+    package = _source_package(tmp_path, monkeypatch, source)
+    ti.aot.export_package(package, tmp_path / "sdk")
+    assert sys.modules["definition_fixture.model"].constructors == 0
+    with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
+        cases = [(True, True, False, 10), (False, False, False, 40)]
+        if history_without_seed:
+            cases.append((False, True, True, 30))
+        for first, second, third, expected in cases:
+            instance = loaded.host.Model(3, first, second, third, 0)
+            instance.compute()
+            np.testing.assert_array_equal(instance.values.to_numpy(), np.arange(3) + expected)
+        with pytest.raises(ValueError, match="outside.*domain"):
+            loaded.host.Model(3, True, False, False, 0)
+
+
+def test_package_keeps_choices_reachable_on_another_target():
+    from taichi_forge.aot._package_targets import common_resource_schema, device_resource
+
+    flag = {"kind": "static", "choices": [("bool", False), ("bool", True)]}
+    restricted = {**flag, "excluded_static_pairs": [("adaptive", True, False)]}
+    views = {"cuda": {"history": restricted}, "x64": {"history": flag}}
+    for schemas in (views, dict(reversed(views.items()))):
+        merged = common_resource_schema(schemas, pytest.fail)["history"]
+        assert "excluded_static_pairs" not in merged
+        assert device_resource(merged, "cuda")["excluded_static_pairs"] == restricted["excluded_static_pairs"]
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_rejects_an_uncompiled_declared_static_branch(tmp_path, monkeypatch):
     source = STATIC_DOMAIN_SOURCE.replace("result = 10", "result = self.unqualified_parameter")

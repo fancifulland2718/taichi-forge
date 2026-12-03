@@ -536,7 +536,7 @@ class PackageBuildCache:
                     fields[name] = (item, paths.pop(name, None))
                 elif (item["kind"] == "static" and path == (name,) and name not in paths
                       and item.keys() - _HOST_SOURCE_POSITIONS <= {
-                          "kind", "choices", "kernel_only", "declaration_module", "declaration_owner"}):
+                          "kind", "choices", "excluded_static_pairs", "kernel_only", "declaration_module", "declaration_owner"}):
                     # An ordinary owner option is observed through attribute()
                     # just like a field. Keep every choice in the exploration
                     # key, but only a kernel reading this option depends on it.

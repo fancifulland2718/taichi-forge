@@ -169,6 +169,11 @@ def common_resource_schema(schemas, fail):
         if kinds == {"static"}:
             if len({s.get("kernel_only") for s in present}) != 1:
                 fail(f"Inconsistent static resource role for {name!r}")
+            # A device-specific restriction cannot narrow the common library.
+            if "excluded_static_pairs" in item and any(
+                s is None or s.get("excluded_static_pairs") != item["excluded_static_pairs"] for s in views.values()
+            ):
+                item.pop("excluded_static_pairs")
             item["choices"] = []
             for declaration in present:
                 for choice in declaration["choices"]:

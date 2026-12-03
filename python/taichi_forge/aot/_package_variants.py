@@ -149,6 +149,24 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     # Do not copy and hash an owner's complete declaration for every edge.
     pending, scheduled, codes, covered = deque([{}]), {frozenset()}, [], []
     visits = [] if family_key is not None else None
+    # An outer layout or a prepare parameter may own either choice. In that
+    # case keep the existing exploration for this witness.
+    fixed_axes = set(fixed or ()).union(aliases, aliases.values())
+    excluded = [(guard, when, key, value)
+                for key in domains for guard, when, value in schema[key].get("excluded_static_pairs", ())
+                if guard in domains and key not in fixed_axes and guard not in fixed_axes
+                and not schema[key].get("conditions") and not schema[guard].get("conditions")]
+
+    def schedule(delta, name, key):
+        candidate = delta.copy()
+        if key == defaults[name]:
+            candidate.pop(name, None)
+        else:
+            candidate[name] = key
+        identity = frozenset(candidate.items())
+        if identity not in scheduled:
+            scheduled.add(identity)
+            pending.append(candidate)
 
     def select(delta):
         for name in domains:
@@ -208,6 +226,18 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             def selected_key(name):
                 return delta.get(aliases.get(name, name), defaults[name])
 
+            if excluded:
+                conflict = next(((guard, when, name, value) for guard, when, name, value in excluded
+                                 if selected_key(guard) == ("bool", when) and selected_key(name) == ("bool", value)), None)
+                if conflict is not None:
+                    guard, when, name, value = conflict
+                    # Merely dropping this point can disconnect legal choices
+                    # such as (False, False) and (True, True). Every admissible
+                    # assignment differs on at least one end of this pair.
+                    for axis, other in ((guard, not when), (name, not value)):
+                        if other in domains[axis]:
+                            schedule(delta, axis, static_key(other))
+                    continue
             if any(
                 all(selected_key(name) == value for name, value in static.items())
                 and all(selected_key(name) == static_key(value) for name, value in objects.items() if name in records)
@@ -265,18 +295,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
                 for value in domains.get(name, (True, False)):
                     key = static_key(value)
                     if key != selected_key(name):
-                        candidate = selected.copy()
-                        if key == defaults[name]:
-                            candidate.pop(name, None)
-                        else:
-                            candidate[name] = key
-                        identity = frozenset(candidate.items())
-                        # Different read branches can discover the same state.
-                        # Keep one queued visit rather than retaining duplicate
-                        # owner selections until they are eventually popped.
-                        if identity not in scheduled:
-                            scheduled.add(identity)
-                            pending.append(candidate)
+                        schedule(selected, name, key)
             # Restore namespaces before selecting any of their scalar leaves.
             for name, value in records.items():
                 write_member(owner, name, value, schema)

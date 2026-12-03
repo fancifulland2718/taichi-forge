@@ -160,6 +160,11 @@ ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 
 ## 模型输入与资源
 
+两个资源选项有依赖关系时，可以在构造处直接声明。例如，自适应模式一定分配历史缓冲区，其他模式可以自行选择。先声明
+`scope.static("adaptive", choices=(False, True))`，再声明
+`scope.static("history", choices=(True,) if self.adaptive else (False, True))`。
+实例构造时会检查当前选项。导出时，Forge 可以在捕获 kernel 前跳过不可达的组合，保留三种合法配置。
+
 在正常分配处声明字段、尺寸和所有权。设备端读取普通标量和数组的当次数值。不同模型可以复用相容代码，各实例独立绑定存储。只在依赖静态控制、元素类型或布局的入口保留相应特化。使用指针块和 bitmasked 稀疏布局时，活动节点归模型实例所有。
 
 稳定绑定可复用已准备的调用。统计第一次使用时应计入设备生成和管线创建，统计暖态时应测量提交到实际完成的时间。资源关闭、重绑和异步操作遵循相应 Runtime 的所有权合同。[独立 Runtime](aot_sdk.zh.md) · [部署配置](aot_deployment_profiles.zh.md)

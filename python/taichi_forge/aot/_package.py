@@ -329,6 +329,7 @@ _SOURCE_RESOURCE_FIELDS = frozenset((
     "declaration_owner",
     "value_declaration",
     "static_declaration",
+    "excluded_static_pairs",
     "constant_declaration",
     "constant_from_class",
     "scope_allocation",

@@ -204,6 +204,13 @@ ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 
 ## Model inputs and resources
 
+An owner can declare how two resource options depend on each other. After
+`scope.static("adaptive", choices=(False, True))`, use
+`scope.static("history", choices=(True,) if self.adaptive else (False, True))`
+when adaptive mode always allocates history and other modes may also use it.
+The constructor checks the selected domain. During export Forge can skip the
+unreachable combination before capturing kernels and retain all three legal configurations.
+
 Declare fields, dimensions and ownership at their normal allocation sites. Device code reads current scalar and array values on each invocation. Compatible models can share code and bind their own storage. Static control, element type and layout specialize the entries that depend on them. Active nodes in supported pointer-block and bitmasked sparse layouts belong to the model instance.
 
 Stable bindings can reuse a prepared call. Include code generation and pipeline creation in first-use measurements. Measure steady-state time from submission through completion. Follow the runtime ownership contract for asynchronous work, rebinding and retirement. [Standalone runtime](aot_sdk.en.md) · [Deployment profiles](aot_deployment_profiles.en.md)

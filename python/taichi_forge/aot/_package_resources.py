@@ -1612,6 +1612,7 @@ def scope_declarations(
             or set(keywords) - {"choices", "kernel_only"}
         ):
             fail(module, call, "Static declaration requires explicit finite choices")
+        excluded_pairs = None
         try:
             dtype_domain = call.func.attr == "static_dtype"
             if dtype_domain:
@@ -1628,6 +1629,27 @@ def scope_declarations(
                     for value in choices
                 ):
                     raise ValueError("static_dtype choices must be primitive DSL types")
+            elif isinstance(keywords["choices"], ast.IfExp):
+                # The normal Host declaration checks the selected arm when it
+                # binds an instance. Only a declared owner boolean can relate
+                # two finite axes without executing application preparation.
+                expr = keywords["choices"]
+                guard = expr.test
+                if not (not scope_paths[scope] and isinstance(guard, ast.Attribute)
+                        and isinstance(guard.value, ast.Name) and guard.value.id == "self"
+                        and guard.attr != call.args[0].value):
+                    raise ValueError("Conditional choices require a declared owner boolean")
+                prior = declarations.get(guard.attr, (earlier or {}).get(guard.attr, {}))
+                if (prior.get("kind") != "static" or prior.get("conditions")
+                        or any(tag != "bool" for tag, _ in prior["choices"])):
+                    raise ValueError("Conditional choices require an unconditional boolean declaration")
+                arms = [domain_value(arm) for arm in (expr.orelse, expr.body)]
+                if not all(isinstance(arm, (list, tuple)) and arm and all(type(v) is bool for v in arm)
+                           and len(set(arm)) == len(arm) for arm in arms):
+                    raise ValueError("Conditional choices require distinct boolean literals in each arm")
+                choices = tuple(dict.fromkeys((*arms[0], *arms[1])))
+                excluded_pairs = [(guard.attr, flag, value) for flag, arm in zip((False, True), arms)
+                                  for value in choices if value not in arm]
             else:
                 choices = domain_value(keywords["choices"])
             kernel_only = ast.literal_eval(keywords.get("kernel_only", ast.Constant(False)))
@@ -1667,6 +1689,7 @@ def scope_declarations(
                 call.args[0].value,
                 kind="static",
                 choices=[_static_value(v) for v in declaration.choices],
+                **({"excluded_static_pairs": excluded_pairs} if excluded_pairs else {}),
                 kernel_only=kernel_only,
                 **({"static_dtype": True} if dtype_domain else {}),
                 static_declaration=[statement.lineno, statement.col_offset],
@@ -3009,7 +3032,7 @@ def scope_declarations(
             fail(
                 module,
                 call,
-                "Computed static domain requires a proven model tensor axis; otherwise use literal choices",
+                "Static domain inferred from a member requires a proven model tensor axis; otherwise use literal choices",
             )
     for call in (node for node in ast.walk(constructor) if isinstance(node, ast.Call)):
         if id(call) in record_calls or operation(call)[1] in (
