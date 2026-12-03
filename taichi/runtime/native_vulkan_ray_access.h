@@ -4,7 +4,7 @@
 #include "taichi/runtime/vulkan_ray_types.h"
 
 namespace taichi::lang {
-class VulkanTriangleBlas;
+class VulkanGeometryBlas;
 class VulkanInstanceTlas;
 struct VulkanRayQueryPacket;
 struct VulkanRayTransformPacket;
@@ -44,7 +44,7 @@ class BlasAccess : public GeometryAccess {
  public:
   virtual size_t triangle_count() const = 0;
 #ifdef TI_WITH_VULKAN
-  virtual VulkanTriangleBlas &blas_core() = 0;
+  virtual VulkanGeometryBlas &blas_core() = 0;
   virtual void record_build(CommandList *, DevicePtr vertices,
                             DevicePtr indices) = 0;
 #endif

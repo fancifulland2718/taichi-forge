@@ -57,7 +57,7 @@ bool vulkan_ray_shader_read_needs_barrier(
 struct VulkanInstanceTlas::State {
  public:
   State(vulkan::VulkanDevice *device,
-        std::vector<std::shared_ptr<VulkanTriangleBlas>> blases,
+        std::vector<std::shared_ptr<VulkanGeometryBlas>> blases,
         std::vector<std::uint32_t> sbt_record_offsets)
       : device_(device),
         blases_(std::move(blases)),
@@ -120,7 +120,7 @@ struct VulkanInstanceTlas::State {
     create_acceleration_structure();
     // Instance topology remains ordered, but repeated instances of one BLAS
     // need only one set of lifetime references in each recorded command.
-    std::unordered_set<VulkanTriangleBlas *> retained;
+    std::unordered_set<VulkanGeometryBlas *> retained;
     for (const auto &blas : blases_) {
       if (retained.insert(blas.get()).second) {
         retained_blases_.push_back(blas);
@@ -159,7 +159,7 @@ struct VulkanInstanceTlas::State {
     return max_sbt_record_offset_;
   }
 
-  const std::vector<std::shared_ptr<VulkanTriangleBlas>> &blases() const {
+  const std::vector<std::shared_ptr<VulkanGeometryBlas>> &blases() const {
     return blases_;
   }
 
@@ -515,10 +515,10 @@ struct VulkanInstanceTlas::State {
   }
 
   vulkan::VulkanDevice *device_{nullptr};
-  std::vector<std::shared_ptr<VulkanTriangleBlas>> blases_;
+  std::vector<std::shared_ptr<VulkanGeometryBlas>> blases_;
   const std::vector<std::uint32_t> sbt_record_offsets_;
   std::uint32_t max_sbt_record_offset_{0};
-  std::vector<std::shared_ptr<VulkanTriangleBlas>> retained_blases_;
+  std::vector<std::shared_ptr<VulkanGeometryBlas>> retained_blases_;
   std::size_t instance_bytes_{0};
   std::size_t storage_bytes_{0};
   std::size_t scratch_bytes_{0};
@@ -578,7 +578,7 @@ VulkanRayTransformPacket prepare_vulkan_ray_transform_packet(
 }
 VulkanInstanceTlas::VulkanInstanceTlas(
     vulkan::VulkanDevice *device,
-    std::vector<std::shared_ptr<VulkanTriangleBlas>> blases,
+    std::vector<std::shared_ptr<VulkanGeometryBlas>> blases,
     std::vector<std::uint32_t> offsets)
     : state_(std::make_unique<State>(device,
                                      std::move(blases),

@@ -16,6 +16,7 @@ from taichi_forge.hardware._optix_program import (
 )
 
 from taichi_forge.hardware._ray import (
+    AabbBLAS,
     InstanceTLAS,
     RayInstance,
     TriangleBLAS,
@@ -70,6 +71,7 @@ __all__ = [
     "OptixShaderEntry",
     "is_opacity_micromap_available",
     "VulkanOpacityMicromap",
+    "AabbBLAS",
     "InstanceTLAS",
     "OptixAlphaMask",
     "OptixFaceRuleTable",

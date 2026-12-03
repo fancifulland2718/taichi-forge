@@ -3874,6 +3874,7 @@ void export_lang(py::module &m) {
            tracked_native_program_method(
                &Program::destroy_vulkan_triangle_ray_scene),
            py::arg("handle"), py::call_guard<py::gil_scoped_release>())
+      .def("_vulkan_aabb_blas_build", &Program::vulkan_aabb_blas_build)
       .def("_create_vulkan_triangle_blas_resource",
            tracked_native_program_method(
                &Program::create_vulkan_triangle_blas_resource),

@@ -35,7 +35,7 @@ VulkanRayTransformPacket prepare_vulkan_ray_transform_packet(
 class VulkanInstanceTlas {
  public:
   VulkanInstanceTlas(vulkan::VulkanDevice *device,
-                     std::vector<std::shared_ptr<VulkanTriangleBlas>> blases,
+                     std::vector<std::shared_ptr<VulkanGeometryBlas>> blases,
                      std::vector<std::uint32_t> sbt_record_offsets);
   ~VulkanInstanceTlas();
   VulkanInstanceTlas(const VulkanInstanceTlas &) = delete;

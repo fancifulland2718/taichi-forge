@@ -9,34 +9,36 @@
 
 namespace taichi::lang {
 using namespace vulkan_ray_detail;
-struct VulkanTriangleBlas::State {
+struct VulkanGeometryBlas::State {
  public:
   State(vulkan::VulkanDevice *device,
         std::size_t vertex_count,
-        std::size_t triangle_count,
+        std::size_t primitive_count,
         std::shared_ptr<VulkanOpacityMicromap> micromap = {},
-        bool opaque = true)
+        bool opaque = true,
+        bool aabbs = false)
       : device_(device),
+        aabbs_(aabbs),
         vertex_count_(vertex_count),
-        triangle_count_(triangle_count),
+        primitive_count_(primitive_count),
         micromap_(std::move(micromap)) {
     opaque_ = !micromap_ && opaque;
     TI_ERROR_IF(device_ == nullptr ||
                     !device_->vk_caps().acceleration_structure ||
                     !device_->vk_caps().buffer_device_address,
-                "Vulkan triangle BLAS requires acceleration-structure and "
+                "Vulkan BLAS requires acceleration-structure and "
                 "device-address support.");
     TI_ERROR_IF(
-        vertex_count_ == 0 ||
+        (!aabbs_ && vertex_count_ == 0) ||
             vertex_count_ > static_cast<std::size_t>(
                                 (std::numeric_limits<std::uint32_t>::max)()),
-        "Vulkan triangle BLAS vertex_count must be in [1, "
+        "Vulkan BLAS vertex_count must be in [1, "
         "UINT32_MAX].");
     TI_ERROR_IF(
-        triangle_count_ == 0 ||
-            triangle_count_ > static_cast<std::size_t>(
-                                  (std::numeric_limits<std::uint32_t>::max)()),
-        "Vulkan triangle BLAS triangle_count must be in [1, "
+        primitive_count_ == 0 ||
+            primitive_count_ > static_cast<std::size_t>(
+                                   (std::numeric_limits<std::uint32_t>::max)()),
+        "Vulkan BLAS primitive_count must be in [1, "
         "UINT32_MAX].");
     get_build_sizes_ = load_vulkan_device_function<
         PFN_vkGetAccelerationStructureBuildSizesKHR>(
@@ -56,25 +58,31 @@ struct VulkanTriangleBlas::State {
     properties.pNext = &as_properties;
     device_->vk_device().instance_functions().vkGetPhysicalDeviceProperties2(
         device_->vk_physical_device(), &properties);
-    TI_ERROR_IF(triangle_count_ > as_properties.maxPrimitiveCount ||
+    TI_ERROR_IF(primitive_count_ > as_properties.maxPrimitiveCount ||
                     as_properties.maxGeometryCount == 0,
-                "Vulkan triangle BLAS exceeds the device's AS geometry or "
+                "Vulkan BLAS exceeds the device's AS geometry or "
                 "primitive capacity.");
     scratch_alignment_ =
         as_properties.minAccelerationStructureScratchOffsetAlignment;
     TI_ERROR_IF(scratch_alignment_ == 0,
-                "Vulkan triangle BLAS reported zero scratch alignment.");
+                "Vulkan BLAS reported zero scratch alignment.");
 
-    vertex_bytes_ = checked_mul(vertex_count_, 3 * sizeof(float), "vertex");
-    index_bytes_ =
-        checked_mul(triangle_count_, 3 * sizeof(std::uint32_t), "index");
+    vertex_bytes_ =
+        aabbs_ ? checked_mul(primitive_count_, sizeof(VkAabbPositionsKHR),
+                             "bounds")
+               : checked_mul(vertex_count_, 3 * sizeof(float), "vertex");
+    index_bytes_ = aabbs_ ? 0
+                          : checked_mul(primitive_count_,
+                                        3 * sizeof(std::uint32_t), "index");
     try {
       vertex_buffer_ =
           allocate(vertex_bytes_, AllocUsage::AccelerationStructureBuildInput |
                                       AllocUsage::DeviceAddress);
-      index_buffer_ =
-          allocate(index_bytes_, AllocUsage::AccelerationStructureBuildInput |
-                                     AllocUsage::DeviceAddress);
+      if (!aabbs_) {
+        index_buffer_ =
+            allocate(index_bytes_, AllocUsage::AccelerationStructureBuildInput |
+                                       AllocUsage::DeviceAddress);
+      }
       create_acceleration_structure();
     } catch (...) {
       blas_.reset();
@@ -107,7 +115,7 @@ struct VulkanTriangleBlas::State {
         result.geometry_input_requested_bytes +
         result.acceleration_structure_requested_bytes +
         result.build_scratch_requested_bytes;
-    result.known_allocation_count = 4;
+    result.known_allocation_count = aabbs_ ? 3 : 4;
     if (micromap_) {
       result.known_allocation_count +=
           (micromap_->memory[0] != 0) + (micromap_->memory[1] != 0);
@@ -123,8 +131,8 @@ struct VulkanTriangleBlas::State {
     return vertex_count_;
   }
 
-  std::size_t triangle_count() const {
-    return triangle_count_;
+  std::size_t primitive_count() const {
+    return primitive_count_;
   }
 
   VkDeviceAddress device_address() const {
@@ -134,8 +142,7 @@ struct VulkanTriangleBlas::State {
     info.accelerationStructure = blas_->accel;
     const VkDeviceAddress address =
         get_as_address_(device_->vk_device(), &info);
-    TI_ERROR_IF(address == 0,
-                "Vulkan triangle BLAS returned a null device address.");
+    TI_ERROR_IF(address == 0, "Vulkan BLAS returned a null device address.");
     return address;
   }
 
@@ -151,7 +158,7 @@ struct VulkanTriangleBlas::State {
 
     command_list->buffer_copy(vertex_buffer_.get_ptr(), source_vertices,
                               vertex_bytes_);
-    if (!update) {
+    if (!update && !aabbs_) {
       command_list->buffer_copy(index_buffer_.get_ptr(), source_indices,
                                 index_bytes_);
     }
@@ -171,7 +178,7 @@ struct VulkanTriangleBlas::State {
         geometry, update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
                          : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR);
     const VkAccelerationStructureBuildRangeInfoKHR range{
-        static_cast<std::uint32_t>(triangle_count_), 0, 0, 0};
+        static_cast<std::uint32_t>(primitive_count_), 0, 0, 0};
     const VkAccelerationStructureBuildRangeInfoKHR *ranges[] = {&range};
     cmd_build_(command_buffer->buffer, 1, &build, ranges);
 
@@ -194,6 +201,8 @@ struct VulkanTriangleBlas::State {
     const std::array<DeviceAllocation, 4> allocations{
         vertex_buffer_, index_buffer_, storage_, scratch_};
     for (const auto allocation : allocations) {
+      if (allocation == kDeviceNullAllocation)
+        continue;
       command_buffer->refs.push_back(
           device_->get_vkbuffer(allocation.get_ptr()));
     }
@@ -211,7 +220,7 @@ struct VulkanTriangleBlas::State {
     DeviceAllocation allocation{kDeviceNullAllocation};
     const auto result = device_->allocate_memory(params, &allocation);
     TI_ERROR_IF(result != RhiResult::success,
-                "Failed to allocate Vulkan triangle BLAS buffer ({} bytes): "
+                "Failed to allocate Vulkan BLAS buffer ({} bytes): "
                 "RhiResult({}).",
                 bytes, result);
     return allocation;
@@ -232,11 +241,23 @@ struct VulkanTriangleBlas::State {
   std::size_t scratch_allocation_bytes(VkDeviceSize bytes) const {
     TI_ERROR_IF(
         bytes > (std::numeric_limits<std::size_t>::max)() - scratch_alignment_,
-        "Vulkan triangle BLAS scratch size overflow.");
+        "Vulkan BLAS scratch size overflow.");
     return static_cast<std::size_t>(bytes + scratch_alignment_);
   }
 
   VkAccelerationStructureGeometryKHR make_geometry() const {
+    VkAccelerationStructureGeometryKHR geometry{};
+    geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    if (aabbs_) {
+      geometry.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+      auto &boxes = geometry.geometry.aabbs;
+      boxes.sType =
+          VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
+      boxes.data.deviceAddress =
+          device_->get_buffer_device_address(vertex_buffer_);
+      boxes.stride = sizeof(VkAabbPositionsKHR);
+      return geometry;
+    }
     VkAccelerationStructureGeometryTrianglesDataKHR triangles{};
     triangles.sType =
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
@@ -249,8 +270,6 @@ struct VulkanTriangleBlas::State {
     triangles.indexType = VK_INDEX_TYPE_UINT32;
     triangles.indexData.deviceAddress =
         device_->get_buffer_device_address(index_buffer_);
-    VkAccelerationStructureGeometryKHR geometry{};
-    geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
     geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
     geometry.flags = opaque_ ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
     geometry.geometry.triangles = triangles;
@@ -287,7 +306,7 @@ struct VulkanTriangleBlas::State {
                   VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
     build.geometryCount = 1;
     build.pGeometries = &geometry;
-    const auto primitive_count = static_cast<std::uint32_t>(triangle_count_);
+    const auto primitive_count = static_cast<std::uint32_t>(primitive_count_);
     VkAccelerationStructureBuildSizesInfoKHR sizes{};
     sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
     get_build_sizes_(device_->vk_device(),
@@ -300,7 +319,7 @@ struct VulkanTriangleBlas::State {
         0, device_->get_vkbuffer(storage_.get_ptr()), 0,
         sizes.accelerationStructureSize,
         VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
-    TI_ERROR_IF(!blas_, "Failed to create independent Vulkan triangle BLAS.");
+    TI_ERROR_IF(!blas_, "Failed to create independent Vulkan BLAS.");
     scratch_bytes_ = scratch_allocation_bytes(
         std::max(sizes.buildScratchSize, sizes.updateScratchSize));
     scratch_ = allocate(scratch_bytes_,
@@ -308,8 +327,9 @@ struct VulkanTriangleBlas::State {
   }
 
   vulkan::VulkanDevice *device_{nullptr};
+  bool aabbs_;
   std::size_t vertex_count_{0};
-  std::size_t triangle_count_{0};
+  std::size_t primitive_count_{0};
   std::size_t vertex_bytes_{0};
   std::size_t index_bytes_{0};
   std::size_t storage_bytes_{0};
@@ -328,7 +348,7 @@ struct VulkanTriangleBlas::State {
   bool opaque_{true};
 };
 
-VulkanTriangleBlas::VulkanTriangleBlas(
+VulkanGeometryBlas::VulkanGeometryBlas(
     vulkan::VulkanDevice *device,
     std::size_t vertices,
     std::size_t triangles,
@@ -340,30 +360,39 @@ VulkanTriangleBlas::VulkanTriangleBlas(
                                      std::move(micromap),
                                      opaque)) {
 }
-VulkanTriangleBlas::~VulkanTriangleBlas() = default;
-vulkan::VulkanDevice *VulkanTriangleBlas::device() const {
+VulkanGeometryBlas::VulkanGeometryBlas(vulkan::VulkanDevice *device,
+                                       std::size_t aabb_count)
+    : state_(std::make_unique<State>(device,
+                                     0,
+                                     aabb_count,
+                                     nullptr,
+                                     false,
+                                     true)) {
+}
+VulkanGeometryBlas::~VulkanGeometryBlas() = default;
+vulkan::VulkanDevice *VulkanGeometryBlas::device() const {
   return state_->device();
 }
-VulkanTriangleRaySceneMemoryStatistics VulkanTriangleBlas::memory_statistics()
+VulkanTriangleRaySceneMemoryStatistics VulkanGeometryBlas::memory_statistics()
     const {
   return state_->memory_statistics();
 }
-std::size_t VulkanTriangleBlas::vertex_count() const {
+std::size_t VulkanGeometryBlas::vertex_count() const {
   return state_->vertex_count();
 }
-std::size_t VulkanTriangleBlas::triangle_count() const {
-  return state_->triangle_count();
+std::size_t VulkanGeometryBlas::primitive_count() const {
+  return state_->primitive_count();
 }
-VkDeviceAddress VulkanTriangleBlas::device_address() const {
+VkDeviceAddress VulkanGeometryBlas::device_address() const {
   return state_->device_address();
 }
-void VulkanTriangleBlas::record_build(CommandList *commands,
+void VulkanGeometryBlas::record_build(CommandList *commands,
                                       DevicePtr vertices,
                                       DevicePtr indices,
                                       bool update) {
   state_->record_build(commands, vertices, indices, update);
 }
-void VulkanTriangleBlas::retain(const vkapi::IVkCommandBuffer &commands) const {
+void VulkanGeometryBlas::retain(const vkapi::IVkCommandBuffer &commands) const {
   state_->retain(commands);
 }
 }  // namespace taichi::lang

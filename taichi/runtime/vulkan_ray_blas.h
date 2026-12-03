@@ -10,21 +10,22 @@ class VulkanOpacityMicromap;
 
 // Device-local geometry and build/refit commands. Program/AOT wrappers own
 // submission, prepared leases and retirement; this core owns no Program.
-class VulkanTriangleBlas {
+class VulkanGeometryBlas {
  public:
-  VulkanTriangleBlas(vulkan::VulkanDevice *device,
+  VulkanGeometryBlas(vulkan::VulkanDevice *device,
                      std::size_t vertex_count,
-                     std::size_t triangle_count,
+                     std::size_t primitive_count,
                      std::shared_ptr<VulkanOpacityMicromap> micromap = {},
                      bool opaque = true);
-  ~VulkanTriangleBlas();
-  VulkanTriangleBlas(const VulkanTriangleBlas &) = delete;
-  VulkanTriangleBlas &operator=(const VulkanTriangleBlas &) = delete;
+  VulkanGeometryBlas(vulkan::VulkanDevice *device, std::size_t aabb_count);
+  ~VulkanGeometryBlas();
+  VulkanGeometryBlas(const VulkanGeometryBlas &) = delete;
+  VulkanGeometryBlas &operator=(const VulkanGeometryBlas &) = delete;
 
   VulkanTriangleRaySceneMemoryStatistics memory_statistics() const;
   vulkan::VulkanDevice *device() const;
   std::size_t vertex_count() const;
-  std::size_t triangle_count() const;
+  std::size_t primitive_count() const;
   VkDeviceAddress device_address() const;
   void record_build(CommandList *commands,
                     DevicePtr vertices,

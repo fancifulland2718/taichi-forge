@@ -1608,6 +1608,11 @@ class TI_DLL_EXPORT Program {
 
   void destroy_vulkan_triangle_ray_scene(std::uint64_t handle);
 
+  std::uint64_t vulkan_aabb_blas_build(
+      const storage::DenseStorageDescriptor &bounds,
+      std::size_t count,
+      std::uint64_t handle,
+      bool update);
   std::uint64_t create_vulkan_triangle_blas_resource(
       std::size_t vertex_count,
       std::size_t triangle_count);

@@ -45,12 +45,12 @@ def _scene_opacity_manifest(scene):
     micromaps = tuple(
         (i, blas._micromap_id)
         for i, blas in enumerate(topology)
-        if blas._micromap_id is not None
+        if isinstance(blas, TriangleBLAS) and blas._micromap_id is not None
     )
     nonopaque = tuple(
         i
         for i, blas in enumerate(topology)
-        if not blas.opaque and blas._micromap_id is None
+        if isinstance(blas, TriangleBLAS) and not blas.opaque and blas._micromap_id is None
     )
     return {
         **({"opacity_micromaps": micromaps} if micromaps else {}),
@@ -97,6 +97,8 @@ class VulkanRayQueryRecording(BackendCommandRecording):
             raise TypeError(
                 "Vulkan ray query recording requires a TriangleScene or " "InstanceTLAS"
             )
+        if getattr(scene, "_procedural_geometry", False):
+            raise TaichiRuntimeError("AABB candidates require a programmable Vulkan ray query")
         if (
             isinstance(ray_count, bool)
             or not isinstance(ray_count, int)
@@ -691,7 +693,103 @@ class VulkanBLASRefitRecording(_GeometryRecording, BackendCommandRecording):
         )
 
 
-class TriangleBLAS:
+class _VulkanBlas:
+    graph_runtime_lifetime_check_required = False
+
+    @property
+    def closed(self):
+        return self._handle is None
+
+    def _validate_runtime_identity(self):
+        validate_runtime_generation(
+            self,
+            f"{type(self).__name__} belongs to a previous Taichi runtime generation",
+        )
+
+    def _validate_lifetime(self):
+        if self._handle is None:
+            raise TaichiRuntimeError(f"{type(self).__name__} has been closed")
+        self._validate_runtime_identity()
+
+    def validate_graph_lifetime(self):
+        self._validate_lifetime()
+
+    def memory_report(self):
+        return _independent_ray_memory_report(
+            self,
+            provider=self._provider,
+            geometry_name="geometry_build_inputs",
+            storage_name="blas_storage",
+        )
+
+    def _graph_provider_memory_report(self):
+        return self.memory_report()
+
+    def close(self):
+        if self._handle is None:
+            return None
+        handle = self._handle
+        self._handle = None
+        if runtime_generation_matches(self):
+            self._runtime_prog._destroy_vulkan_ray_resource(handle)
+        return None
+
+    destroy = close
+
+    def __enter__(self):
+        self._validate_lifetime()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+
+class AabbBLAS(_VulkanBlas):
+    """Procedural AABBs for programmable Vulkan ray queries.
+
+    Bounds are packed float32 (minX, minY, minZ, maxX, maxY, maxZ).
+    The caller supplies finite ordered bounds; values stay device resident.
+    After changing bounds, update each parent TLAS before tracing.
+    """
+
+    _provider = "vulkan_aabb_blas"
+
+    def __init__(self, bounds):
+        program = _require_vulkan_as_runtime("AabbBLAS")
+        data, count = _ray_storage(bounds, 6, (f32,), "bounds")
+        self._runtime_prog = program
+        self._runtime_generation = int(impl.runtime_generation())
+        self._ray_retainers = weakref.WeakSet()
+        self._box_count = count
+        self._effect_name = RayResourceIdentity(self._provider, box_count=count)
+        self._handle = program._vulkan_aabb_blas_build(data.descriptor, count, 0, False)
+        try:
+            self._memory_stats = dict(program._vulkan_ray_resource_memory_stats(self._handle))
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def box_count(self):
+        return self._box_count
+
+    def _update(self, bounds, refit):
+        self._validate_lifetime()
+        data, count = _ray_storage(bounds, 6, (f32,), "bounds")
+        if count != self.box_count:
+            raise ValueError("AabbBLAS updates require the original box count")
+        self._runtime_prog._vulkan_aabb_blas_build(data.descriptor, count, self._handle, refit)
+        return self
+
+    def build(self, bounds):
+        return self._update(bounds, False)
+
+    def refit(self, bounds):
+        return self._update(bounds, True)
+
+
+class TriangleBLAS(_VulkanBlas):
     """Independent fixed-topology Vulkan triangle BLAS resource.
 
     With no micromap, geometry is opaque by default. ``opaque=False`` lets
@@ -700,7 +798,7 @@ class TriangleBLAS:
     Topology and opacity are fixed; vertex positions can be refitted.
     """
 
-    graph_runtime_lifetime_check_required = False
+    _provider = "vulkan_triangle_blas"
 
     def __init__(self, vertices, indices, *, opacity_micromap=None, opaque=None):
         program = _require_vulkan_as_runtime("TriangleBLAS")
@@ -791,9 +889,6 @@ class TriangleBLAS:
     def opaque(self):
         return self._definition.parameters["opaque"]
 
-    @property
-    def closed(self):
-        return self._handle is None
 
     def record_build(self, *, vertices="vertices", indices="indices"):
         self._validate_lifetime()
@@ -811,49 +906,6 @@ class TriangleBLAS:
         self.record_refit().execute({"vertices": vertices})
         return self
 
-    def _validate_runtime_identity(self):
-        validate_runtime_generation(
-            self,
-            "TriangleBLAS belongs to a previous Taichi runtime generation",
-        )
-
-    def _validate_lifetime(self):
-        if self._handle is None:
-            raise TaichiRuntimeError("TriangleBLAS has been closed")
-        self._validate_runtime_identity()
-
-    def validate_graph_lifetime(self):
-        self._validate_lifetime()
-
-    def memory_report(self):
-        return _independent_ray_memory_report(
-            self,
-            provider="vulkan_triangle_blas",
-            geometry_name="geometry_build_inputs",
-            storage_name="blas_storage",
-        )
-
-    def _graph_provider_memory_report(self):
-        return self.memory_report()
-
-    def close(self):
-        if self._handle is None:
-            return None
-        handle = self._handle
-        self._handle = None
-        if runtime_generation_matches(self):
-            self._runtime_prog._destroy_vulkan_ray_resource(handle)
-        return None
-
-    destroy = close
-
-    def __enter__(self):
-        self._validate_lifetime()
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.close()
-        return False
 
 
 _IDENTITY_TRANSFORM_3X4 = (
@@ -896,15 +948,15 @@ def _normalize_transform(transform):
 class RayInstance:
     """One low-level TLAS instance descriptor with a fixed BLAS reference."""
 
-    blas: TriangleBLAS
+    blas: TriangleBLAS | AabbBLAS
     transform: tuple = _IDENTITY_TRANSFORM_3X4
     mask: int = 0xFF
     custom_index: int = 0
     sbt_record_offset: int = 0
 
     def __post_init__(self):
-        if not isinstance(self.blas, TriangleBLAS):
-            raise TypeError("Vulkan ray instance blas must be a TriangleBLAS")
+        if not isinstance(self.blas, _VulkanBlas):
+            raise TypeError("Vulkan ray instance blas must be a TriangleBLAS or AabbBLAS")
         if isinstance(self.mask, bool) or not isinstance(self.mask, int):
             raise TypeError("Vulkan ray instance mask must be an integer")
         if self.mask < 0 or self.mask > 0xFF:
@@ -1208,6 +1260,7 @@ class InstanceTLAS(_TypedRayScene, _AccelerationStructureResource):
         self._runtime_generation = int(impl.runtime_generation())
         normalized = self._normalize_instances(instances, require_live=True)
         self._topology = tuple(instance.blas for instance in normalized)
+        self._procedural_geometry = any(isinstance(blas, AabbBLAS) for blas in self._topology)
         self._instances = normalized
         offsets = tuple(instance.sbt_record_offset for instance in normalized)
         self._definition = NativeDefinition(
@@ -1350,6 +1403,8 @@ class InstanceTLAS(_TypedRayScene, _AccelerationStructureResource):
         return hits
 
     def _kernel_resource_descriptor(self):
+        if self._procedural_geometry:
+            raise TaichiRuntimeError("AABB candidates require a programmable Vulkan ray query")
         self._validate_lifetime()
         properties = dict(
             self._runtime_prog._vulkan_ray_kernel_resource_properties(

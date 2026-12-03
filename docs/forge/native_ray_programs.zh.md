@@ -7,6 +7,8 @@ Vulkan 示例已在 Windows/NVIDIA 上执行；其他设备或平台需要核对
 
 ## 选择适合的入口
 
+`ti.hardware.ray.AabbBLAS(bounds)` 从设备上的 FP32 数组建立固定数量的过程包围盒，每条记录为 `(minX, minY, minZ, maxX, maxY, maxZ)`，各轴上下界须有限且有序。通过 `RayInstance` 挂到 `InstanceTLAS` 后，可编程 Vulkan 着色器能用内联 ray query 取得候选图元 ID，再计算实际交点或距离。硬件遍历允许扩大包围盒。调用 `blas.refit(bounds)` 或 `blas.build(bounds)` 后，在下一次查询前相应更新父级 TLAS。本入口面向活动 Vulkan 资源；类型化三角形命中接口及独立 AOT 几何重建目前要求三角形几何。
+
 | 用途 | 公共入口 | 执行方式 |
 | --- | --- | --- |
 | 无自定义 shader 的三角形批量查询 | `ti.hardware.ray.triangle_scene()` | 当前后端的 Vulkan AS/ray query 或 CUDA/OptiX |

@@ -485,7 +485,7 @@ TEST(VulkanRayScene, RejectsPhysicalPrimitiveOverflowBeforeAllocation) {
   };
   // Only metadata is supplied. Both owners must reject before allocating the
   // geometry buffers or asking the driver to size an unsupported AS.
-  rejected([&] { VulkanTriangleBlas blas(device, 3, count); });
+  rejected([&] { VulkanGeometryBlas blas(device, 3, count); });
   rejected([&] { VulkanTriangleRayScene scene(device, 3, count); });
 }
 
@@ -607,11 +607,11 @@ TEST(VulkanRayScene, SharedBlasAndDeviceTransformsWithoutProgram) {
   upload(indices, std::array<int32_t, 3>{0, 1, 2});
   upload(rays, std::array<float, 16>{0, 0, 0, .01f, 0, 0, 1, 3.5f, 4, 0, 0,
                                      .01f, 0, 0, 1, 3.5f});
-  auto blas = std::make_shared<VulkanTriangleBlas>(device, 3, 1);
-  std::weak_ptr<VulkanTriangleBlas> weak = blas;
+  auto blas = std::make_shared<VulkanGeometryBlas>(device, 3, 1);
+  std::weak_ptr<VulkanGeometryBlas> weak = blas;
   EXPECT_ANY_THROW((VulkanInstanceTlas(device, {nullptr}, {0})));
   auto tlas = std::make_unique<VulkanInstanceTlas>(
-      device, std::vector<std::shared_ptr<VulkanTriangleBlas>>{blas, blas},
+      device, std::vector<std::shared_ptr<VulkanGeometryBlas>>{blas, blas},
       std::vector<uint32_t>{3, 0xffffff});
   EXPECT_EQ(tlas->max_sbt_record_offset(), 0xffffffu);
   EXPECT_EQ(tlas->memory_statistics().known_allocation_count, 3u);

@@ -31,6 +31,31 @@ def _pipeline():
     )
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_procedural_aabb_blas_lifetime_and_refit():
+    ray = ti.hardware.ray
+    if not ray.is_available():
+        pytest.skip("Vulkan ray queries unavailable")
+    bounds = ti.ndarray(ti.f32, (3, 6))
+    bounds.from_numpy(np.array([[x, 0, 0, x + 1, 1, 1] for x in (0, 2, 4)], np.float32))
+    with ray.AabbBLAS(bounds) as blas:
+        assert blas.box_count == 3
+        with ray.InstanceTLAS([ray.RayInstance(blas)]) as scene:
+            assert blas.refit(bounds) is blas
+            scene.refit()
+            assert blas.build(bounds) is blas
+            scene.build()
+            with pytest.raises(ValueError, match="box count"):
+                blas.refit(ti.ndarray(ti.f32, (2, 6)))
+            with pytest.raises(RuntimeError, match="programmable"):
+                scene.record(1)
+            with pytest.raises(RuntimeError, match="programmable"):
+                scene._kernel_resource_descriptor()
+            ti.sync()
+    with pytest.raises(RuntimeError, match="closed"):
+        blas.build(bounds)
+
+
 def _instances(blas, z=0):
     ray = ti.hardware.ray
     return [

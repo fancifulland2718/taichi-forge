@@ -9,6 +9,8 @@ on another device or platform is a capability question, not a performance promis
 
 ## Choose the smallest appropriate interface
 
+`ti.hardware.ray.AabbBLAS(bounds)` builds fixed-count procedural geometry from a device ndarray of packed float32 records `(minX, minY, minZ, maxX, maxY, maxZ)`. Use finite, ordered bounds. Attach the BLAS to an `InstanceTLAS` with `RayInstance` and bind the scene to a programmable Vulkan shader. An inline SPIR-V ray query can inspect candidate primitive IDs and test application geometry. Hardware may enlarge boxes during traversal. After `blas.refit(bounds)` or `blas.build(bounds)`, update the parent with `scene.refit()` or `scene.build()` before querying it. This interface covers live Vulkan resources. The typed triangle-hit API and standalone AOT reconstruction currently require triangle geometry.
+
 | Need | Public entry | Execution |
 | --- | --- | --- |
 | Triangle batch queries without custom shaders | `ti.hardware.ray.triangle_scene()` | Vulkan AS/ray query or CUDA/OptiX on the active backend |

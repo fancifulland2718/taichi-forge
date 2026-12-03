@@ -53,6 +53,7 @@ void check_ray_storage(const storage::DenseStorageDescriptor &value,
 enum class VulkanRayResourceKind {
   kTriangleScene,
   kTriangleBlas,
+  kAabbBlas,
   kInstanceTlas,
 };
 
@@ -158,18 +159,46 @@ class VulkanTriangleSceneResource final : public VulkanRayNativeOwner<>,
 };
 
 // Program handles retain prepared leases; the AS core only owns device state.
-class VulkanTriangleBlasResource final : public VulkanRayNativeOwner<>,
-                                        public native_vulkan_ray::BlasAccess {
+class VulkanBlasResource : public VulkanRayNativeOwner<> {
+ public:
+  using VulkanRayNativeOwner<>::VulkanRayNativeOwner;
+  const std::shared_ptr<VulkanGeometryBlas> &core() const {
+    return core_;
+  }
+  VulkanTriangleRaySceneMemoryStatistics memory_statistics() const override {
+    return core_->memory_statistics();
+  }
+
+ protected:
+  std::shared_ptr<VulkanGeometryBlas> core_;
+};
+
+class VulkanAabbBlasResource final : public VulkanBlasResource {
+ public:
+  VulkanAabbBlasResource(Program *program, std::size_t count)
+      : VulkanBlasResource(program) {
+    core_ = std::make_shared<VulkanGeometryBlas>(
+        static_cast<vulkan::VulkanDevice *>(program->get_compute_device()),
+        count);
+  }
+  VulkanRayResourceKind kind() const override {
+    return VulkanRayResourceKind::kAabbBlas;
+  }
+};
+
+class VulkanTriangleBlasResource final : public VulkanBlasResource,
+                                         public native_vulkan_ray::BlasAccess {
  public:
   VulkanTriangleBlasResource(
       Program *program,
       std::size_t vertices,
       std::size_t triangles,
       std::shared_ptr<VulkanOpacityMicromap> micromap = {},
-      bool opaque = true) : VulkanRayNativeOwner(program) {
+      bool opaque = true)
+      : VulkanBlasResource(program) {
     TI_ERROR_IF(program == nullptr,
                 "Vulkan triangle BLAS requires a live Program.");
-    core_ = std::make_shared<VulkanTriangleBlas>(
+    core_ = std::make_shared<VulkanGeometryBlas>(
         static_cast<vulkan::VulkanDevice *>(program->get_compute_device()),
         vertices, triangles, std::move(micromap), opaque);
   }
@@ -177,14 +206,11 @@ class VulkanTriangleBlasResource final : public VulkanRayNativeOwner<>,
     return VulkanRayResourceKind::kTriangleBlas;
   }
   Device &device() const override { return device_; }
-  VulkanTriangleRaySceneMemoryStatistics memory_statistics() const override {
-    return core_->memory_statistics();
-  }
   std::size_t vertex_count() const {
     return core_->vertex_count();
   }
   std::size_t triangle_count() const {
-    return core_->triangle_count();
+    return core_->primitive_count();
   }
   VkDeviceAddress device_address() const {
     return core_->device_address();
@@ -202,17 +228,12 @@ class VulkanTriangleBlasResource final : public VulkanRayNativeOwner<>,
   void record_refit(CommandList *commands, DevicePtr vertices) override {
     record_build(commands, vertices, {}, true);
   }
-  VulkanTriangleBlas &blas_core() override { return *core_; }
+  VulkanGeometryBlas &blas_core() override {
+    return *core_;
+  }
   void retain(const vkapi::IVkCommandBuffer &commands) const {
     core_->retain(commands);
   }
-
-  const std::shared_ptr<VulkanTriangleBlas> &core() const {
-    return core_;
-  }
-
- private:
-  std::shared_ptr<VulkanTriangleBlas> core_;
 };
 
 class VulkanInstanceTlasResource final
@@ -222,11 +243,12 @@ class VulkanInstanceTlasResource final
  public:
   VulkanInstanceTlasResource(
       Program *program,
-      std::vector<std::shared_ptr<VulkanTriangleBlasResource>> blases,
-      std::vector<std::uint32_t> offsets) : VulkanRayNativeOwner(program) {
+      std::vector<std::shared_ptr<VulkanBlasResource>> blases,
+      std::vector<std::uint32_t> offsets)
+      : VulkanRayNativeOwner(program) {
     TI_ERROR_IF(!program, "Vulkan instance TLAS requires a live Program.");
-    std::vector<std::shared_ptr<VulkanTriangleBlas>> cores;
-    std::unordered_set<VulkanTriangleBlasResource *> seen;
+    std::vector<std::shared_ptr<VulkanGeometryBlas>> cores;
+    std::unordered_set<VulkanBlasResource *> seen;
     for (const auto &blas : blases) {
       cores.push_back(blas->core());
       instance_blases_.push_back(blas);
@@ -655,6 +677,50 @@ std::size_t Program::execute_vulkan_ray_geometry(
   return 0;
 }
 
+std::uint64_t Program::vulkan_aabb_blas_build(
+    const storage::DenseStorageDescriptor &bounds,
+    std::size_t count,
+    std::uint64_t handle,
+    bool update) {
+  TI_ERROR_IF(!vulkan_acceleration_structure_available() || (!handle && update),
+              "Vulkan AABB BLAS requires AS support and an initial build.");
+  check_ray_storage(bounds, count, 6, PrimitiveType::f32, "bounds");
+  auto storage = prepare_native_storage({&bounds}, {false});
+  with_prepared_native_storage(*storage, [&] {
+    std::shared_ptr<VulkanAabbBlasResource> resource;
+    if (handle) {
+      std::lock_guard<std::mutex> lock(vulkan_ray_scene_mutex_);
+      auto found = vulkan_ray_resources_.find(handle);
+      if (found != vulkan_ray_resources_.end())
+        resource =
+            std::dynamic_pointer_cast<VulkanAabbBlasResource>(found->second);
+      TI_ERROR_IF(
+          !resource || resource->core()->primitive_count() != count,
+          "AABB BLAS build requires its live handle and original box count.");
+    } else {
+      resource = std::make_shared<VulkanAabbBlasResource>(this, count);
+    }
+    auto access = prepare_vulkan_ray_access({resource}, true);
+    access->submit([&] {
+      auto ptr = storage->binding(0).pointer;
+      enqueue_compute_op_lambda(
+          [resource, ptr, update](Device *, CommandList *commands) {
+            resource->core()->record_build(commands, ptr, {}, update);
+          },
+          {});
+      mark_runtime_submission_pending();
+    });
+    if (!handle) {
+      std::lock_guard<std::mutex> lock(vulkan_ray_scene_mutex_);
+      TI_ERROR_IF(next_vulkan_ray_resource_handle_ == 0,
+                  "Vulkan ray resource handle space exhausted.");
+      handle = next_vulkan_ray_resource_handle_++;
+      vulkan_ray_resources_.emplace(handle, resource);
+    }
+  });
+  return handle;
+}
+
 std::uint64_t Program::create_vulkan_triangle_blas_resource(
     std::size_t vertex_count,
     std::size_t triangle_count) {
@@ -719,7 +785,7 @@ std::uint64_t Program::create_vulkan_instance_tlas_resource_with_sbt(
               "VK_KHR_acceleration_structure and device addresses.");
   TI_ERROR_IF(blas_handles.empty(),
               "Vulkan instance TLAS requires at least one BLAS handle.");
-  std::vector<std::shared_ptr<VulkanTriangleBlasResource>> blases;
+  std::vector<std::shared_ptr<VulkanBlasResource>> blases;
   blases.reserve(blas_handles.size());
   {
     std::lock_guard<std::mutex> lock(vulkan_ray_scene_mutex_);
@@ -728,10 +794,9 @@ std::uint64_t Program::create_vulkan_instance_tlas_resource_with_sbt(
       TI_ERROR_IF(found == vulkan_ray_resources_.end(),
                   "Vulkan instance TLAS received a stale or closed BLAS "
                   "handle.");
-      auto blas =
-          std::dynamic_pointer_cast<VulkanTriangleBlasResource>(found->second);
+      auto blas = std::dynamic_pointer_cast<VulkanBlasResource>(found->second);
       TI_ERROR_IF(!blas,
-                  "Vulkan instance TLAS dependencies must be triangle BLAS "
+                  "Vulkan instance TLAS dependencies must be BLAS "
                   "resources.");
       blases.push_back(std::move(blas));
     }
@@ -969,7 +1034,7 @@ Program::debug_vulkan_ray_resource_stats() {
     independent_live = vulkan_ray_resources_.size();
     independent_queued_for_completion = vulkan_ray_resource_retirements_.size();
     for (const auto &[handle, resource] : vulkan_ray_resources_) {
-      if (resource->kind() == VulkanRayResourceKind::kTriangleBlas) {
+      if (resource->kind() != VulkanRayResourceKind::kInstanceTlas) {
         ++blas_live;
       } else {
         ++tlas_live;
@@ -1223,6 +1288,13 @@ Program::vulkan_triangle_ray_scene_memory_statistics(std::uint64_t) {
   TI_ERROR("Vulkan ray query requires TI_WITH_VULKAN=ON.");
 }
 
+std::uint64_t Program::vulkan_aabb_blas_build(
+    const storage::DenseStorageDescriptor &,
+    std::size_t,
+    std::uint64_t,
+    bool) {
+  TI_ERROR("Vulkan AABB BLAS requires a Vulkan build");
+}
 std::uint64_t Program::create_vulkan_triangle_blas_resource(std::size_t,
                                                             std::size_t) {
   TI_ERROR("Vulkan ray query requires TI_WITH_VULKAN=ON.");

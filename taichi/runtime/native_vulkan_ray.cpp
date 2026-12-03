@@ -457,13 +457,13 @@ class PreparedScene final : public OwnedRayResource<VulkanTriangleRayScene>,
   }
 };
 
-class PreparedBlas final : public OwnedRayResource<VulkanTriangleBlas>,
+class PreparedBlas final : public OwnedRayResource<VulkanGeometryBlas>,
                            public BlasAccess {
  public:
   PreparedBlas(NativePreparationContext &context, const BlasDescription &d)
       : OwnedRayResource(
             context,
-            std::make_unique<VulkanTriangleBlas>(
+            std::make_unique<VulkanGeometryBlas>(
                 &ray_device(context),
                 d.vertex_count,
                 d.triangle_count,
@@ -489,7 +489,7 @@ class PreparedBlas final : public OwnedRayResource<VulkanTriangleBlas>,
     return core_->vertex_count();
   }
   size_t triangle_count() const override {
-    return core_->triangle_count();
+    return core_->primitive_count();
   }
   size_t workspace_bytes() const override {
     // The dependency owner accounts for shared OMM storage exactly once.
@@ -498,7 +498,7 @@ class PreparedBlas final : public OwnedRayResource<VulkanTriangleBlas>,
   bool retains_input(const std::string &port) const override {
     return deferred_ || (port != "vertices" && port != "indices");
   }
-  VulkanTriangleBlas &blas_core() override {
+  VulkanGeometryBlas &blas_core() override {
     return *core_;
   }
   void record_build(CommandList *commands,
@@ -517,7 +517,7 @@ class PreparedBlas final : public OwnedRayResource<VulkanTriangleBlas>,
 std::unique_ptr<VulkanInstanceTlas> make_tlas(NativePreparationContext &context,
                                               const TlasDescription &d) {
   auto &device = ray_device(context);
-  std::vector<std::shared_ptr<VulkanTriangleBlas>> blases;
+  std::vector<std::shared_ptr<VulkanGeometryBlas>> blases;
   for (const auto &blas : d.blases)
     // Retain the original owner, including its fault-domain retirement policy.
     blases.emplace_back(blas, &blas->blas_core());
