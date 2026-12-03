@@ -34537,6 +34537,47 @@ def update(x, y, z):
     assert shape(kernel) != shape(kernel.replace("    for i", "    def nested():\n        return 1\n    for i"))
 
 
+def test_frozen_kernel_guard_edits_are_distinct_from_formula_edits():
+    from taichi_forge_build._kernel_edits import source_bodies
+
+    source = """import taichi_forge as tf
+class Solver:
+    @tf.kernel
+    def step(state):
+        if tf.static(state.active and not state.empty):
+            state.x[None] = read_asset('left') + 1
+        else:
+            state.x[None] = read_asset('right')
+"""
+    def projection(text):
+        outline, entries = source_bodies(text.encode(), syntax=[])
+        return outline, entries["Solver.step"]
+
+    outline, original = projection(source)
+    edited, guard = projection(source.replace("state.active and not state.empty", "state.enabled"))
+    assert edited == outline and guard[1] != original[1]
+    assert guard[2] != original[2]
+    edited, arithmetic = projection(source.replace("+ 1", "+ 2"))
+    assert edited == outline and arithmetic[1] != original[1] and arithmetic[2] == original[2]
+    for old, new in (("'left'", "'other'"), ("'right'", "'other'"), ("state.active", "external"),
+                     ("state.active", "state.nested.active"), ("state.active", "state.select()")):
+        assert projection(source.replace(old, new))[0] != outline
+
+
+def test_frozen_method_entries_preserve_receiver_order_when_roots_split():
+    from taichi_forge_build._root_update import _replace_method_entries
+
+    def rows(**owners):
+        return {k: {"definition": owner} for k, owner in owners.items()}
+
+    before = rows(first="A", peer="Unrelated", last="B")
+    after = rows(split1="A", split2="A", merged="B")
+    linked = _replace_method_entries(before, after, {"first", "last"}, set(after))
+    assert list(linked) == ["split1", "split2", "peer", "merged"]
+    restored = _replace_method_entries(linked, before, set(after), {"first", "last"})
+    assert list(restored.items()) == list(before.items())
+
+
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r", b"\r\r\n"])
 def test_frozen_source_spans_follow_python_newlines(tmp_path, newline):
     import hashlib
@@ -35239,8 +35280,9 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     reference, _ = export("clean", tmp_path / "independent")
     assert files(removed) == files(reference)
 
-@pytest.mark.parametrize("public_variants", [False, True])
-def test_frozen_method_resource_change_uses_public_variants_or_owning_root(tmp_path, monkeypatch, public_variants):
+@pytest.mark.parametrize(("public_variants", "change_guard"), [(False, False), (True, False), (True, True)])
+def test_frozen_method_resource_change_uses_public_variants_or_owning_root(tmp_path, monkeypatch, public_variants,
+                                                                          change_guard):
     import os
     import subprocess
     import sys
@@ -35270,6 +35312,9 @@ class Meter:
         value = self.left[None]
         return value{bias}
 """
+    if change_guard:
+        baseline = baseline.replace("        return value", "        if ti.static(self.wide):\n"
+                                                            "            value += 4\n        return value")
     meter.write_text(baseline)
     (source / "peer.py").write_text("import taichi_forge as ti\n@ti.kernel\ndef value() -> ti.i32:\n    return 2\n")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(source), os.environ.get("PYTHONPATH", "")]))
@@ -35291,7 +35336,10 @@ class Meter:
 
     cache = tmp_path / "cache"
     initial = export("baseline", cache)
-    meter.write_text(baseline.replace("value = self.left", "value = self.right"))
+    if change_guard:
+        meter.write_text(baseline.replace("ti.static(self.wide)", "ti.static(not self.wide)"))
+    else:
+        meter.write_text(baseline.replace("value = self.left", "value = self.right"))
     edited = export("edited", cache)
     action, target = ("rebuilt_kernel", "meter.Meter.read") if public_variants else ("rebuilt_public_root", "meter")
     assert json.loads((cache / "unified/latest.json").read_bytes())["produce"][action] == target
@@ -35300,10 +35348,11 @@ class Meter:
         for arguments in ([(False,), (True,)] if public_variants else [()]):
             instance = package.module("meter").Meter(*arguments)
             instance.initialize()
-            expected = 7
+            expected = 3 + 4 * int(not arguments[0]) if change_guard else 7
             if public_variants:
-                expected += 2 if arguments[0] else 1
-                instance.bias[None] = expected - 7
+                amount = 2 if arguments[0] else 1
+                instance.bias[None] = amount
+                expected += amount
             assert instance.read() == expected
         assert package.module("peer").value() == 2
     meter.write_text(baseline)

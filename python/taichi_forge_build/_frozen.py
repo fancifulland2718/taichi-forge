@@ -278,6 +278,7 @@ class FrozenBuildCache:
         from ._kernel_edits import module_bodies
 
         self._helper_interface_edits = []
+        self._method_guard_edits = []
         self._helper_source_edit = None
         self._added_kernels = []
         try:
@@ -351,10 +352,13 @@ class FrozenBuildCache:
                     host[name] = (saved[name][0], rows[name], arguments, outline)
                 module = Path(name).with_suffix("")
                 parts = module.parent.parts if module.name == "__init__" else module.parts
-                for k, (kind, digest) in after[1].items():
-                    if before[1][k] != [kind, digest]:
+                for k, body in after[1].items():
+                    if before[1][k] != body:
+                        kind = body[0]
                         qualname = ".".join((*parts, k))
                         edits[kind].append(qualname)
+                        if before[1][k][2:] != body[2:]:
+                            self._method_guard_edits.append(qualname)
                         if (len(changed) == 1 and kind == "func" and "." not in k
                                 and syntax and before[0] == after[0]):
                             self._helper_source_edit = (name, previous_digests[name], rows[name])
@@ -506,6 +510,7 @@ class FrozenBuildCache:
                            body_only=all(proof is None or isinstance(proof, (bytes, dict))
                                          for _, _, proof, _ in host.values()),
                            interface_edits=getattr(self, "_helper_interface_edits", []),
+                           method_guard_edits=getattr(self, "_method_guard_edits", []),
                            check_unused_helper=bool(getattr(self, "_helper_source_edit", None)
                                                     and len(helpers) == 1 and not kernels and not host),
                            added_kernels=getattr(self, "_added_kernels", []),

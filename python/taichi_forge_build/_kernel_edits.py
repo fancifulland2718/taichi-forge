@@ -111,15 +111,37 @@ def _definitions(nodes):
                     yield f"{node.name}.{fn.name}", fn
 
 
-def _kernel_source_inputs(node):
+def _owner_flag(expr, owner):
+    if isinstance(expr, ast.BoolOp):
+        return all(_owner_flag(value, owner) for value in expr.values)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        return _owner_flag(expr.operand, owner)
+    return (isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name)
+            and expr.value.id == owner)
+
+
+def _kernel_source_inputs(node, static_owner, guards):
     # Keep definitions, imports and calls visible to package discovery
     # (including calls that name assets). Recompile local control flow and
     # addressing in the edited root, then compare its actual binding at link.
+    if isinstance(node, ast.If) and static_owner:
+        dsl, owner = static_owner
+        test = node.test
+        if (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and test.func.attr == "static"
+                and isinstance(test.func.value, ast.Name) and test.func.value.id == dsl
+                and len(test.args) == 1 and not test.keywords and _owner_flag(test.args[0], owner)):
+            # The bound method is rebuilt for every receiver. Its boolean
+            # predicate affects its capture, while both arms can name assets.
+            guards.append(ast.unparse(test.args[0]))
+            yield ast.dump(test.func).encode()
+            for stmt in (*node.body, *node.orelse):
+                yield from _kernel_source_inputs(stmt, static_owner, guards)
+            return
     if isinstance(node, (ast.Call, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         yield ast.dump(node).encode()
     else:
         for child in ast.iter_child_nodes(node):
-            yield from _kernel_source_inputs(child)
+            yield from _kernel_source_inputs(child, static_owner, guards)
 
 
 def _call_parameters(args):
@@ -191,6 +213,8 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
     # Leave both definitions in the enclosing source fingerprint; their
     # unambiguous neighbours can still be updated independently.
     counts = Counter(name for name, _ in _definitions(functions))
+    dsl_names = {alias.asname or alias.name for stmt in functions if isinstance(stmt, ast.Import)
+                 for alias in stmt.names if alias.name in ("taichi", "taichi_forge")}
     for name, fn in _definitions(functions):
         if counts[name] != 1 or len(fn.decorator_list) != 1:
             continue
@@ -225,6 +249,11 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
             header.body = [ast.Constant(value=repr(("local formula", formula)))]
             outside[fn] = header
             continue
+        positional = [*fn.args.posonlyargs, *fn.args.args]
+        static_owner = ((decorator.value.id, positional[0].arg)
+                        if method and positional and isinstance(decorator.value, ast.Name)
+                        and decorator.value.id in dsl_names else None)
+        guards = []
         contract = []
         for stmt in fn.body:
             for node in ast.walk(stmt):
@@ -236,10 +265,12 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
                 elif not method and isinstance(node, ast.Constant) and type(node.value) in (int, float):
                     node.value = type(node.value)(0)
             if decorator.attr == "kernel":
-                for item in _kernel_source_inputs(stmt):
+                for item in _kernel_source_inputs(stmt, static_owner, guards):
                     contract.append(ast.Constant(value=item))
             else:
                 contract.append(stmt)
+        if guards:
+            bodies[name].append(guards)
         header.body = contract
         outside[fn] = header
     if helper_outline:

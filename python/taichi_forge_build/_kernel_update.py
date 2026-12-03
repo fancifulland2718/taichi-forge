@@ -213,6 +213,7 @@ def rebuild(work, request, recovery):
             return True
         selection = {}
         structural = request.get("structural")
+        family_root = family_definitions = None
         if added_kernels and dispatch and not structural:
             raise SliceUnavailable("Additional standalone entries need an independent declaration scope")
         selected_templates = None
@@ -250,6 +251,25 @@ def rebuild(work, request, recovery):
                     return False
             modules, actions, rejected_origins = numerical_actions(old.manifest, original, deps, callees)
             all_actions = actions
+            # A bound zero-argument kernel can change its variant count when
+            # only a static predicate changes. Replace its complete receiver
+            # families using the same set-based link as an isolated root.
+            if request.get("method_guard_edits"):
+                if (not request.get("body_only", True) or len(kernels) != 1 or helpers
+                        or set(actions) & (functions.keys() | old.manifest["closure_entries"].keys())
+                        or any(old.manifest["entries"][s]["arguments"] for s in original)
+                        or any(n.rsplit(".", 1)[-1] != kernels[0].rsplit(".", 1)[-1] for n in actions)):
+                    raise SliceUnavailable("Changed static guard needs a wider receiver scope")
+                family_root = _root_update.independent_root(
+                    old.manifest["module_roots"], old.manifest["dependencies"], changed_modules)
+                if not family_root or not all(_root_update.belongs(n, family_root) for n in actions):
+                    raise SliceUnavailable("Changed static guard crosses a public root")
+                family_definitions = set(actions) | edited
+                try:
+                    ownership = _root_update.plan(old, family_root, deps, family_definitions)
+                except ValueError as error:
+                    raise SliceUnavailable(str(error)) from error
+                revisit = edited
             if (len(helpers) == 1 and not kernels and request.get("body_only", True)
                     and not old.manifest["closure_entries"].keys() & actions):
                 candidate = SealedCallers(old, before, deps, helpers[0], original, actions)
@@ -280,7 +300,7 @@ def rebuild(work, request, recovery):
                 selection["external_calls"] = bool(
                     templates or helpers or old.manifest["closure_entries"].keys() & actions
                     or any(not deps["rejection_callers"][name] for name in rejected_origins))
-                roots = old.manifest["module_roots"]
+                roots = [family_root] if family_root else old.manifest["module_roots"]
                 if log:
                     log.write("enumerating configurations for " + ", ".join(sorted(revisit)))
             elif (old.manifest["closure_entries"].keys() & actions
@@ -370,8 +390,22 @@ def rebuild(work, request, recovery):
                 return False
             stage = work / "complete"
             stage.mkdir()
-            if structural:
-                file_manifest, removed_symbols = _root_update.link(old, part, structural, report, ownership, deps, current_deps, stage)
+            if structural or family_root:
+                if family_root:
+                    # Only the method predicates changed. Refresh their source
+                    # rows from the producer's own import audit.
+                    report = dict(old.manifest["dependencies"])
+                    sources = dict(report["missing_modules"])
+                    for module in changed_modules:
+                        sources[module] = part.manifest["dependencies"]["missing_modules"][module]
+                    report["missing_modules"] = sources
+                try:
+                    file_manifest, removed_symbols = _root_update.link(
+                        old, part, structural or family_root, report, ownership, deps, current_deps, stage, family_definitions)
+                except ValueError as error:
+                    if family_root:
+                        raise SliceUnavailable(str(error)) from error
+                    raise
             elif dispatch:
                 if (current_deps["unreplayable_callables"] is None
                         or (callees - revisit).intersection(current_deps["unreplayable_callables"])):
@@ -403,18 +437,19 @@ def rebuild(work, request, recovery):
                             or (symbol != new and new in old.manifest["entries"])
                             or deps["imports"][symbol] != current_deps["imports"][new]):
                         return False
-            if not structural:
+            if not (structural or family_root):
                 file_manifest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps,
                                                   sealed=sealed.symbols if sealed else (),
                                                   additions=additions if added_kernels else ())
     if log:
         log.stage("write updated dependency records")
-    if structural:
+    if structural or family_root:
         # Family visits refer to either a successful capture digest or a
         # rejected configuration. Retire both when replacing the entire scope.
         retired = {row["digest"] for group in before["captures"].values()
                    for symbol, row in group.items() if symbol in removed_symbols}
-        removed = [pair for proof, origin in deps["missing"].items() if _root_update.belongs(origin, structural)
+        removed = [pair for proof, origin in deps["missing"].items()
+                   if (origin in family_definitions if family_root else _root_update.belongs(origin, structural))
                    for pair in deps["rejection_records"][proof]]
         retired.update(key for _, key in removed)
         before["entry_families"] = {k: v for k, v in before["entry_families"].items()
