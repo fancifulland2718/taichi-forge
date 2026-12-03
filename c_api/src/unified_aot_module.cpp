@@ -106,7 +106,7 @@ class SelectedDirectory final : public VirtualDir {
       }
     } else {
       const int version = int(index["version"]);
-      if (version < 1 || version > 3)
+      if (version < 1 || version > 5)
         throw aot::ArtifactLoadError("Unsupported unified LLVM index");
       const auto &base = version >= 2 ? index : index["base"];
       for (auto name : {"entries", "members"}) {
@@ -114,7 +114,62 @@ class SelectedDirectory final : public VirtualDir {
         for (const auto &[key, value] : base[name].fields())
           table.emplace(key, string_value(value));
       }
-      if (version == 3)
+      if (version == 4) {
+        if (!index["value_bindings"].is_obj())
+          throw aot::ArtifactLoadError("Invalid unified value function table");
+        for (const auto &[helper, rows] : index["value_bindings"].fields()) {
+          if (!rows.is_arr())
+            throw aot::ArtifactLoadError("Invalid unified value function group");
+          for (const auto &row : rows.elems()) {
+            if (!row.is_arr() || row.size() != 3)
+              throw aot::ArtifactLoadError("Invalid unified value function row");
+            const auto &from = string_value(row[size_t(0)]);
+            const auto &to = string_value(row[size_t(1)]);
+            if (!is_digest(from) || !is_digest(to) || !row[size_t(2)].is_arr())
+              throw aot::ArtifactLoadError("Invalid unified value function binding");
+            value_units_.insert(to);
+            for (const auto &item : row[size_t(2)].elems()) {
+              const auto &name = string_value(item);
+              if (!entries.count(name) || !helper_bindings_[name].emplace(from, to).second)
+                throw aot::ArtifactLoadError("Conflicting unified value function binding");
+            }
+          }
+        }
+      }
+      if (version == 5) {
+        const auto implementations = liong::json::parse(read(*archive_, "value_implementations.json"));
+        if (!implementations.is_obj())
+          throw aot::ArtifactLoadError("Invalid unified value implementations");
+        if (implementations.size() != 0) {
+          const auto routes = liong::json::parse(read(*archive_, "value_routes.json"));
+          for (const auto &[helper, variants] : implementations.fields()) {
+            if (!variants.is_obj() || !routes.is_obj() || !routes.obj.inner.count(helper))
+              throw aot::ArtifactLoadError("Unknown unified value function");
+            const auto &abis = routes[helper];
+            for (const auto &[abi, implementation] : variants.fields()) {
+              const auto &digest = string_value(implementation);
+              if (!is_digest(digest) || !abis.is_obj() || !abis.obj.inner.count(abi))
+                throw aot::ArtifactLoadError("Invalid unified value function implementation");
+              value_units_.insert(digest);
+              const auto &slots = abis[abi];
+              if (!slots.is_obj())
+                throw aot::ArtifactLoadError("Invalid unified value function slots");
+              for (const auto &[slot, symbols] : slots.fields()) {
+                if (!is_digest(slot) || !symbols.is_arr())
+                  throw aot::ArtifactLoadError("Invalid unified value function slot");
+                if (slot == digest)
+                  continue;
+                for (const auto &symbol : symbols.elems()) {
+                  const auto &name = string_value(symbol);
+                  if (!entries.count(name) || !helper_bindings_[name].emplace(slot, digest).second)
+                    throw aot::ArtifactLoadError("Conflicting unified value function binding");
+                }
+              }
+            }
+          }
+        }
+      }
+      if (version >= 3)
         index_unit_blocks(index["unit_blocks"]);
       if (version == 1)
         apply_legacy_changes(index["targets"][arch_name(arch).c_str()]);
@@ -162,6 +217,8 @@ class SelectedDirectory final : public VirtualDir {
     size_t lane;
   };
   std::vector<UnitBlock> blocks_;
+  std::set<std::string> value_units_;
+  std::map<std::string, std::map<std::string, std::string>> helper_bindings_;
   std::unordered_map<std::string, UnitLocation> packed_units_;
 
   void index_unit_blocks(const liong::json::JsonValue &groups) {
@@ -232,6 +289,8 @@ class SelectedDirectory final : public VirtualDir {
   }
   bool is_immutable() const override { return archive_->is_immutable(); }
   std::string unit(const std::string &digest) const {
+    if (value_units_.count(digest))
+      return read(*archive_, "value_functions/" + digest + ".bc");
     auto found = packed_units_.find(digest);
     if (found == packed_units_.end())
       return read(*archive_, "code_units/" + digest + ".bc");
@@ -273,6 +332,19 @@ class SelectedDirectory final : public VirtualDir {
     return bytes;
   }
   std::map<std::string, std::string> entries, signatures;
+  const std::map<std::string, std::string> &bindings(const std::string &name) const {
+    static const std::map<std::string, std::string> empty;
+    auto it = helper_bindings_.find(name);
+    return it == helper_bindings_.end() ? empty : it->second;
+  }
+  std::string identity(const std::string &name) const {
+    const auto &root = entries.at(name);
+    const auto &selected = bindings(name);
+    if (selected.empty()) return root;
+    std::string key = root;
+    for (const auto &[slot, digest] : selected) key += slot + digest;
+    return LLVM::aot_artifact_sha256(key);
+  }
   const std::vector<int> &absent_inputs(const std::string &symbol) const {
     static const std::vector<int> empty;
     auto it = absent_inputs_.find(symbol);
@@ -618,8 +690,8 @@ class UnifiedModule final : public aot::Module {
     auto &program = runtime_.get_unified_compiler();
     auto signature = directory_.signature(name);
     const auto &caps = runtime_.get().get_caps();
-    auto kernel = LLVM::read_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
-        signature, {}, caps, [this](const std::string &hash) { return directory_.unit(hash); }, storage(name), directory_.absent_inputs(name));
+    auto kernel = LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
+        signature, {}, caps, [this](const std::string &hash) { return directory_.unit(hash); }, storage(name), directory_.absent_inputs(name), nullptr, directory_.identity(name), directory_.bindings(name));
     return program.compile_kernel_execution_handle(cfg, caps, *kernel);
   }
 
@@ -686,9 +758,9 @@ class UnifiedModule final : public aot::Module {
       const auto &target_caps = runtime_.get().get_caps();
       const auto signature = directory_.signature(name);
       bool needs_binding = false;
-      auto generic = LLVM::read_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
+      auto generic = LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
           signature, {}, target_caps, [this](const std::string &digest) { return directory_.unit(digest); },
-          storage(name), directory_.absent_inputs(name), &needs_binding);
+          storage(name), directory_.absent_inputs(name), &needs_binding, directory_.identity(name), directory_.bindings(name));
       return program.unified_kernel_affine_arguments(cfg, target_caps, *generic);
     };
     if (launcher_) {
@@ -754,9 +826,9 @@ class UnifiedModule final : public aot::Module {
     const auto trees = storage(name);
     cfg.llvm_aot_relocatable_roots = !trees.empty();
     auto read_source = [&] {
-      return LLVM::read_unified_kernel(program, name, directory_.root_unit(digest),
+      return LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(digest),
           signature, facts, caps, [this](const std::string &hash) { return directory_.unit(hash); }, trees,
-          absent, unbound ? &needs_bound_device : nullptr);
+          absent, unbound ? &needs_bound_device : nullptr, directory_.identity(name), directory_.bindings(name));
     };
     // A bound call has already read and verified the generic root and its
     // reachable helpers in this module. The snapshot is immutable. Keep the
@@ -766,7 +838,7 @@ class UnifiedModule final : public aot::Module {
         directory_.is_immutable() && absent.empty() && !cfg.print_ir)
       restore_source = read_source;
     auto kernel = restore_source ? LLVM::declare_unified_kernel(
-                                      program, name, digest, signature, facts, caps, trees)
+                                      program, name, directory_.identity(name), signature, facts, caps, trees)
                                  : read_source();
     if (unbound) {
       // Shape descriptors are bound for every ndarray. Only a value actually

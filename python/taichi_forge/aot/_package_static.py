@@ -25,6 +25,20 @@ def _receiver_path(expression, receiver):
     return None
 
 
+def _suite_parents(tree):
+    # A def/class can occur only in a statement suite. Its qualification
+    # never needs parent pointers for expressions in unrelated Host code.
+    parents = {}
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+            for child in getattr(node, field, ()):
+                parents[id(child)] = node
+                pending.append(child)
+    return parents
+
+
 def _independent_dense_copy_loop(loop, receiver):
     # Lowering a guarded range can give it a separate parallel task. Each
     # iteration must own its destination even if the original range was serial.
@@ -108,9 +122,8 @@ class StaticPreparation:
             namespace = vars(imported_modules[module]) if imported_modules and module in imported_modules else {}
             numeric_finals = {name for name, value in namespace.items()
                               if type(value) in (bool, int, float) and _module_final(namespace, name)}
-            tree_nodes = tuple(ast.walk(tree))
-            tree_parents = {id(child): node for node in tree_nodes for child in ast.iter_child_nodes(node)}
-            for function in tree_nodes:
+            tree_parents = _suite_parents(tree)
+            for function in ast.walk(tree):
                 # Name-based closure analysis must not mistake a shadowing
                 # parameter, callable alias or ordinary Host method for a
                 # decorated helper. Ambiguity retains producer specialization.
@@ -155,8 +168,12 @@ class StaticPreparation:
         # their lexical parent relations still belong to different AST nodes.
         function_syntax = {}
         for identity, function, kind in functions:
-            nodes = tuple(ast.walk(function))
-            parents = {id(child): node for node in nodes for child in ast.iter_child_nodes(node)}
+            nodes = [function]
+            parents = {}
+            for node in nodes:
+                for child in ast.iter_child_nodes(node):
+                    nodes.append(child)
+                    parents[id(child)] = node
             function_syntax[id(function)] = nodes, parents
             self._syntax[identity] = function, parents, kind
             reads, stores, aliases = {}, {}, {}

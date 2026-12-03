@@ -48,11 +48,13 @@ ti.aot.export_package(
 ```python
 from taichi_forge_build import FrozenBuildCache
 
-recipe = FrozenBuildCache(".cache/recipe", inputs=[src, config], toolchain=compiler_inputs,
-                          settings=build_settings, unified_library=(src, ".cache/producer"))
+recipe = FrozenBuildCache.for_unified(".cache/producer", src, inputs=[config],
+                                      settings=build_settings)
 ti.aot.export_package(modules, destination, source_root=src,
                       artifact_format="unified-bitcode-library", build_cache=recipe)
 ```
+
+缓存目录应放在源码和工具链目录之外。Forge 自动登记当前 Python 环境、Forge 安装和导入搜索路径上的覆盖目录。构建脚本额外读取的文件放入 `inputs`，额外的编译器或插件路径放入 `toolchain`。若缓存落在受跟踪目录内，这个方法返回 `None`，仍可执行普通导出。
 
 导出器会核对本次请求的入口、目标、能力和编译选项。对独立 Kernel 或共享设备 Helper 的适用修改会一起重建受影响入口。类方法 Kernel 的算术修改也可沿用已记录的接收对象和模板绑定。资源声明或模板选择改变时可能需要完整构建。导出成功后会登记完整输出，供下一次修改使用。如果配方已固定整次调用，可以在导入引擎前先调用 `recipe.reuse(previous_output)`。未命中时，把同一配方交给导出器写入新目录。若配方使用数值函数的源码文本或注解来配置其他入口，此类修改应传入普通缓存目录。
 

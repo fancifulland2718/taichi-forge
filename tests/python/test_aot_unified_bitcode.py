@@ -5,7 +5,9 @@ import subprocess
 import sys
 import textwrap
 import zipfile
+from pathlib import Path
 
+import pytest
 import taichi_forge as ti
 from tests import test_utils
 
@@ -767,7 +769,8 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
                     y = edited(x)[i] + ti.static(self.offset)
                 return y
         """)
-    edited = original.replace("x[0] + 2", "x[0] + 19", 1)
+    edited = original.replace("return ti.Vector([x[0] + 2])",
+                              "result = 19 + x[0]\n    return ti.Vector([result])", 1)
     for label, source, cache in (("old", original, "cache"), ("recaptured", original, "cache"),
                                  ("hot", edited, "cache"), ("warm", edited, "cache"),
                                  ("fresh", edited, "fresh-cache"), ("reverted", original, "cache")):
@@ -787,6 +790,7 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
         if label in ("hot", "reverted"):
             stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
             assert stats["helper_caller_relinks"] == 3
+            assert stats["entry_projection_reuses"] >= 3
             assert stats["unified_root_emissions"] == 2  # First typed compile and the caller of both helpers.
             assert stats["entry_family_reuses"] == 1
         if label == "warm":
@@ -807,6 +811,557 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
             assert [pkg.host.Model(n).shifted([5]) for n in (1, 3)] == [25, 27]
     finally:
         ti.reset()
+
+
+def test_standard_unified_recipe_tracks_declared_external_inputs(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    source = tmp_path / "src"
+    source.mkdir()
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    plugin = tmp_path / "compiler-plugin"
+    plugin.mkdir()
+    cache = tmp_path / "producer"
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    recipe = FrozenBuildCache.for_unified(cache, source, inputs=[config], toolchain=[str(plugin)])
+    assert recipe.kernel_root == source.resolve()
+    assert recipe.producer_cache == cache.resolve()
+    assert config.resolve() in recipe.inputs
+    assert plugin.resolve() in recipe.toolchain
+    assert FrozenBuildCache.for_unified(source / "cache", source) is None
+    assert FrozenBuildCache.for_unified(plugin / "cache", source, toolchain=[plugin]) is None
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    assert FrozenBuildCache.for_unified(cache, source) is None
+
+
+def test_frozen_independent_kernel_insertions_follow_names(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    name = "kernel_insertions"
+    path = src / (name + ".py")
+    index = tmp_path / "index"
+
+    def build(label, order, *, cold=False):
+        path.write_text("import taichi_forge as ti\n" + "".join(
+            f"@ti.kernel\ndef {k}(x: ti.i32) -> ti.i32:\n    return x + {v}\n" for k, v in order))
+        sys.modules.pop(name, None)
+        cache = index if not cold else tmp_path / "reference-index"
+        frozen = FrozenBuildCache(cache / "frozen", inputs=[src], toolchain=[], settings="insert",
+                                  unified_library=(src, cache))
+        destination = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), destination, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=frozen)
+        finally:
+            sys.modules.pop(name, None)
+        with zipfile.ZipFile(destination / "code.tcm") as archive:
+            library = json.loads(archive.read("unified_llvm.json"))
+        with Runtime("cpu") as rt, load_package(rt, destination) as pkg:
+            assert [getattr(pkg.module(name), k)(10) for k, _ in order] == [10 + v for _, v in order]
+        return destination, library, json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    a, b, c = ("first", 1), ("second", 2), ("third", 3)
+    _, seed, _ = build("seed", [a, b])
+    inserted, linked, report = build("insert", [b, c, a])
+    assert report["rebuilt_kernel"] == name + ".third" and report["unified_root_emissions"] == 1
+    assert seed["entries"].items() <= linked["entries"].items()
+    reordered, _, report = build("rotate", [a, c, b])
+    assert report["unified_root_emissions"] == 0 and report["compiled_definitions"] == []
+    assert (reordered / "code.tcm").read_bytes() == (inserted / "code.tcm").read_bytes()
+    changed, _, report = build("update", [a, ("third", 4), b])
+    assert report["rebuilt_kernel"] == name + ".third"
+    reference, _, _ = build("reference", [a, ("third", 4), b], cold=True)
+    assert (changed / "code.tcm").read_bytes() == (reference / "code.tcm").read_bytes()
+    assert (changed / "host" / path.name).read_bytes() == (reference / "host" / path.name).read_bytes()
+
+
+def test_independent_kernel_ignores_unrelated_storage_accessors():
+    from types import SimpleNamespace
+    from taichi_forge_build._kernel_update import _independent
+
+    name, symbol = "mod.offset", "definition_offset"
+    view = SimpleNamespace(manifest={"entries": {symbol: {"definition": name, "definitions": [name], "captures": []}},
+                                     "entry_families": {}}, index={"members": {}})
+    deps = {"imports": {symbol: []}, "users": {}, "missing": {}}
+    accessors = {"storage_key": {"native": "{}", "digest": "unused-in-entry-link"}}
+    assert _independent(view, deps, (), accessors) == {}
+    assert _independent(view, deps, [name], accessors) == {name: symbol}
+    deps["imports"].clear()
+    with pytest.raises(ValueError, match="independently captured"):
+        _independent(view, deps, [name], accessors)
+
+
+def test_unused_helper_edit_then_first_caller(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    name = "unused_helper_example"
+    path = src / (name + ".py")
+    index = tmp_path / "index"
+
+    def build(label, factor, caller=False, *, reference=False):
+        code = f"import taichi_forge as ti\n@ti.func\ndef scale(x):\n    return x * {factor}\n"
+        code += "@ti.kernel\ndef active(x: ti.i32) -> ti.i32:\n    return x + 1\n"
+        if caller:
+            code += "@ti.kernel\ndef apply(x: ti.i32) -> ti.i32:\n    return scale(x)\n"
+        path.write_text(code)
+        cache = tmp_path / "reference-index" if reference else index
+        frozen = FrozenBuildCache(cache / "frozen", inputs=[src], toolchain=[], settings="helper",
+                                  unified_library=(src, cache))
+        destination = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), destination, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=frozen)
+        finally:
+            sys.modules.pop(name, None)
+        with Runtime("cpu") as rt, load_package(rt, destination) as pkg:
+            assert pkg.module(name).active(7) == 8
+            if caller:
+                assert pkg.module(name).apply(7) == 7 * factor
+        return destination, json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    initial, _ = build("initial", 2)
+    changed, report = build("changed", 3)
+    assert report["compiled_definitions"] == [] and report["unified_root_emissions"] == 0
+    assert (changed / "code.tcm").read_bytes() == (initial / "code.tcm").read_bytes()
+    used, report = build("used", 3, caller=True)
+    assert report["unified_root_emissions"] == 1
+    reference, _ = build("reference", 3, caller=True, reference=True)
+    assert (used / "code.tcm").read_bytes() == (reference / "code.tcm").read_bytes()
+
+
+def test_unused_helper_requires_complete_device_and_host_evidence(tmp_path):
+    from taichi_forge_build._helper_relink import unused_helper
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (tmp_path / "host").mkdir()
+    (tmp_path / "host/mathlib.py").write_text("__all__ = ['scale']")
+    (src / "mathlib.py").write_text("import taichi_forge as ti\n@ti.func\ndef scale(x):\n    return 3*x\n")
+    (src / "consumer.py").write_text("from mathlib import another")
+    modules = {"mathlib": {}, "consumer": {}}
+    imports = dict(missing_modules={m: {"path": m + ".py"} for m in modules}, wildcard_import_sites=[],
+                   import_edges=[dict(importer="consumer", module="mathlib", kind="from")])
+    manifest = dict(sources=modules, files={"host/mathlib.py": ""}, entries={}, closure_entries={}, dependencies=imports)
+    deps = dict(uncaptured_imports=[], unreplayable_callables=[], users={}, rejected={})
+    name = "mathlib.scale"
+
+    def unused(**changes):
+        return unused_helper(manifest, {**deps, **changes}, name, src, tmp_path)
+
+    assert unused()
+    assert not unused(rejected={name: ["failed configuration"]})
+    assert not unused(unreplayable_callables=[name])
+    assert not unused(uncaptured_imports=["unmapped native dependency"])
+    (src / "consumer.py").write_text("from mathlib import scale as graph_callback")
+    assert not unused()
+    (src / "consumer.py").write_text("import mathlib as lib")
+    imports["import_edges"][0]["kind"] = "import"
+    assert not unused()
+
+
+def test_frozen_host_switches_published_kernel_calls(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    kernels = src / "routing_kernels.py"
+    adapter = src / "routing_script.py"
+    functions = """import taichi_forge as ti
+@ti.kernel
+def forward(x: ti.i32) -> ti.i32:
+    return x + 1
+@ti.kernel
+def backward(x: ti.i32) -> ti.i32:
+    return x - 4
+"""
+    index = tmp_path / "cache"
+    previous_tcm = None
+    for label, target, expected in (("seed", "forward", 11), ("switch", "backward", 6), ("restore", "forward", 11)):
+        call = f"def step(x):\n    return {target}(x)\n"
+        kernels.write_text(functions + call)
+        adapter.write_text(f"from routing_kernels import {target} as active\n"
+                           f"from routing_kernels import {target}\n"
+                           "import routing_kernels as ops\n" + call +
+                           f"def qualified(x):\n    return ops.{target}(x)\n"
+                           "def via_import(x):\n    return active(x)\n")
+        roots = [importlib.import_module(n.stem) for n in (kernels, adapter)]
+        cache = FrozenBuildCache(index / "frozen", inputs=[src], toolchain=[], settings="host-routing",
+                                 unified_library=(src, index))
+        output = tmp_path / label
+        try:
+            with monkeypatch.context() as scoped:
+                if previous_tcm is not None:
+                    def no_device_worker(*args, **kwargs):
+                        raise AssertionError("Switching ordinary Host calls launched the numerical producer")
+                    scoped.setattr(subprocess, "Popen", no_device_worker)
+                ti.aot.export_package(roots, output, arch=[ti.cpu], source_root=src,
+                                      artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            for n in (kernels, adapter):
+                sys.modules.pop(n.stem, None)
+        current = (output / "code.tcm").read_bytes()
+        if previous_tcm is not None:
+            assert current == previous_tcm
+        previous_tcm = current
+        with Runtime("cpu") as rt, load_package(rt, output) as pkg:
+            assert pkg.module(kernels.stem).step(10) == pkg.module(adapter.stem).step(10) == expected
+            assert pkg.module(adapter.stem).qualified(10) == pkg.module(adapter.stem).via_import(10) == expected
+
+
+def test_host_dispatch_projection_respects_python_scope(tmp_path):
+    import ast
+
+    from taichi_forge_build._host_arguments import projected_kernel_calls
+
+    host = tmp_path / "host"
+    host.mkdir()
+    bindings = "first = _forge_package_runtime.entry('definition_first')\n"
+    bindings += "second = _forge_package_runtime.entry('definition_second')\n"
+    for fn in ("def run(first, x):\n    return first(x)\n",
+               "def run(x=first(4)):\n    return x\n",
+               "def run(x):\n    first = x.callback\n    return first(x)\n"):
+        (host / "dispatch.py").write_text(bindings + fn)
+        digest = hashlib.sha256(ast.dump(ast.parse(fn)).encode()).hexdigest()
+        edited = fn.replace("first(", "second(").encode()
+        assert projected_kernel_calls(edited, tmp_path, "dispatch.py", digest) is None
+
+
+def test_frozen_host_query_dependencies():
+    from taichi_forge_build._numerical_slice import HostDeclarationQueries
+
+    def allocate():
+        pass
+
+    sources = [("model",)]
+    edited = f"{allocate.__module__}.{allocate.__qualname__}"
+    work = []
+
+    def run(baseline, current, previous, *, helper=edited, reads_helper=False, field="force"):
+        queries = HostDeclarationQueries((baseline, current), helper, sources, previous)
+        receivers, guards = {allocate: set()}, {}
+
+        def observe(sources, imported, *, preparation_receivers, preparation_guards, resource_inventory, consulted):
+            work.append(resource_inventory or "guards")
+            if resource_inventory:
+                if reads_helper:
+                    consulted.add(allocate)
+                return {("model.Body", (field,))}, []
+            preparation_receivers[allocate].add(("body", "model.Body"))
+            preparation_guards[allocate, "model.Body"] = {"enabled"}
+            return {}, []
+
+        assert queries.discover(observe, sources, {}, receivers, guards, None) == ({}, [])
+        assert receivers == {allocate: {("body", "model.Body")}}
+        assert guards == {(allocate, "model.Body"): {"enabled"}}
+        fields, failures = queries.discover(observe, sources, {}, None, None, ("model.Body", "record"))
+        assert fields == {("model.Body", (field,))} and not failures
+        return json.loads(json.dumps(queries.record))
+
+    record = run("base", "first", None, reads_helper=True)
+    assert len(work) == 2
+    other = run("first", "second", record, helper="model.rotation")
+    assert other["queries"] == record["queries"] and len(work) == 2
+    changed = run("second", "third", other, reads_helper=True, field="torque")
+    assert len(work) == 3 and work[-1] == ("model.Body", "record")
+    run("unrelated baseline", "fourth", changed)
+    assert len(work) == 5
+    sources.append(("other",))
+    run("third", "fourth", changed)
+    assert len(work) == 7
+
+
+def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import load_package
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._kernel_edits import source_bodies
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "typed_value_edit.py"
+    initial = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.real_func
+        def amount(x: ti.i64) -> ti.i32:
+            return x + 1
+        @ti.kernel
+        def first(x: ti.i64) -> ti.i64:
+            return amount(x)
+        @ti.kernel
+        def second(x: ti.i64) -> ti.i64:
+            return 2 * amount(x)
+        """)
+    edit = initial.replace("return x + 1", "delta = x * 3\n    return 2 + delta")
+    wide = edit.replace("-> ti.i32:", "-> ti.i64:")
+    interface, old = source_bodies(initial.encode())
+    current, new = source_bodies(edit.encode())
+    assert interface == current and old["amount"] != new["amount"]
+    for changed in (wide, edit.replace("amount(x: ti.i64)", "amount(x: ti.i32)"),
+                    edit.replace("delta = x * 3", "field[0] = x\n    delta = x * 3")):
+        assert interface != source_bodies(changed.encode())[0]
+
+    for label, text, cache, expected in (("seed", initial, "cache", 6), ("body", edit, "cache", 17),
+                                         ("abi", wide, "cache", 3 * 2**32 + 17),
+                                         ("fresh", wide, "fresh-cache", 3 * 2**32 + 17)):
+        path.write_text(text, encoding="utf8")
+        index = FrozenBuildCache(tmp_path / (cache + "-receipt"), inputs=[src], toolchain=[], settings="value-helper",
+                                 unified_library=(src, tmp_path / cache))
+        try:
+            output = tmp_path / label
+            files_only = label in ("body", "fresh")
+            with monkeypatch.context() as checks:
+                if label == "body":
+                    read_bytes = Path.read_bytes
+
+                    def read_without_reopening_manifest(file):
+                        assert file != output / "package.json"
+                        return read_bytes(file)
+
+                    checks.setattr(Path, "read_bytes", read_without_reopening_manifest)
+                manifest = ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
+                                                 artifact_format="unified-bc-library", source_root=src,
+                                                 build_cache=index, files_only=files_only)
+            published = json.loads((output / "package.json").read_bytes())
+            if files_only:
+                assert "entries" not in manifest["base"] and "entries" in published["base"]
+                assert manifest["base"]["files"] == published["base"]["files"]
+                assert manifest["tcm_sha256"] == published["tcm_sha256"]
+                assert manifest["targets"] == published["targets"]
+            else:
+                assert manifest == published
+        finally:
+            sys.modules.pop(path.stem, None)
+        stats = json.loads((tmp_path / cache / "unified/latest.json").read_bytes())["produce"]
+        if label == "body":
+            assert stats["rebuilt_helpers"] == [path.stem + ".amount"]
+            assert stats["compiled_definitions"] == []
+            assert stats["sealed_caller_relinks"] == stats["helper_caller_relinks"] == 0
+        if label == "abi":
+            assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
+        ti.init(arch=ti.cpu, enable_fallback=False)
+        try:
+            with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / label) as pkg:
+                assert pkg.host.first(2**32 + 5) == expected
+                assert pkg.host.second(2**32 + 5) == 2 * expected
+        finally:
+            ti.reset()
+    for name in ("code.tcm", "package.json"):
+        assert (tmp_path / "abi" / name).read_bytes() == (tmp_path / "fresh" / name).read_bytes()
+
+
+@pytest.mark.parametrize("frozen", [False, True], ids=["producer", "scheduler"])
+def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monkeypatch, frozen):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._kernel_edits import source_bodies
+    from taichi_forge_runtime.aot import load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "inferred_result.py"
+    source = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.func
+        def scale(x: ti.types.vector(1, ti.i32)):
+            return ti.Vector([x[0] * 2])
+        @ti.kernel
+        def first(x: ti.types.vector(1, ti.i32)) -> ti.f32:
+            result = 0.0
+            for i in range(1):
+                result = scale(x)[i]
+            return result
+        @ti.kernel
+        def second(x: ti.types.vector(1, ti.i32)) -> ti.f32:
+            result = 0.0
+            for i in range(1):
+                result = 3 * scale(x)[i]
+            return result
+        """)
+    if not frozen:
+        source = source.replace("def scale(x: ti.types.vector(1, ti.i32)):", "def scale(x):")
+    edited = source.replace("x[0] * 2", "x[0] * 0.5")
+    assert source_bodies(source.encode())[0] == source_bodies(edited.encode())[0]
+    for label, text in (("seed", source), ("same-type", source.replace("x[0] * 2", "x[0] * 11")), ("hot", edited)):
+        path.write_text(text, encoding="utf8")
+        cache = tmp_path / "cache"
+        if frozen:
+            cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="inferred",
+                                     unified_library=(src, cache))
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), tmp_path / label, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        if label == "same-type":
+            stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+            if frozen:
+                assert stats["sealed_caller_relinks"] == stats["helper_caller_relinks"] == 0
+                assert stats["compiled_definitions"] == []
+            else:
+                assert stats["helper_caller_relinks"] == 1
+    stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+    if frozen:
+        assert stats["rebuilt_helpers"] == [path.stem + ".scale"] and "sealed_caller_relinks" not in stats
+    assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
+    ti.init(arch=ti.cpu, enable_fallback=False)
+    try:
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / "hot") as pkg:
+            assert (pkg.host.first([5]), pkg.host.second([5])) == (2.5, 7.5)
+    finally:
+        ti.reset()
+
+
+def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "separate_values.py"
+    initial = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.real_func
+        def left(x: ti.i64) -> ti.i32:
+            return x + 1
+        @ti.real_func
+        def right(x: ti.i64) -> ti.i32:
+            return x + 1
+        @ti.kernel
+        def a(x: ti.i64) -> ti.i64:
+            return left(x)
+        @ti.kernel
+        def b(x: ti.i64) -> ti.i64:
+            return right(x)
+        """)
+    second = initial.replace("return x + 1", "return x + 4", 1).replace(
+        "left(x: ti.i64) -> ti.i32", "left(x: (ti.i64)) -> (ti.i32)")
+    second = second.replace("return x + 4", "return (\n        x + 4\n    )") + "\n# Module note.\n"
+    comment = second.replace("return (", "# Same expression.\n    return (", 1) + "# Another note.\n"
+    changed_kernel = comment.replace("return right(x)", "return right(x) + 2")
+    third = changed_kernel.replace("x + 4", "x + 7").replace("def right(x: ti.i64) -> ti.i32", "def right(x: ti.i64) -> ti.i64")
+    value = 2**32 + 3
+    for label, text, expected in (("seed", initial, (4, 4)), ("body", second, (7, 4)),
+                                  ("comment", comment, (7, 4)), ("kernel", changed_kernel, (7, 6)), ("mixed", third, (10, value + 3)),
+                                  ("again", third.replace("x + 7", "x - 1"), (2, value + 3))):
+        path.write_text(text, encoding="utf8")
+        sys.modules.pop(path.stem, None)
+        cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="value-edits",
+                                 unified_library=(src, tmp_path / "cache"))
+        output = tmp_path / label
+        try:
+            with monkeypatch.context() as scoped:
+                if label == "comment":
+                    def unexpected_worker(*args, **kwargs):
+                        raise AssertionError("A comment-only edit started a producer process")
+                    scoped.setattr("subprocess.Popen", unexpected_worker)
+                ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
+                                      artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+        if label in ("body", "again"):
+            assert stats["compiled_definitions"] == []
+        if label == "mixed":
+            assert stats["standalone_value_functions"] == ["separate_values.left"]
+            assert stats["rebuilt_kernels"] == ["separate_values.b"]
+        with zipfile.ZipFile(output / "code.tcm") as archive:
+            roots = json.loads(archive.read("unified_llvm.json"))["entries"]
+            fixed = {name: archive.read(name) for name in archive.namelist()
+                     if name != "value_implementations.json" and not name.startswith("value_functions/")}
+            selected = json.loads(archive.read("value_implementations.json"))
+        if label == "seed":
+            original_roots = roots
+            original_fixed = fixed
+        if label == "body":
+            assert roots == original_roots
+            assert fixed == original_fixed
+            assert stats["value_function_emissions"] == 1
+            published = json.loads((output / "package.json").read_bytes())["base"]
+            assert published["sources"][path.stem] == hashlib.sha256(text.encode("utf8")).hexdigest()
+            assert list(selected) == ["separate_values.left"]
+            assert len(selected["separate_values.left"]) == 1
+        if label == "comment":
+            assert (output / "code.tcm").read_bytes() == (tmp_path / "body/code.tcm").read_bytes()
+            assert stats["standalone_value_functions"] == []
+            assert stats["value_function_emissions"] == 0
+        ti.init(arch=ti.cpu, enable_fallback=False, offline_cache=True, offline_cache_file_path=str(tmp_path / "device-cache"))
+        try:
+            with ti.aot.borrow_runtime() as rt, load_package(rt, output) as pkg:
+                assert (pkg.host.a(value), pkg.host.b(value)) == expected
+        finally:
+            ti.reset()
+
+
+def test_unified_serial_and_parallel_calls_share_an_editable_value_function(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "shared_transform.py"
+    source = textwrap.dedent("""\
+        import taichi_forge as ti
+
+        @ti.func
+        def transform(q):
+            x = q[0] + q[1]
+            return ti.Vector([x, q[1]])
+
+        @ti.kernel
+        def serial(q: ti.types.vector(2, ti.f32)) -> ti.f32:
+            return transform(q)[0]
+
+        @ti.kernel
+        def both(q: ti.types.vector(2, ti.f32), n: ti.i32) -> ti.f32:
+            value = transform(q)[0]
+            for i in range(n):
+                value += transform(q)[0]
+            return value
+        """)
+    for label, text, value in (("base", source, 7), ("edit", source.replace("q[0] + q[1]", "q[0] * q[1]"), 12)):
+        path.write_text(text, encoding="utf8")
+        cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="serial-formula",
+                                 unified_library=(src, tmp_path / "cache"))
+        output = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        with zipfile.ZipFile(output / "code.tcm") as archive:
+            raw = archive.read("value_routes.json")
+            if label == "base":
+                original = raw
+                abis = json.loads(raw)["shared_transform.transform"]
+                (units,) = abis.values()
+                (symbols,) = units.values()
+                assert len(symbols) == 2
+            else:
+                assert raw == original
+                stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+                assert stats["rebuilt_helpers"] == ["shared_transform.transform"]
+                assert stats["helper_caller_relinks"] == stats["unified_root_emissions"] == 0
+        ti.init(arch=ti.cpu, enable_fallback=False)
+        try:
+            with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as package:
+                q = [3.0, 4.0]
+                assert package.host.serial(q) == value
+                assert package.host.both(q, 2) == 3 * value
+        finally:
+            ti.reset()
 
 
 def test_unified_incremental_capture_preserves_helper_closures(tmp_path, monkeypatch):

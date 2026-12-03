@@ -1,8 +1,10 @@
 """Map shared helper callers and their public dispatch in a partial unified export."""
+import ast
 from collections import defaultdict
 import hashlib
 import json
 
+from ._numerical_slice import SliceUnavailable
 from ._unified_relink import source_module
 
 
@@ -12,20 +14,79 @@ def affected_entries(manifest, deps, kernels, helpers):
     for helper in helpers:
         callers = manifest["entries"].keys() & deps["users"].get(helper, ())
         if not callers:
-            raise ValueError("No positive capture for " + helper)
+            raise SliceUnavailable("No positive capture for " + helper)
         symbols.update(callers)
     for name in kernels:
         rows = deps["origins"].get(name)
         if not rows or deps["users"].get(name):
-            raise ValueError("Missing or dependent kernel captures for " + name)
+            raise SliceUnavailable("Missing or dependent kernel captures for " + name)
         symbols.update(rows)
     if kernels:
         # An inherited public name can refer to an edited implementation.
         short_names = {name.rpartition(".")[2] for name in kernels}
         for symbol in manifest["entries"].keys() - deps["captures"].keys():
             if any(n.rpartition(".")[2] in short_names for n in manifest["entries"][symbol]["definitions"]):
-                raise ValueError("Unobserved kernel implementation: " + symbol)
+                raise SliceUnavailable("Unobserved kernel implementation: " + symbol)
     return {s: manifest["entries"][s]["definition"] for s in sorted(symbols)}
+
+
+def unused_helper(manifest, deps, name, source, baseline):
+    """An unchanged public surface can reuse its code when this device body has no consumers."""
+    module, _, leaf = name.rpartition(".")
+    if (module not in manifest["sources"] or module in manifest.get("jit_dependency_modules", ())
+            or name in manifest.get("function_entries", {}) or name in manifest["closure_entries"]
+            or deps["uncaptured_imports"] != [] or deps["unreplayable_callables"] is None
+            or name in deps["unreplayable_callables"] or name in deps["users"] or name in deps["rejected"]):
+        return False
+    for entry in manifest["entries"].values():
+        if name in entry["definitions"] or "dependencies" not in entry:
+            return False
+        if any(".".join(ref[:2]) == name for refs in entry["dependencies"].values() for _, ref in refs):
+            return False
+    # Capture covers device calls, including indirect ones. Also check the
+    # Python inputs: declaration/graph discovery can inspect an uncalled body.
+    # A mention is sufficient to retain the existing, wider rebuild.
+    imports = manifest["dependencies"]
+    paths = imports["missing_modules"]
+    if (not manifest["sources"].keys() <= paths.keys() or imports["wildcard_import_sites"]
+            or any(edge["importer"] and edge["module"] == module and edge["kind"] != "from"
+                   for edge in imports["import_edges"])):
+        return False
+    needle = leaf.encode()
+    path = paths[module]["path"]
+    if path.endswith("/__init__.py") or "host/" + path not in manifest["files"]:
+        return False
+    projected = ast.parse((baseline / "host" / path).read_bytes())
+    if any((isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == leaf)
+           or (isinstance(n, ast.Name) and n.id == leaf) for n in ast.walk(projected)):
+        return False
+    for mod in manifest["sources"]:
+        data = (source / paths[mod]["path"]).read_bytes()
+        if mod != module:
+            if needle in data:
+                return False
+            continue
+        tree = ast.parse(data)
+        aliases = {a.asname or a.name for stmt in tree.body if isinstance(stmt, ast.Import)
+                   for a in stmt.names if a.name in ("taichi", "taichi_forge")}
+        target = next((stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == leaf), None)
+        if target is None or len(target.decorator_list) != 1:
+            return False
+        decorator = target.decorator_list[0]
+        if not (isinstance(decorator, ast.Attribute) and decorator.attr == "func"
+                and isinstance(decorator.value, ast.Name) and decorator.value.id in aliases):
+            return False
+        for stmt in tree.body:
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == "__all__"
+                    and isinstance(stmt.value, (ast.List, ast.Tuple))
+                    and all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in stmt.value.elts)):
+                continue
+            if any((isinstance(n, ast.Name) and n.id == leaf) or (isinstance(n, ast.Attribute) and n.attr == leaf)
+                   or (isinstance(n, ast.Constant) and isinstance(n.value, str) and leaf in n.value)
+                   for n in ast.walk(stmt)):
+                return False
+    return True
 
 
 def numerical_actions(manifest, definitions, deps, changed):
@@ -142,21 +203,62 @@ def _entry_dependencies(entry, helpers):
     return dependencies
 
 
+def _public_variants(view, definitions, deps, kernels):
+    paths = _selection_paths(view.manifest, set(definitions))
+    variants = {}
+    for symbol, name in definitions.items():
+        # A field edit can change capture identity. Only a uniquely observed
+        # implementation with an explicit public dispatch route can identify
+        # its replacement independently of the resources it reads.
+        choices = paths.get(symbol)
+        if name not in kernels or not choices or len(deps["captures"][symbol]) != 1:
+            return {}
+        key = name, tuple(sorted(choices))
+        if key in variants:
+            return {}
+        variants[key] = symbol
+    return variants
+
+
+def _same_field_slots(before, after, schema):
+    return len(before) == len(after) and all(
+        a == b or (a["kind"] == b["kind"] == "dense_field" and dict(a, name=b["name"]) == b
+                   and schema.get(a["name"], {}).get("kind") == "dense_field"
+                   and schema[a["name"]] == schema.get(b["name"]))
+        for a, b in zip(before, after))
+
+
 def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers):
     for name in kernels.union(helpers):
         if deps["rejected"].get(name, []) != current_deps["rejected"].get(name, []):
-            raise ValueError("Changed rejected configurations for " + name)
+            raise SliceUnavailable("Changed rejected configurations for " + name)
     updated = affected_entries(part.manifest, current_deps, kernels, helpers)
     before = _captured_entries(old, definitions, deps)
     after = _captured_entries(part, updated, current_deps)
-    if before.keys() != after.keys():
-        raise ValueError("Changed entry selections in the partial export")
+    field_edit = before.keys() != after.keys()
+    if field_edit:
+        before = _public_variants(old, definitions, deps, kernels) if not helpers else {}
+        after = _public_variants(part, updated, current_deps, kernels) if before else {}
+        if not before or before.keys() != after.keys():
+            raise SliceUnavailable("Changed entry selections in the partial export")
+        for table in ("owners", "field_groups", "native_storage_groups", "device_resources",
+                      "preparation_owners", "construction_owners"):
+            prior = old.manifest.get(table, {})
+            if any(prior.get(k) != v for k, v in part.manifest.get(table, {}).items()):
+                raise SliceUnavailable("Changed resource declarations in " + table)
     mapping = {s: after[k] for k, s in before.items()}
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
         replaced = {"symbol", "dependencies"}
+        if field_edit:
+            if left["captures"] == right["captures"] and deps["captures"][s] != current_deps["captures"][new]:
+                raise SliceUnavailable("Changed capture inputs for " + left["definition"])
+            owner = left["definition"].rpartition(".")[0]
+            schema = part.manifest.get("owners", {}).get(owner, {})
+            if _same_field_slots(left["captures"], right["captures"], schema):
+                replaced.add("captures")
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
                 or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)
                 or new != s and new in old.manifest["entries"]):
-            raise ValueError("Changed entry binding: " + left["definition"])
+            raise SliceUnavailable("Changed entry binding: " + left["definition"])
     return mapping, _match_dispatch(old.manifest, part.manifest, mapping)

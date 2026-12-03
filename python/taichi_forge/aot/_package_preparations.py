@@ -340,7 +340,8 @@ def resolve(sources, imported, owner_schema, fail, host_contexts, candidates, pr
             if not ordinary_owner_lookup(cls):
                 fail(module, original, "Preparation requires ordinary owner lookup")
             schema = owner_schema(
-                module, owner, kind, {**namespace, identity: cls}, functions=[normalized], earlier=schemas[name]
+                module, owner, kind, {**namespace, identity: cls}, functions=[normalized],
+                earlier=schemas[name], extend_earlier=True
             )
             group_origins = {}
             for item in schema.values():

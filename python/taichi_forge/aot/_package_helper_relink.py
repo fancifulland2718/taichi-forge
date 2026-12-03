@@ -1,6 +1,5 @@
 """Producer-only relocation of captured callers of typed, value-only helpers."""
 
-import ast
 import hashlib
 import json
 import zipfile
@@ -12,38 +11,14 @@ from ._package_capture_cache import _annotation, _callable, _syntax
 
 
 def _local_formula(function):
-    """The outlined constructor is known. Its arithmetic may only read value arguments and locals."""
-    source = function._definition
-    tree, _ = source.acquire(cache=True)
-    body = tree.body[0].body
-    names = {arg.name for arg in function.arguments}
+    from taichi_forge_build._kernel_edits import value_formula_interface
 
-    def expression(node):
-        if isinstance(node, ast.Name):
-            return node.id in names
-        if isinstance(node, ast.Constant):
-            return type(node.value) in (int, float)
-        if isinstance(node, (ast.Tuple, ast.List)):
-            return all(map(expression, node.elts))
-        if isinstance(node, ast.Subscript):
-            return expression(node.value) and isinstance(node.slice, ast.Constant) and type(node.slice.value) is int
-        if isinstance(node, ast.UnaryOp):
-            return isinstance(node.op, (ast.UAdd, ast.USub)) and expression(node.operand)
-        return (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult))
-                and expression(node.left) and expression(node.right))
-
-    for stmt in body[:-1]:
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-            continue
-        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not expression(stmt.value):
-            return False
-        target = stmt.targets[0]
-        targets = target.elts if isinstance(target, (ast.List, ast.Tuple)) else [target]
-        if not all(isinstance(t, ast.Name) for t in targets):
-            return False
-        names.update(t.id for t in targets)
-    result = body[-1].value
-    return isinstance(result, ast.Call) and len(result.args) == 1 and not result.keywords and expression(result.args[0])
+    tree, _ = function._definition.acquire(cache=True)
+    inferred = getattr(function, "_infer_tensor_return", False)
+    interface = value_formula_interface(tree.body[0], known_tensor_constructor=inferred)
+    # Only inferred tensor returns have resolved their constructor to Forge's
+    # Vector/Matrix. Explicit value returns can reuse straight arithmetic.
+    return interface is not None and (inferred or interface == "value")
 
 
 def _map(pairs):

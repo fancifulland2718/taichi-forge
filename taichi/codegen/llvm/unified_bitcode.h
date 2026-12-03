@@ -11,6 +11,7 @@
 namespace taichi::lang {
 class Kernel;
 class Callable;
+class Function;
 struct GraphKernelMetadata;
 namespace LLVM {
 
@@ -29,6 +30,9 @@ struct UnifiedFunctionOrder {
 
 std::string unified_root_identity(Kernel &kernel, bool simplify,
                                   UnifiedFunctionOrder *order = nullptr);
+
+// Emit a standalone, typed value function with the same encoding as its outlined call.
+TI_DLL_EXPORT std::string emit_unified_value_function(Function &function, bool simplify);
 
 // Lower a private copy before native task scheduling and resource layout.
 // The returned bitcode contains numerical instructions and symbolic ports.

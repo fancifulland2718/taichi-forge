@@ -408,6 +408,8 @@ def resolve_owners(sources, imported, owner_schema, fail):
                         )
             pending.append((schemas, name, node, schema, entries, effective))
 
+    del constructor_schema  # Release the recursive walk's MRO and syntax references.
+
     def group_shared_hooks(schema, module, node):
         origins = {}
         for item in schema.values():

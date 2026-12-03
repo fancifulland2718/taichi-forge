@@ -164,6 +164,12 @@ def _worker(request):
         selection = NumericalSlice(**selection)
     with _preflight_gc():
         inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
+        if selection is not None and selection.receiver_families:
+            family_roots = selection.family_roots(inputs[4])
+            if family_roots is not None:
+                del inputs
+                roots = family_roots
+                inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         files, _, discovery, _, modules, _, packages, syntax = inputs
         assets = shader_assets(files, modules, syntax)
         cache = previous = None
@@ -183,9 +189,15 @@ def _worker(request):
             else:
                 mode = "cold"
             log.stage(f"{mode}: resolve declarations")
+        host_queries = None
+        if selection is not None and selection.host_query_builds and cache is not None:
+            from taichi_forge_build._numerical_slice import HostDeclarationQueries
+
+            host_queries = HostDeclarationQueries(selection.host_query_builds, selection.edited_helper, files,
+                                                  (previous or {}).get("host_queries"))
         declarations = _preflight_package(
             roots, inputs=inputs, build_cache=cache, portable=True, preflight_cache=cache_dir,
-            template_calls=selection.template_calls if selection else None)
+            template_calls=selection.template_calls if selection else None, host_queries=host_queries)
         del inputs, files, modules
     # Import and declaration code may call a kernel and bake its result into a
     # different root. Device call edges cannot describe that Host dependency.
@@ -197,8 +209,10 @@ def _worker(request):
         if cache is not None and cache.object_context is not None:
             from ._package_helper_relink import HelperRelinker
             cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files)
+        # The incremental linker consumes this slice and publishes a complete
+        # library. Its temporary archive never becomes a whole-library baseline.
         projection = _Projection(directory, Path(request["staging"]),
-                                 cache_links=cache is not None and cache.object_context is not None,
+                                 cache_links=selection is None and cache is not None and cache.object_context is not None,
                                  previous=previous)
         manifest, documents = _export_package(directory, declarations, source_root, (), "unified-bc-library", compilation,
                                               cache, assets, projection=projection, numerical_slice=selection, log=log)
@@ -236,6 +250,19 @@ def _worker(request):
     # Link the encoded documents directly after retiring the compiler. Passing
     # them through individual scratch files would require a second lookup and
     # read per entry even for a two-root incremental rebuild.
+    value_routes = {}
+    exclusions = set()
+    if cache is not None and cache.object_context is not None:
+        from taichi_forge_build._value_functions import value_function_index, value_types
+        value_routes = value_function_index(declarations, manifest, exclusions)
+    if projection.reused:
+        destination = projection.staging / "code.tcm"
+        with zipfile.ZipFile(destination) as archive:
+            stored = json.loads(archive.read("value_routes.json")) if "value_routes.json" in archive.namelist() else {}
+            selected = (json.loads(archive.read("value_implementations.json")) if stored else {})
+        if stored != value_routes or selected:
+            destination.replace(directory.parent / "baseline.tcm")
+            projection.reused = False
     if not projection.reused:
         if log:
             log.stage("link and write code.tcm")
@@ -249,17 +276,23 @@ def _worker(request):
             if not roots or len(roots) != len(rows):
                 raise ValueError("Invalid unified LLVM entry table")
             _write_library(archive, baseline, roots, _module_members(module, manifest, documents),
-                           directory.parent / "bodies", manifest)
+                           directory.parent / "bodies", manifest, value_routes=value_routes)
     elif log:
         log.write("reused complete code.tcm")
     if log:
         log.stage("write manifest and producer statistics")
     if cache is not None and cache.object_context is not None:
         from taichi_forge_runtime.aot._entry_blocks import RUNTIME_REQUIREMENT
-        (directory.parent / "portable-statistics.json").write_bytes(_bytes(dict(
+        statistics = dict(
             version=3, context=cache.object_context, native_context=cache.native_context,
             produce=counts, link_inputs=projection.link_inputs, preflight_without_kernels=preflight_without_kernels,
-            entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))))
+            entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))
+        statistics["value_types"] = value_types(value_routes)
+        if selection is not None:
+            statistics["value_exclusions"] = sorted(exclusions)
+        if host_queries is not None:
+            statistics["host_queries"] = host_queries.record
+        (directory.parent / "portable-statistics.json").write_bytes(_bytes(statistics))
     (directory / "view.json").write_bytes(_bytes(manifest))
     if log:
         log.finish()
@@ -267,9 +300,13 @@ def _worker(request):
 
 def _run_worker(request_path):
     from ._package import PackageExportError
+    from taichi_forge_build._numerical_slice import SliceUnavailable
 
     try:
         _worker(json.loads(request_path.read_bytes()))
+    except SliceUnavailable as error:
+        (request_path.parent / "slice-unavailable.txt").write_text(str(error), encoding="utf8")
+        raise SystemExit(3) from None
     except PackageExportError as error:
         (request_path.parent / "export-error.txt").write_text(str(error), encoding="utf8")
         raise SystemExit(1) from None
@@ -371,7 +408,7 @@ class _CompressedMembers:
         return True
 
 
-def _write_library(archive, baseline, roots, records, directory, manifest):
+def _write_library(archive, baseline, roots, records, directory, manifest, *, value_bindings=(), value_routes=None, implementations=None):
     """Link logical records and numerical units in the same order for full and partial builds."""
     members = {}
     written = set()
@@ -390,7 +427,21 @@ def _write_library(archive, baseline, roots, records, directory, manifest):
     index = dict(version=3 if blocks else 2, entries=roots, members=members)
     if blocks:
         index["unit_blocks"] = blocks
+    if value_bindings:
+        index.update(version=4, unit_blocks=blocks, value_bindings=value_bindings)
+        for digest in sorted({row[1] for group in value_bindings.values() for row in group}):
+            member = f"value_functions/{digest}.bc"
+            if not baseline.copy_to(archive, member):
+                raise ValueError("Missing bound value function " + digest)
+    if value_routes:
+        if value_bindings:
+            raise ValueError("Cannot mix legacy and fixed unified helper bindings")
+        index.update(version=5, unit_blocks=blocks)
+        _write_member(archive, "value_routes.json", _bytes(value_routes, sort_keys=True))
     _write_member(archive, "unified_llvm.json", _bytes(index))
+    if value_routes:
+        from taichi_forge_build._value_functions import write_implementations
+        write_implementations(archive, baseline, implementations or {}, {})
 
 
 def _write_units(archive, directory, baseline, roots, manifest):
@@ -583,9 +634,11 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
                       RuntimeWarning, stacklevel=2)
 
 
-def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None):
+def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None,
+                   files_only=False):
     from taichi_forge._lib import core
     from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._frozen import manifest_for_files
     from taichi_forge_build._build_log import build_log
     from taichi_forge_runtime.aot._package_manifest import encode_manifest
     from ._package import PackageExportError, _publish_package
@@ -615,7 +668,8 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             raise ValueError("The frozen numerical source root must match the export source root")
         # One recipe can request different roots, targets or compiler settings.
         build_cache = frozen.producer_cache
-        restored = frozen.restore_unified_export(output, root_files, targets, capability_sets, options)
+        restored = frozen.restore_unified_export(output, root_files, targets, capability_sets, options,
+                                                 files_only=files_only)
         if restored is not None:
             if log:
                 log.finish()
@@ -647,6 +701,11 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 log.stage("run producer worker")
             result = subprocess.run([sys.executable, "-c", worker, str(request_path)], env=env)
             if result.returncode:
+                if numerical_slice is not None and result.returncode == 3:
+                    from taichi_forge_build._numerical_slice import SliceUnavailable
+                    reason = workspace / "slice-unavailable.txt"
+                    if reason.is_file():
+                        raise SliceUnavailable(reason.read_text(encoding="utf8"))
                 error_path = workspace / "export-error.txt"
                 if error_path.is_file():
                     raise PackageExportError(error_path.read_text(encoding="utf8"))
@@ -670,4 +729,4 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 shutil.rmtree(staging)
     if log:
         log.finish()
-    return document
+    return manifest_for_files(document) if files_only else document

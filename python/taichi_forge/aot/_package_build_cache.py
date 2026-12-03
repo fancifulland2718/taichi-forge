@@ -79,6 +79,16 @@ def _capture_declaration(item):
     if "group_builder" in result:
         result["group_builder"] = {k: v for k, v in result["group_builder"].items()
                                    if k not in ("allocation", "finalization")}
+    if "placement" in result:
+        # The Host builder locates this dense node by source position. Its
+        # resolved binding and layout are already part of numerical capture.
+        result["placement"] = {k: v for k, v in result["placement"].items() if k != "declaration"}
+    if "storage_nodes" in result:
+        # Host projection locates each assignment by line and column. Device
+        # capture depends on the ordered named nodes and their layout.
+        result["storage_nodes"] = [
+            {k: v for k, v in node.items() if k != "declaration"} for node in result["storage_nodes"]
+        ]
     if "_device_declarations" in result:
         result["_device_declarations"] = {
             target: _capture_declaration(view) if view is not None else None
@@ -582,11 +592,11 @@ class PackageBuildCache:
         self.captures.setdefault(scope.key, {})[symbol] = record
         code._package_capture_digest = record["digest"]
 
-    def projection_key(self, scope, code, resources, environment, definition, arguments, constraints, dimensions):
+    def projection_keys(self, scope, code, resources, environment, definition, arguments, constraints, dimensions):
         """Tie an entry's Host binding to its proven native capture and current producer declarations."""
         digest = getattr(code, "_package_capture_digest", None)
         if scope is None or not digest or code.fixed_dependencies or getattr(code, "_package_rebound_dense_slots", False):
-            return None
+            return None, None
         if getattr(resources, "projection_environment", None) is not environment:
             from ._component import Dimension
 
@@ -603,7 +613,7 @@ class PackageBuildCache:
             except (KeyError, TypeError, ValueError):
                 resources.projection_digest = None
         if resources.projection_digest is None:
-            return None
+            return None, None
         # The scope already covers non-field declarations. Of the ordinary dense
         # fields, indirect admission can observe ports (above), constraint
         # predicates and captured members. Fixed SNode groups are excluded at
@@ -614,24 +624,35 @@ class PackageBuildCache:
                  | {spec["when"] for spec in constraints.values()})
         try:
             fields = scope.field_digest(names & scope.fields.keys())
-            return _declaration_digest((digest, resources.projection_digest, fields, definition,
-                                        arguments, constraints, dimensions))
+            context = resources.projection_digest, fields, definition, arguments, constraints, dimensions
+            prior = getattr(code, "_package_relinked_capture_digest", None)
+            return (_declaration_digest((digest, *context)), _declaration_digest((prior, *context)) if prior else None)
         except (KeyError, TypeError, ValueError):
-            return None
+            return None, None
 
-    def previous_projection(self, key):
+    def previous_projection(self, key, *, relocated_from=None, symbol=None, functions=None):
         previous = self.previous.get("entry_projections")
-        if not isinstance(previous, dict) or key not in previous:
+        if not isinstance(previous, dict):
             return None
-        record = previous[key]
+        source = key if key in previous else relocated_from
+        record = previous.get(source)
+        if record is None:
+            return None
         try:
             compressed = base64.b64decode(record["payload"], validate=True)
-            if record["digest"] != _capture_digest(key, "projection", compressed):
+            if record["digest"] != _capture_digest(source, "projection", compressed):
                 return None
             entry, selection, version = json.loads(zlib.decompress(compressed))
         except (KeyError, TypeError, ValueError, zlib.error):
             return None
-        self.entry_projections[key] = record
+        if source == key:
+            self.entry_projections[key] = record
+        else:
+            # The typed call was relocated with its ABI and capture bindings
+            # intact. Only the implementation references in the projection moved.
+            entry["symbol"] = symbol
+            entry["dependencies"]["functions"] = functions
+            self.remember_projection(key, entry, selection, version)
         self.entry_projection_hits += 1
         return entry, selection, version
 
@@ -681,7 +702,7 @@ class PackageBuildCache:
                                             portable=self.build_settings["artifact_format"] == "unified-bc-library")
             facts["field_inputs"] = scope.field_inputs(context)
             if self.relinker is not None:
-                leaves = self.relinker.observe(context, context.outlined_tensors, context.inline_functions)
+                leaves = self.relinker.observe(context, context.outlined_values, context.inline_functions)
                 if leaves:
                     facts["typed_leaves"] = leaves
             facts = _map_layout_facts(facts, self._store_layout)
@@ -885,6 +906,8 @@ class PackageBuildCache:
                         if not self.relinker.relocate(obj, changes[1], self.previous, old_symbol, symbol):
                             continue
                         native = json.dumps(obj, separators=(",", ":"))
+                        if not allocation_updates:
+                            code._package_relinked_capture_digest = record["digest"]
                     record = self._capture_record(scope.key, symbol, native, entry, facts)
             except (KeyError, IndexError, AttributeError, EOFError, OSError, ValueError, TypeError,
                     zipfile.BadZipFile, zlib.error, TaichiCompilationError):

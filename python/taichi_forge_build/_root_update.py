@@ -3,7 +3,6 @@ import json
 import re
 import shutil
 
-from ._digests import file_digest
 
 
 def belongs(name, root):
@@ -83,9 +82,9 @@ def _check_shared_tables(manifest, root):
             raise ValueError("Public root uses package-wide " + table)
 
 
-def plan(old, root, deps):
+def plan(old, root, deps, definitions=None):
     def owns(name):
-        return belongs(name, root)
+        return name in definitions if definitions is not None else belongs(name, root)
 
     removed, targets = _symbols(old.manifest, owns)
     if not removed.issubset(deps["imports"]):
@@ -134,14 +133,32 @@ def _replace(old, new, removed, added):
     return result
 
 
-def link(old, part, root, report, ownership, deps, current_deps, out):
-    from taichi_forge_runtime.aot._package_manifest import encode_manifest
-    from ._unified_relink import _write_entries, encoded
+def _replace_method_entries(before, after, removed, added):
+    # Subclasses can share code, but the producer inserts each unique entry
+    # at the first concrete method that emitted it. Other methods may lie
+    # between that subclass and its base in the package.
+    def groups(table, selected):
+        result = {}
+        for key in selected:
+            result.setdefault(table[key]["definition"], set()).add(key)
+        return result
+
+    old_groups, new_groups = groups(before, removed), groups(after, added)
+    if new_groups.keys() - old_groups.keys():
+        raise ValueError("New concrete receiver needs public-root ordering")
+    result = before
+    for definition, keys in old_groups.items():
+        result = _replace(result, after, keys, new_groups.get(definition, set()))
+    return result
+
+
+def link(old, part, root, report, ownership, deps, current_deps, out, definitions=None):
+    from ._unified_relink import _write_entries, write_linked_manifest
 
     prior, new = old.manifest, part.manifest
 
     def owns(name):
-        return belongs(name, root)
+        return name in definitions if definitions is not None else belongs(name, root)
 
     removed, old_targets = ownership
     added, new_targets = _symbols(new, owns)
@@ -150,14 +167,41 @@ def link(old, part, root, report, ownership, deps, current_deps, out):
     m = dict(dependencies=report, version=max(prior["version"], new["version"]))
     for table in ("entries", "entry_families", "entry_bindings"):
         if table in prior or table in new:
-            m[table] = _replace(prior.get(table, {}), new.get(table, {}), old_targets, new_targets)
+            before, after = prior.get(table, {}), new.get(table, {})
+            if definitions is None:
+                m[table] = _replace(before, after, old_targets, new_targets)
+            elif table == "entries":
+                m[table] = _replace_method_entries(before, after, removed, added)
+            else:
+                # Keep each receiver's registration at its original position.
+                # The replacement table has the producer's declaration order.
+                selected = before.keys() & old_targets
+                if len(selected) != len(after) or (before.keys() - selected) & after.keys():
+                    raise ValueError("Dispatch registration changed outside existing slots")
+                records = iter(after.items())
+                m[table] = dict(next(records) if k in selected else (k, v) for k, v in before.items())
     for table in ("sources", "owners", "field_groups", "function_entries", "closure_entries", "input_families",
                   "target_selections", "preparation_owners", "construction_owners"):
         if table in prior or table in new:
             before, after = prior.get(table, {}), new.get(table, {})
-            m[table] = _replace(before, after, set(filter(owns, before)), set(filter(owns, after)))
+            if definitions is None:
+                m[table] = _replace(before, after, set(filter(owns, before)), set(filter(owns, after)))
+            elif table == "sources":
+                m[table] = {**before, **after}
+            else:
+                # A kernel body owns its dispatch and captures. The selected
+                # producer sees only a subset of the unchanged declarations.
+                if any(before.get(k) != v for k, v in after.items()):
+                    raise ValueError("Changed declaration outside method family: " + table)
+                m[table] = before
     for table in ("jit_dependency_modules", "owner_templates", "error_interfaces", "producer_only", "declaration_factories"):
         if table in prior or table in new:
+            if definitions is not None:
+                before = prior.get(table, [])
+                if any(v not in before for v in new.get(table, ())):
+                    raise ValueError("Changed declaration outside method family: " + table)
+                m[table] = before
+                continue
             # Both producer loops visit modules in sorted module order. Preserve
             # the original order of declarations *within* the contributing module.
             module = (lambda row: row.get("module") or row["definition"]) if table in ("declaration_factories", "producer_only") else (lambda name: name)
@@ -191,7 +235,8 @@ def link(old, part, root, report, ownership, deps, current_deps, out):
         if name in m and not m[name]:
             del m[name]
 
-    paths = {"host/" + row["path"] for name, row in report["missing_modules"].items() if owns(name)}
+    paths = {"host/" + row["path"] for name, row in report["missing_modules"].items()
+             if (name in new["sources"] if definitions is not None else owns(name))}
     m["files"] = _replace(prior["files"], new["files"], paths, paths)
     if not paths.issubset(m["files"]) or any(prior["files"].get(p) != digest for p, digest in new["files"].items() if p not in paths):
         raise ValueError("Changed shared Host file or asset")
@@ -226,6 +271,4 @@ def link(old, part, root, report, ownership, deps, current_deps, out):
     _write_entries(old, part, roots, m, removed, added, signatures,
                    lambda name: "\n".join(lines).encode() if name == "__content__" else None,
                    deps, current_deps, out / "code.tcm")
-    digest = file_digest(out / "code.tcm")
-    (out / "package.json").write_bytes(encoded(dict(old.document, base=encode_manifest(m), tcm_sha256=digest)))
-    return digest, removed
+    return write_linked_manifest(old.document, m, out), removed

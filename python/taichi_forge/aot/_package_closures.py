@@ -125,6 +125,8 @@ def _code(function, node):
 
 
 def calls(sources, imported, fail):
+    from ._package_function_inputs import module_call_sites
+
     from ._package_factory_inputs import constructor_calls
 
     factories = {
@@ -153,8 +155,8 @@ def calls(sources, imported, fail):
                 fail(module, constructor, str(error))
             result.setdefault(module + "." + owner.name, []).extend(inputs)
             covered.update(observed)
-        for call in ast.walk(tree):
-            if isinstance(call, ast.Call) and id(call) not in covered:
+        for call in module_call_sites(tree):
+            if id(call) not in covered:
                 target = _source_value(call.func, vars(imported[module]))
                 if _callable(target) and target in factories:
                     fail(module, call, "Cold kernel factory requires declared constructor resource inputs")

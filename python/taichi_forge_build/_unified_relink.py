@@ -13,10 +13,18 @@ import zlib
 from taichi_forge.aot import _unified_package as linker
 from taichi_forge_runtime.aot._entry_blocks import ENTRY_PREFIX, pack_entry_blocks, read_entry
 from taichi_forge_runtime.aot._package_manifest import decode_manifest, encode_manifest, materialize_manifest
+from ._digests import file_digest
+from ._frozen import manifest_for_files
 
 
 def encoded(value):
     return json.dumps(value, separators=(",", ":")).encode()
+
+
+def write_linked_manifest(document, manifest, out):
+    result = dict(document, base=encode_manifest(manifest), tcm_sha256=file_digest(out / "code.tcm"))
+    (out / "package.json").write_bytes(encoded(result))
+    return manifest_for_files(result)
 
 
 class View:
@@ -130,7 +138,7 @@ def standalone_entries(manifest, deps, kernels):
         if wanted.isdisjoint(row["definitions"]):
             continue
         name = row["definition"]
-        if row["definitions"] != [name] or name in result or symbol not in deps["captures"]:
+        if row["definitions"] != [name] or name in result or symbol not in deps["imports"]:
             raise ValueError("Expected one independently captured entry for " + name)
         result[name] = symbol
     if result.keys() != wanted:
@@ -163,49 +171,52 @@ def source_module(manifest, definition):
     return definition
 
 
-def _rename_rows(rows, mapping):
-    return sorted((dict(row, key=mapping.get(row["key"], row["key"])) for row in rows), key=lambda r: r["key"])
-
-
 def _value_types(table):
     return {r["key"]: [(s["indices"], table["types"][s["type"]]) for s in r["value"]] for r in table["kernels"]}
 
 
-def _rename_values(table, mapping):
+def _rename_values(table, mapping, extra):
     # The C++ writer interns types on first use in the sorted new kernel order.
+    rows = {mapping.get(name, name): values for name, values in _value_types(table).items()}
+    rows.update(extra)
     types, kernels = {}, []
-    for row in _rename_rows(table["kernels"], mapping):
-        values = []
-        for value in row["value"]:
-            ty = encoded(table["types"][value["type"]])
-            values.append(dict(value, type=types.setdefault(ty, len(types))))
-        kernels.append(dict(row, value=values))
+    for name, values in sorted(rows.items()):
+        kernels.append(dict(key=name, value=[dict(indices=i, type=types.setdefault(encoded(t), len(types)))
+                                             for i, t in values]))
     return dict(table, types=[json.loads(t) for t in types], kernels=kernels)
 
 
-def _native_metadata(name, old, part, mapping):
+def _native_metadata(name, old, part, mapping, sealed, additions):
     if name == "unified_absent_inputs.json":
-        original = json.loads(old.read(name))
+        original = json.loads(old.read(name)) if name in old.index["members"] else {}
         current = json.loads(part.read(name)) if name in part.index["members"] else {}
         for device in original.keys() | current.keys():
             before, after = original.get(device, {}), current.get(device, {})
-            if any(before.get(s) != after.get(new) for s, new in mapping.items()):
+            if any(before.get(s) != after.get(new) for s, new in mapping.items() if s not in sealed):
                 raise ValueError("Changed optional input layout for " + device)
-        return encoded({device: dict(sorted((mapping.get(s, s), inputs) for s, inputs in rows.items()))
-                        for device, rows in original.items()})
+        result = {device: dict(sorted((mapping.get(s, s), inputs) for s, inputs in rows.items()))
+                  for device, rows in original.items()}
+        for device, rows in current.items():
+            if any(s in rows for s in additions):
+                result.setdefault(device, {}).update((s, rows[s]) for s in sorted(additions) if s in rows)
+        return encoded(result)
     if name == "__content__":
         lines = []
         for line in old.read(name).decode().splitlines():
             kind, sep, sym = line.partition(":")
             lines.append(kind + sep + mapping.get(sym, sym))
+        if additions:
+            lines.extend(line for line in part.read(name).decode().splitlines() if line.partition(":")[2] in additions)
         return "\n".join(sorted(lines)).encode()
     if name == "value_parameters.json":
-        table = json.loads(old.read(name))
+        table = json.loads((old if name in old.index["members"] else part).read(name))
+        if name not in old.index["members"]:
+            table["kernels"] = []
         before = _value_types(table)
         after = _value_types(json.loads(part.read(name))) if name in part.index["members"] else {}
-        if any(before.get(a) != after.get(b) for a, b in mapping.items()):
+        if any(before.get(a) != after.get(b) for a, b in mapping.items() if a not in sealed):
             raise ValueError("Kernel value layout changed")
-        return encoded(_rename_values(table, mapping))
+        return encoded(_rename_values(table, mapping, {s: after[s] for s in additions if s in after}))
     return None
 
 
@@ -221,7 +232,9 @@ def _stage_units(old, part, new_units, retired, directory):
             if digest in existing:
                 index.write(f"{digest} baseline\n")
             else:
-                raw = part.archive.read_unit(digest)
+                relocated = getattr(part, "relocated_units", None)
+                path = relocated / digest if relocated is not None else None
+                raw = path.read_bytes() if path is not None and path.is_file() else part.archive.read_unit(digest)
                 index.write(f"{digest} {body.tell()} {len(raw)}\n")
                 body.write(raw)
 
@@ -244,19 +257,29 @@ def _linked_signatures(rows, current, mapping, *, changed_arguments):
     return sorted(linked, key=lambda r: r["key"])
 
 
-def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_arguments):
+def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_arguments, sealed, additions):
     index = old.index
     new_symbols = set(mapping.values())
     roots = dict(sorted((mapping.get(s, s), part.index["entries"][mapping[s]] if s in mapping else unit)
                         for s, unit in index["entries"].items()))
     current = {r["key"]: r["value"] for r in json.loads(part.read("unified_abi.json"))}
-    signatures = _linked_signatures(
-        json.loads(old.read("unified_abi.json")), current, mapping, changed_arguments=changed_arguments)
-    _write_entries(old, part, roots, old.manifest, set(mapping), new_symbols, signatures,
-                   lambda name: _native_metadata(name, old, part, mapping), deps, current_deps, out)
+    roots.update((s, part.index["entries"][s]) for s in additions)
+    previous = json.loads(old.read("unified_abi.json"))
+    for row in previous:
+        if row["key"] in sealed:
+            current[mapping[row["key"]]] = row["value"]
+    signatures = _linked_signatures(previous, current, mapping, changed_arguments=changed_arguments)
+    if additions:
+        signatures.extend(dict(key=s, value=current[s]) for s in additions)
+        signatures.sort(key=lambda row: row["key"])
+    extra = {"value_parameters.json", "unified_absent_inputs.json"} & part.index["members"].keys() if additions else ()
+    _write_entries(old, part, roots, old.manifest, set(mapping), new_symbols | set(additions), signatures,
+                   lambda name: _native_metadata(name, old, part, mapping, sealed, additions), deps, current_deps, out,
+                   extra_tables=extra)
 
 
-def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures, metadata, deps, current_deps, out):
+def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures, metadata, deps, current_deps, out,
+                   *, extra_tables=()):
     """Seal a complete library from retained and freshly produced entry records."""
     index = old.index
     old_units = {index["entries"][s] for s in removed}
@@ -286,12 +309,12 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
 
         ordered = [ENTRY_PREFIX + quote(s, safe="-_.") + ".json" for s in linker._ordered_entries(manifest)]
         yield from pack_entry_blocks(ordered, read_entry_document, level=linker._COMPRESSION_LEVEL)
-        names = (index["members"].keys() - (previous_records - required_records)) | required_records
+        names = (index["members"].keys() - (previous_records - required_records)) | required_records | set(extra_tables)
         for name in sorted(names):
             if not name.startswith(("component_entry_blocks/", ENTRY_PREFIX)):
                 if name == "unified_abi.json":
                     raw = encoded(signatures)
-                elif name in index["members"]:
+                elif name in index["members"] or name in extra_tables:
                     raw = metadata(name)
                 else:
                     raw = part.read(name)
@@ -300,16 +323,37 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
     with tempfile.TemporaryDirectory(dir=out.parent) as directory, zipfile.ZipFile(out, "w") as target:
         directory = Path(directory)
         _stage_units(old, part, new_units, old_units - live, directory)
-        linker._write_library(target, old.archive, roots, records(), directory, manifest)
+        bindings = {}
+        for name, rows in old.index.get("value_bindings", {}).items():
+            for slot, digest, symbols in rows:
+                retained = [s for s in symbols if s not in removed and s in roots and s not in new_symbols]
+                if retained:
+                    bindings.setdefault(name, []).append([slot, digest, retained])
+        routes, implementations = {}, {}
+        if old.index["version"] == 5:
+            from ._value_functions import merge_routes, value_types
+
+            routes = json.loads(old.archive.source.read("value_routes.json"))
+            implementations = json.loads(old.archive.source.read("value_implementations.json"))
+            current_routes = getattr(part, "value_routes", None)
+            if current_routes is None:
+                current_routes = (json.loads(part.archive.source.read("value_routes.json"))
+                                  if part.index["version"] == 5 else {})
+            merge_routes(routes, removed | new_symbols, current_routes, new_symbols, implementations,
+                         sealed=getattr(part, "sealed_call_sites", (None, {})))
+            part.linked_value_types = value_types(routes)
+        linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings,
+                              value_routes=routes, implementations=implementations)
 
 
-def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps):
+def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=(), additions=()):
     """Replace compiled entries and retain the complete package surrounding them."""
     original = old.manifest["entries"]
     changed_arguments = {new for s, new in mapping.items()
                          if original[s]["arguments"] != part.manifest["entries"][new]["arguments"]}
     old.manifest["entries"] = {mapping.get(s, s): part.manifest["entries"][mapping[s]] if s in mapping else row
                                for s, row in original.items()}
+    old.manifest["entries"].update((s, part.manifest["entries"][s]) for s in sorted(additions))
     for table in ("entry_bindings", "entry_families"):
         if table in old.manifest:
             old.manifest[table] = {targets.get(s, s): part.manifest[table][targets[s]] if s in targets else row
@@ -333,19 +377,18 @@ def link_replacements(old, part, mapping, targets, changed_modules, out, deps, c
     projections = set(changed_modules) | {source_module(old.manifest, d)
                                           for s in mapping for d in original[s]["definitions"]}
     host_paths = {"host/" + m.replace(".", "/") + suffix for m in projections for suffix in (".py", "/__init__.py")}
+    output_root, previous_root, partial_root = out.resolve(), old.path.resolve(), part.path.resolve()
     for name in old.manifest["files"]:
         src = old.path / name
         if name in host_paths:
             src = part.path / name
             old.manifest["files"][name] = part.manifest["files"][name]
         dest = out / name
-        if not dest.resolve().is_relative_to(out.resolve()) or not src.resolve().is_relative_to(
-                (part.path if name in host_paths else old.path).resolve()):
+        if not dest.resolve().is_relative_to(output_root) or not src.resolve().is_relative_to(
+                partial_root if name in host_paths else previous_root):
             raise ValueError("Out-of-tree package file: " + name)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
-    _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm", changed_arguments=changed_arguments)
-    result = dict(old.document, base=encode_manifest(old.manifest),
-                  tcm_sha256=hashlib.sha256((out / "code.tcm").read_bytes()).hexdigest())
-    (out / "package.json").write_bytes(encoded(result))
-    return result["tcm_sha256"]
+    _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm",
+                   changed_arguments=changed_arguments, sealed=sealed, additions=additions)
+    return write_linked_manifest(old.document, old.manifest, out)

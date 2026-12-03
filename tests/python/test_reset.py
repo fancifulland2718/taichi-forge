@@ -9,6 +9,13 @@ from tests import test_utils
 from taichi_forge.lang import impl
 
 
+def test_clear_without_program_does_not_collect_the_process_heap(monkeypatch):
+    runtime = impl.PyTaichi()
+    with monkeypatch.context() as patch:
+        patch.setattr(gc, "collect", lambda: pytest.fail("An empty runtime has no native owners to retire"))
+        runtime.clear()
+
+
 @test_utils.test(arch=[ti.vulkan])
 def test_reset_invalidates_live_runtime_wrappers():
     arr = ti.ndarray(ti.i32, shape=32)

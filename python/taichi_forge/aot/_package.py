@@ -183,6 +183,7 @@ def _owner_schema(
     include_preparation=False,
     functions=None,
     earlier=None,
+    extend_earlier=False,
     inherited=None,
     owner_class=None,
     external_dependencies=None,
@@ -190,7 +191,7 @@ def _owner_schema(
     """Infer types from syntax, never run __init__ or select a model branch."""
     if node.keywords:
         _fail(module, node, "custom owner metaclasses require further support")
-    schema = copy.deepcopy(earlier) if earlier is not None else {}
+    schema = (earlier if extend_earlier else copy.deepcopy(earlier)) if earlier is not None else {}
     for function in construction_functions(node) if functions is None else functions:
         if getattr(function, "_package_preparation_method", False) and not include_preparation:
             continue
@@ -312,6 +313,7 @@ def _owner_schema(
     for name, declaration in schema.items():
         if declaration["kind"] == "dimension":
             check_relation(name, ())
+    del check_relation  # Its recursive closure owns the entire schema.
     return schema
 
 
@@ -1802,12 +1804,12 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None):
 
 
 def _preflight_package(package, *, arch=None, source_root=None, inputs=None, build_cache=None, portable=False,
-                       preflight_cache=None, template_calls=None):
+                       preflight_cache=None, template_calls=None, host_queries=None):
     if preflight_cache is None and build_cache is not None:
         preflight_cache = build_cache.directory
     if inputs is None:
         inputs = _package_source_inputs(package, arch, source_root, build_cache=preflight_cache)
-    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax():
+    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax(host_queries):
         return _resolve_declarations(inputs, build_cache, portable, template_calls)
 
 
@@ -2006,7 +2008,7 @@ def _publish_package(staging, output):
 
 
 def export_package(package, output, *, arch=None, caps=None, source_root=None, artifact_format=None,
-                   build_cache=True):
+                   build_cache=True, files_only=False):
     """Export decorated definitions without executing a model to discover coverage.
 
     ``check_package`` runs this same declaration phase without compilation.
@@ -2038,6 +2040,8 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     can reuse their compiled objects before capture after a local edit.
     Keep the referenced output for full-package
     hits. A missing optional object takes the ordinary compile path.
+    Set ``files_only=True`` to return the targets, module roots and file inventory
+    used for distribution. The output directory always contains the full package.
     """
     from ._package_compilation import PackageCompilation
     from ._artifact_format import normalize_artifact_format
@@ -2056,6 +2060,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     elif build_cache is False:
         build_cache = None
     from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._frozen import manifest_for_files
 
     frozen = isinstance(build_cache, FrozenBuildCache)
     if frozen and artifact_format != "unified-bc-library":
@@ -2066,7 +2071,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     if artifact_format == "unified-bc-library":
         from ._unified_package import export_library
 
-        return export_library(package, output, arch, caps, source_root, build_cache)
+        return export_library(package, output, arch, caps, source_root, build_cache, files_only=files_only)
     from taichi_forge_build._build_log import build_log
 
     log = build_log("producer")
@@ -2090,7 +2095,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
             if log:
                 log.write("up to date (whole package reused)")
                 log.finish()
-            return cached
+            return manifest_for_files(cached) if files_only else cached
     if log:
         mode = "incremental attempt" if cache and cache.previous else "cold"
         log.stage(f"{mode}: resolve declarations")
@@ -2101,7 +2106,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
                                  log=log)
     if log:
         log.finish()
-    return result
+    return manifest_for_files(result) if files_only else result
 
 
 def _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,
@@ -2907,10 +2912,12 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 previous_version = manifest["version"]
                 if (compilation.portable and cache is not None and identity not in shared_entries
                         and not object_key and "function_kernel" not in definition and "closure_kernel" not in definition):
-                    projection_key = cache.projection_key(compilation.entry_scopes.get(environment), code, resources,
-                                                          environment, definition_name, argument_schema, constraints, dimensions)
+                    projection_key, previous_key = cache.projection_keys(
+                        compilation.entry_scopes.get(environment), code, resources, environment,
+                        definition_name, argument_schema, constraints, dimensions)
                 if projection_key is not None:
-                    cached = cache.previous_projection(projection_key)
+                    cached = cache.previous_projection(projection_key, relocated_from=previous_key,
+                                                       symbol=compilation.symbol(code), functions=contract["functions"])
                     if cached is not None:
                         entry_manifest, selection, version = cached
                         symbol = entry_manifest["symbol"]

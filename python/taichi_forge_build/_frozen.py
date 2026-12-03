@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import stat
 import sys
 import tempfile
@@ -12,16 +13,24 @@ from ._build_log import build_environment, build_log
 from ._digests import _hash, checked_file_digest, file_digest
 from ._toolchain import wheel_only_sources
 
-_RECORD_VERSION = 5
+_RECORD_VERSION = 6
+_PRODUCER_RECORDS = ("unified/latest.json", "portable/declarations/latest.json")
 
 
 def _encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
-def _install_cache_file(source, target):
-    import shutil
+def manifest_for_files(document):
+    """Project the published manifest fields needed to verify and package its files."""
+    base = document.get("base", document)
+    keys = ("version", "kind", "target", "target_capabilities", "artifact_format",
+            "module_roots", "files", "host_paths")
+    projected = {key: base[key] for key in keys if key in base}
+    return dict(document, base=projected) if "base" in document else projected
 
+
+def _install_cache_file(source, target):
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
         tmp = Path(stream.name)
     try:
@@ -31,26 +40,27 @@ def _install_cache_file(source, target):
         tmp.unlink(missing_ok=True)
 
 
-def _raise(error):
-    raise error
-
-
 def _entries(root, *, inputs=False):
     """Enumerate regular files and directories, including additions and removals."""
-    for directory, dirs, files in os.walk(root, onerror=_raise):
-        if inputs and "__pycache__" in dirs:
-            dirs.remove("__pycache__")
-        for name in sorted(dirs + files):
-            path = os.path.join(directory, name)
-            info = os.lstat(path)
+    pending = [("", root)]
+    while pending:
+        relative, directory = pending.pop()
+        with os.scandir(directory) as entries:
+            children = sorted(entries, key=lambda entry: entry.name)
+        for entry in children:
+            if inputs and entry.name == "__pycache__" and entry.is_dir():
+                continue
+            name = os.path.join(relative, entry.name)
+            info = entry.stat(follow_symlinks=False)
             if getattr(info, "st_file_attributes", 0) & 0x400 or stat.S_ISLNK(info.st_mode):
-                raise OSError(f"Untracked link in frozen tree: {path}")
+                raise OSError(f"Untracked link in frozen tree: {entry.path}")
             if stat.S_ISREG(info.st_mode):
-                yield os.path.relpath(path, root), path
+                yield name, entry.path
             elif stat.S_ISDIR(info.st_mode):
-                yield os.path.relpath(path, root), None
+                yield name, None
+                pending.append((name, entry.path))
             else:
-                raise OSError(f"Untracked special file in frozen tree: {path}")
+                raise OSError(f"Untracked special file in frozen tree: {entry.path}")
 
 
 def _copy_verified(previous, stage, expected):
@@ -77,6 +87,25 @@ class FrozenBuildCache:
     Use one instance per attempt. The index belongs outside the input/output
     trees. Source bytecode caches are excluded; use source-based producers.
     """
+
+    @classmethod
+    def for_unified(cls, directory, source_root, *, inputs=(), toolchain=(), settings=None, wheel_sources=()):
+        """Use the standard producer toolchain for a deterministic source-based package.
+
+        Declare additional recipe files in inputs and external installations in
+        toolchain. Return None when a cache inside an input cannot be tracked.
+        """
+        from ._toolchain import unified_toolchain
+
+        directory, source_root = Path(directory).resolve(), Path(source_root).resolve()
+        sources = (source_root, *inputs)
+        if any(directory.is_relative_to(Path(p).resolve()) for p in sources):
+            return None
+        tools = unified_toolchain(directory, source_root, toolchain)
+        if tools is None or any(directory.is_relative_to(p) for p in tools):
+            return None
+        return cls(directory / "frozen", inputs=sources, toolchain=tools, settings=settings,
+                   unified_library=(source_root, directory), wheel_sources=wheel_sources)
 
     def __init__(self, directory, *, inputs, toolchain, settings, unified_library=None, wheel_sources=()):
         self.directory = Path(directory).resolve()
@@ -121,7 +150,7 @@ class FrozenBuildCache:
         self._wheel_only = self.wheel_sources.intersection(self.last.get("wheel_only", ()))
         self.memo = self.last.get("toolchain", {})
 
-    def restore_unified_export(self, output, roots, targets, capabilities, options):
+    def restore_unified_export(self, output, roots, targets, capabilities, options, *, files_only=False):
         """Restore or update a complete unified export for this compiler request."""
         # A deterministic build script may already have checked its retained
         # output before importing the frontend. Bind that same input snapshot
@@ -135,11 +164,15 @@ class FrozenBuildCache:
             self.key = self._key(self.snapshot_files)
         if (self._declared_key is None or self.key == self.last.get("key")) and self.reuse(output):
             self._record_copy(output)
-        elif self.rebuild_kernel(output, options=options, worker_path=worker_path):
-            self._record(output, inputs_verified=True)
         else:
-            return None
-        return json.loads((output / "package.json").read_bytes())
+            rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only)
+            if not rebuilt:
+                return None
+            self._record(output, inputs_verified=True)
+            if isinstance(rebuilt, dict):
+                return rebuilt
+        document = json.loads((output / "package.json").read_bytes())
+        return manifest_for_files(document) if files_only else document
 
     def _snapshot(self):
         files = {}
@@ -244,49 +277,118 @@ class FrozenBuildCache:
             return None
         from ._kernel_edits import module_bodies
 
+        self._helper_interface_edits = []
+        self._method_guard_edits = []
+        self._helper_source_edit = None
+        self._added_kernels = []
         try:
             if previous.resolve() != Path(self.last["output"]) or not previous.is_dir():
                 return None
             root = str(self.kernel_root)
             resolved, rows = self.snapshot_files[root]
             saved = self.last["kernel_modules"]
-            changed = [name for name, (digest, _) in saved.items() if rows.get(name) != digest]
+            syntax_records = self.last.get("projected_syntax", {})
+            previous_digests = {name: row[0] for name, row in saved.items()}
+            previous_digests.update((name, row[0]) for name, row in syntax_records.items())
+            changed = [name for name, digest in previous_digests.items() if rows.get(name) != digest]
             if not changed:
                 return None
             # Only these files may differ from the complete frozen input.
             restored = dict(self.snapshot_files)
-            restored[root] = (resolved, {**rows, **{name: saved[name][0] for name in changed}})
+            restored[root] = (resolved, {**rows, **{name: previous_digests[name] for name in changed}})
             if self._key(restored) != self.last["key"]:
                 return None
             edits = {"kernel": [], "func": []}
             host = {}
             for name in changed:
-                before = saved[name][1]
-                after = module_bodies(self.kernel_root / name, rows[name])
+                syntax = [] if name in syntax_records else None
+                scope = []
+                after = module_bodies(self.kernel_root / name, rows[name], helper_scope=scope, syntax=syntax)
+                if syntax and syntax[0] == syntax_records[name][1]:
+                    host[name] = (previous_digests[name], rows[name], None, None)
+                    continue
+                before = saved[name][1] if name in saved else [None, {}]
+                if (syntax and after and before[1].keys() <= after[1].keys()
+                        and all(after[1][k] == v for k, v in before[1].items())):
+                    from ._host_arguments import independent_kernel_edit
+
+                    added = after[1].keys() - before[1].keys()
+                    if all(after[1][k][0] == "kernel" and "." not in k for k in added):
+                        groups = independent_kernel_edit(
+                            (self.kernel_root / name).read_bytes(), (previous / "host" / name).read_bytes(),
+                            syntax_records[name][1], added)
+                        if groups is not None:
+                            if added:
+                                module = ".".join(Path(name).with_suffix("").parts).removesuffix(".__init__")
+                                qualified = sorted(module + "." + k for k in added)
+                                edits["kernel"].extend(qualified)
+                                self._added_kernels.extend(qualified)
+                            else:
+                                host[name] = (previous_digests[name], rows[name], {"kernel_order": groups}, None)
+                            continue
+                if syntax and (after[1] if after else {}) == before[1]:
+                    from ._host_arguments import projected_kernel_calls
+
+                    projection = projected_kernel_calls((self.kernel_root / name).read_bytes(), previous,
+                                                        name, syntax_records[name][1])
+                    if projection is not None:
+                        host[name] = (previous_digests[name], rows[name], projection, None)
+                        continue
                 if not after or before[1].keys() != after[1].keys():
                     return None
-                if before[0] != after[0]:
+                # Unchanged enclosing source confines a signature or inferred
+                # return edit to the same named helpers. Let typed compilation
+                # distinguish it from an ordinary implementation change.
+                prior_scope = self.last.get("helper_scopes", {}).get(name, [])
+                isolated_helpers = scope and len(prior_scope) == 2 and scope[0] == prior_scope[0]
+                if before[0] != after[0] and not isolated_helpers:
                     arguments = self.last.get("host_arguments", {}).get(name)
                     if not arguments:
                         return None
-                    host[name] = (saved[name][0], rows[name], arguments)
-                    continue
+                    # Literal Host arguments and numerical bodies can change in
+                    # the same file. The Host projection checks the enclosing
+                    # source after putting its previous literals back.
+                    outline = before[0] if before[1] != after[1] else None
+                    host[name] = (saved[name][0], rows[name], arguments, outline)
                 module = Path(name).with_suffix("")
                 parts = module.parent.parts if module.name == "__init__" else module.parts
-                for k, (kind, digest) in after[1].items():
-                    if before[1][k] != [kind, digest]:
-                        edits[kind].append(".".join((*parts, k)))
+                for k, body in after[1].items():
+                    if before[1][k] != body:
+                        kind = body[0]
+                        qualname = ".".join((*parts, k))
+                        edits[kind].append(qualname)
+                        if before[1][k][2:] != body[2:]:
+                            self._method_guard_edits.append(qualname)
+                        if (len(changed) == 1 and kind == "func" and "." not in k
+                                and syntax and before[0] == after[0]):
+                            self._helper_source_edit = (name, previous_digests[name], rows[name])
+                        if isolated_helpers and kind == "func" and scope[1].get(k) != prior_scope[1].get(k):
+                            self._helper_interface_edits.append(qualname)
             if host:
                 # The Host action verifies the complete baseline while staging
                 # its projected files. Numerical actions can use that same tree.
-                return sorted(edits["kernel"]), sorted(edits["func"]), host
+                return sorted(edits["kernel"]), sorted(edits["func"]), host, None
             if not any(edits.values()):
                 return None
-            if {rel: file_digest(path) if path else None for rel, path in _entries(previous)} != self.last["files"]:
+            if not self.is_recorded_output(previous):
                 return None
-            return sorted(edits["kernel"]), sorted(edits["func"]), host
+            builds = None
+            if len(changed) == 1 and len(edits["func"]) == 1 and not edits["kernel"]:
+                # The restored snapshot above proves that only this body changed
+                # since the published build. Anchor its successor to that receipt.
+                builds = self.last["key"], self.key
+            return sorted(edits["kernel"]), sorted(edits["func"]), host, builds
         except (OSError, ValueError, TypeError, KeyError):
             return None
+
+    def is_recorded_output(self, output):
+        """Check the last published destination and its contents independently of current inputs."""
+        try:
+            path = Path(output).resolve()
+            return (path == Path(self.last["output"]) and path.is_dir()
+                    and {name: file_digest(p) if p else None for name, p in _entries(path)} == self.last["files"])
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
 
     def reuse(self, output):
         """Return True for a verified existing output or a copy at a new destination."""
@@ -359,12 +461,12 @@ class FrozenBuildCache:
         from ._root_update import independent_root
 
         root = independent_root(roots, report, changed)
-        if root and {rel: file_digest(path) if path else None for rel, path in _entries(previous)} == self.last["files"]:
+        if root and self.is_recorded_output(previous):
             self._changed_module_paths = {str(Path(report["missing_modules"][m]["path"])) for m in changed}
             return root
         return None
 
-    def rebuild_kernel(self, output, *, options=None, worker_path=None):
+    def rebuild_kernel(self, output, *, options=None, worker_path=None, files_only=False):
         """Try local unified kernel edits using the previous complete frozen result."""
         if not self.last.get("producer_records"):
             return False
@@ -378,7 +480,7 @@ class FrozenBuildCache:
                 return False
             if not structural:
                 return False
-        kernels, helpers, host = edits or ([], [], {})
+        kernels, helpers, host, builds = edits or ([], [], {}, None)
         log = build_log("recipe")
         if log:
             if structural:
@@ -404,23 +506,60 @@ class FrozenBuildCache:
             request = dict(previous=str(baseline), producer_output=self.last.get("producer_output", str(previous)),
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
-                           records=self.last["producer_records"], structural=structural)
-            (work / "request.json").write_bytes(_encoded(request))
+                           records=self.last["producer_records"], structural=structural,
+                           body_only=all(proof is None or isinstance(proof, (bytes, dict))
+                                         for _, _, proof, _ in host.values()),
+                           interface_edits=getattr(self, "_helper_interface_edits", []),
+                           method_guard_edits=getattr(self, "_method_guard_edits", []),
+                           check_unused_helper=bool(getattr(self, "_helper_source_edit", None)
+                                                    and len(helpers) == 1 and not kernels and not host),
+                           added_kernels=getattr(self, "_added_kernels", []),
+                           host_query_builds=builds, files_only=files_only,
+                           record_files=[str(p) for p in self._producer_inputs()])
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
             prefix = self._tool_bytecode(work)
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=prefix)
             if worker_path is not None:
                 env["PYTHONPATH"] = worker_path
-            result = subprocess.run([sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m",
-                                     "taichi_forge_build._kernel_update", str(work)], env=env)
-            if result.returncode == 3:
+            command = [sys.executable, "-B", "-X", "pycache_prefix=" + prefix, "-m", "taichi_forge_build._kernel_update"]
+            (work / "request.json").write_bytes(_encoded(request))
+            result = subprocess.run([*command, str(work)], env=env)
+            if result.returncode == 0 and request["check_unused_helper"] and (work / "unused-helper").is_file():
+                name, old, new = self._helper_source_edit
+                return self._update_host_arguments(previous, output, work, {name: (old, new, None, None)})
+            if result.returncode == 5:
+                if log:
+                    log.write("typed implementation or binding changed; rebuilding affected callers")
+                work = work / "caller-build"
+                work.mkdir()
+                (work / "request.json").write_bytes(_encoded(dict(request, body_only=False)))
+                result = subprocess.run([*command, str(work)], env=env)
+            # A declaration or binding can outgrow the selected entries.
+            # Retry once from the published baseline, in a fresh staging tree.
+            if result.returncode == 4 and not structural:
+                try:
+                    root = self._structural_edit(previous)
+                except (OSError, KeyError, ValueError, TypeError):
+                    root = None
+                if root:
+                    if log:
+                        log.write(f"entry scope insufficient; rebuilding public root {root}")
+                    work = work / "root-build"
+                    work.mkdir()
+                    (work / "request.json").write_bytes(_encoded(dict(request, structural=root)))
+                    result = subprocess.run([*command, str(work)], env=env)
+            if result.returncode == 1 and (work / "export-error.txt").is_file():
+                from taichi_forge.aot._package import PackageExportError
+                raise PackageExportError((work / "export-error.txt").read_text(encoding="utf8"))
+            if result.returncode in (3, 4):
                 if log:
                     log.write("local rebuild declined; continuing with the package producer")
                 return False
             result.check_returncode()
             if self._snapshot() != self.key:
                 return False
+            file_manifest = json.loads((work / "file-manifest.json").read_bytes()) if files_only else None
             (work / "complete").rename(output)
             import warnings
 
@@ -430,18 +569,23 @@ class FrozenBuildCache:
                 catalog = state["catalog"] + ".tcb"
                 src = work / "cache" / "unified" / catalog
                 dst = self.producer_cache / "unified" / catalog
-                if not dst.exists() or file_digest(dst) != state["catalog"]:
+                if src.exists() and (not dst.exists() or file_digest(dst) != state["catalog"]):
                     _install_cache_file(src, dst)
-                _install_cache_file(work / "cache/portable/declarations/latest.json",
-                                    self.producer_cache / "portable/declarations/latest.json")
-                _install_cache_file(work / "cache/unified/dependency-rows.json",
-                                    self.producer_cache / "unified/dependency-rows.json")
+                declarations = work / "cache/portable/declarations/latest.json"
+                if not declarations.is_file():
+                    declarations = self._producer_inputs()[1]
+                live = self.producer_cache / "portable/declarations/latest.json"
+                if not live.exists() or not live.samefile(declarations):
+                    _install_cache_file(declarations, live)
+                rows = work / "cache/unified/dependency-rows.json"
+                if rows.is_file():
+                    _install_cache_file(rows, self.producer_cache / "unified/dependency-rows.json")
                 (work / "next.json").write_bytes(_encoded(state))
                 _install_cache_file(work / "next.json", self.producer_cache / "unified/latest.json")
             except OSError as error:
                 warnings.warn(f"Published the package but could not update its optional producer cache: {error}",
                               RuntimeWarning, stacklevel=2)
-            return True
+            return file_manifest if files_only else True
 
     def _stage_host_arguments(self, previous, stage, changes):
         from ._host_arguments import projected_argument_files
@@ -458,8 +602,9 @@ class FrozenBuildCache:
 
     def _update_host_arguments(self, previous, output, work, changes):
         latest = self.producer_cache / "unified/latest.json"
+        native_record, declarations = self._producer_inputs()
         try:
-            raw = latest.read_bytes()
+            raw = native_record.read_bytes()
             state = json.loads(raw)
             state_digest, declarations_digest = self.last["producer_records"]
             if (hashlib.sha256(raw).hexdigest() != state_digest
@@ -467,24 +612,58 @@ class FrozenBuildCache:
                     or state.get("tcm_sha256") != self.last["files"]["code.tcm"]
                     or Path(state["output"]) != Path(self.last.get("producer_output", previous))):
                 return False
-            if file_digest(self.producer_cache / "portable/declarations/latest.json") != declarations_digest:
+            if file_digest(declarations) != declarations_digest:
                 return False
             stage = work / "complete"
             if not self._stage_host_arguments(previous, stage, changes) or self._snapshot() != self.key:
                 return False
             state["output"] = str(output)
+            state["produce"] = dict(compiled_definitions=[], rebuilt_kernels=[], rebuilt_helpers=[],
+                                    unified_root_emissions=0, standalone_value_functions=[], value_function_emissions=0)
             next_record = work / "next.json"
             next_record.write_bytes(_encoded(state))
             stage.rename(output)
         except (ValueError, SyntaxError, OSError, KeyError, TypeError):
             return False
         try:
+            live = self.producer_cache / _PRODUCER_RECORDS[1]
+            if not live.exists() or not declarations.samefile(live):
+                _install_cache_file(declarations, live)
             _install_cache_file(next_record, latest)
         except OSError as error:
             import warnings
             warnings.warn(f"Could not update the optional unified cache after publishing {output}: {error}",
                           RuntimeWarning, stacklevel=2)
         return True
+
+    def _producer_inputs(self):
+        live = [self.producer_cache / rel for rel in _PRODUCER_RECORDS]
+        slot = self.last.get("producer_slot")
+        if slot in (0, 1):
+            for i in range(len(live)):
+                pinned = self.directory / f"producer-{slot}-{i}"
+                if pinned.is_file():
+                    live[i] = pinned
+        return live
+
+    def _pin_producer_records(self, record):
+        # latest.json belongs to the numerical producer. It can advance while
+        # the caller still owns the previous completed build. Hold that build's
+        # two existing files until last-build atomically selects its successor.
+        slot = 1 - self.last.get("producer_slot", 1)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        digests = []
+        with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
+            for i, rel in enumerate(_PRODUCER_RECORDS):
+                source = self.producer_cache / rel
+                pinned = Path(tmp) / str(i)
+                try:
+                    os.link(source, pinned)
+                except OSError:
+                    shutil.copyfile(source, pinned)
+                digests.append(file_digest(pinned))
+                os.replace(pinned, self.directory / f"producer-{slot}-{i}")
+        record.update(producer_records=digests, producer_slot=slot)
 
     def record(self, output):
         """Publish only a complete result built against the original inputs."""
@@ -535,30 +714,50 @@ class FrozenBuildCache:
                 # A full build can follow a compiler or interpreter change:
                 # recompute its structural fingerprints from the current source.
                 previous = self.last.get("kernel_modules", {}) if inputs_verified else {}
+                prior_syntax = self.last.get("projected_syntax", {}) if inputs_verified else {}
+                projected = {str(Path(path).relative_to("host")) for path in files
+                             if Path(path).parts[0] == "host" and path.endswith(".py")}
+                syntax_records = {}
                 modules = {}
                 host_arguments = {}
-                for name in (previous.keys() | self._changed_module_paths if inputs_verified else rows):
-                    digest = rows[name]
+                helper_scopes = {}
+                for name in (previous.keys() | projected | self._changed_module_paths if inputs_verified else rows):
+                    digest = rows.get(name)
                     if not name.endswith(".py") or digest is None:
                         continue
                     prior = previous.get(name)
-                    if prior and prior[0] == digest and "host_arguments" in self.last:
-                        bodies = prior[1]
+                    syntax = [] if name in projected else None
+                    cached = prior_syntax.get(name) if syntax is not None else prior
+                    if cached and cached[0] == digest and "helper_scopes" in self.last:
+                        bodies = prior[1] if prior else None
+                        scope = self.last["helper_scopes"].get(name)
                         arguments = self.last["host_arguments"].get(name)
+                        if syntax is not None:
+                            syntax.append(cached[1])
                     else:
                         arguments = []
-                        bodies = module_bodies(self.kernel_root / name, digest, host_arguments=arguments)
+                        scope = []
+                        bodies = module_bodies(self.kernel_root / name, digest, host_arguments=arguments,
+                                               helper_scope=scope, syntax=syntax)
+                    if syntax:
+                        syntax_records[name] = [digest, syntax[0]]
                     if bodies:
                         modules[name] = [digest, bodies]
+                        if scope:
+                            helper_scopes[name] = scope
                         if arguments:
                             host_arguments[name] = arguments
                 record["kernel_modules"] = modules
+                record["projected_syntax"] = syntax_records
                 record["host_arguments"] = host_arguments
+                record["helper_scopes"] = helper_scopes
                 cache = self.producer_cache
-                if (cache / "unified/latest.json").is_file() and (cache / "portable/declarations/latest.json").is_file():
-                    record["producer_records"] = [file_digest(cache / rel) for rel in (
-                        "unified/latest.json", "portable/declarations/latest.json")]
+                if all((cache / rel).is_file() for rel in _PRODUCER_RECORDS):
+                    self._pin_producer_records(record)
             self._save_record(record)
+            if self.last.get("producer_slot") in (0, 1) and self.last["producer_slot"] != record.get("producer_slot"):
+                for i in range(len(_PRODUCER_RECORDS)):
+                    (self.directory / f"producer-{self.last['producer_slot']}-{i}").unlink(missing_ok=True)
         except OSError:
             # An optional cache update must not invalidate a successful build.
             return
