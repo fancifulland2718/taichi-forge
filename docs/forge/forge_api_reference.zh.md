@@ -390,10 +390,25 @@ with ti.hardware.image.VulkanSpdPlan(
 和 glslangValidator。Forge 只提供 callback、冷 JIT 与 native adapter，不打包 vendor SDK/runtime
 或编译器。statistics 保存实际 source/compiler/shader hash；被动能力报告与 replay 不查找或编译依赖。
 
-支持宽高 2..4096 的二维 R32F、RGBA8 UNORM、RGBA32F source；独立 output 的基础层为 source 宽高
-各除二取整，对应 R32F 或 RGBA32F。output 只包含生成的 mip，不包含 source 副本。`mean`、`min`、
-`max` 对有限输入按分量执行 FP32 归约，无颜色空间转换或 NaN 传播保证；每级裁去奇数末行/列。
-level 数不超过 `floor(log2(min(width,height)))`，不含短边已为 1 后的额外一维尾链、array layer 或子矩形。
+支持二维 R32F、RGBA8 UNORM、RGBA32F 输入。独立的输出纹理使用通道数相同的 R32F 或 RGBA32F。
+默认 `boundary="crop"` 要求两条边都在 2..4096 之间，每级除二向下取整，裁去奇数末行或末列。
+最多生成 `floor(log2(min(width,height)))` 级。`mean`、`min`、`max` 对有限输入按分量执行 FP32 归约。
+
+需要保守极值时，给 `min` 或 `max` 指定 `boundary="clamp"`。每级逻辑宽高除二向上取整，可一直归约至
+1×1。输入的每条边可以是 1..4096，至少一条边须大于 1。以下示例为 R32F 深度分配完整输出链。
+
+```python
+SPD = ti.hardware.image.VulkanSpdPlan
+size, levels = SPD.output_layout(source.shape, boundary="clamp")
+output = ti.Texture(ti.Format.r32f, size, mip_levels=levels)
+with SPD(source, output, reduction="max", boundary="clamp",
+         source_path=spd_dir, compiler_path=glslang) as plan:
+    plan.run()
+    logical_sizes = plan.level_shapes  # 各输出 LOD 的逻辑宽高
+```
+
+着色器直接读取原图，用边缘值填充宽高为二次幂的输出纹理。后续计算按每级逻辑矩形寻址。
+例如 2049×1537 输入的第一级逻辑宽高为 1025×769，物理 mip 为 2048×1024。显存预算应计入这部分填充。
 
 消费者需注意独立输出的 LOD 映射：`output` 的第 `k` 级对应原图的第 `k + 1` 级。
 需要原图第零级时另外绑定 `source`；该 plan 不会直接写入原 Texture 的一段 mip 子资源。
@@ -412,8 +427,8 @@ color mip 应由应用提供线性光空间数值并确定 alpha 约定，RGBA8 
 
 `record()` 是可 auto admission 的固定绑定 root native node；whole-Graph binding-frame recipe 可将
 它与合格 kernel 一起内联录制，并在 bind 边界闭合 image layout cycle。普通 root 执行仍可用，但分段
-native 路径本身不等于完整录图。不新增自动生成 mip、CompileIQ 裸库轴、AOT 或结构化 control region
-支持；采用时应计入真实 consumer、输入转换及 host/device/显存的完整成本。
+native 路径与整图重放的提交边界不同。固定图像的 SPD Graph 可以导出，由独立或借用的 Vulkan AOT runtime
+重放。包内保存着色器和边界约定，部署时无需生产端的着色器编译器或 SPD 头文件。
 
 ### `ti.hardware.graphics.VulkanGraphicsPipeline`（0.6.3）
 
@@ -458,6 +473,10 @@ AOT 直接 mesh/task 导出使用 graphics `pipeline` v2 与 `pass_direct` v4，
 使用 `pass_indirect` v1 导出，支持混合 direct/indirect pass 和有限 command/count
 view；mesh indirect 与分段/fork-join 保持原边界。绑定方式与设备资格见
 [SDK 合同](aot_sdk.zh.md)。
+
+设备支持 indirect count 时，`IndirectDraw(..., count_offset=0)` 的 count buffer 可直接绑定
+`ti.DeviceExtent` 的 `extent.state`。Vulkan 读取首个非负 32 位计数，并保留第二个字的粘性溢出标记。
+命令记录使用 `u32`。即时执行与 AOT 重放都受声明的最大 draw 数限制。
 
 vertex/fragment storage 写入要求对应 Vulkan 设备特性，Forge 在设备支持时启用，
 未启用时在准备阶段拒绝可写 shader 接口。JIT/AOT 共用 pass 边界依赖，涵盖周围
@@ -1002,12 +1021,18 @@ compact AOS typed-offset view。多个 view 共享一次 Graph access epoch。
 `done()` 查询 GPU 完成状态。`wait()` 按输入顺序返回 NumPy 数组元组。应用可以在后续工作提交后再消费快照。
 通过 `capabilities()["providers"]["vulkan_readback"]["available"]` 查询能力。
 
-### `ti.interop.TorchVulkanBuffer(dtype, shape, *, device=None)`
+### `ti.interop.TorchVulkanBuffer(dtype, shape, *, device=None, graphics=False)`
 
 创建由 Vulkan 持有的专用共享分配。Vulkan kernel 接收 `buffer.ndarray`，
 Torch 在 `with buffer.torch_access(stream) as tensor` 内使用同一份显存。
 可用上下文管理器或 `close()` 释放。硬件预检使用
 `capabilities()["providers"]["torch_vulkan"]["candidate"]`，创建时还会校验外部句柄、设备 UUID 和 CUDA context。
+
+分配共享顶点、索引、uniform、shader storage、间接命令或绘制计数缓冲时，指定 `graphics=True`。
+Forge 图形 pass 及其绑定的 Graph 可直接接收 `buffer.ndarray`。Torch 访问域会让所选 CUDA 流等待先前的
+图形写入，并让后续 Forge 绘制等待该 CUDA 流的写入。同一组可混用图形和计算缓冲。
+设备预检使用 `capabilities()["providers"]["torch_vulkan"]["graphics_buffers"]`。参与工作的其他 Torch
+流须在退出访问域前汇合到所选流。独立 AOT 包保存图形 pass，回放时由 runtime 提供绑定，Torch 访问域由应用管理。
 
 ### `ti.interop.torch_access(buffers, stream=None)`
 

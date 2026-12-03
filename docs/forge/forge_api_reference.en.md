@@ -489,13 +489,32 @@ native adapter, not the vendor SDK/runtime or compiler. Statistics record the
 actual source/compiler/shader hashes; no dependency is discovered or compiled
 during passive capability reporting or replay.
 
-Supported sources are 2D R32F, RGBA8 UNORM and RGBA32F, with width/height in
-2..4096. The distinct output's base extent is half-size (floor), in R32F or
-RGBA32F respectively. It contains only the generated levels, not a copy of
-the source. `mean`, `min` and `max` reduce finite values componentwise in FP32;
-no color-space conversion or NaN propagation contract is added. Odd trailing
-rows/columns are cropped. Levels must not exceed `floor(log2(min(width,height)))`:
-additional one-dimensional tails, array layers and rectangles are not supported.
+Supported sources are 2D R32F, RGBA8 UNORM and RGBA32F. A separate output
+stores the generated levels in R32F or RGBA32F with matching channel count.
+With the default `boundary="crop"`, both source axes are 2..4096. Each level
+halves with floor division and discards odd trailing rows and columns. The
+maximum number of output levels is `floor(log2(min(width,height)))`.
+`mean`, `min` and `max` reduce finite values componentwise in FP32.
+
+For conservative extrema, use `boundary="clamp"` with `min` or `max`. Each
+logical level halves with ceiling division until both axes reach one. Source
+axes can be 1..4096 with at least one axis larger than one. Allocate the
+physical mip chain using the plan's layout helper, for example for R32F depth:
+
+```python
+SPD = ti.hardware.image.VulkanSpdPlan
+size, levels = SPD.output_layout(source.shape, boundary="clamp")
+output = ti.Texture(ti.Format.r32f, size, mip_levels=levels)
+with SPD(source, output, reduction="max", boundary="clamp",
+         source_path=spd_dir, compiler_path=glslang) as plan:
+    plan.run()
+    logical_sizes = plan.level_shapes  # (width, height) per output LOD
+```
+
+The shader reads the original source and fills the power-of-two output by
+repeating edge values. Consumers address the logical rectangle at each level.
+For example, 2049×1537 has a 1025×769 first logical level stored in a
+2048×1024 physical mip. Include this padding in the output memory budget.
 
 Consumer LODs must account for the separate output: `output` level `k` is
 the original image's level `k + 1`. Bind `source` separately when level zero is
@@ -523,9 +542,10 @@ pending commands retain resources and caller output textures remain usable.
 node. Whole-Graph binding-frame recipes can inline it with eligible kernels
 and close the image-layout cycle at bind time. Ordinary root execution remains
 available; the native-only path is not itself one enclosing replay. This adds
-no automatic mip generation, raw CompileIQ library axis, AOT or structured
-control-region promise. Choose using complete host/device/memory measurements,
-including the consumers and any input conversion.
+no automatic mip generation or structured control-region support. A fixed-image
+SPD Graph can be exported for standalone or borrowed Vulkan AOT replay. The
+package carries the shader and the selected boundary contract. Consumers can
+replay it without the producer's shader compiler or SPD headers.
 
 ### `ti.hardware.graphics.VulkanGraphicsPipeline` (0.6.3)
 
@@ -578,6 +598,12 @@ graphics-queue Graphs are covered. Classic `IndirectDraw` exports use
 views. Mesh indirect and segmented/fork-join routes retain their existing
 boundaries. See the [SDK contract](aot_sdk.en.md) for bindings and
 device qualification.
+
+On devices with indirect-count support, `IndirectDraw(..., count_offset=0)`
+can bind `extent.state` from `ti.DeviceExtent` directly as the count buffer.
+Vulkan reads the first nonnegative 32-bit count and leaves the sticky overflow
+word intact. Command records use `u32`. The declared maximum draw count still
+bounds execution in both live and exported Graphs.
 
 Vertex/fragment storage writes require the corresponding Vulkan device feature;
 Forge enables it when supported and rejects writable shader interfaces when it
@@ -1248,13 +1274,23 @@ Capture compact ndarrays on the active Vulkan compute queue and return a
 of NumPy arrays in input order. Consumers can submit more work before waiting.
 Check `capabilities()["providers"]["vulkan_readback"]["available"]` for support.
 
-### `ti.interop.TorchVulkanBuffer(dtype, shape, *, device=None)`
+### `ti.interop.TorchVulkanBuffer(dtype, shape, *, device=None, graphics=False)`
 
 Allocate dedicated Vulkan storage shared with PyTorch CUDA. Pass `buffer.ndarray`
 to Vulkan kernels and use the same storage in Torch with
 `with buffer.torch_access(stream) as tensor`. Use a context manager or
 `close()` for retirement. Check `capabilities()["providers"]["torch_vulkan"]["candidate"]`
 for hardware eligibility. Opening the buffer validates handles, device UUID and CUDA context.
+
+Set `graphics=True` when allocating a shared vertex, index, uniform, shader
+storage, indirect-command or draw-count buffer. Pass `buffer.ndarray` directly
+to a Forge graphics pass or its bound Graph. The Torch access scope orders
+preceding graphics writes before its CUDA stream and orders subsequent Forge
+draws after that stream's writes. A group may mix graphics and compute buffers.
+Check `capabilities()["providers"]["torch_vulkan"]["graphics_buffers"]` for
+device eligibility. Torch operations on additional streams must join the
+selected stream before the scope exits. Standalone AOT accepts runtime-owned
+bindings and packages the graphics pass independently of the eager Torch scope.
 
 ### `ti.interop.torch_access(buffers, stream=None)`
 
