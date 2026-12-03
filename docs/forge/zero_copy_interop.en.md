@@ -178,6 +178,30 @@ The two binary semaphores bracket an eager CUDA access scope. The Vulkan queue f
 
 The [reproducible benchmark](../../benchmarks/vulkan_torch_interop_bench.py) measures submission, first observation and a full Vulkan/Torch round trip separately. For 1 MiB on a Windows RTX 5090, two fresh Python 3.14.3 processes with Torch 2.11.0+cu130 measured median times across 40 warmed samples. The original blocking four-array read took 0.982 ms in both runs. Ticket read followed immediately by wait took 1.081–1.100 ms. The submission alone took 0.129–0.135 ms. A one-array round trip including a Vulkan dispatch, one Torch operation and a completion wait took 4.264–4.343 ms through host staging and 0.428 ms through shared storage. A separate Nsight Systems capture of 20 warmed interop iterations recorded 20 CUDA kernels, 20 external waits, 20 external signals and zero CUDA memory copies. These measurements cover the transfer boundary. Renderer frame time requires its own workload.
 
+### Consumer delay and buffer reuse
+
+Two fresh processes ran the cases in opposite orders on the same RTX 5090. Each warmed case contributed nine samples per process. Each readback sample updated every array once per frame for eight frames and included draining the last result. The synchronous reference used default `copy_ndarrays_to_host` with preallocated NumPy destinations. Ranges show the two process medians in milliseconds per batch.
+
+| Batch bytes / arrays | Blocking bulk read | Ticket with immediate wait | Up to three outstanding |
+| --- | ---: | ---: | ---: |
+| 4 KiB / 16 | 0.867–0.886 | 0.860–0.927 | 0.848–0.857 |
+| 1 MiB / 4 | 0.914–0.967 | 1.001–1.023 | 0.733–0.739 |
+| 8 MiB / 4 | 6.350–6.381 | 7.175–7.352 | 5.653–5.677 |
+
+Diagnostics and deferred output consumers can move the wait off the producer's critical path. Compare against blocking bulk read when the next decision depends on the current CPU result. Choose queue depth against both the consumer's latency budget and the staging memory retained by every unconsumed batch.
+
+The staged exchange reused pinned host and CUDA scratch buffers. The following totals in milliseconds include creating the Vulkan buffer in a warm process, running the specified number of round trips, waiting at each completion, and retiring the buffer.
+
+| Bytes / exchanges | Pinned staging | Shared allocation |
+| --- | ---: | ---: |
+| 4 KiB / 1 | 1.005–1.015 | 1.536–1.555 |
+| 4 KiB / 16 | 9.528–10.389 | 7.392–7.689 |
+| 64 KiB / 4 | 3.166–3.421 | 2.601–2.751 |
+| 1 MiB / 1 | 3.757–3.803 | 1.548–1.570 |
+| 8 MiB / 1 | 22.858–22.977 | 1.528–1.594 |
+
+Producers that can write directly into reusable shared storage amortize export, import and close. Staging was faster for a single small exchange. Migrating existing tensors, synchronizing additional streams, and the cost of the actual operators can move the crossover. Applications opt in based on their workload and device. [Readback depth and reuse benchmark](../../benchmarks/vulkan_interop_scope_bench.py)
+
 ## Support boundary
 
 The current contract does not provide raw Vulkan DLPack import, Vulkan-on-Vulkan

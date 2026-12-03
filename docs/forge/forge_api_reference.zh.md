@@ -994,6 +994,19 @@ compact AOS typed-offset view。多个 view 共享一次 Graph access epoch。
 `import_vulkan_cuda_allocation()` 保留为 provider-specific 兼容名称；
 `current_cuda_device_uuid()` 返回当前 CUDA device 的 16-byte UUID。
 
+### `ti.interop.readback_batch(sources)`
+
+在当前 Vulkan 计算队列上为一组紧密排列的 ndarray 创建快照，返回 `ReadbackTicket`。
+`done()` 查询 GPU 完成状态。`wait()` 按输入顺序返回 NumPy 数组元组。应用可以在后续工作提交后再消费快照。
+通过 `capabilities()["providers"]["vulkan_readback"]["available"]` 查询能力。
+
+### `ti.interop.TorchVulkanBuffer(dtype, shape, *, device=None)`
+
+创建由 Vulkan 持有的专用共享分配。Vulkan kernel 接收 `buffer.ndarray`，
+Torch 在 `with buffer.torch_access(stream) as tensor` 内使用同一份显存。
+可用上下文管理器或 `close()` 释放。硬件预检使用
+`capabilities()["providers"]["torch_vulkan"]["candidate"]`，创建时还会校验外部句柄、设备 UUID 和 CUDA context。
+
 ### `ti.interop.capabilities()`
 
 保留 schema-v1 顶层 DLPack 字段，同时新增 `interop_schema_version=2` 和

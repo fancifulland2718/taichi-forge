@@ -12,7 +12,6 @@ import statistics
 import time
 
 import numpy as np
-import torch
 
 import taichi_forge as ti
 
@@ -71,6 +70,8 @@ def measure_readback(n, rounds):
 
 
 def main():
+    import torch
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace-shared", action="store_true")
     args = parser.parse_args()

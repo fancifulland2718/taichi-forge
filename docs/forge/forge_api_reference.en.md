@@ -1236,6 +1236,21 @@ Views share one Graph access epoch. `import_vulkan_cuda_allocation()` remains
 as the provider-specific compatibility spelling, and
 `current_cuda_device_uuid()` returns the active CUDA device's 16-byte UUID.
 
+### `ti.interop.readback_batch(sources)`
+
+Capture compact ndarrays on the active Vulkan compute queue and return a
+`ReadbackTicket`. Poll GPU completion with `done()`. `wait()` returns a tuple
+of NumPy arrays in input order. Consumers can submit more work before waiting.
+Check `capabilities()["providers"]["vulkan_readback"]["available"]` for support.
+
+### `ti.interop.TorchVulkanBuffer(dtype, shape, *, device=None)`
+
+Allocate dedicated Vulkan storage shared with PyTorch CUDA. Pass `buffer.ndarray`
+to Vulkan kernels and use the same storage in Torch with
+`with buffer.torch_access(stream) as tensor`. Use a context manager or
+`close()` for retirement. Check `capabilities()["providers"]["torch_vulkan"]["candidate"]`
+for hardware eligibility. Opening the buffer validates handles, device UUID and CUDA context.
+
 ### `ti.interop.capabilities()`
 
 Preserves the schema-v1 top-level DLPack fields and adds
