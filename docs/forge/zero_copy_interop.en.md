@@ -160,6 +160,24 @@ Use display statistics to distinguish shared and staged submissions. Measure
 dedicated/shared GPU memory and host memory separately; do not infer transfer-free
 execution from a pointer or capability query alone.
 
+## Vulkan snapshots and PyTorch CUDA storage
+
+Use `ticket = ti.interop.readback_batch([counts, colors])` on the Vulkan compute queue. The ticket captures the arrays before later writes. Poll with `ticket.done()` and consume the NumPy results in input order with `counts_np, colors_np = ticket.wait()`. Each ticket owns one packed host-readable allocation. The native submission pins the resources, records the copies and a transfer-write to host-read barrier, then records a queue-prefix completion. The first wait maps, invalidates and copies once. Subsequent waits return the cached arrays. Consume tickets before resetting their Program. Materialized results survive reset. Bound the number of outstanding tickets to bound staging memory. [Khronos synchronization examples](https://docs.vulkan.org/guide/latest/synchronization_examples.html)
+
+```python
+with ti.interop.TorchVulkanBuffer(ti.math.vec3, n) as shared:
+    project(shared.ndarray)
+    with shared.torch_access(stream) as xyz:
+        xyz.mul_(2)                      # CUDA tensor with shape (n, 3)
+    consume(shared.ndarray)
+```
+
+Vulkan owns a dedicated, exportable, device-local buffer with exclusive compute queue access. Forge checks the external handle capabilities, physical device UUID and active CUDA context, then imports one CUDA mapping. DLPack gives PyTorch a compact tensor whose storage deleter retains that mapping independently of the Vulkan Program. A CUDA slice can survive owner close or Program reset. The hardware candidate and enabled extensions are available in `ti.interop.capabilities()["providers"]["torch_vulkan"]`. An opened buffer exposes its qualified `device_uuid`. [NVIDIA simpleVulkan](https://github.com/NVIDIA/cuda-samples/blob/v12.5/Samples/5_Domain_Specific/simpleVulkan/VulkanBaseApp.cpp) · [PyTorch DLPack](https://docs.pytorch.org/docs/stable/generated/torch.from_dlpack.html)
+
+The two binary semaphores bracket an eager CUDA access scope. The Vulkan queue flushes pending producers, releases the whole buffer and signals the selected Torch stream. That stream waits, runs the tensor operations and signals the Vulkan queue before its acquire. Submit all work on that stream or explicitly join side streams before leaving the scope. Use cached aliases only during the corresponding owner's access. Reuse buffers across iterations and account separately for cold creation, retirement, and copying an existing ordinary Torch tensor into the shared allocation. The interface supports compact scalar, vector and matrix elements. DSL kernels keep their ordinary ndarray ABI. [CUDA graphics interoperability](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/graphics-interop.html)
+
+The [reproducible benchmark](../../benchmarks/vulkan_torch_interop_bench.py) measures submission, first observation and a full Vulkan/Torch round trip separately. For 1 MiB on a Windows RTX 5090, two fresh Python 3.14.3 processes with Torch 2.11.0+cu130 measured median times across 40 warmed samples. The original blocking four-array read took 0.982 ms in both runs. Ticket read followed immediately by wait took 1.081–1.100 ms. The submission alone took 0.129–0.135 ms. A one-array round trip including a Vulkan dispatch, one Torch operation and a completion wait took 4.264–4.343 ms through host staging and 0.428 ms through shared storage. A separate Nsight Systems capture of 20 warmed interop iterations recorded 20 CUDA kernels, 20 external waits, 20 external signals and zero CUDA memory copies. These measurements cover the transfer boundary. Renderer frame time requires its own workload.
+
 ## Support boundary
 
 The current contract does not provide raw Vulkan DLPack import, Vulkan-on-Vulkan
