@@ -220,9 +220,15 @@ KernelCompiler::CKDPtr KernelCompiler::compile(
   const auto dependencies = irpass::analysis::gather_kernel_runtime_dependencies(
       chi_ir, /*spirv_function_abi=*/true);
   internal_data.metadata.used_snode_tree_ids = dependencies.tree_ids;
-  internal_data.metadata.kernel_attribs.runtime_affine_arrays = dependencies.runtime_affine_arrays;
+  // The IR uses the same shape query for textures and ndarrays. Only the
+  // latter have the byte-stride ABI certified by this SPIR-V declaration.
+  auto &attribs = internal_data.metadata.kernel_attribs;
+  for (const auto &path : dependencies.runtime_affine_arrays) {
+    if (attribs.ctx_attribs.arg_at(path).ptype == ParameterType::kNdarray)
+      attribs.runtime_affine_arrays.push_back(path);
+  }
   for (auto &code : internal_data.src.spirv_src)
-    declare_runtime_affine_arrays(code, dependencies.runtime_affine_arrays);
+    declare_runtime_affine_arrays(code, attribs.runtime_affine_arrays);
   auto result = std::make_unique<spirv::CompiledKernelData>(
       compile_config.arch, std::move(internal_data));
   result->initialize_generation_bound_snode_relocation_descriptor(
