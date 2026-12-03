@@ -590,9 +590,14 @@ class Func:
                 if id(anno) in primitive_types.type_ids:
                     non_template_args.append(ops.cast(args[i], anno))
                 elif isinstance(anno, primitive_types.RefType):
-                    non_template_args.append(
-                        _ti_core.make_reference(args[i].ptr, dbg_info)
-                    )
+                    value = args[i]
+                    if not isinstance(value, Expr) or not value.ptr.is_lvalue():
+                        raise TaichiTypeError(f"Reference argument '{kernel_arg.name}' requires addressable storage")
+                    expected = cook_dtype(anno.tp)
+                    actual = value.ptr.get_rvalue_type()
+                    if actual != expected:
+                        raise TaichiTypeError(f"Reference argument '{kernel_arg.name}' expects {expected}, got {actual}")
+                    non_template_args.append(_ti_core.make_reference(value.ptr, dbg_info))
                 elif isinstance(anno, ndarray_type.NdarrayType):
                     if not isinstance(args[i], AnyArray):
                         raise TaichiTypeError(

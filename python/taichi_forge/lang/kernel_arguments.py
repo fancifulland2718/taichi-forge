@@ -10,6 +10,7 @@ from taichi_forge.lang._texture import (
 )
 from taichi_forge.lang._ray_query import AccelerationStructureAccessor
 from taichi_forge.lang.any_array import AnyArray
+from taichi_forge.lang.exception import TaichiTypeError
 from taichi_forge.lang.expr import Expr
 from taichi_forge.lang.matrix import MatrixType
 from taichi_forge.lang.struct import StructType
@@ -239,6 +240,8 @@ def decl_acceleration_structure_arg(name, *, _origin=None):
 
 
 def decl_ret(dtype):
+    if isinstance(dtype, RefType):
+        raise TaichiTypeError("Returning ti.ref() is unsupported. Use a reference parameter for writeback.")
     if isinstance(dtype, StructType):
         dtype = dtype.dtype
     if isinstance(dtype, MatrixType):

@@ -313,6 +313,9 @@ Note that you must type hint the function arguments.
 
 #### Passing a scalar by reference
 The Taichi real function also supports passing a scalar by reference. To do this, you need to wrap the type hint with `ti.ref()`.
+Pass a variable or an indexed storage element with exactly the declared scalar type.
+Writes update that storage directly, including when two reference arguments refer to the same element.
+`ti.ref()` is supported only on parameters. To write a result into the caller's storage, take the destination as a reference parameter.
 
 Here is an example of passing an integer by reference:
 

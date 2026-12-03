@@ -438,6 +438,54 @@ def test_ref_atomic():
     bar()
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], default_fp=ti.f64)
+def test_ref_requires_addressable_storage_of_the_declared_type():
+    @ti.real_func
+    def increment(dst: ti.ref(float)):
+        dst += 0.25
+
+    @ti.real_func
+    def forward(dst: ti.ref(ti.f64)):
+        increment(dst)
+
+    @ti.kernel
+    def valid() -> ti.f64:
+        value = 1.5
+        forward(value)
+        return value
+
+    @ti.kernel
+    def wrong_type():
+        value = ti.f32(1.5)
+        increment(value)
+
+    @ti.kernel
+    def temporary():
+        value = 1.5
+        increment(value + 1.0)
+
+    assert valid() == 1.75
+    with pytest.raises(ti.TaichiTypeError, match="Reference argument 'dst' expects f64, got f32"):
+        wrong_type._primal.ensure_compiled()
+    with pytest.raises(ti.TaichiTypeError, match="Reference argument 'dst' requires addressable storage"):
+        temporary._primal.ensure_compiled()
+
+
+@test_utils.test(arch=ti.cpu)
+def test_ref_return_reports_unsupported_result():
+    @ti.real_func
+    def ref_result(dst: ti.ref(ti.i32)) -> ti.ref(ti.i32):
+        return dst
+
+    @ti.kernel
+    def caller() -> ti.i32:
+        value = 1
+        return ref_result(value)
+
+    with pytest.raises(ti.TaichiTypeError, match=r"Returning ti\.ref\(\) is unsupported"):
+        caller._primal.ensure_compiled()
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], debug=True)
 def test_func_ndarray_arg():
     vec3 = ti.types.vector(3, ti.f32)

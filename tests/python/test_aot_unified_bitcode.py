@@ -1262,6 +1262,60 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
         ti.reset()
 
 
+def test_unified_reference_edit_preserves_last_valid_build(tmp_path, monkeypatch):
+    import numpy as np
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "writeback.py"
+    original = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.real_func
+        def add(dst: ti.ref(ti.i32), src: ti.ref(ti.i32)):
+            dst = dst + 1
+            dst = dst + src
+        @ti.kernel
+        def update(data: ti.types.ndarray(ti.i32, 1), j: ti.i32):
+            add(data[0], data[j])
+        """)
+    receipt = tmp_path / "receipt"
+
+    def export(name, source):
+        path.write_text(source, encoding="utf8")
+        cache = FrozenBuildCache(receipt, inputs=[src], toolchain=[], settings="writeback",
+                                 unified_library=(src, tmp_path / "cache"))
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), tmp_path / name, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+
+    def verify(name, same, separate):
+        with Runtime("cpu") as rt, load_package(rt, tmp_path / name) as pkg:
+            data = rt.ndarray("i32", (2,))
+            for index, expected in enumerate((same, separate)):
+                data.write(np.array([10, 4], np.int32).tobytes())
+                pkg.host.update(data, index)
+                np.testing.assert_array_equal(np.frombuffer(data.read(), np.int32), [expected, 4])
+
+    export("seed", original)
+    published = (receipt / "last-build").read_bytes()
+    with pytest.raises(ti.aot.PackageExportError, match="Reference argument 'dst' expects f32, got i32"):
+        export("invalid", original.replace("dst: ti.ref(ti.i32)", "dst: ti.ref(ti.f32)") + "\n")
+    assert not (tmp_path / "invalid").exists()
+    assert (receipt / "last-build").read_bytes() == published
+    verify("seed", 22, 15)
+
+    edited = original.replace("dst + 1", "dst + 3")
+    export("repaired", edited)
+    verify("repaired", 26, 17)
+    export("by_value", edited.replace("src: ti.ref(ti.i32)", "src: ti.i32"))
+    verify("by_value", 23, 17)
+
+
 def test_unified_scalar_return_cast_only_rebuilds_users_when_result_type_changes(tmp_path, monkeypatch):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import load_package
