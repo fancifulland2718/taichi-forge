@@ -177,7 +177,7 @@ class _CaptureScope:
         return records.items() if index is None else index.find(signature, resources, layouts)
 
 
-def _scalar_kernel_inputs(kernel, modules):
+def _scalar_kernel_inputs(kernel, modules, *, capture_helpers=False):
     """Dependency identity for free, lexically closed scalar numerical code.
 
     Inspect syntax as well as live code: Python bytecode can fold a branch
@@ -217,7 +217,9 @@ def _scalar_kernel_inputs(kernel, modules):
                 value = function.__globals__.get(name, function.__builtins__.get(name))
                 if inspect.isfunction(value) and getattr(value, "_is_taichi_function", False):
                     helper = value.func
-                    if helper.is_real_function or helper.pyfunc:
+                    # Unified exports need the typed call sites for subsequent
+                    # helper edits. Their capture cache also restores the root.
+                    if capture_helpers or helper.is_real_function or helper.pyfunc:
                         raise _UntrackedInput()
                     target = helper.func
                     facts[name] = (target.__module__, target.__qualname__)
@@ -465,7 +467,8 @@ class PackageBuildCache:
     def scalar_object_key(self, kernel):
         if not self.objects_enabled:
             return None
-        dependencies = _scalar_kernel_inputs(kernel, self.modules)
+        unified = self.build_settings["artifact_format"] == "unified-bc-library"
+        dependencies = _scalar_kernel_inputs(kernel, self.modules, capture_helpers=unified)
         if dependencies is None:
             return None
         if self.object_context is None:

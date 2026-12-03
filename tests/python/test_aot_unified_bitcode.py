@@ -808,6 +808,64 @@ def test_standard_unified_recipe_tracks_declared_external_inputs(tmp_path, monke
     assert FrozenBuildCache.for_unified(cache, source) is None
 
 
+@pytest.mark.parametrize("outlined_baseline", [False, True])
+def test_new_kernel_publishes_first_use_of_value_helper(tmp_path, monkeypatch, outlined_baseline):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "first_use.py"
+    initial = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.func
+        def advance(x: ti.i32) -> ti.i32:
+            return x + 3
+        @ti.func
+        def scale(x: ti.i32) -> ti.i32:
+            return x * 2
+        @ti.kernel
+        def existing(x: ti.i32) -> ti.i32:
+            return x + 1
+        """)
+    if outlined_baseline:
+        initial = initial.replace("return x + 1", "return advance(x)")
+    added = initial + "@ti.kernel\ndef added(x: ti.i32) -> ti.i32:\n    return scale(x)\n"
+    for label, source, expected in (("seed", initial, None), ("insert", added, 10),
+                                    ("edit", added.replace("x * 2", "x * 4"), 20)):
+        path.write_text(source, encoding="utf8")
+        sys.modules.pop(path.stem, None)
+        cache = tmp_path / "cache"
+        frozen = FrozenBuildCache(cache / "receipt", inputs=[src], toolchain=[], settings="first-use",
+                                  unified_library=(src, cache))
+        output = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=frozen)
+        finally:
+            sys.modules.pop(path.stem, None)
+        state = json.loads((cache / "unified/latest.json").read_bytes())
+        with zipfile.ZipFile(output / "code.tcm") as archive:
+            index = json.loads(archive.read("unified_llvm.json"))
+        if label == "seed":
+            assert (index["version"] == 5) == outlined_baseline
+        elif label == "insert":
+            assert state["produce"]["rebuilt_kernel"] == "first_use.added"
+            assert "first_use.scale" in state["value_types"]
+            inserted_roots = index["entries"]
+        else:
+            assert state["produce"]["standalone_value_functions"] == ["first_use.scale"]
+            assert state["produce"]["value_function_emissions"] == 1
+            assert state["produce"]["helper_caller_relinks"] == 0
+            assert state["produce"]["unified_root_emissions"] == 0
+            assert index["entries"] == inserted_roots
+        with Runtime("cpu") as rt, load_package(rt, output) as pkg:
+            assert pkg.host.existing(5) == (8 if outlined_baseline else 6)
+            if expected is not None:
+                assert pkg.host.added(5) == expected
+
+
 def test_frozen_independent_kernel_insertions_follow_names(tmp_path, monkeypatch):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import Runtime, load_package
@@ -912,7 +970,7 @@ def test_unused_helper_edit_then_first_caller(tmp_path, monkeypatch):
 
 
 def test_unused_helper_requires_complete_device_and_host_evidence(tmp_path):
-    from taichi_forge_build._helper_relink import unused_helper
+    from taichi_forge_build._helper_relink import unreferenced_helpers, unused_helper
 
     src = tmp_path / "src"
     src.mkdir()
@@ -934,6 +992,9 @@ def test_unused_helper_requires_complete_device_and_host_evidence(tmp_path):
     assert not unused(rejected={name: ["failed configuration"]})
     assert not unused(unreplayable_callables=[name])
     assert not unused(uncaptured_imports=["unmapped native dependency"])
+    # A previously inlined call can survive in an old entry without a typed route.
+    entry = dict(definitions=["consumer.run"], dependencies={"functions": [["scale", ["mathlib", "scale"]]]})
+    assert unreferenced_helpers(dict(manifest, entries={"run": entry}), deps, {name, "mathlib.other"}) == {"mathlib.other"}
     (src / "consumer.py").write_text("from mathlib import scale as graph_callback")
     assert not unused()
     (src / "consumer.py").write_text("import mathlib as lib")

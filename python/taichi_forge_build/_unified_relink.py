@@ -330,11 +330,14 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
                 if retained:
                     bindings.setdefault(name, []).append([slot, digest, retained])
         routes, implementations = {}, {}
-        if old.index["version"] == 5:
+        first_uses = getattr(part, "first_value_uses", ())
+        if old.index["version"] == 5 or first_uses:
             from ._value_functions import merge_routes, value_types
 
-            routes = json.loads(old.archive.source.read("value_routes.json"))
-            implementations = json.loads(old.archive.source.read("value_implementations.json"))
+            if old.index["version"] == 5:
+                routes = json.loads(old.archive.source.read("value_routes.json"))
+                implementations = json.loads(old.archive.source.read("value_implementations.json"))
+            routes.update((name, {}) for name in first_uses if name not in routes)
             current_routes = getattr(part, "value_routes", None)
             if current_routes is None:
                 current_routes = (json.loads(part.archive.source.read("value_routes.json"))

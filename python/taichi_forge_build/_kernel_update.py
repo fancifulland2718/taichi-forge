@@ -9,7 +9,7 @@ import sys
 from zipfile import BadZipFile, ZipFile
 
 from . import _root_update
-from ._helper_relink import affected_entries, numerical_actions, replacement_symbols, unused_helper
+from ._helper_relink import affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper
 from ._numerical_slice import SliceUnavailable
 from ._sealed_callers import SealedCallers
 from ._unified_relink import (
@@ -374,7 +374,7 @@ def rebuild(work, request, recovery):
             part = View(compiled, partial_archive)
             if sealed:
                 sealed.complete(old, part, current, work, request.get("options") or {})
-                if old.index["version"] == 5:
+                if old.index["version"] == 5 or part.index["version"] == 5:
                     # The sealed entries are added after the worker wrote its
                     # archive. Include their actual typed call records at link.
                     from ._value_functions import value_function_index
@@ -386,6 +386,12 @@ def rebuild(work, request, recovery):
                 direct_targets = sealed.bind_dispatch(old, part)
                 sealed.bind_host(old, part, direct_targets)
             current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
+            # A first use can publish the same typed calls as a cold build.
+            # Existing uncovered callers would still need rebuilding after an edit.
+            new_names = set(partial_state.get("value_types", ())).difference(
+                table, partial_state.get("value_exclusions", ()))
+            part.first_value_uses = (unreferenced_helpers(old.manifest, deps, new_names)
+                                     if old.index["version"] != 4 else set())
             if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
                 return False
             stage = work / "complete"
@@ -466,7 +472,7 @@ def rebuild(work, request, recovery):
     records.write_bytes(encoded(committed))
     excluded = set(partial_state.get("value_exclusions", ()))
     state["value_types"] = {name: variants for name, variants in getattr(part, "linked_value_types", {}).items()
-                            if name in table and name not in excluded}
+                            if (name in table or name in part.first_value_uses) and name not in excluded}
     # Only the last transition is retained. The next build collects rows for
     # its live captures again, dropping any obsolete rows from this transition.
     packed = encoded(rows)

@@ -30,19 +30,26 @@ def affected_entries(manifest, deps, kernels, helpers):
     return {s: manifest["entries"][s]["definition"] for s in sorted(symbols)}
 
 
+def unreferenced_helpers(manifest, deps, candidates):
+    """Names without device users in the published baseline, including rejected choices."""
+    if not candidates or deps["uncaptured_imports"] != [] or deps["unreplayable_callables"] is None:
+        return set()
+    remaining = set(candidates).difference(deps["users"], deps["rejected"], deps["unreplayable_callables"],
+                                           manifest.get("function_entries", {}), manifest["closure_entries"])
+    for entry in manifest["entries"].values():
+        if not remaining or "dependencies" not in entry:
+            return set()
+        remaining.difference_update(entry["definitions"])
+        remaining.difference_update(".".join(ref[:2]) for refs in entry["dependencies"].values() for _, ref in refs)
+    return remaining
+
+
 def unused_helper(manifest, deps, name, source, baseline):
     """An unchanged public surface can reuse its code when this device body has no consumers."""
     module, _, leaf = name.rpartition(".")
     if (module not in manifest["sources"] or module in manifest.get("jit_dependency_modules", ())
-            or name in manifest.get("function_entries", {}) or name in manifest["closure_entries"]
-            or deps["uncaptured_imports"] != [] or deps["unreplayable_callables"] is None
-            or name in deps["unreplayable_callables"] or name in deps["users"] or name in deps["rejected"]):
+            or not unreferenced_helpers(manifest, deps, (name,))):
         return False
-    for entry in manifest["entries"].values():
-        if name in entry["definitions"] or "dependencies" not in entry:
-            return False
-        if any(".".join(ref[:2]) == name for refs in entry["dependencies"].values() for _, ref in refs):
-            return False
     # Capture covers device calls, including indirect ones. Also check the
     # Python inputs: declaration/graph discovery can inspect an uncalled body.
     # A mention is sufficient to retain the existing, wider rebuild.
