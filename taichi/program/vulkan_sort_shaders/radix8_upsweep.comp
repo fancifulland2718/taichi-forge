@@ -41,6 +41,17 @@ void main() {
   }
   barrier();
 
-  partition_hist.data[part * 256u + lid] = local_hist[lid];
-  atomicAdd(global_hist.data[lid], local_hist[lid]);
+  // Each row holds 256 counts and the sole live digit, or 256 if mixed.
+  if (lid == 0u) {
+    uint digit = (keys_in.data[partition_start] >> params.shift) & 255u;
+    uint live_count = min(2048u, n - partition_start);
+    uint expected = digit == 255u ? 2048u : live_count;
+    partition_hist.data[part * 257u + 256u] =
+        local_hist[digit] == expected ? digit : 256u;
+  }
+  uint count = local_hist[lid];
+  partition_hist.data[part * 257u + lid] = count;
+  if (count != 0u) {
+    atomicAdd(global_hist.data[lid], count);
+  }
 }

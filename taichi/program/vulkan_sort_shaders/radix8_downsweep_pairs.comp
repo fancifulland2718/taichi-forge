@@ -82,6 +82,19 @@ void main() {
     return;
   }
 
+  // The upsweep marked runs that can be scattered intact and in order.
+  uint uniform_digit = partition_hist.data[part * 257u + 256u];
+  if (uniform_digit < 256u) {
+    uint base = global_hist.data[uniform_digit] +
+                partition_hist.data[part * 257u + uniform_digit];
+    uint count = min(2048u, n - partition_start);
+    for (uint i = lid; i < count; i += 256u) {
+      keys_out.data[base + i] = keys_in.data[partition_start + i];
+      values_out.data[base + i] = values_in.data[partition_start + i];
+    }
+    return;
+  }
+
   if (lid < 256u) {
     for (uint i = 0u; i < subgroup_count; ++i) {
       local_hist[subgroup_count * lid + i] = 0u;
@@ -98,7 +111,6 @@ void main() {
   uint local_digits[8];
   uint local_offsets[8];
   uint local_destinations[8];
-  uint wave_counts[8];
 
   for (uint i = 0u; i < 8u; ++i) {
     uint key_index =
@@ -116,13 +128,16 @@ void main() {
     uvec4 mask = same_digit_mask(digit);
     uint wave_offset = subgroupBallotExclusiveBitCount(mask);
     uint radix_count = ballot_count(mask);
+    // Only this subgroup accesses its column until the workgroup scan.
+    // Save the preceding rows' count while the matching lanes still agree.
+    uint slot = subgroup_count * digit + subgroup_id;
+    uint previous = local_hist[slot];
+    local_offsets[i] = previous + wave_offset;
+    subgroupBarrier();
     if (wave_offset == 0u) {
-      atomicAdd(local_hist[subgroup_count * digit + subgroup_id], radix_count);
-      wave_counts[i] = radix_count;
-    } else {
-      wave_counts[i] = 0u;
+      local_hist[slot] = previous + radix_count;
     }
-    local_offsets[i] = wave_offset;
+    subgroupBarrier();
   }
   barrier();
 
@@ -170,18 +185,13 @@ void main() {
   for (uint i = 0u; i < 8u; ++i) {
     uint digit = local_digits[i];
     local_offsets[i] += local_hist[subgroup_count * digit + subgroup_id];
-    barrier();
-    if (wave_counts[i] > 0u) {
-      atomicAdd(local_hist[subgroup_count * digit + subgroup_id], wave_counts[i]);
-    }
-    barrier();
   }
 
   if (lid < 256u) {
-    uint previous = lid == 0u ? 0u : local_hist[subgroup_count * lid - 1u];
+    uint digit_start = local_hist[subgroup_count * lid];
     local_hist_sum[lid] =
-        global_hist.data[lid] + partition_hist.data[part * 256u + lid] -
-        previous;
+        global_hist.data[lid] + partition_hist.data[part * 257u + lid] -
+        digit_start;
   }
   barrier();
 

@@ -39,6 +39,8 @@ constexpr uint32_t kBlockSize = 256;
 constexpr uint32_t kSingleChunkPrefixMaxBlocks = 32;
 constexpr uint32_t kInlineChunkPrefixMaxChunks = 4;
 constexpr uint32_t kRadix8Bins = 256;
+// Each histogram row ends with the uniform live digit, or kRadix8Bins.
+constexpr uint32_t kRadix8PartitionWords = kRadix8Bins + 1;
 constexpr uint32_t kRadix8PartitionSize = 2048;
 constexpr uint32_t kHistogramPrivateChunkSize = 2048;
 constexpr uint32_t kReducePrivateChunkSize = 2048;
@@ -1801,6 +1803,7 @@ struct VulkanRadixSortCache {
   std::unique_ptr<ShaderResourceSet> gather_high32_bindings;
   std::unique_ptr<ShaderResourceSet> gather_keys_bindings;
   std::unique_ptr<ShaderResourceSet> gather_values_bindings;
+  VulkanRwBufferReplay<2> radix8_spine_replay;
   std::array<VulkanRwBufferReplay<3>, 4> radix8_upsweep_replay;
   std::array<VulkanRwBufferReplay<4>, 4> radix8_downsweep_keys_replay;
   std::array<VulkanRwBufferReplay<6>, 4> radix8_downsweep_pairs_replay;
@@ -1856,6 +1859,7 @@ struct VulkanRadixSortCache {
     gather_high32_bindings.reset();
     gather_keys_bindings.reset();
     gather_values_bindings.reset();
+    radix8_spine_replay.reset();
     for (auto &replay : radix8_upsweep_replay) {
       replay.reset();
     }
@@ -2796,7 +2800,7 @@ struct VulkanRadixSortCache {
     if (use_radix8) {
       const size_t global_hist_bytes = kRadix8Bins * sizeof(uint32_t);
       const size_t partition_hist_bytes =
-          requested_partitions * kRadix8Bins * sizeof(uint32_t);
+          requested_partitions * kRadix8PartitionWords * sizeof(uint32_t);
       radix8_global_hist = alloc_storage(global_hist_bytes);
       radix8_partition_hist = alloc_storage(partition_hist_bytes);
       cached_bytes += global_hist_bytes + partition_hist_bytes;
@@ -17845,7 +17849,8 @@ VulkanSortRecording prepare_vulkan_sort_recording(
       cache.inline_chunk_prefix_allowed;
   const size_t radix8_global_hist_bytes = kRadix8Bins * sizeof(uint32_t);
   const size_t radix8_partition_hist_bytes =
-      static_cast<size_t>(radix8_partitions) * kRadix8Bins * sizeof(uint32_t);
+      static_cast<size_t>(radix8_partitions) * kRadix8PartitionWords *
+      sizeof(uint32_t);
   cache.ensure_sort_pipelines(device, key_type, use_values, raw64_values,
                               use_index_sort, use_radix8,
                               inline_chunk_offsets);
@@ -17920,6 +17925,21 @@ VulkanSortRecording prepare_vulkan_sort_recording(
           profiled_buffer_barrier(cmdlist, dst_alloc, profile);
         };
 
+        auto record_radix8_spine = [&]() {
+          auto *bindings =
+              cache.cached_resource_set(cache.radix8_spine_bindings, profile);
+          auto &replay = cache.radix8_spine_replay;
+          profiled_replay_rw_buffer(replay, bindings, 0, cache.radix8_global_hist,
+                                    0, radix8_global_hist_bytes, profile);
+          profiled_replay_rw_buffer(replay, bindings, 1,
+                                    cache.radix8_partition_hist, 0,
+                                    radix8_partition_hist_bytes, profile);
+          dispatch_pipeline(cmdlist, cache.radix8_spine.get(), bindings,
+                            kRadix8Bins, 1, 1,
+                            scope_name("vulkan_sort_radix8_spine"), profile);
+          profiled_buffer_barrier(cmdlist, cache.radix8_global_hist, profile);
+          profiled_buffer_barrier(cmdlist, cache.radix8_partition_hist, profile);
+        };
         auto record_radix32_index_sort = [&]() {
           if (use_radix8) {
             DeviceAllocation key_read = cache.key_in;
@@ -17955,29 +17975,7 @@ VulkanSortRecording prepare_vulkan_sort_recording(
                 profiled_buffer_barrier(cmdlist, cache.radix8_partition_hist,
                                         profile);
               }
-              {
-                const bool init_static_bindings =
-                    !cache.radix8_spine_bindings;
-                ShaderResourceSet *bindings =
-                    cache.cached_resource_set(cache.radix8_spine_bindings,
-                                              profile);
-                if (init_static_bindings) {
-                  profiled_rw_buffer(bindings, 0,
-                                     cache.radix8_global_hist.get_ptr(0),
-                                     radix8_global_hist_bytes, profile);
-                  profiled_rw_buffer(bindings, 1,
-                                     cache.radix8_partition_hist.get_ptr(0),
-                                     radix8_partition_hist_bytes, profile);
-                }
-                dispatch_pipeline(cmdlist, cache.radix8_spine.get(), bindings,
-                                  kRadix8Bins, 1, 1,
-                                  scope_name("vulkan_sort_radix8_spine"),
-                                  profile);
-                profiled_buffer_barrier(cmdlist, cache.radix8_global_hist,
-                                        profile);
-                profiled_buffer_barrier(cmdlist, cache.radix8_partition_hist,
-                                        profile);
-              }
+              record_radix8_spine();
               {
                 ShaderResourceSet *bindings = cache.cached_resource_set(
                     cache.radix8_downsweep_pairs_bindings[pass], profile);
@@ -18230,28 +18228,7 @@ VulkanSortRecording prepare_vulkan_sort_recording(
               profiled_buffer_barrier(cmdlist, cache.radix8_partition_hist,
                                       profile);
             }
-            {
-              const bool init_static_bindings = !cache.radix8_spine_bindings;
-              ShaderResourceSet *bindings =
-                  cache.cached_resource_set(cache.radix8_spine_bindings,
-                                            profile);
-              if (init_static_bindings) {
-                profiled_rw_buffer(bindings, 0,
-                                   cache.radix8_global_hist.get_ptr(0),
-                                   radix8_global_hist_bytes, profile);
-                profiled_rw_buffer(bindings, 1,
-                                   cache.radix8_partition_hist.get_ptr(0),
-                                   radix8_partition_hist_bytes, profile);
-              }
-              dispatch_pipeline(cmdlist, cache.radix8_spine.get(),
-                                bindings, kRadix8Bins, 1, 1,
-                                scope_name("vulkan_sort_radix8_spine"),
-                                profile);
-              profiled_buffer_barrier(cmdlist, cache.radix8_global_hist,
-                                      profile);
-              profiled_buffer_barrier(cmdlist, cache.radix8_partition_hist,
-                                      profile);
-            }
+            record_radix8_spine();
             if (use_values) {
               ShaderResourceSet *bindings = cache.cached_resource_set(
                   cache.radix8_downsweep_pairs_bindings[pass], profile);

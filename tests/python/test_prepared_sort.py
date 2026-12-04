@@ -39,6 +39,37 @@ def test_prepared_sort_misaligned_wide_keys_and_views():
     plan.close()
 
 
+@pytest.mark.parametrize("value_dtype", [None, ti.u32, ti.u64])
+@test_utils.test(arch=[ti.cuda, ti.vulkan])
+def test_prepared_sort_mixed_radix_partitions(value_dtype):
+    # Two complete partitions share the same low byte, separated by a mixed
+    # partition. The final, short partition includes real maximum keys.
+    n = 3 * 2048 + 33
+    rng = np.random.default_rng(5090)
+    source = rng.integers(0, 16, n, dtype=np.uint32) << 8
+    source[:2048] |= 127
+    source[2048:4096] |= rng.integers(0, 256, 2048, dtype=np.uint32)
+    source[4096:6144] |= 127
+    keys = ti.ndarray(ti.u32, n)
+    values = ti.ndarray(value_dtype, n) if value_dtype is not None else None
+    if values is not None:
+        ordinals = np.arange(n, dtype=np.uint32 if value_dtype == ti.u32 else np.uint64)
+        if value_dtype == ti.u64:
+            ordinals |= np.uint64(1 << 40)
+    with ti.algorithms.prepare_sort(keys, values) as plan:
+        # The final live digit can match or differ from the virtual padding.
+        for tail in (np.iinfo(np.uint32).max, 127):
+            source[6144:] = tail
+            keys.from_numpy(source)
+            if values is not None:
+                values.from_numpy(ordinals)
+            plan.run()
+            order = np.argsort(source, kind="stable")
+            np.testing.assert_array_equal(keys.to_numpy(), source[order])
+            if values is not None:
+                np.testing.assert_array_equal(values.to_numpy(), ordinals[order])
+
+
 @pytest.mark.parametrize("storage", ("ndarray", "field", "view"))
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], vulkan_sparse_experimental=False)
 def test_prepared_sort_cold_binding_stability_and_graph(storage, monkeypatch):

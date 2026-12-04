@@ -21,7 +21,7 @@ void main() {
   uint subgroup_id = gl_SubgroupID;
   uint subgroup_count = gl_NumSubgroups;
   uint digit = gl_WorkGroupID.x;
-  uint partition_count = partition_hist.data.length() / 256u;
+  uint partition_count = partition_hist.data.length() / 257u;
 
   if (lid == 0u) {
     reduction = 0u;
@@ -31,7 +31,7 @@ void main() {
   for (uint base = 0u; base < partition_count; base += 256u) {
     uint part = base + lid;
     uint value = part < partition_count
-                     ? partition_hist.data[part * 256u + digit]
+                     ? partition_hist.data[part * 257u + digit]
                      : 0u;
     uint excl = subgroupExclusiveAdd(value) + reduction;
     uint sum = subgroupAdd(value);
@@ -53,7 +53,7 @@ void main() {
     barrier();
 
     if (part < partition_count) {
-      partition_hist.data[part * 256u + digit] =
+      partition_hist.data[part * 257u + digit] =
           excl + intermediate[subgroup_id];
     }
     barrier();
