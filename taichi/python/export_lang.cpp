@@ -2342,6 +2342,8 @@ void export_lang(py::module &m) {
              return ret;
            })
       .def("synchronize", &Program::synchronize)
+      .def("_try_submit_pending", &Program::try_submit_pending,
+           py::call_guard<py::gil_scoped_release>())
       .def("_vulkan_conditional_rendering_available", [](Program &program) {
         Device *device = program.get_graphics_device();
         return device != nullptr && device->supports_conditional_commands();

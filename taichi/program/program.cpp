@@ -7766,6 +7766,24 @@ StreamSemaphore Program::flush_if_pending() {
   return program_impl_->flush();
 }
 
+bool Program::try_submit_pending() {
+  ensure_runtime_submission_allowed("early queue submission");
+  if (compile_config().arch != Arch::vulkan ||
+      runtime_completion_detail::active_runtime_submission_program() == this ||
+      active_runtime_resource_graph_program == this) {
+    return false;
+  }
+  // Leave resource retirement and other submitters' batches in their hands.
+  // Fixed Vulkan graphs also own the Gfx host boundary directly.
+  RuntimeResourceSubmissionGuard guard(runtime_resource_submission_mutex_,
+                                      std::try_to_lock);
+  if (!guard.owns_lock()) {
+    return false;
+  }
+  auto *runtime = get_gfx_runtime_for_borrowing();
+  return runtime && runtime->try_submit_pending();
+}
+
 bool Program::has_pending_gfx_command_list() const {
   if (auto *gfx_program = dynamic_cast<GfxProgramImpl *>(program_impl_.get())) {
     return gfx_program->has_pending_command_list();

@@ -1098,6 +1098,20 @@ class PyTaichi:
         # must re-run the full sequence (root re-finalize etc.).
         self._materialize_dirty = True
 
+    def try_submit_pending(self):
+        # reset() retires the Program under this lock. A scheduling hint
+        # should yield to another thread's Graph execution or reset.
+        lock = self._graph_execution_runtime_lock
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            if self.prog is None:
+                raise TaichiRuntimeError("ti.runtime.submit_pending() requires ti.init()")
+            submit = getattr(self.prog, "_try_submit_pending", None)
+            return submit() if submit is not None else False
+        finally:
+            lock.release()
+
     def sync(self):
         if not _sync_diagnostics_enabled:
             self.materialize()

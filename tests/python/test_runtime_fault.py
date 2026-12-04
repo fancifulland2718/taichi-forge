@@ -100,6 +100,7 @@ def test_faulted_runtime_rejects_work_and_reset_creates_healthy_program():
         lambda: graph.submit({"dst": value}),
         lambda: graph.submit({"dst": value}, wait_mode="blocking"),
         ti.sync,
+        ti.runtime.submit_pending,
         prog._record_runtime_completion,
     ):
         with pytest.raises(RuntimeError) as exc_info:

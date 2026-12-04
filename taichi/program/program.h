@@ -733,6 +733,7 @@ class TI_DLL_EXPORT Program {
 
   StreamSemaphore flush();
   StreamSemaphore flush_if_pending();
+  bool try_submit_pending();
   bool has_pending_gfx_command_list() const;
 
   /**

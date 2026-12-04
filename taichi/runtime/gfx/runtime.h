@@ -843,6 +843,7 @@ class TI_DLL_EXPORT GfxRuntime {
   StreamSemaphore flush();
   StreamSemaphore record_completion_semaphore();
   StreamSemaphore flush_if_pending();
+  bool try_submit_pending();
   void begin_submission_batch();
   StreamSemaphore end_submission_batch();
   StreamGpuTiming begin_gpu_timing();
@@ -1231,6 +1232,7 @@ class TI_DLL_EXPORT GfxRuntime {
   std::unique_ptr<CommandList> current_cmdlist_{nullptr};
   high_res_clock::time_point current_cmdlist_pending_since_;
   size_t current_cmdlist_dispatch_count_{0};
+  size_t submission_batch_depth_{0};  // Protected by host_api_mutex_.
   bool cmdlist_lazy_submit_enabled_{false};
   size_t cmdlist_lazy_submit_min_dispatches_{8};
   bool debug_mode_{false};

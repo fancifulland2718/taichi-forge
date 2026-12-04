@@ -1781,6 +1781,10 @@ class Kernel:
                     "arguments, call ti.reset(), or raise the positive limit "
                     "in ti.init()."
                 )
+            if not for_aot:
+                # A new JIT specialization spends host time in lowering. Let
+                # the device start earlier work while that definition is built.
+                self.runtime.try_submit_pending()
             self._materialize_uncached(
                 key,
                 args,

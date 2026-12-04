@@ -8052,6 +8052,15 @@ StreamSemaphore GfxRuntime::flush_if_pending() {
   return flush();
 }
 
+bool GfxRuntime::try_submit_pending() {
+  std::unique_lock<std::recursive_mutex> lock(host_api_mutex_, std::try_to_lock);
+  if (!lock.owns_lock() || submission_batch_depth_ || !current_cmdlist_) {
+    return false;
+  }
+  flush();
+  return true;
+}
+
 StreamSemaphore GfxRuntime::record_completion_semaphore() {
   std::lock_guard<std::recursive_mutex> lock(host_api_mutex_);
   // Program holds its completion writer and resource boundary here. The
@@ -8076,6 +8085,7 @@ void GfxRuntime::begin_submission_batch() {
   try {
     flush_if_pending();
     device_->get_compute_stream()->begin_submission_batch();
+    ++submission_batch_depth_;
   } catch (...) {
     host_api_mutex_.unlock();
     throw;
@@ -8083,6 +8093,8 @@ void GfxRuntime::begin_submission_batch() {
 }
 
 StreamSemaphore GfxRuntime::end_submission_batch() {
+  TI_ASSERT(submission_batch_depth_ > 0);
+  --submission_batch_depth_;
   try {
     if (current_cmdlist_ || pending_graphics_completion_) {
       flush();

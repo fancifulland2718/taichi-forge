@@ -1,4 +1,4 @@
-"""Public runtime observability APIs for Taichi Forge."""
+"""Public runtime scheduling and observability APIs for Taichi Forge."""
 
 from __future__ import annotations
 
@@ -291,6 +291,17 @@ def fault_snapshot() -> FaultStatistics:
     )
 
 
+def submit_pending() -> bool:
+    """Offer pending eager Vulkan compute work to the queue before host work.
+
+    Returns True if this call submitted a recorded command list. CPU and
+    CUDA return False. If there is no pending list, or another submission
+    owns the batch, it returns False. Use ti.sync() or the operation's
+    ticket for completion.
+    """
+    return impl.get_runtime().try_submit_pending()
+
+
 def stats() -> RuntimeStatistics:
     """Return an immutable snapshot for the active Program generation."""
     prog = _require_program("stats")
@@ -523,5 +534,6 @@ __all__ = [
     "fault_snapshot",
     "stats",
     "startup_profile",
+    "submit_pending",
     "trace",
 ]
