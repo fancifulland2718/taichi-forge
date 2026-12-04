@@ -172,6 +172,19 @@ def test_artifact_qualification_targets_exact_policy_specialization():
 
 @test_utils.test(arch=[ti.cuda], offline_cache=False, kernel_profiler=False)
 def test_cuda_entry_max_registers_materializes_in_function_resources():
+    ordinary, inherited, explicit = _constitutive_register_counts()
+    assert ordinary > 24 and inherited > 24
+    assert explicit == 24
+
+
+@test_utils.test(arch=[ti.cuda], gpu_max_reg=24, offline_cache=False, kernel_profiler=False)
+def test_cuda_global_max_registers_reaches_ordinary_and_policy_entries():
+    ordinary, inherited, explicit = _constitutive_register_counts(explicit_limit=32)
+    assert 0 < ordinary <= 24 and 0 < inherited <= 24
+    assert 24 < explicit <= 32
+
+
+def _constitutive_register_counts(explicit_limit=24):
     count = 4096
     deformation = ti.Matrix.field(3, 3, dtype=ti.f32, shape=count)
     velocity_gradient = ti.Matrix.field(3, 3, dtype=ti.f32, shape=count)
@@ -215,13 +228,12 @@ def test_cuda_entry_max_registers_materializes_in_function_resources():
         constitutive_step,
         _KernelOptimizationSpec(
             backend=_BackendCodegenOptions(workgroup_size=128),
-            artifact=_ArtifactOptions(cuda_max_registers=24),
+            artifact=_ArtifactOptions(cuda_max_registers=explicit_limit),
             launch=_LaunchOptions(block_mode="require"),
         ),
     )
 
-    assert register_count(baseline) > 24
-    assert register_count(capped) == 24
+    return register_count(constitutive_step._primal), register_count(baseline), register_count(capped)
 
 
 @test_utils.test(arch=[ti.x64], offline_cache=False)

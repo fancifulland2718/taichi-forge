@@ -99,6 +99,9 @@
     CACHE_FIELD(gpu_compute_unit_count);
     CACHE_FIELD(gpu_subgroup_size);
     CACHE_FIELD(gpu_max_reg);
+    if (config.arch == Arch::cuda && config.gpu_max_reg > 0) {
+      CACHE_VALUE(std::string("cuda-inherited-entry-maxnreg-v1"));
+    }
     CACHE_FIELD(saturating_grid_dim);
     CACHE_FIELD(max_block_dim);
     CACHE_FIELD(cpu_max_num_threads);

@@ -3555,7 +3555,9 @@ LLVMCompiledTask TaskCodeGenLLVM::run_compilation() {
   if (compile_config.arch == Arch::cuda) {
     // CUDA specific metadata
     int min_blocks_per_sm = 2;
-    int max_registers = -1;
+    // Launch bounds take precedence over a module-wide driver register cap.
+    // Carry the inherited limit on each entry even for ordinary JIT kernels.
+    int max_registers = compile_config.gpu_max_reg;
     if (kernel->get_offload_execution_plan().has_value()) {
       TI_ERROR_IF(offloaded_tasks.size() != 1,
                   "offload execution plan codegen expected one emitted task");
@@ -3568,7 +3570,8 @@ LLVMCompiledTask TaskCodeGenLLVM::run_compilation() {
     } else if (const auto &spec = kernel->get_kernel_optimization_spec();
                spec.has_value()) {
       min_blocks_per_sm = spec->cuda_min_blocks_per_sm;
-      max_registers = spec->cuda_max_registers;
+      if (spec->cuda_max_registers >= 0)
+        max_registers = spec->cuda_max_registers;
     }
     for (const auto &task : offloaded_tasks) {
       llvm::Function *func = module->getFunction(task.name);
