@@ -4,7 +4,7 @@ import threading
 import time
 
 import numpy as np
-import taichi as ti
+import taichi_forge as ti
 
 faulthandler.dump_traceback_later(4, repeat=False)
 ti.init(arch=getattr(ti, sys.argv[1]), offline_cache=False)
