@@ -3475,7 +3475,7 @@ void export_lang(py::module &m) {
            py::call_guard<py::gil_scoped_release>())
       .def("_prepare_primitive_sort", &Program::prepare_primitive_sort,
            py::arg("keys"), py::arg("values") = nullptr,
-           py::arg("nan_policy") = 0,
+           py::arg("nan_policy") = 0, py::arg("begin_bit") = 0, py::arg("end_bit") = -1,
            py::call_guard<py::gil_scoped_release>())
       .def("_record_primitive_sort", &Program::record_primitive_sort,
              py::call_guard<py::gil_scoped_release>())
@@ -5966,6 +5966,7 @@ void export_lang(py::module &m) {
            tracked_native_program_method(&Program::vulkan_radix_sort_u32_ndarray), py::arg("keys"),
            py::arg("values"), py::arg("key_type"), py::arg("value_type"),
            py::arg("key_offset") = 0, py::arg("value_offset") = 0,
+           py::arg("begin_bit") = 0, py::arg("end_bit") = -1,
            py::call_guard<py::gil_scoped_release>())
       .def("vulkan_radix_sort_u32_keys_ndarray",
            [](Program *program, Ndarray *keys, int key_type) {

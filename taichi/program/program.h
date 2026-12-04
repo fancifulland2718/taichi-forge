@@ -1308,7 +1308,7 @@ class TI_DLL_EXPORT Program {
   std::shared_ptr<PreparedPrimitiveSort> prepare_primitive_sort(
       const storage::DenseStorageDescriptor &keys,
       const storage::DenseStorageDescriptor *values,
-      int nan_policy);
+      int nan_policy, int begin_bit = 0, int end_bit = -1);
   std::size_t execute_primitive_sort(const PreparedPrimitiveSort &plan);
   std::shared_ptr<PreparedPrimitiveRecording> record_primitive_sort(
       const PreparedPrimitiveSort &plan,
@@ -3319,7 +3319,8 @@ class TI_DLL_EXPORT Program {
                                             int key_type,
                                             int value_type,
                                             std::size_t key_offset = 0,
-                                            std::size_t value_offset = 0);
+                                            std::size_t value_offset = 0,
+                                            int begin_bit = 0, int end_bit = -1);
 
   std::size_t vulkan_radix_sort_u32_dense_field(SNode *keys,
                                                 SNode *values,

@@ -2446,12 +2446,16 @@ static std::size_t stable_radix_sort_impl(
     int nan_policy,
     void *stream,
     PrimitiveWorkspaceArena *workspace_arena,
-    void *fixed_workspace) {
+    void *fixed_workspace, int begin_bit, int end_bit) {
   TI_ERROR_IF(num_items < 0 || (has_values && value_words <= 0),
               "CUDA Driver stable sort received an invalid size.");
   TI_ERROR_IF(nan_policy != 0 && nan_policy != 1,
               "CUDA Driver stable sort received an invalid NaN policy.");
   const std::size_t key_size = sort_key_type_size(key_type);
+  const int width = static_cast<int>(key_size * 8);
+  if (end_bit == -1) end_bit = width;
+  TI_ERROR_IF(begin_bit < 0 || end_bit > width || begin_bit >= end_bit,
+              "Invalid CUDA radix bit range");
   const std::size_t key_words = key_size / sizeof(std::uint32_t);
   const std::size_t value_size =
       static_cast<std::size_t>(std::max(value_words, 0)) *
@@ -2503,16 +2507,17 @@ static std::size_t stable_radix_sort_impl(
   void *sortable_arg = sortable_a;
   void *indices_arg = indices_a;
   std::int32_t nan_policy_arg = nan_policy;
+  std::uint64_t mask = ~std::uint64_t{0} >> (64 - end_bit);
+  mask &= ~std::uint64_t{0} << begin_bit;
   std::vector<void *> init_args{
       &keys_arg,    &keys_offset_arg, &keys_stride_arg, &sortable_arg,
-      &indices_arg, &count_arg,       &nan_policy_arg};
+      &indices_arg, &count_arg,       &nan_policy_arg, &mask};
   CUDAContext::get_instance().launch(kernel.radix_init[type_index],
                                      "cuda_driver_radix_init", init_args, {},
                                      grid, kBlockDim, 0, stream);
 
-  const std::uint32_t bit_count = static_cast<std::uint32_t>(key_size * 8);
   std::uint32_t radix_block_count_arg = radix_block_count;
-  for (std::uint32_t bit = 0; bit < bit_count;
+  for (std::uint32_t bit = begin_bit; bit < static_cast<std::uint32_t>(end_bit);
        bit += kRadixBitsPerPass) {
     void *keys_in_arg = sortable_a;
     void *local_ranks_arg = local_ranks;
@@ -2626,11 +2631,11 @@ std::size_t driver_stable_radix_sort_strided(
     bool has_values,
     int nan_policy,
     void *stream,
-    PrimitiveWorkspaceArena *workspace_arena) {
+    PrimitiveWorkspaceArena *workspace_arena, int begin_bit, int end_bit) {
   return stable_radix_sort_impl(keys, values, num_items, key_type, value_words,
                                 keys_offset, keys_stride, values_offset,
                                 values_stride, has_values, nan_policy, stream,
-                                workspace_arena, nullptr);
+                                workspace_arena, nullptr, begin_bit, end_bit);
 }
 
 void driver_stable_sort_with_workspace(void *keys,
@@ -2639,13 +2644,13 @@ void driver_stable_sort_with_workspace(void *keys,
                                        CudaDriverSortKeyType key_type,
                                        int value_words,
                                        void *workspace,
-                                       void *stream) {
+                                       void *stream, int begin_bit, int end_bit) {
   TI_ERROR_IF(num_items > 1 && !workspace,
               "CUDA sort requires prepared workspace");
   stable_radix_sort_impl(keys, values, num_items, key_type, value_words, 0,
                          sort_key_type_size(key_type), 0,
                          static_cast<std::size_t>(value_words) * 4,
-                         value_words != 0, 0, stream, nullptr, workspace);
+                         value_words != 0, 0, stream, nullptr, workspace, begin_bit, end_bit);
 }
 
 }  // namespace taichi::lang::cuda

@@ -99,6 +99,10 @@ class PreparedSortPlan(_PreparedNativePlan):
     supports ``"bitwise"`` (the existing sortable-bit order). Other algorithms,
     descending order and raw provider selection are not options of this plan.
 
+    Optional [begin_bit, end_bit) bounds select bits of the normalized ascending
+    radix key (after signed/float ordering). Unselected bits compare equal.
+    Original key and payload records are preserved. The default uses every bit.
+
     Preparation validates layout, access and lifetime without sorting, issuing
     GPU work, synchronizing or allocating scratch. Backend pipelines/workspace
     remain lazy; GPU scratch is Program-owned and CPU scratch is plan-owned,
@@ -114,8 +118,9 @@ class PreparedSortPlan(_PreparedNativePlan):
     """
 
     _ad_kind = "sort"
+    supports_bit_range = True
 
-    def __init__(self, keys, values=None, *, nan_policy="last"):
+    def __init__(self, keys, values=None, *, nan_policy="last", begin_bit=0, end_bit=None):
         from taichi_forge.graph._ir import GraphAccess
         from taichi_forge.graph._native_definition import (
             NativeArrayBinding, NativeDefinition, NativeOperationBinding, NativeWorkload,
@@ -124,7 +129,16 @@ class PreparedSortPlan(_PreparedNativePlan):
         if nan_policy not in ("last", "bitwise"):
             raise ValueError("Prepared sort nan_policy must be 'last' or 'bitwise'")
         owners = (keys,) if values is None else (keys, values)
-        definition = NativeDefinition("builtin", "sort", {"nan_policy": nan_policy})
+        if type(begin_bit) is not int or (end_bit is not None and type(end_bit) is not int):
+            raise TypeError("Sort bit bounds must be integers")
+        if not 0 <= begin_bit < 64 or (end_bit is not None and not begin_bit < end_bit <= 64):
+            raise ValueError("Invalid radix sort bit range")
+        bit_range = {}
+        if begin_bit:
+            bit_range["begin_bit"] = begin_bit
+        if end_bit is not None:
+            bit_range["end_bit"] = end_bit
+        definition = NativeDefinition("builtin", "sort", {"nan_policy": nan_policy, **bit_range})
         native_binding = NativeOperationBinding(
             definition,
             tuple(
@@ -146,6 +160,7 @@ class PreparedSortPlan(_PreparedNativePlan):
             descriptions[0].descriptor,
             None if values is None else descriptions[1].descriptor,
             0 if definition.parameters["nan_policy"] == "last" else 1,
+            **bit_range,
         )
         self._workload = NativeWorkload(
             (int(descriptions[0].descriptor.index_shape[0]),), "sort_record", "forge", "no_op"
@@ -168,6 +183,7 @@ class PreparedSortPlan(_PreparedNativePlan):
             "value_dtype": None if values is None else str(descriptions[1].descriptor.scalar_type),
             "value_element_shape": [] if values is None else list(descriptions[1].descriptor.element_shape),
             "nan_policy": definition.parameters["nan_policy"],
+            **bit_range,
             "ascending": True,
             "stable": True,
         }
@@ -176,17 +192,19 @@ class PreparedSortPlan(_PreparedNativePlan):
         self._workspace_effect = "forge-native-sort-workspace"
 
 
-def prepare_sort(keys, values=None, *, count=None, nan_policy="last"):
+def prepare_sort(keys, values=None, *, count=None, nan_policy="last", begin_bit=0, end_bit=None):
     """Prepare a stable full-range or device-count prefix sort.
 
     With ``count``, use :class:`PreparedPrefixSortPlan`: preallocated scratch,
     preserved tail, device overflow status, and a capturable Graph action.
     """
     if count is not None:
+        if begin_bit != 0 or end_bit is not None:
+            raise ValueError("Device-count prefix sort requires the full key width")
         from ._prepared_prefix_sort import PreparedPrefixSortPlan
 
         return PreparedPrefixSortPlan(keys, values, count=count, nan_policy=nan_policy)
-    return PreparedSortPlan(keys, values, nan_policy=nan_policy)
+    return PreparedSortPlan(keys, values, nan_policy=nan_policy, begin_bit=begin_bit, end_bit=end_bit)
 
 
 def _native_recording(plan):

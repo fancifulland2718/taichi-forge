@@ -42,7 +42,11 @@ def operation_bindings(operation):
                 raise ValueError("Invalid component native ray instance refit definition")
             ports = list(bindings.items())
         elif operation["operation"] == "sort":
-            if (parameters != {"nan_policy": "last"} or not {"keys"} <= set(bindings)
+            if (not isinstance(parameters, dict) or parameters.get("nan_policy") != "last"
+                    or set(parameters) - {"nan_policy", "begin_bit", "end_bit"}
+                    or any(type(parameters[k]) is not int for k in ("begin_bit", "end_bit") if k in parameters)
+                    or not 0 <= parameters.get("begin_bit", 0) < parameters.get("end_bit", 64) <= 64
+                    or not {"keys"} <= set(bindings)
                     or set(bindings) - {"keys", "values"}):
                 raise ValueError("Invalid component prepared sort definition")
             ports = list(bindings.items())

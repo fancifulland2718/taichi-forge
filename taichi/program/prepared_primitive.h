@@ -67,6 +67,7 @@ class PreparedPrimitiveSort {
   int key_type_{0};
   int value_type_{0};
   int nan_policy_{0};
+  int begin_bit_{0}, end_bit_{-1};
   std::size_t key_bytes_{0};
   std::size_t value_bytes_{0};
 };

@@ -23,6 +23,7 @@ def test_prepared_tensor_sort_aot_views_fields_and_downstream_grad(
         (1, ti.i64, np.int64, (2, 2), "ndarray"),
         (2, ti.f32, np.float32, (3,), "field"),
         (4, ti.i32, np.int32, (3,), "ndarray"),
+        (5, ti.i32, np.int32, (3,), "view"),
     ):
         n = 19 if storage == "view" else 17
         keys = ti.ndarray(ti.u64, n)
@@ -46,7 +47,8 @@ def test_prepared_tensor_sort_aot_views_fields_and_downstream_grad(
             owners = [
                 ti.experimental.ndarray_view(a, slices=(selection,)) for a in owners
             ]
-        prepared = ti.algorithms.prepare_sort(*owners)
+        bit_range = dict(begin_bit=1, end_bit=3) if index == 5 else {}
+        prepared = ti.algorithms.prepare_sort(*owners, **bit_range)
         # Diagnostics are not the authority for a command's frozen semantics.
         prepared._description["nan_policy"] = "bitwise"
         builder = ti.graph.GraphBuilder()
@@ -71,7 +73,7 @@ def test_prepared_tensor_sort_aot_views_fields_and_downstream_grad(
             document = json.loads(plan.to_json())
             assert [op["kind"] for op in document["operations"]] == ["native"]
             assert document["operations"][0]["operation"] == "sort"
-            assert document["operations"][0]["parameters"] == {"nan_policy": "last"}
+            assert document["operations"][0]["parameters"] == {"nan_policy": "last", **bit_range}
             if storage == "field":
                 # Exercise the automatically reconstructed private Field via
                 # public IO; copies preserve raw bits without a helper kernel.
@@ -123,9 +125,10 @@ def test_prepared_tensor_sort_aot_views_fields_and_downstream_grad(
                 patch.setattr(NativeDefinition, "parameter_dict", no_cold_conversion)
                 patch.setattr(NativeOperationBinding, "lower", no_cold_conversion)
                 (prepared.run if shift == 0 else lambda: graph.run({}))()
+            ranks = (source & np.uint64(6)) if bit_range else source
             order = np.arange(n)
             order[selection] = order[selection][
-                np.argsort(source[selection], kind="stable")
+                np.argsort(ranks[selection], kind="stable")
             ]
             assert keys.to_numpy().tobytes() == source[order].tobytes()
             assert values.to_numpy().tobytes() == payload[order].tobytes()

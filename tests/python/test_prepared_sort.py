@@ -262,3 +262,60 @@ def test_prepared_sort_between_producer_and_consumer_and_async_close():
     original = (np.arange(n) * 17 + 11) % 31
     order = np.argsort(original, kind="stable")
     np.testing.assert_array_equal(output.to_numpy(), original[order] * 10000 + order)
+
+
+@pytest.mark.parametrize("dtype,np_type,begin,end", [
+    (ti.u32, np.uint32, 7, 11), (ti.i32, np.int32, 29, 32),
+    (ti.f32, np.float32, 3, 9), (ti.u64, np.uint64, 31, 36),
+    (ti.i64, np.int64, 0, 44), (ti.f64, np.float64, 34, 63),
+])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
+def test_prepared_sort_selected_bits(dtype, np_type, begin, end):
+    n = 2057
+    width = np.dtype(np_type).itemsize * 8
+    word = np.dtype(f"uint{width}").type
+    bits = np.random.default_rng(42).integers(0, np.iinfo(word).max, n, dtype=word)
+    sign = word(1 << (width - 1))
+    bits[:8] = [0, sign, 7, 7, 0, np.iinfo(word).max, sign | word(7), 7]
+    source = bits.view(np_type)
+    normalized = bits
+    if np.issubdtype(np_type, np.floating):
+        normalized = np.where(bits & sign, ~bits, bits ^ sign)
+        normalized[source == 0] = sign
+        normalized[np.isnan(source)] = np.iinfo(word).max
+    elif np.issubdtype(np_type, np.signedinteger):
+        normalized = bits ^ sign
+    mask = word(((1 << end) - 1) ^ ((1 << begin) - 1))
+    order = np.argsort(normalized & mask, kind="stable")
+    keys = ti.ndarray(dtype, n)
+    values = ti.Vector.ndarray(2, ti.i32, n)
+    payload = np.column_stack((np.arange(n), -np.arange(n))).astype(np.int32)
+    with ti.algorithms.prepare_sort(keys, values, begin_bit=begin, end_bit=end) as plan:
+        builder = ti.graph.GraphBuilder()
+        builder.append_native(plan.record(persistent=plan.report()["persistent_recording_available"]))
+        graph = builder.compile()
+        try:
+            for run in (plan.run, lambda: graph.run({})):
+                keys.from_numpy(source)
+                values.from_numpy(payload)
+                run()
+                np.testing.assert_array_equal(keys.to_numpy().view(word), bits[order])
+                np.testing.assert_array_equal(values.to_numpy(), payload[order])
+        finally:
+            graph.close()
+    with ti.algorithms.prepare_sort(keys, begin_bit=begin, end_bit=end) as plan:
+        keys.from_numpy(source)
+        plan.run()
+        np.testing.assert_array_equal(keys.to_numpy().view(word), bits[order])
+
+
+@test_utils.test(arch=ti.cpu)
+def test_prepared_sort_invalid_bit_ranges():
+    keys = ti.ndarray(ti.u32, 4)
+    for begin, end in ((0, 33), (-1, 7), (7, 7), (10, 3), (0, -1), (32, None)):
+        with pytest.raises((ValueError, RuntimeError)):
+            ti.algorithms.prepare_sort(keys, begin_bit=begin, end_bit=end)
+    with pytest.raises(TypeError):
+        ti.algorithms.prepare_sort(keys, end_bit=True)
+    with pytest.raises(ValueError, match="prefix"):
+        ti.algorithms.prepare_sort(keys, count=ti.DeviceExtent(4), end_bit=9)

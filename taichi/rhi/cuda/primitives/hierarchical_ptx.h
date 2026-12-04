@@ -527,7 +527,8 @@ std::size_t driver_stable_radix_sort_strided(
     bool has_values,
     int nan_policy,
     void *stream,
-    PrimitiveWorkspaceArena *workspace_arena);
+    PrimitiveWorkspaceArena *workspace_arena,
+    int begin_bit = 0, int end_bit = -1);
 
 void driver_prepare_sort();
 std::size_t driver_stable_sort_workspace_bytes(int num_items,
@@ -539,6 +540,7 @@ void driver_stable_sort_with_workspace(void *keys,
                                        CudaDriverSortKeyType key_type,
                                        int value_words,
                                        void *workspace,
-                                       void *stream);
+                                       void *stream,
+                                       int begin_bit = 0, int end_bit = -1);
 
 }  // namespace taichi::lang::cuda

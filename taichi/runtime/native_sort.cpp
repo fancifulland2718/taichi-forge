@@ -112,7 +112,8 @@ class CpuTypedSort final : public SortBase {
   void run_cpu() override {
     cpu::cpu_stable_sort_impl(static_cast<KeyT *>(pointers[0]),
                               static_cast<ValueT *>(pointers[1]),
-                              operation_.size, false, 0, &typed_->storage);
+                              operation_.size, false, 0, &typed_->storage,
+                              operation_.begin_bit, operation_.end_bit);
   }
 
  private:
@@ -130,6 +131,15 @@ class CpuSort final : public SortBase {
   void sort_indices() {
     auto &order_ = typed_->order;
     const auto *keys = static_cast<const T *>(pointers[0]);
+    if (operation_.begin_bit || operation_.end_bit != -1) {
+      const auto mask = cpu::cpu_sort_mask<T>(operation_.begin_bit, operation_.end_bit);
+      std::sort(order_.begin(), order_.end(), [&](auto a, auto b) {
+        const auto lhs = cpu::cpu_radix_key(keys[a], 0) & mask;
+        const auto rhs = cpu::cpu_radix_key(keys[b], 0) & mask;
+        return lhs < rhs || (lhs == rhs && a < b);
+      });
+      return;
+    }
     std::sort(
         order_.begin(), order_.end(), [&](std::uint32_t a, std::uint32_t b) {
           if constexpr (std::is_floating_point_v<T>) {
@@ -237,7 +247,7 @@ class CudaSort final : public SortBase {
           pointers[0], pointers[1], static_cast<int>(operation_.size),
           static_cast<cuda::CudaDriverSortKeyType>(operation_.key_type),
           static_cast<int>(operation_.value_bytes / 4), typed_->pointer,
-          stream);
+          stream, operation_.begin_bit, operation_.end_bit);
   }
 
  private:
@@ -297,6 +307,10 @@ void validate_sort_operation(Device &device, const SortOperation &operation) {
     throw std::invalid_argument("Sort workspace does not match its operation");
   const auto type = static_cast<int>(operation.key_type);
   const std::size_t key_bytes = type >= 3 ? 8 : 4;
+  const int width = static_cast<int>(key_bytes * 8);
+  const int end = operation.end_bit == -1 ? width : operation.end_bit;
+  if (operation.begin_bit < 0 || operation.begin_bit >= end || end > width)
+    throw std::invalid_argument("Sort bit range requires 0 <= begin_bit < end_bit <= key width");
   if (operation.keys.device != &device || operation.keys.offset % key_bytes ||
       (operation.values.device &&
        (operation.values.device != &device || operation.values.offset % 4 ||
@@ -445,15 +459,22 @@ void register_sort_operation(NativeOperationRegistry &registry) {
       "builtin", "sort", {"keys"},
       [](const liong::json::JsonValue &parameters)
           -> NativeOperationRegistry::Binder<SortOperation> {
-        operation_json::fields(parameters, {"nan_policy"});
+        operation_json::fields(parameters, {"nan_policy", "begin_bit", "end_bit"});
+        const auto begin = operation_json::optional_integer(parameters, "begin_bit").value_or(0);
+        const auto end = operation_json::optional_integer(parameters, "end_bit");
+        if (begin >= 64 || (end && (*end > 64 || *end <= begin)))
+          throw std::invalid_argument("Invalid sort bit range");
         const auto policy = parameters.obj.inner.find("nan_policy");
         if (policy != parameters.obj.inner.end() &&
             operation_json::name(policy->second) != "last")
           throw std::invalid_argument("Reconstructed sort requires the NaNs-last strategy");
-        return [](const NativeOperationBindings &bindings) {
+        return [begin, end](const NativeOperationBindings &bindings) {
           const auto values = bindings.find("values");
-          return bind_sort_operation(bindings.at("keys").array(),
+          auto op = bind_sort_operation(bindings.at("keys").array(),
               values == bindings.end() ? nullptr : &values->second.array());
+          op.begin_bit = static_cast<int>(begin);
+          op.end_bit = end ? static_cast<int>(*end) : -1;
+          return op;
         };
       }, {}, {"values"});
 #ifdef TI_WITH_LLVM

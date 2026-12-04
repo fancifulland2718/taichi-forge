@@ -2471,16 +2471,16 @@ __device__ void radix_init_impl(const u8 *keys,
                                 SortableT *sortable,
                                 u32 *indices,
                                 u32 n,
-                                i32 nan_policy) {
+                                i32 nan_policy, u64 mask) {
   const u32 index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= n) {
     return;
   }
   const T key = load_strided<T>(keys, keys_offset, keys_stride, index);
   if constexpr (sizeof(SortableT) == sizeof(u32)) {
-    sortable[index] = sortable_key32<T>(key, nan_policy);
+    sortable[index] = sortable_key32<T>(key, nan_policy) & static_cast<SortableT>(mask);
   } else {
-    sortable[index] = sortable_key64<T>(key, nan_policy);
+    sortable[index] = sortable_key64<T>(key, nan_policy) & static_cast<SortableT>(mask);
   }
   indices[index] = index;
 }
@@ -2488,9 +2488,9 @@ __device__ void radix_init_impl(const u8 *keys,
 #define DEFINE_RADIX_INIT_KERNEL(NAME, KEY_TYPE, SORTABLE_TYPE)             \
   extern "C" __global__ void NAME(const u8 *keys, u64 keys_offset,          \
                                   u64 keys_stride, SORTABLE_TYPE *sortable, \
-                                  u32 *indices, u32 n, i32 nan_policy) {    \
+                                  u32 *indices, u32 n, i32 nan_policy, u64 mask) { \
     radix_init_impl<KEY_TYPE, SORTABLE_TYPE>(                               \
-        keys, keys_offset, keys_stride, sortable, indices, n, nan_policy);  \
+        keys, keys_offset, keys_stride, sortable, indices, n, nan_policy, mask); \
   }
 
 DEFINE_RADIX_INIT_KERNEL(radix_init_i32, i32, u32)

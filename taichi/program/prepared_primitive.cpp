@@ -234,7 +234,8 @@ std::shared_ptr<PreparedPrimitiveRecording> Program::record_primitive_sort(
     SortOperation operation{keys, plan.value_bytes_ ? plan.storage_->binding(1).pointer : DevicePtr{},
                             static_cast<std::size_t>(plan.count_),
                             static_cast<NativeSortKeyType>(plan.key_type_), plan.value_bytes_,
-                            plan.value_bytes_ ? (plan.value_type_ >= 3 ? 8u : 4u) : 0u};
+                            plan.value_bytes_ ? (plan.value_type_ >= 3 ? 8u : 4u) : 0u,
+                            {}, plan.begin_bit_, plan.end_bit_};
     result->operation_ = prepare_sort_operation(compile_config().arch, *keys.device, operation);
     result->program_ = this;
     result->storage_ = plan.storage_;
@@ -271,7 +272,7 @@ std::shared_ptr<PreparedPrimitiveRecording> Program::record_primitive_compact(
 std::shared_ptr<PreparedPrimitiveSort> Program::prepare_primitive_sort(
     const storage::DenseStorageDescriptor &keys,
     const storage::DenseStorageDescriptor *values,
-    int nan_policy) try {
+    int nan_policy, int begin_bit, int end_bit) try {
   const auto arch = compile_config().arch;
   TI_ERROR_IF(!arch_is_cpu(arch) && arch != Arch::cuda && arch != Arch::vulkan,
               "Prepared sort requires CPU, CUDA or Vulkan");
@@ -285,7 +286,12 @@ std::shared_ptr<PreparedPrimitiveSort> Program::prepare_primitive_sort(
   plan->count_ = static_cast<int>(normalized.size);
   plan->key_type_ = static_cast<int>(normalized.key_type);
   plan->key_bytes_ = data_type_size(keys.scalar_type());
+  const int width = static_cast<int>(plan->key_bytes_ * 8);
+  const int end = end_bit == -1 ? width : end_bit;
+  TI_ERROR_IF(begin_bit < 0 || begin_bit >= end || end > width, "Invalid prepared sort bit range");
   plan->nan_policy_ = nan_policy;
+  normalized.begin_bit = plan->begin_bit_ = begin_bit;
+  normalized.end_bit = plan->end_bit_ = end_bit;
   std::vector<const storage::DenseStorageDescriptor *> descriptors{&keys};
   if (values) {
     TI_ERROR_IF(values->element_rank() > 2,
@@ -349,7 +355,8 @@ std::size_t Program::execute_primitive_sort(const PreparedPrimitiveSort &plan) {
         SortOperation operation{
             keys, values, static_cast<std::size_t>(plan.count_),
             static_cast<NativeSortKeyType>(plan.key_type_), plan.value_bytes_,
-            plan.value_bytes_ ? (plan.value_type_ >= 3 ? 8u : 4u) : 0u};
+            plan.value_bytes_ ? (plan.value_type_ >= 3 ? 8u : 4u) : 0u,
+            {}, plan.begin_bit_, plan.end_bit_};
         plan.cpu_operation_ =
             prepare_sort_operation(arch, *keys.device, operation);
       }
@@ -363,7 +370,7 @@ std::size_t Program::execute_primitive_sort(const PreparedPrimitiveSort &plan) {
           static_cast<cuda::CudaDriverSortKeyType>(plan.key_type_),
           static_cast<int>(plan.value_bytes_ / sizeof(std::uint32_t)),
           0, plan.key_bytes_, 0, plan.value_bytes_, plan.value_bytes_ != 0,
-          plan.nan_policy_, nullptr, &primitive_workspace_arena_);
+          plan.nan_policy_, nullptr, &primitive_workspace_arena_, plan.begin_bit_, plan.end_bit_);
 #else
       TI_NOT_IMPLEMENTED;
 #endif
@@ -371,7 +378,8 @@ std::size_t Program::execute_primitive_sort(const PreparedPrimitiveSort &plan) {
       workspace_bytes = vulkan_radix_sort_u32_ndarray(
           plan.views_[0].get(), plan.views_[1].get(), plan.key_type_,
           plan.value_type_, plan.storage_->binding(0).pointer.offset,
-          plan.value_bytes_ ? plan.storage_->binding(1).pointer.offset : 0);
+          plan.value_bytes_ ? plan.storage_->binding(1).pointer.offset : 0,
+          plan.begin_bit_, plan.end_bit_);
     }
   });
   return workspace_bytes;

@@ -43,6 +43,25 @@ inline uint64_t cpu_sortable_f64_key(double value, int nan_policy) {
   return (bits & kSign) ? ~bits : (bits ^ kSign);
 }
 
+template <typename T>
+uint64_t cpu_radix_key(T value, int nan_policy) {
+  if constexpr (std::is_same_v<T, float>) {
+    return cpu_sortable_f32_key(value, nan_policy);
+  } else if constexpr (std::is_same_v<T, double>) {
+    return cpu_sortable_f64_key(value, nan_policy);
+  } else {
+    using U = std::make_unsigned_t<T>;
+    constexpr U sign = std::is_signed_v<T> ? U{1} << (sizeof(T) * 8 - 1) : U{0};
+    return static_cast<U>(value) ^ sign;
+  }
+}
+
+template <typename T>
+uint64_t cpu_sort_mask(int begin, int end) {
+  if (end == -1) end = sizeof(T) * 8;
+  return (~uint64_t{0} >> (64 - end)) & (~uint64_t{0} << begin);
+}
+
 template <typename KeyT>
 bool cpu_sort_key_before(KeyT lhs,
                          KeyT rhs,
@@ -146,13 +165,16 @@ std::size_t cpu_stable_sort_impl(KeyT *keys,
                                  std::size_t n,
                                  bool descending,
                                  int nan_policy,
-                                 StableSortWorkspace<KeyT, ValueT> *prepared = nullptr) {
+                                 StableSortWorkspace<KeyT, ValueT> *prepared = nullptr,
+                                 int begin_bit = 0, int end_bit = -1) {
   if (n <= 1) {
     return 0;
   }
   StableSortWorkspace<KeyT, ValueT> local;
   auto &workspace = prepared ? *prepared : local;
   workspace.prepare(n, values != nullptr);
+  const bool partial = begin_bit != 0 || (end_bit != -1 && end_bit != sizeof(KeyT) * 8);
+  const auto mask = cpu_sort_mask<KeyT>(begin_bit, end_bit);
   if (values) {
     using Item = typename StableSortWorkspace<KeyT, ValueT>::Item;
     auto &items = workspace.items;
@@ -166,6 +188,7 @@ std::size_t cpu_stable_sort_impl(KeyT *keys,
         } else {
           order = cpu_sortable_f64_key(keys[i], nan_policy);
         }
+        order &= mask;
         // Compute NaN/signed-zero ordering once per input, rather than on
         // every comparison. NaNs-last remains last for descending sorts too.
         if (descending &&
@@ -180,6 +203,8 @@ std::size_t cpu_stable_sort_impl(KeyT *keys,
       if constexpr (std::is_floating_point_v<KeyT>) {
         return lhs.order < rhs.order;
       } else {
+        if (partial) return (cpu_radix_key(lhs.key, nan_policy) & mask) <
+                            (cpu_radix_key(rhs.key, nan_policy) & mask);
         return cpu_sort_key_before<KeyT>(
             lhs.key, rhs.key, descending, nan_policy);
       }
@@ -195,6 +220,8 @@ std::size_t cpu_stable_sort_impl(KeyT *keys,
   std::copy(keys, keys + n, sorted_keys.begin());
   std::stable_sort(sorted_keys.begin(), sorted_keys.end(), [&](KeyT lhs,
                                                                KeyT rhs) {
+    if (partial) return (cpu_radix_key(lhs, nan_policy) & mask) <
+                        (cpu_radix_key(rhs, nan_policy) & mask);
     return cpu_sort_key_before<KeyT>(lhs, rhs, descending, nan_policy);
   });
   std::memcpy(keys, sorted_keys.data(), n * sizeof(KeyT));

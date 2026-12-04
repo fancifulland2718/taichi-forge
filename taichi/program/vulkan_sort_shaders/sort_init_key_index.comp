@@ -5,6 +5,7 @@
 #endif
 
 layout(local_size_x = 256) in;
+layout(push_constant) uniform SortRange { uint low; uint high; } mask;
 
 layout(set = 0, binding = 0, std430) readonly buffer KeysIn {
   uint data[];
@@ -65,14 +66,14 @@ void main() {
   indices_out.data[i] = i;
 
 #if KEY_KIND == 0
-  low_out.data[i] = keys_in.data[i];
+  low_out.data[i] = (keys_in.data[i]) & mask.low;
   high_out.data[i] = 0u;
 #elif KEY_KIND == 1
-  low_out.data[i] = keys_in.data[i] ^ 0x80000000u;
+  low_out.data[i] = (keys_in.data[i] ^ 0x80000000u) & mask.low;
   high_out.data[i] = 0u;
 #elif KEY_KIND == 2
   uint bits = keys_in.data[i];
-  low_out.data[i] = sortable_f32(bits);
+  low_out.data[i] = (sortable_f32(bits)) & mask.low;
   high_out.data[i] = 0u;
 #else
   uint base = i * 2u;
@@ -83,7 +84,7 @@ void main() {
   }
   uvec2 sortable = sortable_u64(uvec2(keys_in.data[base],
                                       keys_in.data[base + 1u]));
-  low_out.data[i] = sortable.x;
-  high_out.data[i] = sortable.y;
+  low_out.data[i] = (sortable.x) & mask.low;
+  high_out.data[i] = sortable.y & mask.high;
 #endif
 }

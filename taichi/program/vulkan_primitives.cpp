@@ -17754,7 +17754,11 @@ VulkanSortRecording prepare_vulkan_sort_recording(
   const bool use_radix8 = cache.radix8_enabled;
   const bool raw_value_payload =
       use_values && value_size != expected_value_size;
-  const bool use_index_sort = key_type >= 2 || raw_value_payload;
+  const int width = static_cast<int>(key_size * 8);
+  const int begin = operation.begin_bit;
+  const int end = operation.end_bit == -1 ? width : operation.end_bit;
+  TI_ERROR_IF(begin < 0 || begin >= end || end > width, "Invalid Vulkan radix bit range");
+  const bool use_index_sort = key_type >= 2 || raw_value_payload || begin != 0 || end != width;
   const bool workspace_use_values = use_values || use_index_sort;
   const size_t workspace_value_size =
       use_index_sort ? std::max(sizeof(uint32_t), value_size) : value_size;
@@ -17863,7 +17867,7 @@ VulkanSortRecording prepare_vulkan_sort_recording(
     start = profile_time_us();
   }
   auto record_sort =
-      [&cache, groups, n, key_type, signed_keys, wide_keys, use_index_sort,
+      [&cache, groups, n, key_type, signed_keys, wide_keys, use_index_sort, begin, end,
        use_values, key_alloc, value_alloc, key_offset, value_offset, key_bytes,
        user_key_bytes, index_bytes, value_bytes, table_bytes, chunk_groups,
        chunk_table_bytes, raw64_values, inline_chunk_offsets, use_radix8,
@@ -17940,13 +17944,20 @@ VulkanSortRecording prepare_vulkan_sort_recording(
           profiled_buffer_barrier(cmdlist, cache.radix8_global_hist, profile);
           profiled_buffer_barrier(cmdlist, cache.radix8_partition_hist, profile);
         };
-        auto record_radix32_index_sort = [&]() {
+        auto canonicalize_indices = [&](DeviceAllocation result) {
+          if (result != cache.value_in) {
+            profiled_buffer_copy(cmdlist, cache.value_in.get_ptr(0), result.get_ptr(0),
+                                 index_bytes, profile);
+            profiled_buffer_barrier(cmdlist, cache.value_in, profile);
+          }
+        };
+        auto record_radix32_index_sort = [&](int first, int last) {
           if (use_radix8) {
             DeviceAllocation key_read = cache.key_in;
             DeviceAllocation key_write = cache.key_out;
             DeviceAllocation value_read = cache.value_in;
             DeviceAllocation value_write = cache.value_out;
-            for (int pass = 0; pass < 4; ++pass) {
+            for (int pass = first / 8; pass < (last + 7) / 8; ++pass) {
               const uint32_t radix8_shift = static_cast<uint32_t>(pass * 8);
               profiled_buffer_fill(cmdlist,
                                    cache.radix8_global_hist.get_ptr(0),
@@ -18005,6 +18016,7 @@ VulkanSortRecording prepare_vulkan_sort_recording(
               std::swap(key_read, key_write);
               std::swap(value_read, value_write);
             }
+            canonicalize_indices(value_read);
             return;
           }
 
@@ -18012,7 +18024,7 @@ VulkanSortRecording prepare_vulkan_sort_recording(
           DeviceAllocation key_write = cache.key_out;
           DeviceAllocation value_read = cache.value_in;
           DeviceAllocation value_write = cache.value_out;
-          for (int pass = 0; pass < 8; ++pass) {
+          for (int pass = first / 4; pass < (last + 3) / 4; ++pass) {
             {
               auto bindings = op_device->create_resource_set_unique();
               bindings->rw_buffer(0, key_read.get_ptr(0), key_bytes);
@@ -18099,6 +18111,7 @@ VulkanSortRecording prepare_vulkan_sort_recording(
             std::swap(key_read, key_write);
             std::swap(value_read, value_write);
           }
+          canonicalize_indices(value_read);
         };
 
         if (use_index_sort) {
@@ -18116,10 +18129,10 @@ VulkanSortRecording prepare_vulkan_sort_recording(
                                       key_bytes, profile);
             profiled_replay_rw_buffer(replay, bindings, 3, cache.value_in, 0,
                                       index_bytes, profile);
-            dispatch_pipeline(cmdlist, init_pipeline, bindings, groups,
-                              1, 1,
-                              scope_name("vulkan_sort_init_key_index"),
-                              profile);
+            const auto mask = (~uint64_t{0} >> (64 - end)) & (~uint64_t{0} << begin);
+            const uint32_t words[] = {static_cast<uint32_t>(mask), static_cast<uint32_t>(mask >> 32)};
+            dispatch_pipeline_with_push_constants(cmdlist, init_pipeline, bindings, words, sizeof(words),
+                                                  groups, 1, 1, scope_name("vulkan_sort_init_key_index"), profile);
             profiled_buffer_barrier(cmdlist, cache.key_in, profile);
             profiled_buffer_barrier(cmdlist, cache.value_in, profile);
             if (wide_keys) {
@@ -18127,15 +18140,15 @@ VulkanSortRecording prepare_vulkan_sort_recording(
             }
           }
 
-          record_radix32_index_sort();
+          if (begin < 32) record_radix32_index_sort(begin, std::min(end, 32));
 
-          if (wide_keys) {
+          if (wide_keys && end > 32) {
             gather_words_by_index(cache.key_high, 0, key_bytes, cache.value_in,
                                   cache.key_in, 0, key_bytes,
                                   "vulkan_sort_gather_high32",
                                   cache.gather_high32_bindings,
                                   cache.gather_high32_replay);
-            record_radix32_index_sort();
+            record_radix32_index_sort(std::max(0, begin - 32), end - 32);
           }
 
           gather_words_by_index(key_alloc, key_offset, user_key_bytes, cache.value_in,
@@ -18487,6 +18500,8 @@ VulkanSortRecording prepare_vulkan_sort_recording(
   command_key.push(use_values ? 1 : 0);
   command_key.push(signed_keys ? 1 : 0);
   command_key.push(wide_keys ? 1 : 0);
+  command_key.push(begin);
+  command_key.push(end);
   command_key.push(raw64_values ? 1 : 0);
   command_key.push(use_radix8 ? 1 : 0);
   command_key.push(inline_chunk_offsets ? 1 : 0);
@@ -18567,7 +18582,8 @@ std::size_t Program::vulkan_radix_sort_u32_ndarray(Ndarray *keys,
                                                    int key_type,
                                                    int value_type,
                                                    std::size_t key_offset,
-                                                   std::size_t value_offset) {
+                                                   std::size_t value_offset,
+                                                   int begin_bit, int end_bit) {
   auto native_ndarray_submission_guard =
       acquire_runtime_resource_submission_guard();
   const bool cpu_profile_enabled = vulkan_sort_cpu_profile_enabled();
@@ -18634,7 +18650,7 @@ std::size_t Program::vulkan_radix_sort_u32_ndarray(Ndarray *keys,
       n,
       static_cast<NativeSortKeyType>(key_type),
       use_values ? value_size : 0,
-      use_values ? expected_value_size : 0};
+      use_values ? expected_value_size : 0, {}, begin_bit, end_bit};
   auto recording = prepare_vulkan_sort_recording(this, device, cache, operation,
                                                  value_type, profiler_scopes,
                                                  cpu_profile_enabled, front);
@@ -19440,7 +19456,8 @@ std::size_t Program::vulkan_radix_sort_u32_ndarray(Ndarray *keys,
                                                    int key_type,
                                                    int value_type,
                                                    std::size_t key_offset,
-                                                   std::size_t value_offset) {
+                                                   std::size_t value_offset,
+                                                   int begin_bit, int end_bit) {
   auto native_ndarray_submission_guard =
       acquire_runtime_resource_submission_guard();
   TI_ERROR("Vulkan native radix sort requires TI_WITH_VULKAN=ON.");

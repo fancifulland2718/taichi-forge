@@ -209,6 +209,8 @@ struct SortOperation {
   // Optional storage shared only within a caller-proven ordered region.
   // Its enclosing prepared owner accounts for it once and retains it.
   std::shared_ptr<NativeSortWorkspace> workspace;
+  int begin_bit{0};
+  int end_bit{-1};  // Exclusive, or the key width.
 };
 
 // Compact row-major interleaved complex f32 values. The inverse is
