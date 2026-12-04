@@ -1482,6 +1482,34 @@ Use it when deciding whether teardown can synchronize after a fatal error.
 Full `stats()` may consult resources that reject access in a faulted Program.
 This query does not recover the backend or permit further submissions.
 
+### `ti.runtime.submit_pending()`
+
+Call this host-side hint after a group of eager kernels when the CPU has independent work to do.
+On Vulkan it submits the pending compute command list with its existing barriers and queue
+dependencies. It returns `True` when it submits work. CPU and CUDA return `False`, as do an
+empty list and an active submission batch. A busy producer or concurrent reset can decline the
+hint. The call requires an initialized Program. Completion and storage ownership still follow
+their usual ticket, stream handoff or `ti.sync()` boundaries.
+
+```python
+transform(src, tmp)
+ti.runtime.submit_pending()
+gain = prepare_gain_on_cpu(host_inputs)
+finish(tmp, dst, gain)
+```
+
+Forge also makes this attempt before lowering a new JIT specialization, after checking for a
+reusable definition. Warm launches and AOT export keep their batching. Keep adjacent short
+kernels together. An extra submission is most useful when both the pending GPU work and the
+independent host stage are long enough to overlap.
+
+On an RTX 5090 with Python 3.14, a 262,144-element GPU transform followed by a host FFT and a
+second GPU kernel took 3.765 ms per completed step with deferred submission and 2.484 ms with
+the hint (32,768 transform iterations). At 144 iterations the same comparison was
+1.478 and 1.547 ms. Each number averages two fresh-process step medians in forward and reverse
+order. To reproduce, run each policy in a fresh process with
+`python benchmarks/runtime_early_submit_bench.py early --rounds 32768` and repeat with `deferred`.
+
 ### `ti.runtime.stats()`
 
 Returns an immutable `RuntimeStatistics` snapshot:

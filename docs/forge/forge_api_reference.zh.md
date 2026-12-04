@@ -1199,6 +1199,30 @@ import 后才启用时无法重建 import 或 native-loader 时间。`startup_pr
 关闭阶段判断致命故障后是否可以同步时使用此查询；完整 `stats()` 可能访问已拒绝
 故障 Program 的资源。该查询不会恢复后端，也不会允许继续提交。
 
+### `ti.runtime.submit_pending()`
+
+一组普通 kernel 录制结束、CPU 接下来要做独立工作时，可以从主机调用这个接口。
+Vulkan 会将待提交的计算命令列表连同原有屏障和队列依赖一起发出，实际提交时返回 `True`。
+CPU、CUDA、空列表或正在执行的提交批次返回 `False`。其他线程占用提交边界或正在重置运行时时，
+也可以放弃本次提示。调用前需要 `ti.init()`。结果完成和缓冲所有权继续由原有凭据、流间移交或
+`ti.sync()` 确认。
+
+```python
+transform(src, tmp)
+ti.runtime.submit_pending()
+gain = prepare_gain_on_cpu(host_inputs)
+finish(tmp, dst, gain)
+```
+
+Forge 在复用既有定义失败、即将编译新的 JIT 特化时也会尝试提前提交。热启动和 AOT 导出沿用原有批处理。
+相邻的小 kernel 适合留在同一批次中。GPU 尚有足够的计算量、主机又有独立准备工作时，前移提交才有明显收益。
+
+在 RTX 5090、Python 3.14 上，以 262,144 个元素的 GPU 变换、CPU 频谱计算和第二个 GPU kernel
+组成一个完整步骤。每个元素迭代 32,768 次时，步骤耗时从 3.765 ms 降至 2.484 ms。
+迭代 144 次时，同一对照为 1.478 和 1.547 ms。每项取正反序两个独立进程的步骤中位数均值。
+可用 `python benchmarks/runtime_early_submit_bench.py early --rounds 32768` 复测，再以 `deferred`
+启动新进程取得对照。
+
 ### `ti.runtime.stats()`
 
 返回不可变的 `RuntimeStatistics` snapshot：
