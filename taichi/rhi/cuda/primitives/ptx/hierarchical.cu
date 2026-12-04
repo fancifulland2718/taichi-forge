@@ -2507,60 +2507,58 @@ __device__ void radix_rank4_impl(const T *keys,
                                  u32 n,
                                  u32 block_count,
                                  u32 shift,
-                                 u32 *warp_counts,
-                                 u32 *digit_chunk_bases) {
+                                 u32 *chunk_counts) {
   const u32 tid = threadIdx.x;
   const u32 lane = tid & 31u;
   const u32 warp = tid >> 5;
   const u32 block = blockIdx.x;
-  const u32 block_begin = block * 1024u;
-  if (tid < 16u) {
-    digit_chunk_bases[tid] = 0u;
+  const u32 first_index = block * 1024u + warp * 128u + lane;
+  // One column per contiguous warp-sized chunk, padded across shared banks.
+  for (u32 i = tid; i < 16u * 33u; i += 256u) {
+    chunk_counts[i] = 0u;
   }
   block_barrier();
 
+  u32 digits[4];
+  u32 lane_ranks[4];
+#pragma unroll
   for (u32 item = 0; item < 4u; ++item) {
-    const u32 index = block_begin + item * 256u + tid;
+    const u32 index = first_index + item * 32u;
     const bool valid = index < n;
-    const u32 digit =
-        valid ? static_cast<u32>((keys[index] >> shift) & static_cast<T>(15))
-              : 0u;
-    u32 peer_mask = 0u;
-    for (u32 candidate = 0; candidate < 16u; ++candidate) {
-      const u32 mask =
-          warp_ballot(valid && digit == candidate ? 1 : 0);
-      if (lane == 31u) {
-        warp_counts[warp * 16u + candidate] = popc(mask);
-      }
-      if (digit == candidate) {
-        peer_mask = mask;
-      }
+    const u32 digit = valid ? static_cast<u32>(keys[index] >> shift) & 15u : 0u;
+    u32 peers = warp_ballot(valid);
+#pragma unroll
+    for (u32 bit = 1u; bit <= 8u; bit <<= 1) {
+      const u32 ones = warp_ballot((digit & bit) != 0u);
+      peers &= (digit & bit) != 0u ? ones : ~ones;
     }
-    block_barrier();
+    const u32 rank = popc(peers & ((1u << lane) - 1u));
+    digits[item] = digit;
+    lane_ranks[item] = rank;
+    if (valid && rank == 0u) {
+      chunk_counts[digit * 33u + warp * 4u + item] = popc(peers);
+    }
+  }
+  block_barrier();
 
-    if (valid) {
-      u32 rank = digit_chunk_bases[digit] + 1u;
-      for (u32 previous_warp = 0; previous_warp < warp; ++previous_warp) {
-        rank += warp_counts[previous_warp * 16u + digit];
-      }
-      const u32 lane_mask = lane == 0u ? 0u : (1u << lane) - 1u;
-      rank += popc(peer_mask & lane_mask);
-      local_ranks[index] = rank;
+  for (u32 digit = warp; digit < 16u; digit += 8u) {
+    const u32 slot = digit * 33u + lane;
+    const u32 count = chunk_counts[slot];
+    const u32 sum = warp_inclusive_sum(count);
+    chunk_counts[slot] = sum - count;
+    if (lane == 31u) {
+      block_histogram[digit * block_count + block] = sum;
     }
-    block_barrier();
+  }
+  block_barrier();
 
-    if (tid < 16u) {
-      u32 chunk_count = 0u;
-      for (u32 source_warp = 0; source_warp < 8u; ++source_warp) {
-        chunk_count += warp_counts[source_warp * 16u + tid];
-      }
-      digit_chunk_bases[tid] += chunk_count;
-      if (item == 3u) {
-        block_histogram[tid * block_count + block] =
-            digit_chunk_bases[tid];
-      }
+#pragma unroll
+  for (u32 item = 0; item < 4u; ++item) {
+    const u32 index = first_index + item * 32u;
+    if (index < n) {
+      const u32 slot = digits[item] * 33u + warp * 4u + item;
+      local_ranks[index] = chunk_counts[slot] + lane_ranks[item] + 1u;
     }
-    block_barrier();
   }
 }
 
@@ -2568,10 +2566,9 @@ __device__ void radix_rank4_impl(const T *keys,
   extern "C" __global__ void NAME(const TYPE *keys, u32 *local_ranks,     \
                                    u32 *block_histogram, u32 n,            \
                                    u32 block_count, u32 shift) {           \
-    __shared__ u32 warp_counts[8 * 16];                                    \
-    __shared__ u32 digit_chunk_bases[16];                                  \
+    __shared__ u32 chunk_counts[16 * 33];                                  \
     radix_rank4_impl(keys, local_ranks, block_histogram, n, block_count,   \
-                     shift, warp_counts, digit_chunk_bases);               \
+                     shift, chunk_counts);                                 \
   }
 
 DEFINE_RADIX_RANK4_KERNEL(radix_rank4_u32, u32)
@@ -2594,7 +2591,8 @@ extern "C" __global__ void radix_hist_scan(u32 *histogram,
   }
   block_barrier();
 
-  for (u32 item = 0; item < 4u; ++item) {
+  const u32 remaining = count_per_digit - tile * 1024u;
+  for (u32 item = 0; item < 4u && item * 256u < remaining; ++item) {
     const u32 chunk_base = tile_base;
     block_barrier();
     const u32 item_in_digit = tile * 1024u + item * 256u + tid;
