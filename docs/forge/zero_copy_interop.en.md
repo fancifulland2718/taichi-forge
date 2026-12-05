@@ -155,6 +155,23 @@ whose GPU work has finished. Memory use follows the outstanding work and the
 current batch. Use `ti.sync()` when the application needs to drain the final
 batch. A CUDA DLPack producer must accept the consumer stream on export.
 
+For eager Torch code on a non-default CUDA stream, order the output as well
+as the input. In this example Torch has prepared both tensors on `caller`.
+Forge submits to the legacy default stream. Both waits enqueue GPU events,
+so Torch can consume the result without a host synchronization.
+
+```python
+caller = torch.cuda.current_stream(x.device)
+default = torch.cuda.default_stream(x.device)
+default.wait_stream(caller)
+try:
+    with torch.cuda.stream(default):
+        my_kernel(x, out)
+finally:
+    caller.wait_stream(default)
+result = out.sum()  # enqueued on caller
+```
+
 ## Measuring interoperability cost
 
 Zero-copy describes a storage path, not a latency guarantee. Include ownership

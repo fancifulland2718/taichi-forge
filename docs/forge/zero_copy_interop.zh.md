@@ -146,6 +146,20 @@ print(stats["last_render_zero_copy"])
 
 普通 CUDA Kernel 隐式借用临时 DLPack 参数时，Forge 为一批借用记录一个流完成事件，后续批次释放 GPU 已用完的所有者。显存占用取决于在途工作和当前批次。应用需要清空最后一批引用时可调用 `ti.sync()`。CUDA DLPack 提供方须在导出时接受消费者流。
 
+Torch 在非默认 CUDA 流上调用 eager Kernel 时，需要同时安排输入和输出的顺序。下面的两个张量都已在当前流 `caller` 上准备好。Forge 在默认流执行，完成后由 `caller` 继续消费。两次等待均通过 GPU 事件排队，Host 可以继续提交工作。
+
+```python
+caller = torch.cuda.current_stream(x.device)
+default = torch.cuda.default_stream(x.device)
+default.wait_stream(caller)
+try:
+    with torch.cuda.stream(default):
+        my_kernel(x, out)
+finally:
+    caller.wait_stream(default)
+result = out.sum()  # 在 caller 上提交
+```
+
 ## 测量互通成本
 
 零拷贝描述的是存储路径，不保证更低延迟。测量实际应用时应包含所有权交接、packing、
