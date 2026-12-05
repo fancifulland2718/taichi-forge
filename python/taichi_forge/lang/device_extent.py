@@ -65,6 +65,16 @@ def device_extent_overflowed(state: template()):
 
 
 @func
+def _write_dispatch_grid(dispatch_packet: template(), bounded: i32):
+    block = ops.cast(dispatch_packet[_DISPATCH_BLOCK_DIM_INDEX], i32)
+    dispatch_packet[_DISPATCH_GRID_X_INDEX] = ops.cast(
+        bounded // block, u32
+    ) + ops.cast(bounded % block != 0, u32)
+    dispatch_packet[_DISPATCH_GRID_Y_INDEX] = 1
+    dispatch_packet[_DISPATCH_GRID_Z_INDEX] = 1
+
+
+@func
 def device_dispatch_state_publish(
     extent_state: template(), dispatch_packet: template(), capacity: i32, count: i32
 ):
@@ -78,13 +88,7 @@ def device_dispatch_state_publish(
     """
 
     bounded = device_extent_publish(extent_state, capacity, count)
-    block_dim = dispatch_packet[_DISPATCH_BLOCK_DIM_INDEX]
-    block = ops.cast(block_dim, i32)
-    dispatch_packet[_DISPATCH_GRID_X_INDEX] = ops.cast(
-        bounded // block, u32
-    ) + ops.cast(bounded % block != 0, u32)
-    dispatch_packet[_DISPATCH_GRID_Y_INDEX] = 1
-    dispatch_packet[_DISPATCH_GRID_Z_INDEX] = 1
+    _write_dispatch_grid(dispatch_packet, bounded)
     return bounded
 
 
@@ -101,10 +105,8 @@ def _device_extent_reset_kernel(state: ndarray_type.ndarray(dtype=i32, ndim=1)):
     state[_OVERFLOW_INDEX] = 0
 
 
-@kernel
-def _device_extent_normalize_kernel(
-    state: ndarray_type.ndarray(dtype=i32, ndim=1), capacity: i32
-):
+@func
+def _normalize_extent(state: template(), capacity: i32):
     raw = state[_COUNT_INDEX]
     if raw < 0:
         state[_COUNT_INDEX] = 0
@@ -116,6 +118,13 @@ def _device_extent_normalize_kernel(
         # Canonicalize arbitrary producer status values while preserving the
         # sticky overflow bit for this extent generation.
         state[_OVERFLOW_INDEX] = 1
+
+
+@kernel
+def _device_extent_normalize_kernel(
+    state: ndarray_type.ndarray(dtype=i32, ndim=1), capacity: i32
+):
+    _normalize_extent(state, capacity)
 
 
 @kernel
@@ -134,9 +143,8 @@ def _device_dispatch_state_refresh_kernel(
     packet: ndarray_type.ndarray(dtype=u32, ndim=1),
     capacity: i32,
 ):
-    device_dispatch_state_publish(
-        extent_state, packet, capacity, extent_state[_COUNT_INDEX]
-    )
+    _normalize_extent(extent_state, capacity)
+    _write_dispatch_grid(packet, extent_state[_COUNT_INDEX])
 
 
 @kernel
@@ -290,7 +298,7 @@ class DeviceDispatchState:
         return self
 
     def refresh(self):
-        """Rebuild the packet from an already device-produced extent."""
+        """Rebuild the packet from the device count and preserve reported overflow."""
 
         self._validate_current()
         _device_dispatch_state_refresh_kernel(

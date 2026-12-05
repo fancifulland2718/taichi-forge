@@ -50,6 +50,34 @@ def test_device_extent_value_identity_and_explicit_observation():
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_dispatch_refresh_preserves_extent_overflow():
+    extent = ti.DeviceExtent(8)
+    dispatch = extent.dispatch_state(4)
+
+    # Published counts have already been clamped. Native producers can also
+    # supply raw counts and status; refresh must normalize both in one launch.
+    for requested in (-1, 9):
+        extent.set(requested)
+        dispatch.refresh()
+        with pytest.raises(RuntimeError, match="overflow.*capacity=8"):
+            extent.check()
+        expected = 0 if requested < 0 else 8
+        assert extent.snapshot().count == expected
+        assert dispatch.packet.to_numpy().tolist() == [expected // 4, 1, 1, 4]
+
+    for raw, status, bounded in ((10, 0, 8), (-2, 0, 0), (5, 7, 5)):
+        extent.state.from_numpy(np.array([raw, status], dtype=np.int32))
+        dispatch.refresh()
+        assert extent.state.to_numpy().tolist() == [bounded, 1]
+        assert dispatch.packet.to_numpy().tolist() == [(bounded + 3) // 4, 1, 1, 4]
+
+    dispatch.set(3)
+    dispatch.refresh()
+    assert extent.check() == 3
+    assert dispatch.packet.to_numpy().tolist() == [1, 1, 1, 4]
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_device_extent_device_publish_zero_clamp_and_graph_sharing():
     capacity = 257
     extent = ti.DeviceExtent(capacity)
