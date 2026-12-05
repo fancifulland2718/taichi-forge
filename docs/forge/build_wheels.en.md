@@ -183,10 +183,11 @@ validator's default `either` mode exists for compatibility tooling; release
 workflows select `driver-only` explicitly.
 
 The optional `.github/workflows/test_cuda_toolkit_reference.yml` workflow is a
-non-publishing developer target. It may install a recent Toolkit (currently
-13.2), compile CUB/CUDART comparison providers with
-`TI_WITH_CUDA_TOOLKIT_PRIMITIVE_REFERENCE=ON`, and run differential or
-performance tests. Those binaries are not standard runtime payloads and
+non-publishing developer target. Both Linux and Windows builds use CUDA
+Toolkit 12.8.1, the same version as the release build. They compile CUB/CUDART
+comparison providers with `TI_WITH_CUDA_TOOLKIT_PRIMITIVE_REFERENCE=ON`
+and audit the resulting binaries. Device performance tests run separately.
+Those binaries are not standard runtime payloads and
 explicit `cuda_cub*` methods are deprecated. CUPTI/NVPerf is likewise an
 independent developer/profiler capability, not a primitive or release
 dependency.
@@ -413,6 +414,15 @@ powershell -File scripts\build_llvm20_local.ps1
 ```
 
 Then set `LLVM_DIR` to the generated `dist\taichi-llvm-20\lib\cmake\llvm`.
+
+### Reuse a runtime for Linux CPU validation
+
+For frontend edits, run `publish_pypi.yml` with `validation_platform=linux-cpu`,
+`runtime_source=artifact`, the successful Linux runtime producer's `runtime_run_id`,
+`reuse=false` and `publish=false`. CI checks changes since the runtime commit,
+builds the current CPython 3.12 shim and runs CPU and AOT tests against the installed pair.
+Changes to native or runtime build inputs require a fresh runtime. Windows and
+full-matrix shim builds can also link against a published runtime via `runtime_source=index`.
 
 ### Windows-only CI validation
 

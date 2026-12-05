@@ -153,10 +153,9 @@ CUDART，并确认 native binary 不依赖 Toolkit runtime library。Windows/Lin
 driver-only 要求。validator 默认的 `either` 模式只服务兼容工具，发行 workflow 会显式
 选择 `driver-only`。
 
-可选的 `.github/workflows/test_cuda_toolkit_reference.yml` 是不发布产物的开发 target。
-它可以安装较新的 Toolkit（当前为 13.2），以
-`TI_WITH_CUDA_TOOLKIT_PRIMITIVE_REFERENCE=ON` 编译 CUB/CUDART 对照 provider，
-再执行差分或性能验证。这些 binary 不属于标准 runtime payload，显式 `cuda_cub*`
+Linux 和 Windows 的 `.github/workflows/test_cuda_toolkit_reference.yml` 与发行构建使用同一版 CUDA Toolkit 12.8.1。
+这个手动工作流以 `TI_WITH_CUDA_TOOLKIT_PRIMITIVE_REFERENCE=ON` 编译 CUB/CUDART 对照 provider，并审计二进制依赖。
+设备性能测试单独运行。这些 binary 不属于标准 runtime payload，显式 `cuda_cub*`
 method 也已经弃用。CUPTI/NVPerf 同样是独立开发/profiler 能力，不是 primitive 或发行依赖。
 
 ### Build profile 与可选 addon
@@ -362,6 +361,14 @@ powershell -File scripts\build_llvm20_local.ps1
 ```
 
 随后将 `LLVM_DIR` 指向生成的 `dist\taichi-llvm-20\lib\cmake\llvm`。
+
+### Linux CPU 验证复用已有 Runtime
+
+仅修改前端时，手动运行 `publish_pypi.yml`，选择 `validation_platform=linux-cpu`、
+`runtime_source=artifact`、`reuse=false` 和 `publish=false`，填写成功构建 Linux runtime 的 `runtime_run_id`。
+CI 核对从 runtime 提交到当前提交的改动，构建当前 CPython 3.12 shim，并用安装后的组合跑 CPU 和 AOT 测试。
+原生源码或 runtime 构建输入发生变化时需要重新构建 runtime。Windows 和完整 shim 矩阵也可选择
+`runtime_source=index`，链接已发布的 runtime。[操作示例](continuous_integration.zh.md)
 
 ### 仅 Windows 的 CI 验证
 

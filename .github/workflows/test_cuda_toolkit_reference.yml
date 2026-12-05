@@ -16,7 +16,7 @@ permissions:
 env:
   TI_SKIP_VERSION_CHECK: "ON"
   TI_CI: "1"
-  CUDA_TOOLKIT_VERSION: "13.2.0"
+  CUDA_TOOLKIT_VERSION: "12.8.1"
   LLVM20_WIN_URL: ${{ vars.LLVM20_WIN_URL }}
   LLVM20_LINUX_URL: ${{ vars.LLVM20_LINUX_URL || vars.LLVM20_LINUX_MANYLINUX_URL }}
   LLVM20_WIN_SHA256: ${{ vars.LLVM20_WIN_SHA256 }}
@@ -98,7 +98,7 @@ jobs:
             --wheel-dir dist-reference --platform linux --build-dir "$build_dir"
           python scripts/validate_runtime_wheel.py \
             --wheel-dir dist-reference --platform linux \
-            --dependency-class toolkit-reference --cuda-major 13
+            --dependency-class toolkit-reference --cuda-major 12
 
   build_windows_reference:
     name: Windows reference compile
@@ -117,6 +117,7 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
+          vsversion: "17"
 
       - uses: seanmiddleditch/gha-setup-ninja@96bed6edff20d1dd61ecff9b75cc519d516e6401 # v5
 
@@ -182,4 +183,4 @@ jobs:
             --build-dir $buildDirs[0].FullName
           python scripts/validate_runtime_wheel.py `
             --wheel-dir dist-reference --platform windows `
-            --dependency-class toolkit-reference --cuda-major 13
+            --dependency-class toolkit-reference --cuda-major 12

@@ -3,7 +3,8 @@
 #pragma once
 
 #include <cub/device/device_scan.cuh>
-#include <cuda/iterator>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -127,8 +128,8 @@ cudaError_t segmented_scan(void *workspace,
                            std::uint32_t *output,
                            int count,
                            cudaStream_t stream) {
-  auto input = cuda::make_transform_iterator(cuda::counting_iterator<int>(0),
-                                              HeadInput{values, heads});
+  auto input = thrust::make_transform_iterator(thrust::make_counting_iterator(0),
+                                               HeadInput{values, heads});
   ProjectedOutput<Exclusive> projected{output, heads, 0};
   if constexpr (Exclusive) {
     return cub::DeviceScan::ExclusiveScan(workspace, bytes, input, projected,
