@@ -54,7 +54,9 @@ ti.aot.export_package(modules, destination, source_root=src,
                       artifact_format="unified-bitcode-library", build_cache=recipe)
 ```
 
-Keep the cache outside the source and toolchain directories. The factory tracks the current Python environment, Forge installation and import overlays. Pass additional compiler or plugin paths in `toolchain` and build script inputs in `inputs`. If the cache falls inside a tracked directory, the factory returns `None` and the export can proceed without a frozen recipe.
+Keep the cache outside the source and toolchain directories. The factory tracks the interpreter, Forge, visible `site-packages` directories and explicit `PYTHONPATH` overlays. A virtual environment with `--system-site-packages` includes the shared installation in every input scan. A build environment containing only the producer's dependencies reduces that cost.
+
+Pass additional compiler or plugin paths in `toolchain` and build script inputs in `inputs`. For example, if a `.pth` file or editable install makes a helper available from an external checkout, include its source directory in `toolchain` when the export depends on it. If the cache falls inside a tracked directory, the factory returns `None` and the export can proceed without a frozen recipe.
 
 The exporter checks the requested roots, targets, capabilities and compile options. A shared calculation can use an ordinary module-level `@ti.func`, for example `step(alpha: ti.f32) -> ti.f32` returning `alpha * 0.5`. When the unified library stores that function separately and records its typed calls, changing the factor compiles one replacement per concrete signature and reuses the caller entries. A new independent kernel can establish the first such call during an incremental export. The resulting package is the baseline for the next edit.
 
