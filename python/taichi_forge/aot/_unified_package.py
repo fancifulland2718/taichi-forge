@@ -638,6 +638,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                    files_only=False):
     from taichi_forge._lib import core
     from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._digests import file_digest
     from taichi_forge_build._frozen import manifest_for_files
     from taichi_forge_build._build_log import build_log
     from taichi_forge_runtime.aot._package_manifest import encode_manifest
@@ -714,7 +715,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 log.stage("publish package and cache")
             base = json.loads((workspace / "portable" / "view.json").read_bytes())
             del base["frontend_target"]
-            digest = hashlib.sha256((staging / "code.tcm").read_bytes()).hexdigest()
+            digest = file_digest(staging / "code.tcm")
             document = dict(kind="forge_unified_definition_library", version=2, base=encode_manifest(base),
                             targets=targets, target_capabilities=capability_sets, tcm_sha256=digest)
             (staging / "package.json").write_bytes(_bytes(document))
@@ -723,7 +724,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             if build_cache is not None:
                 _record_leaf_cache(build_cache, workspace, output, digest)
             if frozen is not None:
-                frozen.record(output)
+                frozen._record(output, inputs_verified=False, tcm_digest=digest)
         finally:
             if not complete:
                 shutil.rmtree(staging)

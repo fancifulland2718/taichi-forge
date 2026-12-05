@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from ._build_log import build_environment, build_log
-from ._digests import _hash, checked_file_digest, file_digest
+from ._digests import _hash, checked_file_digest, file_digest, unchanged_file_digest
 from ._toolchain import wheel_only_sources
 
 _RECORD_VERSION = 6
@@ -76,6 +76,18 @@ def _copy_verified(previous, stage, expected):
             with open(path, "rb") as reader, target.open("xb") as writer:
                 actual[name] = _hash(reader, writer)
     return actual == expected
+
+
+def _output_files(root, *, tcm_digest=None):
+    files = {}
+    for name, path in _entries(root):
+        if path is None:
+            files[name] = None
+        elif name == "code.tcm" and tcm_digest is not None:
+            files[name] = tcm_digest
+        else:
+            files[name] = file_digest(path)
+    return files
 
 
 class FrozenBuildCache:
@@ -148,6 +160,8 @@ class FrozenBuildCache:
         except (OSError, ValueError):
             pass
         self._wheel_only = self.wheel_sources.intersection(self.last.get("wheel_only", ()))
+        # Older receipts contain stamps only for the toolchain. Missing source
+        # stamps are seeded by the same content read as a new input.
         self.memo = self.last.get("toolchain", {})
 
     def restore_unified_export(self, output, roots, targets, capabilities, options, *, files_only=False):
@@ -162,16 +176,16 @@ class FrozenBuildCache:
                                                         worker_path, build_environment()])
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
+        rebuilt = None
         if (self._declared_key is None or self.key == self.last.get("key")) and self.reuse(output):
             self._record_copy(output)
         else:
             rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only)
             if not rebuilt:
                 return None
-            self._record(output, inputs_verified=True)
-            if isinstance(rebuilt, dict):
-                return rebuilt
-        document = json.loads((output / "package.json").read_bytes())
+        document = rebuilt if isinstance(rebuilt, dict) else json.loads((output / "package.json").read_bytes())
+        if rebuilt:
+            self._record(output, inputs_verified=True, tcm_digest=document["tcm_sha256"])
         return manifest_for_files(document) if files_only else document
 
     def _snapshot(self):
@@ -180,6 +194,7 @@ class FrozenBuildCache:
         wheel_tools = tuple(wheel_only_sources()) if self.kernel_root is not None else ()
         wheel_digests = {}
         for stable, roots in ((True, self.toolchain), (False, self.inputs)):
+            digest = checked_file_digest if stable else unchanged_file_digest
             for root in roots:
                 resolved = root.resolve(strict=True)
                 rows = {}
@@ -187,10 +202,8 @@ class FrozenBuildCache:
                 for name, path in paths:
                     if path is None:
                         rows[name] = None
-                    elif stable:
-                        rows[name] = checked_file_digest(path, self.memo, memo)
                     else:
-                        rows[name] = file_digest(path)
+                        rows[name] = digest(path, self.memo, memo)
                 # The unified definition tree is published before wheel assembly.
                 # Keep the writer in the Host identity. Explicitly declared
                 # input directories and individual tool files retain all bytes.
@@ -386,7 +399,7 @@ class FrozenBuildCache:
         try:
             path = Path(output).resolve()
             return (path == Path(self.last["output"]) and path.is_dir()
-                    and {name: file_digest(p) if p else None for name, p in _entries(path)} == self.last["files"])
+                    and _output_files(path) == self.last["files"])
         except (OSError, KeyError, TypeError, ValueError):
             return False
 
@@ -411,16 +424,15 @@ class FrozenBuildCache:
             expected_key = self.last.get("key")
             if self.context == self.recipe_context:
                 expected_key = self.last.get("declared_recipe", expected_key)
-            if output.is_dir() and isinstance(expected, dict) and expected:
-                # Verify the existing result first. One input snapshot at the
-                # end establishes that those bytes still correspond to the recipe.
-                actual = {name: file_digest(path) if path else None for name, path in _entries(output)}
-                self.key = self._snapshot()
-                return actual == expected and self.key == expected_key
             self.key = self._snapshot()
-            if expected_key != self.key:
+            if expected_key != self.key or not isinstance(expected, dict) or not expected:
                 return False
-            if output.exists() or not isinstance(expected, dict) or not expected:
+            # For a retained result this is a read-only lookup at the input
+            # snapshot. A rebuild verifies its own baseline and rechecks inputs
+            # before publishing, as does the copy to a fresh destination below.
+            if output.is_dir():
+                return _output_files(output) == expected
+            if output.exists():
                 return False
             previous = Path(self.last["output"])
             if output.resolve().is_relative_to(previous.resolve()):
@@ -681,12 +693,14 @@ class FrozenBuildCache:
         except OSError:
             pass
 
-    def _record(self, output, *, inputs_verified):
+    def _record(self, output, *, inputs_verified, tcm_digest=None):
         output = Path(output).resolve()
         if self.key is None or self.directory.is_relative_to(output):
             return
         try:
-            files = {name: file_digest(path) if path else None for name, path in _entries(output)}
+            files = _output_files(output, tcm_digest=tcm_digest)
+            if tcm_digest is not None and files.get("code.tcm") is None:
+                return
             snapshot = self.snapshot_files
             if not files or (not inputs_verified and (self._snapshot() != self.key
                                                      or self._wheel_only and snapshot != self.snapshot_files)):

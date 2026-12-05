@@ -1167,7 +1167,7 @@ def test_frozen_host_query_dependencies():
 
 def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot import load_package
-    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build import FrozenBuildCache, _frozen
     from taichi_forge_build._kernel_edits import source_bodies
 
     src = tmp_path / "src"
@@ -1205,6 +1205,11 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
             output = tmp_path / label
             files_only = label in ("body", "fresh")
             with monkeypatch.context() as checks:
+                read_digest = _frozen.file_digest
+                def read_without_rehashing_tcm(path):
+                    assert Path(path) != output / "code.tcm"
+                    return read_digest(path)
+                checks.setattr(_frozen, "file_digest", read_without_rehashing_tcm)
                 if label == "body":
                     read_bytes = Path.read_bytes
 
@@ -1217,6 +1222,9 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
                                                  artifact_format="unified-bc-library", source_root=src,
                                                  build_cache=index, files_only=files_only)
             published = json.loads((output / "package.json").read_bytes())
+            _, raw = (index.directory / "last-build").read_bytes().split(b"\n", 1)
+            recorded = json.loads(raw)["files"]["code.tcm"]
+            assert recorded == published["tcm_sha256"] == hashlib.sha256((output / "code.tcm").read_bytes()).hexdigest()
             if files_only:
                 assert "entries" not in manifest["base"] and "entries" in published["base"]
                 assert manifest["base"]["files"] == published["base"]["files"]

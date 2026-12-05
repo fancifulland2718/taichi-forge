@@ -702,7 +702,7 @@ def test_build_cache_toolchain_digest_reuses_only_unchanged_files(tmp_path, monk
 
 
 def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path, monkeypatch, capsys):
-    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build import FrozenBuildCache, _digests, _frozen
 
     src, out = tmp_path / "src", tmp_path / "out"
     src.mkdir()
@@ -711,6 +711,8 @@ def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path, m
     code.write_bytes(b"first")
     config = tmp_path / "recipe"
     config.write_text("1")
+    later = _digests.time.time_ns() + 5_000_000_000
+    monkeypatch.setattr(_digests.time, "time_ns", lambda: later)
 
     def attempt():
         return FrozenBuildCache(tmp_path / "cache", inputs=[src, config], toolchain=[], settings=["x64"])
@@ -721,7 +723,15 @@ def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path, m
     cache.record(out)
     monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     copied = tmp_path / "copy"
-    assert attempt().reuse(out) and attempt().reuse(copied)
+    cached = attempt()
+    eligible = {}
+    _digests.unchanged_file_digest(code, {}, eligible)
+    if eligible:
+        assert str(code) in cached.memo
+        with monkeypatch.context() as patch:
+            patch.setattr(_digests, "_hash", lambda *_: pytest.fail("reread stable application input"))
+            assert cached._snapshot() == cache.key
+    assert cached.reuse(out) and attempt().reuse(copied)
     assert "up to date (whole package reused)" in capsys.readouterr().err
     assert (copied / "code.tcm").read_bytes() == b"result"
     (copied / "code.tcm").write_bytes(b"broken")
@@ -730,7 +740,9 @@ def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path, m
     code.write_bytes(b"other")
     os.utime(code, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     changed = attempt()
-    assert not changed.reuse(out)
+    with monkeypatch.context() as patch:
+        patch.setattr(_frozen, "_output_files", lambda *_: pytest.fail("read previous output on input miss"))
+        assert not changed.reuse(out)
     assert changed.is_recorded_output(out)
     assert not changed.is_recorded_output(copied)
     # Recording after another edit must preserve the previous successful receipt.

@@ -90,7 +90,7 @@ def _stamp(stream, path):
 
 
 def checked_file_digest(path, previous, current):
-    """Memoize stable local toolchain files. Hash recent or ambiguous files directly."""
+    """Memoize stable local inputs. Hash recent or ambiguous files directly."""
     path = os.path.abspath(path)
     row = previous.get(path) if isinstance(previous, dict) else None
     with _open_input(path) as stream:
