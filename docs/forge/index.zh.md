@@ -27,6 +27,8 @@ vendor 库及 Vulkan shader 编译 addon 另有显式依赖。
 
 发行附件、完整源码和维护者步骤：[标准发布流程](../design/pypi_release.md)。
 
+提交代码、验证候选 wheel 和选择 GPU 检查见[持续集成](continuous_integration.zh.md)。
+
 ## 按任务选择入口
 
 | 任务 | 文档 |
