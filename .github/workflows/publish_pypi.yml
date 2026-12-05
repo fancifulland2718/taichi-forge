@@ -486,6 +486,7 @@ jobs:
           PY
           python -m pytest -q -rs --junitxml=cpu-tests.xml tests/python/test_ast_template.py \
             tests/python/test_func_inline_template.py::test_repeated_inline_calls_refresh_closure_and_static_callbacks \
+            tests/python/test_offline_cache.py::test_offline_cache_metadata_lock_recovers_after_owner_is_killed \
             tests/python/test_offline_cache.py::test_offline_cache_per_kernel \
             tests/python/test_aot_package.py::test_frozen_structural_edits_replace_a_public_root \
             tests/python/test_aot_cpu_owner_isolation.py -k "not cuda and not vulkan"

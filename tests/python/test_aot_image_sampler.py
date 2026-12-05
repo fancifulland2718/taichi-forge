@@ -11,6 +11,7 @@ import time
 import numpy as np
 import pytest
 import taichi_forge as ti
+import taichi_forge_runtime
 from tests import test_utils
 from tests.python.test_aot_binding_recipe_export import selected
 from tests.python.aot_image_sampler_probe import PIXELS, sampler_parameters, expected
@@ -127,6 +128,13 @@ def test_aot_extended_image_sampler_and_gradients(tmp_path):
     (tmp_path / "producer.json").write_text(json.dumps(costs))
     ti.reset()
     for mode in ("standalone", "borrowed"):
+        env = os.environ.copy()
+        if mode == "standalone":
+            # -S skips site-packages. Expose the runtime used by this test,
+            # including when it came from a wheel installed in a venv.
+            runtime_root = Path(taichi_forge_runtime.__file__).resolve().parent.parent
+            tests_root = Path(__file__).resolve().parents[2]
+            env["PYTHONPATH"] = os.pathsep.join(map(str, (runtime_root, tests_root)))
         result = subprocess.run(
             [
                 sys.executable,
@@ -137,7 +145,7 @@ def test_aot_extended_image_sampler_and_gradients(tmp_path):
                 str(tmp_path / (mode + ".json")),
                 ",".join(queries),
             ],
-            env=os.environ.copy(),
+            env=env,
             capture_output=True,
             text=True,
             timeout=90,

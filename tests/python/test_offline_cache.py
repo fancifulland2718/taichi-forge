@@ -69,34 +69,13 @@ def cache_files_cnt():
         return 0
 
 
-def test_offline_cache_disabled_does_not_touch_locked_cache(tmp_path):
-    cache_dir = tmp_path / "ticache"
-    cache_dir.mkdir()
-    # Simulate a stale or concurrently held cache lock. offline_cache=False
-    # should keep reset/finalize away from disk cache maintenance entirely.
-    (cache_dir / "ticache_x64_s13.lock").write_text("locked")
-    script = tmp_path / "offline_cache_false_smoke.py"
-    script.write_text(
-        "\n".join(
-            [
-                "import taichi_forge as ti",
-                f"ti.init(arch=ti.cpu, offline_cache=False, offline_cache_file_path={str(cache_dir)!r})",
-                "@ti.kernel",
-                "def k() -> ti.i32:",
-                "    return 7",
-                "assert k() == 7",
-                "ti.reset()",
-            ]
-        )
-    )
+def cache_subprocess_env():
     env = os.environ.copy()
     env["TI_SKIP_VERSION_CHECK"] = "ON"
-    env["PYTHONPATH"] = os.pathsep.join(
-        [os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "python")), env.get("PYTHONPATH", "")]
-    )
-    proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, check=False)
-    assert proc.returncode == 0, proc.stderr
-    assert "Lock " not in proc.stdout + proc.stderr
+    # Use the same frontend as the parent, including in installed-wheel tests.
+    frontend_root = os.path.dirname(os.path.dirname(ti.__file__))
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (frontend_root, env.get("PYTHONPATH"))))
+    return env
 
 
 def test_offline_cache_metadata_lock_recovers_after_owner_is_killed(
@@ -105,8 +84,8 @@ def test_offline_cache_metadata_lock_recovers_after_owner_is_killed(
     cache_dir = tmp_path / "ticache"
     cache_script = tmp_path / "offline_cache_crash_recovery_smoke.py"
     cache_lines = [
-        "import taichi_forge as ti",
-        f"ti.init(arch=ti.cpu, offline_cache=True, offline_cache_file_path={str(cache_dir)!r})",
+        "import sys, taichi_forge as ti",
+        f"ti.init(arch=ti.cpu, offline_cache=(sys.argv[1] == 'on'), offline_cache_file_path={str(cache_dir)!r})",
         "@ti.kernel",
         "def k() -> ti.i32:",
         "    return 7",
@@ -132,20 +111,11 @@ def test_offline_cache_metadata_lock_recovers_after_owner_is_killed(
         "time.sleep(60)",
     ]
     owner_code = chr(10).join(owner_lines)
-    env = os.environ.copy()
-    env["TI_SKIP_VERSION_CHECK"] = "ON"
-    env["PYTHONPATH"] = os.pathsep.join(
-        [
-            os.path.abspath(
-                os.path.join(os.path.dirname(__file__), "..", "..", "python")
-            ),
-            env.get("PYTHONPATH", ""),
-        ]
-    )
+    env = cache_subprocess_env()
 
-    def run_cache():
+    def run_cache(mode="on"):
         return subprocess.run(
-            [sys.executable, str(cache_script)],
+            [sys.executable, str(cache_script), mode],
             capture_output=True,
             text=True,
             env=env,
@@ -182,6 +152,15 @@ def test_offline_cache_metadata_lock_recovers_after_owner_is_killed(
                 owner.kill()
             _, stderr = owner.communicate(timeout=5)
             pytest.fail(f"metadata lock owner did not start: {stderr}")
+
+        def snapshot():
+            return {p.name: p.read_bytes() for p in cache_dir.iterdir() if p != lock_path and p.is_file()}
+
+        before = snapshot()
+        disabled = run_cache("off")
+        assert disabled.returncode == 0, disabled.stderr
+        assert "metadata lock" not in disabled.stdout + disabled.stderr
+        assert snapshot() == before
 
         held = run_cache()
         held_output = held.stdout + held.stderr
@@ -221,16 +200,7 @@ def test_offline_cache_reuses_stale_metadata_lock_file(tmp_path):
             ]
         )
     )
-    env = os.environ.copy()
-    env["TI_SKIP_VERSION_CHECK"] = "ON"
-    env["PYTHONPATH"] = os.pathsep.join(
-        [
-            os.path.abspath(
-                os.path.join(os.path.dirname(__file__), "..", "..", "python")
-            ),
-            env.get("PYTHONPATH", ""),
-        ]
-    )
+    env = cache_subprocess_env()
 
     populate = subprocess.run(
         [sys.executable, str(script)],

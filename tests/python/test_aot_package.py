@@ -35364,8 +35364,10 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
         assert code.module("first").Scene().sample() == 3
         assert code.module("second").Scene().sample() == 7
     source.write_text(host.replace("x + 1", "x + 2") + kernel, encoding="utf8")
-    _, report = export("helper-without-captured-callers")
-    assert report["rebuilt_public_root"] == "first"
+    dormant_edit, report = export("helper-without-captured-callers")
+    # No exported kernel calls dormant. Its arithmetic cannot change the library.
+    assert (dormant_edit / "code.tcm").read_bytes() == (changed / "code.tcm").read_bytes()
+    assert not report["compiled_definitions"]
     assert report["unified_root_emissions"] == 0
     source.write_text(host, encoding="utf8")
     reverted, report = export("reverted")
