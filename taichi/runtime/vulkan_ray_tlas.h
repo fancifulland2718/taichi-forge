@@ -56,6 +56,7 @@ class VulkanInstanceTlas {
   void record_transforms(CommandList *commands,
                          const VulkanRayTransformPacket &packet);
   void prepare_query_variant(unsigned variant);
+  void require_triangle_query() const;
   void record_query(CommandList *commands, const VulkanRayQueryPacket &packet);
   void bind_for_shader(ShaderResourceSet *bindings, int binding);
   void record_shader_read(CommandList *commands,

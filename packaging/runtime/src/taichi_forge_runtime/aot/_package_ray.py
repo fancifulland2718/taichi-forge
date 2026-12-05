@@ -59,7 +59,7 @@ class RayInstance:
     def __post_init__(self):
         import numpy as np
         if not isinstance(self.blas, _VulkanBLAS):
-            raise TypeError("Vulkan instance requires a triangle BLAS")
+            raise TypeError("Vulkan instance requires a triangle or AABB BLAS")
         for name, maximum in (("mask", 255), ("custom_index", 0xffffff), ("sbt_record_offset", 0xffffff)):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int):
@@ -123,6 +123,20 @@ class RayAPI:
         resource = runtime.native_resource("vulkan_ray", "triangle_blas",
             parameters=dict(vertex_count=vertices.shape[0], triangle_count=indices.shape[0], opaque=opaque is not False),
             bindings=dict(vertices=vertices, indices=indices))
+        return _VulkanBLAS(self.package, resource)
+
+    def AabbBLAS(self, bounds):
+        self.package._check()
+        runtime = self.package.runtime
+        bounds = runtime._adapt_package_array(bounds)
+        shape, element = tuple(bounds.shape), tuple(bounds.element_shape)
+        scalar_bounds = len(shape) == 2 and shape[1] == 6 and not element
+        vector_bounds = len(shape) == 1 and element == (6,)
+        if bounds.dtype != "f32" or not (scalar_bounds or vector_bounds) or shape[0] <= 0:
+            raise ValueError("Vulkan AABB bounds require float32 (N, 6) or packed vector-6 (N,) with N > 0")
+        resource = runtime.native_resource(
+            "vulkan_ray", "aabb_blas", parameters=dict(box_count=shape[0]), bindings=dict(bounds=bounds)
+        )
         return _VulkanBLAS(self.package, resource)
 
     def InstanceTLAS(self, instances):

@@ -743,7 +743,7 @@ class Runtime:
                 raise
 
     def import_acceleration_structure(self, resource):
-        """Borrow an original Vulkan TriangleScene, TriangleBLAS or InstanceTLAS.
+        """Borrow an original Vulkan TriangleScene, TriangleBLAS, AabbBLAS or InstanceTLAS.
 
         This cold operation preserves storage, topology and access identity.
         It does not rebuild or initialize the AS. Prepare acquires the required

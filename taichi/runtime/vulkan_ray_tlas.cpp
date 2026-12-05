@@ -84,6 +84,7 @@ struct VulkanInstanceTlas::State {
     for (const auto &blas : blases_) {
       TI_ERROR_IF(!blas || blas->device() != device_,
                   "Vulkan TLAS requires live BLAS cores on the same device.");
+      procedural_ |= blas->procedural();
     }
     get_build_sizes_ = load_vulkan_device_function<
         PFN_vkGetAccelerationStructureBuildSizesKHR>(
@@ -218,8 +219,15 @@ struct VulkanInstanceTlas::State {
   }
 
   void prepare_query_variant(unsigned variant) {
+    require_triangle_query();
     std::lock_guard<std::mutex> lock(mutex_);
     query_.prepare(device_, variant);
+  }
+
+  void require_triangle_query() const {
+    if (procedural_)
+      throw std::invalid_argument(
+          "AABB candidates require a programmable Vulkan ray query");
   }
 
   void record_query(CommandList *command_list,
@@ -518,6 +526,7 @@ struct VulkanInstanceTlas::State {
   std::vector<std::shared_ptr<VulkanGeometryBlas>> blases_;
   const std::vector<std::uint32_t> sbt_record_offsets_;
   std::uint32_t max_sbt_record_offset_{0};
+  bool procedural_{false};
   std::vector<std::shared_ptr<VulkanGeometryBlas>> retained_blases_;
   std::size_t instance_bytes_{0};
   std::size_t storage_bytes_{0};
@@ -618,6 +627,10 @@ void VulkanInstanceTlas::record_transforms(
 }
 void VulkanInstanceTlas::prepare_query_variant(unsigned variant) {
   state_->prepare_query_variant(variant);
+}
+
+void VulkanInstanceTlas::require_triangle_query() const {
+  state_->require_triangle_query();
 }
 void VulkanInstanceTlas::record_query(CommandList *commands,
                                       const VulkanRayQueryPacket &packet) {

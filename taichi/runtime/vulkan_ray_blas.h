@@ -24,6 +24,7 @@ class VulkanGeometryBlas {
 
   VulkanTriangleRaySceneMemoryStatistics memory_statistics() const;
   vulkan::VulkanDevice *device() const;
+  bool procedural() const;
   std::size_t vertex_count() const;
   std::size_t primitive_count() const;
   VkDeviceAddress device_address() const;

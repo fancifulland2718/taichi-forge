@@ -762,6 +762,7 @@ class AabbBLAS(_VulkanBlas):
         self._runtime_generation = int(impl.runtime_generation())
         self._ray_retainers = weakref.WeakSet()
         self._box_count = count
+        self._definition = NativeDefinition("vulkan_ray", "aabb_blas", dict(box_count=count))
         self._effect_name = RayResourceIdentity(self._provider, box_count=count)
         self._handle = program._vulkan_aabb_blas_build(data.descriptor, count, 0, False)
         try:

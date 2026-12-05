@@ -10,7 +10,7 @@ from taichi_forge.graph._lowering_arrays import RetainedArrayBindings
 from taichi_forge.graph._lowering_constraints import export_constraints
 from taichi_forge.graph._lowering_resource_bindings import ResourceInputBindings
 from taichi_forge.graph._lowering_resource_sources import SourceResourceBindings
-from taichi_forge.hardware._ray import InstanceTLAS, TriangleBLAS, TriangleScene
+from taichi_forge.hardware._ray import AabbBLAS, InstanceTLAS, TriangleBLAS, TriangleScene
 from taichi_forge.lang import impl
 from taichi_forge.lang._ndarray import Ndarray, StructNdarray
 from taichi_forge.lang._texture import Texture
@@ -167,7 +167,7 @@ class _JitContext(GraphLoweringContext):
 
     def public_resource(self, owner):
         is_image = type(owner) is Texture
-        if not is_image and type(owner) not in (TriangleScene, TriangleBLAS, InstanceTLAS):
+        if not is_image and type(owner) not in (TriangleScene, TriangleBLAS, AabbBLAS, InstanceTLAS):
             return super().public_resource(owner)
         previous = self._public_resource_owners.get(id(owner))
         if previous is not None:

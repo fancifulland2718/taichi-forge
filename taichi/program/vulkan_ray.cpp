@@ -173,7 +173,8 @@ class VulkanBlasResource : public VulkanRayNativeOwner<> {
   std::shared_ptr<VulkanGeometryBlas> core_;
 };
 
-class VulkanAabbBlasResource final : public VulkanBlasResource {
+class VulkanAabbBlasResource final : public VulkanBlasResource,
+                                    public native_vulkan_ray::InstanceGeometryAccess {
  public:
   VulkanAabbBlasResource(Program *program, std::size_t count)
       : VulkanBlasResource(program) {
@@ -184,6 +185,8 @@ class VulkanAabbBlasResource final : public VulkanBlasResource {
   VulkanRayResourceKind kind() const override {
     return VulkanRayResourceKind::kAabbBlas;
   }
+  Device &device() const override { return device_; }
+  VulkanGeometryBlas &blas_core() override { return *core_; }
 };
 
 class VulkanTriangleBlasResource final : public VulkanBlasResource,
@@ -324,6 +327,9 @@ class VulkanInstanceTlasResource final
                        int binding,
                        CommandList *commands) {
     core_->bind_for_kernel(bindings, binding, commands);
+  }
+  void validate_kernel_geometry() const override {
+    core_->require_triangle_query();
   }
 
  private:

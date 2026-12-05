@@ -34,10 +34,10 @@ def export_micromap(asset, context):
 
 
 def _geometry(context, scene, *, retained_by=None):
-    from ._ray import TriangleBLAS, TriangleScene
+    from ._ray import AabbBLAS, TriangleBLAS, TriangleScene
 
-    if type(scene) not in (TriangleScene, TriangleBLAS):
-        raise TaichiRuntimeError("AOT Vulkan geometry requires a qualified triangle resource")
+    if type(scene) not in (TriangleScene, TriangleBLAS, AabbBLAS):
+        raise TaichiRuntimeError("AOT Vulkan geometry requires a triangle or AABB resource")
     if retained_by is None:
         scene._validate_lifetime()
     else:
@@ -46,15 +46,15 @@ def _geometry(context, scene, *, retained_by=None):
         scene._validate_runtime_identity()
         if scene._runtime_prog is not retained_by._runtime_prog:
             raise TaichiRuntimeError("AOT Vulkan BLAS and TLAS require the same runtime")
-    shared = type(scene) is TriangleBLAS
     if (public := context.public_resource(scene)) is not None:
         return public
 
     def build():
         # Source arrays may have changed since AS construction/refit. Require
         # consumer seeds instead of pretending to snapshot the live AS state.
-        has_micromap = shared and scene._micromap_id is not None
-        ports = ("vertices", "indices", "opacity_micromap") if has_micromap else ("vertices", "indices")
+        arrays = ("bounds",) if type(scene) is AabbBLAS else ("vertices", "indices")
+        has_micromap = type(scene) is TriangleBLAS and scene._micromap_id is not None
+        ports = (*arrays, "opacity_micromap") if has_micromap else arrays
         inputs = context.resource_inputs.require(scene, ports, asset_ports=("opacity_micromap",))
         if has_micromap and not isinstance(inputs["opacity_micromap"], str):
             from ._vulkan_micromap import VulkanOpacityMicromap
@@ -66,11 +66,11 @@ def _geometry(context, scene, *, retained_by=None):
         return NativeResourceBinding(
             scene,
             scene._definition,
-            arrays=tuple(NativeArrayBinding(port, inputs[port], GraphAccess.READ) for port in ("vertices", "indices")),
+            arrays=tuple(NativeArrayBinding(port, inputs[port], GraphAccess.READ) for port in arrays),
             resources=tuple(
                 (port, NativeResourceReference(value))
                 for port, value in inputs.items()
-                if port not in ("vertices", "indices")
+                if port not in arrays
             ),
         ).lower(context)
 

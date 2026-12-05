@@ -68,6 +68,7 @@ NativeAccelerationStructureKernelBinding::
       kernel_(&kernel),
       context_(&context) {
   validate_parameter(arch, device, kernel);
+  resource_->validate_kernel_geometry();
   context.set_arg_native_acceleration_structure(argument_, resource_.get());
 }
 

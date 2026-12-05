@@ -130,6 +130,9 @@ struct VulkanGeometryBlas::State {
   std::size_t vertex_count() const {
     return vertex_count_;
   }
+  bool procedural() const {
+    return aabbs_;
+  }
 
   std::size_t primitive_count() const {
     return primitive_count_;
@@ -370,6 +373,9 @@ VulkanGeometryBlas::VulkanGeometryBlas(vulkan::VulkanDevice *device,
                                      true)) {
 }
 VulkanGeometryBlas::~VulkanGeometryBlas() = default;
+bool VulkanGeometryBlas::procedural() const {
+  return state_->procedural();
+}
 vulkan::VulkanDevice *VulkanGeometryBlas::device() const {
   return state_->device();
 }

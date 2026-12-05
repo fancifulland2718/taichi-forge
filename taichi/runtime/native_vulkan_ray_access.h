@@ -40,11 +40,22 @@ class GeometryAccess : public virtual NativeRayResourceAccess {
 #endif
 };
 
-class BlasAccess : public GeometryAccess {
+// TLAS instances require a geometry owner. Triangle-only build/refit ports
+// are a separate contract and must never accept procedural bounds.
+class InstanceGeometryAccess {
  public:
-  virtual size_t triangle_count() const = 0;
+  virtual ~InstanceGeometryAccess() = default;
+  virtual Device &device() const = 0;
 #ifdef TI_WITH_VULKAN
   virtual VulkanGeometryBlas &blas_core() = 0;
+#endif
+};
+
+class BlasAccess : public GeometryAccess, public InstanceGeometryAccess {
+ public:
+  virtual Device &device() const override = 0;
+  virtual size_t triangle_count() const = 0;
+#ifdef TI_WITH_VULKAN
   virtual void record_build(CommandList *, DevicePtr vertices,
                             DevicePtr indices) = 0;
 #endif

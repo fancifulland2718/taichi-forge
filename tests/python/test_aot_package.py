@@ -2734,6 +2734,43 @@ def trace(scene: ti.types.acceleration_structure(), flags: ti.types.ndarray(ti.i
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_host_constructs_procedural_aabb_scene(tmp_path, monkeypatch):
+    if not ti.hardware.ray.is_available():
+        pytest.skip("Vulkan ray queries unavailable")
+    source = """
+    import taichi_forge as ti
+
+    def make_scene(bounds):
+        blas = ti.hardware.ray.AabbBLAS(bounds)
+        try:
+            scene = ti.hardware.ray.InstanceTLAS([ti.hardware.ray.RayInstance(blas)])
+        except Exception:
+            blas.close()
+            raise
+        return blas, scene
+
+    @ti.kernel
+    def triangle_distance(scene: ti.types.acceleration_structure(), out: ti.types.ndarray(ti.f32, ndim=1)):
+        hit = scene.trace_closest(ti.Vector([0., 0., 0.]), ti.Vector([0., 0., 1.]))
+        out[0] = hit.t
+    """
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import make_scene, triangle_distance\n")
+    path = tmp_path / "sdk"
+    ti.aot.export_package(package, path, caps=["spirv_has_ray_query"])
+    with ti.aot.borrow_runtime() as runtime, load_package(runtime, path) as code:
+        # The projected Host constructs the scene from Runtime-owned arrays.
+        bounds = runtime.ndarray("f32", 2, element_shape=(6,))
+        bounds.write(np.array([[0, 0, 0, 1, 1, 1], [4, 0, 0, 5, 1, 1]], dtype=np.float32))
+        blas, scene = code.host.make_scene(bounds)
+        with blas, scene:
+            assert scene.instance_count == 1
+            with pytest.raises(RuntimeError, match="programmable Vulkan ray query"):
+                code.host.triangle_distance(scene, runtime.ndarray("f32", 1))
+        with pytest.raises(ValueError, match="AABB bounds"):
+            code.host.make_scene(runtime.ndarray("f32", (2, 5)))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_host_texture_constructs_without_frontend(tmp_path, monkeypatch):
     source = SAMPLED_TEXTURE_SOURCE.replace(
         "self.n, self.m = n, m", """self.n, self.m = n, m

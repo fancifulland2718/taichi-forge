@@ -96,10 +96,10 @@ def _import_texture(client, texture):
 
 
 def _import_acceleration_structure(client, resource):
-    from taichi_forge.hardware._ray import TriangleScene, TriangleBLAS, InstanceTLAS
+    from taichi_forge.hardware._ray import AabbBLAS, TriangleScene, TriangleBLAS, InstanceTLAS
 
-    if type(resource) not in (TriangleScene, TriangleBLAS, InstanceTLAS):
-        raise TypeError("AOT AS import requires a qualified Vulkan triangle resource")
+    if type(resource) not in (TriangleScene, TriangleBLAS, AabbBLAS, InstanceTLAS):
+        raise TypeError("AOT AS import requires a qualified Vulkan ray resource")
     resource._validate_lifetime()
     return client.import_acceleration_structure(
         resource._runtime_prog, resource._handle, type(resource) is TriangleScene

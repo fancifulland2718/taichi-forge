@@ -9,7 +9,9 @@ on another device or platform is a capability question, not a performance promis
 
 ## Choose the smallest appropriate interface
 
-`ti.hardware.ray.AabbBLAS(bounds)` builds fixed-count procedural geometry from a device ndarray of packed float32 records `(minX, minY, minZ, maxX, maxY, maxZ)`. Use finite, ordered bounds. Attach the BLAS to an `InstanceTLAS` with `RayInstance` and bind the scene to a programmable Vulkan shader. An inline SPIR-V ray query can inspect candidate primitive IDs and test application geometry. Hardware may enlarge boxes during traversal. After `blas.refit(bounds)` or `blas.build(bounds)`, update the parent with `scene.refit()` or `scene.build()` before querying it. This interface covers live Vulkan resources. The typed triangle-hit API and standalone AOT reconstruction currently require triangle geometry.
+`ti.hardware.ray.AabbBLAS(bounds)` builds fixed-count procedural geometry from a device ndarray of packed float32 records `(minX, minY, minZ, maxX, maxY, maxZ)`. Use finite, ordered bounds. Attach the BLAS to an `InstanceTLAS` with `RayInstance` and bind the scene to a programmable Vulkan shader. Hardware may enlarge boxes during traversal. The shader checks candidate primitives and reports the actual intersection. The typed triangle-hit API requires triangle geometry. When updating a live JIT scene with `blas.refit(bounds)` or `blas.build(bounds)`, update the parent TLAS before the next query.
+
+Standalone reconstruction requires a Runtime with the `vulkan_ray_aabb_blas` resource factory. When exporting an execution plan, bind the BLAS input with `resource_bindings[blas] = {"bounds": "boxes"}` and `resource_bindings[scene] = {"transforms": "poses"}`. At prepare, supply `boxes` as a float32 array of shape `(N, 6)` or an array of `N` packed six-component vectors, using the exported box count. Prepare builds the BLAS and TLAS from the consumer's arrays. The prepared call reuses that scene. Prepare a new instance to reconstruct it with different bounds.
 
 | Need | Public entry | Execution |
 | --- | --- | --- |

@@ -7,7 +7,9 @@ Vulkan 示例已在 Windows/NVIDIA 上执行；其他设备或平台需要核对
 
 ## 选择适合的入口
 
-`ti.hardware.ray.AabbBLAS(bounds)` 从设备上的 FP32 数组建立固定数量的过程包围盒，每条记录为 `(minX, minY, minZ, maxX, maxY, maxZ)`，各轴上下界须有限且有序。通过 `RayInstance` 挂到 `InstanceTLAS` 后，可编程 Vulkan 着色器能用内联 ray query 取得候选图元 ID，再计算实际交点或距离。硬件遍历允许扩大包围盒。调用 `blas.refit(bounds)` 或 `blas.build(bounds)` 后，在下一次查询前相应更新父级 TLAS。本入口面向活动 Vulkan 资源；类型化三角形命中接口及独立 AOT 几何重建目前要求三角形几何。
+`ti.hardware.ray.AabbBLAS(bounds)` 从设备上的 FP32 数组建立固定数量的程序化包围盒，每条记录为 `(minX, minY, minZ, maxX, maxY, maxZ)`，各轴上下界须有限且有序。通过 `RayInstance` 挂到 `InstanceTLAS` 后，将场景绑定到可编程 Vulkan 着色器。硬件遍历允许扩大包围盒，因此着色器要对候选图元求交并报告实际交点。类型化三角形命中接口要求三角形几何。JIT 场景调用 `blas.refit(bounds)` 或 `blas.build(bounds)` 更新几何后，在下一次查询前更新父级 TLAS。
+
+独立 AOT 重建需要 Runtime 提供 `vulkan_ray_aabb_blas` 资源工厂。导出执行计划时，用 `resource_bindings[blas] = {"bounds": "boxes"}` 和 `resource_bindings[scene] = {"transforms": "poses"}` 声明输入。prepare 时传入消费者自己的 `boxes` 和 `poses`。其中 `boxes` 是形状为 `(N, 6)` 的 FP32 数组，也可以是由 `N` 个紧凑六分量向量组成的数组，盒数与导出时一致。prepare 构建 BLAS 和 TLAS，后续调用复用该场景。更换 bounds 时可用同一份包准备新实例。
 
 | 用途 | 公共入口 | 执行方式 |
 | --- | --- | --- |

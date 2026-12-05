@@ -33,6 +33,7 @@ std::vector<NativeResourceUse> collect_native_ray_uses(
 class NativeAccelerationStructure : public NativeResource,
                                     public virtual NativeRayResourceAccess {
  public:
+  virtual void validate_kernel_geometry() const {}
   virtual void bind_for_kernel(ShaderResourceSet *bindings,
                                int binding,
                                CommandList *commands) = 0;

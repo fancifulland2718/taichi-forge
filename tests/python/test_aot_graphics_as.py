@@ -13,6 +13,81 @@ from tests import test_utils
 from tests.python.test_hardware_graphics_ray_query import _scene
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_procedural_aabb_reconstructed_from_consumer_bounds(tmp_path):
+    import taichi_forge_runtime
+
+    ray, gfx = ti.hardware.ray, ti.hardware.graphics
+    if not ray.is_available():
+        pytest.skip("Vulkan ray query unavailable")
+
+    @ti.kernel
+    def read_pixels(color: ti.types.texture(2), output: ti.types.ndarray(ti.f32, ndim=2)):
+        for i in range(output.shape[0]):
+            pixel = color.fetch(ti.Vector([i, 0]), 0)
+            for j in ti.static(range(4)):
+                output[i, j] = pixel[j]
+
+    bounds = ti.ndarray(ti.f32, (2, 6))
+    bounds.fill(10)
+    assets = Path(__file__).parent / "assets"
+    shaders = [
+        (assets / name).read_bytes()
+        for name in ("hardware_graphics_as_stages.vert.spv", "hardware_graphics_aabb.frag.spv")
+    ]
+    with (
+        ray.AabbBLAS(bounds) as blas,
+        ray.InstanceTLAS([ray.RayInstance(blas, custom_index=17)]) as scene,
+        gfx.VulkanGraphicsPipeline(
+            *shaders,
+            vertex_bindings=(gfx.VertexBinding(0, 8),),
+            vertex_attributes=(gfx.VertexAttribute(0, 0, ti.Format.rg32f, 0),),
+            shader_buffer_bindings=(gfx.ShaderBufferBinding(0, 1, "storage", "read"),),
+            shader_acceleration_structure_bindings=(gfx.ShaderAccelerationStructureBinding(0, 0),),
+        ) as pipeline,
+    ):
+        draw = pipeline.pass_draw(
+            gfx.Draw(3),
+            vertex_buffers={0: "vertices"},
+            shader_buffers={(0, 1): "bounds"},
+            shader_acceleration_structures={(0, 0): "scene"},
+        )
+        builder = ti.graph.GraphBuilder()
+        builder.append_native(pipeline.record_pass((draw,), color="color"), admission="auto")
+        builder.dispatch(
+            read_pixels,
+            ti.graph.Arg(ti.graph.ArgKind.TEXTURE, "color", ndim=2),
+            ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "output", ti.f32, ndim=2),
+        )
+        graph = builder.compile()
+        artifact = tmp_path / "aabb.tcm"
+        try:
+            module = ti.aot.Module()
+            module.add_execution_plan(
+                "boxes",
+                graph,
+                source_bindings=dict(scene=scene, color=ti.Texture(ti.Format.rgba32f, (3, 1))),
+                resource_bindings={
+                    scene: dict(transforms="poses"),
+                    blas: dict(bounds="bounds"),
+                    pipeline: dict(zip(("shader_0", "shader_1"), pipeline._shader_artifacts)),
+                },
+            )
+            module.archive(str(artifact))
+        finally:
+            graph.close()
+    ti.reset()
+    result = subprocess.run(
+        [sys.executable, "-S", str(Path(__file__).with_name("aot_graphics_as_probe.py")), "aabb", str(artifact)],
+        env=dict(os.environ, PYTHONPATH=str(Path(taichi_forge_runtime.__file__).resolve().parents[1])),
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Validation Error" not in result.stdout + result.stderr
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_aot_graphics_as_backend_isolation():
     with ti.aot.borrow_runtime() as runtime:

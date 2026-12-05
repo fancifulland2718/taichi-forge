@@ -73,10 +73,16 @@ struct BlasDescription : SceneDescription {
   bool opaque{true};
   std::shared_ptr<MicromapAccess> micromap;
 };
+struct AabbBlasDescription {
+  static constexpr const char *kind = "vulkan_ray_aabb_blas";
+  static constexpr uint32_t version = 1;
+  uint32_t box_count;
+  NativeArrayBinding bounds;
+};
 struct TlasDescription {
   static constexpr const char *kind = "vulkan_ray_instance_tlas";
   static constexpr uint32_t version = 1;
-  std::vector<std::shared_ptr<BlasAccess>> blases;
+  std::vector<std::shared_ptr<InstanceGeometryAccess>> blases;
   std::vector<VulkanRayInstanceInfo> instances;
   std::vector<uint32_t> sbt_record_offsets;
   NativeArrayBinding transforms;
@@ -514,6 +520,19 @@ class PreparedBlas final : public OwnedRayResource<VulkanGeometryBlas>,
   size_t micromap_bytes_;
 };
 
+class PreparedAabbBlas final : public OwnedRayResource<VulkanGeometryBlas>,
+                               public InstanceGeometryAccess {
+ public:
+  PreparedAabbBlas(NativePreparationContext &context, uint32_t count)
+      : OwnedRayResource(context, std::make_unique<VulkanGeometryBlas>(
+                                      &ray_device(context), count)) {}
+  Device &device() const override { return device_; }
+  VulkanGeometryBlas &blas_core() override { return *core_; }
+  bool retains_input(const std::string &port) const override {
+    return deferred_ || port != "bounds";
+  }
+};
+
 std::unique_ptr<VulkanInstanceTlas> make_tlas(NativePreparationContext &context,
                                               const TlasDescription &d) {
   auto &device = ray_device(context);
@@ -580,6 +599,9 @@ class PreparedTlas final
                        int binding,
                        CommandList *commands) override {
     core_->bind_for_kernel(bindings, binding, commands);
+  }
+  void validate_kernel_geometry() const override {
+    core_->require_triangle_query();
   }
   void bind_for_shader(ShaderResourceSet *bindings, int binding) override {
     core_->bind_for_shader(bindings, binding);
@@ -958,6 +980,20 @@ void register_vulkan_ray_operations(NativeOperationRegistry &registry) {
         };
       },
       {}, {"opacity_micromap"});
+  registry.define<AabbBlasDescription>(
+      [](Device &device, const AabbBlasDescription &d) {
+        array_bytes(device, d.bounds, d.box_count, 6, "f32");
+      },
+      NativeObjectKind::resource);
+  registry.register_schema<AabbBlasDescription>(
+      "vulkan_ray", "aabb_blas", {"bounds"},
+      [](const liong::json::JsonValue &p)
+          -> NativeOperationRegistry::Binder<AabbBlasDescription> {
+        operation_json::fields(p, {"box_count"});
+        return [boxes = count(p["box_count"])](const NativeOperationBindings &b) {
+          return AabbBlasDescription{boxes, b.at("bounds").array()};
+        };
+      });
   registry.define<TlasDescription>(
       [](Device &device, const TlasDescription &d) {
         for (const auto &blas : d.blases)
@@ -986,7 +1022,7 @@ void register_vulkan_ray_operations(NativeOperationRegistry &registry) {
           d.blases.reserve(size);
           for (uint32_t i = 0; i < size; ++i) {
             d.blases.push_back(
-                b.at("blas_" + std::to_string(i)).resource<BlasAccess>());
+                b.at("blas_" + std::to_string(i)).resource<InstanceGeometryAccess>());
             d.instances[i].custom_index = ids[i];
             d.instances[i].mask = masks[i];
           }
@@ -1107,6 +1143,19 @@ void register_vulkan_ray_operations(NativeOperationRegistry &registry) {
         auto result = std::make_shared<PreparedBlas>(context, d);
         initialize_ray_resource(context, result, result->initialization_commands(d),
                                  {d.vertices.pointer, d.indices.pointer});
+        return result;
+      });
+  registry.register_context_factory<AabbBlasDescription>(
+      Arch::vulkan, NativeOperationMode::vulkan_inline,
+      [](NativePreparationContext &context, const AabbBlasDescription &d) {
+        const auto bounds = d.bounds.pointer;
+        resolve_native_storage_range(Arch::vulkan, bounds,
+                                     size_t(d.box_count) * 6 * sizeof(float));
+        auto result = std::make_shared<PreparedAabbBlas>(context, d.box_count);
+        initialize_ray_resource(context, result,
+            [core = &result->blas_core(), bounds](CommandList *commands) {
+              core->record_build(commands, bounds, {}, false);
+            }, {bounds});
         return result;
       });
   registry.register_context_factory<TlasDescription>(
