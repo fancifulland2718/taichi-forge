@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from typing import Final
+import importlib
+import sys
 import typing as hints
 
 import numpy as np
@@ -15,6 +17,43 @@ from tests import test_utils
 VALUE: Final[int] = 3
 OFFSET: hints.Final[int] = 7
 UNUSED: Final[int] = 99
+
+
+def test_helper_definition_tracks_literal_slice_bounds():
+    from taichi_forge.aot._component import _code_definition
+
+    def identity(expression):
+        return _code_definition(compile(expression, "<helper>", "eval"))
+
+    assert identity("x[:, 1:3]") == identity("x[:, 1:3]")
+    assert identity("x[:, 1:3]") != identity("x[:, 1:4]")
+    assert identity("x[:, 1:3]") != identity("x[:, 1:3:-1]")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="requires lazy module annotations")
+def test_module_final_uses_loaded_declaration_without_evaluating_hints(tmp_path, monkeypatch):
+    from taichi_forge.aot._component import _module_final
+
+    name = "forge_lazy_final_fixture"
+    source = tmp_path / (name + ".py")
+    source.write_text(
+        "from typing import Final as Fixed\n"
+        "def trap(): raise AssertionError('evaluated annotation')\n"
+        "SIZE: Fixed[trap()] = 128\n"
+        "other: trap()\n"
+        "if False: GUARDED: Fixed[int]\n",
+        encoding="utf8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        namespace = vars(importlib.import_module(name))
+        assert _module_final(namespace, "SIZE")
+        assert not _module_final(namespace, "GUARDED")
+        monkeypatch.setitem(namespace, "Fixed", int)
+        assert not _module_final(namespace, "SIZE")
+        assert "__annotations__" not in namespace
+    finally:
+        sys.modules.pop(name, None)
 
 
 @ti.func

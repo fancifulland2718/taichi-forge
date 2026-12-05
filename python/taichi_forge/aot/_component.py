@@ -13,10 +13,11 @@ import inspect
 import json
 import operator
 import sys
+import tokenize
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from math import prod
-from types import BuiltinMethodType, CodeType, GetSetDescriptorType, MappingProxyType, MemberDescriptorType, ModuleType, SimpleNamespace
+from types import BuiltinMethodType, CodeType, FunctionType, GetSetDescriptorType, MappingProxyType, MemberDescriptorType, ModuleType, SimpleNamespace
 from typing import Final, get_origin
 
 from taichi_forge.lang import impl, kernel_arguments
@@ -93,8 +94,51 @@ def _final_global(function, name):
     return name not in function.__code__.co_freevars and _module_final(function.__globals__, name)
 
 
+def _direct_annotation_sources(scope):
+    direct = {
+        node.target.id: node for node in scope.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    pending = list(scope.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and direct.get(node.target.id) is not node:
+            direct.pop(node.target.id, None)
+        elif isinstance(node, ast.stmt):
+            pending.extend(ast.iter_child_nodes(node))
+        elif isinstance(node, (ast.ExceptHandler, ast.match_case)):
+            pending.extend(node.body)
+    return {
+        name: node.annotation.value if isinstance(node.annotation, ast.Constant) and isinstance(node.annotation.value, str)
+        else ast.unparse(node.annotation)
+        for name, node in direct.items()
+    }
+
+
+@functools.lru_cache(maxsize=64)
+def _deferred_module_annotations(code, filename):
+    # Python 3.14 may store only a lazy annotator. Reading __annotations__
+    # then evaluates unrelated hints. Recover unconditional declarations from
+    # matching source, without executing the annotator or any annotation.
+    try:
+        with tokenize.open(filename) as source:
+            tree = ast.parse(source.read(), filename)
+        compiled = compile(tree, filename, "exec", dont_inherit=True)
+    except (OSError, SyntaxError, ValueError):
+        return {}
+    if code not in (item for item in compiled.co_consts if isinstance(item, CodeType)):
+        return {}
+    return _direct_annotation_sources(tree)
+
+
 def _module_final(namespace, name):
-    annotations = namespace.get("__annotations__", {})
+    annotations = namespace.get("__annotations__")
+    if annotations is None and sys.version_info >= (3, 14):
+        annotator = namespace.get("__annotate__")
+        if isinstance(annotator, FunctionType) and annotator.__code__.co_name == "__annotate__":
+            annotations = _deferred_module_annotations(annotator.__code__, annotator.__code__.co_filename)
     if type(annotations) is not dict:
         return False
     annotation = annotations.get(name)
@@ -155,6 +199,9 @@ def _code_definition(code):
             return ("code", _code_definition(value))
         if isinstance(value, tuple):
             return ("tuple", tuple(constant(item) for item in value))
+        if isinstance(value, slice):
+            # CPython folds literal slices into co_consts on newer versions.
+            return ("slice", constant(value.start), constant(value.stop), constant(value.step))
         if isinstance(value, frozenset):
             return ("frozenset", sorted((constant(item) for item in value), key=lambda x: json.dumps(x)))
         if isinstance(value, bytes):

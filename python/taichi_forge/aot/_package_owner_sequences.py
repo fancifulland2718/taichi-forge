@@ -6,15 +6,24 @@ import typing
 from ._package_factory_inputs import constructor_calls
 
 
-def _declared_element_types(cls, name, classes, imported):
+def _declared_element_types(cls, name, classes, imported, module_trees):
+    from ._component import _direct_annotation_sources
     from ._package_factories import _source_value
     from ._package_input_families import owner_annotation_types
 
     for base in cls.__mro__:
-        annotations = vars(base).get("__annotations__", {})
-        if name not in annotations or base.__module__ not in imported:
+        if base.__module__ not in imported:
             continue
         namespace = vars(imported[base.__module__])
+        annotations = vars(base).get("__annotations__")
+        tree = module_trees.get(base.__module__)
+        if (annotations is None and tree is not None and "__annotate_func__" in vars(base)
+                and namespace.get(base.__name__) is base):
+            source = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == base.__qualname__), None)
+            if source is not None:
+                annotations = _direct_annotation_sources(source)
+        if not annotations or name not in annotations:
+            continue
         annotation = annotations[name]
         if isinstance(annotation, str):
             annotation = ast.parse(annotation, mode="eval").body
@@ -62,6 +71,7 @@ def resolve_sequences(sources, imported):
         for module, _, _, _, _, _, schemas, _ in sources
         for name in schemas
     }
+    module_trees = {module: tree for module, _, _, _, tree, *_ in sources}
     for module, _, _, _, tree, _, schemas, _ in sources:
         for node in tree.body:
             if not isinstance(node, ast.ClassDef) or node.name not in schemas:
@@ -85,7 +95,7 @@ def resolve_sequences(sources, imported):
                 source_aliases=inventories.constructor_aliases(constructor, vars(imported[module])),
             )
             for name, item in sequences.items():
-                domain = _declared_element_types(getattr(imported[module], node.name), name, classes, imported)
+                domain = _declared_element_types(getattr(imported[module], node.name), name, classes, imported, module_trees)
                 if item.get("borrowed_sequence"):
                     if not domain:
                         raise ValueError("Borrowed owner sequence requires an explicit element type: " + name)
