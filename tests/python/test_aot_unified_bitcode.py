@@ -858,6 +858,39 @@ def test_standard_unified_recipe_tracks_declared_external_inputs(tmp_path, monke
     assert FrozenBuildCache.for_unified(cache, source) is None
 
 
+def test_standard_unified_recipe_tracks_site_path_inputs(tmp_path, monkeypatch):
+    import os
+    import site
+
+    from taichi_forge_build import FrozenBuildCache
+
+    source = tmp_path / "src"
+    vendor = tmp_path / "vendor"
+    installed = tmp_path / "env/site-packages"
+    for path in (source, vendor, installed):
+        path.mkdir(parents=True)
+    archive = tmp_path / "plugin.zip"
+    archive.touch()
+    interpreter_archive = tmp_path / f"python{sys.version_info.major}{sys.version_info.minor}.zip"
+    interpreter_archive.touch()
+    # site adds both relative directories and archives. An executable line
+    # belongs to interpreter startup and must only run once.
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setattr(sys, "path", [*sys.path, str(interpreter_archive)])
+    monkeypatch.setattr(sys, "_forge_pth_runs", 0, raising=False)
+    (installed / "plugin.pth").write_text(
+        "import sys; sys._forge_pth_runs += 1\n"
+        + "\n".join(os.path.relpath(p, installed) for p in (vendor, archive, source))
+        + "\nmissing\n", encoding="ascii")
+    site.addsitedir(str(installed))
+    recipe = FrozenBuildCache.for_unified(tmp_path / "cache", source)
+    assert {vendor, archive, installed, interpreter_archive} <= set(recipe.toolchain)
+    assert source in recipe.inputs and source not in recipe.toolchain
+    assert installed / "missing" not in recipe.toolchain
+    assert FrozenBuildCache.for_unified(vendor / "cache", source) is None
+    assert sys._forge_pth_runs == 1
+
+
 @pytest.mark.parametrize("outlined_baseline", [False, True])
 def test_new_kernel_publishes_first_use_of_value_helper(tmp_path, monkeypatch, outlined_baseline):
     from taichi_forge_build import FrozenBuildCache

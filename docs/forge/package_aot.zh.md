@@ -54,9 +54,9 @@ ti.aot.export_package(modules, destination, source_root=src,
                       artifact_format="unified-bitcode-library", build_cache=recipe)
 ```
 
-缓存目录应放在源码和工具链目录之外。Forge 自动跟踪解释器、Forge 安装、可见的 `site-packages` 目录和显式的 `PYTHONPATH` 路径。使用 `--system-site-packages` 创建的虚拟环境会在每次输入扫描时遍历共享安装目录。构建环境只安装导出所需的依赖，可以减小扫描范围。
+缓存目录应放在源码和工具链目录之外。生产导出建议在源码树外用 `python -m venv .producer` 创建专用环境，用其中的 Python 安装项目所需的构建依赖并运行导出脚本。若启用 `--system-site-packages`，每次输入扫描都会遍历共享安装目录。
 
-构建脚本额外读取的文件放入 `inputs`，额外的编译器或插件路径放入 `toolchain`。例如，若导出使用了通过 `.pth` 或可编辑安装引入的外部工作树中的 Helper，应把其源码目录加入 `toolchain`。若缓存落在受跟踪目录内，这个方法返回 `None`，仍可执行普通导出。
+Forge 自动跟踪解释器、Forge 安装、可见的 `site-packages`、显式的 `PYTHONPATH` 路径，以及 `.pth` 文件用路径行加入导入范围的目录或归档。可编辑安装也可能通过 `.pth` 中的 Python 语句或自定义导入器定位外部源码。若构建依赖这种安装，应把相应源码目录加入 `toolchain`。构建脚本从受跟踪目录之外读取的数据文件应放入 `inputs`。若缓存落在受跟踪目录内，这个方法返回 `None`，仍可执行普通导出。
 
 导出器会核对本次请求的入口、目标、能力和编译选项。共享计算可以写成模块级的普通 `@ti.func`，例如 `step(alpha: ti.f32) -> ti.f32` 返回 `alpha * 0.5`。当统一库独立保存这个函数并记录了调用处的类型时，修改系数只需为每种实际签名编译一份新实现，所有调用入口都可复用。增量导出时新加的独立 Kernel 也可以成为第一个调用者。这次生成的包可直接用作下次修改的基线。
 

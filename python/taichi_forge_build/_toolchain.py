@@ -23,6 +23,24 @@ def wheel_only_sources():
                 yield Path(directory).resolve() / filename
 
 
+def _pth_roots(site_dirs, search_path):
+    """Include active path entries without running any site startup code again."""
+    for directory in site_dirs:
+        for pth in directory.glob("*.pth"):
+            if pth.name.startswith("."):
+                continue
+            try:
+                contents = pth.read_text(encoding="utf-8-sig" if sys.version_info >= (3, 13) else "locale")
+            except UnicodeDecodeError:
+                contents = pth.read_text(encoding="locale")
+            for line in contents.splitlines():
+                if line.strip() and not line.startswith(("#", "import ", "import\t")):
+                    # site.addsitedir normalizes '..' before resolving any links.
+                    path = Path(os.path.abspath(directory / line.rstrip()))
+                    if path in search_path:
+                        yield path.resolve()
+
+
 def unified_toolchain(cache, source_root, extra):
     """Locate the interpreter, installed producer and any declared external inputs."""
     base = Path(sys.base_prefix)
@@ -30,8 +48,15 @@ def unified_toolchain(cache, source_root, extra):
     stdlib = Path(sysconfig.get_path("stdlib")).resolve()
     toolchain = set(libraries)
     toolchain.update(p for p in stdlib.iterdir() if p.name not in {"__pycache__", "site-packages", "dist-packages"})
-    toolchain.update(Path(p) for p in sys.path if p and Path(p).is_dir()
-                     and Path(p).name in {"site-packages", "dist-packages"})
+    search_path = {Path(os.path.abspath(p)) for p in sys.path if p}
+    site_dirs = {p for p in search_path if p.name in {"site-packages", "dist-packages"} and p.is_dir()}
+    toolchain.update(site_dirs)
+    try:
+        toolchain.update(p for p in _pth_roots(site_dirs, search_path) if not p.is_relative_to(source_root))
+    except (OSError, UnicodeError, RuntimeError):
+        return None  # An unreadable startup declaration cannot identify a frozen recipe.
+    stdlib_zip = f"python{sys.version_info.major}{sys.version_info.minor}.zip"
+    toolchain.update(p for p in search_path if p.name == stdlib_zip and p.is_file())
     toolchain.update(p for p in (base / "DLLs", Path(sys.prefix) / "pyvenv.cfg", base / "python.exe")
                      if p.exists())
     toolchain.update(base.glob("*.dll"))
