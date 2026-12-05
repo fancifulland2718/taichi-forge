@@ -55,9 +55,9 @@ class NdarrayType:
 
     Args:
         dtype (Union[PrimitiveType, VectorType, MatrixType, NoneType], optional): None if not speicified.
-        ndim (Union[Int, NoneType]): None if not specified, number of field dimensions. This argument is ignored for external arrays for now.
+        ndim (Union[Int, NoneType]): None if not specified, number of field dimensions, excluding vector/matrix element dimensions.
         element_dim (Union[Int, NoneType], optional): None if not specified (will be treated as 0 for external arrays), 0 if scalar elements, 1 if vector elements, and 2 if matrix elements.
-        element_shape (Union[Tuple[Int], NoneType]): None if not specified, shapes of each element. For example, element_shape must be 1d for vector and 2d tuple for matrix. This argument is ignored for external arrays for now.
+        element_shape (Union[Tuple[Int], NoneType]): None if not specified, shapes of each element. For example, element_shape must be 1d for vector and 2d tuple for matrix.
     """
 
     def __init__(
@@ -96,12 +96,19 @@ class NdarrayType:
             )
 
     def check_matched(self, ndarray_type: NdarrayTypeMetadata, arg_name: str):
+        # Python aliases follow the active runtime, including declarations made
+        # before ti.init() and reused after ti.reset(). Concrete types are fixed.
+        expected_descriptor = (
+            describe_element_type(self.dtype)
+            if self.dtype is float or self.dtype is int
+            else self._element_descriptor
+        )
         actual_descriptor = describe_element_type(ndarray_type.element_type)
-        if not self._element_descriptor.matches(actual_descriptor):
-            if self._element_descriptor.category in ("tensor", "struct"):
+        if not expected_descriptor.matches(actual_descriptor):
+            if expected_descriptor.category in ("tensor", "struct"):
                 raise ValueError(
                     f"Invalid value for argument {arg_name} - required element type: "
-                    f"{self._element_descriptor.display_name()}, but "
+                    f"{expected_descriptor.display_name()}, but "
                     f"{actual_descriptor.display_name()} is provided"
                 )
             raise TypeError(

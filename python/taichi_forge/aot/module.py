@@ -12,6 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import numpy as np
 
 from taichi_forge._lib import core as _ti_core
+from taichi_forge.aot._artifact_format import normalize_artifact_format
 from taichi_forge.aot.utils import (
     _produce_injected_arg,
     produce_injected_args,
@@ -296,10 +297,16 @@ class Module:
             ``full_simplify_global_iter_cap`` on CPU/CUDA/Vulkan. Explicit
             entries override per-kernel and Program values; omitted entries
             inherit them. Options are copied and do not mutate JIT settings.
-          artifact_format (str): Optional ``bc`` for CPU/CUDA LLVM bitcode or
-            ``ptx`` or ``cubin`` for CUDA device code. PTX moves user-kernel LLVM compilation
+          artifact_format (str): Optional target-qualified format:
+            ``x64-bitcode``, ``arm64-bitcode`` or ``cuda-bitcode`` for LLVM
+            bitcode; ``cuda-ptx`` or ``cuda-cubin`` for CUDA device code;
+            ``vulkan-spirv`` for Vulkan. The target must match ``arch``.
+            ``unified-bitcode-library`` captures portable IR on x64/CUDA/Vulkan.
+            Legacy ``bc``, ``bc-library``, ``unified-bc-library``, ``ptx`` and
+            ``cubin`` remain accepted; archive encodings and defaults are unchanged.
+            PTX moves user-kernel LLVM compilation
             to export; driver compilation and runtime initialization remain.
-            On x64 and CUDA, ``bc-library`` stores compatible real-function
+            ``x64-bitcode-library`` and ``cuda-bitcode-library`` store compatible real-function
             definitions separately and links them before consumer specialization.
             Lookup validates its contracts without compiling unused generic
             device code; ordinary execution materializes that code on demand.
@@ -324,9 +331,8 @@ class Module:
                 "module; cross-arch compilation is not supported."
             )
 
+        artifact_format = normalize_artifact_format(artifact_format, arch=arch)
         if artifact_format is not None:
-            if artifact_format not in ("bc", "bc-library", "unified-bc-library", "ptx", "cubin"):
-                raise ValueError("AOT artifact_format must be bc, bc-library, unified-bc-library, ptx or cubin")
             if artifact_format == "unified-bc-library" and arch not in (taichi_forge.x64, taichi_forge.cuda, taichi_forge.vulkan):
                 raise TaichiRuntimeError("Unified LLVM frontend capture supports x64, CUDA and Vulkan")
             if artifact_format == "bc-library" and arch not in (taichi_forge.x64, taichi_forge.cuda):

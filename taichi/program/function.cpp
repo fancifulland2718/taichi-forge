@@ -4,6 +4,7 @@
 #include "taichi/ir/analysis.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
+#include "taichi/system/profiler.h"
 
 namespace taichi::lang {
 
@@ -14,6 +15,7 @@ Function::Function(Program *program, const FunctionKey &func_key)
 }
 
 void Function::set_function_body(const std::function<void()> &func) {
+  source_ir_.reset();
   argument_initialization_size = 0;
   context = std::make_unique<FrontendContext>(program->compile_config().arch,
                                               /*is_kernel_=*/false);
@@ -38,6 +40,7 @@ void Function::set_function_body(const std::function<void()> &func) {
 }
 
 void Function::set_function_body(std::unique_ptr<IRNode> func_body) {
+  source_ir_.reset();
   argument_initialization_size = 0;
   ir = std::move(func_body);
 
@@ -49,7 +52,17 @@ void Function::set_function_body(std::unique_ptr<IRNode> func_body) {
       irpass::analysis::gather_source_snode_tree_dependencies(*ir);
 }
 
+void Function::preserve_source_ir() {
+  if (source_ir_)
+    return;
+  TI_ASSERT(ir && ir_stage_ <= IRStage::InitialIR);
+  TI_COMPILE_PROFILER("cpp.compile.function.preserve_source_ir");
+  source_ir_ = irpass::analysis::clone(ir.get());
+  source_ir_stage_ = ir_stage_;
+}
+
 void Function::retire_definition() {
+  source_ir_.reset();
   ir.reset();
   context.reset();
   argument_initialization_size = 0;

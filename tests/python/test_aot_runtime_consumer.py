@@ -11,6 +11,66 @@ from taichi_forge._lib import utils as runtime_utils
 from tests import test_utils
 
 
+@pytest.mark.parametrize("artifact_format", ["bc", "unified-bc-library", "x64-bitcode", "unified-bitcode-library"])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_cpu_aot_real_function_references_in_standalone_process(tmp_path, artifact_format):
+    if artifact_format == "x64-bitcode" and ti.cfg.arch != ti.x64:
+        pytest.skip("x64 format requires an x64 producer")
+    @ti.real_func
+    def add_one(value: ti.i32) -> ti.i32:
+        return value + 1
+
+    @ti.real_func
+    def add_ten(value: ti.i32) -> ti.i32:
+        return value + 10
+
+    @ti.real_func
+    def add_ref(destination: ti.ref(ti.i32), source: ti.ref(ti.i32)):
+        destination += source
+
+    @ti.kernel
+    def first(value: ti.i32) -> ti.i32:
+        return add_one(value)
+
+    @ti.kernel
+    def second(value: ti.i32) -> ti.i32:
+        return add_ten(value)
+
+    @ti.kernel
+    def references(source: ti.types.ndarray(ti.i32, 1), destination: ti.types.ndarray(ti.i32, 1)):
+        for i in source:
+            temporary = 2
+            add_ref(temporary, source[i])
+            add_ref(destination[i], temporary)
+
+    # Export from already-lowered definitions, then consume without the Python
+    # frontend. This also exercises reference arguments in retained helper IR.
+    assert first(8) == 9
+    assert second(8) == 18
+    source, destination = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+    source[0], destination[0] = 3, 5
+    references(source, destination)
+    assert destination[0] == 10
+
+    module = ti.aot.Module(artifact_format=artifact_format)
+    for kernel in (first, second, references):
+        module.add_kernel(kernel)
+    artifact = tmp_path / "references.tcm"
+    module.archive(str(artifact))
+    root = Path(__file__).resolve().parents[2]
+    environment = dict(os.environ, PYTHONPATH=str(root / "packaging/runtime/src"),
+                       TAICHI_RUNTIME_DIR=runtime_utils._runtime_bitcode_dir())
+    native = runtime_utils._loaded_native_runtime_path
+    if native is not None:
+        environment["TAICHI_NATIVE_RUNTIME_DIR"] = str(Path(native).parent)
+    result = subprocess.run(
+        [sys.executable, "-S", str(Path(__file__).with_name("aot_reference_probe.py")), str(artifact)],
+        env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"frontend_imported": false' in result.stdout
+
+
 @pytest.mark.parametrize("options, native_index", [({}, 0xFFFFFFFF), ({"device_index": 0}, 0), ({"device_index": 1}, 1)])
 def test_vulkan_runtime_distinguishes_automatic_and_explicit_adapter(monkeypatch, options, native_index):
     from taichi_forge_runtime.aot import _runtime

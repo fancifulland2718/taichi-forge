@@ -222,7 +222,17 @@ class Function;
 //       cached modules with the old empty proof must be regenerated.
 // 104 - Bind SPIR-V model workgroup size and shared allocations per pipeline.
 // 105 - Respect packed tensor alignment in cross-task storage and LLVM accesses.
-constexpr std::uint32_t kOfflineCacheSchemaVersion = 105;
+// 106 - Retain complete memory effects across kernel returns and assertions.
+constexpr std::uint32_t kOfflineCacheSchemaVersion = 106;
+
+// CPU array lowering also understands the Fortran-contiguous layout mode.
+// Keep GPU keys and metadata shards unchanged by this CPU-only contract.
+// CPU revision 2 also preserves resource effects across real-function calls.
+// CPU revision 3 tracks scalar-reference origins and post-autodiff effects,
+// and lowers dense-field addresses passed by reference.
+inline std::uint32_t offline_cache_schema_version(Arch arch) {
+  return kOfflineCacheSchemaVersion + (arch_is_cpu(arch) ? 3 : 0);
+}
 
 // Fast sufficient check for identical serialized configuration inputs. A
 // reordered disabled-pass list may conservatively return false; hashing still

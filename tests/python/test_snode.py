@@ -108,6 +108,7 @@ def test_single_tree_above_legacy_4096_snode_limit_and_sparse_lifecycle():
     assert reduce() == 73
 
     old_tree_id = tree.id
+    old_snode_id = last.snode.ptr.id
     tree.destroy()
 
     # Global diagnostic ids keep increasing, while the runtime directory and
@@ -117,7 +118,7 @@ def test_single_tree_above_legacy_4096_snode_limit_and_sparse_lifecycle():
     replacement_builder.dense(ti.i, 1).place(replacement)
     replacement_tree = replacement_builder.finalize()
     assert replacement_tree.id == old_tree_id
-    assert replacement.snode.ptr.id > last.snode.ptr.id
+    assert replacement.snode.ptr.id > old_snode_id
     replacement[0] = 91
     assert replacement[0] == 91
     replacement_tree.destroy()

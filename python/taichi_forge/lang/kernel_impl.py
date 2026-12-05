@@ -59,6 +59,21 @@ from taichi_forge import _logging
 _SOURCE_TEMPLATE_CACHE = os.environ.get("TI_SOURCE_TEMPLATE_CACHE", "1") != "0"
 
 
+def _uses_cpu_fortran_layout(array):
+    if (
+        not isinstance(array, np.ndarray)
+        or array.flags.c_contiguous
+        or not array.flags.f_contiguous
+    ):
+        return False
+    config = impl.current_cfg()
+    # Unscalarized tensor loads require packed components. Keep their existing
+    # staging path when users explicitly disable both scalarization passes.
+    return config.arch in (_ti_core.Arch.x64, _ti_core.Arch.arm64) and (
+        config.real_matrix_scalarize or config.force_scalarize_matrix
+    )
+
+
 def func(fn, is_real_function=False):
     """Marks a function as callable in Taichi-scope.
 
@@ -1074,22 +1089,26 @@ class TaichiCallableTemplateMapper:
                         )
                 element_shape = shape[-anno.dtype.ndim :]
                 anno_element_shape = anno.dtype.get_shape()
-                if (
-                    None not in anno_element_shape
-                    and element_shape != anno_element_shape
+                if any(
+                    expected is not None and expected != actual
+                    for expected, actual in zip(anno_element_shape, element_shape)
                 ):
                     raise ValueError(
                         f"Invalid value for argument {arg_name} - required element_shape={anno_element_shape}, "
                         f"array with element shape of {element_shape} is provided"
                     )
-            elif anno.dtype is not None:
-                # User specified scalar dtype
-                if anno.dtype != dtype:
+            # Scalar constraints also apply to vector/matrix elements. Python
+            # int/float aliases must be resolved against the active runtime.
+            scalar_dtype = anno.dtype.dtype if isinstance(anno.dtype, MatrixType) else anno.dtype
+            if scalar_dtype is not None:
+                scalar_dtype = cook_dtype(scalar_dtype)
+                if scalar_dtype != dtype:
                     raise ValueError(
-                        f"Invalid value for argument {arg_name} - required array has dtype={anno.dtype.to_string()}, "
+                        f"Invalid value for argument {arg_name} - required array has dtype={scalar_dtype.to_string()}, "
                         f"array with dtype={dtype.to_string()} is provided"
                     )
 
+            if not isinstance(anno.dtype, MatrixType):
                 if anno.ndim is not None and len(shape) != anno.ndim:
                     raise ValueError(
                         f"Invalid value for argument {arg_name} - required array has ndim={anno.ndim}, "
@@ -1112,7 +1131,9 @@ class TaichiCallableTemplateMapper:
                 len(shape) - len(element_shape),
                 needs_grad,
                 anno.boundary,
-                "canonical_ndarray",
+                "runtime_affine_ndarray"
+                if _uses_cpu_fortran_layout(arg)
+                else "canonical_ndarray",
             )
         if isinstance(anno, sparse_matrix_builder):
             return arg.dtype
@@ -1966,6 +1987,37 @@ class Kernel:
 
         tmps = []
         callbacks = []
+        numpy_copies = {}
+        numpy_bindings = []
+        numpy_effects = None
+
+        def readonly_numpy_argument(indices):
+            nonlocal numpy_effects
+            if numpy_effects is None:
+                numpy_effects = self.runtime.prog._kernel_resource_effects(t_kernel)
+            if not numpy_effects.get("available", False):
+                return False
+            for effect in numpy_effects.get("effects", ()):
+                if (
+                    effect["resource_kind"] != "argument"
+                    or tuple(effect["arg_id"]) != indices
+                    or effect["is_grad"]
+                ):
+                    continue
+                if effect["access"] in ("write", "read_write", "atomic"):
+                    raise TaichiRuntimeTypeError(
+                        f"NumPy array argument {indices} is read-only, but this kernel writes to it."
+                    )
+                if effect["access"] != "read":
+                    return False
+            # A fusion blocker (e.g. a reduction) need not make effects opaque.
+            # Conversely, missing effects on an opaque kernel prove nothing.
+            return not numpy_effects.get("opaque", True)
+
+        def copy_back_numpy(staged):
+            temporary, destination = staged
+            if destination is not None:
+                np.copyto(destination, temporary)
 
         launch_ctx = t_kernel.make_launch_context()
         if _grid_residency_waves is not None:
@@ -1974,6 +2026,55 @@ class Kernel:
             launch_ctx._set_cuda_range_work_per_thread_target(
                 _range_work_per_thread_target
             )
+
+        def bind_numpy_array(indices, v, array_shape, read_only_binding, direct_fortran=False):
+            if v.flags.c_contiguous:
+                launch_ctx.set_arg_external_array_with_shape(
+                    indices, int(v.ctypes.data), v.nbytes, array_shape, 0
+                )
+            elif direct_fortran and _uses_cpu_fortran_layout(v):
+                launch_ctx.set_arg_external_array_fortran(
+                    indices, int(v.ctypes.data), v.nbytes, array_shape
+                )
+            elif v.flags.f_contiguous:
+                # Repeated bindings of the same Fortran layout must share
+                # storage in the kernel and be copied back only once.
+                # Include the full shape, before stripping element axes.
+                copy_key = (v.ctypes.data, v.shape, v.dtype)
+                staged = numpy_copies.get(copy_key)
+                if staged is None:
+                    staged = [np.ascontiguousarray(v), None]
+                    numpy_copies[copy_key] = staged
+                    # Retain the staging buffer through kernel completion.
+                    tmps.append(staged[0])
+                    callbacks.append(functools.partial(copy_back_numpy, staged))
+                # A read-only view may share storage with a writable
+                # argument. Keep the shared temporary, but copy back via
+                # the writable view regardless of argument order.
+                if v.flags.writeable or (not read_only_binding and staged[1] is None):
+                    staged[1] = v
+                tmp = staged[0]
+                launch_ctx.set_arg_external_array_with_shape(
+                    indices, int(tmp.ctypes.data), tmp.nbytes, array_shape, 0
+                )
+            else:
+                raise ValueError(
+                    "Non contiguous numpy arrays are not supported, please call np.ascontiguousarray(arr) "
+                    "before passing it into taichi kernel."
+                )
+
+        def bind_numpy_arrays():
+            # Keep the existing shared staging behavior for the entire call
+            # when a read-only Fortran argument has opaque effects. Switching
+            # only its writable aliases to direct binding would split storage.
+            direct_fortran = all(
+                v.flags.writeable
+                or read_only_binding
+                or not _uses_cpu_fortran_layout(v)
+                for _, v, _, read_only_binding in numpy_bindings
+            )
+            for indices, v, array_shape, read_only_binding in numpy_bindings:
+                bind_numpy_array(indices, v, array_shape, read_only_binding, direct_fortran)
 
         def set_arg_ndarray(indices, v):
             v_primal = v.arr
@@ -2067,25 +2168,12 @@ class Kernel:
                     )
                     return
             if isinstance(v, np.ndarray):
-                if v.flags.c_contiguous:
-                    launch_ctx.set_arg_external_array_with_shape(
-                        indices, int(v.ctypes.data), v.nbytes, array_shape, 0
-                    )
-                elif v.flags.f_contiguous:
-                    # TODO: A better way that avoids copying is saving strides info.
-                    tmp = np.ascontiguousarray(v)
-                    # Purpose: DO NOT GC |tmp|!
-                    tmps.append(tmp)
-
-                    callbacks.append(functools.partial(np.copyto, v, tmp))
-                    launch_ctx.set_arg_external_array_with_shape(
-                        indices, int(tmp.ctypes.data), tmp.nbytes, array_shape, 0
-                    )
+                read_only_binding = not v.flags.writeable and readonly_numpy_argument(indices)
+                if self.runtime.prog.config().arch in (_ti_core.Arch.x64, _ti_core.Arch.arm64):
+                    numpy_bindings.append((indices, v, array_shape, read_only_binding))
                 else:
-                    raise ValueError(
-                        "Non contiguous numpy arrays are not supported, please call np.ascontiguousarray(arr) "
-                        "before passing it into taichi kernel."
-                    )
+                    bind_numpy_array(indices, v, array_shape, read_only_binding)
+                return
             elif has_pytorch():
                 import torch  # pylint: disable=C0415
 
@@ -2287,7 +2375,7 @@ class Kernel:
             if id(needed) in primitive_types.real_type_ids:
                 if not isinstance(v, (float, int, np.floating, np.integer)):
                     raise TaichiRuntimeTypeError.get(
-                        indices, needed.to_string(), provided
+                        indices, cook_dtype(needed).to_string(), provided
                     )
                 if in_argpack:
                     return 1
@@ -2296,7 +2384,7 @@ class Kernel:
             if id(needed) in primitive_types.integer_type_ids:
                 if not isinstance(v, (int, np.integer)):
                     raise TaichiRuntimeTypeError.get(
-                        indices, needed.to_string(), provided
+                        indices, cook_dtype(needed).to_string(), provided
                     )
                 if in_argpack:
                     return 1
@@ -2421,6 +2509,8 @@ class Kernel:
         for i, (set_arg_func, params) in enumerate(set_later_list):
             set_arg_func((len(args) - template_num + i,), *params)
 
+        bind_numpy_arrays()
+
         try:
             prog = impl.get_runtime().prog
             # Compile/cache lookup and launch form one native SNodeTree
@@ -2466,13 +2556,13 @@ class Kernel:
             if kind == "real":
                 if not isinstance(value, (float, int, np.floating, np.integer)):
                     raise TaichiRuntimeTypeError.get(
-                        indices, annotation.to_string(), type(value)
+                        indices, cook_dtype(annotation).to_string(), type(value)
                     )
                 launch_ctx.set_arg_float(indices, float(value))
             elif kind in ("signed", "unsigned"):
                 if not isinstance(value, (int, np.integer)):
                     raise TaichiRuntimeTypeError.get(
-                        indices, annotation.to_string(), type(value)
+                        indices, cook_dtype(annotation).to_string(), type(value)
                     )
                 if kind == "signed":
                     launch_ctx.set_arg_int(indices, int(value))

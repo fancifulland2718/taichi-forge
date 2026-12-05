@@ -7,12 +7,31 @@
 
 ## 选择目标配置
 
-| 部署目标 | Module 配置 | 生产端工作 | 消费端工作 |
-| --- | --- | --- | --- |
-| CPU | `artifact_format="bc"` | Forge lowering 与 LLVM bitcode 导出 | LLVM 后端编译及 runtime 准备 |
-| CUDA，PTX 目标 | `artifact_format="ptx"`，显式指定目标能力 | LLVM 后端编译与 PTX 生成 | 驱动编译应用 PTX，再准备执行 |
-| CUDA，已知二进制目标 | `artifact_format="cubin"`，显式指定目标能力 | PTX 生成和外部 `ptxas` 汇编 | 加载兼容的应用机器码，再准备执行 |
-| Vulkan | 省略 `artifact_format`，声明 kernel 所需能力 | SPIR-V 生成 | 驱动 pipeline 创建及 runtime 准备 |
+| 目标 | 公开 `artifact_format` | 既有编码／兼容旧名 |
+| --- | --- | --- |
+| x64 CPU（x86-64） | `x64-bitcode` | `bc` |
+| arm64 CPU（AArch64） | `arm64-bitcode` | `bc` |
+| CUDA | `cuda-bitcode` | `bc` |
+| x64 CPU／CUDA，共享 helper 单元 | `x64-bitcode-library`／`cuda-bitcode-library` | `bc-library` |
+| CUDA PTX／机器码 | `cuda-ptx`／`cuda-cubin` | `ptx`／`cubin` |
+| Vulkan SPIR-V | `vulkan-spirv` | Vulkan 上省略格式参数 |
+| 可移植数值库 | `unified-bitcode-library` | `unified-bc-library` |
+
+`ti.aot.Module` 与 `ti.aot.export_package` 均接受这些名称。设备限定名称必须与导出
+目标一致，不会自动切换后端或启用跨架构编译。旧名继续有效，归档标记、缓存身份和默认
+编译选项保持不变；切换别名可以复用同一包缓存。直接检查归档时，仍读取既有编码和目标
+元数据。
+
+CPU bitcode 使用本机目标的数据布局和已降低的 runtime ABI。`x64` 指 x86-64，不是
+32 位 x86；目前没有 x86 后端。`arm64-bitcode` 对应既有本机 arm64 路径，不表示可以
+从 x64 交叉编译。共享 bitcode 库目前仅支持 x64 和 CUDA，因此暂不提供
+`arm64-bitcode-library`。架构名不能替代归档中的平台、ABI、能力及 runtime 兼容约束。
+
+设备 bitcode 仍需消费端执行 LLVM 编译；PTX 将这部分工作移到导出端，但仍需驱动
+编译；cubin 进一步将汇编移到生产端。Vulkan 导出 SPIR-V，驱动负责创建 pipeline。
+Unified bitcode 在目标降低前捕获逻辑 IR，消费端恢复它并按允许的后端编译。当前统一
+捕获及消费目标集合为 x64／CUDA／Vulkan，这个名称不承诺所有操作都支持任意设备。
+详见 [IR 生命周期调查](aot_format_ir_lifecycle.md)。
 
 通用 CPU/CUDA 默认仍为 bitcode。固定 CUDA 部署已验证目标设备时，可以用 cubin
 将应用编译移到生产端；部署需求更适合 PTX 的目标合同时，仍可选择 PTX。显式声明
@@ -31,7 +50,7 @@ cubin 消费端不需要汇编器。生产端需要支持所选目标及生成 P
 
 ```python
 # 应用自己的配置；120 表示本次部署的 GPU 目标。
-deployment = {"artifact_format": "cubin", "cuda_compute_capability": 120}
+deployment = {"artifact_format": "cuda-cubin", "cuda_compute_capability": 120}
 
 module = ti.aot.Module(
     artifact_format=deployment["artifact_format"],

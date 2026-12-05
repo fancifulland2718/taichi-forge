@@ -7,6 +7,47 @@
 
 ## 已修复，待发布
 
+FG-PYAPI-01（已确认影响 PyPI 0.7.1 与 `c1d7167a5e84` 开发源码）：
+Python `float`／`int` ndarray 注解改为跟随当前 runtime 默认类型；
+外部数组检查维数、向量／矩阵标量 dtype 及已指定的元素维度。
+19 项 CPU 定向回归通过（含 8 项 PyTorch 用例与显式梯度／Tape；最初 11 项中，固定起点有 9 项失败）。本源码修复待下一版本发布。
+输入检查收紧的迁移方法及扩大验证中的发行 shim 限制，见
+[迁移说明](python_array_migration.zh.md)和[验证记录](python_array_validation.md)。
+
+FG-PYAPI-02（`a8e0126` 开发源码）：`ti.reset()` 后保留的 ndarray，在 Python 解引用
+或进入原生数据操作前明确报告 runtime 生命周期错误。覆盖标量／向量／矩阵数组、保存的元素访问器、
+StructNdarray 和成员 view；`deepcopy` 也在新分配前检查源数组。8 项生命周期回归通过，
+不改变底层资源所有权。迁移和验证见同上页面。
+
+FG-PYAPI-03：field 在 reset 后的旧对象访问增加 runtime generation 检查，
+保存的元素访问器同时复用现有 tree lifetime 标记。修复已复现的进程段错误及树销毁后的
+内部 map 错误；SNode 包装器独立保存后也检查 reset 代际和树失效，
+包含 finalize 前取得的节点；旧 FieldsBuilder 在 reset 后拒绝操作。
+16 项子进程回归覆盖四种 field、梯度、保存的元素、SNode、builder 及 tree id 复用。
+
+FG-PYAPI-04：结构体构造拒绝未知关键字、重复绑定和多余位置参数，保留省略成员置零、
+嵌套类型及隐式转换。7 项 Python/DSL 回归通过。迁移影响、剩余只读数组问题和扩大验证，
+见[问题清单](python_api_issue_inventory.md)。以上两项均为待发布源码修复。
+
+FG-PYAPI-05：CPU 普通 kernel 的 C／Fortran 连续 NumPy 参数保留真实共享存储，
+覆盖不同 shape、连续列切片及 flat／向量／矩阵参数。修正 CPU 别名分析，使 `full`
+档不会返回另一个共享参数写入前的旧值。11 项新增公共回归、8 项局部原生测试及
+冷／热磁盘缓存执行通过；GPU 路径不变。两种保留暂存的配置边界见问题清单 H-14。
+
+FG-PYAPI-06：`float/int` 标量注解的类型错误解析当前 dtype，避免内部 AttributeError；
+初始化默认 dtype 使用明确的 ValueError 校验，在 `python -O` 下同样生效。
+4 项参数诊断和 2 项初始化回归通过；允许类型、有效参数转换和默认编译配置不变。
+FG-PYAPI-05/06 均为待发布源码修复。
+
+FG-PYAPI-07：再次初始化在独立配置中完成准备后才替换 runtime，配置错误不再销毁
+现有数据和编译调用。9 项 CPU 回归覆盖七类错误后的继续执行、Tape/Graph 保留和
+成功 reinit 语义；原生 Program／驱动创建失败回滚尚未覆盖。见问题清单 H-17。
+
+FG-PYAPI-08：CPU 非递归 real_func 的数组读写效果映射回每个调用点，复用正式描述符
+来源证明；合法只读输入、矩阵 mmap、共享视图和 dense field 更新正常执行。
+已知写入失败保留原状态，换成可写实参后继续使用同一 kernel。9 项新增回归通过，
+调用同步／融合边界保留。递归、ti.ref 和 AD 等边界见问题清单 H-06。
+
 | 编号 | 受影响版本 | 症状与修复 | 修复发布版本 |
 | --- | --- | --- | --- |
 | F070-1 | 0.7.0 | `@ti.data_oriented` 类中的 `@ti.kernel(opt_level=...)` 方法可能在导入时要求给 `self` 添加类型标注。已修正参数化装饰器的类方法识别；保留裸 `@ti.kernel` 和模板 owner 绑定。 | 0.7.1 |

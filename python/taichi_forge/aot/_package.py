@@ -1768,10 +1768,10 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None):
     if arch is not None:
         from taichi_forge.lang import impl
 
-        targets = {"cpu": ti.cpu, "x64": ti.cpu, "cuda": ti.cuda, "vulkan": ti.vulkan}
+        targets = {"cpu": ti.cpu, "x64": ti.x64, "arm64": ti.arm64, "cuda": ti.cuda, "vulkan": ti.vulkan}
         selected = targets.get(arch) if isinstance(arch, str) else arch
         if selected not in (ti.cpu, ti.cuda, ti.vulkan):
-            raise ValueError("Package arch must be cpu, cuda or vulkan")
+            raise ValueError("Package arch must be the native CPU (cpu, x64 or arm64), cuda or vulkan")
         if impl.get_runtime().prog is None:
             ti.init(arch=selected, enable_fallback=False)
         elif impl.current_cfg().arch != selected:
@@ -2016,15 +2016,19 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     Multiple roots share one compiler and source closure, not separate exports.
     For a target-specific package, select one ``arch`` or use the active backend.
     An explicit target initializes a cold Runtime or must match the active backend.
-    With ``artifact_format="unified-bc-library"``, produce one portable LLVM
+    With ``artifact_format="unified-bitcode-library"``, produce one portable LLVM
     library. Omitting ``arch`` allows x64, CUDA and Vulkan consumers. One arch
     or a list restricts the allowed consumers. Prepare resolves supported device
     predicates and compiles the executable on the consuming backend.
     A completed package is retained at the reported staging path if publication fails.
     CPU/CUDA bitcode and Vulkan SPIR-V retain eligible typed helper calls for
     consumer specialization and backend inlining. x64 packages default to
-    ``bc-library`` to share compatible bitcode units across entry points.
-    CUDA accepts the same format. Explicit ``bc`` keeps self-contained roots.
+    ``x64-bitcode-library`` to share compatible bitcode units across entry points.
+    CUDA accepts ``cuda-bitcode-library``. ``x64-bitcode``, ``arm64-bitcode``
+    and ``cuda-bitcode`` keep self-contained roots. ``cuda-ptx``, ``cuda-cubin``
+    and ``vulkan-spirv`` select the corresponding device code. Qualified names
+    must match the export backend. Legacy bc/bc-library/unified-bc-library/ptx/cubin
+    remain accepted and share archive identifiers and cache keys with the new names.
     Vulkan Host code can load compiled shader assets with
     ``from pkgutil import get_data`` and ``get_data(__package__, "path/to/shader.spv")``.
     Literal package-relative paths are included in the export and its cache identity.
@@ -2041,7 +2045,10 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     used for distribution. The output directory always contains the full package.
     """
     from ._package_compilation import PackageCompilation
+    from ._artifact_format import normalize_artifact_format
 
+    requested_format = artifact_format
+    artifact_format = normalize_artifact_format(artifact_format)
     output = Path(output).resolve()
     if output.exists():
         raise FileExistsError(output)
@@ -2058,7 +2065,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
 
     frozen = isinstance(build_cache, FrozenBuildCache)
     if frozen and artifact_format != "unified-bc-library":
-        raise ValueError("A frozen producer recipe requires unified-bc-library")
+        raise ValueError("A frozen producer recipe requires unified-bitcode-library (legacy: unified-bc-library)")
     directory = build_cache.producer_cache if frozen else build_cache
     if directory is not None and Path(directory).resolve().is_relative_to(output):
         raise ValueError("Build cache index must be outside the package output")
@@ -2073,6 +2080,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
         log.stage("discover sources and check package cache")
     inputs = _package_source_inputs(package, arch, source_root, build_cache=build_cache)
     source_files, _, dependencies, _, imported_modules, target_arch, packages, syntax = inputs
+    normalize_artifact_format(requested_format, arch=target_arch)
     if artifact_format is None and target_arch.name == "x64":
         artifact_format = "bc-library"
     assets = shader_assets(source_files, imported_modules, syntax) if target_arch.name == "vulkan" else {}

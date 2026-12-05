@@ -120,17 +120,17 @@ KernelCompilationManager::KernelCompilationManager(Config config)
 
 std::string KernelCompilationManager::cache_file_prefix(Arch arch) {
   return fmt::format("ticache_{}_s{}", arch_name(arch),
-                     kOfflineCacheSchemaVersion);
+                     offline_cache_schema_version(arch));
 }
 
 std::string KernelCompilationManager::metadata_filename(Arch arch) {
   return fmt::format(kMetadataFilenameFormat, arch_name(arch),
-                     kOfflineCacheSchemaVersion);
+                     offline_cache_schema_version(arch));
 }
 
 std::string KernelCompilationManager::metadata_lock_name(Arch arch) {
   return fmt::format(kMetadataLockNameFormat, arch_name(arch),
-                     kOfflineCacheSchemaVersion);
+                     offline_cache_schema_version(arch));
 }
 
 void KernelCompilationManager::ensure_metadata_loaded_locked(Arch arch) {

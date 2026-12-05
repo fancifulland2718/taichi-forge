@@ -1,5 +1,7 @@
 # A separate opt-in install component. Ordinary wheel installs do not duplicate
 # their C API/runtime payloads, and standalone consumers need no Python package.
+include(CMakePackageConfigHelpers)
+
 set(_ti_sdk_component TaichiSDK)
 if(TI_WITH_RUNTIME_C_API)
     set(TAICHI_SDK_LIBRARY_NAME taichi_runtime)

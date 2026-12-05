@@ -236,6 +236,13 @@ class LaunchContextBuilder {
                                          const std::vector<int64> &shape,
                                          uintptr_t grad_ptr = 0);
 
+  // CPU synchronous external-array path: preserve the physical Fortran
+  // layout, including vector/matrix components, without a staging copy.
+  void set_arg_external_array_fortran(const std::vector<int> &arg_id,
+                                      uintptr_t ptr,
+                                      uint64 size,
+                                      const std::vector<int64> &shape);
+
   void set_arg_ndarray_impl(const std::vector<int> &arg_id,
                             intptr_t devalloc_ptr,
                             const std::vector<int> &shape,
@@ -336,7 +343,7 @@ class LaunchContextBuilder {
       const std::vector<int> &arg_id,
       const std::vector<std::int64_t> &shape,
       const std::vector<std::int64_t> *strides_bytes,
-      bool affine_mode);
+      int32 layout_mode);
   void bind_ndarray_resource_ref(NdarrayResourceRef ref);
   TypedConstant fetch_ret_impl(int offset, const Type *dt);
   CallableBase *kernel_;

@@ -17,7 +17,7 @@ from taichi_forge.lang._compile_profile import python_compile_profile_event
 from taichi_forge.lang.expr import Expr
 from taichi_forge.lang.impl import axes, get_runtime
 from taichi_forge.profiler.kernel_profiler import get_default_kernel_profiler
-from taichi_forge.types.primitive_types import f32, f64, i32, i64
+from taichi_forge.types.primitive_types import f32, f64, i32, i64, u32, u64
 
 from taichi_forge import _logging, _snode, _version_check
 
@@ -360,6 +360,27 @@ def check_require_version(require_version):
         )
 
 
+def _commit_init_config(prepared):
+    """Install a validated configuration after retiring the old runtime."""
+    cfg = impl.default_cfg()
+    sources = _ti_core._get_compile_option_sources(prepared)
+    for key in dir(prepared):
+        attribute = getattr(type(prepared), key, None)
+        if not isinstance(attribute, property) or attribute.fset is None:
+            # Backend-discovered properties are read-only, not init options.
+            continue
+        if sources.get(key) == "unspecified":
+            # reset() already installed the native defaults. Assigning an
+            # unspecified compiler option would falsely make it explicit.
+            continue
+        setattr(cfg, key, getattr(prepared, key))
+        if key in sources:
+            _ti_core._set_compile_option_source(cfg, key, sources[key])
+    impl.get_runtime().set_default_fp(cfg.default_fp)
+    impl.get_runtime().set_default_ip(cfg.default_ip)
+    return cfg
+
+
 def init(
     arch=None,
     default_fp=None,
@@ -376,6 +397,10 @@ def init(
 
     This should always be the entry point of your Taichi program. Most
     importantly, it sets the backend used throughout the program.
+
+    Reinitialization prepares the Python configuration before replacing the
+    current runtime. A failure during that preparation leaves existing data
+    and compiled calls usable. Successful initialization still resets them.
 
     Args:
         arch: Backend to use. This is usually :const:`~taichi_forge.lang.cpu` or :const:`~taichi_forge.lang.gpu`.
@@ -434,11 +459,9 @@ def init(
     default_fp = _deepcopy(default_fp)
     default_ip = _deepcopy(default_ip)
     kwargs = _deepcopy(kwargs)
-    startup_profile_mark("ti_init.reset.begin")
-    reset()
-    startup_profile_mark("ti_init.reset.end")
-
-    cfg = impl.default_cfg()
+    # Parse into an independent native configuration. Invalid options must
+    # not retire the current Program, its resources or compiled kernels.
+    cfg = _ti_core.CompileConfig()
     cfg.offline_cache = True  # Enable offline cache in frontend instead of C++ side
     # Shipped Python packages favor edit/run latency. Keep this frontend
     # default independent of the internal C++ CompileConfig constructor.
@@ -486,9 +509,12 @@ def init(
             raise ValueError(f"Invalid TI_DEFAULT_IP={env_default_ip}, should be 32 or 64")
 
     if default_fp is not None:
-        impl.get_runtime().set_default_fp(default_fp)
+        impl._validate_default_fp(default_fp)
+        cfg.default_fp = default_fp
     if default_ip is not None:
-        impl.get_runtime().set_default_ip(default_ip)
+        impl._validate_default_ip(default_ip)
+        cfg.default_ip = default_ip
+        cfg.default_up = u32 if default_ip == i32 else u64
 
     # submodule configurations (spec_cfg):
     env_spec.add("log_level", str)
@@ -527,18 +553,36 @@ def init(
         cfg.advanced_optimization = cfg.compile_tier != "fast"
         _ti_core._set_compile_option_source(cfg, "advanced_optimization", "derived")
 
-    _ti_core._set_check_out_of_bound_explicit(check_out_of_bound_explicit)
-
     unexpected_keys = kwargs.keys()
 
     if len(unexpected_keys):
         raise KeyError(f'Unrecognized keyword argument(s) for ti.init: {", ".join(unexpected_keys)}')
 
+    # These queries validate the remaining Python-side selections without
+    # mutating the live session. Program/device creation still follows reset.
+    if not _test_mode:
+        _logging.is_logging_effective(spec_cfg.log_level.lower())
+    env_arch = os.environ.get("TI_ARCH")
+    if env_arch is not None:
+        _logging.info(f"Following TI_ARCH setting up for arch={env_arch}")
+        arch = _ti_core.arch_from_name(env_arch)
+    cfg.arch = adaptive_arch_select(arch, enable_fallback)
+    if not _test_mode:
+        # This setter performs native bool conversion. Apply it only after
+        # configuration preparation, but before retiring the live Program so
+        # an invalid value cannot destroy its resources. reset() does not
+        # change this process-wide flag.
+        _ti_core.set_core_trigger_gdb_when_crash(spec_cfg.gdb_trigger)
     startup_profile_mark("ti_init.configuration_ready")
+
+    startup_profile_mark("ti_init.reset.begin")
+    reset()
+    startup_profile_mark("ti_init.reset.end")
+    cfg = _commit_init_config(cfg)
+    _ti_core._set_check_out_of_bound_explicit(check_out_of_bound_explicit)
 
     # dispatch configurations that are not in ti.cfg:
     if not _test_mode:
-        _ti_core.set_core_trigger_gdb_when_crash(spec_cfg.gdb_trigger)
         impl.get_runtime().short_circuit_operators = spec_cfg.short_circuit_operators
         impl.get_runtime().print_full_traceback = spec_cfg.print_full_traceback
         impl.get_runtime().unrolling_limit = spec_cfg.unrolling_limit
@@ -552,12 +596,6 @@ def init(
         impl.get_runtime().kernel_specialization_limit = spec_cfg.kernel_specialization_limit
         _logging.set_logging_level(spec_cfg.log_level.lower())
 
-    # select arch (backend):
-    env_arch = os.environ.get("TI_ARCH")
-    if env_arch is not None:
-        _logging.info(f"Following TI_ARCH setting up for arch={env_arch}")
-        arch = _ti_core.arch_from_name(env_arch)
-    cfg.arch = adaptive_arch_select(arch, enable_fallback)
     startup_profile_mark("ti_init.backend_selected")
     print(f"[Taichi] Starting on arch={_ti_core.arch_name(cfg.arch)}")
 

@@ -3,6 +3,7 @@
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/analysis.h"
 #include "taichi/ir/visitors.h"
+#include "taichi/program/function.h"
 #include "taichi/program/kernel.h"
 #include "taichi/program/program.h"
 #include "taichi/transforms/lower_access.h"
@@ -151,6 +152,24 @@ class LowerAccess : public IRVisitor {
     auto lowered = lower_ptr(ptr, ptr->activate);
     stmt->dest = lowered.back().get();
     modifier.insert_before(stmt, std::move(lowered));
+  }
+
+  void visit(FuncCallStmt *stmt) override {
+    if (!stmt->func || !arch_is_cpu(stmt->func->arch))
+      return;
+    for (auto *argument : stmt->args) {
+      auto *reference = argument->cast<ReferenceStmt>();
+      auto *pointer = reference ? reference->var->cast<GlobalPtrStmt>() : nullptr;
+      if (!pointer || !pointer->snode || !pointer->snode->is_path_all_dense ||
+          pointer->snode->is_bit_level || pointer->is_bit_vectorized ||
+          pointer->is_cell_access)
+        continue;
+      // Addressable dense storage is resident. A reference passes its address,
+      // so it needs the same lowering as a load/store without activation.
+      auto lowered = lower_ptr(pointer, false);
+      reference->var = lowered.back().get();
+      modifier.insert_before(reference, std::move(lowered));
+    }
   }
 
   void visit(SNodeOpStmt *stmt) override {

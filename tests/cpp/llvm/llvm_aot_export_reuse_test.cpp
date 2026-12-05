@@ -156,7 +156,7 @@ TEST_F(LlvmAotExportReuseTest, ReleasedMetadataSurvivesReloadAndFinalFlush) {
   manager.dump();
   CacheData index;
   const auto filename = fmt::format(KernelCompilationManager::kMetadataFilenameFormat,
-                                     "x64", kOfflineCacheSchemaVersion);
+                                     "x64", offline_cache_schema_version(Arch::x64));
   ASSERT_EQ(offline_cache::load_metadata_with_checking(index, (path / filename).u8string()),
             offline_cache::LoadMetadataError::kNoError);
   EXPECT_EQ(index.kernels.size(), 2);

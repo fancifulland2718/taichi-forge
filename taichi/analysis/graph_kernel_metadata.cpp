@@ -5,12 +5,15 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 
+#include "taichi/analysis/ndarray_descriptor_origin.h"
 #include "taichi/ir/ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/type_utils.h"
 #include "taichi/ir/visitors.h"
 #include "taichi/program/kernel.h"
+#include "taichi/program/function.h"
 
 namespace taichi::lang {
 namespace {
@@ -270,11 +273,31 @@ struct EffectSummary {
   bool affine{true};
 };
 
+struct FunctionEffects {
+  // Insert an incomplete entry before visiting the body. Recursive cycles
+  // remain opaque; do not mistake a partial summary for a read-only proof.
+  bool complete{false};
+  std::vector<GraphKernelResourceEffect> effects;
+  std::vector<std::string> side_effects;
+};
+using FunctionEffectsMap = std::unordered_map<Function *, FunctionEffects>;
+
+bool scalar_reference_parameter(const CallableBase::Parameter &parameter) {
+  // insert_pointer_param retains the pointee dtype in Parameter; finalize_params
+  // creates the pointer type in the physical argument structure.
+  return parameter.is_array && parameter.total_dim == 0 &&
+         parameter.get_dtype()->is<PrimitiveType>();
+}
+
 class MetadataVisitor final : public BasicStmtVisitor {
  public:
   MetadataVisitor(RangeForStmt *loop,
-                  const GraphKernelIterationDomain &domain)
-      : loop_(loop), domain_(domain) {
+                  const GraphKernelIterationDomain &domain,
+                  FunctionEffectsMap &functions,
+                  Function *cpu_function = nullptr,
+                  bool cpu_autodiff = false)
+      : loop_(loop), domain_(domain), functions_(functions),
+        cpu_function_(cpu_function), cpu_autodiff_(cpu_autodiff) {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
   }
@@ -291,6 +314,21 @@ class MetadataVisitor final : public BasicStmtVisitor {
           (global->snode == nullptr || !global->snode->is_path_all_dense)) {
         block("sparse_activation", "opaque_access");
       }
+      return;
+    }
+    if (auto *lookup = stmt->cast<SNodeLookupStmt>();
+        cpu_function_ && lookup && lookup->snode &&
+        lookup->snode->is_path_all_dense) {
+      // Dense nodes are permanently resident, also after a callee's access
+      // lowering. Sparse activation keeps the ordinary side-effect barrier.
+      return;
+    }
+    if (cpu_autodiff_ &&
+        (stmt->is<AdStackPushStmt>() || stmt->is<AdStackPopStmt>() ||
+         stmt->is<AdStackAccAdjointStmt>())) {
+      // These instructions mutate invocation-local AD stacks. Their IR
+      // side-effect flag prevents motion across control flow, not host-array
+      // access. The AD callable boundary still prevents Graph reordering.
       return;
     }
     if (stmt->has_global_side_effect()) {
@@ -319,6 +357,111 @@ class MetadataVisitor final : public BasicStmtVisitor {
     block_fusion("control_flow");
   }
 
+  void visit(ReturnStmt *) override {
+    // Return values are invocation-local. Any external loads used to compute
+    // them are separate IR statements, visited normally. The host-visible
+    // return still prevents composition/reordering of this kernel.
+    block_fusion("callable_boundary");
+    note_side_effect("return");
+  }
+
+  void visit(FuncCallStmt *call) override {
+    auto *function = call->func;
+    if (!function || !arch_is_cpu(function->arch)) {
+      visit(static_cast<Stmt *>(call));
+      return;
+    }
+    if (!function->ir ||
+        function->ir_stage() < Function::IRStage::BeforeLowerAccess) {
+      block("unsupported_side_effect", "opaque");
+      return;
+    }
+    // Complete resource effects do not make a function call pointwise or
+    // reorderable. Keep its boundary and synchronization requirements.
+    block_fusion("callable_boundary");
+    note_side_effect("call");
+    if (functions_.try_emplace(function).second) {
+      GraphKernelIterationDomain domain;
+      MetadataVisitor callee(nullptr, domain, functions_, function);
+      function->ir->accept(&callee);
+      functions_.at(function) = {callee.effects_complete(), callee.effects(),
+                                callee.side_effects()};
+    }
+    const auto &summary = functions_.at(function);
+    for (const auto &effect : summary.side_effects)
+      note_side_effect(effect);
+    if (!summary.complete)
+      block("unknown_function_effects", "opaque");
+
+    // Use the same descriptor provenance proof as the runtime array-layout
+    // collector, including record/tensor arguments before an ndarray.
+    std::map<std::vector<int>, Stmt *> leaves;
+    std::size_t offset = 0;
+    if (!function->args_type ||
+        !irpass::analysis::flattened_argument_leaves(
+            function->args_type, call->args, offset, {}, leaves) ||
+        offset != call->args.size()) {
+      block("unknown_function_arguments", "opaque_access");
+      return;
+    }
+    std::map<std::vector<int>, std::vector<int>> origins;
+    std::map<std::vector<int>, Stmt *> references;
+    for (const auto &[id, parameter] : function->nested_parameters) {
+      if (scalar_reference_parameter(parameter)) {
+        const auto leaf = leaves.find(id);
+        if (leaf != leaves.end())
+          references.emplace(id, leaf->second);
+      }
+      if (parameter.ptype != ParameterType::kNdarray)
+        continue;
+      const auto leaf = [&](const std::vector<int> &suffix) -> Stmt * {
+        auto path = id;
+        path.insert(path.end(), suffix.begin(), suffix.end());
+        const auto found = leaves.find(path);
+        return found == leaves.end() ? nullptr : found->second;
+      };
+      ExternalTensorBasePtrStmt *pointer = nullptr, *gradient = nullptr;
+      if (!irpass::analysis::forwarded_ndarray(parameter, leaf, pointer,
+                                              gradient)) {
+        block("unknown_function_arguments", "opaque_access");
+        return;
+      }
+      origins.emplace(id, pointer->arg_id);
+    }
+    for (const auto &effect : summary.effects) {
+      auto argument = effect.arg_id;
+      if (effect.resource_kind == "argument") {
+        const auto reference = references.find(argument);
+        if (reference != references.end()) {
+          // A scalar reference can point into an array, a field, a caller's
+          // reference parameter, or a local. Use the actual pointer's origin;
+          // neither the flattened ABI slot nor its logical parameter number
+          // identifies the caller's resource.
+          record(reference->second, effect.access, true);
+          continue;
+        }
+        const auto origin = origins.find(argument);
+        if (origin == origins.end()) {
+          block("unknown_function_arguments", "opaque_access");
+          continue;
+        }
+        argument = origin->second;
+      }
+      // A call summary identifies whole resources, not a caller iteration's
+      // affine footprint. Merge repeated/aliased arguments in caller space.
+      add_effect({effect.resource_kind, argument, effect.snode_tree_id,
+                  effect.snode_id, effect.is_grad}, effect.access, false);
+    }
+  }
+
+  void visit(AssertStmt *) override {
+    // Assertions observe scalar operands and publish a runtime diagnostic;
+    // they do not hide accesses to external arrays. Retain their ordering
+    // constraint without discarding the surrounding memory effects.
+    block_fusion("assert");
+    note_side_effect("assert");
+  }
+
   void visit(GetElementStmt *stmt) override {
     // Extracting a scalar/vector/struct argument reads the invocation's value
     // buffer, not an external resource. Do not generalize this to a struct
@@ -328,6 +471,12 @@ class MetadataVisitor final : public BasicStmtVisitor {
       source = element->src;
     }
     if (source->is<ArgLoadStmt>()) {
+      return;
+    }
+    if (auto *call = source->cast<FuncCallStmt>();
+        call && call->func && arch_is_cpu(call->func->arch)) {
+      // Function result extraction reads invocation-local values. The call
+      // visitor separately accounts for the callee's resource effects.
       return;
     }
     block("unsupported_aggregate_source", "opaque_access");
@@ -633,9 +782,37 @@ class MetadataVisitor final : public BasicStmtVisitor {
     return true;
   }
 
-  void record(Stmt *pointer, const std::string &access) {
+  void record(Stmt *pointer, const std::string &access,
+              bool from_reference = false) {
+    if (from_reference) {
+      while (auto *reference = pointer ? pointer->cast<ReferenceStmt>() : nullptr)
+        pointer = reference->var;
+    }
+    if ((cpu_function_ || cpu_autodiff_ || from_reference) &&
+        is_thread_private_pointer(pointer))
+      return;
     const bool component_pointer = pointer && pointer->is<MatrixPtrStmt>();
     pointer = pointer_origin(pointer);
+    if (cpu_autodiff_) {
+      auto *top = pointer ? pointer->cast<AdStackLoadTopStmt>() : nullptr;
+      if (top && top->return_ptr)
+        return;
+    }
+    if (cpu_function_) {
+      auto *argument = pointer ? pointer->cast<ArgLoadStmt>() : nullptr;
+      if (argument) {
+        const auto parameter =
+            cpu_function_->nested_parameters.find(argument->arg_id);
+        if (parameter != cpu_function_->nested_parameters.end() &&
+            scalar_reference_parameter(parameter->second) &&
+            argument->ret_type->is<PointerType>() &&
+            argument->ret_type.ptr_removed() == parameter->second.get_dtype()) {
+          add_effect({"argument", argument->arg_id, -1, -1, false}, access, false);
+          block_fusion("callable_boundary");
+          return;
+        }
+      }
+    }
     if (auto *external =
             pointer ? pointer->cast<ExternalPtrStmt>() : nullptr) {
       auto *base = external->base_ptr->cast<ArgLoadStmt>();
@@ -660,28 +837,34 @@ class MetadataVisitor final : public BasicStmtVisitor {
                  access, true, offset, flattened_inner_extent);
       return;
     }
-    if (auto *global = pointer ? pointer->cast<GlobalPtrStmt>() : nullptr) {
+    auto *global = pointer ? pointer->cast<GlobalPtrStmt>() : nullptr;
+    auto *child = cpu_function_ && pointer
+                      ? pointer->cast<GetChStmt>() : nullptr;
+    if (global || child) {
+      auto *storage = global ? global->snode : child->output_snode;
       const bool sparse_activation =
-          global->activate &&
-          (global->snode == nullptr || !global->snode->is_path_all_dense);
+          global && global->activate &&
+          (storage == nullptr || !storage->is_path_all_dense);
       std::int64_t offset = 0;
-      if (global->snode == nullptr || !global->snode->is_path_all_dense ||
-          global->snode->is_bit_level || global->is_cell_access ||
-          global->is_bit_vectorized) {
+      if (storage == nullptr || !storage->is_path_all_dense ||
+          storage->is_bit_level ||
+          (global && (global->is_cell_access || global->is_bit_vectorized)) ||
+          (child && (storage->type != SNodeType::place ||
+                     child->is_bit_vectorized))) {
         add_effect({"opaque", {}, -1, -1, false}, "opaque", false);
         block(sparse_activation ? "sparse_activation"
                                 : "unsupported_field_storage",
               "opaque_access");
         return;
       }
-      std::vector<SNode *> storage_nodes{global->snode};
+      std::vector<SNode *> storage_nodes{storage};
       if (component_pointer ||
-          global->ret_type.ptr_removed()->is<TensorType>()) {
+          pointer->ret_type.ptr_removed()->is<TensorType>()) {
         // AOS lowering replaces a vector's pointer list with its first leaf
         // plus tensor/byte-offset accesses. Include its physical siblings so
         // a scalar component access cannot evade the dependency. Do not infer
         // a dynamic component's exact byte span from its index expression.
-        auto *parent = global->snode->parent;
+        auto *parent = storage->parent;
         if (parent == nullptr || parent->type != SNodeType::dense ||
             std::any_of(parent->ch.begin(), parent->ch.end(),
                         [](const auto &s) {
@@ -696,7 +879,7 @@ class MetadataVisitor final : public BasicStmtVisitor {
           storage_nodes.push_back(sibling.get());
       }
       const bool affine =
-          loop_ != nullptr && global->indices.size() == 1 &&
+          global && loop_ != nullptr && global->indices.size() == 1 &&
           affine_loop_offset(global->indices.front(), loop_, domain_, &offset);
       if (!affine) {
         // Subword stores may share a physical word on some backends. Leaf
@@ -724,6 +907,9 @@ class MetadataVisitor final : public BasicStmtVisitor {
 
   RangeForStmt *loop_{nullptr};
   const GraphKernelIterationDomain &domain_;
+  FunctionEffectsMap &functions_;
+  Function *cpu_function_{nullptr};
+  bool cpu_autodiff_{false};
   std::map<ResourceKey, EffectSummary> effects_;
   std::set<std::vector<int>> acceleration_structure_reads_;
   std::vector<std::int64_t> logical_origin_;
@@ -736,14 +922,26 @@ class MetadataVisitor final : public BasicStmtVisitor {
 
 GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
                                                   const Kernel *kernel) {
+  return analyze_graph_kernel_metadata(
+      kernel == nullptr ? nullptr : root,
+      kernel == nullptr ? AutodiffMode::kNone : kernel->autodiff_mode,
+      kernel != nullptr && !kernel->rets.empty(),
+      kernel != nullptr && arch_is_cpu(kernel->arch));
+}
+
+GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
+                                                  AutodiffMode autodiff_mode,
+                                                  bool has_returns,
+                                                  bool analyze_cpu_autodiff) {
   GraphKernelMetadata result;
   result.available = true;
   result.blocker.clear();
-  if (root == nullptr || kernel == nullptr || !root->is<Block>()) {
+  if (root == nullptr || !root->is<Block>()) {
     result.blocker = "invalid_ir";
     return result;
   }
-  if (kernel->autodiff_mode != AutodiffMode::kNone || !kernel->rets.empty()) {
+  const bool autodiff = autodiff_mode != AutodiffMode::kNone;
+  if (autodiff && !analyze_cpu_autodiff) {
     result.blocker = "callable_boundary";
     return result;
   }
@@ -785,11 +983,19 @@ GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
     }
   }
 
-  MetadataVisitor visitor(loop, result.iteration_domain);
+  if (has_returns || autodiff) {
+    result.blocker = "callable_boundary";
+  }
+
+  FunctionEffectsMap functions;
+  MetadataVisitor visitor(loop, result.iteration_domain, functions, nullptr,
+                          autodiff);
   root->accept(&visitor);
   visitor.finalize(&result.iteration_domain);
   result.effects = visitor.effects();
   result.side_effects = visitor.side_effects();
+  if (autodiff)
+    result.side_effects.push_back("autodiff");
   result.synchronization = !result.side_effects.empty();
   if (!visitor.effects_complete()) {
     if (result.blocker.empty())

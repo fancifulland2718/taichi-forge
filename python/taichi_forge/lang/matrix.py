@@ -874,7 +874,8 @@ class Matrix(TaichiOperations):
         Returns:
             :class:`~taichi_forge.Matrix`: A matrix.
         """
-        entries = []
+        shape, offset, field_layout = impl._prepare_field_layout(shape, offset, order)
+        dtypes = []
         element_dim = ndim if ndim is not None else 2
         if isinstance(dtype, (list, tuple, np.ndarray)):
             # set different dtype for each element in Matrix
@@ -884,32 +885,20 @@ class Matrix(TaichiOperations):
                     len(np.shape(dtype)) == 1 and len(dtype) == n
                 ), f"Please set correct dtype list for Vector. The shape of dtype list should be ({n}, ) instead of {np.shape(dtype)}"
                 for i in range(n):
-                    entries.append(
-                        impl.create_field_member(
-                            dtype[i],
-                            name=name,
-                            needs_grad=needs_grad,
-                            needs_dual=needs_dual,
-                        )
-                    )
+                    dtypes.append(impl._prepare_field_dtype(dtype[i], needs_grad, needs_dual))
             else:
                 assert (
                     len(np.shape(dtype)) == 2 and len(dtype) == n and len(dtype[0]) == m
                 ), f"Please set correct dtype list for Matrix. The shape of dtype list should be ({n}, {m}) instead of {np.shape(dtype)}"
                 for i in range(n):
                     for j in range(m):
-                        entries.append(
-                            impl.create_field_member(
-                                dtype[i][j],
-                                name=name,
-                                needs_grad=needs_grad,
-                                needs_dual=needs_dual,
-                            )
-                        )
+                        dtypes.append(impl._prepare_field_dtype(dtype[i][j], needs_grad, needs_dual))
         else:
-            for _ in range(n * m):
-                entries.append(impl.create_field_member(dtype, name=name, needs_grad=needs_grad, needs_dual=needs_dual))
-        entries, entries_grad, entries_dual = zip(*entries)
+            dtypes = [impl._prepare_field_dtype(dtype, needs_grad, needs_dual)] * (n * m)
+        # A later component can fail dtype/AD preparation. Do not register any
+        # component until the complete matrix declaration is ready.
+        members = [impl.create_field_member(dt, name, needs_grad, needs_dual) for dt in dtypes]
+        entries, entries_grad, entries_dual = zip(*members)
 
         entries = MatrixField(entries, n, m, element_dim)
         if all(entries_grad):
@@ -919,25 +908,8 @@ class Matrix(TaichiOperations):
             entries_dual = MatrixField(entries_dual, n, m, element_dim)
             entries._set_dual(entries_dual)
 
-        impl.get_runtime().matrix_fields.append(entries)
-        impl.get_runtime()._materialize_dirty = True  # R4.a — invalidate fast-path cache
-
-        if shape is None:
-            if offset is not None:
-                raise TaichiSyntaxError("shape cannot be None when offset is set")
-            if order is not None:
-                raise TaichiSyntaxError("shape cannot be None when order is set")
-        else:
-            if isinstance(shape, numbers.Number):
-                shape = (shape,)
-            if isinstance(offset, numbers.Number):
-                offset = (offset,)
-            dim = len(shape)
-            if offset is not None and dim != len(offset):
-                raise TaichiSyntaxError(
-                    f"The dimensionality of shape and offset must be the same ({dim} != {len(offset)})"
-                )
-            axis_seq, shape_seq, same_level = impl._field_layout_axes(shape, order)
+        if shape is not None:
+            axis_seq, shape_seq, same_level = field_layout
             if layout == Layout.SOA:
                 # One-lane construction witnesses otherwise cannot distinguish
                 # separate component branches from packed tensor placement.
@@ -956,6 +928,8 @@ class Matrix(TaichiOperations):
                     impl._create_snode(axis_seq, shape_seq, same_level).place(entries_grad, offset=offset)
                 if needs_dual:
                     impl._create_snode(axis_seq, shape_seq, same_level).place(entries_dual, offset=offset)
+        impl._register_field_members(members, needs_grad, needs_dual)
+        impl.get_runtime().matrix_fields.append(entries)
         return entries
 
     @classmethod
@@ -1182,6 +1156,7 @@ class MatrixField(Field):
         Returns:
             ScalarField: The result ScalarField.
         """
+        self._check_runtime()
         assert len(indices) in [1, 2]
         i = indices[0]
         j = 0 if len(indices) == 1 else indices[1]
@@ -2069,6 +2044,7 @@ class MatrixNdarray(Ndarray):
 
     @python_scope
     def __deepcopy__(self, memo=None):
+        self._check_runtime()
         ret_arr = MatrixNdarray(self.n, self.m, self.dtype, self.shape)
         ret_arr.copy_from(self)
         return ret_arr
@@ -2184,6 +2160,7 @@ class VectorNdarray(Ndarray):
 
     @python_scope
     def __deepcopy__(self, memo=None):
+        self._check_runtime()
         ret_arr = VectorNdarray(self.n, self.dtype, self.shape)
         ret_arr.copy_from(self)
         return ret_arr

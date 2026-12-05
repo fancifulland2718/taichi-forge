@@ -24,12 +24,14 @@ import small_engine
 import taichi_forge as ti
 
 ti.aot.export_package(
-    small_engine, "dist/small-engine", artifact_format="unified-bc-library",
+    small_engine, "dist/small-engine", artifact_format="unified-bitcode-library",
     build_cache="build/producer-cache",
 )
 ```
 
-要导出**单后端包**，将通用格式参数换成 `arch="cuda", artifact_format="bc-library"`、`arch="x64"` 或 `arch="vulkan"`。在**通用包**模式下指定 `arch` 可以限制允许消费的设备。包中保存可移植数值代码和相容的共享 helper，prepare 根据实际设备生成可执行代码。使用设备专有操作的入口仍需要相应能力和 provider。
+要导出**单后端包**，将通用格式参数换成 `arch="cuda", artifact_format="cuda-bitcode-library"`、`arch="x64"` 或 `arch="vulkan"`。在**通用包**模式下指定 `arch` 可以限制允许消费的设备。包中保存可移植数值代码和相容的共享 helper，prepare 根据实际设备生成可执行代码。使用设备专有操作的入口仍需要相应能力和 provider。
+
+目标限定格式及旧名称映射见[产物格式指南](aot_deployment_profiles.zh.md)。CPU bitcode 区分 `x64`（x86-64）与 `arm64`；`cpu` 仍表示本机架构。
 
 通用包可以将同一定义的多个变体放进一个压缩块。使用这种存储方式的包需要能读取统一 LLVM 索引 v3 的 Forge Runtime。Runtime 在需要某个入口的代码时才解压对应块，每个变体保留自己的内容哈希。
 
@@ -49,7 +51,7 @@ from taichi_forge_build import FrozenBuildCache
 recipe = FrozenBuildCache.for_unified(".cache/producer", src, inputs=[config],
                                       settings=build_settings)
 ti.aot.export_package(modules, destination, source_root=src,
-                      artifact_format="unified-bc-library", build_cache=recipe)
+                      artifact_format="unified-bitcode-library", build_cache=recipe)
 ```
 
 缓存目录应放在源码和工具链目录之外。Forge 自动登记当前 Python 环境、Forge 安装和导入搜索路径上的覆盖目录。构建脚本额外读取的文件放入 `inputs`，额外的编译器或插件路径放入 `toolchain`。若缓存落在受跟踪目录内，这个方法返回 `None`，仍可执行普通导出。
@@ -103,7 +105,7 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 def build(output):
     return ti.aot.export_package(
         roots, output, arch=["x64", "cuda", "vulkan"],
-        source_root="path/to/src", artifact_format="unified-bc-library",
+        source_root="path/to/src", artifact_format="unified-bitcode-library",
         build_cache="build/unified-cache",
     )
 

@@ -778,7 +778,8 @@ void compile_to_offloads(IRNode *ir,
 
   if (config.force_scalarize_matrix) {
     TI_COMPILE_PROFILER("cpp.ir.scalarize.force_matrix");
-    irpass::scalarize(ir, false /*half2_optimization_enabled*/);
+    irpass::scalarize(ir, false /*half2_optimization_enabled*/, false,
+                     arch_is_cpu(config.arch));
 
     irpass::die(ir);
     print("Scalarized");
@@ -933,6 +934,7 @@ void compile_to_offloads(IRNode *ir,
   }
 
   if (graph_metadata != nullptr) {
+    TI_COMPILE_PROFILER("cpp.analysis.graph_kernel_metadata");
     *graph_metadata = analyze_graph_kernel_metadata(ir, kernel);
   }
   if (stop_before_offload) {
@@ -1182,7 +1184,8 @@ void offload_to_executable(IRNode *ir,
        !get_custom_cuda_library_path().empty());
   if (config.real_matrix_scalarize) {
     TI_COMPILE_PROFILER("cpp.ir.exec.scalarize.real_matrix");
-    if (irpass::scalarize(ir, half2_optimization_enabled, config.fast_math)) {
+    if (irpass::scalarize(ir, half2_optimization_enabled, config.fast_math,
+                         arch_is_cpu(config.arch))) {
       irpass::die(ir);
       print("DIE");
 
@@ -1299,6 +1302,7 @@ void compile_function(IRNode *ir,
 
   if (target_stage >= Function::IRStage::BeforeLowerAccess &&
       current_stage < Function::IRStage::BeforeLowerAccess) {
+    func->preserve_source_ir();
     const auto parameter_copies = loop_parameter_copies(ir, autodiff_mode);
     if (autodiff_mode == AutodiffMode::kReverse) {
       irpass::reverse_segments(ir);
@@ -1324,7 +1328,8 @@ void compile_function(IRNode *ir,
   }
 
   if (config.force_scalarize_matrix) {
-    irpass::scalarize(ir, false /*half2_optimization_enabled*/);
+    irpass::scalarize(ir, false /*half2_optimization_enabled*/, false,
+                     arch_is_cpu(config.arch));
   }
 
   if (target_stage >= Function::IRStage::OptimizedIR &&
@@ -1349,7 +1354,7 @@ void compile_function(IRNode *ir,
 
     if (config.real_matrix_scalarize) {
       if (irpass::scalarize(ir, false /*half2_optimization_enabled*/,
-                            config.fast_math)) {
+                            config.fast_math, arch_is_cpu(config.arch))) {
         // Remove redundant MatrixInitStmt inserted during scalarization
         irpass::die(ir);
         print("Scalarized");

@@ -1362,6 +1362,7 @@ void export_lang(py::module &m) {
 
   m.def("get_last_vulkan_spv_stats", []() {
     py::list ret;
+#if defined(TI_WITH_METAL) || defined(TI_WITH_OPENGL) || defined(TI_WITH_DX11) || defined(TI_WITH_VULKAN)
     for (const auto &s : spirv::get_last_spv_stats()) {
       py::dict item;
       item["kernel"] = s.kernel_name;
@@ -1404,6 +1405,7 @@ void export_lang(py::module &m) {
       item["skipped_passes"] = s.skipped_passes;
       ret.append(item);
     }
+#endif
     return ret;
   });
 
@@ -8022,6 +8024,8 @@ void export_lang(py::module &m) {
            &LaunchContextBuilder::set_struct_arg<double>)
       .def("set_arg_external_array_with_shape",
            &LaunchContextBuilder::set_arg_external_array_with_shape)
+      .def("set_arg_external_array_fortran",
+           &LaunchContextBuilder::set_arg_external_array_fortran)
       .def("set_arg_argpack", &LaunchContextBuilder::set_arg_argpack)
       .def("_debug_set_argpack_resource_handle",
            [](LaunchContextBuilder &ctx, const std::vector<int> &arg_id,

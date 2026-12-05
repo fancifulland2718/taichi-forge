@@ -26,6 +26,16 @@ target_include_directories(llvm_runtime
 
 target_link_libraries(llvm_runtime PRIVATE ${llvm_libs})
 
+# The AOT builders/loader call helpers in llvm_codegen (unified_bitcode and
+# cuda_graph_gate). Declare the reverse archive edge so CMake rescans this
+# static-library cycle instead of leaving those symbols unresolved at import.
+# Split runtimes aggregate OBJECT libraries directly; adding this edge there
+# would create an unsupported cycle between non-static targets.
+get_target_property(_ti_llvm_runtime_type llvm_runtime TYPE)
+if(_ti_llvm_runtime_type STREQUAL "STATIC_LIBRARY")
+    target_link_libraries(llvm_runtime PRIVATE llvm_codegen)
+endif()
+
 # llvm_context.cpp uses llvm::legacy::PassManager which is deprecated on
 # LLVM 19 and scheduled for Phase 6 migration to the new PassBuilder.
 target_silence_llvm_deprecated_warnings(llvm_runtime)

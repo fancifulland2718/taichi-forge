@@ -2406,6 +2406,12 @@ selected by `ti.init()`. A mismatch raises `TaichiRuntimeError` before creating
 the backend builder. Forge does not silently replace the requested target and
 does not currently claim cross-architecture compilation.
 
+Formats use the target-qualified names `x64-bitcode`, `arm64-bitcode`,
+`cuda-bitcode`, `x64-bitcode-library`, `cuda-bitcode-library`, `cuda-ptx`,
+`cuda-cubin` and `vulkan-spirv`. Portable IR uses `unified-bitcode-library`.
+Legacy names remain accepted with unchanged archive and cache identities.
+See [artifact formats](aot_deployment_profiles.en.md) for architecture and support limits.
+
 CUDA AOT uses an explicit artifact target instead of treating the build GPU as
 the distribution contract. The default target is compute capability 80 with
 PTX 70 (Ampere and newer). Select an exact deployment target with, for example,
@@ -2420,7 +2426,7 @@ artifacts created before this metadata contract must be rebuilt; the loader
 rejects a missing sidecar rather than guessing requirements from the build
 machine.
 
-`artifact_format="ptx"` performs CUDA user-kernel LLVM optimization and PTX
+`artifact_format="cuda-ptx"` performs CUDA user-kernel LLVM optimization and PTX
 generation at export time. Consumers load that PTX directly; driver compilation
 and runtime initialization still occur. The default CPU/CUDA representation is
 LLVM bitcode. `compile_options` provides frozen export-only compilation

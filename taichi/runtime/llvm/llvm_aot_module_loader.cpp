@@ -16,7 +16,6 @@
 
 #include "taichi/runtime/llvm/aot_graph_data.h"
 #include "taichi/aot/graph_artifact.h"
-#include "taichi/rhi/cuda/cuda_context.h"
 #include "taichi/runtime/llvm/aot_artifact_integrity.h"
 #include "taichi/runtime/llvm/aot_kernel_contract.h"
 #include "taichi/runtime/llvm/aot_prepared_range.h"
@@ -31,6 +30,7 @@
 #include "taichi/runtime/llvm/runtime_context_abi.h"
 #include "taichi/runtime/llvm/array_layout_abi.h"
 #if defined(TI_WITH_CUDA)
+#include "taichi/rhi/cuda/cuda_context.h"
 #include "taichi/runtime/cuda/jit_cuda.h"
 #include "taichi/runtime/cuda/kernel_launcher.h"
 #endif
@@ -243,6 +243,7 @@ LlvmAotModule::LlvmAotModule(
                                      taichi_global_tmp_buffer_size);
   }
 
+#if defined(TI_WITH_CUDA)
   if (executor_->get_config().arch == Arch::cuda) {
     for (const auto &[key, value] : metadata.required_caps) {
       required_caps_.set(str2devcap(key), value);
@@ -253,6 +254,7 @@ LlvmAotModule::LlvmAotModule(
                                cuda_context.get_compute_capability(),
                                cuda_context.get_ptx_version());
   }
+#endif
 
   snode_tree_ids_ = cache_reader_->get_snode_tree_ids();
   kernel_tree_dependencies_ = cache_reader_->get_kernel_tree_dependencies();

@@ -8,6 +8,62 @@ the fixes below. The release column identifies the candidate that includes each 
 
 ## Fixed, awaiting release
 
+FG-PYAPI-01 (affected: PyPI 0.7.1 and development source at `c1d7167a5e84`):
+resolve Python `float`/`int` ndarray annotations against the active runtime;
+validate external-array rank, tensor scalar dtype and specified element extents.
+Nineteen focused CPU regressions pass, including eight PyTorch cases with explicit gradients and Tape (nine of
+the original eleven fail at the fixed baseline).
+This source fix is awaiting the next release. See [migration](python_array_migration.en.md)
+and the [validation record](python_array_validation.md) for stricter input checks
+and the published-shim limitations of the wider test run.
+
+FG-PYAPI-02 (development source at `a8e0126`): host data operations on ndarrays
+retained across `ti.reset()` now reject access with a runtime-lifetime error
+before Python dereferences or native calls. Scalar/vector/matrix arrays, saved element
+accessors, StructNdarray and retained member views are covered; `deepcopy` checks
+its source before a new allocation. Eight lifetime regressions pass without changing
+native resource ownership. See the same migration and validation pages.
+
+FG-PYAPI-03: Field access after reset checks the runtime generation; retained
+element accessors also reuse the existing tree lifetime token. This prevents the
+observed process crash and internal map error after tree destruction. Retained
+SNode wrappers check both the runtime generation and tree retirement, including
+nodes saved before finalization. Old FieldsBuilders reject use after reset.
+Sixteen subprocess regressions cover four field kinds, gradients, saved elements,
+SNodes, builders and tree-id reuse.
+
+FG-PYAPI-04: struct constructors reject unknown keywords, duplicate bindings and
+excess positional arguments, preserving zero defaults, nesting and implicit casts.
+Seven Python/DSL regressions pass. Both are source fixes awaiting release. See the
+[issue inventory (Chinese)](python_api_issue_inventory.md) for migration impact,
+expanded evidence and the unresolved read-only input issue.
+
+FG-PYAPI-05: ordinary CPU kernels preserve shared C/Fortran-contiguous NumPy
+storage across reshapes, contiguous column slices and flat/vector/matrix arguments.
+CPU alias analysis also preserves reloads after another shared parameter is written
+under the `full` tier. Eleven new public regressions, eight local native tests and
+cold/warm disk-cache execution pass. GPU paths are unchanged. Two configurations
+retain staging; see H-14 in the inventory for their limits.
+
+FG-PYAPI-06: type errors for scalar `float/int` annotations resolve the active dtype
+instead of raising an internal AttributeError. Invalid initialization dtypes raise
+an explicit ValueError, also under `python -O`. Four argument-diagnostic and two
+initialization regressions pass. Accepted types, valid scalar conversions and default
+compiler settings are unchanged. FG-PYAPI-05/06 are source fixes awaiting release.
+
+FG-PYAPI-07: reinitialization prepares an independent configuration before replacing
+the runtime, so configuration failures no longer destroy existing data or compiled
+calls. Nine CPU regressions cover seven failure categories, retained Tape/Graph
+execution and successful reinit semantics. Native Program/driver creation rollback
+is not covered. See H-17 in the issue inventory.
+
+FG-PYAPI-08: CPU nonrecursive real_func effects are mapped back at each call site
+using the existing descriptor-origin proof. Valid read-only inputs, matrix mmap,
+shared views and dense-field updates execute correctly. Known write failures keep
+existing state, and writable arguments can then use the same kernel. Nine new
+regressions pass; call synchronization and fusion barriers remain. See H-06 for
+recursive-call, ti.ref and AD limits.
+
 | ID | Affected version | Symptom and fix | Fixed in release |
 | --- | --- | --- | --- |
 | F070-1 | 0.7.0 | A method decorated with `@ti.kernel(opt_level=...)` inside a `@ti.data_oriented` class may require a type annotation for `self` at import. Fixed class-method detection for parameterized decorators, preserving bare `@ti.kernel` and template owner bindings. | 0.7.1 |

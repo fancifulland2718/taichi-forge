@@ -286,23 +286,27 @@ _
                [0., 0., 0.]], dtype=float32)}
         """
 
-        if shape is None and offset is not None:
-            raise TaichiSyntaxError("shape cannot be None when offset is being set")
+        shape, offset, _ = impl._prepare_field_layout(shape, offset)
 
-        if shape is not None:
-            if isinstance(shape, numbers.Number):
-                shape = (shape,)
-            if isinstance(offset, numbers.Number):
-                offset = (offset,)
-            if offset is not None and len(shape) != len(offset):
-                raise TaichiSyntaxError(
-                    f"The dimensionality of shape and offset must be the same ({len(shape)} != {len(offset)})"
-                )
+        def prepare_member(dtype):
+            if isinstance(dtype, StructType):
+                for member in dtype.members.values():
+                    prepare_member(member)
+            elif isinstance(dtype, MatrixType):
+                impl._prepare_field_dtype(dtype.dtype, needs_grad, needs_dual)
+            elif not isinstance(dtype, CompoundType):
+                impl._prepare_field_dtype(dtype, needs_grad, needs_dual)
+
+        # Struct members are created recursively as unplaced fields. Validate
+        # the entire built-in member type tree before publishing the first one.
+        field_names = {key: name + "." + key for key in members}
+        for dtype in members.values():
+            prepare_member(dtype)
 
         field_dict = {}
 
         for key, dtype in members.items():
-            field_name = name + "." + key
+            field_name = field_names[key]
             if isinstance(dtype, CompoundType):
                 if isinstance(dtype, StructType):
                     field_dict[key] = dtype.field(
@@ -699,6 +703,16 @@ class StructType(CompoundType):
 
     def __call__(self, *args, **kwargs):
         """Create an instance of this struct type."""
+        if len(args) > len(self.members):
+            raise TaichiSyntaxError(
+                f"Struct constructor expected at most {len(self.members)} arguments, got {len(args)}"
+            )
+        for name in kwargs:
+            if name not in self.members:
+                raise TaichiSyntaxError(f"Unexpected argument '{name}' for struct constructor")
+        for name in tuple(self.members)[:len(args)]:
+            if name in kwargs:
+                raise TaichiSyntaxError(f"Multiple values for argument '{name}'")
         d = {}
         items = self.members.items()
         # iterate over the members of this struct

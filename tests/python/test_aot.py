@@ -1144,7 +1144,7 @@ def test_aot_ptx_rejects_other_backends():
         ti.aot.Module(artifact_format="ptx")
     with pytest.raises(ti.TaichiRuntimeError, match="require CUDA"):
         ti.aot.Module(artifact_format="cubin")
-    with pytest.raises(ValueError, match="must be bc, ptx or cubin"):
+    with pytest.raises(ValueError, match="AOT artifact_format must be"):
         ti.aot.Module(artifact_format="automatic")
 
 

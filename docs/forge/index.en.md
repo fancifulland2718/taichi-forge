@@ -37,6 +37,8 @@ Release artifacts, source archives and maintainer steps: [release process](../de
 | --- | --- |
 | Run a kernel and reuse a Graph | [Quick start](quickstart.en.md) |
 | Understand branch variable merging | [Language semantics](language_semantics.en.md) |
+| Migrate Python ndarray annotations and NumPy inputs | [Array compatibility](python_array_migration.en.md) |
+| Track public Python API findings and individual fixes | [Issue inventory (Chinese)](python_api_issue_inventory.md) |
 | Solve local square systems inside kernels | [Local matrix solves](local_matrix_solve.en.md) |
 | Deploy AOT without Python | [Standalone C/C++ SDK](aot_sdk.en.md) |
 | Export a Python numerical module and call it on x64, CUDA or Vulkan | [Definition-package AOT walkthrough (development builds)](package_aot.en.md#export-and-call-a-numerical-module) |

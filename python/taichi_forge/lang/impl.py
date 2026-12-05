@@ -2,6 +2,7 @@ import atexit
 import gc
 import json
 import numbers
+import operator
 import os
 import sys
 import threading
@@ -521,6 +522,16 @@ class _FieldLayoutLifetime:
     live = True
 
 
+def _validate_default_fp(fp):
+    if fp not in (f16, f32, f64):
+        raise ValueError(f"default_fp must be ti.f16, ti.f32 or ti.f64, got {fp}")
+
+
+def _validate_default_ip(ip):
+    if ip not in (i32, i64):
+        raise ValueError(f"default_ip must be ti.i32 or ti.i64, got {ip}")
+
+
 class PyTaichi:
     def __init__(self, kernels=None):
         self.materialized = False
@@ -719,7 +730,18 @@ class PyTaichi:
             self._runtime_submission_owners.clear()
 
     def field_layout_lifetime(self, field):
-        tree_id = field.snode._snode_tree_id
+        return field.snode._lifetime
+
+    def snode_layout_lifetime(self, ptr):
+        root = ptr
+        while root.parent is not None:
+            root = root.parent
+        # A node can be retained before finalize() assigns a tree id. Reuse
+        # its builder's token instead of treating the provisional id as live.
+        for builder in self.unfinalized_fields_builder:
+            if builder.ptr == root:
+                return builder._lifetime
+        tree_id = root.get_snode_tree_id()
         lifetime = self._field_layout_lifetimes.get(tree_id)
         if lifetime is None:
             lifetime = self._field_layout_lifetimes[tree_id] = _FieldLayoutLifetime()
@@ -895,12 +917,12 @@ class PyTaichi:
         return self.src_info_stack[-1]
 
     def set_default_fp(self, fp):
-        assert fp in [f16, f32, f64]
+        _validate_default_fp(fp)
         self.default_fp = fp
         default_cfg().default_fp = self.default_fp
 
     def set_default_ip(self, ip):
-        assert ip in [i32, i64]
+        _validate_default_ip(ip)
         self.default_ip = ip
         self.default_up = u32 if ip == i32 else u64
         default_cfg().default_ip = self.default_ip
@@ -1010,7 +1032,7 @@ class PyTaichi:
     def materialize(self, *, for_aot=False):
         # R4.a fast path: skip the full validate/check sequence when nothing
         # has changed since the previous materialize(). All mutating entry
-        # points (create_field_member, FieldsBuilder.__init__, matrix field
+        # points (field member registration, FieldsBuilder.__init__, matrix field
         # registration, clear/reset) flip _materialize_dirty back to True.
         # _materialize_fast_path is the user-facing kill switch.
         if (
@@ -1358,6 +1380,52 @@ def _field_layout_axes(shape, order):
     return axis_seq, [shape[axis] for axis in axis_seq], False
 
 
+def _prepare_field_layout(shape, offset, order=None):
+    """Prepare a factory layout before publishing fields or mutating the root."""
+    if shape is None:
+        if offset is not None:
+            raise TaichiSyntaxError("shape cannot be None when offset is set")
+        if order is not None:
+            raise TaichiSyntaxError("shape cannot be None when order is set")
+        return None, None, None
+    if isinstance(shape, numbers.Number):
+        shape = (shape,)
+    if isinstance(offset, numbers.Number):
+        offset = (offset,)
+    shape = tuple(shape)
+    offset = None if offset is None else tuple(offset)
+    if offset is not None and len(shape) != len(offset):
+        raise TaichiSyntaxError(
+            f"The dimensionality of shape and offset must be the same ({len(shape)} != {len(offset)})"
+        )
+    # Native SNode creation attaches a child before checking dimensions, and
+    # placement converts offsets only after that child exists. Prepare these
+    # native int32 arguments here so failure cannot leave a broken root tree.
+    if len(shape) > _ti_core.get_max_num_indices():
+        raise TaichiRuntimeError("Too many dimensions for a Taichi field")
+    shape = tuple(operator.index(size) for size in shape)
+    for axis, size in enumerate(shape):
+        if not -(2**31) <= size < 2**31:
+            raise TypeError(f"Field dimension must be an int32 integer, got {size!r}")
+        if size <= 0:
+            raise _ti_core.TaichiRuntimeError(
+                f"Every dimension of a Taichi field should be positive, got {size} in dimension {axis}."
+            )
+    if offset is not None:
+        offset = tuple(operator.index(value) for value in offset)
+        for value in offset:
+            if not -(2**31) <= value < 2**31:
+                raise TypeError(f"Field offset must be an int32 integer, got {value!r}")
+    return shape, offset, _field_layout_axes(shape, order)
+
+
+def _prepare_field_dtype(dtype, needs_grad, needs_dual):
+    dtype = cook_dtype(dtype)
+    if (needs_grad or needs_dual) and not _ti_core.is_real(dtype):
+        raise TaichiRuntimeError(f"{dtype} is not supported for field with `needs_grad=True` or `needs_dual=True`.")
+    return dtype
+
+
 def _create_snode(axis_seq: Sequence[int], shape_seq: Sequence[numbers.Number], same_level: bool, *, root_node=None):
     dim = len(axis_seq)
     assert dim == len(shape_seq)
@@ -1372,7 +1440,8 @@ def _create_snode(axis_seq: Sequence[int], shape_seq: Sequence[numbers.Number], 
 
 @python_scope
 def create_field_member(dtype, name, needs_grad, needs_dual):
-    dtype = cook_dtype(dtype)
+    """Construct unpublished members; the field factory registers on success."""
+    dtype = _prepare_field_dtype(dtype, needs_grad, needs_dual)
 
     # primal
     prog = get_runtime().prog
@@ -1384,8 +1453,6 @@ def create_field_member(dtype, name, needs_grad, needs_dual):
     x.ptr = _ti_core.expr_field(x.ptr, dtype)
     x.ptr.set_name(name)
     x.ptr.set_grad_type(SNodeGradType.PRIMAL)
-    pytaichi.global_vars.append(x)
-    pytaichi._materialize_dirty = True  # R4.a — invalidate fast-path cache
 
     x_grad = None
     x_dual = None
@@ -1399,9 +1466,6 @@ def create_field_member(dtype, name, needs_grad, needs_dual):
         x_grad.ptr.set_name(name + ".grad")
         x_grad.ptr.set_grad_type(SNodeGradType.ADJOINT)
         x.ptr.set_adjoint(x_grad.ptr)
-        if needs_grad:
-            pytaichi.grad_vars.append(x_grad)
-            pytaichi._materialize_dirty = True  # R4.a — invalidate fast-path cache
 
         if prog.config().debug:
             # adjoint checkbit
@@ -1420,13 +1484,18 @@ def create_field_member(dtype, name, needs_grad, needs_dual):
         x_dual.ptr.set_name(name + ".dual")
         x_dual.ptr.set_grad_type(SNodeGradType.DUAL)
         x.ptr.set_dual(x_dual.ptr)
-        if needs_dual:
-            pytaichi.dual_vars.append(x_dual)
-            pytaichi._materialize_dirty = True  # R4.a — invalidate fast-path cache
-    elif needs_grad or needs_dual:
-        raise TaichiRuntimeError(f"{dtype} is not supported for field with `needs_grad=True` or `needs_dual=True`.")
-
     return x, x_grad, x_dual
+
+
+def _register_field_members(members, needs_grad, needs_dual):
+    runtime = get_runtime()
+    for primal, grad, dual in members:
+        runtime.global_vars.append(primal)
+        if needs_grad:
+            runtime.grad_vars.append(grad)
+        if needs_dual:
+            runtime.dual_vars.append(dual)
+    runtime._materialize_dirty = True
 
 
 @python_scope
@@ -1439,7 +1508,9 @@ def _field(
     needs_grad=False,
     needs_dual=False,
 ):
-    x, x_grad, x_dual = create_field_member(dtype, name, needs_grad, needs_dual)
+    shape, offset, layout = _prepare_field_layout(shape, offset, order)
+    members = create_field_member(dtype, name, needs_grad, needs_dual)
+    x, x_grad, x_dual = members
     x = ScalarField(x)
     if x_grad:
         x_grad = ScalarField(x_grad)
@@ -1448,25 +1519,14 @@ def _field(
         x_dual = ScalarField(x_dual)
         x._set_dual(x_dual)
 
-    if shape is None:
-        if offset is not None:
-            raise TaichiSyntaxError("shape cannot be None when offset is set")
-        if order is not None:
-            raise TaichiSyntaxError("shape cannot be None when order is set")
-    else:
-        if isinstance(shape, numbers.Number):
-            shape = (shape,)
-        if isinstance(offset, numbers.Number):
-            offset = (offset,)
-        dim = len(shape)
-        if offset is not None and dim != len(offset):
-            raise TaichiSyntaxError(f"The dimensionality of shape and offset must be the same ({dim} != {len(offset)})")
-        axis_seq, shape_seq, same_level = _field_layout_axes(shape, order)
+    if shape is not None:
+        axis_seq, shape_seq, same_level = layout
         _create_snode(axis_seq, shape_seq, same_level).place(x, offset=offset)
         if needs_grad:
             _create_snode(axis_seq, shape_seq, same_level).place(x_grad, offset=offset)
         if needs_dual:
             _create_snode(axis_seq, shape_seq, same_level).place(x_dual, offset=offset)
+    _register_field_members([members], needs_grad, needs_dual)
     return x
 
 

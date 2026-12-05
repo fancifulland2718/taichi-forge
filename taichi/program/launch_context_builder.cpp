@@ -295,7 +295,7 @@ void LaunchContextBuilder::set_array_shape_and_strides(
     const std::vector<int> &arg_id,
     const std::vector<std::int64_t> &shape,
     const std::vector<std::int64_t> *strides_bytes,
-    bool affine_mode) {
+    int32 layout_mode) {
   const auto parameter = kernel_->nested_parameters.find(arg_id);
   TI_ASSERT(parameter != kernel_->nested_parameters.end());
   const std::size_t index_rank =
@@ -357,7 +357,7 @@ void LaunchContextBuilder::set_array_shape_and_strides(
           arg_id,
           {0, TypeFactory::affine_mode_pos_in_ndarray(
                   static_cast<int>(index_rank))}),
-      static_cast<int32>(affine_mode));
+      layout_mode);
 }
 void LaunchContextBuilder::set_arg_external_array_with_shape(
     const std::vector<int> &arg_id,
@@ -378,6 +378,50 @@ void LaunchContextBuilder::set_arg_external_array_with_shape(
   set_array_runtime_size(arg_id, size);
   set_array_device_allocation_type(arg_id, DevAllocType::kNone);
   set_array_shape_and_strides(arg_id, shape, nullptr, false);
+}
+
+void LaunchContextBuilder::set_arg_external_array_fortran(
+    const std::vector<int> &arg_id,
+    uintptr_t ptr,
+    uint64 size,
+    const std::vector<int64> &shape) {
+  TI_ERROR_IF(!arch_is_cpu(kernel_->arch),
+              "Direct Fortran external-array binding requires a CPU backend");
+  const auto &parameter = kernel_->nested_parameters.at(arg_id);
+  TI_ERROR_IF(!parameter.is_array ||
+                  shape.size() != parameter.total_dim -
+                                      parameter.element_shape.size(),
+              "Fortran array shape rank does not match the kernel argument");
+  const auto *array_type = args_type->get_element_type(arg_id)->as<StructType>();
+  auto scalar_type =
+      array_type->get_element_type({TypeFactory::DATA_PTR_POS_IN_NDARRAY})
+          ->as<PointerType>()->get_pointee_type();
+  if (auto *tensor = scalar_type->cast<TensorType>()) {
+    scalar_type = tensor->get_element_type();
+  }
+  std::int64_t bytes = data_type_size(scalar_type);
+  auto extend = [&](std::int64_t extent) {
+    TI_ERROR_IF(extent < 0 ||
+                    (extent > 0 &&
+                     bytes > (std::numeric_limits<std::int32_t>::max)() /
+                                 extent),
+                "Fortran array shape exceeds the int32 indexing ABI");
+    bytes *= extent;
+  };
+  std::vector<std::int64_t> strides;
+  strides.reserve(shape.size());
+  for (auto extent : shape) {
+    strides.push_back(bytes);
+    extend(extent);
+  }
+  for (auto extent : parameter.element_shape) {
+    extend(extent);
+  }
+  TI_ERROR_IF(static_cast<std::uint64_t>(bytes) > size,
+              "Fortran array shape exceeds its external buffer");
+  set_arg_external_array_with_shape(arg_id, ptr, size, shape, 0);
+  set_array_shape_and_strides(arg_id, shape, &strides,
+                              TypeFactory::NDARRAY_LAYOUT_FORTRAN_CPU);
 }
 
 void LaunchContextBuilder::set_arg_ndarray(const std::vector<int> &arg_id,

@@ -1,7 +1,9 @@
 """Select records in a shared LLVM definition library without touching device code."""
 
 import copy
+import importlib.machinery
 import importlib.util
+from pathlib import Path
 
 
 def differences(base, view):
@@ -107,11 +109,25 @@ def select_manifest(document, arch):
     return manifest
 
 
+class _HostSourceLoader(importlib.machinery.SourceFileLoader):
+    def __init__(self, fullname, path, package_directory):
+        super().__init__(fullname, path)
+        self._package_directory = package_directory
+
+    def set_data(self, path, data, **kwargs):
+        # Published Host files are inputs, including to a frozen build receipt.
+        # Keep normal bytecode reads and an external sys.pycache_prefix, but do
+        # not mutate the package by creating __pycache__ during consumption.
+        if not Path(path).resolve().is_relative_to(self._package_directory):
+            super().set_data(path, data, **kwargs)
+
+
 class HostProjection:
     """Resolve imports in a loaded package's private namespace to its selected files."""
 
     def __init__(self, namespace, directory, manifest):
         self.namespace = namespace
+        self.directory = directory.resolve()
         self.modules = {}
         overrides = manifest.get("host_paths", {})
         for relative in manifest["files"]:
@@ -133,4 +149,6 @@ class HostProjection:
             source, locations = self.modules[fullname]
         except KeyError:
             raise ModuleNotFoundError(f"Module outside the selected Host projection: {fullname}", name=fullname) from None
-        return importlib.util.spec_from_file_location(fullname, source, submodule_search_locations=locations)
+        loader = _HostSourceLoader(fullname, str(source), self.directory)
+        return importlib.util.spec_from_file_location(
+            fullname, source, loader=loader, submodule_search_locations=locations)
