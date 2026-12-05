@@ -149,6 +149,13 @@ The historical external-array APIs remain source compatible. Their implementatio
   available. Explicit interop entry points are strict and never fall back to a
   copy.
 
+An eager CUDA kernel can keep a managed DLPack argument alive after the
+Python tensor goes out of scope. When passing a fresh Torch allocation on
+each call, account for all allocations since the last Forge synchronization.
+`torch.cuda.synchronize()` completes device work but does not retire Forge's
+references. Reuse buffers where possible, or call `ti.sync()` at a batch
+boundary where the application already needs completed results.
+
 ## Measuring interoperability cost
 
 Zero-copy describes a storage path, not a latency guarantee. Include ownership
