@@ -53,12 +53,16 @@ if os.name == "nt":
 
     @lru_cache(maxsize=32)
     def _fixed_ntfs_volume(root):
-        serial = wintypes.DWORD()
         kind = ctypes.create_unicode_buffer(32)
         if (_drive_type(root) == 3 and
-                _volume_info(root, None, 0, ctypes.byref(serial), None, None, kind, len(kind)) and
+                _volume_info(root, None, 0, None, None, None, kind, len(kind)) and
                 kind.value == "NTFS"):
-            return serial.value
+            # Compare stat and fstat in the same identity domain. Windows'
+            # GetVolumeInformationW serial is only 32 bits; st_dev can be 64.
+            try:
+                return os.stat(root).st_dev
+            except OSError:
+                return None
         return None
 
 else:

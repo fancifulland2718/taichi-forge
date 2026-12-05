@@ -686,6 +686,9 @@ def test_build_cache_toolchain_digest_reuses_only_unchanged_files(tmp_path, monk
     monkeypatch.setattr(_digests.time, "time_ns", lambda: later)
     first = {}
     assert _digests.unchanged_file_digest(library, {}, first) == original
+    if (os.name == "nt" and _digests._fixed_ntfs_volume(library.anchor) is not None
+            and library.stat().st_dev == os.stat(library.anchor).st_dev):
+        assert first, "a stable single-link file on the same fixed NTFS volume must be memoized"
     if first:  # Filesystems without a reliable stamp always use content.
         with monkeypatch.context() as patch:
             patch.setattr(_digests, "_hash", lambda stream: pytest.fail("stable file was read again"))
