@@ -55,15 +55,29 @@ def field_declarations(module, constructor, kind, fail):
     """Read only a declarative constructor slice, without running user code."""
     if constructor is None:
         return {}
+    field_calls = [
+        n for n in ast.walk(constructor)
+        if isinstance(n, ast.Call) and qualified_kind(n, kind) in ("field", "Vector.field", "Matrix.field")
+    ]
+    if not field_calls:
+        return {}
+    first_allocation = min(n.lineno for n in field_calls)
     parameters = {
         a.arg for a in (*constructor.args.posonlyargs, *constructor.args.args, *constructor.args.kwonlyargs)
     } - {"self"}
     aliases, writes = {}, {}
+    local_bindings = {}
     for node in ast.walk(constructor):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
             if isinstance(node.ctx, ast.Store):
                 writes[node.attr] = writes.get(node.attr, 0) + 1
     for node in constructor.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for part in ast.walk(target):
+                    if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
+                        local_bindings.setdefault(part.id, node.lineno)
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target = node.targets[0]
             if (
@@ -75,13 +89,6 @@ def field_declarations(module, constructor, kind, fail):
                 and writes[target.attr] == 1
             ):
                 aliases[target.attr] = (node.value.id, node.lineno)
-
-    field_calls = [
-        n
-        for n in ast.walk(constructor)
-        if isinstance(n, ast.Call) and qualified_kind(n, kind) in ("field", "Vector.field", "Matrix.field")
-    ]
-    first_allocation = min((n.lineno for n in field_calls), default=constructor.end_lineno)
 
     def extent(node, sources):
         if isinstance(node, ast.Constant) and type(node.value) is int and node.value > 0:
@@ -137,12 +144,32 @@ def field_declarations(module, constructor, kind, fail):
             return None
 
         project_tensor_axes(dtype, kind, model_axis)
+        def allocation_extent(axis):
+            if isinstance(axis, ast.Name):
+                return axis.id not in parameters and local_bindings.get(axis.id, node.lineno) < node.lineno
+            return (isinstance(axis, ast.Call) and isinstance(axis.func, ast.Name) and axis.func.id == "len"
+                    and len(axis.args) == 1 and not axis.keywords
+                    and isinstance(axis.args[0], ast.Name) and axis.args[0].id in parameters)
+
+        allocation_local = any(allocation_extent(axis) for axis in shape)
+        axes = []
+        for axis_index, axis in enumerate(shape):
+            if not allocation_local or isinstance(axis, ast.Constant):
+                axes.append(extent(axis, sources))
+                continue
+            if not allocation_extent(axis):
+                extent(axis, {})  # Validate the ordinary argument or self alias.
+            # Keep Host evaluation at the allocation, in original axis order.
+            key = f"_forge_package_axis_{target.attr}_{axis_index:02d}"
+            sources[key] = ast.unparse(axis)
+            axes.append(key)
         fields[target.attr] = dict(
             kind="dense_field",
             type_node=dtype,
-            shape=[extent(n, sources) for n in shape],
+            shape=axes,
             dimension_sources=sources,
             allocation=[node.lineno, node.col_offset],
+            **({"group": f"_forge_package_field_{target.attr}"} if allocation_local else {}),
             **({"order": order} if order is not None else {}),
         )
     return fields

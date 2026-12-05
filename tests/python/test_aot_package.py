@@ -23409,6 +23409,44 @@ def test_package_rejects_unproved_field_extent_aliases(tmp_path, monkeypatch, re
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_evaluates_sequence_lengths_and_local_extents_at_allocation(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+
+        @ti.data_oriented
+        class Model:
+            def __init__(self, points, widths):
+                self.before = ti.field(ti.i32, shape=len(points))
+                points.append(0)
+                width, height = map(int, widths)
+                self.after = ti.field(ti.i32, shape=(len(points), width))
+                self.last = ti.field(ti.i32, shape=height)
+
+            @ti.kernel
+            def fill(self):
+                for i in self.before:
+                    self.before[i] = i + 1
+                for i, j in self.after:
+                    self.after[i, j] = self.before.shape[0] + j
+                for i in self.last:
+                    self.last[i] = self.after.shape[0]
+        """)
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    sdk = tmp_path / "sdk"
+    manifest = ti.aot.export_package(package, sdk)
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, sdk) as library:
+        for count, width, height in ((3, 5, 2), (7, 2, 4)):
+            points = [0] * count
+            model = library.host.Model(points, (width, height))
+            model.fill()
+            assert len(points) == count + 1
+            np.testing.assert_array_equal(np.frombuffer(model.before.read(), np.int32), np.arange(1, count + 1))
+            np.testing.assert_array_equal(np.frombuffer(model.after.read(), np.int32), np.tile(count + np.arange(width), count + 1))
+            np.testing.assert_array_equal(np.frombuffer(model.last.read(), np.int32), np.full(height, count + 1))
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_keeps_actual_host_field_extent_expressions(tmp_path, monkeypatch):
     source = FIELD_SOURCE.replace("self.n = n", "self.n = n\n        self.bump()")
     source += "\n    def bump(self):\n        self.n += 1\n"
