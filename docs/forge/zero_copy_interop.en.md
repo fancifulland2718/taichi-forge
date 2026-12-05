@@ -149,12 +149,11 @@ The historical external-array APIs remain source compatible. Their implementatio
   available. Explicit interop entry points are strict and never fall back to a
   copy.
 
-An eager CUDA kernel can keep a managed DLPack argument alive after the
-Python tensor goes out of scope. When passing a fresh Torch allocation on
-each call, account for all allocations since the last Forge synchronization.
-`torch.cuda.synchronize()` completes device work but does not retire Forge's
-references. Reuse buffers where possible, or call `ti.sync()` at a batch
-boundary where the application already needs completed results.
+When eager CUDA kernels take temporary DLPack arguments, Forge records a
+stream completion for a batch of imports. Subsequent batches release owners
+whose GPU work has finished. Memory use follows the outstanding work and the
+current batch. Use `ti.sync()` when the application needs to drain the final
+batch. A CUDA DLPack producer must accept the consumer stream on export.
 
 ## Measuring interoperability cost
 

@@ -9,6 +9,51 @@ from tests import test_utils
 from taichi_forge.lang import impl
 
 
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_eager_dlpack_retires_completed_batches_without_forge_sync():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires Torch CUDA")
+
+    @ti.kernel
+    def copy_first(source: ti.types.ndarray(ti.i32, 1), result: ti.types.ndarray(ti.i32, 1), i: ti.i32):
+        result[i] = source[0]
+
+    stream = torch.cuda.Stream()
+    result = ti.ndarray(ti.i32, 256)
+    program = impl.get_runtime().prog
+    with torch.cuda.stream(stream):
+        copy_first(torch.zeros(16384, device="cuda", dtype=torch.int32), result, 0)
+        ti.sync()
+        baseline = torch.cuda.memory_allocated()
+        before = program._runtime_statistics_snapshot()["synchronization"]
+        for i in range(256):
+            copy_first(torch.full((16384,), i, device="cuda", dtype=torch.int32), result, i)
+            if (i + 1) % 32 == 0:
+                # Finish device work for the measurement without draining Forge's owners.
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_allocated() - baseline < 32 * 65536
+        after = program._runtime_statistics_snapshot()["synchronization"]
+        assert after["program_syncs"] == before["program_syncs"]
+        assert after["completion_waits"] == before["completion_waits"]
+    np.testing.assert_array_equal(result.to_numpy(), np.arange(256))
+    ti.sync()
+    assert torch.cuda.memory_allocated() == baseline
+
+
+@test_utils.test(arch=ti.cuda)
+def test_cuda_dlpack_requires_a_stream_handoff():
+    class StreamlessProducer:
+        def __dlpack_device__(self):
+            return (2, 0)
+
+        def __dlpack__(self):
+            pytest.fail("exported CUDA storage without a consumer stream")
+
+    with pytest.raises(BufferError, match="consumer stream"):
+        ti.interop.from_dlpack(StreamlessProducer())
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_dlpack_view_binds_numpy_storage_without_copy():
     @ti.kernel

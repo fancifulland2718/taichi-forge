@@ -567,6 +567,7 @@ class PyTaichi:
         # its manager. The compact state machine closes both cross-thread
         # directions without a device wait or global Graph submission lock.
         self._active_graph_submissions = 0
+        self._temporary_cuda_imports_since_completion = 0
         self.grad_replaced = False
         self.kernels = weakref.WeakSet() if kernels is None else kernels
         # Cold specialization creation is serialized so the global safety

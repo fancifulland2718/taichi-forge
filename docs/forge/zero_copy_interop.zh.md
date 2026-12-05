@@ -144,7 +144,7 @@ print(stats["last_render_zero_copy"])
   协议。历史 provider 无法满足该协议时，继续使用已有 adapter 行为；显式 interop
   入口都是严格 API，绝不会 fallback 到 copy。
 
-普通 CUDA Kernel 可以在 Python Tensor 离开作用域后继续持有受管 DLPack 参数。如果每次调用都新分配 Torch Tensor，应按上次 Forge 同步以来的累计分配估算显存。`torch.cuda.synchronize()` 能等到设备工作完成，Forge 在自己的同步点才释放这些引用。可以复用缓冲区，或在应用本来就要取得一批计算结果时调用 `ti.sync()`。
+普通 CUDA Kernel 隐式借用临时 DLPack 参数时，Forge 为一批借用记录一个流完成事件，后续批次释放 GPU 已用完的所有者。显存占用取决于在途工作和当前批次。应用需要清空最后一批引用时可调用 `ti.sync()`。CUDA DLPack 提供方须在导出时接受消费者流。
 
 ## 测量互通成本
 

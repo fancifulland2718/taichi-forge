@@ -12,6 +12,10 @@ _DLCUDA_HOST = 3
 _DLCUDA_MANAGED = 13
 
 
+class _DLPackStreamError(BufferError):
+    """The producer could not hand its CUDA storage to the consumer stream."""
+
+
 class ExternalDenseView(DenseNdarrayView):
     """Managed zero-copy dense storage imported from an external provider."""
 
@@ -100,8 +104,10 @@ def _request_capsule(source, device_type):
     if stream is not None:
         try:
             return exporter(stream=stream)
-        except TypeError:
-            pass
+        except TypeError as exc:
+            raise _DLPackStreamError(
+                "CUDA DLPack export failed with the Forge consumer stream"
+            ) from exc
     return exporter()
 
 
@@ -218,6 +224,8 @@ def _adapt_external_array(source, *, element_shape=(), layout="aos"):
             layout=layout,
             access="readwrite",
         )
+    except _DLPackStreamError:
+        raise
     except (BufferError, TypeError, ValueError, RuntimeError):
         return None
 

@@ -1986,6 +1986,7 @@ class Kernel:
         assert len(args) == len(arguments), f"{len(arguments)} arguments needed but {len(args)} provided"
 
         tmps = []
+        temporary_cuda_imports = 0
         callbacks = []
         numpy_copies = {}
         numpy_bindings = []
@@ -2128,6 +2129,7 @@ class Kernel:
             )
 
         def set_arg_ext_array(indices, v, needed):
+            nonlocal temporary_cuda_imports
             # Element shapes are already specialized in Taichi codegen.
             # The shape information for element dims are no longer needed.
             # Therefore we strip the element shapes from the shape vector,
@@ -2166,6 +2168,7 @@ class Kernel:
                     launch_ctx.set_arg_runtime_storage(
                         indices, external_view.runtime_argument
                     )
+                    temporary_cuda_imports += 1
                     return
             if isinstance(v, np.ndarray):
                 read_only_binding = not v.flags.writeable and readonly_numpy_argument(indices)
@@ -2499,12 +2502,17 @@ class Kernel:
             )
 
         template_num = 0
-        for i, val in enumerate(args):
-            needed_ = arguments[i].annotation
-            if isinstance(needed_, template):
-                template_num += 1
-                continue
-            recursive_set_args(needed_, type(val), val, (i - template_num,))
+        try:
+            for i, val in enumerate(args):
+                needed_ = arguments[i].annotation
+                if isinstance(needed_, template):
+                    template_num += 1
+                    continue
+                recursive_set_args(needed_, type(val), val, (i - template_num,))
+        finally:
+            # The recursive closure captures the argument temporaries. Break
+            # the cycle so their lifetimes do not depend on Python cyclic GC.
+            del recursive_set_args
 
         for i, (set_arg_func, params) in enumerate(set_later_list):
             set_arg_func((len(args) - template_num + i,), *params)
@@ -2520,6 +2528,14 @@ class Kernel:
             prog.compile_and_launch_kernel(
                 prog.config(), prog.get_device_caps(), t_kernel, launch_ctx
             )
+            if temporary_cuda_imports and self.return_type is None and not self.has_print:
+                # Implicit CUDA views get a new native owner on each bind.
+                # One stream marker covers a batch; recording the next marker
+                # also polls earlier batches and releases their completed leases.
+                self.runtime._temporary_cuda_imports_since_completion += temporary_cuda_imports
+                if self.runtime._temporary_cuda_imports_since_completion >= 16:
+                    self.runtime._temporary_cuda_imports_since_completion = 0
+                    prog._record_runtime_completion()
         except Exception as e:
             e = handle_exception_from_cpp(e)
             if impl.get_runtime().print_full_traceback:
