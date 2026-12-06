@@ -382,7 +382,12 @@ class Func:
 
         # P9.A-2 (F2) — auto_real_function: one-shot promotion check before
         # entering the inline path. Once promoted, stays promoted.
-        deployment = getattr(impl.get_runtime().current_kernel, "_deployment_context", None)
+        kernel = impl.get_runtime().current_kernel
+        deployment = getattr(kernel, "_deployment_context", None)
+        if self._auto_promoted and kernel.autodiff_mode != AutodiffMode.NONE:
+            # Promotion is a primal optimization. Keep its cached function and
+            # expand the original DSL body into the differentiated caller.
+            return self._call_inline(args, deployment)
         if deployment is not None:
             if self.is_real_function:
                 return deployment.call_real_function(self, args)
@@ -390,8 +395,6 @@ class Func:
             function = compilation.library_function(self, args) if compilation is not None else None
             if function is not None:
                 return deployment.call_real_function(function, args)
-            if compilation is not None and compilation.portable and compilation.capture_cache is not None:
-                deployment.inline_functions.add(self.func)
         elif not self.is_real_function:
             library = getattr(impl.get_runtime().current_kernel, '_jit_function_library', None)
             function = library.library_function(self, args) if library is not None else None
@@ -419,8 +422,15 @@ class Func:
             if key.instance_id not in self.compiled:
                 self.do_compile(key=key, args=args, arg_features=arg_features)
             return self.func_call_rvalue(key=key, args=args)
-        kernel = impl.get_runtime().current_kernel
+        return self._call_inline(args, deployment)
+
+    def _call_inline(self, args, deployment):
         runtime = impl.get_runtime()
+        kernel = runtime.current_kernel
+        if deployment is not None:
+            compilation = getattr(kernel, "_package_compilation", None)
+            if compilation is not None and compilation.portable and compilation.capture_cache is not None:
+                deployment.inline_functions.add(self.func)
         if (
             runtime.inline_ir_cache
             and deployment is None
@@ -445,7 +455,6 @@ class Func:
             args=args,
             # Inline control flow must share the owner of its local variables.
             ast_builder=runtime.compiling_callable.ast_builder(),
-            is_real_function=self.is_real_function,
         )
         # P3.b — enforce @ti.func inline recursion depth cap. 0 = disabled.
         # Only non-real @ti.func calls are counted: they perform a Python-level
@@ -482,11 +491,10 @@ class Func:
                     ret = transform_tree(tree, ctx)
         finally:
             runtime.func_inline_depth -= 1
-        if not self.is_real_function:
-            if self.return_type and ctx.returned != ReturnStatus.ReturnedValue:
-                raise TaichiSyntaxError(
-                    "Function has a return type but does not have a return statement"
-                )
+        if self.return_type and ctx.returned != ReturnStatus.ReturnedValue:
+            raise TaichiSyntaxError(
+                "Function has a return type but does not have a return statement"
+            )
         return ret
 
     def _record_inline_expansion(self, elapsed_ns):

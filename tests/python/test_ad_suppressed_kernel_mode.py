@@ -6,6 +6,42 @@ from taichi_forge.lang.enums import AutodiffMode
 from tests import test_utils
 
 
+@pytest.mark.parametrize("prewarm", [True, False])
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False, auto_real_function=True, auto_real_function_threshold_us=0)
+def test_auto_promoted_func_keeps_inline_derivatives(prewarm):
+    x = ti.field(ti.f32, shape=(), needs_grad=True, needs_dual=True)
+    y = ti.field(ti.f32, shape=(), needs_grad=True, needs_dual=True)
+    x[None] = 0.5
+
+    @ti.func
+    def stress(e: ti.f32) -> ti.f32:
+        return e + 2 * e ** 3
+
+    @ti.kernel
+    def warm():
+        y[None] = stress(x[None]) + stress(0.0) + stress(1.0)
+
+    @ti.kernel
+    def evaluate():
+        y[None] = stress(x[None])
+
+    if not prewarm:
+        with ti.ad.Tape(y):
+            evaluate()
+        assert x.grad[None] == 2.5
+    warm()
+    assert stress.func._auto_promoted
+    with ti.ad.Tape(y):
+        evaluate()
+    assert x.grad[None] == 2.5
+    with ti.ad.FwdMode(loss=y, param=x):
+        evaluate()
+    assert y.dual[None] == 2.5
+    evaluate()
+    assert y[None] == 0.75
+    assert stress.func._auto_promoted
+
+
 @pytest.mark.parametrize("decorator", [ti.ad.grad_replaced, ti.ad.no_grad])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_custom_scope_reuses_forward_kernel_as_primal(decorator):
