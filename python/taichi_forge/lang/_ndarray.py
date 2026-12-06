@@ -267,11 +267,11 @@ class Ndarray:
 
     def __init__(self):
         runtime = impl.get_runtime()
-        if runtime._retired_cuda_ndarrays >= 16 or runtime._retired_cuda_ndarray_bytes >= 32 * 1024**2:
-            # Eager consumers on the CUDA stream need not call ti.sync().
+        if runtime._retired_gpu_ndarrays >= 16 or runtime._retired_gpu_ndarray_bytes >= 32 * 1024**2:
+            # Eager CUDA and Vulkan consumers need not call ti.sync().
             # Submit a marker and poll older leases before allocating again.
             # Finalizers only account for retirement and never submit work.
-            runtime._retired_cuda_ndarrays = runtime._retired_cuda_ndarray_bytes = 0
+            runtime._retired_gpu_ndarrays = runtime._retired_gpu_ndarray_bytes = 0
             runtime.prog._record_runtime_completion()
         self.host_accessor = None
         self.shape = None
@@ -281,7 +281,7 @@ class Ndarray:
         self.layout = Layout.AOS
         self.grad = None
         self._runtime_prog = None
-        self._cuda_retirement_bytes = None
+        self._gpu_retirement_bytes = None
         self._runtime_allocation_identity = None
         self._runtime_binding_token = None
         self._runtime_storage_arguments = {}
@@ -316,8 +316,8 @@ class Ndarray:
     def _register_runtime_object(self):
         runtime = impl.get_runtime()
         self._runtime_prog = runtime.prog
-        if runtime.prog.config().arch == _ti_core.Arch.cuda:
-            self._cuda_retirement_bytes = self.arr.element_size() * self.arr.nelement()
+        if runtime.prog.config().arch in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan):
+            self._gpu_retirement_bytes = self.arr.element_size() * self.arr.nelement()
         self._runtime_allocation_identity = self.arr.device_allocation().alloc_id
         # Keep logical binding lifetime separate from recyclable backend IDs
         # and pybind wrappers. A cached token never pins the array or buffer.
@@ -382,9 +382,9 @@ class Ndarray:
         if prog is not None and arr is not None:
             prog.delete_ndarray(arr)
             runtime = impl.get_runtime()
-            if self._cuda_retirement_bytes is not None and runtime.prog is prog:
-                runtime._retired_cuda_ndarrays += 1
-                runtime._retired_cuda_ndarray_bytes += self._cuda_retirement_bytes
+            if self._gpu_retirement_bytes is not None and runtime.prog is prog:
+                runtime._retired_gpu_ndarrays += 1
+                runtime._retired_gpu_ndarray_bytes += self._gpu_retirement_bytes
 
     def __del__(self):
         if impl is not None:

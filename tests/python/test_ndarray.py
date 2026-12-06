@@ -1711,31 +1711,37 @@ def test_ndarray_registry_retire_waits_for_gpu_sync():
 
 
 @pytest.mark.parametrize("length,frames,retiring_limit", [(16, 64, 32), (1 << 22, 8, 5)])
-@test_utils.test(arch=ti.cuda)
-def test_cuda_ndarray_churn_releases_completed_work(length, frames, retiring_limit):
-    if not has_pytorch() or not torch.cuda.is_available():
+@test_utils.test(arch=[ti.cuda, ti.vulkan])
+def test_gpu_ndarray_churn_releases_completed_work(length, frames, retiring_limit):
+    cuda = impl.current_cfg().arch == ti.cuda
+    if cuda and (not has_pytorch() or not torch.cuda.is_available()):
         pytest.skip("Requires an external CUDA stream consumer")
-    total = ti.field(ti.i32, shape=())
+    total = ti.ndarray(ti.i32, 1)
+    observed = np.empty(1, dtype=np.int32)
 
     @ti.kernel
-    def use(arr: ti.types.ndarray(ti.i32, ndim=1), value: ti.i32):
+    def use(arr: ti.types.ndarray(ti.i32, ndim=1), dst: ti.types.ndarray(ti.i32, ndim=1), value: ti.i32):
         arr[0] = value
-        total[None] += arr[0]
+        dst[0] += arr[0]
 
     prog = impl.get_runtime().prog
     before = prog._debug_ndarray_resource_stats()
     for i in range(frames):
         array = ti.ndarray(ti.i32, length)
-        use(array, i)
-        # An external consumer can finish the work without draining Forge.
-        torch.cuda.synchronize()
+        use(array, total, i)
+        # Observe this queue's work without draining the Program's leases.
+        if cuda:
+            torch.cuda.synchronize()
+        else:
+            prog.copy_ndarrays_to_host([total.arr], [observed])
+            assert observed[0] == i * (i + 1) // 2
         del array
     pending = prog._debug_ndarray_resource_stats()
     assert pending["released_total"] > before["released_total"]
     assert pending["retiring"] - before["retiring"] <= retiring_limit
     ti.sync()
     assert prog._debug_ndarray_resource_stats()["retiring"] == before["retiring"]
-    assert total[None] == frames * (frames - 1) // 2
+    assert total[0] == frames * (frames - 1) // 2
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
