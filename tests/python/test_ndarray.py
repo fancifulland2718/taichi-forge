@@ -1710,6 +1710,34 @@ def test_ndarray_registry_retire_waits_for_gpu_sync():
     assert sink[None] == 7
 
 
+@pytest.mark.parametrize("length,frames,retiring_limit", [(16, 64, 32), (1 << 22, 8, 5)])
+@test_utils.test(arch=ti.cuda)
+def test_cuda_ndarray_churn_releases_completed_work(length, frames, retiring_limit):
+    if not has_pytorch() or not torch.cuda.is_available():
+        pytest.skip("Requires an external CUDA stream consumer")
+    total = ti.field(ti.i32, shape=())
+
+    @ti.kernel
+    def use(arr: ti.types.ndarray(ti.i32, ndim=1), value: ti.i32):
+        arr[0] = value
+        total[None] += arr[0]
+
+    prog = impl.get_runtime().prog
+    before = prog._debug_ndarray_resource_stats()
+    for i in range(frames):
+        array = ti.ndarray(ti.i32, length)
+        use(array, i)
+        # An external consumer can finish the work without draining Forge.
+        torch.cuda.synchronize()
+        del array
+    pending = prog._debug_ndarray_resource_stats()
+    assert pending["released_total"] > before["released_total"]
+    assert pending["retiring"] - before["retiring"] <= retiring_limit
+    ti.sync()
+    assert prog._debug_ndarray_resource_stats()["retiring"] == before["retiring"]
+    assert total[None] == frames * (frames - 1) // 2
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
 def test_ndarray_registry_concurrent_submit_and_gc():
     sink = ti.field(ti.i32, shape=())
