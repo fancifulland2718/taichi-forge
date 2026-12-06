@@ -8,6 +8,7 @@
 
 | 版本 | 主要内容 |
 | --- | --- |
+| [0.7.2](#072)（待发布） | AOT 局部重建、可选的 CUDA 乘积精度优化 |
 | [0.7.1](#071) | 按定义导出的通用 AOT 库、消费端特化、增量构建及 JIT 修复 |
 | [0.7.0](#070) | 编译改进、AOT 覆盖与后端/自动微分修复 |
 | [0.6.3](#063) | 完整 Graph recipe、硬件渲染、可复用操作与基础 ROCm/HIP |
@@ -23,6 +24,16 @@
 | [0.3.0](#030)–[0.3.12](#0312) | Vulkan sparse/quantized 与稀疏 runtime |
 | [0.2.4](#024) | 编译/缓存、内存诊断 |
 | [0.1.0](#010)–[0.1.3](#013) | Forge 包/导入名称与工具链 |
+
+<a id="072"></a>
+
+## 0.7.2（待发布）
+
+本版前端和 Runtime 同版发行。`taichi-forge` 0.7.2 精确依赖 `taichi-forge-runtime==0.7.2`。
+
+AOT 增量导出时，若共享 helper 只改内部实现且调用合同相同，已有入口可以复用。CUDA 消费统一包时，可在加载模块前设置 `TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS=1`，让 Prepare 对可精确表示的乘积试用 FP32。该选项默认关闭。[按包导出](package_aot.zh.md) · [CUDA 精度实验](aot_deployment_profiles.zh.md#cuda-上的实验性精确乘积)
+
+前端与 Runtime 的私有 ABI **226**。Runtime 支持的最高持久执行计划为 **29**。基础编译缓存 schema 为 **106**，CPU 使用的修订为 **109**。GFX metadata 为 **24**。
 
 <a id="071"></a>
 
@@ -43,7 +54,7 @@
 - `ti.solve` 和 `Matrix.inverse()` 增加了固定尺寸方阵的带选主元消元路径。已测尺寸包括 CPU/CUDA 的 32 阶和 Vulkan 的 32 阶 f32。更大尺寸的编译代价应按设备评估。[局部矩阵求解](local_matrix_solve.zh.md)
 - Vulkan 默认设备选择优先考虑满足能力要求的独立显卡。硬件渲染应用可以在支持的配置下通过 Runtime 调用 OptiX 等外部 provider。这些入口的驱动、适配器和资源要求随所选设备和操作而定。[外部硬件 provider](external_hardware_providers.zh.md)
 
-前端与 Runtime 的私有 ABI **226**。Runtime 支持的最高持久执行计划为 **29**。0.7.1 的 PyPI wheel 和 GitHub 构建 2 写入缓存格式 **104**。当前开发源码写入的编译缓存 schema 为 **106**。两者的 GFX metadata 为 **24**。
+前端与 Runtime 的私有 ABI **226**。Runtime 支持的最高持久执行计划为 **29**。0.7.1 的 PyPI wheel 和 GitHub 构建 2 写入缓存格式 **104**，GFX metadata 为 **24**。
 
 **从 0.7.0 迁移。** 使用 0.7.1 版 Forge 前端和 Runtime。共享数值代码的入口可以分别特化各自允许固定的标量，普通标量在每次调用时读取。请从源码重新导出需要新格式或新资源能力的包。部署时分发完整导出目录，包括 `code.tcm`、`package.json`、`host/` 和所需资产。已发布 0.7.0 的行为见下节。[部署方式](aot_deployment_profiles.zh.md)
 

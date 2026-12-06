@@ -6,7 +6,7 @@
 
 ## 组件配套与版本
 
-使用 ABI 相容的 Forge 前端、Python 扩展和原生 Runtime。分发与目标设备相符的模块、执行计划和 provider 依赖。独立 Runtime 拥有自己的资源；通过 `borrow_runtime()` 借用的 Runtime 与原 Program 共用生命周期。[0.7.1 版本配套](release_notes.zh.md#071) · [执行计划格式](../../taichi/aot/execution_plan.h) · [API 参考](forge_api_reference.zh.md)
+使用 ABI 相容的 Forge 前端、Python 扩展和原生 Runtime。分发与目标设备相符的模块、执行计划和 provider 依赖。独立 Runtime 拥有自己的资源；通过 `borrow_runtime()` 借用的 Runtime 与原 Program 共用生命周期。[0.7.2 版本配套](release_notes.zh.md#072) · [执行计划格式](../../taichi/aot/execution_plan.h) · [API 参考](forge_api_reference.zh.md)
 
 ## SDK 构建与安装
 

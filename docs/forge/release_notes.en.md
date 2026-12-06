@@ -9,6 +9,7 @@ Use the documentation at your release tag for version-specific API details.
 
 | Version | Main additions |
 | --- | --- |
+| [0.7.2](#072) (unreleased) | Incremental AOT rebuilds and opt-in CUDA product precision |
 | [0.7.1](#071) | Portable definition-based AOT libraries, consumer specialization, incremental builds and JIT fixes |
 | [0.7.0](#070) | Compilation improvements, AOT coverage and backend/autodiff fixes |
 | [0.6.3](#063) | Complete Graph recipes, hardware rendering, reusable operations and basic ROCm/HIP |
@@ -24,6 +25,16 @@ Use the documentation at your release tag for version-specific API details.
 | [0.3.0](#030)–[0.3.12](#0312) | Vulkan sparse/quantized support and sparse-runtime improvements |
 | [0.2.4](#024) | Compile/cache and memory diagnostics |
 | [0.1.0](#010)–[0.1.3](#013) | Forge package/import identity and toolchain |
+
+<a id="072"></a>
+
+## 0.7.2 (unreleased)
+
+The `taichi-forge` 0.7.2 frontend requires `taichi-forge-runtime==0.7.2`. Both packages are versioned together for this release.
+
+Incremental AOT exports can reuse entry points when a shared helper changes internally and its call contract stays the same. Unified AOT consumers on CUDA can opt in to exact FP32 products during Prepare by setting `TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS=1` before loading the module. The option defaults to off. [Package export](package_aot.en.md) · [CUDA precision experiment](aot_deployment_profiles.en.md#experimental-exact-products-on-cuda)
+
+The frontend/runtime private ABI is **226**. The runtime reads up to persistent execution-plan version **29**. The base compiled-cache schema **106** has a CPU-specific revision of **109**. GFX metadata **24** applies to this release.
 
 <a id="071"></a>
 
@@ -44,7 +55,7 @@ Use the documentation at your release tag for version-specific API details.
 - `ti.solve` and `Matrix.inverse()` support additional fixed square dimensions through partial-pivot elimination. Tested sizes include dimension 32 on CPU and CUDA, and dimension 32 in f32 on Vulkan. Compile cost at larger dimensions depends on the device. [Local matrix solves](local_matrix_solve.en.md)
 - Default Vulkan device selection prefers an eligible discrete adapter. Supported hardware rendering paths can call external providers such as OptiX through the runtime. Driver, adapter and resource requirements depend on the device and operation. [External hardware providers](external_hardware_providers.en.md)
 
-The frontend/runtime private ABI is **226**. The runtime reads up to persistent execution-plan version **29**. The 0.7.1 PyPI wheels and GitHub wheel build 2 write cache schema **104**. The current development source writes compiled-cache schema **106**. Both use GFX metadata **24**.
+The frontend/runtime private ABI is **226**. The runtime reads up to persistent execution-plan version **29**. The 0.7.1 PyPI wheels and GitHub wheel build 2 write cache schema **104** and use GFX metadata **24**.
 
 **Upgrading from 0.7.0.** Use Forge frontend and runtime version 0.7.1. Entries sharing the same numerical code can specialize different scalar bindings. Ordinary scalar inputs stay live. Re-export packages from source to use the new format or resource capabilities. Ship the complete export directory, including `code.tcm`, `package.json`, `host/`, and required assets. The next section describes the published 0.7.0 release. [Deployment profiles](aot_deployment_profiles.en.md)
 

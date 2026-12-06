@@ -6,7 +6,7 @@ Use the standalone SDK to load exported numerical modules from the Python runtim
 
 ## Component pairing and versions
 
-Use a Forge frontend, Python bridge and native runtime with compatible ABIs. Distribute the module, execution plans and provider dependencies required by the target device. An independent runtime owns its resources. A runtime obtained with `borrow_runtime()` shares the lifetime of its Program. [0.7.1 compatibility](release_notes.en.md#071) · [Execution plan format](../../taichi/aot/execution_plan.h) · [API reference](forge_api_reference.en.md)
+Use a Forge frontend, Python bridge and native runtime with compatible ABIs. Distribute the module, execution plans and provider dependencies required by the target device. An independent runtime owns its resources. A runtime obtained with `borrow_runtime()` shares the lifetime of its Program. [0.7.2 compatibility](release_notes.en.md#072) · [Execution plan format](../../taichi/aot/execution_plan.h) · [API reference](forge_api_reference.en.md)
 
 ## SDK build and installation
 
