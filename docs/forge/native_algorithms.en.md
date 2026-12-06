@@ -612,6 +612,14 @@ drifting away from dispatch behavior.
   concrete input also has a complete registered backward. Otherwise it uses
   the declared kernel fallback; an unsupported explicit native method rejects
   before writing.
+- A successful `@ti.ad.grad_replaced` call records its custom backward once.
+  Native operations inside it run their forward pass. The same applies inside
+  `@ti.ad.no_grad`, which supplies an empty backward.
+- A native gather recorded by Tape keeps one device-side i32 index per output
+  for that call. The caller can refill the index buffer before backward.
+  An ordinary gather or one inside a custom derivative scope skips this copy.
+- A native affine transform that overwrites its destination consumes the
+  destination gradient in backward. An in-place transform scales that gradient.
 - Under `ti.ad.FwdMode()`, transform, reduce-sum, gather, scatter, and
   scatter-add use their differentiable helper-kernel fallback. Their JVPs are
   regression-tested on CPU, CUDA, and Vulkan. Explicit native methods reject

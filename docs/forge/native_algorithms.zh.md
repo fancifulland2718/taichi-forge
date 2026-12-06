@@ -461,6 +461,12 @@ method/adjoint 能力与真实调度逐渐漂移。
 - 在 `ti.ad.Tape()` 中，只有具体输入同时具备完整注册 backward 时，
   `method="auto"` 才选择 native primal；否则走声明的 kernel fallback。没有
   backward 的显式 native method 会在写入前拒绝。
+- `@ti.ad.grad_replaced` 调用成功后，Tape 只回放一次自定义反向。
+  内部原生操作照常执行前向。`@ti.ad.no_grad` 使用相同的录制边界，反向为空。
+- Tape 录制原生 gather 时，每次调用为每个输出保存一个设备端 i32 索引。
+  调用方可以在反向前改写索引缓冲区。普通调用和自定义导数内部的调用跳过这次复制。
+- 原生仿射 transform 完整覆盖输出时，反向传播后会清零该次写入的输出梯度。
+  原地 transform 直接按比例更新同一份梯度。
 - 在 `ti.ad.FwdMode()` 中，transform、reduce-sum、gather、scatter 和 scatter-add
   走可微 helper-kernel fallback；其 JVP 已在 CPU、CUDA、Vulkan 上做回归。
   由于还没有 native forward launcher，显式 native method 会拒绝。

@@ -192,6 +192,105 @@ def test_native_ad_record_suppresses_nested_tape_routing(monkeypatch):
     assert _autodiff.is_tape_active()
 
 
+@pytest.mark.parametrize("stop", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_custom_scope_owns_native_gather(stop):
+    _require_native_scatter_add_for_arch()
+    src = ti.ndarray(ti.f32, 1, needs_grad=True)
+    dst = ti.ndarray(ti.f32, 1, needs_grad=True)
+    index = ti.ndarray(ti.i32, 1)
+    loss = ti.field(ti.f32, shape=(), needs_grad=True)
+    src.fill(7)
+    method = _native_copy_method_for_arch()
+
+    @ti.kernel
+    def observe(v: ti.types.ndarray(ti.f32, ndim=1)):
+        loss[None] = 3 * v[0]
+
+    def gather():
+        ti.algorithms.experimental_gather(src, index, dst, method=method)
+
+    outer = (ti.ad.no_grad if stop else ti.ad.grad_replaced)(gather)
+    if not stop:
+
+        @ti.ad.grad_for(outer)
+        def backward():
+            src.grad[0] += dst.grad[0]
+
+    with ti.ad.Tape(loss) as tape:
+        outer()
+        observe(dst)
+        assert len(tape.calls) == 2
+    assert loss[None] == 21
+    assert src.grad[0] == (0 if stop else 3)
+
+
+@pytest.mark.parametrize("field_storage", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_gather_replays_each_calls_indices(field_storage):
+    _require_native_scatter_add_for_arch()
+    storage = ti.field if field_storage else ti.ndarray
+    x, a, b = [storage(ti.f32, shape=3, needs_grad=True) for _ in range(3)]
+    index = storage(ti.i32, shape=3)
+    first = np.array([0, 0, 2], dtype=np.int32)
+    second = np.array([1, 1, 0], dtype=np.int32)
+    x.from_numpy(np.array([2, 3, 5], dtype=np.float32))
+    method = _native_copy_method_for_arch()
+    loss = ti.field(ti.f32, shape=(), needs_grad=True)
+
+    port = ti.template() if field_storage else ti.types.ndarray(ti.f32, ndim=1)
+
+    @ti.kernel
+    def observe(a: port, b: port):
+        for i in range(3):
+            loss[None] += a[i] + 2 * b[i]
+
+    index.from_numpy(first)
+    with ti.ad.Tape(loss):
+        ti.algorithms.experimental_gather(x, index, a, method=method)
+        index.from_numpy(second)
+        ti.algorithms.experimental_gather(x, index, b, method=method)
+        observe(a, b)
+        index.fill(2)
+    assert loss[None] == 25
+    np.testing.assert_array_equal(x.grad.to_numpy(), [4, 4, 1])
+
+
+@pytest.mark.parametrize("field_component", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_transform_overwrite_and_inplace_cotangents(field_component):
+    if field_component:
+        x, z = [ti.field(ti.f32, shape=8, needs_grad=True) for _ in range(2)]
+        owner = ti.Vector.field(1, ti.f32, shape=8, needs_grad=True)
+        y, alias = owner.get_scalar_field(0), owner.get_scalar_field(0)
+    else:
+        x, z, y = [ti.ndarray(ti.f32, 8, needs_grad=True) for _ in range(3)]
+        alias = y
+    loss = ti.field(ti.f32, shape=(), needs_grad=True)
+    method = _native_copy_method_for_arch()
+    x.fill(2)
+    z.fill(5)
+
+    port = ti.template() if field_component else ti.types.ndarray(ti.f32, ndim=1)
+
+    @ti.kernel
+    def observe(v: port, weight: ti.f32):
+        for i in v:
+            loss[None] += weight * v[i]
+
+    with ti.ad.Tape(loss):
+        ti.algorithms.experimental_transform(x, y, scale=2, method=method)
+        observe(y, 1)
+        ti.algorithms.experimental_transform(z, y, scale=3, method=method)
+        ti.algorithms.experimental_transform(y, alias, scale=2, method=method)
+        observe(y, 1)
+        observe(y, 3)
+    assert loss[None] == 8 * (4 + 4 * 30)
+    np.testing.assert_array_equal(x.grad.to_numpy(), 2)
+    np.testing.assert_array_equal(z.grad.to_numpy(), 24)
+    np.testing.assert_array_equal(y.grad.to_numpy(), 0)
+
+
 @test_utils.test(arch=[ti.cpu])
 def test_transform_auto_preserves_tape_gradients():
     x = ti.field(ti.f32, shape=4, needs_grad=True)

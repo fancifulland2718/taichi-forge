@@ -3693,7 +3693,22 @@ def _native_ad_transform_backward(src, dst, scale):
     dst_grad = _ad_grad(dst)
     if src_grad is None or dst_grad is None:
         return
+    if src_grad is dst_grad:
+        inplace = True
+    elif isinstance(src_grad, Ndarray) and isinstance(dst_grad, Ndarray):
+        inplace = _same_ndarray_storage(src_grad, dst_grad)
+    elif isinstance(src_grad, ScalarField) and isinstance(dst_grad, ScalarField):
+        inplace = src_grad.snode.ptr.id == dst_grad.snode.ptr.id
+    else:
+        inplace = _primitive_plan_object_key(src_grad) == _primitive_plan_object_key(dst_grad)
+    if inplace:
+        if scale != 1:
+            experimental_transform(dst_grad, src_grad, scale=scale)
+        return
     _ad_scaled_accum(dst_grad, src_grad, scale, _shape_numel(src_grad))
+    # A full assignment consumes the output cotangent. Earlier writes to the
+    # same destination must see only contributions to their own value.
+    dst_grad.fill(0)
 
 
 def _can_native_ad_gather(src, indices, dst):
@@ -3723,12 +3738,25 @@ def _record_native_gather_ad(src, indices, dst):
         return
     if not _can_native_ad_gather(src, indices, dst):
         return
+    # The caller can refill indices before Tape.grad(). Copy only the index
+    # values, on the device, and keep the copy alive with this invocation.
+    saved_indices = ScalarNdarray._private_scratch_storage(i32, indices.shape)
+    prog = get_runtime().prog
+    if isinstance(indices, Ndarray):
+        # Both the gather and its snapshot run in the same Program. The
+        # backward launches there too, so no host-visible completion is needed.
+        prog.copy_ndarray(saved_indices.arr, indices.arr)
+    else:
+        # The native gather launcher already bound a contiguous i32 field.
+        prog._copy_dense_field_to_ndarray(
+            saved_indices.arr, indices.snode.ptr, _REDUCE_VALUE_TYPE[i32], indices.shape[0], 1
+        )
     native_primitive_ad.record_callable(
         "gather",
         _native_ad_backend_label(),
         _native_ad_gather_backward,
         src,
-        indices,
+        saved_indices,
         dst,
     )
 
