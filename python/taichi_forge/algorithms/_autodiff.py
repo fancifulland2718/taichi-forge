@@ -82,8 +82,7 @@ def native_backward_scope():
 
 
 def active_tape():
-    runtime = impl.get_runtime()
-    return getattr(runtime, "target_tape", None)
+    return impl.get_runtime().recording_tape
 
 
 def is_tape_active():
@@ -94,6 +93,7 @@ def is_fwd_mode_active():
     runtime = impl.get_runtime()
     return (
         _native_backward_depth == 0
+        and not runtime.grad_replaced
         and getattr(runtime, "fwd_mode_manager", None) is not None
     )
 

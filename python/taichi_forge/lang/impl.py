@@ -9,6 +9,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from types import FunctionType, MethodType
 from typing import Any, Iterable, Sequence
 
@@ -627,6 +628,19 @@ class PyTaichi:
         self._runtime_submission_owner_poll_budget = (
             _RUNTIME_SUBMISSION_OWNER_POLL_BUDGET
         )
+
+    @property
+    def recording_tape(self):
+        return None if self.grad_replaced else self.target_tape
+
+    @contextmanager
+    def suppress_grad_recording(self):
+        previous = self.grad_replaced
+        self.grad_replaced = True
+        try:
+            yield
+        finally:
+            self.grad_replaced = previous
 
     def register_runtime_object(self, obj):
         self._runtime_object_refs[id(obj)] = obj

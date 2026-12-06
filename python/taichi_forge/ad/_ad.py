@@ -309,6 +309,14 @@ class Tape:
         self.calls.append((record, ()))
         self._call_kwargs.append(None)
 
+    def _discard_calls_since(self, start):
+        while len(self.calls) > start:
+            func, _ = self.calls.pop()
+            mode = self.modes.pop()
+            self._call_kwargs.pop()
+            if mode is not None:
+                func.autodiff_mode = mode
+
     def grad(self):
         assert self.entered, "Before evaluating gradients tape must be entered."
         assert not self.gradient_evaluated, "Gradients of grad can be evaluated only once."
@@ -579,15 +587,18 @@ def grad_replaced(func):
     def decorated(*args, **kwargs):
         # TODO [#3025]: get rid of circular imports and move this to the top.
         runtime = impl.get_runtime()
-        previous = runtime.grad_replaced
-        runtime.grad_replaced = True
-        try:
-            # A surrounding custom derivative owns the entire nested call.
-            if runtime.target_tape and not previous:
-                runtime.target_tape.insert(decorated, args, kwargs)
-            func(*args, **kwargs)
-        finally:
-            runtime.grad_replaced = previous
+        tape = runtime.recording_tape
+        with runtime.suppress_grad_recording():
+            if tape is None:
+                func(*args, **kwargs)
+                return
+            start = len(tape.calls)
+            tape.insert(decorated, args, kwargs)
+            try:
+                func(*args, **kwargs)
+            except BaseException:
+                tape._discard_calls_since(start)
+                raise
 
     decorated.grad = None
     decorated.autodiff_mode = AutodiffMode.NONE

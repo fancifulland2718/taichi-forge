@@ -86,3 +86,46 @@ def test_custom_gradient_recording_failure_restores_runtime(decorator, monkeypat
         assert not ti.lang.impl.get_runtime().grad_replaced
         forward()
     assert x.grad[None] == 1
+
+
+@test_utils.test(arch=ti.cpu, debug=True)
+def test_failed_custom_primal_does_not_replay_its_adjoint():
+    loss = ti.field(ti.f32, shape=(), needs_grad=True)
+    completed = []
+
+    @ti.ad.grad_replaced
+    def call(*, step):
+        if step == 2:
+            raise ValueError("primal failed")
+
+    @ti.ad.grad_for(call)
+    def backward(*, step):
+        completed.append(step)
+
+    original_mode = call.autodiff_mode
+    with ti.ad.Tape(loss, validation=True) as tape:
+        call(step=1)
+        with pytest.raises(ValueError, match="primal failed"):
+            call(step=2)
+        call(step=3)
+        assert len(tape.calls) == 2
+    assert completed == [3, 1]
+    assert call.autodiff_mode == original_mode
+
+
+@pytest.mark.parametrize("storage", [ti.field, ti.ndarray])
+@test_utils.test(arch=ti.cpu)
+def test_no_grad_copy_writes_without_recording_a_native_adjoint(storage):
+    src, dst = [storage(ti.f32, shape=4, needs_grad=True) for _ in range(2)]
+    loss = ti.field(ti.f32, shape=(), needs_grad=True)
+    src.fill(3)
+
+    @ti.ad.no_grad
+    def copy():
+        dst.copy_from(src)
+
+    with ti.ad.Tape(loss) as tape:
+        copy()
+        assert len(tape.calls) == 1
+    np.testing.assert_array_equal(dst.to_numpy(), 3)
+    np.testing.assert_array_equal(src.grad.to_numpy(), 0)

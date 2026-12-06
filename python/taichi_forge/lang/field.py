@@ -256,7 +256,7 @@ def _try_copy_dense_packed(plan, other_plan):
 
 
 def _dense_native_copy_ad_required(src, dst):
-    if getattr(impl.get_runtime(), "target_tape", None) is None:
+    if impl.get_runtime().recording_tape is None:
         return False
     return (
         getattr(src, "grad", None) is not None
