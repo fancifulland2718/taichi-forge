@@ -20,6 +20,7 @@
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
 #include "taichi/struct/dense_snode_schema.h"
 #include "taichi/system/profiler.h"
+#include "taichi/util/environ_config.h"
 #ifdef TI_WITH_CUDA
 #include "taichi/runtime/cuda/kernel_launcher.h"
 #endif
@@ -403,12 +404,16 @@ struct StoragePrototype {
 
 struct UnifiedLibrary {
   SelectedDirectory directory;
+  const bool exact_products;
   std::map<std::string, DenseSNodeSchema> schemas;
   std::vector<std::string> layouts;
   std::map<std::string, std::vector<int>> entry_trees;
   std::map<std::pair<int, Dimensions>, std::weak_ptr<StoragePrototype>> prototypes;
 
-  UnifiedLibrary(std::shared_ptr<const VirtualDir> dir, Arch arch) : directory(std::move(dir), arch) {
+  UnifiedLibrary(std::shared_ptr<const VirtualDir> dir, Arch arch)
+      : directory(std::move(dir), arch),
+        exact_products(arch == Arch::cuda &&
+                       get_environ_config("TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS") == 1) {
     size_t size;
     if (directory.get_file_size("unified_storage.json", size)) {
       auto catalog = liong::json::parse_complete(read(directory, "unified_storage.json"));
@@ -433,6 +438,12 @@ struct UnifiedLibrary {
         }
       }
     }
+  }
+  LLVM::ExactProductMode product_mode(const CompileConfig &cfg) const {
+    if (!exact_products)
+      return LLVM::ExactProductMode::off;
+    return cfg.fast_math ? LLVM::ExactProductMode::terminal
+                         : LLVM::ExactProductMode::include_ordered_sums;
   }
   std::shared_ptr<StoragePrototype> prototype(Program &program, int slot, const Dimensions &dims) {
     auto key = std::make_pair(slot, dims);
@@ -691,7 +702,9 @@ class UnifiedModule final : public aot::Module {
     auto signature = directory_.signature(name);
     const auto &caps = runtime_.get().get_caps();
     auto kernel = LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
-        signature, {}, caps, [this](const std::string &hash) { return directory_.unit(hash); }, storage(name), directory_.absent_inputs(name), nullptr, directory_.identity(name), directory_.bindings(name));
+        signature, {}, caps, [this](const std::string &hash) { return directory_.unit(hash); },
+        storage(name), directory_.absent_inputs(name), nullptr, directory_.identity(name),
+        directory_.bindings(name), library_->product_mode(cfg));
     return program.compile_kernel_execution_handle(cfg, caps, *kernel);
   }
 
@@ -760,7 +773,8 @@ class UnifiedModule final : public aot::Module {
       bool needs_binding = false;
       auto generic = LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
           signature, {}, target_caps, [this](const std::string &digest) { return directory_.unit(digest); },
-          storage(name), directory_.absent_inputs(name), &needs_binding, directory_.identity(name), directory_.bindings(name));
+          storage(name), directory_.absent_inputs(name), &needs_binding, directory_.identity(name),
+          directory_.bindings(name), library_->product_mode(cfg));
       return program.unified_kernel_affine_arguments(cfg, target_caps, *generic);
     };
     if (launcher_) {
@@ -828,7 +842,8 @@ class UnifiedModule final : public aot::Module {
     auto read_source = [&] {
       return LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(digest),
           signature, facts, caps, [this](const std::string &hash) { return directory_.unit(hash); }, trees,
-          absent, unbound ? &needs_bound_device : nullptr, directory_.identity(name), directory_.bindings(name));
+          absent, unbound ? &needs_bound_device : nullptr, directory_.identity(name),
+          directory_.bindings(name), library_->product_mode(cfg));
     };
     // A bound call has already read and verified the generic root and its
     // reachable helpers in this module. The snapshot is immutable. Keep the

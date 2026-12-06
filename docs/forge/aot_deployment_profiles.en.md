@@ -177,3 +177,24 @@ For `unified-bc-library`, standalone prepare uses the `balanced` compilation
 tier by default. An explicit tier from `ti.init`, the kernel or the export
 overrides that default. The package records the resolved tier and simplification
 budget per entry, including an explicit iteration cap of one.
+
+### Experimental exact products on CUDA
+
+Set `TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS=1` before loading a
+`unified-bc-library` on CUDA to try this Prepare optimization. The default
+is off. Each loaded module and its storage instances retain the setting
+used at load time. To compare results, load the same artifact again with the
+variable unset or set to `0`.
+
+Prepare may compute an FP64 multiply in FP32 when both integer-derived
+operands fit a combined 24 significant bits. The input types can suffice on
+their own. A shape fixed by Prepare can also supply a tighter bound. The
+initial implementation covers products stored to fields or arrays, returned
+or compared directly. With `fast_math=False` it also recognizes a private
+FP64 sum of exact integer products initialized from a literal or scalar
+argument. Mixed expressions keep their original contraction choices. Two
+widened FP16 operands qualify when all uses of the product are floating-point
+comparisons, where the NaN payload is unobservable. The result is widened
+back to FP64 for its consumers, including FP64 accumulators. Check warm step
+time and the cost of Prepare at the intended workload size. This experiment
+applies to CUDA consumption of the shared artifact.

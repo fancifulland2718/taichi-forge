@@ -1,6 +1,7 @@
 #include "taichi/codegen/llvm/unified_kernel_reader.h"
 #include "taichi/transforms/cpu_workgroup.h"
 
+#include <cmath>
 #include <thread>
 
 #include "llvm/Analysis/PostDominators.h"
@@ -367,9 +368,11 @@ class KernelReader {
  public:
   KernelReader(Kernel &kernel, llvm::Function &function,
                const std::map<std::vector<int>, int> &constant_int_args,
-               const std::vector<std::vector<SNode *>> &storage, bool *needs_bound_device)
+               const std::vector<std::vector<SNode *>> &storage, bool *needs_bound_device,
+               ExactProductMode products)
       : kernel_(kernel), joins_(function), dominators_(function), loops_(dominators_),
-        constants_(constant_int_args), storage_(storage), needs_bound_device_(needs_bound_device) {
+        constants_(constant_int_args), storage_(storage), needs_bound_device_(needs_bound_device),
+        product_mode_(products) {
     unsigned order = 0;
     for (auto *bb : llvm::ReversePostOrderTraversal<llvm::Function *>(&function))
       block_order_[bb] = order++;
@@ -389,6 +392,8 @@ class KernelReader {
   const std::map<std::vector<int>, int> &constants_;
   const std::vector<std::vector<SNode *>> &storage_;
   bool *needs_bound_device_;
+  ExactProductMode product_mode_;
+  std::unordered_map<const llvm::AllocaInst *, bool> ordered_product_sums_;
   std::unordered_map<const llvm::Value *, Stmt *> values_;
   std::unordered_set<const BB *> visited_;
   std::unordered_map<BB *, unsigned> block_order_;
@@ -844,6 +849,111 @@ class KernelReader {
     TI_ERROR("Unsupported unified LLVM port {} in {}", fn->getName().str(), kernel_.get_name());
   }
 
+  // A binary32 product is exact if its integer inputs together need at most
+  // 24 significand bits. An unknown range must fail even if the other input
+  // is zero (it might be infinity). Never use mutable buffer contents here.
+  static unsigned integer_bits(double number) {
+    const double magnitude = std::abs(number);
+    if (!(magnitude <= 16777216.0) || std::floor(magnitude) != magnitude)
+      return 25;
+    int bits = 0;
+    std::frexp(magnitude, &bits);
+    return bits;
+  }
+
+  unsigned integer_product_bits(const llvm::Value *value) const {
+    if (const auto *c = llvm::dyn_cast<llvm::ConstantFP>(value))
+      return integer_bits(c->getValueAPF().convertToDouble());
+    const auto *cast = llvm::dyn_cast<llvm::CastInst>(value);
+    if (!cast || (cast->getOpcode() != llvm::Instruction::UIToFP &&
+                  cast->getOpcode() != llvm::Instruction::SIToFP))
+      return 25;
+    const auto *integer = cast->getOperand(0);
+    const auto width = integer->getType()->getIntegerBitWidth();
+    if (width == 32) {
+      const auto it = values_.find(integer);
+      if (it != values_.end() && it->second) {
+        auto *c = it->second->cast<ConstStmt>();
+        if (c && c->val.dt == PrimitiveType::i32) {
+          const int32_t i = c->val.val_int32();
+          return integer_bits(cast->getOpcode() == llvm::Instruction::SIToFP
+                                  ? double(i) : double(static_cast<uint32_t>(i)));
+        }
+      }
+    }
+    return width;
+  }
+
+  static bool widened_half(const llvm::Value *value) {
+    while (const auto *ext = llvm::dyn_cast<llvm::FPExtInst>(value))
+      value = ext->getOperand(0);
+    return value->getType()->isHalfTy();
+  }
+
+  static bool calls_port(const llvm::Value *v, llvm::StringRef prefix) {
+    const auto *call = llvm::dyn_cast<llvm::CallInst>(v);
+    return call && call->getCalledFunction() && call->getCalledFunction()->getName().starts_with(prefix);
+  }
+
+  static bool observable_product_use(const llvm::User *user) {
+    if (llvm::isa<llvm::FCmpInst>(user) || calls_port(user, "forge.result."))
+      return true;
+    const auto *store = llvm::dyn_cast<llvm::StoreInst>(user);
+    return store && (calls_port(store->getPointerOperand(), "forge.array.address.") ||
+                     calls_port(store->getPointerOperand(), "forge.field.address."));
+  }
+
+  bool exact_integer_product(const llvm::Value *v) const {
+    const auto *mul = llvm::dyn_cast<llvm::BinaryOperator>(v);
+    return mul && mul->getOpcode() == llvm::Instruction::FMul &&
+           integer_product_bits(mul->getOperand(0)) + integer_product_bits(mul->getOperand(1)) <= 24;
+  }
+
+  bool ordered_sum_update(const llvm::User *use) {
+    if (product_mode_ != ExactProductMode::include_ordered_sums ||
+        !calls_port(use, "forge.atomic.add.f64."))
+      return false;
+    const auto *slot = llvm::dyn_cast<llvm::AllocaInst>(
+        llvm::cast<llvm::CallInst>(use)->getArgOperand(0));
+    if (!slot || !slot->getAllocatedType()->isDoubleTy())
+      return false;
+    auto [it, inserted] = ordered_product_sums_.try_emplace(slot, false);
+    if (inserted) {
+      // A private += lowers to an FP64 add or FMA. Every product in this
+      // accumulator must be exact, including the first term. Otherwise a
+      // different term can acquire the FMA and change a cancellation to zero.
+      it->second = llvm::all_of(slot->users(), [&](const llvm::User *u) {
+        if (auto *store = llvm::dyn_cast<llvm::StoreInst>(u)) {
+          auto *seed = store->getValueOperand();
+          return llvm::isa<llvm::ConstantFP>(seed) || calls_port(seed, "forge.arg.double.");
+        }
+        if (llvm::isa<llvm::LoadInst>(u))
+          return llvm::all_of(u->users(), observable_product_use);
+        if (!calls_port(u, "forge.atomic.add.f64.") || !u->use_empty())
+          return false;
+        return exact_integer_product(llvm::cast<llvm::CallInst>(u)->getArgOperand(1));
+      });
+    }
+    return it->second;
+  }
+
+  bool exact_float_product(const llvm::Instruction &inst) {
+    if (!inst.getType()->isDoubleTy())
+      return false;
+    const auto *a = inst.getOperand(0);
+    const auto *b = inst.getOperand(1);
+    if (exact_integer_product(&inst))
+      return llvm::all_of(inst.users(), [&](const llvm::User *u) {
+        return observable_product_use(u) || ordered_sum_update(u);
+      });
+    // All finite half products fit in a normal float (or are zero).
+    // A comparison cannot observe a change to the payload of a NaN.
+    return widened_half(a) && widened_half(b) && !inst.use_empty() &&
+           llvm::all_of(inst.users(), [](const llvm::User *user) {
+             return llvm::isa<llvm::FCmpInst>(user);
+           });
+  }
+
   Stmt *instruction(Block &block, const llvm::Instruction &inst) {
     auto arg = [&](unsigned i) { return value(block, inst.getOperand(i)); };
     auto binary = [&](BinaryOpType op) { return block.push_back<BinaryOpStmt>(op, arg(0), arg(1)); };
@@ -1014,7 +1124,15 @@ class KernelReader {
       }
       case I::Add: case I::FAdd: return binary(BinaryOpType::add);
       case I::Sub: case I::FSub: return binary(BinaryOpType::sub);
-      case I::Mul: case I::FMul: return binary(BinaryOpType::mul);
+      case I::FMul:
+        if (product_mode_ != ExactProductMode::off && exact_float_product(inst)) {
+          auto *product = block.push_back<BinaryOpStmt>(
+              BinaryOpType::mul, cast(block, arg(0), PrimitiveType::f32),
+              cast(block, arg(1), PrimitiveType::f32));
+          return cast(block, product, PrimitiveType::f64);
+        }
+        [[fallthrough]];
+      case I::Mul: return binary(BinaryOpType::mul);
       case I::SDiv: case I::FDiv: return binary(BinaryOpType::div);
       case I::And: return binary(BinaryOpType::bit_and);
       case I::Or: return binary(BinaryOpType::bit_or);
@@ -1378,7 +1496,7 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
     const UnifiedUnitLoader &load_helper, const std::vector<std::vector<SNode *>> &storage,
     const std::vector<int> &absent_inputs, bool *needs_bound_device,
     const std::string &source_identity,
-    const std::map<std::string, std::string> &bindings) {
+    const std::map<std::string, std::string> &bindings, ExactProductMode products) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.read_kernel");
   llvm::LLVMContext context;
   auto module = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bitcode, name), context);
@@ -1388,7 +1506,10 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
   TI_ERROR_IF(!entry || entry->isDeclaration() || entry->arg_size() != 1 ||
               !entry->getReturnType()->isVoidTy() || llvm::verifyModule(**module),
               "Invalid unified LLVM kernel {}", name);
-  auto kernel = declare_unified_kernel(program, name, source_identity.empty() ? aot_artifact_sha256(bitcode) : source_identity,
+  std::string identity = source_identity.empty() ? aot_artifact_sha256(bitcode) : source_identity;
+  if (products != ExactProductMode::off)
+    identity += "|cuda-exact-products-v1";
+  auto kernel = declare_unified_kernel(program, name, identity,
                                        signature, constant_int_args, device_caps, storage);
   const auto arch = kernel->arch;
   substitute_bound_arguments(*entry, *kernel, constant_int_args);
@@ -1435,10 +1556,22 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
     entry->print(llvm::errs());
   {
     TI_COMPILE_PROFILER("cpp.unified.prepare.reconstruct_ir");
-    KernelReader reader(*kernel, *entry, constant_int_args, storage, needs_bound_device);
+    KernelReader reader(*kernel, *entry, constant_int_args, storage, needs_bound_device, products);
   }
   return kernel;
 }
+std::unique_ptr<Kernel> read_bound_unified_kernel(
+    Program &program, const std::string &name, const std::string &bitcode,
+    const std::string &signature, const std::map<std::vector<int>, int> &constant_int_args,
+    const DeviceCapabilityConfig &device_caps, const UnifiedUnitLoader &load_helper,
+    const std::vector<std::vector<SNode *>> &storage, const std::vector<int> &absent_inputs,
+    bool *needs_bound_device, const std::string &source_identity,
+    const std::map<std::string, std::string> &bindings) {
+  return read_bound_unified_kernel(program, name, bitcode, signature, constant_int_args, device_caps,
+                                   load_helper, storage, absent_inputs, needs_bound_device,
+                                   source_identity, bindings, ExactProductMode::off);
+}
+
 std::unique_ptr<Kernel> read_unified_kernel(
     Program &program, const std::string &name, const std::string &bitcode,
     const std::string &signature, const std::map<std::vector<int>, int> &constant_int_args,

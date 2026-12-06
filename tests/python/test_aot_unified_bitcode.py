@@ -254,6 +254,132 @@ def test_standalone_unified_compiler_uses_existing_cuda_runtime(tmp_path):
             assert array("i", data.read()).tolist() == [4, 5, 6, 7]
 
 
+@test_utils.test(arch=ti.cuda, offline_cache=False, fast_math=False, print_kernel_asm=True)
+def test_unified_cuda_exact_products_without_bound_constants(tmp_path, monkeypatch):
+    import re
+    from array import array
+    from contextlib import ExitStack, closing
+
+    @ti.kernel
+    def products(a: ti.types.ndarray(ti.i16, 1), b: ti.types.ndarray(ti.u8, 1),
+                 wide: ti.types.ndarray(ti.i32, 1), x: ti.types.ndarray(ti.f64, 1),
+                 result: ti.types.ndarray(ti.f64, 1)):
+        result[0] = ti.f64(a[0]) * ti.f64(b[0])
+        result[1] = ti.f64(wide[0]) * ti.f64(b[0])
+        # Narrowing this second, exact product could move the FMA to x[0]*x[1].
+        result[2] = ti.f64(a[1]) * ti.f64(b[1]) - x[0] * x[1]
+
+    monkeypatch.chdir(tmp_path)
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(products)
+    path = tmp_path / "products.tcm"
+    module.archive(str(path))
+
+    option = "TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS"
+    with ExitStack() as stack:
+        runtime = stack.enter_context(ti.aot.borrow_runtime())
+        monkeypatch.delenv(option, raising=False)
+        original = stack.enter_context(runtime.load_module(path))
+        monkeypatch.setenv(option, "1")
+        experimental = stack.enter_context(runtime.load_module(path))
+        monkeypatch.delenv(option)
+        a, b, wide, x, out = [stack.enter_context(closing(runtime.ndarray(t, (n,))))
+                              for t, n in (("i16", 2), ("u8", 2), ("i32", 1), ("f64", 2), ("f64", 3))]
+        wide.write(array("i", [16777217]).tobytes())
+        x.write(array("d", [1 + 2**-52, 1 - 2**-52]).tobytes())
+        cancellations = []
+        for library, narrowed in ((experimental, True), (original, False)):
+            before = {p: p.stat().st_mtime_ns for p in tmp_path.glob("*.ptx")}
+            with library.kernel("products").bind(a, b, wide, x, out).prepare() as ready:
+                for left, right in ((-32768, 255), (32767, 127)):
+                    a.write(array("h", [left, 1]).tobytes())
+                    b.write(bytes([right, 1]))
+                    with closing(ready.submit()) as ticket:
+                        ticket.wait()
+                    values = array("d", out.read())
+                    assert list(values[:2]) == [left * right, 16777217 * right]
+                    cancellations.append(values[2:].tobytes())
+            changed = [p for p in tmp_path.glob("*.ptx") if before.get(p) != p.stat().st_mtime_ns]
+            assert len(changed) == 1
+            asm = changed[0].read_text()
+            assert len(re.findall(r"\bmul(?:\.[a-z]+)*\.f32\b", asm)) == int(narrowed)
+        assert len(set(cancellations)) == 1
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, fast_math=False, print_kernel_asm=True)
+def test_unified_cuda_exact_products_use_prepared_shape(tmp_path, monkeypatch):
+    import re
+    from array import array
+    from contextlib import ExitStack, closing
+
+    @ti.kernel
+    def scale(samples: ti.types.ndarray(ti.u16, 1), result: ti.types.ndarray(ti.f64, 1)):
+        result[0] = ti.f64(samples[0]) * ti.f64(samples.shape[0])
+
+    monkeypatch.chdir(tmp_path)
+    source = ti.aot.Module(artifact_format="unified-bc-library")
+    source.add_kernel(scale)
+    path = tmp_path / "shape.tcm"
+    source.archive(str(path))
+    monkeypatch.setenv("TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS", "1")
+    with ExitStack() as stack:
+        rt = stack.enter_context(ti.aot.borrow_runtime())
+        library = stack.enter_context(rt.load_module(path))
+        out = stack.enter_context(closing(rt.ndarray("f64", (1,))))
+        for n, narrowed in ((251, True), (65521, False)):
+            data = stack.enter_context(closing(rt.ndarray("u16", (n,))))
+            data.write((array("H", [65535]) * n).tobytes())
+            before = {p: p.stat().st_mtime_ns for p in tmp_path.glob("*.ptx")}
+            with library.kernel("scale").bind(data, out).prepare(specialize=True) as ready:
+                with closing(ready.submit()) as ticket:
+                    ticket.wait()
+            assert array("d", out.read()).tolist() == [65535 * n]
+            changed = [p for p in tmp_path.glob("*.ptx") if before.get(p) != p.stat().st_mtime_ns]
+            assert len(changed) == 1
+            assert bool(re.search(r"\bmul(?:\.[a-z]+)*\.f32\b", changed[0].read_text())) == narrowed
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, fast_math=False, print_kernel_asm=True)
+def test_unified_cuda_exact_products_keep_wide_sum(tmp_path, monkeypatch):
+    from array import array
+    from contextlib import ExitStack, closing
+    import re
+    from taichi_forge_runtime.aot import Scalar
+
+    @ti.kernel
+    def dot(a: ti.types.ndarray(ti.i16, 2), b: ti.types.ndarray(ti.u8, 2),
+            result: ti.types.ndarray(ti.f64, 1), seed: ti.f64):
+        for i in result:
+            total = seed
+            for j in ti.static(range(4)):
+                total += ti.f64(a[j, i]) * ti.f64(b[j, i])
+            result[i] = total
+
+    monkeypatch.chdir(tmp_path)
+    source = ti.aot.Module(artifact_format="unified-bc-library")
+    source.add_kernel(dot)
+    path = tmp_path / "sum.tcm"
+    source.archive(str(path))
+    monkeypatch.setenv("TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS", "1")
+    with ExitStack() as stack:
+        runtime = stack.enter_context(ti.aot.borrow_runtime())
+        library = stack.enter_context(runtime.load_module(path))
+        a, b, out = [stack.enter_context(closing(runtime.ndarray(t, shape))) for t, shape in
+                     (("i16", (4, 1)), ("u8", (4, 1)), ("f64", (1,)))]
+        a.write(array("h", [32767, -32767, 1, -1]).tobytes())
+        b.write(bytes([255, 255, 1, 1]))
+        # The seed survives each FP64 add but would disappear in an FP32 sum.
+        seed = 2.0 ** -20
+        with library.kernel("dot").bind(a, b, out, Scalar("f64", seed)).prepare(specialize=True) as ready:
+            with closing(ready.submit()) as ticket:
+                ticket.wait()
+        assert array("d", out.read()).tolist() == [seed]
+        (ptx,) = tmp_path.glob("*.ptx")
+        asm = ptx.read_text()
+        assert len(re.findall(r"\bmul(?:\.[a-z]+)*\.f32\b", asm)) == 4
+        assert len(re.findall(r"\badd(?:\.[a-z]+)*\.f64\b", asm)) == 4
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_cpu_reuses_varying_dispatch_extents(tmp_path):
     from array import array
