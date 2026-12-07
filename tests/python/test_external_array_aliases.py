@@ -1,8 +1,39 @@
+import gc
+import weakref
+
 import numpy as np
 import pytest
 
 import taichi_forge as ti
 from tests import test_utils
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_compiling_kernel_releases_borrowed_array():
+    @ti.func
+    def increment(value):
+        return value + 1
+
+    @ti.kernel
+    def update(values: ti.types.ndarray(ti.i32, ndim=1)):
+        values[0] = increment(values[0])
+
+    # A reusable specialization must not keep the first caller's storage
+    # alive until Python next collects compiler reference cycles.
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        first = np.zeros(2, dtype=np.int32)
+        ref = weakref.ref(first)
+        update._primal.ensure_compiled(first)
+        del first
+        assert ref() is None
+        second = np.full(4, 7, dtype=np.int32)
+        update(second)
+        assert second[0] == 8
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize("order", ["C", "F"])

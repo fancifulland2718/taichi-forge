@@ -180,7 +180,9 @@ def _get_tree_and_ctx(
             func=self,
             arg_features=arg_features,
             global_vars=global_vars,
-            argument_data=args,
+            # Kernels and real functions declare runtime arguments from their
+            # features. Only inlined functions bind the actual call expressions.
+            argument_data=args if not (is_kernel or is_real_function) else None,
             src=definition.lines,
             start_lineno=definition.start_lineno,
             file=definition.filename,
