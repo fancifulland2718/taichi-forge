@@ -37,13 +37,19 @@ class TorchVulkanView(DenseNdarrayView):
         return "torch_vulkan"
 
     def _runtime_storage_argument(self, consumer, mode):
-        if consumer != "ordinary_kernel" or mode != "ordinary":
-            raise ValueError("Torch Vulkan views currently require scoped ordinary compute submissions")
+        if (consumer, mode) not in (("ordinary_kernel", "ordinary"), ("graph_replay", "replay")):
+            raise ValueError("Torch Vulkan views require scoped compute submissions on the Program queue")
         if not self._preparing:
             self._session._check_open()
-            if self._session._borrow_thread != threading.get_ident():
-                raise RuntimeError("Use the prepared view inside its session.vulkan_access() scope")
+            if consumer == "ordinary_kernel":
+                self._session._check_vulkan_borrow()
         return super()._runtime_storage_argument(consumer, mode)
+
+    @property
+    def _graph_submission_guard(self):
+        # Layout qualification is a Prepare fact; current queue ownership is
+        # a Perform fact, including when Graph reuses a flattened binding.
+        return self._session._check_vulkan_borrow
 
 
 def _find_session(tensor):
@@ -110,6 +116,7 @@ def capabilities():
         "grouped_access": grouped,
         "torch_access_session": grouped,
         "prepared_tensor_views": grouped,
+        "scoped_graph_replay": grouped,
         "graphics_buffers": bool(facts.get("graphics_buffers", False)),
         "copy_fallback": False,
     }
@@ -293,6 +300,11 @@ class _TorchAccessSession:
     def _check_open(self):
         if not self._open or any(b._native is None for b in self._buffers):
             raise RuntimeError("The shared access session is closed")
+
+    def _check_vulkan_borrow(self):
+        self._check_open()
+        if self._borrow_thread != threading.get_ident():
+            raise RuntimeError("Use the prepared view inside its session.vulkan_access() scope")
 
     def _view(self, tensor, element_shape):
         """Prepare positive index slices without packing or reinterpreting scalars."""

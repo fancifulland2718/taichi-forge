@@ -273,9 +273,16 @@ The group helper deduplicates sessions and preserves their GPU semaphore orderin
 It requires their selected CUDA stream and does not insert a host completion wait.
 Close and reset remain retirement boundaries. Closed sessions cannot submit views;
 escaped Torch storage aliases retain their existing lifetime guarantee. The view
-cache and provenance index use weak references. Independent Graph execution
-domains and Graph replay of these scoped views are currently rejected because
-their queue dependencies have not been admitted. Use explicit gradient arrays or
+cache and provenance index use weak references. Kernel Graphs on the Program
+compute queue accept these views. Prepare `graph.bind({"x": view})` outside the
+borrow, then call `graph.run(binding)` or `graph.submit(binding)` inside
+`session.vulkan_access()`. Every invocation checks current access rights, even
+when a flattened binding is cached. Explicit bindings retain their storage
+snapshots; a raw argument mapping does not leave shared views pinned in the
+Graph replay cache after submission. GPU completion still protects in-flight
+storage. This is reported by `scoped_graph_replay` in the provider capabilities.
+Independent Graph execution domains remain rejected: a session orders the
+Program queue, not another queue. Use explicit gradient arrays or
 an application autograd function; this adapter does not create an autograd graph.
 
 Zero-copy applies only while producers and consumers use this storage. A Torch

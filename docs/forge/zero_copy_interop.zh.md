@@ -254,13 +254,18 @@ Windows、Python 3.14.3、Torch 2.11.0+cu130，两个独立进程各预热 5 次
 使用独立张量元数据，用户重绑定不会改动 owner 私有导出。借用组按 session 去重，要求
 匹配其选定 CUDA 流，不主动等待 GPU 完成；关闭和 reset 仍是资源退休边界。
 来源索引和视图缓存使用弱引用，关闭后的 session 无法继续提交，逃逸的 Torch 存储别名
-保留原有存活保证。当前拒绝这些视图进入独立 Graph 执行域或 Graph replay，后者需要
-额外的队列依赖。梯度由显式数组或应用的 autograd function 处理，适配器不自动建立梯度图。
+保留原有存活保证。Program 主计算队列上的 kernel Graph 可接收这些视图：在借用域外
+准备 `graph.bind({"x": view})`，在 `session.vulkan_access()` 内执行 `graph.run(binding)`
+或 `graph.submit(binding)`。即使命中已展平的绑定，每次调用仍检查当前访问权。
+显式绑定保留其存储快照；普通参数字典提交后，Graph 回放缓存不额外持有临时共享视图，
+在途存储仍由 GPU 完成机制保护。provider 的 `scoped_graph_replay` 表示该能力。
+独立 Graph 执行域仍被拒绝，因为 session 只对 Program 队列建立依赖。梯度由显式数组
+或应用的 autograd function 处理，适配器不自动建立梯度图。
 
 零复制只涵盖继续使用该存储的生产者与消费者。Torch 运算产生新的普通张量后就有了新的
 存储边界；预分配共享输出，或使用算子支持的 `out=`，可以保持输出直通。已有张量迁移
 仍需复制，应计入准备成本。局部测试覆盖别名、流、工作线程、异常退出、重置、释放和
-Graph 拒绝边界，见 `test_torch_vulkan_buffer.py`。
+Graph 缓存访问检查、临时视图退休及独立执行域拒绝边界，见 `test_torch_vulkan_buffer.py`。
 
 动态容量管理者可在退休边界丢弃自己持有的绑定，再查询
 `session.has_live_views`，确认是否仍有外部预备视图引用这组存储。这个查询只观察

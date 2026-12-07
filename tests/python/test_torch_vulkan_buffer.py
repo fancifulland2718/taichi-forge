@@ -145,9 +145,7 @@ def test_prepared_torch_views_reject_unordered_graph_domains():
     with ti.interop.TorchVulkanBuffer(ti.i32, 9) as owner:
         with ti.interop.torch_access_session([owner]) as session:
             view, = session.prepare(*session.tensors)
-            with session.vulkan_access():
-                with pytest.raises(ValueError, match='scoped ordinary'):
-                    graph.bind(dict(x=view))
+            graph.bind(dict(x=view))  # Preparation does not borrow the compute queue.
             try:
                 domain = ti.graph.execution_domain()
             except RuntimeError as error:
@@ -159,6 +157,73 @@ def test_prepared_torch_views_reject_unordered_graph_domains():
                     graph.prepare(dict(x=view), execution_domain=domain)
             finally:
                 domain.close()
+    graph.close()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_prepared_torch_graph_rechecks_cached_access_without_host_waits():
+    torch = matching_torch()
+
+    @ti.kernel
+    def update(x: ti.types.ndarray(ti.i32, 1)):
+        for i in x:
+            x[i] += 1
+
+    builder = ti.graph.GraphBuilder()
+    arg = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, 'x', ti.i32, ndim=1)
+    builder.dispatch(update, arg)
+    builder.dispatch(update, arg)
+    graph = builder.compile()
+    stream = torch.cuda.Stream()
+    with ti.interop.TorchVulkanBuffer(ti.i32, 18) as owner:
+        with ti.interop.torch_access_session([owner], stream) as session:
+            tensor, = session.tensors
+            with torch.cuda.stream(stream):
+                tensor.zero_()
+                compact, strided = session.prepare(tensor, tensor[1::2])
+                bound = graph.bind(dict(x=compact))
+                assert bound.fast_path_qualified
+                program = ti.lang.impl.get_runtime().prog
+                before = program._runtime_statistics_snapshot()['synchronization']
+                for arguments in (dict(x=compact), bound, dict(x=strided), graph.bind(dict(x=strided))):
+                    for _ in range(2):
+                        with ti.interop.vulkan_access((compact,)):
+                            graph.run(arguments)
+                        # Both flattened-frame caches and immutable binding
+                        # snapshots must recheck access rights after each borrow.
+                        with pytest.raises(RuntimeError, match='vulkan_access'):
+                            graph.run(arguments)
+                        with pytest.raises(RuntimeError, match='vulkan_access'):
+                            graph.submit(arguments)
+                with ti.interop.vulkan_access((compact,)):
+                    ticket = graph.submit(bound)
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        future = executor.submit(graph.run, bound)
+                        with pytest.raises(RuntimeError, match='vulkan_access'):
+                            future.result()
+                after = program._runtime_statistics_snapshot()['synchronization']
+                assert after['program_syncs'] == before['program_syncs']
+                assert after['completion_waits'] == before['completion_waits']
+                expected = torch.full_like(tensor, 10)
+                expected[1::2] += 8
+                torch.testing.assert_close(tensor, expected)
+                ticket.wait()
+                temporary, = session.prepare(tensor[2:7])
+                weak = weakref.ref(temporary)
+                with ti.interop.vulkan_access((temporary,)):
+                    graph.run(dict(x=temporary))
+                del temporary
+                gc.collect()
+                assert weak() is None, 'a raw Graph invocation must not pin a shared alias'
+                # A new binding still refers to its prepared storage snapshot.
+                tensor.set_(torch.zeros_like(tensor))
+                with ti.interop.vulkan_access((compact,)):
+                    graph.run(bound)
+                assert torch.count_nonzero(tensor) == 0
+        with pytest.raises(RuntimeError, match='closed'):
+            graph.run(bound)
+        with pytest.raises(RuntimeError, match='closed'):
+            graph.submit(bound)
     graph.close()
 
 

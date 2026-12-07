@@ -5063,6 +5063,7 @@ class _GraphRunContext:
         self._compile_config = None
         self._last_arg_signature = None
         self._last_flattened = None
+        self._scoped_arg_names = ()
         self._trace_recorder = None
         self._native_actions = None
 
@@ -5104,6 +5105,18 @@ class _GraphRunContext:
         self._flattened_args = None
         self._trace_recorder = None
         self._native_actions = None
+        if self._scoped_arg_names:
+            # Raw calls borrow these aliases for this invocation only. Pinning
+            # them in the replay cache blocks safe shared-buffer recycling.
+            # Explicit BindingVersions still retain their prepared snapshots;
+            # native completion retains in-flight storage independently.
+            for name in self._scoped_arg_names:
+                self._last_flattened.pop(name, None)
+            self._last_arg_signature = tuple(
+                entry for entry in self._last_arg_signature
+                if entry[0] not in self._scoped_arg_names
+            )
+            self._scoped_arg_names = ()
 
     def begin_control_trace(self, node):
         recorder = self._trace_recorder
@@ -5156,6 +5169,7 @@ class _GraphRunContext:
 
         signature = []
         dynamic_items = []
+        scoped_names = []
         has_argpacks = False
         arch = self.compile_config().arch
         runtime_storage_backend = arch in (
@@ -5205,6 +5219,8 @@ class _GraphRunContext:
                 signature.append(entry)
             elif isinstance(v, (DenseNdarrayView, ScalarField, MatrixField)):
                 signature.append((k, "dense_storage", id(v)))
+                if getattr(v, "_graph_submission_guard", None) is not None:
+                    scoped_names.append(k)
             elif isinstance(v, Texture):
                 if v.tex is None:
                     raise TaichiRuntimeError(
@@ -5312,6 +5328,7 @@ class _GraphRunContext:
                     )
             self._last_arg_signature = signature
             self._last_flattened = flattened
+        self._scoped_arg_names = tuple(scoped_names)
         for k, v in dynamic_items:
             flattened[k] = v
         return flattened
@@ -10818,6 +10835,16 @@ class _GraphBindingVersion:
     volatile_reasons: tuple
     execution_frame: object = None
     native_actions: object = None
+    submission_guards: tuple = ()
+
+
+def _graph_submission_guards(arguments):
+    # Only volatile access rights are checked at replay. Stable storage/shape
+    # proofs remain in the BindingVersion. Shared aliases deduplicate by owner.
+    return tuple(dict.fromkeys(
+        guard for value in arguments.values()
+        if (guard := getattr(value, "_graph_submission_guard", None)) is not None
+    ))
 
 
 @dataclass(frozen=True)
@@ -12463,6 +12490,7 @@ class _GraphSpec:
             ),
             fast_path_qualified=not blockers,
             volatile_reasons=tuple(blockers),
+            submission_guards=_graph_submission_guards(validation_args),
             native_actions=(
                 self._prepare_native_actions(validation_args)
                 if not blockers or self.native_publish_frame_stable
@@ -12480,6 +12508,8 @@ class _GraphSpec:
         binding_version=None,
     ):
         if binding_version is not None and binding_version.fast_path_qualified:
+            for guard in binding_version.submission_guards:
+                guard()
             if temporaries or (
                 fixed_runtime_args and not binding_version.fixed_bindings_flattened
             ):
@@ -12512,6 +12542,8 @@ class _GraphSpec:
         if self.control_binding_plan.bindings:
             self._binding_statistics["control_replay_validations"] += 1
         self._validate_bound_runtime_args(prepared.arguments)
+        for guard in _graph_submission_guards(prepared.arguments):
+            guard()
         if binding_version is None:
             return prepared
         return _PreparedGraphInvocation(
