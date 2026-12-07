@@ -172,14 +172,25 @@ def from_external(
 ):
     """Adapt a qualified external tensor through the unified storage protocol.
 
-    DLPack is the current provider protocol. The separate name keeps room for
-    additional managed providers while ``from_dlpack()`` remains source
-    compatible.
+    Vulkan accepts Torch aliases of open ``torch_access_session`` allocations.
+    Preparing a view does not transfer ownership: consume it inside
+    ``vulkan_access(views)``. Ordinary CUDA allocations are rejected on Vulkan.
     """
 
+    if provider == "torch_vulkan" or (provider is None and impl.current_cfg().arch == _ti_core.Arch.vulkan):
+        from ._torch_vulkan import TorchVulkanView, _from_torch_vulkan
+
+        if copy is not False or access != "readwrite":
+            raise ValueError("Torch Vulkan views require copy=False and access='readwrite'")
+        if isinstance(source, TorchVulkanView):
+            source._session._check_open()
+            if element_shape:
+                raise ValueError("An existing TorchVulkanView cannot be reinterpreted")
+            return source
+        return _from_torch_vulkan(source, element_shape=element_shape)
     if provider not in (None, "dlpack"):
         raise ValueError(
-            "from_external() currently supports provider='dlpack'; "
+            "from_external() supports providers 'dlpack' and 'torch_vulkan'; "
             "use import_external_allocation() for raw external allocations"
         )
     if isinstance(source, ExternalDenseView):
@@ -203,6 +214,12 @@ def _adapt_external_array(source, *, element_shape=(), layout="aos"):
 
     if layout != "aos":
         return None
+    if impl.current_cfg().arch == _ti_core.Arch.vulkan:
+        from ._torch_vulkan import _from_torch_vulkan
+
+        # Known shared storage must never silently enter the historical CPU
+        # staging path when its view or ownership contract is invalid.
+        return _from_torch_vulkan(source, element_shape=element_shape, required=False)
     if not hasattr(source, "__dlpack__") or not hasattr(
         source, "__dlpack_device__"
     ):

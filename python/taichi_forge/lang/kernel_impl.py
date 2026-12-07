@@ -2160,6 +2160,19 @@ class Kernel:
             needs_grad_pointer = (
                 _allocate_all_external_grad and getattr(v, "requires_grad", False)
             ) or indices in _explicit_external_grad_args
+            if self.runtime.prog.config().arch == _ti_core.Arch.vulkan:
+                from taichi_forge.interop._torch_vulkan import _from_torch_vulkan
+
+                element_shape = tuple(needed.dtype.get_shape()) if isinstance(needed.dtype, MatrixType) else ()
+                shared_view = _from_torch_vulkan(v, element_shape=element_shape, required=False)
+                if shared_view is not None:
+                    if is_soa or needs_grad_pointer:
+                        raise TaichiRuntimeTypeError(
+                            "Shared Torch Vulkan arguments require AOS and explicit gradient arrays"
+                        )
+                    tmps.append(shared_view)
+                    launch_ctx.set_arg_runtime_storage(indices, shared_view.runtime_argument)
+                    return
             if not needs_grad_pointer and getattr(v, "grad", None) is None:
                 from taichi_forge.interop._dlpack import (  # pylint: disable=C0415
                     _adapt_external_array,

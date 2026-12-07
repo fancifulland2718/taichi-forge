@@ -234,6 +234,34 @@ Windows、Python 3.14.3、Torch 2.11.0+cu130，两个独立进程各预热 5 次
 
 能让上游直接写入共享数组并跨轮复用时，固定的导出、导入和关闭成本最容易摊薄。小数据只交换一次时，主机中转更快。已有 Torch tensor 的迁移、额外流同步以及实际算子执行时间会改变交叉点。上述数值只用于这套硬件与软件组合，接口由应用显式选择。[回读深度与交换次数基准](../../benchmarks/vulkan_interop_scope_bench.py)
 
+## Vulkan 上可预备的 Torch 共享视图
+
+`torch_access_session` 现在记录共享 Torch 存储的来源。通过
+`bindings = session.prepare(*session.tensors)` 一次准备绑定，随后在
+`with ti.interop.vulkan_access(bindings):` 内调用普通 Forge kernel。准备阶段复用
+原生存储描述符，不分配 GPU 数据、不复制张量、不交接所有权；执行阶段由 GPU
+信号量保持 CUDA/Vulkan 顺序。保留绑定供稳定尺寸与存储复用，容量或存储改变后重新准备。
+
+`ti.interop.from_external(tensor, element_shape=(3,))` 在 Vulkan 上严格选择
+`torch_vulkan` provider。普通 CUDA 分配会被拒绝，DLPack 和裸指针本身不提供
+可导出的内存及所有权协议。供框架分派使用的 `torch_vulkan_view(...)` 对无共享
+来源的存储返回 `None`，对已知共享存储的不合法视图报错；gswarp 据此让共享输入和输出
+直接绕过暂存复制。普通 Torch kernel 参数也能识别这些别名，但须在 session 的 Vulkan
+借用域内提交；稳定调用应复用预备绑定。
+
+支持保持元素布局的正步长切片、偏移和 detach 别名；拒绝 dtype 重解释、广播、轴排列
+和改变秩的 reshape。Torch 张量重新绑定不会改变已有预备视图的存储快照。session 导出
+使用独立张量元数据，用户重绑定不会改动 owner 私有导出。借用组按 session 去重，要求
+匹配其选定 CUDA 流，不主动等待 GPU 完成；关闭和 reset 仍是资源退休边界。
+来源索引和视图缓存使用弱引用，关闭后的 session 无法继续提交，逃逸的 Torch 存储别名
+保留原有存活保证。当前拒绝这些视图进入独立 Graph 执行域或 Graph replay，后者需要
+额外的队列依赖。梯度由显式数组或应用的 autograd function 处理，适配器不自动建立梯度图。
+
+零复制只涵盖继续使用该存储的生产者与消费者。Torch 运算产生新的普通张量后就有了新的
+存储边界；预分配共享输出，或使用算子支持的 `out=`，可以保持输出直通。已有张量迁移
+仍需复制，应计入准备成本。局部测试覆盖别名、流、工作线程、异常退出、重置、释放和
+Graph 拒绝边界，见 `test_torch_vulkan_buffer.py`。
+
 ## 支持边界
 
 当前合同不提供 raw Vulkan DLPack import、Vulkan-on-Vulkan raw allocation import、

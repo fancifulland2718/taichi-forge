@@ -288,6 +288,10 @@ class GraphExecution:
 
 def prepare_graph(graph, arguments, *, execution_domain, mutable_parameters=()):
     """Resolve immutable bindings once; submit reuses the native closure."""
+    from taichi_forge.interop._torch_vulkan import TorchVulkanView
+
+    # Access sessions order the Program compute queue, not an independent
+    # execution domain. Importing their descriptor alone would lose that edge.
     if not isinstance(execution_domain, ExecutionDomain):
         raise TypeError("execution_domain must be an ExecutionDomain")
     runtime = execution_domain._runtime
@@ -307,6 +311,8 @@ def prepare_graph(graph, arguments, *, execution_domain, mutable_parameters=()):
                 "JIT preparation requires a fixed single-frame recipe on the domain backend"
             )
         arguments, version = graph._snapshot_binding_source(arguments)
+        if any(isinstance(value, TorchVulkanView) for value in arguments.values()):
+            raise ValueError("Torch Vulkan views cannot be prepared on an independent execution domain")
         spec._validate_runtime_arg_names(arguments, "Graph.prepare")
         context = _JitContext(graph, arguments)
         lower_frozen_graph(context, graph)

@@ -1,6 +1,7 @@
 import gc
 import json
 import uuid
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
@@ -22,6 +23,165 @@ def matching_torch():
     if uuid.UUID(str(torch_uuid)).hex != vk_uuid:
         pytest.skip("Torch CUDA and Vulkan must select the same physical GPU")
     return torch
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_prepared_torch_views_are_copy_free_and_preserve_aliases():
+    torch = matching_torch()
+
+    @ti.kernel
+    def update(a: ti.types.ndarray(ti.math.vec3, 1), b: ti.types.ndarray(ti.math.vec3, 1)):
+        for i in a:
+            b[i] = a[i] * 2 + 1
+
+    stream = torch.cuda.Stream()
+    with ExitStack() as stack:
+        owners = tuple(stack.enter_context(ti.interop.TorchVulkanBuffer(ti.math.vec3, 65)) for _ in range(2))
+        with ti.interop.torch_access_session(owners, stream) as session:
+            x, y = session.tensors
+            with torch.cuda.stream(stream):
+                x.fill_(3)
+                y.fill_(-1)
+                # Offset and positive-stride aliases share the original storage.
+                a, b = x[1:64:2].detach(), y[1:64:2]
+                views = session.prepare(a, b)
+                assert views[0] is session.prepare(a)[0]
+                assert views[0].provider == 'torch_vulkan'
+                assert ti.interop.from_external(a, element_shape=(3,)) is views[0]
+                with pytest.raises(RuntimeError, match='vulkan_access'):
+                    update(*views)
+                before = ti.lang.impl.get_runtime().prog._runtime_statistics_snapshot()['synchronization']
+                for i in range(4):
+                    x.add_(1)
+                    with ti.interop.vulkan_access(views):
+                        update(*views)
+                after = ti.lang.impl.get_runtime().prog._runtime_statistics_snapshot()['synchronization']
+                assert after['program_syncs'] == before['program_syncs']
+                assert after['completion_waits'] == before['completion_waits']
+                torch.testing.assert_close(b, torch.full_like(b, 15))
+                torch.testing.assert_close(y[::2], torch.full_like(y[::2], -1))
+                # Legacy Torch arguments now recognize proven shared storage too.
+                with session.vulkan_access():
+                    update(x, y)
+                torch.testing.assert_close(y, x * 2 + 1)
+                with pytest.raises(BufferError, match='not backed'):
+                    ti.interop.from_external(torch.empty_like(x), element_shape=(3,))
+                with pytest.raises(BufferError):
+                    session.prepare(x[:1].expand(65, 3))
+                with pytest.raises(BufferError):
+                    session.prepare(x.view(torch.int32))
+                with pytest.raises(BufferError):
+                    session.prepare(x.T)
+                # A prepared binding is a storage snapshot, not a tensor lookup.
+                original = x.detach()
+                stable = session.prepare(original)[0]
+                original.set_(torch.zeros_like(x))
+                with ti.interop.vulkan_access((stable, views[1])):
+                    update(stable, session.prepare(y)[0])
+                torch.testing.assert_close(y, x * 2 + 1)
+                expected = x * 2 + 1
+                x.set_(torch.zeros_like(x))
+                with pytest.raises(BufferError, match='not backed'):
+                    ti.interop.from_external(x, element_shape=(3,))
+                with ti.interop.vulkan_access((stable,)):
+                    update(stable, session.prepare(y)[0])
+                torch.testing.assert_close(y, expected)
+            with torch.cuda.stream(torch.cuda.default_stream()):
+                with pytest.raises(ValueError, match='CUDA stream'):
+                    with ti.interop.vulkan_access(views):
+                        pass
+        with pytest.raises(RuntimeError, match='closed'):
+            with ti.interop.vulkan_access(views):
+                pass
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_prepared_torch_views_group_sessions_and_reset():
+    torch = matching_torch()
+
+    @ti.kernel
+    def add(a: ti.types.ndarray(ti.i32, 1), b: ti.types.ndarray(ti.i32, 1)):
+        for i in b:
+            b[i] += a[i]
+
+    with ExitStack() as stack:
+        owners = [stack.enter_context(ti.interop.TorchVulkanBuffer(ti.i32, 9)) for _ in range(2)]
+        sessions = [stack.enter_context(ti.interop.torch_access_session([owner])) for owner in owners]
+        x, y = [s.tensors[0] for s in sessions]
+        x.fill_(2)
+        y.fill_(1)
+        views = [s.prepare(s.tensors[0])[0] for s in sessions]
+        with pytest.raises(ValueError, match='consumer'):
+            with ti.interop.vulkan_access((*views, views[0])):
+                add(*views)
+                raise ValueError('consumer')
+        torch.testing.assert_close(y, torch.full_like(y, 3))
+        # Autograd's worker thread may borrow the same prepared storage.
+        def work():
+            with ti.interop.vulkan_access(views):
+                add(*views)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(work).result()
+        torch.testing.assert_close(y, torch.full_like(y, 5))
+        ti.reset()
+        with pytest.raises(RuntimeError, match='closed'):
+            with ti.interop.vulkan_access(views):
+                pass
+        torch.testing.assert_close(y, torch.full_like(y, 5))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_prepared_torch_views_reject_unordered_graph_domains():
+    matching_torch()
+
+    @ti.kernel
+    def update(x: ti.types.ndarray(ti.i32, 1)):
+        for i in x:
+            x[i] += 1
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(update, ti.graph.Arg(ti.graph.ArgKind.NDARRAY, 'x', ti.i32, ndim=1))
+    graph = builder.compile()
+    with ti.interop.TorchVulkanBuffer(ti.i32, 9) as owner:
+        with ti.interop.torch_access_session([owner]) as session:
+            view, = session.prepare(*session.tensors)
+            with session.vulkan_access():
+                with pytest.raises(ValueError, match='scoped ordinary'):
+                    graph.bind(dict(x=view))
+            try:
+                domain = ti.graph.execution_domain()
+            except RuntimeError as error:
+                if 'No independent Vulkan compute queue' in str(error) or 'timeline support' in str(error):
+                    pytest.skip(str(error))
+                raise
+            try:
+                with pytest.raises(ValueError, match='independent execution domain'):
+                    graph.prepare(dict(x=view), execution_domain=domain)
+            finally:
+                domain.close()
+    graph.close()
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_prepared_torch_views_do_not_pin_retired_sessions():
+    matching_torch()
+
+    @ti.kernel
+    def update(x: ti.types.ndarray(ti.i32, 1)):
+        for i in x:
+            x[i] = i
+
+    retired = []
+    for _ in range(8):
+        with ti.interop.TorchVulkanBuffer(ti.i32, 65536) as owner:
+            with ti.interop.torch_access_session([owner]) as session:
+                view, = session.prepare(*session.tensors)
+                with ti.interop.vulkan_access((view,)):
+                    update(view)
+                retired.extend((weakref.ref(owner), weakref.ref(session), weakref.ref(view)))
+        del owner, session, view
+    gc.collect()
+    assert all(reference() is None for reference in retired)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

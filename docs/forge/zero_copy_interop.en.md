@@ -234,6 +234,57 @@ The staged exchange reused pinned host and CUDA scratch buffers. The following t
 
 Producers that can write directly into reusable shared storage amortize export, import and close. Staging was faster for a single small exchange. Migrating existing tensors, synchronizing additional streams, and the cost of the actual operators can move the crossover. Applications opt in based on their workload and device. [Readback depth and reuse benchmark](../../benchmarks/vulkan_interop_scope_bench.py)
 
+## Prepared Torch aliases on Vulkan
+
+`torch_access_session` now records the provenance of its shared Torch storage.
+Prepare aliases once and retain the bindings while their storage and layout stay
+fixed. The preparation reuses Forge's native storage descriptors; it does not
+allocate GPU data, copy tensors, or transfer ownership.
+
+```python
+with ti.interop.torch_access_session((input_buffer, output_buffer), stream) as session:
+    x, y = session.tensors
+    bindings = session.prepare(x, y)
+    for _ in range(steps):
+        x.add_(1)                         # Torch writes the shared allocation
+        with ti.interop.vulkan_access(bindings):
+            compute(*bindings)           # Forge accesses the same allocation
+        consume_with_torch(y)
+```
+
+`ti.interop.from_external(x, element_shape=(3,))` strictly prepares a vector
+alias, selecting the `torch_vulkan` provider on Vulkan. Ordinary CUDA allocations
+are rejected: DLPack and a device pointer alone do not supply exportable memory
+or the required ownership protocol. `torch_vulkan_view(...)` is the dispatcher
+variant: it returns `None` for storage without session provenance, but raises for
+an invalid view of known shared storage. gswarp uses this distinction to bypass
+its staging path for both shared inputs and outputs.
+
+Ordinary Torch kernel arguments also recognize registered aliases, but they must
+be submitted within `session.vulkan_access()`. Use prepared bindings to move
+layout validation out of repeated execution. Positive index slices, offsets,
+detach aliases and unchanged element layouts are supported; dtype reinterpretation,
+broadcasts, axis permutations and rank-changing reshapes are rejected. Rebinding
+a Torch tensor does not redirect an existing prepared view. Prepare new views
+after storage/shape changes. Session exports have independent tensor metadata so
+rebinding them does not rebind the buffer owner's private export.
+
+The group helper deduplicates sessions and preserves their GPU semaphore ordering.
+It requires their selected CUDA stream and does not insert a host completion wait.
+Close and reset remain retirement boundaries. Closed sessions cannot submit views;
+escaped Torch storage aliases retain their existing lifetime guarantee. The view
+cache and provenance index use weak references. Independent Graph execution
+domains and Graph replay of these scoped views are currently rejected because
+their queue dependencies have not been admitted. Use explicit gradient arrays or
+an application autograd function; this adapter does not create an autograd graph.
+
+Zero-copy applies only while producers and consumers use this storage. A Torch
+operation that returns a fresh ordinary tensor creates a new storage boundary.
+Allocating shared outputs up front, or using supported Torch `out=` operations,
+keeps those outputs on the direct path. Migrating an existing tensor still costs
+a copy and must be measured as setup. Tests cover aliases, stream/thread ownership,
+exceptions, reset, retirement and Graph rejection in `test_torch_vulkan_buffer.py`.
+
 ## Support boundary
 
 The current contract does not provide raw Vulkan DLPack import, Vulkan-on-Vulkan

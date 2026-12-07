@@ -2,7 +2,9 @@
 
 from contextlib import ExitStack, contextmanager
 import math
+import sys
 import threading
+import weakref
 
 from taichi_forge._lib import core
 from taichi_forge.lang import impl
@@ -10,6 +12,89 @@ from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray
 from taichi_forge.lang.matrix import MatrixNdarray, MatrixType, VectorNdarray
 from taichi_forge.lang.util import cook_dtype, to_numpy_type
 from ._vulkan_cuda import _normalize_shape
+from taichi_forge.lang._storage_view import DenseNdarrayView, describe_storage, ndarray_view
+
+
+# Provenance belongs to an open access session, not to a raw CUDA pointer.
+# Weak entries neither extend a scope nor keep retired shared allocations alive.
+_sessions = weakref.WeakValueDictionary()
+_sessions_lock = threading.RLock()
+
+
+class TorchVulkanView(DenseNdarrayView):
+    """A prepared alias of session-owned storage; no import or copy on launch."""
+
+    __slots__ = ("_session", "_preparing")
+
+    def __init__(self, session, source, description):
+        self._session = session
+        self._preparing = True
+        super().__init__(source, description)
+        self._preparing = False
+
+    @property
+    def provider(self):
+        return "torch_vulkan"
+
+    def _runtime_storage_argument(self, consumer, mode):
+        if consumer != "ordinary_kernel" or mode != "ordinary":
+            raise ValueError("Torch Vulkan views currently require scoped ordinary compute submissions")
+        if not self._preparing:
+            self._session._check_open()
+            if self._session._borrow_thread != threading.get_ident():
+                raise RuntimeError("Use the prepared view inside its session.vulkan_access() scope")
+        return super()._runtime_storage_argument(consumer, mode)
+
+
+def _find_session(tensor):
+    torch = sys.modules.get("torch")
+    if torch is None or not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
+        return None
+    key = (tensor.device.index, tensor.untyped_storage().data_ptr())
+    with _sessions_lock:
+        return _sessions.get(key)
+
+
+def _from_torch_vulkan(tensor, *, element_shape=(), required=True):
+    session = _find_session(tensor)
+    if session is None:
+        if required:
+            raise BufferError("Tensor is not backed by an open Torch Vulkan access session; zero-copy import is unavailable")
+        return None
+    return session._view(tensor, tuple(element_shape))
+
+
+def torch_vulkan_view(tensor, *, element_shape=()):
+    """Prepare known shared storage, or return None for ordinary storage.
+
+    This optional adapter is for framework dispatchers. Known shared storage
+    with an invalid layout raises; it must not silently select a copy path.
+    Use from_external() when a strict zero-copy result is required.
+    """
+    return _from_torch_vulkan(tensor, element_shape=element_shape, required=False)
+
+
+@contextmanager
+def vulkan_access(views):
+    """Borrow prepared views, grouping aliases by their existing access session.
+
+    All sessions must use the current CUDA stream. This records GPU dependency
+    edges only; it does not copy data or wait for the GPU on the host.
+    """
+    import torch
+
+    views = tuple(views)
+    if not views or not all(isinstance(view, TorchVulkanView) for view in views):
+        raise ValueError("Expected nonempty prepared TorchVulkanView bindings")
+    sessions = tuple(dict.fromkeys(view._session for view in views))
+    for session in sessions:
+        session._check_open()
+        if session.stream != torch.cuda.current_stream(session.stream.device):
+            raise ValueError("Prepared views must be consumed on their session's CUDA stream")
+    with ExitStack() as stack:
+        for session in sorted(sessions, key=id):
+            stack.enter_context(session.vulkan_access())
+        yield views
 
 
 def capabilities():
@@ -24,6 +109,7 @@ def capabilities():
         "requires_at_open": ("exportable_handle_types", "matching_device_uuid", "same_cuda_context"),
         "grouped_access": grouped,
         "torch_access_session": grouped,
+        "prepared_tensor_views": grouped,
         "graphics_buffers": bool(facts.get("graphics_buffers", False)),
         "copy_fallback": False,
     }
@@ -199,6 +285,78 @@ class _TorchAccessSession:
         self._buffers = buffers
         self._borrow = threading.Lock()
         self._open = True
+        self._borrow_thread = None
+        self._views = weakref.WeakValueDictionary()
+        self._storage = {tensor.untyped_storage().data_ptr(): (buffer, tensor.detach())
+                         for buffer, tensor in zip(buffers, tensors)}
+
+    def _check_open(self):
+        if not self._open or any(b._native is None for b in self._buffers):
+            raise RuntimeError("The shared access session is closed")
+
+    def _view(self, tensor, element_shape):
+        """Prepare positive index slices without packing or reinterpreting scalars."""
+        self._check_open()
+        entry = self._storage.get(tensor.untyped_storage().data_ptr())
+        if entry is None or tensor.device != self.stream.device:
+            raise BufferError("Tensor does not belong to this shared session")
+        buffer, base = entry
+        if tensor.dtype != base.dtype or tensor.is_conj() or tensor.is_neg():
+            raise BufferError("Shared views must preserve the allocation's scalar dtype and values")
+        source = buffer._array
+        element = tuple(base.shape[len(source.shape):])
+        if element_shape != element:
+            raise BufferError("Shared views must preserve the allocation's element shape")
+        rank = len(source.shape)
+        if tensor.ndim != rank + len(element) or tuple(tensor.shape[rank:]) != element:
+            raise BufferError("Shared views must preserve index rank and element layout")
+        if tuple(tensor.stride()[rank:]) != tuple(base.stride()[rank:]) or not tensor.numel():
+            raise BufferError("Empty or noncompact element views are unsupported")
+        key = (tensor.untyped_storage().data_ptr(), tensor.storage_offset(),
+               tuple(tensor.shape), tuple(tensor.stride()), element)
+        cached = self._views.get(key)
+        if cached is not None:
+            return cached
+        offset = tensor.data_ptr() - base.data_ptr()
+        if offset < 0 or offset % tensor.element_size():
+            raise BufferError("Invalid shared storage offset")
+        offset //= tensor.element_size()
+        slices = []
+        for extent, length, stride, parent_stride in zip(source.shape, tensor.shape, tensor.stride(), base.stride()):
+            start, offset = divmod(offset, parent_stride)
+            step, remainder = divmod(stride, parent_stride)
+            if remainder or step <= 0 or start + (length - 1) * step >= extent:
+                raise BufferError("Shared views require positive nonoverlapping index slices")
+            slices.append(slice(start, start + length * step, step))
+        if offset:
+            raise BufferError("Shared views cannot start inside a tensor element")
+        description = describe_storage(source)
+        if tuple(tensor.shape) != tuple(base.shape) or tensor.data_ptr() != base.data_ptr() or tensor.stride() != base.stride():
+            description = ndarray_view(source, slices=tuple(slices)).description
+        view = TorchVulkanView(self, source, description)
+        self._views[key] = view
+        return view
+
+    def prepare(self, *tensors):
+        """Resolve aliases once; reuse the returned native views within Vulkan scopes.
+
+        The views retain the original storage binding even if a Torch tensor is
+        later rebound. Shape/capacity changes require a new preparation. No GPU
+        work, copy, allocation or ownership transfer is performed here.
+        """
+        import torch
+
+        self._check_open()
+        result = []
+        for tensor in tensors:
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError("Session preparation requires Torch tensors")
+            entry = self._storage.get(tensor.untyped_storage().data_ptr())
+            if entry is None:
+                raise BufferError("Tensor does not belong to this shared session")
+            buffer, base = entry
+            result.append(self._view(tensor, tuple(base.shape[len(buffer._array.shape):])))
+        return tuple(result)
 
     @contextmanager
     def vulkan_access(self):
@@ -215,9 +373,11 @@ class _TorchAccessSession:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("Torch Vulkan handoffs require an eager CUDA stream")
                 first._native.end()
+                self._borrow_thread = threading.get_ident()
                 try:
                     yield tuple(b._array for b in self._buffers)
                 finally:
+                    self._borrow_thread = None
                     if first._native is not None:
                         first._native.begin_group(self.stream.cuda_stream, [b._native for b in self._buffers[1:]])
         finally:
@@ -237,9 +397,19 @@ def torch_access_session(buffers, stream=None):
 
     buffers = tuple(buffers)
     with torch_access(buffers, stream) as tensors:
-        session = _TorchAccessSession(buffers, tensors, torch.cuda.current_stream(tensors[0].device))
+        # Independent TensorImpl metadata prevents set_/resize_ on the public
+        # tensor from rebinding the owner's private export or provenance record.
+        session = _TorchAccessSession(buffers, tuple(t.detach() for t in tensors),
+                                      torch.cuda.current_stream(tensors[0].device))
+        keys = tuple((tensor.device.index, tensor.untyped_storage().data_ptr()) for tensor in tensors)
+        with _sessions_lock:
+            for key in keys:
+                _sessions[key] = session
         try:
             yield session
         finally:
             with session._borrow:
                 session._open = False
+                with _sessions_lock:
+                    for key in keys:
+                        _sessions.pop(key, None)
