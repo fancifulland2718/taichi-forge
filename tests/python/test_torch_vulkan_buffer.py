@@ -204,3 +204,37 @@ def test_grouped_access_reorders_reuses_and_releases_members():
     with pytest.raises(RuntimeError, match="closed"):
         with ti.interop.torch_access([c]):
             pass
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_torch_session_borrows_from_backward_thread():
+    torch = matching_torch()
+
+    @ti.kernel
+    def copy_scaled(src: ti.types.ndarray(ti.i32, ndim=1), dst: ti.types.ndarray(ti.i32, ndim=1)):
+        for i in dst:
+            dst[i] = src[i] * 3
+
+    stream = torch.cuda.Stream()
+    with ExitStack() as stack:
+        buffers = tuple(stack.enter_context(ti.interop.TorchVulkanBuffer(ti.i32, 15)) for _ in range(2))
+        with ti.interop.torch_access_session(buffers, stream) as session:
+            a, b = session.tensors
+
+            def work():
+                with session.vulkan_access() as arrays:
+                    copy_scaled(*arrays)
+                    with pytest.raises(RuntimeError, match="borrower"):
+                        with session.vulkan_access():
+                            pass
+                    raise ValueError("consumer error")
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                for value in (7, 9):
+                    a.fill_(value)
+                    with pytest.raises(ValueError, match="consumer error"):
+                        pool.submit(work).result()
+                    torch.testing.assert_close(b, torch.full_like(b, value * 3))
+        with pytest.raises(RuntimeError, match="closed"):
+            with session.vulkan_access():
+                pass

@@ -16,12 +16,14 @@ def capabilities():
     facts = {}
     if impl.current_cfg().arch == core.Arch.vulkan and hasattr(core, "_torch_vulkan_device_caps"):
         facts = core._torch_vulkan_device_caps(impl.get_runtime().prog)
+    grouped = hasattr(getattr(core, "_TorchVulkanBuffer", None), "begin_group")
     return {
         "hardware": facts,
         "candidate": bool(facts and facts["vendor_id"] == 0x10DE
                           and facts["external_memory"] and facts["external_semaphore"]),
         "requires_at_open": ("exportable_handle_types", "matching_device_uuid", "same_cuda_context"),
-        "grouped_access": hasattr(getattr(core, "_TorchVulkanBuffer", None), "begin_group"),
+        "grouped_access": grouped,
+        "torch_access_session": grouped,
         "graphics_buffers": bool(facts.get("graphics_buffers", False)),
         "copy_fallback": False,
     }
@@ -188,3 +190,56 @@ def torch_access(buffers, stream=None):
                 first._native.end()
             for b in buffers:
                 b._active = False
+
+
+class _TorchAccessSession:
+    def __init__(self, buffers, tensors, stream):
+        self.tensors = tensors
+        self.stream = stream
+        self._buffers = buffers
+        self._borrow = threading.Lock()
+        self._open = True
+
+    @contextmanager
+    def vulkan_access(self):
+        """Temporarily give the compute queue the group, then return it to the CUDA stream."""
+        import torch
+
+        if not self._borrow.acquire(blocking=False):
+            raise RuntimeError("The shared group already has a Vulkan borrower")
+        try:
+            first = self._buffers[0]
+            if not self._open or first._native is None:
+                raise RuntimeError("The shared access session is closed")
+            with torch.cuda.stream(self.stream):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("Torch Vulkan handoffs require an eager CUDA stream")
+                first._native.end()
+                try:
+                    yield tuple(b._array for b in self._buffers)
+                finally:
+                    if first._native is not None:
+                        first._native.begin_group(self.stream.cuda_stream, [b._native for b in self._buffers[1:]])
+        finally:
+            self._borrow.release()
+
+
+@contextmanager
+def torch_access_session(buffers, stream=None):
+    """Give one eager CUDA stream the buffers, with scoped Vulkan submissions from any host thread.
+
+    Use session.tensors on the selected stream. Join other CUDA streams before
+    entering session.vulkan_access(). Submit Vulkan work only during that borrow.
+    The caller must order host submissions so CUDA does not use the buffers while
+    Vulkan owns them. Both ownership transitions are ordered on the GPU.
+    """
+    import torch
+
+    buffers = tuple(buffers)
+    with torch_access(buffers, stream) as tensors:
+        session = _TorchAccessSession(buffers, tensors, torch.cuda.current_stream(tensors[0].device))
+        try:
+            yield session
+        finally:
+            with session._borrow:
+                session._open = False
