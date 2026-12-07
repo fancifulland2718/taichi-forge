@@ -358,6 +358,18 @@ class _TorchAccessSession:
             result.append(self._view(tensor, tuple(base.shape[len(buffer._array.shape):])))
         return tuple(result)
 
+    @property
+    def has_live_views(self):
+        """Whether any prepared native binding still refers to this session.
+
+        This is a host-side lifetime query, not a GPU completion test. A
+        storage recycler must also retire Torch aliases and order device work
+        before overwriting an allocation. Query under the caller's existing
+        host submission serialization, after dropping its own prepared views.
+        """
+        self._check_open()
+        return bool(self._views)
+
     @contextmanager
     def vulkan_access(self):
         """Temporarily give the compute queue the group, then return it to the CUDA stream."""

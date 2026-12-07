@@ -163,6 +163,25 @@ def test_prepared_torch_views_reject_unordered_graph_domains():
 
 
 @test_utils.test(arch=ti.vulkan)
+def test_shared_session_reports_live_native_views():
+    torch = matching_torch()
+    with ti.interop.TorchVulkanBuffer(ti.math.vec3, 17) as owner:
+        with ti.interop.torch_access_session([owner]) as session:
+            alias = torch.from_dlpack(session.tensors[0][:9])
+            assert not session.has_live_views
+            view, = session.prepare(alias)
+            assert session.has_live_views
+            del alias
+            gc.collect()
+            assert session.has_live_views
+            del view
+            gc.collect()
+            assert not session.has_live_views
+        with pytest.raises(RuntimeError, match='closed'):
+            _ = session.has_live_views
+
+
+@test_utils.test(arch=ti.vulkan)
 def test_prepared_torch_views_do_not_pin_retired_sessions():
     matching_torch()
 

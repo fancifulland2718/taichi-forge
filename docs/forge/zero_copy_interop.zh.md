@@ -262,6 +262,12 @@ Windows、Python 3.14.3、Torch 2.11.0+cu130，两个独立进程各预热 5 次
 仍需复制，应计入准备成本。局部测试覆盖别名、流、工作线程、异常退出、重置、释放和
 Graph 拒绝边界，见 `test_torch_vulkan_buffer.py`。
 
+动态容量管理者可在退休边界丢弃自己持有的绑定，再查询
+`session.has_live_views`，确认是否仍有外部预备视图引用这组存储。这个查询只观察
+主机侧绑定寿命，不表示 GPU 已完成，也不跟踪 Torch 的存储别名。复用前还需确认
+Torch 别名全部退休，并通过原有流顺序或完成事件保护最后一次设备使用。调用者须
+在已有的主机提交串行域中查询和决定复用，不能把一次查询当作跨线程独占租约。
+
 ## 支持边界
 
 当前合同不提供 raw Vulkan DLPack import、Vulkan-on-Vulkan raw allocation import、
