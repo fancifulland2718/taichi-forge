@@ -972,7 +972,7 @@ class StructNdarray(Ndarray):
     field access and field-wise arithmetic primitives are enabled separately.
     """
 
-    def __init__(self, struct_type, arr_shape):
+    def __init__(self, struct_type, arr_shape, *, zero_fill=True):
         super().__init__()
         self.struct_type = struct_type
         self.dtype = struct_type.dtype
@@ -988,7 +988,7 @@ class StructNdarray(Ndarray):
             threading.Lock() if _STRUCT_GPU_SPAN_UPLOAD_MIN_BYTES <= byte_size
             < _STRUCT_MEMBER_NATIVE_HOST_COPY_MIN_PAYLOAD_BYTES else None
         )
-        zero_fill_on_create = byte_size % 4 == 0
+        zero_fill_on_create = zero_fill and byte_size % 4 == 0
         self.arr = impl.get_runtime().prog.create_ndarray(
             self.dtype,
             arr_shape,
@@ -1001,7 +1001,7 @@ class StructNdarray(Ndarray):
         self.element_type = self.dtype
         self._device_write_pending = zero_fill_on_create and impl.current_cfg().arch == _ti_core.Arch.cuda
         self._member_view_cache = {}
-        if not zero_fill_on_create:
+        if zero_fill and not zero_fill_on_create:
             self.fill(0)
 
     @property

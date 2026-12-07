@@ -1594,12 +1594,14 @@ def field(dtype, *args, **kwargs):
 
 
 @python_scope
-def ndarray(dtype, shape, needs_grad=False):
+def ndarray(dtype, shape, needs_grad=False, *, zero_fill=True):
     """Defines a Taichi ndarray with scalar elements.
 
     Args:
         dtype (Union[DataType, MatrixType]): Data type of each element. This can be either a scalar type like ti.f32 or a compound type like ti.types.vector(3, ti.i32).
         shape (Union[int, tuple[int]]): Shape of the ndarray.
+        zero_fill (bool): Initialize the primal array to zero. With False, write
+            every element before reading it. Gradient storage starts at zero.
 
     Example:
         The code below shows how a Taichi ndarray with scalar elements can be declared and defined::
@@ -1610,6 +1612,8 @@ def ndarray(dtype, shape, needs_grad=False):
             >>> matrix_ty = ti.types.matrix(3, 4, float)
             >>> z = ti.ndarray(matrix_ty, shape=(4, 5))  # ndarray of shape (4, 5), each element is a matrix of (3, 4) ti.float scalars.
     """
+    if not isinstance(zero_fill, bool):
+        raise TypeError("zero_fill must be a bool")
     # primal
     prog = get_runtime().prog
     if prog is None:
@@ -1621,17 +1625,17 @@ def ndarray(dtype, shape, needs_grad=False):
         raise TaichiRuntimeError(f"{shape} is not a valid shape for ndarray")
     if dtype in all_types:
         dt = cook_dtype(dtype)
-        x = ScalarNdarray(dt, shape)
+        x = ScalarNdarray(dt, shape) if zero_fill else ScalarNdarray._private_scratch_storage(dt, shape)
     elif isinstance(dtype, MatrixType):
         if dtype.ndim == 1:
-            x = VectorNdarray(dtype.n, dtype.dtype, shape)
+            x = VectorNdarray(dtype.n, dtype.dtype, shape, zero_fill=zero_fill)
         else:
-            x = MatrixNdarray(dtype.n, dtype.m, dtype.dtype, shape)
+            x = MatrixNdarray(dtype.n, dtype.m, dtype.dtype, shape, zero_fill=zero_fill)
         dt = dtype.dtype
     elif isinstance(dtype, StructType):
         if needs_grad:
             raise TaichiRuntimeError("Struct ndarray does not support `needs_grad=True` yet.")
-        x = StructNdarray(dtype, shape)
+        x = StructNdarray(dtype, shape, zero_fill=zero_fill)
         dt = dtype.dtype
     else:
         raise TaichiRuntimeError(f"{dtype} is not supported as ndarray element type")

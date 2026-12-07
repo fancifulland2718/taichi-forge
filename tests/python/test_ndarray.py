@@ -61,6 +61,28 @@ def test_scalar_ndarray_f16_host_access():
     assert x[0] == test_utils.approx(1.5)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
+def test_explicitly_overwritten_ndarray():
+    for dtype in (ti.f32, ti.types.vector(2, ti.f32), ti.types.matrix(2, 2, ti.f32)):
+        ordinary = ti.ndarray(dtype, 7)
+        shape = (7, *ordinary.element_shape)
+        np.testing.assert_array_equal(ordinary.to_numpy(), np.zeros(shape, np.float32))
+        scratch = ti.ndarray(dtype, 7, needs_grad=True, zero_fill=False)
+        source = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+        scratch.from_numpy(source)
+        np.testing.assert_array_equal(scratch.to_numpy(), source)
+        np.testing.assert_array_equal(scratch.grad.to_numpy(), np.zeros_like(source))
+
+    struct_type = ti.types.struct(value=ti.i32)
+    scratch = ti.ndarray(struct_type, 7, zero_fill=False)
+    source = np.zeros(7, dtype=scratch.numpy_dtype)
+    source["value"] = np.arange(7)
+    scratch.from_numpy(source)
+    np.testing.assert_array_equal(scratch.to_numpy(), source)
+    with pytest.raises(TypeError, match="zero_fill"):
+        ti.ndarray(ti.i32, 1, zero_fill=0)
+
+
 def _test_vector_ndarray(n, dtype, shape):
     x = ti.Vector.ndarray(n, dtype, shape)
 

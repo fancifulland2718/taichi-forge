@@ -1967,7 +1967,7 @@ class MatrixNdarray(Ndarray):
         >>> arr = ti.MatrixNdarray(2, 2, ti.f32, shape=(3, 3))
     """
 
-    def __init__(self, n, m, dtype, shape):
+    def __init__(self, n, m, dtype, shape, *, zero_fill=True):
         self.n = n
         self.m = m
         super().__init__()
@@ -1982,7 +1982,7 @@ class MatrixNdarray(Ndarray):
             cook_dtype(self.element_type),
             shape,
             Layout.AOS,
-            zero_fill=True,
+            zero_fill=zero_fill,
             dbg_info=ti_python_core.DebugInfo(get_traceback()),
         )
         self._register_runtime_object()
@@ -2085,7 +2085,7 @@ class VectorNdarray(Ndarray):
         >>> a = ti.VectorNdarray(3, ti.f32, (3, 3))
     """
 
-    def __init__(self, n, dtype, shape):
+    def __init__(self, n, dtype, shape, *, zero_fill=True):
         self.n = n
         super().__init__()
         # TODO(zhanlue): remove self.dtype and migrate its usages to element_type
@@ -2098,7 +2098,7 @@ class VectorNdarray(Ndarray):
             cook_dtype(self.element_type),
             shape,
             Layout.AOS,
-            zero_fill=True,
+            zero_fill=zero_fill,
             dbg_info=ti_python_core.DebugInfo(get_traceback()),
         )
         self._register_runtime_object()
