@@ -309,6 +309,51 @@ def test_prepared_sort_selected_bits(dtype, np_type, begin, end):
         np.testing.assert_array_equal(keys.to_numpy().view(word), bits[order])
 
 
+@pytest.mark.parametrize("dtype,np_type", [(ti.u32, np.uint32), (ti.u64, np.uint64)])
+@pytest.mark.parametrize("begin,end", [(7, 11), (7, 15)])
+@pytest.mark.parametrize("payload_words", [0, 1, 3])
+@test_utils.test(arch=ti.cuda)
+def test_prepared_sort_cuda_gather_scratch_reuse(dtype, np_type, begin, end, payload_words):
+    # Odd/even radix pass counts leave opposite sides of the ping-pong buffers
+    # dead. Preserve full source bits outside the selected range on both routes.
+    n = 4097
+    keys = ti.ndarray(dtype, n)
+    values = None
+    ordinal = np.arange(n, dtype=np.int32)
+    payload = None
+    if payload_words == 1:
+        values, payload = ti.ndarray(ti.i32, n), -ordinal
+    elif payload_words:
+        values = ti.Vector.ndarray(payload_words, ti.i32, n)
+        payload = np.column_stack((ordinal, -ordinal, ordinal ^ 0x5A5A5A5A))
+    rng = np.random.default_rng(5090)
+    mask = np_type(((1 << end) - 1) ^ ((1 << begin) - 1))
+    with ti.algorithms.prepare_sort(keys, values, begin_bit=begin, end_bit=end) as plan:
+        recording = plan.record(persistent=True)
+        # Allow alignment/histogram overhead, but not a separate key output or
+        # scalar payload output. Wider payloads still need their own output.
+        extra_payload_bytes = payload_words * 4 if payload_words > 1 else 0
+        budget = (2 * np.dtype(np_type).itemsize + 16 + extra_payload_bytes) * n
+        assert recording.workspace_bytes <= budget
+        builder = ti.graph.GraphBuilder()
+        builder.append_native(recording)
+        graph = builder.compile()
+        try:
+            for execute in (plan.run, lambda: graph.run({}), plan.run, lambda: graph.run({})):
+                source = rng.integers(0, np.iinfo(np_type).max, n, dtype=np_type)
+                source[::7] = np_type(0xDAED)  # Ties must preserve payload order.
+                order = np.argsort(source & mask, kind="stable")
+                keys.from_numpy(source)
+                if values is not None:
+                    values.from_numpy(payload)
+                execute()
+                np.testing.assert_array_equal(keys.to_numpy(), source[order])
+                if values is not None:
+                    np.testing.assert_array_equal(values.to_numpy(), payload[order])
+        finally:
+            graph.close()
+
+
 @test_utils.test(arch=ti.cpu)
 def test_prepared_sort_invalid_bit_ranges():
     keys = ti.ndarray(ti.u32, 4)

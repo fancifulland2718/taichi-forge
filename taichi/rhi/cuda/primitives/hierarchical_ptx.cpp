@@ -2335,7 +2335,6 @@ struct SortWorkspaceLayout {
   std::array<std::uint32_t, 8> histogram_counts;
   std::array<std::size_t, 8> histogram_offsets;
   std::size_t histogram_level_count;
-  std::size_t keys_output_offset;
   std::size_t values_output_offset;
   std::size_t cursor;
 };
@@ -2404,14 +2403,17 @@ SortWorkspaceLayout sort_workspace_layout(int num_items,
         (histogram_count + kScanTileItems - 1u) / kScanTileItems;
   }
   TI_ASSERT(histogram_level_count == expected_histogram_level_count);
-  const std::size_t keys_output_offset = reserve(checked_bytes(key_size));
+  // The final gather reuses the dead radix key buffer. A one-word payload
+  // also fits in the dead index buffer; only wider payloads need more space.
   const std::size_t values_output_offset =
-      has_values ? reserve(checked_bytes(value_size)) : cursor;
+      has_values && value_size > sizeof(std::uint32_t)
+          ? reserve(checked_bytes(value_size))
+          : cursor;
 
   return {sortable_a_offset,  sortable_b_offset,    indices_a_offset,
           indices_b_offset,   local_ranks_offset,   radix_block_count,
           histogram_counts,   histogram_offsets,    histogram_level_count,
-          keys_output_offset, values_output_offset, cursor};
+          values_output_offset, cursor};
 }
 }  // namespace
 
@@ -2471,7 +2473,7 @@ static std::size_t stable_radix_sort_impl(
   const auto [sortable_a_offset, sortable_b_offset, indices_a_offset,
               indices_b_offset, local_ranks_offset, radix_block_count,
               histogram_counts, histogram_offsets, histogram_level_count,
-              keys_output_offset, values_output_offset, cursor] =
+              values_output_offset, cursor] =
       sort_workspace_layout(num_items, key_size, value_size, has_values);
 
   std::optional<PrimitiveWorkspaceArena::Lease<DriverWorkspace>> workspace;
@@ -2491,10 +2493,6 @@ static std::size_t stable_radix_sort_impl(
   for (std::size_t level = 0; level < histogram_level_count; ++level) {
     histogram_levels[level] = base + histogram_offsets[level];
   }
-  void *keys_output = base + keys_output_offset;
-  void *values_output =
-      has_values ? static_cast<void *>(base + values_output_offset) : nullptr;
-
   auto &kernel = kernels(KernelFamily::sort);
   const std::size_t type_index = sort_key_type_index(key_type);
   const std::size_t width_index = key_size == sizeof(std::uint32_t) ? 0 : 1;
@@ -2574,6 +2572,17 @@ static std::size_t stable_radix_sort_impl(
         scatter_args, {}, grid, kBlockDim, 0, stream);
     std::swap(sortable_a, sortable_b);
     std::swap(indices_a, indices_b);
+  }
+
+  // Select the dead sides after the last swap: partial bit ranges may have
+  // either an odd or even pass count. Both gathers still consume indices_a
+  // and finish before either caller-owned input is overwritten.
+  void *keys_output = sortable_b;
+  void *values_output = nullptr;
+  if (has_values) {
+    values_output = value_words == 1
+                        ? indices_b
+                        : static_cast<void *>(base + values_output_offset);
   }
 
   auto launch_gather = [&](void *src, std::size_t src_offset,
