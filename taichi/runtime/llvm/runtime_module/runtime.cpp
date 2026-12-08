@@ -608,6 +608,7 @@ struct RandState {
   u32 w;
   i32 lock;
 };
+static_assert(sizeof(RandState) == taichi::lang::kLlvmRuntimeRandStateBytes);
 
 void initialize_rand_state(RandState *state, u32 i) {
   state->x = 123456789 * i * 1000000007;
@@ -1686,9 +1687,11 @@ void runtime_initialize(
       taichi_page_size);
 
   runtime->num_rand_states = num_rand_states;
-  runtime->rand_states = (RandState *)runtime->allocate_aligned(
-      runtime->runtime_objects_chunk,
-      sizeof(RandState) * runtime->num_rand_states, taichi_page_size);
+  runtime->rand_states = num_rand_states
+      ? (RandState *)runtime->allocate_aligned(
+            runtime->runtime_objects_chunk,
+            sizeof(RandState) * runtime->num_rand_states, taichi_page_size)
+      : nullptr;
   static_assert(taichi_result_buffer_ret_value_id == 0);
   *reinterpret_cast<taichi::lang::LlvmRuntimeInitialization *>(result_buffer) = {
       reinterpret_cast<uint64>(runtime),
@@ -1713,6 +1716,22 @@ void runtime_initialize_rand_states_cuda(LLVMRuntime *runtime,
 }
 
 #if ARCH_cuda
+// The allocation belongs to the executor. No thread reads the published
+// pointer here; preparation completes this launch before exposing consumers.
+void runtime_prepare_rand_states_cuda(LLVMRuntime *runtime,
+                                       Ptr storage,
+                                       int num_rand_states,
+                                       int starting_rand_state) {
+  int i = block_dim() * block_idx() + thread_idx();
+  auto *states = reinterpret_cast<RandState *>(storage);
+  if (i == 0) {
+    runtime->rand_states = states;
+    runtime->num_rand_states = num_rand_states;
+  }
+  if (i < num_rand_states)
+    initialize_rand_state(&states[i], starting_rand_state + i);
+}
+
 void runtime_fill_u64(uint64 *dst, uint64 count, uint64 bits) {
   const uint64 stride = block_dim() * grid_dim();
   for (uint64 i = block_idx() * block_dim() + thread_idx(); i < count;

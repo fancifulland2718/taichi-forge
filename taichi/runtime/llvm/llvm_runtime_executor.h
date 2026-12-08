@@ -62,6 +62,9 @@ class LlvmRuntimeExecutor {
    */
   void materialize_runtime(KernelProfilerBase *profiler,
                            uint64 **result_buffer_ptr);
+  // Cold executable registration only. CUDA random state is prepared once,
+  // before a launch/capture can consume it; ordinary replay does not call this.
+  void prepare_runtime_state(std::uint32_t state);
   // Explicit cold retirement lets an unpublished owner's caller preserve its
   // first initialization error if cleanup also fails. Destruction after a
   // successful finalize does not repeat backend retirement.
@@ -290,6 +293,11 @@ class LlvmRuntimeExecutor {
   std::shared_ptr<SparseTreeRegistration::Registry> sparse_identities_{
       std::make_shared<SparseTreeRegistration::Registry>(1)};
   DeviceAllocationUnique preallocated_runtime_objects_allocs_ = nullptr;
+  DeviceAllocationUnique preallocated_random_states_ = nullptr;
+  int random_state_grid_dim_{0};
+  int random_state_block_dim_{0};
+  int random_state_seed_{0};
+  bool random_states_prepared_{false};
   DeviceAllocationUnique preallocated_runtime_memory_allocs_ = nullptr;
   std::unordered_map<DeviceAllocationId, DeviceAllocation>
       allocated_runtime_memory_allocs_;

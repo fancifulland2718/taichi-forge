@@ -92,6 +92,20 @@ view 可以创建，不代表所有 native consumer 或 capture 路径都能消�
 和 root-ordered native call；应查看每段的实际路径。
 安装可选库不会自动启用新算法，参见[硬件 recording 与搜索支持](external_hardware_providers.zh.md#recording-与完整-recipe-搜索是不同能力)。
 
+### CUDA 随机状态的按需准备
+
+CUDA 使用已有的编译期 runtime-state inventory 决定是否需要随机数状态，
+适用于普通 JIT、CUDA Graph 注册以及 LLVM bitcode/PTX/cubin AOT 注册路径。
+Produce 记录直接和被调用函数中的随机依赖；Prepare 在首次需要时，由当前 runtime
+分配并初始化状态，完成初始化后才发布可供执行或捕获的句柄。Perform 复用已准备的状态，
+不逐步扫描依赖、分配或重复初始化。首次随机使用的准备成本应与常态执行分开记录。
+
+已证明不需要随机状态的 kernel 不触发这笔分配；缺少 inventory 的旧代码、外部调用和
+尚未确认的状态用途保留保守准备。随机算法、初始 seed 和线程状态索引保持原有语义，
+状态归各自 runtime 所有，随该 owner 正常退休。CPU/AMDGPU 保持既有初始化方式。
+此策略不扩大 Graph 的执行资格：例如独立执行域对共享随机状态的既有限制仍然适用，
+也不把通用 AOT 注册路径等同于所有 artifact/Graph 组合已经完成性能验证。
+
 ## 结构化控制
 
 通过 `builder.create_sequential()` 构建 condition/body，再使用 `while_loop()`、

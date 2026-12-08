@@ -2013,6 +2013,20 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel(
 
   bind_registration(registration);
   if (!registration.get_handle()) {
+    // Cold preparation can submit runtime initialization. Preserve the normal
+    // submission -> registration lock order; a racing preparer may win while
+    // this lock is released. Warm registrations keep their existing path.
+    lock.unlock();
+    auto submission = CUDAContext::get_instance().get_submission_lock_guard();
+    lock.lock();
+    bind_registration(registration);
+    if (registration.get_handle()) {
+      TI_ERROR_IF(
+          contexts_.at(registration.get_handle()->get_launch_id())->launch_abi !=
+              launch_abi,
+          "CUDA kernel registration cannot change its launch ABI");
+      return *registration.get_handle();
+    }
     auto handle = make_handle();
     auto index = handle.get_launch_id();
 
@@ -2024,6 +2038,7 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel(
     ctx->runtime_context_abi = LLVM::runtime_context_abi(*data.module);
     ctx->sparse_runtime_view_abi = LLVM::sparse_runtime_view_abi(*data.module);
     ctx->runtime_state = LLVM::runtime_state_use(*data.module);
+    executor->prepare_runtime_state(ctx->runtime_state);
     auto parameters = compiled.get_internal_data().args;
     auto *jit_module = executor->create_jit_module(std::move(data.module),
                                                    data.cuda_max_registers);
@@ -2065,6 +2080,7 @@ KernelLauncher::Handle KernelLauncher::register_cuda_artifact_kernel(
   TI_ERROR_IF(runtime_context_abi != 1 &&
                   runtime_context_abi != LLVM::kRuntimeContextABI,
               "Unsupported CUDA artifact RuntimeContext layout");
+  auto submission = CUDAContext::get_instance().get_submission_lock_guard();
   std::unique_lock<std::shared_mutex> lock(registration_mutex());
   auto handle = make_handle();
   auto ctx = std::make_shared<Context>();
@@ -2080,6 +2096,7 @@ KernelLauncher::Handle KernelLauncher::register_cuda_artifact_kernel(
   ctx->offloaded_tasks = metadata.compiled_data.tasks;
   configure_launch_bindings(metadata, *ctx);
   auto *executor = get_runtime_executor();
+  executor->prepare_runtime_state(ctx->runtime_state);
   auto *module = executor->create_cuda_artifact_module(artifact);
   try {
     static_cast<JITModuleCUDA *>(module)->bind_aot_tree_ids(tree_bindings);
@@ -2102,6 +2119,12 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel_graph_gated(
   if (registration.get_graph_masked_handle()) {
     return *registration.get_graph_masked_handle();
   }
+  lock.unlock();
+  auto submission = CUDAContext::get_instance().get_submission_lock_guard();
+  lock.lock();
+  bind_registration(registration);
+  if (registration.get_graph_masked_handle())
+    return *registration.get_graph_masked_handle();
 
   auto handle = make_handle();
   auto ctx = std::make_shared<Context>();
@@ -2112,6 +2135,7 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel_graph_gated(
   ctx->runtime_context_abi = LLVM::runtime_context_abi(*data.module);
   ctx->sparse_runtime_view_abi = LLVM::sparse_runtime_view_abi(*data.module);
   ctx->runtime_state = LLVM::runtime_state_use(*data.module);
+  executor->prepare_runtime_state(ctx->runtime_state);
   auto parameters = compiled.get_internal_data().args;
   auto *jit_module = executor->create_jit_module(std::move(data.module),
                                                  data.cuda_max_registers);

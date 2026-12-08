@@ -17,6 +17,14 @@ enum RuntimeStateUse : std::uint32_t {
   runtime_state_print = 1u << 6,
 };
 
+// Preparation consumes this inventory once when registering executable code.
+// Legacy code, external calls, and unqualified/future uses retain RNG storage.
+inline bool runtime_state_requires_random(std::uint32_t state) {
+  constexpr auto known_without_random = runtime_state_known |
+      runtime_state_error | runtime_state_sparse | runtime_state_print;
+  return !(state & runtime_state_known) || (state & ~known_without_random);
+}
+
 inline const char *independent_runtime_state_blocker(std::uint32_t state) {
   if (!(state & runtime_state_known))
     return "kernel has no compiled runtime-state inventory";

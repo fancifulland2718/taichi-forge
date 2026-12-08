@@ -113,6 +113,26 @@ Inspect per-segment execution information for the actual boundary.
 Optional libraries do not automatically enable new algorithms. See
 [hardware recording and search support](external_hardware_providers.en.md#recording-and-complete-recipe-search-are-separate-capabilities).
 
+### Demand preparation of CUDA random state
+
+CUDA uses the existing compiled runtime-state inventory to determine whether
+random state is required. This applies to ordinary JIT, CUDA Graph registration,
+and LLVM bitcode/PTX/cubin AOT registration. Produce records direct and callee
+random dependencies. Prepare allocates and initializes state in its runtime on
+first demand, completing initialization before publishing an executable or
+capturable handle. Perform reuses that state without per-step dependency scans,
+allocation, or reinitialization. Measure first-use preparation separately from
+steady execution.
+
+Kernels proven not to need random state do not trigger its allocation. Legacy
+code without an inventory, external calls, and unqualified state uses retain
+conservative preparation. The generator, initial seed, and thread-state indexing
+keep their existing semantics. Each runtime owns and retires its own state;
+CPU/AMDGPU retain their existing initialization. This policy does not expand
+Graph eligibility: existing restrictions on shared random state in independent
+execution domains still apply. A common AOT registration path is not a claim of
+performance qualification for every artifact/Graph combination.
+
 ## Structured control
 
 Build a condition and body from `builder.create_sequential()`, then call

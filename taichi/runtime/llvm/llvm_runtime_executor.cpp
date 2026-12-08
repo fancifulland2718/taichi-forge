@@ -7,6 +7,7 @@
 #include "taichi/runtime/llvm/snode_runtime_state.h"
 #include "taichi/runtime/llvm/sparse_tree_statistics.h"
 #include "taichi/runtime/llvm/runtime_initialization.h"
+#include "taichi/codegen/runtime_state.h"
 
 #include <algorithm>
 #include <limits>
@@ -1640,6 +1641,8 @@ void LlvmRuntimeExecutor::finalize() {
     const bool backend_calls_safe =
         llvm_device() == nullptr || llvm_device()->backend_calls_safe();
     preallocated_runtime_objects_allocs_.reset();
+    preallocated_random_states_.reset();
+    random_states_prepared_ = false;
     preallocated_runtime_memory_allocs_.reset();
     sparse_tree_pool_allocs_.clear();
     sparse_tree_pool_sizes_.clear();
@@ -1823,6 +1826,38 @@ void LlvmRuntimeExecutor::preallocate_runtime_memory(
       runtime_memory_prealloc_buffer);
 }
 
+void LlvmRuntimeExecutor::prepare_runtime_state(std::uint32_t state) {
+  if (config_.arch != Arch::cuda || !runtime_state_requires_random(state))
+    return;
+#if defined(TI_WITH_CUDA)
+  auto &context = CUDAContext::get_instance();
+  auto submission = context.get_submission_lock_guard();
+  if (random_states_prepared_)
+    return;
+  TI_ERROR_IF(!llvm_runtime_ || finalized_,
+              "CUDA random state requires a live materialized runtime");
+  auto context_guard = context.get_guard();
+  const auto count = std::int64_t(random_state_grid_dim_) * random_state_block_dim_;
+  TI_ERROR_IF(count <= 0 || count > std::numeric_limits<int>::max(),
+              "CUDA random-state thread capacity is out of range");
+  if (!preallocated_random_states_) {
+    preallocate_memory(std::size_t(count) * kLlvmRuntimeRandStateBytes,
+                       preallocated_random_states_);
+  }
+  // Retain the allocation on preparation failure. No executable is published
+  // until initialization completes; retry can reseed it, and finalize owns it.
+  auto *storage = llvm_device()->get_memory_addr(*preallocated_random_states_);
+  get_runtime_jit_module()->launch<void *, void *, int, int>(
+      "runtime_prepare_rand_states_cuda", random_state_grid_dim_,
+      random_state_block_dim_, 0, llvm_runtime_, storage,
+      static_cast<int>(count), random_state_seed_);
+  // This cold boundary also makes the state ready for a nondefault Graph
+  // stream. It is never paid by deterministic kernels or by repeated launches.
+  synchronize();
+  random_states_prepared_ = true;
+#endif
+}
+
 void LlvmRuntimeExecutor::materialize_runtime(KernelProfilerBase *profiler,
                                               uint64 **result_buffer_ptr) {
   // A compile-only executor may subsequently be used for execution.
@@ -1847,6 +1882,12 @@ void LlvmRuntimeExecutor::materialize_runtime(KernelProfilerBase *profiler,
 #endif
   } else {
     num_rand_states = config_.cpu_max_num_threads;
+  }
+  if (config_.arch == Arch::cuda) {
+    random_state_grid_dim_ = config_.saturating_grid_dim;
+    random_state_block_dim_ = config_.max_block_dim;
+    random_state_seed_ = starting_rand_state;
+    num_rand_states = 0;
   }
 
   // The result buffer allocated here is only used for the launches of
@@ -1880,10 +1921,17 @@ void LlvmRuntimeExecutor::materialize_runtime(KernelProfilerBase *profiler,
              1.0 * (runtime_objects_prealloc_size + result_buffer_size) /
                  (1UL << 20));
 
-    runtime_objects_prealloc_buffer = preallocate_memory(
+    // Raw device allocation need not be page aligned (notably after another
+    // framework has populated the CUDA allocator). The device bootstrap's
+    // capacity calculation assumes a page-aligned base. Keep the original
+    // allocation owner, but provide an aligned interior view with full capacity.
+    auto *raw_runtime_objects = preallocate_memory(
         iroundup(runtime_objects_prealloc_size + result_buffer_size,
-                 taichi_page_size),
+                 taichi_page_size) + taichi_page_size,
         preallocated_runtime_objects_allocs_);
+    runtime_objects_prealloc_buffer = reinterpret_cast<void *>(
+        iroundup(reinterpret_cast<std::uintptr_t>(raw_runtime_objects),
+                 std::uintptr_t(taichi_page_size)));
 
     *result_buffer_ptr =
         (uint64_t *)((uint8_t *)runtime_objects_prealloc_buffer +
@@ -1921,12 +1969,7 @@ void LlvmRuntimeExecutor::materialize_runtime(KernelProfilerBase *profiler,
     }
   }
 
-  if (config_.arch == Arch::cuda) {
-    TI_TRACE("Initializing {} random states using CUDA", num_rand_states);
-    runtime_jit->launch<void *, int>(
-        "runtime_initialize_rand_states_cuda", config_.saturating_grid_dim,
-        config_.max_block_dim, 0, llvm_runtime_, starting_rand_state);
-  } else {
+  if (config_.arch != Arch::cuda) {
     TI_TRACE("Initializing {} random states (serially)", num_rand_states);
     runtime_jit->call<void *, int>("runtime_initialize_rand_states_serial",
                                    llvm_runtime_, starting_rand_state);

@@ -3,14 +3,18 @@
 #ifdef TI_WITH_LLVM
 #include "taichi/jit/jit_module.h"
 #include "taichi/runtime/llvm/llvm_runtime_executor.h"
+#include "taichi/runtime/llvm/runtime_initialization.h"
 #include "taichi/runtime/llvm/snode_runtime_state.h"
 #include "taichi/runtime/llvm/sparse_runtime_view.h"
+#include "taichi/codegen/runtime_state.h"
+#include "taichi/math/arithmetic.h"
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <map>
 #include <set>
 #include <thread>
+#include <vector>
 #ifdef TI_WITH_CUDA
 #include "taichi/platform/cuda/detect_cuda.h"
 #include "taichi/rhi/cuda/cuda_context.h"
@@ -29,6 +33,66 @@
 #endif
 
 namespace taichi::lang {
+
+TEST(LlvmRuntimeInitialization, RandomStateRequirementsAreConservative) {
+  EXPECT_FALSE(runtime_state_requires_random(runtime_state_known));
+  EXPECT_FALSE(runtime_state_requires_random(
+      runtime_state_known | runtime_state_error | runtime_state_sparse |
+      runtime_state_print));
+  for (auto state : {0u, runtime_state_known | runtime_state_random,
+                     runtime_state_known | runtime_state_external,
+                     runtime_state_known | runtime_state_mesh,
+                     runtime_state_known | (1u << 31)})
+    EXPECT_TRUE(runtime_state_requires_random(state));
+}
+
+TEST(LlvmRuntimeInitialization, AlignedBootstrapFitsInsideRawAllocation) {
+  CompileConfig config;
+  config.arch = host_arch();
+  config.cpu_max_num_threads = 1;
+  LlvmRuntimeExecutor executor(config, nullptr);
+  uint64 *result = nullptr;
+  executor.materialize_runtime(nullptr, &result);
+  auto *module = executor.get_runtime_jit_module();
+  std::uint64_t requested = 0;
+  module->call<void *, int, int>("runtime_get_memory_requirements", &requested,
+                                 0, 1);
+  const std::size_t result_bytes = sizeof(uint64) * taichi_result_buffer_entries;
+  const auto allocated = iroundup(requested + result_bytes, taichi_page_size) +
+                         taichi_page_size;
+  std::vector<std::uint8_t> backing(allocated + 2 * taichi_page_size);
+  const auto aligned_start = iroundup(
+      reinterpret_cast<std::uintptr_t>(backing.data()),
+      std::uintptr_t(taichi_page_size));
+  using Getter = void *(*)(void *);
+  auto getter = reinterpret_cast<Getter>(
+      module->lookup_function("LLVMRuntime_get_temporaries"));
+  ASSERT_NE(getter, nullptr);
+  for (std::uintptr_t offset : {0u, 256u, 4095u}) {
+    SCOPED_TRACE(offset);
+    const auto raw = aligned_start + offset;
+    const auto logical = iroundup(raw, std::uintptr_t(taichi_page_size));
+    ASSERT_GE(logical, raw);
+    ASSERT_LE(logical + requested + result_bytes, raw + allocated);
+    ASSERT_LE(raw + allocated,
+              reinterpret_cast<std::uintptr_t>(backing.data()) + backing.size());
+    auto *fixture_result = reinterpret_cast<void *>(logical + requested);
+    // Exercise the real embedded bootstrap with no host allocations or RNG.
+    // The fixture owns the raw bytes and uses no product diagnostic hook.
+    module->call<void *, void *, std::size_t, void *, int, void *, void *, void *>(
+        "runtime_initialize", fixture_result, nullptr, requested,
+        reinterpret_cast<void *>(logical), 0, nullptr, nullptr, nullptr);
+    const auto initialized =
+        *reinterpret_cast<LlvmRuntimeInitialization *>(fixture_result);
+    EXPECT_EQ(initialized.runtime, logical);
+    const auto temporaries = reinterpret_cast<std::uintptr_t>(
+        getter(reinterpret_cast<void *>(initialized.runtime)));
+    EXPECT_EQ(temporaries % taichi_page_size, 0);
+    EXPECT_GE(temporaries, logical);
+    EXPECT_LE(temporaries + taichi_global_tmp_buffer_size, logical + requested);
+  }
+  executor.finalize();
+}
 
 TEST(LlvmRuntimeInitialization, OrdinaryWorkspaceMatchesRuntimeAndRetires) {
   CompileConfig config;
