@@ -2,7 +2,7 @@
 
 [English](python_array_migration.en.md) · [文档目录](index.zh.md)
 
-以下是 0.7.1 之后的开发源码修复，重新安装已发布的 0.7.1 wheel 不会获得这些变化。
+以下变化随 Taichi Forge 0.7.2 发布。
 参照是 Taichi 1.7.4 的公开 ndarray 编程模型。
 
 ## 本次变化

@@ -1,19 +1,17 @@
-# Fixes awaiting release
+# Fixes by release
 
 [中文](pending_fixes.zh.md) · [Release notes](release_notes.en.md) · [Documentation](index.en.md)
 
-This page tracks **fixes in source that are not yet included in a release**.
-The current public version is **0.7.0**. Reinstalling that version does not include
-the fixes below. The release column identifies the candidate that includes each fix.
+The entries below identify the affected releases and preserve the original validation records.
 
-## Fixed, awaiting release
+## Python and array fixes in 0.7.2
 
 FG-PYAPI-01 (affected: PyPI 0.7.1 and development source at `c1d7167a5e84`):
 resolve Python `float`/`int` ndarray annotations against the active runtime;
 validate external-array rank, tensor scalar dtype and specified element extents.
 Nineteen focused CPU regressions pass, including eight PyTorch cases with explicit gradients and Tape (nine of
 the original eleven fail at the fixed baseline).
-This source fix is awaiting the next release. See [migration](python_array_migration.en.md)
+See [migration](python_array_migration.en.md)
 and the [validation record](python_array_validation.md) for stricter input checks
 and the published-shim limitations of the wider test run.
 
@@ -34,7 +32,7 @@ SNodes, builders and tree-id reuse.
 
 FG-PYAPI-04: struct constructors reject unknown keywords, duplicate bindings and
 excess positional arguments, preserving zero defaults, nesting and implicit casts.
-Seven Python/DSL regressions pass. Both are source fixes awaiting release. See the
+Seven Python/DSL regressions pass. See the
 [issue inventory (Chinese)](python_api_issue_inventory.md) for migration impact,
 expanded evidence and the unresolved read-only input issue.
 
@@ -49,7 +47,7 @@ FG-PYAPI-06: type errors for scalar `float/int` annotations resolve the active d
 instead of raising an internal AttributeError. Invalid initialization dtypes raise
 an explicit ValueError, also under `python -O`. Four argument-diagnostic and two
 initialization regressions pass. Accepted types, valid scalar conversions and default
-compiler settings are unchanged. FG-PYAPI-05/06 are source fixes awaiting release.
+compiler settings are unchanged.
 
 FG-PYAPI-07: reinitialization prepares an independent configuration before replacing
 the runtime, so configuration failures no longer destroy existing data or compiled
@@ -63,6 +61,8 @@ shared views and dense-field updates execute correctly. Known write failures kee
 existing state, and writable arguments can then use the same kernel. Nine new
 regressions pass; call synchronization and fusion barriers remain. See H-06 for
 recursive-call, ti.ref and AD limits.
+
+## Fixes in 0.7.1
 
 | ID | Affected version | Symptom and fix | Fixed in release |
 | --- | --- | --- | --- |
@@ -130,7 +130,7 @@ F070-3 through F070-12 describe source changes, not the behavior of the publishe
 scope and diagnostic controls. These changes do not guarantee a universal speedup
 or bitwise equality across backends.
 
-## Interface enhancements awaiting release
+## Interface enhancements
 
 FG-MATH-01: add partial-pivot runtime elimination to local `ti.solve` and
 `Matrix.inverse()`, removing fixed dimension limits while retaining existing
@@ -167,4 +167,4 @@ GP-AOT-01/02 remain GeoPhys integration work and are not Forge defects.
 
 ## Released fixes
 
-No entries have been released since this page was introduced.
+[0.7.2 release notes](release_notes.en.md#072) · [0.7.1 release notes](release_notes.en.md#071)

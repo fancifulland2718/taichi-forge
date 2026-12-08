@@ -1,16 +1,15 @@
-# 待发布修复
+# 各版本修复记录
 
 [English](pending_fixes.en.md) · [发布说明](release_notes.zh.md) · [文档入口](index.zh.md)
 
-本页记录**源码已修复、发行包尚未包含**的问题。当前公开版本为 **0.7.0**；
-升级到同版本或重新安装不会获得下列修复。修复发布版本栏标明包含各项修复的候选版本。
+以下条目列出各项修复所属的版本，并保留当时的验证记录。
 
-## 已修复，待发布
+## 0.7.2 的 Python 与数组修复
 
 FG-PYAPI-01（已确认影响 PyPI 0.7.1 与 `c1d7167a5e84` 开发源码）：
 Python `float`／`int` ndarray 注解改为跟随当前 runtime 默认类型；
 外部数组检查维数、向量／矩阵标量 dtype 及已指定的元素维度。
-19 项 CPU 定向回归通过（含 8 项 PyTorch 用例与显式梯度／Tape；最初 11 项中，固定起点有 9 项失败）。本源码修复待下一版本发布。
+19 项 CPU 定向回归通过（含 8 项 PyTorch 用例与显式梯度／Tape；最初 11 项中，固定起点有 9 项失败）。
 输入检查收紧的迁移方法及扩大验证中的发行 shim 限制，见
 [迁移说明](python_array_migration.zh.md)和[验证记录](python_array_validation.md)。
 
@@ -27,7 +26,7 @@ FG-PYAPI-03：field 在 reset 后的旧对象访问增加 runtime generation 检
 
 FG-PYAPI-04：结构体构造拒绝未知关键字、重复绑定和多余位置参数，保留省略成员置零、
 嵌套类型及隐式转换。7 项 Python/DSL 回归通过。迁移影响、剩余只读数组问题和扩大验证，
-见[问题清单](python_api_issue_inventory.md)。以上两项均为待发布源码修复。
+见[问题清单](python_api_issue_inventory.md)。
 
 FG-PYAPI-05：CPU 普通 kernel 的 C／Fortran 连续 NumPy 参数保留真实共享存储，
 覆盖不同 shape、连续列切片及 flat／向量／矩阵参数。修正 CPU 别名分析，使 `full`
@@ -37,7 +36,6 @@ FG-PYAPI-05：CPU 普通 kernel 的 C／Fortran 连续 NumPy 参数保留真实�
 FG-PYAPI-06：`float/int` 标量注解的类型错误解析当前 dtype，避免内部 AttributeError；
 初始化默认 dtype 使用明确的 ValueError 校验，在 `python -O` 下同样生效。
 4 项参数诊断和 2 项初始化回归通过；允许类型、有效参数转换和默认编译配置不变。
-FG-PYAPI-05/06 均为待发布源码修复。
 
 FG-PYAPI-07：再次初始化在独立配置中完成准备后才替换 runtime，配置错误不再销毁
 现有数据和编译调用。9 项 CPU 回归覆盖七类错误后的继续执行、Tape/Graph 保留和
@@ -47,6 +45,8 @@ FG-PYAPI-08：CPU 非递归 real_func 的数组读写效果映射回每个调用
 来源证明；合法只读输入、矩阵 mmap、共享视图和 dense field 更新正常执行。
 已知写入失败保留原状态，换成可写实参后继续使用同一 kernel。9 项新增回归通过，
 调用同步／融合边界保留。递归、ti.ref 和 AD 等边界见问题清单 H-06。
+
+## 0.7.1 的修复
 
 | 编号 | 受影响版本 | 症状与修复 | 修复发布版本 |
 | --- | --- | --- | --- |
@@ -104,7 +104,7 @@ F070-2 的配置候选适用于 CUDA/Vulkan primal kernel；CPU 保留原有执�
 F070-3 至 F070-12 描述源码改动，不代表已发布 0.7.0 wheel 的行为。范围与诊断开关见
 [编译权衡](compilation_tradeoffs.zh.md)。这些改动均不保证所有工作负载加速或跨后端逐位一致。
 
-## 待发布的接口增强
+## 接口增强
 
 FG-MATH-01：局部 `ti.solve` 和 `Matrix.inverse()` 新增部分选主元运行期消元，
 取消原有尺寸上限，保留低阶原路径；`ti.solve` 的新增路径使用 f32/f64。
@@ -136,4 +136,4 @@ GP-AOT-01/02 继续归属 GeoPhys 接入工作，不列为 Forge 缺陷。
 
 ## 已发布修复
 
-本页尚无已发布条目。
+[0.7.2 发布说明](release_notes.zh.md#072) · [0.7.1 发布说明](release_notes.zh.md#071)

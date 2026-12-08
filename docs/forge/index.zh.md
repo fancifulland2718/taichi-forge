@@ -6,14 +6,12 @@
 
 ## 版本与安装
 
-使用 GitHub 附件时，请按平台和 Python 版本选择前端及 Runtime。0.7.1 的 Vulkan 布局修复位于 GitHub Runtime 构建号 1。[从 Release 安装与验证](install_release.zh.md)
+**Taichi Forge 0.7.2** 改进了 AOT 局部重建、JIT、数组传输、求解器、自动微分和 Vulkan 图形功能。[发布说明](release_notes.zh.md#072) · [修复记录](pending_fixes.zh.md)
 
-这些文档以 **Taichi Forge 0.7.1** 为基础，版本变化与升级说明见
-[发布说明](release_notes.zh.md)。尚未进入发行包的修复单列于[待发布修复](pending_fixes.zh.md)。
-下面的安装命令选择最新已发布包；固定版本的用法请查阅对应 release tag 的文档。
+可用以下命令从 PyPI 安装，也可以从 GitHub 选择与平台匹配的前端及 Runtime wheel。[从 Release 安装与验证](install_release.zh.md)
 
 ```bash
-python -m pip install -U taichi-forge
+python -m pip install --upgrade taichi-forge==0.7.2
 python -c "import taichi_forge as ti; print(ti.__version__); print(ti.__file__)"
 ```
 

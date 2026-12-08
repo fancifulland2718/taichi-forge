@@ -7,16 +7,12 @@ performance settings and upgrade guidance.
 
 ## Versions and installation
 
-To install the GitHub wheels, match your platform and Python version. GitHub Runtime build 1 includes the 0.7.1 Vulkan layout fix. [Install and verify a GitHub Release](install_release.en.md)
+**Taichi Forge 0.7.2** covers selective AOT rebuilds, JIT and array fixes, solvers, autodiff and Vulkan graphics. [Release notes](release_notes.en.md#072) · [Fix records](pending_fixes.en.md)
 
-These pages are based on **Taichi Forge 0.7.1**. See the
-[release notes](release_notes.en.md) for changes and upgrade guidance.
-Source fixes not yet included in a package are listed in [Fixes awaiting release](pending_fixes.en.md).
-The install command below selects the latest published package. For a specific
-version, use the documentation at its release tag.
+Install the version below from PyPI, or choose the frontend and Runtime wheels for your platform from GitHub. [Install and verify the release wheels](install_release.en.md)
 
 ```bash
-python -m pip install -U taichi-forge
+python -m pip install --upgrade taichi-forge==0.7.2
 python -c "import taichi_forge as ti; print(ti.__version__); print(ti.__file__)"
 ```
 

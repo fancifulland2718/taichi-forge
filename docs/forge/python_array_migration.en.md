@@ -2,8 +2,7 @@
 
 [中文](python_array_migration.zh.md) · [Documentation](index.en.md)
 
-These are development-source fixes after 0.7.1, not changes already available
-by reinstalling the 0.7.1 wheels. Taichi 1.7.4's public ndarray programming model
+These changes ship in Taichi Forge 0.7.2. Taichi 1.7.4's public ndarray programming model
 is the reference.
 
 ## What changes

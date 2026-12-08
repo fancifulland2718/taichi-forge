@@ -6,14 +6,16 @@ Taichi Forge 是面向仿真与渲染的社区维护版 [Taichi](https://github.
 通过嵌入 Python 的语言编写 kernel，使用 CPU、CUDA、Vulkan 或基础 ROCm/HIP 后端、可复用 Graph、
 native 算法及可选硬件 provider。
 
+## 0.7.2 更新
+
+AOT 导出可以局部重建改过的 kernel 或独立编译的 helper，并复用其余入口。本版还改进了 CPU 和 GPU 代码生成、数组传输与数值求解，修复了 gather 索引被覆盖时的梯度，并补充了 Vulkan 程序化 AABB 光线查询、异步回读及与 Torch 共享缓冲区的能力。[完整发布说明](docs/forge/release_notes.zh.md#072) · [安装包与校验和](https://github.com/fancifulland2718/taichi-forge/releases/tag/forge-v0.7.2)
+
 ## 安装
 
-使用含 Vulkan 字段布局修复的 0.7.1 时，请从 Release 安装前端和 Runtime 构建号 1。参见[从 GitHub Release 安装](docs/forge/install_release.zh.md)。
-
-从 PyPI 安装可使用以下命令。
+从 PyPI 安装时，pip 会同时安装配套 Runtime。手动安装 wheel 时，按操作系统和 Python 版本选择两个附件。[从 GitHub Release 安装](docs/forge/install_release.zh.md)
 
 ```bash
-python -m pip install -U taichi-forge
+python -m pip install --upgrade taichi-forge==0.7.2
 ```
 
 ```python
@@ -52,9 +54,8 @@ HIP runtime、AMD 驱动与 linker，参见 [ROCm 配置与支持边界](docs/fo
 Taichi 1.7.4 是公共编程模型的兼容参考；Forge 使用独立版本线。
 受支持的源码兼容 API 不代表私有实现、二进制 ABI、后端覆盖或性能完全相同。
 
-本文档适用于 **Taichi Forge 0.7.1**，版本变化与升级说明见
-[发布说明](docs/forge/release_notes.zh.md)。上面的安装命令选择最新已发布包，不会选择此开发中源码。
-使用已发布版本时，请查阅对应 release tag 的文档。
+本文档适用于 **Taichi Forge 0.7.2**，版本变化与升级说明见
+[发布说明](docs/forge/release_notes.zh.md)。其他发行版本的用法请查阅对应标签下的文档。
 
 能力发现、显式执行、Graph recording、完整 recipe 搜索是不同支持层级，
 需要逐项核对 dtype/layout、设备和生命周期要求。搜索使用维护版 CompileIQ fork；

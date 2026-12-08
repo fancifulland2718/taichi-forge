@@ -8,7 +8,7 @@
 
 | 版本 | 主要内容 |
 | --- | --- |
-| [0.7.2](#072)（待发布） | AOT 局部重建、CUDA 存储生命周期与 Torch/Vulkan 互操作改进 |
+| [0.7.2](#072) | AOT 局部重建、JIT 与数组修复、数值算法、自动微分及 Vulkan 图形 |
 | [0.7.1](#071) | 按定义导出的通用 AOT 库、消费端特化、增量构建及 JIT 修复 |
 | [0.7.0](#070) | 编译改进、AOT 覆盖与后端/自动微分修复 |
 | [0.6.3](#063) | 完整 Graph recipe、硬件渲染、可复用操作与基础 ROCm/HIP |
@@ -27,25 +27,41 @@
 
 <a id="072"></a>
 
-## 0.7.2（待发布）
+## 0.7.2
 
-本版前端和 Runtime 同版发行。`taichi-forge` 0.7.2 精确依赖 `taichi-forge-runtime==0.7.2`。
+0.7.1 让同一份统一 AOT 数值库可以部署到 x64、CUDA 和 Vulkan。0.7.2 重点降低了修改一个函数后重新导出这份库的成本。其他变化覆盖 JIT 生成的设备代码、数组传输、求解器、自动微分，以及 Vulkan 图形资源和 PyTorch 的互操作。
 
-AOT 增量导出时，若共享 helper 只改内部实现且调用合同相同，已有入口可以复用。CUDA 消费统一包时，可在加载模块前设置 `TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS=1`，让 Prepare 对可精确表示的乘积试用 FP32。该选项默认关闭。[按包导出](package_aot.zh.md) · [CUDA 精度实验](aot_deployment_profiles.zh.md#cuda-上的实验性精确乘积)
+### 修改一个定义后，需要重编译什么？
 
-本版也包含 gswarp 训练验证中落实的运行时与互操作修复：
+- 普通 `ti.aot.export_package` 可以用上次成功导出的结果作为下一次构建的基线。新增或修改独立 kernel 时可只编译该入口。对已独立保存、调用点类型已知的共享 helper，只改内部算式时，每个受影响的具体签名编译一次即可，调用它的入口可以复用。参数或返回类型、资源布局、静态分支发生变化时，导出器会重新检查受影响的调用方或配置族，必要时扩大重建范围。
+- 仅修改 Host 调度、示例或打包说明时，符合条件的配方可以保留已有设备代码。使用 `FrozenBuildCache.for_unified` 声明完整构建输入后，无修改请求还可以直接复用整份定义包。一次 Windows GeoPhys 整引擎测量中，相同源码、环境与缓存的重复请求耗时 **3.85 秒**，生成的 85.10 MB 数值载荷逐字节相同。设置 `TI_AOT_BUILD_LOG=1` 可区分整包命中、局部重建和重新解析全部声明。[增量导出与构建日志](package_aot.zh.md)
+- 统一包可以把相关 LLVM 变体放入同一压缩块，消费端首次用到时再解压。Prepare 遵循入口的编译预算，CPU 可跨不同调度范围复用适用的 kernel。CUDA 新增默认关闭的精确乘积实验。加载模块前设置 `TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS=1`，可对范围和用途都合适的 FP64 乘积使用 FP32，累加仍可保留 FP64。[部署格式与精度选项](aot_deployment_profiles.zh.md)
 
-- kernel 特化完成后释放动态参数引用，避免编译缓存额外持有调用方张量。
-- CUDA 在 Prepare 阶段按需准备随机状态；已确认不使用随机状态的 kernel 不触发该分配，未知依赖保留保守处理。原生基数排序复用已退役的临时键值块；普通 legacy default stream 提交可按流顺序释放扩容替换的工作区，不增加主机等待。持久 Graph、capture 和其他流保留相应的存储寿命约束。[准备与执行](graph_runtime_optimization.zh.md)
-- Torch/Vulkan 增加预备好的零拷贝别名、作用域内的 Program compute Graph 重放及共享视图检查，供调用方安全退役旧存储。不可变绑定帧可接受紧凑、ABI 相容的 Program ndarray view，并独立持有资源租约；每次执行仍需有效的 compute borrow。该路径不扩展到独立执行域或 graphics 队列，也不意味着任意 Torch 张量均无需复制。[零拷贝互操作](zero_copy_interop.zh.md) · [Graph 绑定合同](graph_recipe_integration.zh.md)
+### JIT、数组和数值算法
 
-前端与 Runtime 的私有 ABI **226**。Runtime 支持的最高持久执行计划为 **29**。基础编译缓存 schema 为 **106**，CPU 使用的修订为 **109**。GFX metadata 为 **24**。
+- CPU JIT 使用共享的分阶段转换执行受支持的工作组代码，并修正 `struct-for` 分块不均时的尾部迭代。CUDA 和 Vulkan 可在求导前并行化相互独立的 dense 网格计算。Vulkan 保留经 helper 传递的数组步长信息，独立的 grid-stride 循环遵循设备调度上限。
+- NumPy 的 Fortran 顺序数组可以直接接收结果。CPU 调用会保留受支持的连续视图之间的共享存储关系。Python `float`、`int` 的 ndarray 注解跟随当前 Runtime 默认类型，外部数组会检查指定的维数、元素类型及向量或矩阵形状。`ti.reset()` 后访问旧 ndarray、Field 或 SNode 会得到生命周期诊断。[数组迁移指南](python_array_migration.zh.md)
+- 原生基数排序可在准备时指定要比较的键位范围，并保留键相等元素的原始顺序。CUDA 复用临时键值缓冲区，Vulkan 简化相同数位的分区处理。分段扫描和归约正确处理带逻辑起点的 Field。无矩阵 Krylov 求解器可复用 Field 工作区，BiCGSTAB 可成对计算独立点积。符合布局条件的 CUDA Field 右端项在 cuDSS 求解时留在设备上。[原生算法](native_algorithms.zh.md) · [线性求解器](linear_operator.zh.md)
+- 反向求导现在保存前向 gather 实际使用的索引，即使随后覆盖索引，也能把梯度写回正确的位置。Tape 修正了嵌套录制时的归属，连续覆盖同一输出的 transform 也会正确消费梯度。自动提升的设备函数在求导调用方中可以内联，前向求导可以接收外部系数输入。
+
+### Vulkan 图形、异步执行和外部张量
+
+- Vulkan ndarray 可以成批异步回读，在消费结果时等待完成。支持相应能力的设备可以构建和更新程序化 AABB 加速结构，在 ray query 中计算实际交点。AOT 消费端也可以重建这类场景。纹理增加按设备能力选择的 MIN/MAX 采样归约，并修正了 mip 链的奇数边缘和一维尾部。[Vulkan 光线查询](native_ray_programs.zh.md) · [硬件接口](external_hardware_providers.zh.md)
+- CUDA 在特化后释放动态参数引用，按流完成情况退休临时 DLPack 借用，并在 Prepare 按需分配随机状态。Torch 与 Vulkan 可以在相容设备上共享缓冲区，准备可复用的零拷贝别名。Program compute Graph 可以在有效的借用作用域内重放。gswarp 的训练验证覆盖了其中的高频张量换绑和显存持有场景。[零拷贝与流顺序](zero_copy_interop.zh.md) · [Graph 绑定](graph_recipe_integration.zh.md)
+
+### 安装与升级
+
+常规 64 位 CPython 3.10–3.14 用户可在 Windows x64 和 Linux x86_64（glibc ≥ 2.35）运行 `python -m pip install --upgrade taichi-forge==0.7.2`。前端精确依赖 `taichi-forge-runtime==0.7.2`。使用 GitHub 附件时，选择相同系统的两个 0.7.2 wheel，前端还需匹配 Python 版本。采用新版分块压缩的统一库需要能读取 unified LLVM index v3 的 Runtime。CUDA 发行构建采用 Toolkit 12.8.1，保留 0.7.1 GitHub build 2 已提供的 OptiX 9.0 / 9.1 驱动适配。
+
+发行 CI 核对安装后前端与 Runtime 的源码标识，并在 Linux 候选 wheel 上运行 CPU 回归。CUDA、Vulkan 的实际执行仍需配备相应设备的运行器。[CI 检查及覆盖范围](continuous_integration.zh.md)
+
+前端与 Runtime 的私有 ABI **226**。Runtime 支持的最高持久执行计划为 **29**。基础编译缓存 schema 为 **106**，CPU 使用的修订为 **109**。GFX metadata 为 **24**。[两个发行标签的完整变更](https://github.com/fancifulland2718/taichi-forge/compare/forge-v0.7.1...forge-v0.7.2)
 
 <a id="071"></a>
 
 ## 0.7.1
 
-**GitHub wheel 构建 2。** R580 用户请同时安装构建 2 的前端和 Runtime。Forge 优先使用 OptiX 9.1（ABI 118），并可在相容驱动上使用 OptiX 9.0（ABI 105）。本次构建包含 Runtime 构建 1 的 Vulkan 字段布局修复。[安装指南](install_release.zh.md)
+**GitHub wheel 构建 2。** R580 用户请同时安装构建 2 的前端和 Runtime。Forge 优先使用 OptiX 9.1（ABI 118），并可在相容驱动上使用 OptiX 9.0（ABI 105）。本次构建包含 Runtime 构建 1 的 Vulkan 字段布局修复。[安装指南](https://github.com/fancifulland2718/taichi-forge/blob/b9dafb2acd9a7cf44b541b9c92283da16938f7ee/docs/forge/install_release.zh.md)
 
 ### 从 Python 定义交付可独立运行的数值库
 

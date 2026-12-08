@@ -11,27 +11,16 @@ execution, reusable Graphs, native algorithms and optional hardware providers.
 [![Python](https://img.shields.io/pypi/pyversions/taichi-forge.svg)](https://pypi.org/project/taichi-forge/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-## 0.7.1 release information / 0.7.1 发行信息
+## What's new in 0.7.2
 
-The 0.7 series includes compilation improvements, broader AOT deployment and shared
-JIT/AOT contracts. See the [English release notes](https://github.com/fancifulland2718/taichi-forge/blob/master/docs/forge/release_notes.en.md)
-for supported configurations and upgrade requirements. [GitHub Releases](https://github.com/fancifulland2718/taichi-forge/releases)
-provide bilingual notes, wheels, source archives, public documentation and checksums.
-Publication status is determined by the available release and PyPI files.
-
-0.7 系列包括编译改进、AOT 部署扩展及 JIT/AOT 共同合同整理。支持范围与升级要求见
-[中文发布说明](https://github.com/fancifulland2718/taichi-forge/blob/master/docs/forge/release_notes.zh.md)。
-GitHub Release 同时提供中英文说明、wheel、源码归档、公开文档和校验和；
-是否已发布，以实际 Release 与 PyPI 文件为准。
+AOT exports can rebuild a changed kernel or a separately compiled helper while reusing unaffected entries. This release also improves CPU and GPU code generation, array transfers and numerical solvers. It fixes gradients for overwritten gather indices and adds Vulkan procedural AABB ray queries, asynchronous readbacks and scoped Torch buffer sharing. [Release notes](docs/forge/release_notes.en.md#072) · [Wheels and checksums](https://github.com/fancifulland2718/taichi-forge/releases/tag/forge-v0.7.2)
 
 ## Install
 
-For 0.7.1 with the Vulkan layout fix, install the frontend and Runtime build 1 from the [GitHub Release installation guide](docs/forge/install_release.en.md).
-
-For the version on PyPI, run the following command.
+The PyPI package installs the matching native Runtime. To install the release wheels directly, follow the [GitHub Release installation guide](docs/forge/install_release.en.md).
 
 ```bash
-python -m pip install -U taichi-forge
+python -m pip install --upgrade taichi-forge==0.7.2
 ```
 
 ```python
@@ -75,11 +64,9 @@ Taichi 1.7.4 is the public programming-model reference; Forge has an independent
 release track. Supported source-compatible APIs do not imply identical private
 implementation, binary ABI, backend coverage or performance.
 
-This documentation covers **Taichi Forge 0.7.1**. See the
+This documentation covers **Taichi Forge 0.7.2**. See the
 [release notes](docs/forge/release_notes.en.md) for changes and upgrade guidance.
-The install command above selects the latest published package; it does not
-select this development checkout. For a released version, use the documentation
-at its release tag.
+For another released version, use the documentation at its release tag.
 
 Capability discovery, explicit execution, Graph recording and complete-recipe
 search are distinct support levels. Check dtype/layout, device and lifetime

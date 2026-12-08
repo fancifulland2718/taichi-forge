@@ -9,7 +9,7 @@ Use the documentation at your release tag for version-specific API details.
 
 | Version | Main additions |
 | --- | --- |
-| [0.7.2](#072) (unreleased) | Incremental AOT rebuilds, CUDA storage lifetimes and Torch/Vulkan interop |
+| [0.7.2](#072) | Selective AOT rebuilds, JIT and array fixes, numerical algorithms, autodiff and Vulkan graphics |
 | [0.7.1](#071) | Portable definition-based AOT libraries, consumer specialization, incremental builds and JIT fixes |
 | [0.7.0](#070) | Compilation improvements, AOT coverage and backend/autodiff fixes |
 | [0.6.3](#063) | Complete Graph recipes, hardware rendering, reusable operations and basic ROCm/HIP |
@@ -28,25 +28,41 @@ Use the documentation at your release tag for version-specific API details.
 
 <a id="072"></a>
 
-## 0.7.2 (unreleased)
+## 0.7.2
 
-The `taichi-forge` 0.7.2 frontend requires `taichi-forge-runtime==0.7.2`. Both packages are versioned together for this release.
+0.7.1 made it possible to ship one unified AOT numerical library for x64, CUDA and Vulkan. 0.7.2 reduces the work required to export that library again after a source edit. It also updates JIT code generation, array transfers, numerical solvers, automatic differentiation, Vulkan graphics and PyTorch interop.
 
-Incremental AOT exports can reuse entry points when a shared helper changes internally and its call contract stays the same. Unified AOT consumers on CUDA can opt in to exact FP32 products during Prepare by setting `TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS=1` before loading the module. The option defaults to off. [Package export](package_aot.en.md) · [CUDA precision experiment](aot_deployment_profiles.en.md#experimental-exact-products-on-cuda)
+### What has to recompile after an edit?
 
-This release also includes runtime and interop fixes exercised during gswarp training validation:
+- An ordinary `ti.aot.export_package` can use the last successful export as its next baseline. Adding or editing an independent kernel can rebuild just that entry. If a shared helper is stored separately and its typed call sites are known, an arithmetic edit compiles one replacement per affected concrete signature. Callers can reuse their existing code. Changes to argument or result types, layouts or static branches cause the exporter to revisit affected callers or configuration families and widen the rebuild when necessary.
+- Edits confined to Host scheduling, examples or packaging guides can reuse device code with a suitable recipe. A `FrozenBuildCache.for_unified` recipe that tracks all build inputs can also reuse the entire definition package on an unchanged request. In a Windows GeoPhys engine build, repeating the request with the same sources, environment and cache took **3.85 seconds** and produced the same 85.10 MB numerical payload byte for byte. Set `TI_AOT_BUILD_LOG=1` to distinguish a whole-package hit, a selective rebuild and a full declaration pass. [Incremental export and build logs](package_aot.en.md)
+- A unified archive can group related LLVM variants into compressed blocks that the consumer opens on first use. Prepare honors per-entry compilation budgets, and eligible CPU kernels can be reused across dispatch extents. CUDA also has an opt-in exact-product experiment. Set `TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS=1` before loading the module to allow eligible FP64 products to run in FP32 when their operands and uses permit it. Accumulation can retain FP64 precision. [Deployment formats and precision options](aot_deployment_profiles.en.md)
 
-- Kernel specialization releases dynamic argument references instead of retaining caller tensors in the compilation cache.
-- CUDA prepares random state on demand during Prepare. Kernels proven not to require it skip the allocation; unknown dependencies retain conservative preparation. Native radix sorting reuses retired key/value scratch blocks. Ordinary legacy-default-stream submissions can retire superseded workspaces in stream order without a host wait; persistent Graphs, capture and other streams retain their storage lifetime constraints. [Preparation and execution](graph_runtime_optimization.en.md)
-- Torch/Vulkan adds prepared zero-copy aliases, scoped Program compute Graph replay and shared-view inspection for safe external storage retirement. Immutable binding frames accept compact, ABI-compatible Program ndarray views with independent resource leases; each run still requires an active compute borrow. This does not extend scoped views to independent execution domains or graphics queues, or make arbitrary Torch tensors copy-free. [Zero-copy interop](zero_copy_interop.en.md) · [Graph binding contracts](graph_recipe_integration.en.md)
+### JIT, arrays and numerical algorithms
 
-The frontend/runtime private ABI is **226**. The runtime reads up to persistent execution-plan version **29**. The base compiled-cache schema **106** has a CPU-specific revision of **109**. GFX metadata **24** applies to this release.
+- CPU JIT uses phased execution for supported workgroup code and covers the last iterations of uneven `struct-for` partitions. CUDA and Vulkan can parallelize independent dense grid cells before differentiation. Vulkan preserves array strides through helper calls and respects device dispatch limits for independent grid-stride loops.
+- Fortran-order NumPy arrays can receive results directly. CPU calls preserve shared storage across supported contiguous views. Python `float` and `int` ndarray annotations follow the active runtime defaults. External arrays are checked against their declared rank, scalar type and vector or matrix dimensions. Accessing an old ndarray, Field or SNode after `ti.reset()` reports that its storage has been retired. [Array migration guide](python_array_migration.en.md)
+- Prepared native radix sorts support stable sorting over a selected range of key bits. CUDA reuses temporary key/value buffers, and Vulkan simplifies partitions with uniform digits. Segmented scans and reductions respect logical Field origins. Matrix-free Krylov solvers can reuse field-bound workspaces, BiCGSTAB can pair independent dot products, and eligible CUDA field right-hand sides stay on device for cuDSS solves. [Native algorithms](native_algorithms.en.md) · [Linear solvers](linear_operator.en.md)
+- Reverse-mode gather saves the indices used in the forward pass so gradients reach the original elements even after an index overwrite. Tape recording stays within the owning differentiation scope, and successive transforms that overwrite an output consume its adjoint correctly. Automatically promoted device functions can be inlined in differentiated callers. Forward-mode differentiation accepts external coefficient inputs.
+
+### Vulkan graphics, async execution and external tensors
+
+- Vulkan ndarray readbacks can be batched and completed when the host needs their contents. On capable devices, procedural AABB acceleration structures can be built and updated for ray queries with shader-defined intersections. AOT consumers can reconstruct these scenes. Texture sampling supports capability-checked MIN/MAX reduction, and mip generation preserves odd edges and one-dimensional tails. [Vulkan ray queries](native_ray_programs.en.md) · [Hardware interfaces](external_hardware_providers.en.md)
+- CUDA releases dynamic argument references after specialization, retires temporary DLPack borrows as stream work completes, and allocates random state on demand during Prepare. Torch and Vulkan can share buffers on compatible devices and prepare reusable zero-copy aliases. Program compute Graphs can replay within an active borrow scope. The gswarp training workload exercised repeated tensor rebinding and memory retirement on these paths. [Zero-copy interop and stream ordering](zero_copy_interop.en.md) · [Graph bindings](graph_recipe_integration.en.md)
+
+### Installation and upgrade
+
+For standard 64-bit CPython 3.10–3.14 on Windows x64 or Linux x86_64 (glibc ≥ 2.35), run `python -m pip install --upgrade taichi-forge==0.7.2`. The frontend pins `taichi-forge-runtime==0.7.2`. For GitHub downloads, choose both 0.7.2 wheels for your OS and match the frontend wheel to your Python version. Unified libraries using the new compressed blocks require a runtime that reads unified LLVM index v3. CUDA release builds use Toolkit 12.8.1 and retain the OptiX 9.0 / 9.1 driver routing already available in 0.7.1 GitHub build 2.
+
+Forge CI checks the source identities of the installed frontend and Runtime and runs CPU regressions on the Linux wheel candidate. GPU execution requires a runner with the corresponding device. [Release qualification and wheel checks](../design/pypi_release.en.md)
+
+The frontend/runtime private ABI is **226**. The runtime reads up to persistent execution-plan version **29**. The base compiled-cache schema **106** has a CPU-specific revision of **109**. GFX metadata **24** applies to this release. [Full comparison between release tags](https://github.com/fancifulland2718/taichi-forge/compare/forge-v0.7.1...forge-v0.7.2)
 
 <a id="071"></a>
 
 ## 0.7.1
 
-**GitHub wheel build 2.** Install both build 2 wheels to use OptiX on R580. Forge tries OptiX 9.1 (ABI 118) and can use OptiX 9.0 (ABI 105) on compatible drivers. The Vulkan field layout fixes from runtime build 1 are included. [Installation guide](install_release.en.md)
+**GitHub wheel build 2.** Install both build 2 wheels to use OptiX on R580. Forge tries OptiX 9.1 (ABI 118) and can use OptiX 9.0 (ABI 105) on compatible drivers. The Vulkan field layout fixes from runtime build 1 are included. [Installation guide](https://github.com/fancifulland2718/taichi-forge/blob/b9dafb2acd9a7cf44b541b9c92283da16938f7ee/docs/forge/install_release.en.md)
 
 ### Ship a numerical library from Python definitions
 
