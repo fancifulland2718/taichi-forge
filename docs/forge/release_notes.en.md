@@ -9,7 +9,7 @@ Use the documentation at your release tag for version-specific API details.
 
 | Version | Main additions |
 | --- | --- |
-| [0.7.2](#072) (unreleased) | Incremental AOT rebuilds and opt-in CUDA product precision |
+| [0.7.2](#072) (unreleased) | Incremental AOT rebuilds, CUDA storage lifetimes and Torch/Vulkan interop |
 | [0.7.1](#071) | Portable definition-based AOT libraries, consumer specialization, incremental builds and JIT fixes |
 | [0.7.0](#070) | Compilation improvements, AOT coverage and backend/autodiff fixes |
 | [0.6.3](#063) | Complete Graph recipes, hardware rendering, reusable operations and basic ROCm/HIP |
@@ -33,6 +33,12 @@ Use the documentation at your release tag for version-specific API details.
 The `taichi-forge` 0.7.2 frontend requires `taichi-forge-runtime==0.7.2`. Both packages are versioned together for this release.
 
 Incremental AOT exports can reuse entry points when a shared helper changes internally and its call contract stays the same. Unified AOT consumers on CUDA can opt in to exact FP32 products during Prepare by setting `TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS=1` before loading the module. The option defaults to off. [Package export](package_aot.en.md) · [CUDA precision experiment](aot_deployment_profiles.en.md#experimental-exact-products-on-cuda)
+
+This release also includes runtime and interop fixes exercised during gswarp training validation:
+
+- Kernel specialization releases dynamic argument references instead of retaining caller tensors in the compilation cache.
+- CUDA prepares random state on demand during Prepare. Kernels proven not to require it skip the allocation; unknown dependencies retain conservative preparation. Native radix sorting reuses retired key/value scratch blocks. Ordinary legacy-default-stream submissions can retire superseded workspaces in stream order without a host wait; persistent Graphs, capture and other streams retain their storage lifetime constraints. [Preparation and execution](graph_runtime_optimization.en.md)
+- Torch/Vulkan adds prepared zero-copy aliases, scoped Program compute Graph replay and shared-view inspection for safe external storage retirement. Immutable binding frames accept compact, ABI-compatible Program ndarray views with independent resource leases; each run still requires an active compute borrow. This does not extend scoped views to independent execution domains or graphics queues, or make arbitrary Torch tensors copy-free. [Zero-copy interop](zero_copy_interop.en.md) · [Graph binding contracts](graph_recipe_integration.en.md)
 
 The frontend/runtime private ABI is **226**. The runtime reads up to persistent execution-plan version **29**. The base compiled-cache schema **106** has a CPU-specific revision of **109**. GFX metadata **24** applies to this release.
 

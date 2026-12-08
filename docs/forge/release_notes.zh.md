@@ -8,7 +8,7 @@
 
 | 版本 | 主要内容 |
 | --- | --- |
-| [0.7.2](#072)（待发布） | AOT 局部重建、可选的 CUDA 乘积精度优化 |
+| [0.7.2](#072)（待发布） | AOT 局部重建、CUDA 存储生命周期与 Torch/Vulkan 互操作改进 |
 | [0.7.1](#071) | 按定义导出的通用 AOT 库、消费端特化、增量构建及 JIT 修复 |
 | [0.7.0](#070) | 编译改进、AOT 覆盖与后端/自动微分修复 |
 | [0.6.3](#063) | 完整 Graph recipe、硬件渲染、可复用操作与基础 ROCm/HIP |
@@ -32,6 +32,12 @@
 本版前端和 Runtime 同版发行。`taichi-forge` 0.7.2 精确依赖 `taichi-forge-runtime==0.7.2`。
 
 AOT 增量导出时，若共享 helper 只改内部实现且调用合同相同，已有入口可以复用。CUDA 消费统一包时，可在加载模块前设置 `TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS=1`，让 Prepare 对可精确表示的乘积试用 FP32。该选项默认关闭。[按包导出](package_aot.zh.md) · [CUDA 精度实验](aot_deployment_profiles.zh.md#cuda-上的实验性精确乘积)
+
+本版也包含 gswarp 训练验证中落实的运行时与互操作修复：
+
+- kernel 特化完成后释放动态参数引用，避免编译缓存额外持有调用方张量。
+- CUDA 在 Prepare 阶段按需准备随机状态；已确认不使用随机状态的 kernel 不触发该分配，未知依赖保留保守处理。原生基数排序复用已退役的临时键值块；普通 legacy default stream 提交可按流顺序释放扩容替换的工作区，不增加主机等待。持久 Graph、capture 和其他流保留相应的存储寿命约束。[准备与执行](graph_runtime_optimization.zh.md)
+- Torch/Vulkan 增加预备好的零拷贝别名、作用域内的 Program compute Graph 重放及共享视图检查，供调用方安全退役旧存储。不可变绑定帧可接受紧凑、ABI 相容的 Program ndarray view，并独立持有资源租约；每次执行仍需有效的 compute borrow。该路径不扩展到独立执行域或 graphics 队列，也不意味着任意 Torch 张量均无需复制。[零拷贝互操作](zero_copy_interop.zh.md) · [Graph 绑定合同](graph_recipe_integration.zh.md)
 
 前端与 Runtime 的私有 ABI **226**。Runtime 支持的最高持久执行计划为 **29**。基础编译缓存 schema 为 **106**，CPU 使用的修订为 **109**。GFX metadata 为 **24**。
 
