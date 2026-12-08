@@ -108,6 +108,19 @@ def graphics_queue_eligible(spec):
     )
 
 
+def _reject_scoped_bindings_outside_program_compute(arguments):
+    # A session guard proves an active Program compute borrow. It does not
+    # authorize a different execution queue or an ordered native boundary.
+    scoped = tuple(name for name, value in arguments.items()
+                   if getattr(value, "_graph_submission_guard", None) is not None)
+    if scoped:
+        raise ValueError(
+            "Scoped Vulkan views require a pure Program compute binding frame; "
+            "graphics, independent queues and ordered native boundaries are "
+            "unavailable for: " + ", ".join(scoped)
+        )
+
+
 class _SegmentedBindingFrame:
     """One published frame; ordered actions retain their original owners.
 
@@ -236,6 +249,12 @@ class VulkanBindingFrameExecutor:
                 "or prepared runtime-ordered compute/graphics actions"
             )
         self._program = impl.get_runtime().prog
+        # Resolve native capability once per materialized executor. Published
+        # BindingVersions do not revisit this check during replay.
+        native = getattr(core, "_VulkanFixedGraphRecording", None)
+        supports_views = getattr(native, "supports_program_ndarray_views", None)
+        self._supports_program_ndarray_views = callable(supports_views) and bool(supports_views())
+        self._native_ndarray_type = core.Ndarray
         self._prepare = core._prepare_vulkan_graph_recording
         self._publish = core._publish_vulkan_graph_commands
         self._source_timing_paths = tuple(stage["path_id"] for stage in spec.pipeline_definition)
@@ -284,12 +303,34 @@ class VulkanBindingFrameExecutor:
     def prewarm(self):
         return self
 
+    def _check_binding_capabilities(self, flattened):
+        if self._supports_program_ndarray_views:
+            return
+        # Mirror only the val-less Program-view conversion in with_graph_arguments.
+        # Direct Ndarrays, including (native_ndarray, descriptor) pairs, retain
+        # the existing contract on older native runtimes. Other owner kinds
+        # still receive the native resolver's existing qualification checks.
+        for name, value in flattened.items():
+            if (isinstance(value, tuple) and len(value) == 2
+                    and not isinstance(value[0], self._native_ndarray_type)):
+                descriptor = getattr(value[1], "descriptor", None)
+                if descriptor is not None and descriptor.owner_kind == "kProgramNdarray":
+                    raise ValueError(
+                        "Immutable Vulkan binding frames require native "
+                        "supports_program_ndarray_views capability for Program "
+                        "ndarray view: " + name
+                    )
+
     def _frame(self, arguments, flattened=None, native_actions=None, *, _timing=False):
+        if self._segmented:
+            _reject_scoped_bindings_outside_program_compute(arguments)
         self._context.begin(arguments, flattened_args=flattened)
         frames = []
         actions = []
         try:
             args = self._context.flattened_args()
+            if not self._supports_program_ndarray_views:
+                self._check_binding_capabilities(args)
             for segment in self._segments:
                 if isinstance(segment, tuple):
                     frame = (
@@ -458,9 +499,13 @@ class VulkanGraphicsQueueBindingExecutor(VulkanBindingFrameExecutor):
         self.physical_submission_mode = "vulkan_complete_graphics_queue_immutable_frame"
 
     def _frame(self, arguments, flattened=None, native_actions=None, *, _timing=False):
+        _reject_scoped_bindings_outside_program_compute(arguments)
         self._context.begin(arguments, flattened_args=flattened)
         frame = None
         try:
+            args = self._context.flattened_args()
+            if not self._supports_program_ndarray_views:
+                self._check_binding_capabilities(args)
             sources = []
             for segment in self._segments:
                 if isinstance(segment, tuple):
@@ -471,12 +516,12 @@ class VulkanGraphicsQueueBindingExecutor(VulkanBindingFrameExecutor):
                 self._prepare(
                     self._program,
                     sources,
-                    self._context.flattened_args(),
+                    args,
                     self.independent_graphics,
                     self._source_timing_paths,
                 )
                 if _timing
-                else self._prepare(self._program, sources, self._context.flattened_args(), self.independent_graphics)
+                else self._prepare(self._program, sources, args, self.independent_graphics)
             )
             if not frame.uses_graphics_queue():
                 raise ValueError("mixed Graph recipe did not materialize on the graphics queue")

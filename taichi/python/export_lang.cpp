@@ -6895,6 +6895,7 @@ void export_lang(py::module &m) {
   py::class_<gfx::FixedGraphRecording, std::shared_ptr<gfx::FixedGraphRecording>>(
       m, "_VulkanFixedGraphRecording", py::release_gil_before_calling_cpp_dtor())
       .def_static("supports_texture_bindings", [] { return true; })
+      .def_static("supports_program_ndarray_views", [] { return true; })
       .def_static("supports_graphics_queue", &gfx::FixedGraphRecording::supports_graphics_queue,
                   py::call_guard<py::gil_scoped_release>())
       .def("uses_graphics_queue", &gfx::FixedGraphRecording::uses_graphics_queue)

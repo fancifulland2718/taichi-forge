@@ -215,27 +215,43 @@ Program::create_vulkan_graph_recording(
               "Prepared Vulkan Graph requires non-debug Vulkan execution");
   auto *launcher = dynamic_cast<gfx::KernelLauncher *>(&get_kernel_launcher());
   TI_ERROR_IF(!launcher, "Prepared Vulkan Graph launcher is unavailable");
-  std::vector<const Ndarray *> arrays;
+  auto arrays = std::make_shared<NdarrayLaunchLeases>();
   auto textures = std::make_shared<std::vector<TextureResourceLease>>();
   for (const auto &[name, value] : args) {
     if (value.tag == aot::ArgKind::kNdarray) {
-      TI_ERROR_IF(!value.val,
-                  "Prepared Vulkan Graph requires Program ndarray owners: {}",
-                  name);
-      const auto *array = reinterpret_cast<const Ndarray *>(value.val);
-      TI_ERROR_IF(array->owning_program() != this,
-                  "Prepared Vulkan Graph ndarray belongs to another runtime");
-      arrays.push_back(array);
+      RuntimeResourceHandle handle;
       if (value.runtime_storage) {
-        TI_ERROR_IF(
-            value.runtime_storage->descriptor().owner().kind !=
-                    storage::StorageOwnerKind::kProgramNdarray ||
-                value.runtime_storage->descriptor().owner().ndarray_handle !=
-                    array->runtime_resource_handle(),
-            "Prepared Vulkan Graph descriptor must match its retained ndarray "
-            "owner");
+        const auto &owner = value.runtime_storage->descriptor().owner();
+        TI_ERROR_IF(owner.kind != storage::StorageOwnerKind::kProgramNdarray ||
+                        owner.program_domain != runtime_program_generation(),
+                    "Prepared Vulkan Graph requires a current Program ndarray "
+                    "descriptor: {}", name);
+        handle = owner.ndarray_handle;
+        if (value.val) {
+          const auto *array = reinterpret_cast<const Ndarray *>(value.val);
+          TI_ERROR_IF(array->owning_program() != this ||
+                          array->runtime_resource_handle() != handle,
+                      "Prepared Vulkan Graph descriptor must match its retained "
+                      "ndarray owner");
+        }
+        // Validate the qualified fixed layout, range and owner generation under
+        // the graph submission guard. Python view identity is not ownership.
         const auto *argument = value.runtime_storage;
         retain_runtime_storage_for_graph_submission(&argument, 1);
+      } else {
+        TI_ERROR_IF(!value.val,
+                    "Prepared Vulkan Graph requires Program ndarray owners: {}",
+                    name);
+        const auto *array = reinterpret_cast<const Ndarray *>(value.val);
+        TI_ERROR_IF(array->owning_program() != this,
+                    "Prepared Vulkan Graph ndarray belongs to another runtime");
+        handle = array->runtime_resource_handle();
+      }
+      if (!arrays->contains(handle)) {
+        // Fixed commands outlive the current in-flight submission epoch. Always
+        // own an independent lease; acquire_ndarray_leases() may intentionally
+        // skip resources already pinned by an ordinary pending submission.
+        arrays->add(acquire_ndarray_external_lease(handle));
       }
     } else if (value.tag == aot::ArgKind::kAccelerationStructure) {
       TI_ERROR_IF(value.resource_owner != this || value.val == 0,
@@ -276,8 +292,7 @@ Program::create_vulkan_graph_recording(
   }
   std::vector<std::shared_ptr<void>> owners;
   owners.push_back(std::move(textures));
-  owners.push_back(
-      std::make_shared<NdarrayLaunchLeases>(acquire_ndarray_leases(arrays)));
+  owners.push_back(std::move(arrays));
   std::vector<std::unique_ptr<LaunchContextBuilder>> contexts;
   std::vector<gfx::GfxRuntime::GraphRecordingOperation> operations;
   std::vector<int> tree_ids;

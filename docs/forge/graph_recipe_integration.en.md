@@ -512,6 +512,17 @@ changes. Use the recipe manifest to inspect its fragments and covered regions;
 persist a selection artifact and resolve it under the documented applicability
 contract. A single-region alternative does not change every repeated region.
 
+Program compute binding frames also accept registered Program-owned ndarray
+views. Compact, ABI-compatible views can be published with `graph.bind(...)`;
+strided views retain the raw-mapping path and are not publication-qualified.
+Native fixed recordings own an independent resource lease, including when the
+allocation already participates in an earlier in-flight submission. Closing a
+recording retires that lease after its pending commands without a host wait.
+For scoped Torch/Vulkan views, each run still requires the active Program
+compute borrow. Segmented native actions, graphics queues and independent
+execution domains do not accept these scoped views. Raw mappings prepare a
+temporary frame each call, so this capability alone does not imply a speedup.
+
 On Vulkan, immutable binding-frame recipes can retain kernel-captured fixed dense
 SNode trees together with Texture/acceleration-structure bindings. The complete
 dependent tree must contain only root/dense/place nodes; sparse/packed siblings

@@ -408,6 +408,13 @@ catalog 序号不是策略身份：Graph 或 provider set 改变后，同一 alt
 不同 region 或物理选择。应检查 recipe manifest 的 fragments 与覆盖范围；持久化 selection
 artifact 后按适用性合同重新解析。单 region alternative 不会自动替换所有重复 region。
 
+Program compute binding frame 也支持注册的 Program ndarray 视图。紧凑且满足 ndarray ABI
+的视图可由 `graph.bind(...)` 发布；有步幅视图保留 raw mapping 路线，不具备固定绑定资格。
+原生固定录制独立持有资源租约，即使数组已被更早的在途提交持有也不复用其临时租约；
+关闭录制后由未完成命令的生命周期退役，不增加主机等待。作用域受限的 Torch/Vulkan 视图
+每次执行仍需处于 Program compute borrow 中；分段 native action、graphics queue 与独立执行域
+不接受这些作用域视图。raw mapping 每次准备临时 frame，因此支持此能力本身不代表提速。
+
 Vulkan immutable binding-frame recipe 可同时保留 kernel 捕获的固定 dense SNodeTree 和
 Texture/AS 绑定。整个依赖树必须只有 root/dense/place，含 sparse/packed sibling 的树仍不准入。
 freeze/materialize/bind 阶段验证结构并保留 root；销毁相关树使其 frame 失效，无关 fixed frame
