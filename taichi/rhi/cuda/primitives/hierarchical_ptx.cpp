@@ -287,7 +287,8 @@ KernelSet &kernels(KernelFamily family) {
 
 class DriverWorkspace final {
  public:
-  DriverWorkspace() = default;
+  explicit DriverWorkspace(void *stream) : stream_(stream) {
+  }
   DriverWorkspace(const DriverWorkspace &) = delete;
   DriverWorkspace &operator=(const DriverWorkspace &) = delete;
 
@@ -319,6 +320,33 @@ class DriverWorkspace final {
     current_ = new_block;
     capacity_ = new_capacity;
     allocated_bytes_ += new_capacity;
+
+    // This arena entry is private to one ordered execution domain. Ordinary
+    // primitives pass the legacy default stream unchanged through launch(),
+    // and no subsequent submission can refer to the superseded block. Native
+    // persistent Graph recordings instead own fixed *_with_workspace storage.
+    // Retain non-default-stream allocations: they may have been captured, and
+    // an arena host lease alone cannot prove the lifetime of a captured use.
+    auto &driver = CUDADriver::get_instance();
+    if (stream_ == nullptr && ctx.supports_mem_pool() &&
+        driver.mem_free_async_impl.available()) {
+      while (allocations_.size() > 1) {
+        const auto retired = allocations_.front();
+        // These blocks came from raw cuMemAlloc, not malloc_async's CiG
+        // retained pool. Do not pass them to the pool-aware free wrapper.
+        // Queue after the old block's last use without a host wait or event.
+        driver.mem_free_async_impl(retired.first, stream_);
+        // Remove ownership only after successful enqueue, avoiding a later
+        // destructor double-free. Physical release may await a normal stream
+        // synchronization; these counters describe ownership, not NVML usage.
+        allocated_bytes_ -= retired.second;
+        retirement_enqueued_bytes_ += retired.second;
+        allocations_.erase(allocations_.begin());
+      }
+      TI_TRACE("CUDA primitive workspace: owned={} bytes, cumulative "
+               "retirement_enqueued={} bytes (not physical release)",
+               allocated_bytes_, retirement_enqueued_bytes_);
+    }
   }
 
   void *data() const noexcept {
@@ -326,6 +354,8 @@ class DriverWorkspace final {
   }
 
   std::size_t allocated_bytes() const noexcept {
+    // Capacity still owned by this workspace, including conservative retained
+    // blocks. Excludes frees already enqueued; it is not a device-memory query.
     return allocated_bytes_;
   }
 
@@ -349,9 +379,11 @@ class DriverWorkspace final {
   }
 
   std::vector<std::pair<void *, std::size_t>> allocations_;
+  void *stream_{nullptr};
   void *current_{nullptr};
   std::size_t capacity_{0};
   std::size_t allocated_bytes_{0};
+  std::size_t retirement_enqueued_bytes_{0};
 };
 
 PrimitiveWorkspaceArena::Lease<DriverWorkspace> acquire_workspace(
@@ -366,7 +398,7 @@ PrimitiveWorkspaceArena::Lease<DriverWorkspace> acquire_workspace(
       static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(stream)),
       kWorkspaceVariant};
   return arena->acquire<DriverWorkspace>(
-      key, [] { return std::make_shared<DriverWorkspace>(); });
+      key, [stream] { return std::make_shared<DriverWorkspace>(stream); });
 }
 
 struct LevelLayout {
