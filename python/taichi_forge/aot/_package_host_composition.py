@@ -24,6 +24,12 @@ def mark_host_compositions(sources, function_inputs, factory_calls):
             if isinstance(node, ast.ClassDef):
                 nodes[module + "." + node.name] = (node, kind)
     required.update(function_inputs)
+    # Runtime validates the concrete types of sequence members even when the
+    # enclosing object and the members only dispatch existing numerical kernels.
+    for schema in schemas.values():
+        for item in schema.values():
+            if item["kind"] == "host_owner_sequence":
+                required.update(item["owner_types"])
     for calls in function_inputs.values():
         for call in calls:
             required.update(call["owner_inputs"].values())

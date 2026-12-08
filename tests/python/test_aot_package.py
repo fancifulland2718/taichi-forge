@@ -9552,6 +9552,37 @@ def test_package_host_owner_sequences_reuse_independent_typed_entries(tmp_path, 
             np.testing.assert_array_equal(model.storage.scalar.to_numpy(), expected)
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_host_owner_sequence_preserves_delegate_identity(tmp_path, monkeypatch):
+    source = TYPED_OWNER_INPUT_SOURCE.split("@ti.data_oriented\nclass Reader:")[0]
+    source += """
+class Delegate:
+    def __init__(self, storage: ScalarStorage | VectorStorage):
+        scope = ti.experimental.ResourceScope(self)
+        scope.owner_reference("storage", storage)
+
+class Model:
+    members: tuple[Delegate, ...]
+
+    def __init__(self, members):
+        self.members = tuple(members)
+        scope = ti.experimental.ResourceScope(self)
+        scope.owner_sequence("members", self.members)
+"""
+    package = _source_package(tmp_path, monkeypatch, source,
+                              initializer="from .model import Model, Delegate, ScalarStorage, VectorStorage\n")
+    target = tmp_path / "sdk"
+    manifest = ti.aot.export_package(package, target)
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, target) as code:
+        scalar, vector = code.host.ScalarStorage(3), code.host.VectorStorage(4)
+        first, second = code.host.Delegate(scalar), code.host.Delegate(vector)
+        group = code.host.Model([first, second])
+        assert group.members == (first, second)
+        assert first.storage is scalar and second.storage is vector
+        with pytest.raises(ValueError, match="declared input types"):
+            code.host.Model([scalar])
+
+
 @pytest.mark.parametrize("layout_dependent", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_preparation_rebinds_independent_owner_sequence(tmp_path, monkeypatch, layout_dependent):
