@@ -202,39 +202,54 @@ def _owner_schema(
             if functions is not None:
                 declaration["declaration_module"] = module
                 declaration["declaration_owner"] = node.name
-            if getattr(function, "_package_preparation_method", False) and declaration.get("external"):
+            preparation = getattr(function, "_package_preparation_method", False)
+            if preparation and declaration["kind"] == "host_owner_sequence":
+                # Rebind an existing sequence under its original owner path. The
+                # Runtime checks every member against the constructor's domain.
+                previous = schema.get(name, {})
+                if (previous.get("kind") != "host_owner_sequence"
+                        or previous.get("borrowed_sequence") != declaration.get("borrowed_sequence")):
+                    _fail(module, function, "Prepared owner sequences require a matching constructor declaration")
+                previous["scope_allocations"] = [
+                    *previous.get("scope_allocations", [previous["scope_allocation"]]),
+                    declaration["scope_allocation"],
+                ]
+                children = getattr(function, "_package_preparation_children", ())
+                function._package_preparation_children = tuple(dict.fromkeys((*children, name)))
+                continue
+            if preparation and declaration.get("external"):
                 declaration["binding_phase"] = "preparation"
-            if getattr(function, "_package_preparation_method", False) and declaration["kind"] == "owner":
+            if preparation and declaration["kind"] == "owner":
                 declaration["binding_phase"] = "preparation"
                 children = getattr(function, "_package_preparation_children", ())
                 function._package_preparation_children = tuple(dict.fromkeys((*children, name)))
-            if (getattr(function, "_package_preparation_method", False)
+            if (preparation
                     and declaration["kind"] == "owner_input"
                     and ("owner_type" in declaration or "reference_path" in declaration)):
                 # Declared child paths use resolve_inputs() to prove the source
                 # type and retain the same runtime identity check as constructor
                 # references. Their type need not be known in this syntax pass.
                 declaration["binding_phase"] = "preparation"
-            if getattr(function, "_package_preparation_method", False) and declaration["kind"] == "borrowed_field":
+            if preparation and declaration["kind"] == "borrowed_field":
                 if "input_parameter" in declaration:
                     _fail(module, function, "Prepared Field inputs require a definition-proven allocation path")
                 declaration["binding_phase"] = "preparation"
             if (
-                getattr(function, "_package_preparation_method", False)
+                preparation
                 and declaration["kind"] == "dense_field"
                 and not declaration.get("storage_nodes")
                 and not declaration.get("group_builder", {}).get("context")
             ):
                 _fail(module, function, "Preparation resource allocations require explicit group contexts")
-            if getattr(function, "_package_preparation_method", False) and (
-                "presence_parameter" in declaration or declaration["kind"] == "host_owner_sequence"
+            if preparation and (
+                "presence_parameter" in declaration
                 or declaration["kind"] == "owner_input"
                 and "owner_type" not in declaration and "reference_path" not in declaration
             ):
                 _fail(
                     module,
                     function,
-                    "Preparation groups do not support conditional constructor inputs or Host owner sequences",
+                    "Preparation groups require explicit owner input types and unconditional constructor inputs",
                 )
             if name in schema and schema[name]["kind"] != "value":
                 previous = schema[name]
@@ -1906,6 +1921,12 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None):
     for name, _, _, _, tree, _, schemas, _ in sources:
         for owner, schema in schemas.items():
             for member, declaration in schema.items():
+                relation = declaration.get("sequence_dimension")
+                if relation and schema.get(relation["sequence"], {}).get("scope_allocations"):
+                    _fail(
+                        name, tree,
+                        f"Cannot rebind {owner}.{relation['sequence']} because it determines dimension {member}",
+                    )
                 if declaration["kind"] == "host_owner_sequence":
                     concrete = {child["owner_type"] for child in declaration["constructors"]}
                     for declared in declaration.get("owner_types", ()):

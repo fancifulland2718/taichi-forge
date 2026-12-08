@@ -9552,6 +9552,68 @@ def test_package_host_owner_sequences_reuse_independent_typed_entries(tmp_path, 
             np.testing.assert_array_equal(model.storage.scalar.to_numpy(), expected)
 
 
+@pytest.mark.parametrize("layout_dependent", [False, True])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_preparation_rebinds_independent_owner_sequence(tmp_path, monkeypatch, layout_dependent):
+    source = """
+        import taichi_forge as ti
+
+        @ti.data_oriented
+        class Leaf:
+            def __init__(self):
+                self.width = 1
+                scope = ti.experimental.ResourceScope(self, initialization="zero")
+                scope.dim("width")
+                scope.total = scope.field(ti.i32, shape=())
+
+            @ti.kernel
+            def add(self, n: ti.i32):
+                self.total[None] += n
+
+        @ti.data_oriented
+        class Model:
+            leaves: tuple[Leaf, ...]
+
+            def __init__(self):
+                self.leaves = ()
+                scope = ti.experimental.ResourceScope(self)
+                scope.owner_sequence("leaves", self.leaves)
+                # Optional dependent layout
+
+            def bind(self, leaves):
+                self.leaves = tuple(leaves)
+                scope = ti.experimental.ResourceScope(self)
+                scope.owner_sequence("leaves", self.leaves)
+
+            def add(self, n):
+                for leaf in self.leaves:
+                    leaf.add(n)
+    """
+    if layout_dependent:
+        source = source.replace(
+            "# Optional dependent layout",
+            'self.width = 0\n                scope.sequence_dim("width", "leaves", "width", reduction="sum")',
+        )
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Leaf\n")
+    if layout_dependent:
+        with pytest.raises(ValueError, match="Cannot rebind Model.leaves because it determines dimension width"):
+            ti.aot.check_package(package)
+        return
+    target = tmp_path / "sdk"
+    manifest = ti.aot.export_package(package, target)
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, target) as code:
+        a, b, model = code.host.Leaf(), code.host.Leaf(), code.host.Model()
+        model.bind((a, b))
+        model.add(4)
+        model.bind((b,))
+        with pytest.raises(ValueError, match="declared input types"):
+            model.bind((a, object()))
+        assert model.leaves == (b,)
+        model.add(-7)
+        assert a.total.to_numpy().item() == 4
+        assert b.total.to_numpy().item() == -3
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_host_owner_sequence_presence_does_not_specialize_code(tmp_path, monkeypatch):
     source = TYPED_FIELD_INPUT_SOURCE[: TYPED_FIELD_INPUT_SOURCE.index("@ti.data_oriented\nclass Model:")]

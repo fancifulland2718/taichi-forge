@@ -467,7 +467,8 @@ def discover_construction_methods(tree, namespace, module, fail, kind):
                     isinstance(call, ast.Call)
                     and isinstance(call.func, ast.Attribute)
                     and (
-                        call.func.attr in ("record", "value", "static", "dim", "owner_reference")
+                        call.func.attr in ("record", "value", "static", "dim", "owner_reference",
+                                           "owner_sequence", "owner_sequence_reference")
                         or call.func.attr == "borrow"
                         and {keyword.arg for keyword in call.keywords} >= {"external", "dtype", "shape"}
                     )
