@@ -113,6 +113,7 @@ class HelperRelinker:
         self.formulas = {}
         self.compiled = {}
         self.method_shapes = {}
+        self.method_formula_edits = {}
         self.offsets = {}
         self.relocated = {}
         self.restores = 0
@@ -209,6 +210,11 @@ class HelperRelinker:
             edits.append((row, old, new, current_syntax, successors))
             prior[ident] = syntax
         for row, old, new, current_syntax, successors in edits:
+            if row in methods and tuple(old) != new:
+                # The matched method ABI includes its coefficient-normalized
+                # body. This source change also preserves the resource reads
+                # of failed configurations, which have no native unit.
+                self.method_formula_edits[tuple(old)] = new, prior[tuple(old[:2])]
             for key, definition in code.functions.items():
                 if definition == tuple(old):
                     code.functions[key] = new
@@ -223,6 +229,21 @@ class HelperRelinker:
                     entry[-1] = list(new)
             row[:] = new, current_syntax, successors
         return (prior, replacements) if prior else None
+
+    def rejected_changes(self, facts, observed):
+        """Update callable identities. The failed prefix still checks its own bindings and missing resource."""
+        changes = self.changes(facts, observed)
+        prior = changes[0] if changes else {}
+        if self.method_formula_edits:
+            for binding in facts["maps"]["methods"]:
+                name, old = binding
+                edit = self.method_formula_edits.get(tuple(old))
+                if edit is not None:
+                    new, syntax = edit
+                    observed.methods[name] = new
+                    binding[1] = list(new)
+                    prior[tuple(old[:2])] = syntax
+        return prior or None
 
     @cached_property
     def baseline(self):

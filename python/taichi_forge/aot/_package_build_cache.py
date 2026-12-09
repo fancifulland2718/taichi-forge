@@ -756,13 +756,13 @@ class PackageBuildCache:
                     continue
                 facts = _map_layout_facts(facts, self._load_layout)
                 observed = thaw_missing(facts, kernel)
-                changes = self.relinker.changes(facts, observed) if self.relinker else None
+                prior_syntax = self.relinker.rejected_changes(facts, observed) if self.relinker else None
                 portable = self.build_settings["artifact_format"] == "unified-bc-library"
                 allocation_updates = {} if portable else None
                 if facts["field_inputs"] != scope.field_inputs(observed) or not matches(
                     observed, facts, contract, self.capture_syntax, component, owner, signature, resources, layouts,
                     portable=portable, allocation_updates=allocation_updates,
-                    prior_syntax=changes[0] if changes else None,
+                    prior_syntax=prior_syntax,
                 ):
                     continue
                 # Recheck the actual reason independently of the variant hint.
@@ -775,7 +775,7 @@ class PackageBuildCache:
                     continue
             except (KeyError, AttributeError, OSError, ValueError, TypeError, zlib.error, TaichiCompilationError):
                 continue
-            if changes or allocation_updates:
+            if prior_syntax or allocation_updates:
                 if allocation_updates:
                     _rebind_allocation(observed, facts, allocation_updates)
                 facts = _map_layout_facts(facts, self._store_layout)
@@ -783,7 +783,7 @@ class PackageBuildCache:
                 compressed = zlib.compress(payload, 1)
                 digest = _capture_digest(scope.key, "missing", compressed)
                 record = dict(object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
-                if changes:
+                if prior_syntax:
                     self.relinker.rejections += 1
             self.rejections.setdefault(scope.key, {})[digest] = record
             # A local holding the raised exception would keep its own traceback

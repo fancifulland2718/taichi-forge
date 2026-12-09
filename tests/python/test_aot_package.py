@@ -35136,8 +35136,11 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
         import taichi_forge as ti
         @ti.data_oriented
         class Model:
-            def __init__(self):
+            def __init__(self, enabled: bool):
+                self.enabled = enabled
                 scope = ti.experimental.ResourceScope(self)
+                scope.static("enabled", choices=(False, True))
+                scope.extra = scope.field(ti.f32, shape=()) if self.enabled else None
                 scope.left = scope.field(ti.f32, shape=())
                 scope.right = scope.field(ti.f32, shape=())
                 scope.out = scope.field(ti.f32, shape=(2,))
@@ -35146,6 +35149,9 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
                 value = ti.cast(self.left[None], ti.f32)
                 scaled = ti.max(value, 0.0)
                 return scaled, i
+            @ti.func
+            def extra_value(self) -> ti.f32:
+                return self.extra[None]
             @ti.kernel
             def first(self):
                 for i in range(2):
@@ -35156,6 +35162,11 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
                 for i in range(2):
                     value, index = self.sample(i)
                     self.out[i] = value - index
+            @ti.kernel
+            def third(self):
+                for i in range(2):
+                    value, index = self.sample(i)
+                    self.out[i] = value + self.extra_value()
         """)
     src = tmp_path / "src"
     src.mkdir()
@@ -35168,6 +35179,7 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
     for stage, body, expected, offset in (
         ("baseline", source, 3, 0), ("scale", scaled, 6, 0),
         ("binding", rebound, 14, 0), ("result", fractional, 14, 0.5),
+        ("optional_removed", fractional.replace("return self.extra[None]", "return 10.0"), 14, 0.5),
     ):
         (src / "definition_fixture/model.py").write_text(body, encoding="utf8")
         cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="bound-helper",
@@ -35178,16 +35190,28 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
         counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
         if stage == "scale":
             assert counts["helper_caller_relinks"] >= 1
-        elif stage != "baseline":
+            assert counts["helper_rejection_reuses"] >= 1
+        elif stage in ("binding", "result"):
             assert counts["helper_caller_relinks"] == 0
+            assert counts["helper_rejection_reuses"] == 0
         ti.reset()
         with Runtime("x64") as runtime, load_package(runtime, out) as package:
-            model = package.host.Model()
+            model = package.host.Model(False)
             model.left[None], model.right[None] = 3, 7
             model.first()
             np.testing.assert_array_equal(model.out.to_numpy(), [expected + offset, expected + offset + 1])
             model.second()
             np.testing.assert_array_equal(model.out.to_numpy(), [expected - offset, expected - offset - 1])
+            if stage == "optional_removed":
+                model.third()
+                np.testing.assert_array_equal(model.out.to_numpy(), [expected + 10, expected + 10])
+            else:
+                with pytest.raises(ValueError, match="configuration|variant|selection"):
+                    model.third()
+            present = package.host.Model(True)
+            present.left[None], present.right[None], present.extra[None] = 3, 7, 10
+            present.third()
+            np.testing.assert_array_equal(present.out.to_numpy(), [expected + 10, expected + 10])
 
 
 def test_frozen_method_body_updates_all_template_bindings(tmp_path, monkeypatch):
