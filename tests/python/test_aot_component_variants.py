@@ -49,9 +49,9 @@ def test_package_variant_frontier_keeps_one_pending_copy_per_selection(monkeypat
             calls.append(captured)
             return SimpleNamespace(static=captured, objects={})
 
-    codes = variants.compile_static_variants(Compiler(), None, (), owner, schema)
+    codes = variants.compile_static_variants(Compiler(), SimpleNamespace(_primal=None), (), owner, schema)
     assert len(codes) == len(calls) == 5
-    assert len(queued) <= 8 and all(not dict(item)["unused"] for item in queued)
+    assert len(queued) <= 8 and all("unused" not in dict(item) for item in queued)
     assert vars(owner) == dict(a=True, b=True, c=True, unused=True)
     assert {(tuple(code.static["b"]), tuple(code.static["c"])) for code in codes if "b" in code.static} == {
         (tuple(static_key(b)), tuple(static_key(c))) for b in (False, True) for c in (False, True)
@@ -90,7 +90,7 @@ def test_package_variant_frontier_reuses_missing_resource_proof(optional_record)
                 static.update((name, static_key(getattr(owner, name))) for name in ('a', 'b'))
             return SimpleNamespace(static=static, objects=objects)
 
-    codes = compile_static_variants(Compiler(), None, (), owner, schema)
+    codes = compile_static_variants(Compiler(), SimpleNamespace(_primal=None), (), owner, schema)
     assert len(codes) == 5 and failures['missing'] == 1
     assert len([code for code in codes if code.static['use'] == static_key(True)]) == 1
     assert {tuple(code.static[name][1] for name in ('a', 'b'))
@@ -119,11 +119,35 @@ def test_package_reference_frontier_keeps_unrelated_owners_independent():
                 ('flag', owner.flag), ('borrowed', owner.child.parent.flag), ('independent', owner.other.flag))},
                 objects={})
 
-    codes = compile_static_variants(Compiler(), None, (), owner, schema)
+    codes = compile_static_variants(Compiler(), SimpleNamespace(_primal=None), (), owner, schema)
     assert len(codes) == 4
     assert {(code.static['flag'][1], code.static['independent'][1]) for code in codes} == {
         (a, b) for a in (False, True) for b in (False, True)}
     assert owner.flag and owner.child.parent.flag and owner.other.flag
+
+
+@pytest.mark.parametrize("constrained", [False, True])
+def test_fixed_layout_restricts_inner_static_choices(constrained):
+    from types import SimpleNamespace
+    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge_runtime._static_values import static_key
+
+    owner = SimpleNamespace(layout=constrained, events=False)
+    schema = {name: dict(kind="static", choices=[static_key(False), static_key(True)]) for name in vars(owner)}
+    schema["events"]["excluded_static_pairs"] = [("layout", True, True)]
+    visited = []
+
+    class Compiler:
+        def compile(self, entry, *args, owner, template_args):
+            visited.append((owner.layout, owner.events))
+            assert not (owner.layout and owner.events)
+            return SimpleNamespace(static={"events": static_key(owner.events)}, objects={})
+
+    rejected = []
+    compile_static_variants(Compiler(), SimpleNamespace(_primal=None), (), owner, schema,
+                            fixed={"layout": constrained}, rejected=rejected)
+    assert visited == ([(True, False)] if constrained else [(False, False), (False, True)])
+    assert rejected == ([{"layout": static_key(True)}] if constrained else [])
 
 
 def test_package_owner_frontier_deduplicates_shared_child_choices(monkeypatch):

@@ -72,6 +72,18 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
         environment, schema, facts = compilation.static_preparation.project(
             environment, schema, entry._primal, query_paths=query_paths, owner_type=owner_type)
         compilation.static_policies[entry._primal.func.__qualname__] = facts
+    # The enclosing layout explorer owns fixed axes. A known guard can still
+    # restrict an unfixed numerical choice within this layout. Give the outer
+    # explorer the guard dependency even when the whole family is replayed.
+    layout_pairs = set()
+    if fixed and rejected is not None:
+        for name, item in schema.items():
+            if name not in fixed and item["kind"] == "static" and not item.get("conditions"):
+                layout_pairs.update((guard, when, name, value)
+                                    for guard, when, value in item.get("excluded_static_pairs", ())
+                                    if guard in fixed and fixed[guard] is when and not schema[guard].get("conditions"))
+        if layout_pairs:
+            rejected.append({guard: static_key(when) for guard, when, _, _ in layout_pairs})
     family_key = replay = None
     if compilation is not None and compilation.capture_cache is not None:
         compilation.capture_scope = (None if compilation.object_kernel is entry._primal else
@@ -81,6 +93,9 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
         if compilation.capture_scope is not None and not entry._primal._component_candidates:
             cache = compilation.capture_cache
             family_key = cache.family_key(compilation.capture_scope, fixed)
+            if layout_pairs:
+                from taichi_forge.lang._build_cache import value_digest
+                family_key = value_digest((family_key, sorted(layout_pairs)))
             replay = cache.previous_family(family_key)
             if replay and len(replay) == 1 and not replay[0][0] and replay[0][1] is not None:
                 _, symbol, digest = replay[0]
@@ -149,12 +164,14 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     # Do not copy and hash an owner's complete declaration for every edge.
     pending, scheduled, codes, covered = deque([{}]), {frozenset()}, [], []
     visits = [] if family_key is not None else None
-    # An outer layout or a prepare parameter may own either choice. In that
-    # case keep the existing exploration for this witness.
-    fixed_axes = set(fixed or ()).union(aliases, aliases.values())
+    # A fixed outer guard may constrain an inner choice. Leave alias axes,
+    # prepare arguments and choices owned by the outer layout to their owners.
+    alias_axes = set(aliases).union(aliases.values())
     excluded = [(guard, when, key, value)
                 for key in domains for guard, when, value in schema[key].get("excluded_static_pairs", ())
-                if guard in domains and key not in fixed_axes and guard not in fixed_axes
+                if guard in domains and key not in alias_axes and guard not in alias_axes
+                and (not fixed or (key not in fixed and guard not in fixed)
+                     or (guard, when, key, value) in layout_pairs)
                 and not schema[key].get("conditions") and not schema[guard].get("conditions")]
 
     def schedule(delta, name, key):
