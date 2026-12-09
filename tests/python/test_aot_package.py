@@ -35175,11 +35175,15 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
     module = _source_package(src, monkeypatch, source)
     producer = tmp_path / "producer"
     scaled = source.replace("ti.max(value,", "ti.max(2.0 * value,")
+    rescaled = scaled.replace("2.0 * value", "3.0 * value")
     rebound = scaled.replace("self.left[None]", "self.right[None]")
     fractional = rebound.replace("-> (ti.f32, ti.i32)", "-> (ti.f32, ti.f32)").replace(
         "return scaled, i", "return scaled, ti.cast(i, ti.f32) + 0.5")
     for stage, body, expected, offset in (
         ("baseline", source, 3, 0), ("scale", scaled, 6, 0),
+        ("rescale", rescaled, 9, 0),
+        ("caller", rescaled.replace("value + index", "value + index + 2"), 9, 0),
+        ("restore_caller", rescaled, 9, 0),
         ("binding", rebound, 14, 0), ("result", fractional, 14, 0.5),
         ("optional_removed", fractional.replace("return self.extra[None]", "return 10.0"), 14, 0.5),
     ):
@@ -35190,10 +35194,13 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
         ti.aot.export_package(module, out, arch=[ti.cpu], artifact_format="unified-bc-library",
                               source_root=src, build_cache=cache)
         counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
-        if stage == "scale":
+        if stage in ("scale", "rescale"):
             assert counts["unified_root_emissions"] == 0
-            assert counts["helper_caller_relinks"] >= 1
-            assert counts["helper_rejection_reuses"] >= 1
+            assert counts["helper_caller_relinks"] == 0
+            assert counts["value_function_emissions"] >= 1
+            with zipfile.ZipFile(tmp_path / "baseline/code.tcm") as base, zipfile.ZipFile(out / "code.tcm") as hot:
+                entries = json.loads(base.read("unified_llvm.json"))["entries"]
+                assert json.loads(hot.read("unified_llvm.json"))["entries"] == entries
         elif stage in ("binding", "result"):
             assert counts["helper_caller_relinks"] == 0
             assert counts["helper_rejection_reuses"] == 0
@@ -35202,7 +35209,8 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
             model = package.host.Model(False)
             model.left[None], model.right[None] = 3, 7
             model.first()
-            np.testing.assert_array_equal(model.out.to_numpy(), [expected + offset, expected + offset + 1])
+            first = expected + offset + (2 if stage == "caller" else 0)
+            np.testing.assert_array_equal(model.out.to_numpy(), [first, first + 1])
             model.second()
             np.testing.assert_array_equal(model.out.to_numpy(), [expected - offset, expected - offset - 1])
             if stage == "optional_removed":

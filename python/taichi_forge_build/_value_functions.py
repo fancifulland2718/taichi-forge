@@ -95,9 +95,18 @@ def merge_routes(routes, removed, partial, incoming, implementations, *, sealed)
             implementations.pop(name, None)
 
 
+def init_compiler(request):
+    import taichi_forge as ti
+
+    options = dict(request.get("options") or {})
+    for key in ("default_fp", "default_ip"):
+        if key in options:
+            options[key] = getattr(ti, options[key])
+    ti.init(arch=ti.cpu, enable_fallback=False, **options)
+
+
 def compile_values(request, table):
     """First compile the edited functions themselves. A changed interface needs its users."""
-    import taichi_forge as ti
     from taichi_forge._lib import core
     from taichi_forge.aot._package_capture_cache import _annotation
     from taichi_forge.lang import impl
@@ -107,11 +116,7 @@ def compile_values(request, table):
     from taichi_forge.lang.kernel_impl import KernelArgument
     from ._kernel_edits import formula_return, independent_value_body
 
-    options = dict(request.get("options") or {})
-    for key in ("default_fp", "default_ip"):
-        if key in options:
-            options[key] = getattr(ti, options[key])
-    ti.init(arch=ti.cpu, enable_fallback=False, **options)
+    init_compiler(request)
     rt = impl.get_runtime()
     rt.materialize()
     result = {}
@@ -167,8 +172,8 @@ def compile_values(request, table):
     return result
 
 
-def publish_values(baseline, stage, table, compiled, source_root):
-    from taichi_forge.aot._unified_package import _CompressedMembers
+def publish_values(baseline, stage, table, compiled, source_root, *, install_routes=None, modules=None):
+    from taichi_forge.aot._unified_package import _CompressedMembers, _bytes, _write_member
     from ._frozen import manifest_for_files
     from ._host_arguments import _source_digest
     from ._unified_relink import encoded, file_digest
@@ -180,9 +185,26 @@ def publish_values(baseline, stage, table, compiled, source_root):
         elif p.name not in ("code.tcm", "package.json"):
             shutil.copyfile(p, stage / p.name)
     with zipfile.ZipFile(baseline / "code.tcm") as src, zipfile.ZipFile(stage / "code.tcm", "w") as dst:
-        # The cold linker installed the immutable call-site table. Only this
-        # small per-function implementation directory changes on a body edit.
-        implementations = json.loads(src.read("value_implementations.json"))
+        # A bound method installs its recorded call sites on first edit. Later
+        # edits only replace the per-function implementations.
+        first_routes = False
+        changed = {"value_implementations.json"}
+        if install_routes:
+            index = json.loads(src.read("unified_llvm.json"))
+            if index["version"] == 5:
+                routes = json.loads(src.read("value_routes.json"))
+            else:
+                if index["version"] not in (2, 3):
+                    raise ValueError("Incompatible unified helper bindings")
+                first_routes = True
+                index.update(version=5, unit_blocks=index.get("unit_blocks", []))
+                _write_member(dst, "unified_llvm.json", _bytes(index))
+                changed.add("unified_llvm.json")
+                routes = {}
+            routes.update(install_routes)
+            _write_member(dst, "value_routes.json", _bytes(routes, sort_keys=True))
+            changed.add("value_routes.json")
+        implementations = {} if first_routes else json.loads(src.read("value_implementations.json"))
         members = _CompressedMembers(src)
         units = {}
         for name, variants in compiled.items():
@@ -197,17 +219,17 @@ def publish_values(baseline, stage, table, compiled, source_root):
             if not selected:
                 del implementations[name]
         for member in src.namelist():
-            if member != "value_implementations.json" and not member.startswith("value_functions/"):
+            if member not in changed and not member.startswith("value_functions/"):
                 members.copy_to(dst, member)
         write_implementations(dst, members, implementations, units)
     doc = json.loads((baseline / "package.json").read_bytes())
     base = doc["base"]
-    for module in {name.rpartition(".")[0] for name in compiled}:
-        relative = Path(*module.split(".")).with_suffix(".py")
+    for module in modules or {name.rpartition(".")[0] for name in compiled}:
+        dependency = base["dependencies"]["missing_modules"].get(module)
+        relative = dependency["path"] if dependency else Path(*module.split(".")).with_suffix(".py")
         raw = (source_root / relative).read_bytes()
         if module in base["sources"]:
             base["sources"][module] = _source_digest(raw)
-        dependency = base["dependencies"]["missing_modules"].get(module)
         if dependency is not None:
             dependency["sha256"] = hashlib.sha256(raw).hexdigest()
     doc["tcm_sha256"] = file_digest(stage / "code.tcm")

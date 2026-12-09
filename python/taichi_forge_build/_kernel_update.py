@@ -127,6 +127,49 @@ def _retry_with_callers(exc_type, error, traceback):
         raise _NeedsCallerBuild(str(error)) from error
 
 
+def _publish_functions(work, request, state, table, compiled, log, *, routes=None, modules=None):
+    from ._value_functions import publish_values
+
+    if log:
+        log.stage("publish function implementations")
+    result = publish_values(Path(request["previous"]), work / "complete", table, compiled,
+                            Path(request["source"]), install_routes=routes, modules=modules)
+    names = sorted(compiled)
+    emissions = sum(len(variants) for variants in compiled.values())
+    state.update(tcm_sha256=result["tcm_sha256"],
+                 produce=dict(rebuilt_helpers=names, standalone_value_functions=names, value_function_emissions=emissions,
+                              compiled_definitions=[], rebuilt_kernels=[], unified_root_emissions=0,
+                              helper_caller_relinks=0, sealed_caller_relinks=0, helper_rejection_reuses=0))
+    state.pop("link", None)
+    if request.get("files_only"):
+        (work / "file-manifest.json").write_bytes(encoded(result))
+    (work / "next.json").write_bytes(encoded(state))
+    if log:
+        log.write(f"compiled {emissions} typed implementations; reused all caller entries")
+        log.finish()
+    return True
+
+
+def _publish_bound(work, request, state, plan, routes, log):
+    from taichi_forge.aot._package import PackageExportError
+    from ._bound_functions import compile_bound
+
+    name, = request["helpers"]
+    try:
+        compiled = compile_bound(request, plan, log)
+    except (AttributeError, KeyError, TypeError, ValueError, PackageExportError) as error:
+        # A scoped declaration can lack a receiver supplied by the calling
+        # package. The affected-entry action owns the final diagnostic.
+        if log:
+            log.write(f"rebuilding callers of {name}: {error}")
+        return False
+    if compiled is None:
+        return False
+    state["bound_function"] = plan
+    return _publish_functions(work, request, state, {name: plan["bases"]}, {name: compiled}, log,
+                              routes=routes, modules=[plan["ident"][0]])
+
+
 def rebuild(work, request, recovery):
     from taichi_forge.aot._unified_package import export_library
     from ._build_log import build_log
@@ -147,6 +190,14 @@ def rebuild(work, request, recovery):
             or Path(state["output"]) != Path(request.get("producer_output", baseline))):
         raise ValueError("Baseline has a different producer output or import-time kernel execution")
     table = state.get("value_types", {})
+    bound_edit = (len(helpers) == 1 and not kernels and request.get("body_only") and not request.get("structural")
+                  and not request.get("interface_edits") and not request.get("method_guard_edits"))
+    saved = state.pop("bound_function", None)
+    attempted = bound_edit and saved is not None and ".".join(saved["ident"]) == helpers[0]
+    if attempted:
+        sys.path.insert(0, str(source))
+        if _publish_bound(work, request, state, saved, None, log):
+            return True
     standalone = {}
     if (table.keys() & set(helpers) and not request.get("structural") and request.get("body_only", True)):
         from ._value_functions import compile_values, publish_values
@@ -154,20 +205,7 @@ def rebuild(work, request, recovery):
         standalone = compile_values(request, table)
         helpers = sorted(set(helpers) - standalone.keys())
         if not helpers and not kernels:
-            result = publish_values(baseline, work / "complete", table, standalone, source)
-            emissions = sum(len(variants) for variants in standalone.values())
-            state.update(tcm_sha256=result["tcm_sha256"], produce=dict(rebuilt_helpers=sorted(standalone),
-                         standalone_value_functions=sorted(standalone), value_function_emissions=emissions,
-                         compiled_definitions=[], rebuilt_kernels=[], helper_caller_relinks=0,
-                         sealed_caller_relinks=0, unified_root_emissions=0))
-            state.pop("link", None)
-            if request.get("files_only"):
-                (work / "file-manifest.json").write_bytes(encoded(result))
-            (work / "next.json").write_bytes(encoded(state))
-            if log:
-                log.write(f"compiled {emissions} typed value implementations; reused all caller entries")
-                log.finish()
-            return True
+            return _publish_functions(work, request, state, table, standalone, log)
         # The compiler compared the actual input and inferred return types.
         # The ordinary affected-entry action now checks the incompatible uses.
         request["body_only"] = False
@@ -224,6 +262,11 @@ def rebuild(work, request, recovery):
                 if deps["unreplayable_callables"] is None or set(helpers).intersection(deps["unreplayable_callables"]):
                     raise SliceUnavailable("Missing failed-configuration dependency information for this edit")
                 original = affected_entries(old.manifest, deps, edited, helpers)
+                if bound_edit and not attempted:
+                    from ._bound_functions import bound_plan
+                    plan = bound_plan(old, before, helpers[0], names[helpers[0]], original)
+                    if plan and _publish_bound(work, request, state, *plan, log):
+                        return True
             except SliceUnavailable as error:
                 # The root planner also checks retained device callers and
                 # rejected configurations before starting the compiler.

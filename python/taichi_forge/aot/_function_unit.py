@@ -71,7 +71,11 @@ def compile_bound_unit(source, operands, component, owner, kernel, signature, ac
         runtime.inside_kernel, runtime.current_kernel, kernel._deployment_context = True, kernel, capture
         compilation.thread_local_call = thread_local
         state, _ = capture.materialize_function(function, args)
-        contract = state.get("method_call_key")
+        if "method_call_key" in state:
+            contract = state["method_call_key"]
+        else:
+            from ._package_helper_relink import method_call_key
+            contract = method_call_key(function, args, capture, state)
         if (contract is None or contract[1] is None or json.loads(contract[1]) != operands
                 or not accepts_contract(contract[0])):
             return None
