@@ -30777,6 +30777,22 @@ def test_package_keeps_choices_reachable_on_another_target():
         assert device_resource(merged, "cuda")["excluded_static_pairs"] == restricted["excluded_static_pairs"]
 
 
+def test_package_skips_pair_unreachable_on_every_target():
+    from taichi_forge.aot._package_targets import common_resource_schema, device_resource
+
+    flag = {"kind": "static", "choices": [("bool", False), ("bool", True)]}
+    disabled = {**flag, "choices": [("bool", False)]}
+    gpu = {**flag, "excluded_static_pairs": [("constrained", True, True)]}
+    views = {target: {"projection": role, "constrained": flag}
+             for target, role in (("x64", disabled), ("cuda", gpu), ("vulkan", gpu))}
+    for schemas in (views, dict(reversed(views.items()))):
+        projection = common_resource_schema(schemas, pytest.fail)["projection"]
+        assert projection["excluded_static_pairs"] == gpu["excluded_static_pairs"]
+        cpu = device_resource(projection, "x64")
+        assert cpu["choices"] == disabled["choices"]
+        assert "excluded_static_pairs" not in cpu
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_rejects_an_uncompiled_declared_static_branch(tmp_path, monkeypatch):
     source = STATIC_DOMAIN_SOURCE.replace("result = 10", "result = self.unqualified_parameter")

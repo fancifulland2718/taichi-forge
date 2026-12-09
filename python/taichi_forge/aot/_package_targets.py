@@ -169,11 +169,20 @@ def common_resource_schema(schemas, fail):
         if kinds == {"static"}:
             if len({s.get("kernel_only") for s in present}) != 1:
                 fail(f"Inconsistent static resource role for {name!r}")
-            # A device-specific restriction cannot narrow the common library.
-            if "excluded_static_pairs" in item and any(
-                s is None or s.get("excluded_static_pairs") != item["excluded_static_pairs"] for s in views.values()
-            ):
-                item.pop("excluded_static_pairs")
+            # A device can rule out a pair explicitly, or never offer its value.
+            pairs = {tuple(pair) for view in present for pair in view.get("excluded_static_pairs", ())}
+            if pairs:
+                excluded = [
+                    pair for pair in sorted(pairs)
+                    if all(view is not None and (
+                        not any(tag == "bool" and value == pair[2] for tag, value in view["choices"])
+                        or any(tuple(rule) == pair for rule in view.get("excluded_static_pairs", ()))
+                    ) for view in views.values())
+                ]
+                if excluded:
+                    item["excluded_static_pairs"] = excluded
+                else:
+                    item.pop("excluded_static_pairs", None)
             item["choices"] = []
             for declaration in present:
                 for choice in declaration["choices"]:
