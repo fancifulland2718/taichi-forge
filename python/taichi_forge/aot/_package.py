@@ -2939,7 +2939,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         definition_name, argument_schema, constraints, dimensions)
                 if projection_key is not None:
                     cached = cache.previous_projection(projection_key, relocated_from=previous_key,
-                                                       symbol=compilation.symbol(code), functions=contract["functions"])
+                                                       symbol=compilation.symbol(code), contract=contract)
                     if cached is not None:
                         entry_manifest, selection, version = cached
                         symbol = entry_manifest["symbol"]

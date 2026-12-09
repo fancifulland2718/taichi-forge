@@ -586,10 +586,11 @@ class PackageBuildCache:
             return
         if self.relinker is not None:
             obj = json.loads(native)
-            leaves = self.relinker.observe(code, *observations, native=obj)
+            leaves = self.relinker.observe(code, *observations, facts, native=obj)
             native = json.dumps(obj, separators=(",", ":"))
             if leaves:
                 facts["typed_leaves"] = leaves
+            if leaves or facts.get("method_units"):
                 self.relinker.retain(obj, self.previous, self.call_offsets)
         if code.fixed_dependencies:
             # The emitter numbers trees in sorted source-ID order. Only group
@@ -641,7 +642,7 @@ class PackageBuildCache:
         except (KeyError, TypeError, ValueError):
             return None, None
 
-    def previous_projection(self, key, *, relocated_from=None, symbol=None, functions=None):
+    def previous_projection(self, key, *, relocated_from=None, symbol=None, contract=None):
         previous = self.previous.get("entry_projections")
         if not isinstance(previous, dict):
             return None
@@ -662,7 +663,7 @@ class PackageBuildCache:
             # The typed call was relocated with its ABI and capture bindings
             # intact. Only the implementation references in the projection moved.
             entry["symbol"] = symbol
-            entry["dependencies"]["functions"] = functions
+            entry["dependencies"].update(methods=contract["methods"], functions=contract["functions"])
             self.remember_projection(key, entry, selection, version)
         self.entry_projection_hits += 1
         return entry, selection, version
@@ -713,7 +714,7 @@ class PackageBuildCache:
                                             portable=self.build_settings["artifact_format"] == "unified-bc-library")
             facts["field_inputs"] = scope.field_inputs(context)
             if self.relinker is not None:
-                leaves = self.relinker.observe(context, context.outlined_values, context.inline_functions)
+                leaves = self.relinker.observe(context, context.outlined_values, context.inline_functions, facts)
                 if leaves:
                     facts["typed_leaves"] = leaves
             facts = _map_layout_facts(facts, self._store_layout)
@@ -899,6 +900,7 @@ class PackageBuildCache:
                     code._bind_arguments(declarations)
                 if changes:
                     entry["contract"]["functions"] = sorted((name, ref) for (_, name), ref in code.functions.items())
+                    entry["contract"]["methods"] = sorted(code.methods.items())
                 if allocation_updates or changes:
                     if allocation_updates:
                         # Dense descriptors are part of the entry binding. Reuse
@@ -914,7 +916,7 @@ class PackageBuildCache:
                         continue
                     if changes:
                         obj = json.loads(native)
-                        if not self.relinker.relocate(obj, changes[1], self.previous, old_symbol, symbol):
+                        if not self.relinker.relocate(obj, changes[1], self.previous, old_symbol, symbol, facts):
                             continue
                         native = json.dumps(obj, separators=(",", ":"))
                         if not allocation_updates:
@@ -926,7 +928,7 @@ class PackageBuildCache:
             restore = module._aot_builder._restore_build_object
             if not (restore(symbol, native, tree_ids) if tree_ids else restore(symbol, native)):
                 continue
-            if self.relinker and facts.get("typed_leaves"):
+            if self.relinker and (facts.get("typed_leaves") or facts.get("method_units")):
                 self.relinker.retain(json.loads(native), self.previous, self.call_offsets)
                 if changes:
                     self.relinker.restores += 1

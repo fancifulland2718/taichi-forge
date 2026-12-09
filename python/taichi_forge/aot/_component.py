@@ -2571,9 +2571,14 @@ class _Capture:
         if self._current_real_function is not None:
             self._current_real_function["definitions"].update(state["definitions"])
         if (compilation is not None and compilation.capture_cache is not None
-                and compilation.capture_cache.relinker is not None and not state["compiling"] and not state["captures"]):
+                and compilation.capture_cache.relinker is not None and not state["compiling"]):
             returns = state.get("inferred_return") or function.return_type
-            if (returns and len(returns) == 1
+            if function.classfunc and "dependencies" in state:
+                if "method_call_key" not in state:
+                    from ._package_helper_relink import method_call_key
+                    state["method_call_key"] = method_call_key(function, args, self, state)
+                self.outlined_values.add((function, state["key"].instance_id, state["method_call_key"]))
+            elif (not state["captures"] and returns and len(returns) == 1
                     and (id(returns[0]) in primitive_types.type_ids or isinstance(returns[0], MatrixType))
                     and all(id(arg.annotation) in primitive_types.type_ids or isinstance(arg.annotation, MatrixType)
                             for arg in function.arguments)):

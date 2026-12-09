@@ -35129,6 +35129,67 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
         assert package.module("scene").Scene().sample() == 21
 
 
+def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_result_abi(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    source = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.data_oriented
+        class Model:
+            def __init__(self):
+                scope = ti.experimental.ResourceScope(self)
+                scope.left = scope.field(ti.f32, shape=())
+                scope.right = scope.field(ti.f32, shape=())
+                scope.out = scope.field(ti.f32, shape=(2,))
+            @ti.func
+            def sample(self, i: ti.i32) -> (ti.f32, ti.i32):
+                value = ti.cast(self.left[None], ti.f32)
+                scaled = ti.max(value, 0.0)
+                return scaled, i
+            @ti.kernel
+            def first(self):
+                for i in range(2):
+                    value, index = self.sample(i)
+                    self.out[i] = value + index
+            @ti.kernel
+            def second(self):
+                for i in range(2):
+                    value, index = self.sample(i)
+                    self.out[i] = value - index
+        """)
+    src = tmp_path / "src"
+    src.mkdir()
+    module = _source_package(src, monkeypatch, source)
+    producer = tmp_path / "producer"
+    scaled = source.replace("ti.max(value,", "ti.max(2.0 * value,")
+    rebound = scaled.replace("self.left[None]", "self.right[None]")
+    fractional = rebound.replace("-> (ti.f32, ti.i32)", "-> (ti.f32, ti.f32)").replace(
+        "return scaled, i", "return scaled, ti.cast(i, ti.f32) + 0.5")
+    for stage, body, expected, offset in (
+        ("baseline", source, 3, 0), ("scale", scaled, 6, 0),
+        ("binding", rebound, 14, 0), ("result", fractional, 14, 0.5),
+    ):
+        (src / "definition_fixture/model.py").write_text(body, encoding="utf8")
+        cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="bound-helper",
+                                 unified_library=(src, producer))
+        out = tmp_path / stage
+        ti.aot.export_package(module, out, arch=[ti.cpu], artifact_format="unified-bc-library",
+                              source_root=src, build_cache=cache)
+        counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
+        if stage == "scale":
+            assert counts["helper_caller_relinks"] >= 1
+        elif stage != "baseline":
+            assert counts["helper_caller_relinks"] == 0
+        ti.reset()
+        with Runtime("x64") as runtime, load_package(runtime, out) as package:
+            model = package.host.Model()
+            model.left[None], model.right[None] = 3, 7
+            model.first()
+            np.testing.assert_array_equal(model.out.to_numpy(), [expected + offset, expected + offset + 1])
+            model.second()
+            np.testing.assert_array_equal(model.out.to_numpy(), [expected - offset, expected - offset - 1])
+
+
 def test_frozen_method_body_updates_all_template_bindings(tmp_path, monkeypatch):
     import os
     import subprocess

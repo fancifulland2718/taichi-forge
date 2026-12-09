@@ -83,7 +83,7 @@ class SealedCallers:
         from taichi_forge.aot._package_build_cache import _capture_digest, _map_entry_layouts
         from taichi_forge.aot._package_capture_cache import _callable, _source_facts
         from taichi_forge.aot._package_compilation import definition_symbol
-        from taichi_forge.aot._package_helper_relink import HelperRelinker
+        from taichi_forge.aot._package_helper_relink import HelperRelinker, _syntax_key
         from taichi_forge.lang._build_cache import value_digest
         from taichi_forge_runtime.aot._component_storage import encode_entry_documents
 
@@ -100,7 +100,7 @@ class SealedCallers:
                 for ref, syntax, variants in _payload(record)[2].get("typed_leaves", ()):
                     if tuple(ref[:2]) == self.ident:
                         for abi, unit in variants:
-                            key = tuple(ref), syntax, abi
+                            key = tuple(ref), _syntax_key(syntax), abi
                             if unit and relocator.compiled.setdefault(key, unit) != unit:
                                 raise SliceUnavailable("Ambiguous helper implementation for this ABI")
 
@@ -170,7 +170,7 @@ class SealedCallers:
             kernel = _callable(*facts["entry"][:2])._primal
             digest = _ComponentCode.contract_key(expanded["contract"])
             new = definition_symbol(SimpleNamespace(kernel=kernel, semantic_key=digest))
-            if not relocator.relocate(native, replacements, self.previous, symbol, new):
+            if not relocator.relocate(native, replacements, self.previous, symbol, new, facts):
                 raise SliceUnavailable("Caller has no independent relocatable unit")
             entry.update(semantic_key=digest, entry=new)
             expanded.update(semantic_key=digest, entry=new)

@@ -1,12 +1,15 @@
-"""Producer-only relocation of captured callers of typed, value-only helpers."""
+"""Producer-only relocation of captured callers of separately emitted helpers."""
 
+import ast
 import hashlib
 import json
+import math
 import zipfile
 from collections import defaultdict
 from functools import cached_property
 
-from taichi_forge.lang._function_library import resolves_tensor_constructor
+from taichi_forge.lang._build_cache import value_digest
+from taichi_forge.lang._function_library import _global_callable, resolves_tensor_constructor
 
 from ._component import _definition
 from ._package_capture_cache import _annotation, _callable, _syntax
@@ -25,6 +28,83 @@ def _map(pairs):
     return {row["key"]: row["value"] for row in pairs}
 
 
+def _syntax_key(syntax):
+    return syntax if isinstance(syntax, str) else json.dumps(syntax, separators=(",", ":"))
+
+
+def _coefficient_shape(function):
+    """Ignore a scale on a floating DSL local inside an ordinary numerical assignment."""
+    from taichi_forge.lang import ops
+    from taichi_forge.types import primitive_types
+
+    tree, _ = function._definition.acquire(cache=True)  # Private AST; never mutate the cached template.
+    locals_ = set()
+
+    def arithmetic(node):
+        if isinstance(node, ast.BinOp):
+            node.left, node.right = arithmetic(node.left), arithmetic(node.right)
+            if isinstance(node.op, ast.Mult):
+                for factor, value in ((node.left, node.right), (node.right, node.left)):
+                    if (isinstance(factor, ast.Constant) and type(factor.value) is float
+                            and math.isfinite(factor.value) and factor.value != 0
+                            and isinstance(value, ast.Name) and value.id in locals_):
+                        return value
+        elif isinstance(node, ast.Call):
+            callee = _global_callable(function, node.func)
+            if callee is ops.min or callee is ops.max:
+                node.args = [arithmetic(arg) for arg in node.args]
+        return node
+
+    for stmt in tree.body[0].body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            stmt.value = arithmetic(stmt.value)
+            name, value = stmt.targets[0].id, stmt.value
+            locals_.discard(name)
+            if (isinstance(value, ast.Call) and _global_callable(function, value.func) is ops.cast
+                    and len(value.args) == 2 and any(_global_callable(function, value.args[1]) is dtype
+                                                     for dtype in (primitive_types.f32, primitive_types.f64))):
+                locals_.add(name)
+    return value_digest(ast.dump(tree))
+
+
+def method_call_key(function, args, context, state):
+    """Describe one concrete owner call, including the callee's transitive reads and hidden argument order."""
+    from ._package_capture_cache import _LEXICAL_MAPS, _MAPS, Unavailable
+    from taichi_forge.lang.matrix import MatrixType
+    from taichi_forge.types import primitive_types
+
+    deps = state["dependencies"]
+    if (not function.classfunc or not function.return_type or state["recursive"] or state["local_index"] is not None
+            or deps.lexical or deps.fixed_groups or deps.resource_templates or deps.model_static_ranges or deps.model_blocks
+            or any(name not in context.component.declarations for name in state["captures"])):
+        return None
+    slots = []
+    for i in function.template_slot_locations:
+        value = args[i]
+        path = context._receiver_path(value)
+        if path is not None:
+            slots.append(("owner", path, type(value).__module__, type(value).__qualname__))
+        elif type(value) in (bool, int, float):
+            slots.append((type(value).__name__, value))
+        else:
+            return None
+    if not slots:
+        return None
+    types = [arg.annotation for i, arg in enumerate(function.arguments) if i not in function.template_slot_locations]
+    if any(id(t) not in primitive_types.type_ids and not isinstance(t, MatrixType) for t in (*types, *function.return_type)):
+        return None
+    maps = {key: list(getattr(deps, key).items()) for key in (*_MAPS, "capture_paths", "dense_access", "field_metadata")}
+    for key in _LEXICAL_MAPS:
+        maps[key] = [(fn.__module__, fn.__qualname__, name, value) for (fn, name), value in getattr(deps, key).items()]
+    try:
+        return value_digest((slots, [_annotation(arg.annotation) for arg in function.arguments],
+                             [_annotation(t) for t in function.return_type], maps, state["captures"],
+                             sorted(deps.record_equalities), sorted(deps.static_templates),
+                             {k: sorted(v) for k, v in state["input_requirements"].items()}))
+    except (TypeError, Unavailable):
+        return None
+
+
 class HelperRelinker:
     def __init__(self, workspace, syntax, files):
         self.workspace = workspace
@@ -32,25 +112,44 @@ class HelperRelinker:
         self.files = files
         self.formulas = {}
         self.compiled = {}
+        self.method_shapes = {}
         self.offsets = {}
         self.relocated = {}
         self.restores = 0
         self.rejections = 0
 
-    def observe(self, code, outlined, inlined, native=None):
+    def observe(self, code, outlined, inlined, facts, native=None):
         functions = _map(native.pop("producer_functions", ())) if native is not None else {}
         if native is not None:
             for digest, rows in _map(native.pop("producer_offsets", ())).items():
                 self.offsets[digest] = _map(rows)
         observed = defaultdict(list)
+        methods = defaultdict(list)
+        incomplete = set()
         referenced = {ref[:2] for ref in code.functions.values()}
+        bound = {ref[:2] for ref in code.methods.values()}
         for function, instance, result in outlined:
             src = function.func
             ident = (src.__module__, src.__qualname__)
-            if src in inlined or ident not in referenced:
+            contextual = function.classfunc
+            if src in inlined or ident not in (bound if contextual else referenced):
                 continue
             wrapper = getattr(_callable(*ident), "func", None)
             if getattr(wrapper, "func", None) is not src:
+                continue
+            handle = f"{src.__name__}_{function.func_id}_{instance}"
+            if contextual:
+                if result is None or handle not in functions:
+                    incomplete.add(ident)
+                    continue
+                unit = functions[handle]
+                if unit not in self.offsets:
+                    incomplete.add(ident)
+                    continue
+                if src not in self.method_shapes:
+                    self.method_shapes[src] = _coefficient_shape(function)
+                abi = value_digest((code.kernel.opt_level, result, self.method_shapes[src], sorted(self.offsets[unit])))
+                methods[ident].append((handle, abi, unit))
                 continue
             if src not in self.formulas:
                 self.formulas[src] = _local_formula(function)
@@ -58,10 +157,11 @@ class HelperRelinker:
                 continue
             abi = json.dumps([code.kernel.opt_level, [_annotation(a.annotation) for a in function.arguments],
                               _annotation(result)], sort_keys=True)
-            handle = f"{src.__name__}_{function.func_id}_{instance}"
             observed[ident].append((handle, abi, functions.get(handle)))
-        records = []
-        for ident, calls in observed.items():
+        records, method_records = [], []
+        for ident, calls in (*observed.items(), *methods.items()):
+            if ident in incomplete:
+                continue
             if native is not None:
                 owned = {handle for handle, _, _ in calls}
                 units = {digest for _, _, digest in calls}
@@ -74,39 +174,54 @@ class HelperRelinker:
             variants = sorted({(abi, digest) for _, abi, digest in calls})
             for abi, digest in variants:
                 if digest:
-                    key = ref, source, abi
+                    key = ref, _syntax_key(source), abi
                     if self.compiled.setdefault(key, digest) != digest:
                         self.compiled[key] = None
-            records.append([ref, source, variants])
+            (method_records if ident in methods else records).append([ref, source, variants])
+        if method_records:
+            facts["method_units"] = sorted(method_records)
         return sorted(records)
 
     def changes(self, facts, code):
-        """A normal capture must already have compiled each new typed leaf in this build."""
-        prior, replacements = {}, {}
-        for row in facts.get("typed_leaves", ()):
+        """Commit the substitutions only after a normal capture supplied every new implementation."""
+        if not self.compiled:
+            return None
+        edits, prior, replacements = [], {}, {}
+        methods = facts.get("method_units", ()) if hasattr(code, "methods") else ()
+        for row in (*facts.get("typed_leaves", ()), *methods):
             old, syntax, variants = row
             ident = tuple(old[:2])
             wrapper = _callable(*ident)
             new = _definition(wrapper)
             current_syntax, _ = _syntax(wrapper.func._definition, self.syntax, portable=True)
-            if new == tuple(old) and current_syntax == syntax:
+            current_key = _syntax_key(current_syntax)
+            if new == tuple(old) and current_key == _syntax_key(syntax):
                 continue
+            successors = []
             for variant in variants:
                 abi, unit = variant
-                current = self.compiled.get((new, current_syntax, abi)) if isinstance(current_syntax, str) else None
+                current = self.compiled.get((new, current_key, abi))
                 if current is None or unit and unit in replacements and replacements[unit] != current:
                     return None
                 if unit:
                     replacements[unit] = current
-                    variant[1] = current
+                successors.append([abi, current if unit else unit])
+            edits.append((row, old, new, current_syntax, successors))
+            prior[ident] = syntax
+        for row, old, new, current_syntax, successors in edits:
             for key, definition in code.functions.items():
                 if definition == tuple(old):
                     code.functions[key] = new
             for entry in facts["maps"]["functions"]:
                 if entry[-1] == old:
                     entry[-1] = list(new)
-            prior[ident] = syntax
-            row[:2] = new, current_syntax
+            for key, definition in getattr(code, "methods", {}).items():
+                if definition == tuple(old):
+                    code.methods[key] = new
+            for entry in facts["maps"]["methods"]:
+                if entry[-1] == old:
+                    entry[-1] = list(new)
+            row[:] = new, current_syntax, successors
         return (prior, replacements) if prior else None
 
     @cached_property
@@ -115,7 +230,7 @@ class HelperRelinker:
 
         return _CompressedMembers(self.files.enter_context(zipfile.ZipFile(self.workspace / "baseline.tcm")))
 
-    def relocate(self, native, replacements, previous, old_symbol, new_symbol):
+    def relocate(self, native, replacements, previous, old_symbol, new_symbol, facts):
         units = [native["unit"], *native["imports"]]
         if not replacements.keys() <= set(native["imports"]):
             return False
@@ -172,6 +287,11 @@ class HelperRelinker:
             return False  # Coalescing declarations requires ordinary LLVM emission.
         native["unit"] = updated[native["unit"]]
         native["imports"] = sorted(updated[u] for u in native["imports"])
+        # A parent of the edited function now has different child units. Its
+        # old contextual call record cannot seed another incremental edit.
+        if facts.get("method_units"):
+            facts["method_units"] = [row for row in facts["method_units"]
+                                     if all(updated.get(unit, unit) == unit for _, unit in row[2])]
         return True
 
     def retain(self, native, previous, current):
