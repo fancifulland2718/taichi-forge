@@ -30777,6 +30777,49 @@ def test_package_keeps_choices_reachable_on_another_target():
         assert device_resource(merged, "cuda")["excluded_static_pairs"] == restricted["excluded_static_pairs"]
 
 
+@pytest.mark.parametrize("narrow", [True, False])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_disjunctive_boolean_choices(tmp_path, monkeypatch, narrow):
+    source = STATIC_DOMAIN_SOURCE.replace(
+        "'third', choices=(False, True), kernel_only=True",
+        "'third', choices=(False,) if (self.first or self.second) else "
+        + ("(False, True)" if narrow else "(True,)"),
+    )
+    source = source.replace("'second', choices=(False, True), kernel_only=True", "'second', choices=(False, True)")
+    source = source.replace("        self.values = ti.field", """        scope.anchor = scope.field(ti.i32, shape=())
+        if self.first:
+            scope.left = scope.field(ti.i32, shape=(), initialization="zero")
+        if self.second:
+            scope.right = scope.field(ti.i32, shape=(), initialization="zero")
+        if self.third:
+            scope.extra = scope.field(ti.i32, shape=(), initialization="zero")
+        self.values = ti.field""")
+    start = source.index("        result = 0")
+    end = source.index("        return result", start)
+    source = source[:start] + """        result = 0
+        if ti.static(self.first):
+            result += 1 + self.left[None]
+        if ti.static(self.second):
+            result += 2 + self.right[None]
+        if ti.static(self.third):
+            result += 4 + self.extra[None]
+            if ti.static(self.first or self.second):
+                result = self.unreachable_input
+""" + source[end:]
+    package = _source_package(tmp_path, monkeypatch, source)
+    if not narrow:
+        with pytest.raises(ti.aot.PackageExportError, match="Disjunctive guards can only narrow"):
+            ti.aot.export_package(package, tmp_path / "sdk")
+        return
+    ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
+        for first, second, third in ((False, False, False), (False, False, True),
+                                     (True, False, False), (False, True, False), (True, True, False)):
+            instance = loaded.host.Model(3, first, second, third, 0)
+            instance.compute()
+            np.testing.assert_array_equal(instance.values.to_numpy(), np.arange(3) + first + 2 * second + 4 * third)
+
+
 def test_package_skips_pair_unreachable_on_every_target():
     from taichi_forge.aot._package_targets import common_resource_schema, device_resource
 
