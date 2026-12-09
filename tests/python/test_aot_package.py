@@ -35129,7 +35129,9 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
         assert package.module("scene").Scene().sample() == 21
 
 
-def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_result_abi(tmp_path, monkeypatch):
+@pytest.mark.parametrize("decorator", ("func", "real_func"))
+def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_result_abi(
+        tmp_path, monkeypatch, decorator):
     from taichi_forge_build import FrozenBuildCache
 
     source = textwrap.dedent("""\
@@ -35144,7 +35146,7 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
                 scope.left = scope.field(ti.f32, shape=())
                 scope.right = scope.field(ti.f32, shape=())
                 scope.out = scope.field(ti.f32, shape=(2,))
-            @ti.func
+            @ti.HELPER_DECORATOR
             def sample(self, i: ti.i32) -> (ti.f32, ti.i32):
                 value = ti.cast(self.left[None], ti.f32)
                 scaled = ti.max(value, 0.0)
@@ -35167,7 +35169,7 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
                 for i in range(2):
                     value, index = self.sample(i)
                     self.out[i] = value + self.extra_value()
-        """)
+        """).replace("HELPER_DECORATOR", decorator)
     src = tmp_path / "src"
     src.mkdir()
     module = _source_package(src, monkeypatch, source)

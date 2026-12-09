@@ -638,7 +638,7 @@ class Func:
                     # strides, affine mode and pointers, so retain that padding
                     # before flattening a scalar Field's descriptor.
                     if not args[i].shape:
-                        non_template_args.append(ops.cast(0, primitive_types.i32))
+                        non_template_args.append(Expr(0, dtype=primitive_types.i32))
                     non_template_args += _ti_core.get_external_tensor_real_func_args(
                         args[i].ptr, dbg_info
                     )
