@@ -2469,6 +2469,27 @@ class _Capture:
         return type(declaration) in (Array, _ExternalField) and axis.value < declaration.ndim
 
     def call_real_function(self, function, args):
+        state, args = self.materialize_function(function, args)
+        values, arguments = [], []
+        for name in state["captures"]:
+            if name is _LOCAL_TENSOR_INDEX:
+                values.append(self._local_tensor_slot()[0])
+                arguments.append(kernel_arguments.KernelArgument(primitive_types.i32, "__local_tensor_index"))
+                continue
+            if name in self.workspaces:
+                self._workspace_range(name, self._local_tensor_slot()[1])
+                values.append(self._workspace_operand(name))
+            else:
+                path = self.component._paths[name]
+                values.append(self.attribute(None, path[-1], prefix=path[:-1], _argument_binding=True))
+            arguments.append(kernel_arguments.KernelArgument(self.declarations[name].annotation, "__capture_" + name))
+        for name, paths in state.get("input_requirements", {}).items():
+            self.input_requirements.setdefault(name, set()).update(tuple(self.input_guards) + path for path in paths)
+        return function.func_call_rvalue(state["key"], args, capture_arguments=arguments, capture_values=values,
+                                         inferred_return=state.get("inferred_return"))
+
+    def materialize_function(self, function, args):
+        """Lower the typed callee and its resource contract without emitting a caller."""
         from taichi_forge._lib import core
         from taichi_forge.lang._local_tensor import is_model_value
 
@@ -2583,23 +2604,7 @@ class _Capture:
                     and all(id(arg.annotation) in primitive_types.type_ids or isinstance(arg.annotation, MatrixType)
                             for arg in function.arguments)):
                 self.outlined_values.add((function, state["key"].instance_id, returns[0]))
-        values, arguments = [], []
-        for name in state["captures"]:
-            if name is _LOCAL_TENSOR_INDEX:
-                values.append(self._local_tensor_slot()[0])
-                arguments.append(kernel_arguments.KernelArgument(primitive_types.i32, "__local_tensor_index"))
-                continue
-            if name in self.workspaces:
-                self._workspace_range(name, self._local_tensor_slot()[1])
-                values.append(self._workspace_operand(name))
-            else:
-                path = self.component._paths[name]
-                values.append(self.attribute(None, path[-1], prefix=path[:-1], _argument_binding=True))
-            arguments.append(kernel_arguments.KernelArgument(self.declarations[name].annotation, "__capture_" + name))
-        for name, paths in state.get("input_requirements", {}).items():
-            self.input_requirements.setdefault(name, set()).update(tuple(self.input_guards) + path for path in paths)
-        return function.func_call_rvalue(state["key"], args, capture_arguments=arguments, capture_values=values,
-                                         inferred_return=state.get("inferred_return"))
+        return state, args
 
     def resolve_template(self, ctx, value):
         if isinstance(value, _UniformTemplate):

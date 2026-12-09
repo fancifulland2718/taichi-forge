@@ -870,7 +870,8 @@ class PackageBuildCache:
                     continue
                 allocation_updates = {} if compilation.portable else None
                 fixed_bindings = {} if code.fixed_groups else None
-                changes = self.relinker.changes(facts, code) if self.relinker else None
+                changes = (self.relinker.changes(facts, code, (component, owner, signature, layouts))
+                           if self.relinker else None)
                 if not matches(code, facts, entry["contract"], self.capture_syntax, component, owner,
                                signature, resources, layouts,
                                portable=compilation.portable, allocation_updates=allocation_updates,

@@ -50,7 +50,7 @@ def _capture_signature(facts):
     # inventory and the compiled callables themselves are checked separately.
     # The same call signature, logical callees and guards can be captured
     # with or without native relocation information for a subsequent build.
-    inputs = {k: v for k, v in facts.items() if k not in ("sources", "maps", "typed_leaves", "method_units")}
+    inputs = {k: v for k, v in facts.items() if k not in ("sources", "maps", "typed_leaves", "method_units", "method_calls")}
     maps = dict(facts["maps"])
     for kind in ("functions", "methods"):
         maps[kind] = [[*row[:-1], row[-1][:2]] for row in maps[kind]]

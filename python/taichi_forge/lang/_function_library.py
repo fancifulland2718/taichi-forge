@@ -76,6 +76,27 @@ def _fresh_tensor_return(source, tree, value):
     return True
 
 
+def outlined_function(source, arguments, returns, *, infer_value=False, copy_values=True):
+    """Create a private typed callable for library capture or independent AOT compilation."""
+    from taichi_forge.lang.kernel_impl import Func, TaichiCallableTemplateMapper
+
+    function = copy.copy(source)
+    function.func_id = Func.function_counter
+    Func.function_counter += 1
+    function.arguments = arguments
+    function.return_type = returns
+    function._infer_value_return = infer_value
+    function.is_real_function = True
+    function._copy_value_arguments = copy_values
+    function.compiled = None
+    function.taichi_functions = {}
+    function._compiled_program = None
+    function._real_function_cache_variants = {}
+    function._next_real_function_variant_id = 0
+    function.mapper = TaichiCallableTemplateMapper(function.arguments, function.template_slot_locations)
+    return function
+
+
 class FunctionLibrary:
     # A consumer that lowers typed array references can retain the descriptor
     # across a helper call. Native LLVM calls use their ordinary expanded ABI.
@@ -193,7 +214,6 @@ class FunctionLibrary:
         from taichi_forge.lang._local_tensor import ModelTensor, is_model_value
         from taichi_forge.lang.any_array import AnyArray
         from taichi_forge.lang.expr import Expr
-        from taichi_forge.lang.kernel_impl import Func, TaichiCallableTemplateMapper
         from taichi_forge.lang.kernel_arguments import KernelArgument
         from taichi_forge.lang.matrix import Matrix, MatrixType, VectorType
         from taichi_forge.lang.simt.block import SharedArray
@@ -302,20 +322,7 @@ class FunctionLibrary:
         if dependencies is not None:
             identity = (identity, dependencies)
         if identity not in self._function_variants:
-            function = copy.copy(source)
-            function.func_id = Func.function_counter
-            Func.function_counter += 1
-            function.arguments = arguments
-            function.return_type = returns
-            function._infer_value_return = infer_value
-            function.is_real_function = True
-            function._copy_value_arguments = True
-            function.compiled = None
-            function.taichi_functions = {}
-            function._compiled_program = None
-            function._real_function_cache_variants = {}
-            function._next_real_function_variant_id = 0
-            function.mapper = TaichiCallableTemplateMapper(function.arguments, function.template_slot_locations)
+            function = outlined_function(source, arguments, returns, infer_value=infer_value)
             self._function_variants[identity] = function
             # The lifetime inventory keeps callable keys, including when a
             # source has several inferred value ABIs in the same transaction.

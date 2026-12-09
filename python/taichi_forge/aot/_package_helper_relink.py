@@ -97,10 +97,19 @@ def method_call_key(function, args, context, state):
     for key in _LEXICAL_MAPS:
         maps[key] = [(fn.__module__, fn.__qualname__, name, value) for (fn, name), value in getattr(deps, key).items()]
     try:
-        return value_digest((slots, [_annotation(arg.annotation) for arg in function.arguments],
-                             [_annotation(t) for t in function.return_type], maps, state["captures"],
-                             sorted(deps.record_equalities), sorted(deps.static_templates),
-                             {k: sorted(v) for k, v in state["input_requirements"].items()}))
+        inputs = [_annotation(arg.annotation) for arg in function.arguments]
+        key = value_digest((slots, inputs, [_annotation(t) for t in function.return_type],
+                            maps, state["captures"], sorted(deps.record_equalities), sorted(deps.static_templates),
+                            {k: sorted(v) for k, v in state["input_requirements"].items()}))
+        # The producer needs these typed operands to compile the function without a kernel expression.
+        # Retain the normal capture path for nested receivers and caller-owned operands.
+        replay = None
+        if (slots[0][:2] == ("owner", ()) and all(slot[0] != "owner" for slot in slots[1:])
+                and not getattr(function, "_infer_value_return", False)):
+            replay = _syntax_key((slots, inputs, getattr(function, "_copy_value_arguments", False),
+                                  getattr(function, "_backend_inline_function", False),
+                                  context.kernel._package_compilation.thread_local_call))
+        return key, replay
     except (TypeError, Unavailable):
         return None
 
@@ -113,6 +122,7 @@ class HelperRelinker:
         self.formulas = {}
         self.compiled = {}
         self.method_shapes = {}
+        self.method_calls = {}
         self.method_formula_edits = {}
         self.offsets = {}
         self.relocated = {}
@@ -149,7 +159,11 @@ class HelperRelinker:
                     continue
                 if src not in self.method_shapes:
                     self.method_shapes[src] = _coefficient_shape(function)
-                abi = value_digest((code.kernel.opt_level, result, self.method_shapes[src], sorted(self.offsets[unit])))
+                key, replay = result
+                shape = self.method_shapes[src]
+                abi = value_digest((code.kernel.opt_level, key, shape, sorted(self.offsets[unit])))
+                if replay and code.kernel.opt_level is None and not self.offsets[unit]:
+                    self.method_calls[abi] = [shape, json.loads(replay)]
                 methods[ident].append((handle, abi, unit))
                 continue
             if src not in self.formulas:
@@ -181,11 +195,44 @@ class HelperRelinker:
             (method_records if ident in methods else records).append([ref, source, variants])
         if method_records:
             facts["method_units"] = sorted(method_records)
+            self._record_method_calls(facts)
         return sorted(records)
 
-    def changes(self, facts, code):
-        """Commit the substitutions only after a normal capture supplied every new implementation."""
-        if not self.compiled:
+    def _record_method_calls(self, facts):
+        calls = {abi: self.method_calls[abi] for _, _, variants in facts.get("method_units", ())
+                 for abi, _ in variants if abi in self.method_calls}
+        if calls:
+            facts.setdefault("method_calls", {}).update(calls)
+
+    def compile_method(self, source, abi, recipe, code, binding):
+        """Recompile an outlined leaf using its recorded arguments and the current resource declarations."""
+        from ._function_unit import compile_bound_unit
+
+        if recipe is None or code.kernel.opt_level is not None:
+            return None
+        shape, operands = recipe
+        if source.func not in self.method_shapes:
+            self.method_shapes[source.func] = _coefficient_shape(source)
+        if self.method_shapes[source.func] != shape:
+            return None
+        component, owner, signature, layouts = binding
+        if not layouts.matches_static(code):
+            return None
+        body = compile_bound_unit(source, operands, component, owner, code.kernel, signature,
+                                  lambda key: value_digest((code.kernel.opt_level, key, shape, [])) == abi)
+        if body is None:
+            return None
+        digest = hashlib.sha256(body).hexdigest()
+        if digest not in self.offsets:
+            directory = self.workspace / "bodies" / "relinked"
+            directory.mkdir(exist_ok=True)
+            (directory / digest).write_bytes(body)
+            self.offsets[digest] = {}
+        return digest
+
+    def changes(self, facts, code, binding=None):
+        """Commit substitutions only when every edited callee has a compatible implementation."""
+        if not self.compiled and binding is None:
             return None
         edits, prior, replacements = [], {}, {}
         methods = facts.get("method_units", ()) if hasattr(code, "methods") else ()
@@ -201,7 +248,13 @@ class HelperRelinker:
             successors = []
             for variant in variants:
                 abi, unit = variant
-                current = self.compiled.get((new, current_key, abi))
+                key = new, current_key, abi
+                current = self.compiled.get(key)
+                if key not in self.compiled and binding is not None and row in methods:
+                    recipe = facts.get("method_calls", {}).get(abi)
+                    current = self.compile_method(wrapper.func, abi, recipe, code, binding)
+                    if current is not None:
+                        self.compiled[key] = current
                 if current is None or unit and unit in replacements and replacements[unit] != current:
                     return None
                 if unit:
@@ -228,7 +281,10 @@ class HelperRelinker:
                 if entry[-1] == old:
                     entry[-1] = list(new)
             row[:] = new, current_syntax, successors
-        return (prior, replacements) if prior else None
+        if prior:
+            self._record_method_calls(facts)
+            return prior, replacements
+        return None
 
     def rejected_changes(self, facts, observed):
         """Update callable identities. The failed prefix still checks its own bindings and missing resource."""
@@ -313,6 +369,9 @@ class HelperRelinker:
         if facts.get("method_units"):
             facts["method_units"] = [row for row in facts["method_units"]
                                      if all(updated.get(unit, unit) == unit for _, unit in row[2])]
+            if "method_calls" in facts:
+                active = {abi for _, _, variants in facts["method_units"] for abi, _ in variants}
+                facts["method_calls"] = {abi: call for abi, call in facts["method_calls"].items() if abi in active}
         return True
 
     def retain(self, native, previous, current):

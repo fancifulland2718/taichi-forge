@@ -1,5 +1,4 @@
 """Update independently outlined value functions using their recorded typed call contracts."""
-import copy
 import hashlib
 import importlib
 import inspect
@@ -96,29 +95,14 @@ def merge_routes(routes, removed, partial, incoming, implementations, *, sealed)
             implementations.pop(name, None)
 
 
-def _parameter(ti, descriptor):
-    if isinstance(descriptor, str):
-        return getattr(ti, descriptor, None)
-    if not isinstance(descriptor, list) or len(descriptor) != 3:
-        return None
-    structure = descriptor[0]
-    if structure[0] != "matrix" or structure[1][0] != "tensor":
-        return None
-    _, dtype, shape, _ = structure[1]
-    if len(shape) == 1:
-        return ti.types.vector(shape[0], getattr(ti, dtype))
-    if len(shape) == 2:
-        return ti.types.matrix(*shape, getattr(ti, dtype))
-    return None
-
-
 def compile_values(request, table):
     """First compile the edited functions themselves. A changed interface needs its users."""
     import taichi_forge as ti
     from taichi_forge._lib import core
     from taichi_forge.aot._package_capture_cache import _annotation
     from taichi_forge.lang import impl
-    from taichi_forge.lang._function_library import resolves_tensor_constructor
+    from taichi_forge.aot._function_unit import emit_function_unit, parameter_type
+    from taichi_forge.lang._function_library import outlined_function, resolves_tensor_constructor
     from taichi_forge.lang.exception import _UnsupportedValueReturn
     from taichi_forge.lang.kernel_impl import KernelArgument
     from ._kernel_edits import formula_return, independent_value_body
@@ -152,21 +136,19 @@ def compile_values(request, table):
             opt, inputs, output = json.loads(abi)
             if opt is not None:
                 break
-            args = [_parameter(ti, descriptor) for descriptor in inputs]
+            args = [parameter_type(descriptor) for descriptor in inputs]
             if len(args) != len(source.arguments) or any(a is None for a in args):
                 break
             if any(a.annotation is not inspect.Parameter.empty and
                    json.loads(json.dumps(_annotation(a.annotation))) != inp for a, inp in zip(source.arguments, inputs)):
                 break
-            fn = copy.copy(source)
-            fn.arguments = [KernelArgument(t, a.name, a.default) for t, a in zip(args, source.arguments)]
-            fn.is_real_function = fn._copy_value_arguments = True
-            fn._infer_value_return = source.return_type is None
-            fn.compiled, fn.taichi_functions = {}, {}
+            arguments = [KernelArgument(t, a.name, a.default) for t, a in zip(args, source.arguments)]
+            fn = outlined_function(source, arguments, source.return_type, infer_value=source.return_type is None)
+            fn._ensure_real_function_cache_current_program()
             before = rt.inside_kernel
             rt.inside_kernel = True
             try:
-                inferred = fn.do_compile(core.FunctionKey(attr, source.func_id, len(typed)), [None] * len(args), [None] * len(args))
+                inferred = fn.do_compile(core.FunctionKey(attr, fn.func_id, len(typed)), [None] * len(args), [None] * len(args))
             except _UnsupportedValueReturn:
                 # The edited helper needs the caller's ordinary return handling.
                 break
@@ -179,11 +161,7 @@ def compile_values(request, table):
                 ret = ret[0]
             if json.loads(json.dumps(_annotation(ret))) != output:
                 break
-            simplify = not impl.current_cfg().debug and impl.current_cfg().llvm_opt_level > 0 and (
-                impl.current_cfg().advanced_optimization or
-                core._get_compile_option_sources(impl.current_cfg()).get("compile_tier") == "frontend_default"
-                and core._get_compile_option_sources(impl.current_cfg()).get("advanced_optimization") == "derived")
-            typed[abi] = fn.taichi_functions[len(typed)]._emit_unified_value_function(simplify)
+            typed[abi] = emit_function_unit(fn, len(typed))
         else:
             result[name] = typed
     return result

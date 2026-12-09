@@ -35191,6 +35191,7 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
                               source_root=src, build_cache=cache)
         counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
         if stage == "scale":
+            assert counts["unified_root_emissions"] == 0
             assert counts["helper_caller_relinks"] >= 1
             assert counts["helper_rejection_reuses"] >= 1
         elif stage in ("binding", "result"):
