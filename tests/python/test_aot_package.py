@@ -35623,9 +35623,10 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     reference, _ = export("clean", tmp_path / "independent")
     assert files(removed) == files(reference)
 
-@pytest.mark.parametrize(("public_variants", "change_guard"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(("public_variants", "change_guard", "helper"),
+                         [(False, False, False), (True, False, False), (True, True, False), (True, True, True)])
 def test_frozen_method_resource_change_uses_public_variants_or_owning_root(tmp_path, monkeypatch, public_variants,
-                                                                          change_guard):
+                                                                          change_guard, helper):
     import os
     import subprocess
     import sys
@@ -35658,8 +35659,12 @@ class Meter:
     if change_guard:
         baseline = baseline.replace("        return value", "        if ti.static(self.wide):\n"
                                                             "            value += 4\n        return value")
+    if helper:
+        baseline = baseline.replace("    @ti.kernel\n    def read", "    @ti.func\n    def evaluate")
+        baseline += "    @ti.kernel\n    def read(self) -> ti.i32:\n        return self.evaluate()\n"
     meter.write_text(baseline)
-    (source / "peer.py").write_text("import taichi_forge as ti\n@ti.kernel\ndef value() -> ti.i32:\n    return 2\n")
+    peer_import = "from meter import Meter\n" if helper else ""
+    (source / "peer.py").write_text(peer_import + "import taichi_forge as ti\n@ti.kernel\ndef value() -> ti.i32:\n    return 2\n")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(source), os.environ.get("PYTHONPATH", "")]))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     script = (
@@ -35679,20 +35684,26 @@ class Meter:
 
     cache = tmp_path / "cache"
     initial = export("baseline", cache)
-    if change_guard:
+    if helper:
+        # Drop the use of the layout-dependent field, allowing the two
+        # receiver configurations to share one implementation.
+        meter.write_text(baseline.replace("if ti.static(self.wide):", "if value > 0:").replace(bias, ""))
+    elif change_guard:
         meter.write_text(baseline.replace("ti.static(self.wide)", "ti.static(not self.wide)"))
     else:
         meter.write_text(baseline.replace("value = self.left", "value = self.right"))
     edited = export("edited", cache)
     action, target = ("rebuilt_kernel", "meter.Meter.read") if public_variants else ("rebuilt_public_root", "meter")
+    if helper:
+        action, target = "rebuilt_helpers", ["meter.Meter.evaluate"]
     assert json.loads((cache / "unified/latest.json").read_bytes())["produce"][action] == target
     assert edited == export("reference", tmp_path / "independent")
     with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "edited") as package:
         for arguments in ([(False,), (True,)] if public_variants else [()]):
             instance = package.module("meter").Meter(*arguments)
             instance.initialize()
-            expected = 3 + 4 * int(not arguments[0]) if change_guard else 7
-            if public_variants:
+            expected = 3 + 4 * int(not arguments[0]) if change_guard and not helper else 7
+            if public_variants and not helper:
                 amount = 2 if arguments[0] else 1
                 instance.bias[None] = amount
                 expected += amount
@@ -35713,6 +35724,20 @@ def test_frozen_field_rebinding_requires_the_same_declared_layout():
     for different in (dict(layout, group="workspace"), dict(layout, shape=[3]),
                       dict(layout, element={"dtype": "f32"}), {}):
         assert not _same_field_slots(old, new, {"left": layout, "right": different})
+
+
+def test_frozen_family_relink_retires_last_optional_parameter_records():
+    from types import SimpleNamespace
+    from taichi_forge_build._unified_relink import _native_metadata
+
+    tables = {"unified_absent_inputs.json": {"vulkan": {"old": [3]}},
+              "value_parameters.json": {"types": ["i32"], "kernels": [
+                  {"key": "old", "value": [{"indices": [1], "type": 0}]}]}}
+    baseline = SimpleNamespace(index={"members": tables}, read=lambda n: json.dumps(tables[n]).encode())
+    part = SimpleNamespace(index={"members": {}})
+    for name, table in tables.items():
+        assert json.loads(_native_metadata(name, baseline, part, {}, (), (), retired={"unrelated"})) == table
+        assert _native_metadata(name, baseline, part, {}, (), {"new"}, retired={"old"}) == b""
 
 
 def test_frozen_method_family_follows_inheritance_and_host_call_domain(tmp_path):

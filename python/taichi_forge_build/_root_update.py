@@ -82,6 +82,35 @@ def _check_shared_tables(manifest, root):
             raise ValueError("Public root uses package-wide " + table)
 
 
+def complete_method_slice(old, part, actions):
+    """Ordinary bound kernels with value arguments need no external template caller."""
+    import inspect
+    import sys
+
+    names = set(actions)
+    for name in names:
+        module, cls, method = name.rsplit(".", 2)
+        owner = getattr(sys.modules.get(module), cls, None)
+        wrapper = inspect.getattr_static(owner, method, None)
+        primal = getattr(wrapper, "_primal", None)
+        if not getattr(wrapper, "_is_classkernel", False) or primal is None or primal.template_slot_locations != [0]:
+            return False
+    for view in (old, part):
+        m = view.manifest
+        if names.intersection(m.get("function_entries", {})) or names.intersection(m.get("closure_entries", {})):
+            return False
+        observed = set()
+        for row in m["entries"].values():
+            uses = names.intersection(row["definitions"])
+            if uses:
+                if any(a["kind"] != "value" for a in row["arguments"]):
+                    return False
+                observed.update(uses)
+        if names - observed:
+            return False
+    return True
+
+
 def plan(old, root, deps, definitions=None):
     def owns(name):
         return name in definitions if definitions is not None else belongs(name, root)
@@ -98,11 +127,11 @@ def plan(old, root, deps, definitions=None):
     # Graphs, value layouts, storage accessors and extensions can also name
     # kernels. The entry linker currently owns only ordinary dispatch records.
     tokens = {s.encode() for s in targets}
-    for n in old.index["members"]:
+    entry_indexes = {"__content__", "unified_abi.json", "value_parameters.json", "unified_absent_inputs.json"}
+    for n in old.index["members"].keys() - entry_indexes:
         if n.startswith(("component_entries/", "component_entry_blocks/", "component_contracts/", "signatures/")):
             continue
-        if n not in ("__content__", "unified_abi.json") and tokens.intersection(
-                re.findall(rb"[A-Za-z_][A-Za-z_0-9]*", old.read(n))):
+        if tokens.intersection(re.findall(rb"[A-Za-z_][A-Za-z_0-9]*", old.read(n))):
             raise ValueError("Native shared metadata references a replaced entry: " + n)
     return removed, targets
 
@@ -153,7 +182,7 @@ def _replace_method_entries(before, after, removed, added):
 
 
 def link(old, part, root, report, ownership, deps, current_deps, out, definitions=None):
-    from ._unified_relink import _write_entries, write_linked_manifest
+    from ._unified_relink import _native_metadata, _write_entries, write_linked_manifest
 
     prior, new = old.manifest, part.manifest
 
@@ -176,7 +205,14 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
                 # Keep each receiver's registration at its original position.
                 # The replacement table has the producer's declaration order.
                 selected = before.keys() & old_targets
-                if len(selected) != len(after) or (before.keys() - selected) & after.keys():
+                retained = before.keys() - selected
+                if not retained:
+                    m[table] = after
+                    continue
+                if not after:
+                    m[table] = {k: v for k, v in before.items() if k in retained}
+                    continue
+                if len(selected) != len(after) or retained & after.keys():
                     raise ValueError("Dispatch registration changed outside existing slots")
                 records = iter(after.items())
                 m[table] = dict(next(records) if k in selected else (k, v) for k, v in before.items())
@@ -264,11 +300,21 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     lines = sorted({s for s in content(old) if s.partition(":")[2] not in removed} |
                    {s for s in content(part) if s.partition(":")[2] in added})
     entry_records = ("component_entries/", "component_entry_blocks/", "component_contracts/", "signatures/")
+    entry_tables = {"value_parameters.json", "unified_absent_inputs.json"}
     for name, key in part.index["members"].items():
-        if name not in ("unified_abi.json", "__content__") and not name.startswith(entry_records):
-            if key != old.index["members"].get(name):
-                raise ValueError("Changed shared native table " + name)
+        if name in entry_tables or name in ("unified_abi.json", "__content__") or name.startswith(entry_records):
+            continue
+        if key != old.index["members"].get(name):
+            raise ValueError("Changed shared native table " + name)
+
+    def metadata(name):
+        if name == "__content__":
+            return "\n".join(lines).encode()
+        if name in entry_tables:
+            return _native_metadata(name, old, part, {}, (), added, retired=removed)
+        return None
+
     _write_entries(old, part, roots, m, removed, added, signatures,
-                   lambda name: "\n".join(lines).encode() if name == "__content__" else None,
-                   deps, current_deps, out / "code.tcm")
+                   metadata, deps, current_deps, out / "code.tcm",
+                   extra_tables=entry_tables.intersection(part.index["members"]))
     return write_linked_manifest(old.document, m, out), removed

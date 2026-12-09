@@ -175,9 +175,9 @@ def _value_types(table):
     return {r["key"]: [(s["indices"], table["types"][s["type"]]) for s in r["value"]] for r in table["kernels"]}
 
 
-def _rename_values(table, mapping, extra):
+def _rename_values(table, mapping, extra, retired):
     # The C++ writer interns types on first use in the sorted new kernel order.
-    rows = {mapping.get(name, name): values for name, values in _value_types(table).items()}
+    rows = {mapping.get(name, name): values for name, values in _value_types(table).items() if name not in retired}
     rows.update(extra)
     types, kernels = {}, []
     for name, values in sorted(rows.items()):
@@ -186,7 +186,7 @@ def _rename_values(table, mapping, extra):
     return dict(table, types=[json.loads(t) for t in types], kernels=kernels)
 
 
-def _native_metadata(name, old, part, mapping, sealed, additions):
+def _native_metadata(name, old, part, mapping, sealed, additions, *, retired=()):
     if name == "unified_absent_inputs.json":
         original = json.loads(old.read(name)) if name in old.index["members"] else {}
         current = json.loads(part.read(name)) if name in part.index["members"] else {}
@@ -194,12 +194,13 @@ def _native_metadata(name, old, part, mapping, sealed, additions):
             before, after = original.get(device, {}), current.get(device, {})
             if any(before.get(s) != after.get(new) for s, new in mapping.items() if s not in sealed):
                 raise ValueError("Changed optional input layout for " + device)
-        result = {device: dict(sorted((mapping.get(s, s), inputs) for s, inputs in rows.items()))
+        result = {device: dict(sorted((mapping.get(s, s), inputs) for s, inputs in rows.items() if s not in retired))
                   for device, rows in original.items()}
         for device, rows in current.items():
             if any(s in rows for s in additions):
                 result.setdefault(device, {}).update((s, rows[s]) for s in sorted(additions) if s in rows)
-        return encoded(result)
+        result = {d: v for d, v in result.items() if v}
+        return json.dumps(result, sort_keys=True, separators=(",", ":")).encode() if result else b""
     if name == "__content__":
         lines = []
         for line in old.read(name).decode().splitlines():
@@ -216,7 +217,8 @@ def _native_metadata(name, old, part, mapping, sealed, additions):
         after = _value_types(json.loads(part.read(name))) if name in part.index["members"] else {}
         if any(before.get(a) != after.get(b) for a, b in mapping.items() if a not in sealed):
             raise ValueError("Kernel value layout changed")
-        return encoded(_rename_values(table, mapping, {s: after[s] for s in additions if s in after}))
+        table = _rename_values(table, mapping, {s: after[s] for s in additions if s in after}, retired)
+        return encoded(table) if table["kernels"] else b""
     return None
 
 
@@ -316,6 +318,8 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
                     raw = encoded(signatures)
                 elif name in index["members"] or name in extra_tables:
                     raw = metadata(name)
+                    if raw == b"" and name in ("value_parameters.json", "unified_absent_inputs.json"):
+                        continue  # The full producer omits empty parameter tables.
                 else:
                     raw = part.read(name)
                 yield name, old.index["members"][name].removeprefix("records/") if raw is None else raw

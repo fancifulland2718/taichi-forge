@@ -396,10 +396,36 @@ def rebuild(work, request, recovery):
                 return False
             stage = work / "complete"
             stage.mkdir()
+            if dispatch and not (structural or family_root):
+                if (current_deps["unreplayable_callables"] is None
+                        or (callees - revisit).intersection(current_deps["unreplayable_callables"])):
+                    return False
+                try:
+                    mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers)
+                except SliceUnavailable:
+                    if (sealed or not helpers or kernels or selected_templates or request.get("interface_edits")
+                            or not request.get("body_only", True)):
+                        raise
+                    # The ordinary producer just built every selected method, including
+                    # its rejected configurations. A change in their partition can
+                    # replace these families together without compiling them again.
+                    family_definitions = set(actions) | set(helpers)
+                    public = [r for r in old.manifest["module_roots"]
+                              if all(_root_update.belongs(n, r) for n in family_definitions)]
+                    if len(public) != 1:
+                        raise
+                    family_root, = public
+                    try:
+                        if not _root_update.complete_method_slice(old, part, actions):
+                            raise SliceUnavailable("Incomplete ordinary method families in the selected build")
+                        ownership = _root_update.plan(old, family_root, deps, family_definitions)
+                    except ValueError as error:
+                        raise SliceUnavailable(str(error)) from error
+                    if log:
+                        log.write(f"relinking {len(actions)} affected method families from the selected build")
             if structural or family_root:
                 if family_root:
-                    # Only the method predicates changed. Refresh their source
-                    # rows from the producer's own import audit.
+                    # Refresh the edited methods or helpers from the producer's import audit.
                     report = dict(old.manifest["dependencies"])
                     sources = dict(report["missing_modules"])
                     for module in changed_modules:
@@ -413,10 +439,6 @@ def rebuild(work, request, recovery):
                         raise SliceUnavailable(str(error)) from error
                     raise
             elif dispatch:
-                if (current_deps["unreplayable_callables"] is None
-                        or (callees - revisit).intersection(current_deps["unreplayable_callables"])):
-                    return False
-                mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers)
                 handled = {"entries", "entry_bindings", "entry_families", "function_entries", "closure_entries"}
                 _check_other_bindings(old, targets, handled)
                 _check_other_bindings(part, targets.values(), handled)
