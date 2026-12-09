@@ -73,6 +73,13 @@ _HOST_SOURCE_POSITIONS = frozenset((
     "reference_declaration", "reference_assignment", "borrow_declaration",
 ))
 
+_DIRECT_OPTION_KEYS = _HOST_SOURCE_POSITIONS | {
+    "kind", "choices", "excluded_static_pairs", "kernel_only", "declaration_module", "declaration_owner",
+}
+_PREPARED_OPTION_KEYS = _DIRECT_OPTION_KEYS | {
+    "prepare_static", "dynamic_storage_condition", "input_presence_attribute", "nested_query_input",
+}
+
 
 def _capture_declaration(item):
     result = {key: value for key, value in item.items() if key not in _HOST_SOURCE_POSITIONS}
@@ -538,11 +545,12 @@ class PackageBuildCache:
                                 for view in item.get("_device_declarations", {}).values())):
                     fields[name] = (item, paths.pop(name, None))
                 elif (item["kind"] == "static" and path == (name,) and name not in paths
-                      and item.keys() - _HOST_SOURCE_POSITIONS <= {
-                          "kind", "choices", "excluded_static_pairs", "kernel_only", "declaration_module", "declaration_owner"}):
+                      and item.get("input_presence_attribute", name) == name
+                      and item.keys() <= (_PREPARED_OPTION_KEYS if item.get("prepare_static") else _DIRECT_OPTION_KEYS)):
                     # An ordinary owner option is observed through attribute()
                     # just like a field. Keep every choice in the exploration
-                    # key, but only a kernel reading this option depends on it.
+                    # key, including whether prepare supplies it. A capture
+                    # that stopped before the read can reuse the same proof.
                     fields[name] = (item, None)
                     options[name] = _capture_declaration(item)
                 else:

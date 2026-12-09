@@ -74,6 +74,33 @@ def test_outer_storage_guard_respects_projected_numerical_domain(projection):
     assert len(captures) == 1
 
 
+def test_prepare_option_invalidates_only_captures_that_read_it():
+    from types import SimpleNamespace
+    from taichi_forge.aot._package_build_cache import PackageBuildCache
+
+    kernel = SimpleNamespace(func=test_prepare_option_invalidates_only_captures_that_read_it,
+                             _package_factory_entry=True, opt_level=0)
+    cache = SimpleNamespace(objects_enabled=True, modules={__name__}, object_context="compiler")
+    owner = SimpleNamespace(_lexical_bindings={}, _source_scope_paths={}, _paths={"enabled": ("enabled",)},
+                            declarations={}, _symbolic_dimensions={})
+    option = dict(kind="static", choices=[("bool", False), ("bool", True)])
+
+    def scope(**attributes):
+        return PackageBuildCache.capture_scope(cache, kernel, {"enabled": {**option, **attributes}}, owner)
+
+    before = scope()
+    prepared = scope(prepare_static=True, dynamic_storage_condition=True, nested_query_input=True,
+                     input_presence_attribute="enabled")
+    assert before.configuration_key != prepared.configuration_key
+    assert before.key == prepared.key
+    observation = SimpleNamespace(used={}, methods={}, resource_templates={})
+    assert before.field_inputs(observation) == prepared.field_inputs(observation)
+    observation.used["enabled"] = True
+    assert before.field_inputs(observation) != prepared.field_inputs(observation)
+    assert scope(prepare_static=True, input_presence_attribute="other").key != before.key
+    assert scope(prepare_static=True, conditions={"other": True}).key != before.key
+
+
 def test_free_kernel_validation_uses_entry_headers():
     from types import SimpleNamespace
     from taichi_forge_runtime.aot._package_closures import _FunctionEntry
