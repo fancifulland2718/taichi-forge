@@ -1,4 +1,5 @@
 #include "taichi/program/sparse_matrix.h"
+#include "taichi/common/sparse_block_size.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2333,9 +2334,8 @@ SparseBsrPattern::SparseBsrPattern(Program *program,
               "Internal BSR patterns require positive block dimensions, got "
               "{} x {}.",
               block_rows, block_cols);
-  TI_ERROR_IF(block_size != 2 && block_size != 3 && block_size != 6 &&
-                  block_size != 12,
-              "Internal BSR patterns support block sizes 2, 3, 6, and 12, "
+  TI_ERROR_IF(!supported_bsr_block_size(block_size),
+              "Internal BSR patterns support block sizes 2 through 12, "
               "got {}.",
               block_size);
   TI_ERROR_IF(row_offsets.get_element_data_type() != PrimitiveType::i32 ||

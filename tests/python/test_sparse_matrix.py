@@ -1106,7 +1106,7 @@ def test_public_bsr_pattern_rejects_numpy_indices_without_fallback():
 
     row_offsets = ti.ndarray(dtype=ti.i32, shape=2)
     column_indices = ti.ndarray(dtype=ti.i32, shape=1)
-    with pytest.raises(TaichiRuntimeError, match="block_size must be one of"):
-        ti.linalg.SparsePattern.bsr(1, 1, 4, row_offsets, column_indices)
+    with pytest.raises(TaichiRuntimeError, match="block_size must be between"):
+        ti.linalg.SparsePattern.bsr(1, 1, 13, row_offsets, column_indices)
     with pytest.raises(TaichiRuntimeError, match="must be an integer"):
         ti.linalg.SparsePattern.bsr(1.5, 1, 2, row_offsets, column_indices)

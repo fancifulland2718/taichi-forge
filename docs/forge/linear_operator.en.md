@@ -575,19 +575,10 @@ keeping one ticket and zero block-sized scratch. This is dispatch composition,
 not kernel fusion. Permuted, overlapping, non-affine, or non-recordable layouts
 fail explicitly. GPU f64 composition also remains unsupported.
 
-`inverse_block_diagonal()` is the recordable fixed-linear preconditioner
-helper for common physics layouts. The caller supplies already inverted,
-row-major f32 blocks and must state `assume_spd=True`; Forge deliberately does
-not read them back, invert them, regularize them, or infer SPD. Sizes 1 through
-4 are supported on CPU, CUDA, and Vulkan. Each size has a statically specialized
-kernel and derives row/block offsets from the scalar index; only one constant-
-size topology word is snapshotted instead of an offset table proportional to
-the vector length. Compatible values-only updates copy only inverse values and
-use the ordinary immutable-generation rebind contract, which lets the same
-single-system or batched PCG Graph consume a refreshed preconditioner safely.
+`inverse_block_diagonal()` accepts flat row-major f32 inverse blocks of size 1 through 12. Use `assume_spd=True` for an SPD action in PCG. For general invertible blocks use `assume_nonsingular=True` and pass the operator as a fixed right preconditioner to GMRES. CPU GMRES consumes a stored diagonal BSR pattern (CSR for scalar blocks). On CUDA and Vulkan the compiled action can also consume affine subranges in a composite operator. On compatible numeric updates the same plan can consume new coefficients. The caller is responsible for checking failed blocks before publishing coefficients.
 
 `SmallBlockInverseBuilder` constructs those f32 row-major inverse blocks on
-the device for fixed block sizes 1 through 4. It provides direct `build()` and
+the device for fixed block sizes 1 through 12. It provides direct `build()` and
 one-dispatch `graph_action()` forms. Partial-pivot Gauss-Jordan
 elimination applies the requested nonnegative diagonal regularization and
 writes a scale-relative pivot decision: `pivot_tolerance` is multiplied by the
@@ -817,7 +808,7 @@ result = plan.solve(rhs)
 CPU supports identity-preconditioned `f32/f64` MINRES for every compatible
 CPU operator provider. CUDA and Vulkan support `f32` identity-preconditioned
 MINRES for fixed CSR/BSR and compiled providers. On CUDA and Vulkan, a fixed
-CSR may select `"jacobi"`, a fixed BSR with block size 2, 3, 6, or 12 may
+CSR may select `"jacobi"`, a fixed BSR with block size 2 through 12 may
 select `"block_jacobi"`, and a trusted device-native fixed-linear
 `LinearOperator` or `PreconditionerPlan` may be supplied directly. A MINRES
 preconditioner must be self-adjoint, positive-definite, and nonsingular;
@@ -1556,7 +1547,7 @@ model that coupling explicitly.
 | Compiled Graph | `f32` | `f32` | `f32` |
 | Identity | `f32`, `f64` | Unsupported | Unsupported |
 | Fixed-layout block diagonal | `f32`, `f64` | Qualified direct-affine leaves, `f32` | Qualified direct-affine leaves, `f32` |
-| Caller-supplied inverse block diagonal, sizes 1-4 | `f32` | `f32` | `f32` |
+| Caller-supplied inverse block diagonal, sizes 1–12 | `f32` | `f32` | `f32` |
 | Scale/shift/sum/compose | `f32`, `f64` | `f32` | `f32` |
 
 Kernel and Graph providers support rectangular shapes and explicit adjoints.
@@ -1608,7 +1599,7 @@ generation. A stored Jacobi/block-Jacobi PCG plan refreshes its numeric
 preconditioner before the next solve while retaining its pattern and Krylov
 workspace. Scalar CSR Jacobi stores diagonal reciprocals. BSR block-Jacobi
 stores a lower Cholesky factor for every diagonal block; supported block sizes
-are 2, 3, 6, and 12. Every block must be finite, symmetric, and positive
+are 2 through 12. Every block must be finite, symmetric, and positive
 definite. Invalid blocks fail explicitly without symmetrization,
 regularization, or fallback, and a failed refresh does not publish a new
 preconditioner generation. Topology changes require constructing a new

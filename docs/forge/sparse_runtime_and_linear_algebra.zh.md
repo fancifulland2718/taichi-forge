@@ -132,7 +132,7 @@ A = pattern.matrix(block_values)
 A.update_values(next_block_values)
 ```
 
-当前支持 2、3、6、12 的方形 block size。rectangular BSR operator 可执行 SpMV，
+当前支持 2 至 12 的方形 block size。rectangular BSR operator 可执行 SpMV，
 但 stored-matrix solver 要求 square operator。不要只为复用 BSR 而把 mixed KKT
 field padding 成统一 block size。
 
@@ -241,7 +241,7 @@ preconditioner 行为：
 
 `update_values()` 之后，fixed CSR/BSR CG 会在下次 solve 前刷新 numeric
 preconditioner，同时保留 immutable pattern 和 solve workspace。CSR Jacobi 保存
-diagonal reciprocal；BSR block-Jacobi 为 block size 2、3、6、12 保存 lower Cholesky
+diagonal reciprocal；BSR block-Jacobi 为 block size 2 至 12 保存 lower Cholesky
 factor，并要求每个 diagonal block 都有限、对称且正定。CUDA 与 Vulkan 在 device 上完成
 warm value-only refresh，保持 committed resource address 稳定，不经 host 传输完整 values
 或 factor，也不分配 device memory。不合法的 block 会明确失败，不执行正则化或 fallback。

@@ -1,4 +1,5 @@
 #include "taichi/program/program.h"
+#include "taichi/common/sparse_block_size.h"
 #include "taichi/runtime/native_operation.h"
 #include "taichi/runtime/native_sort.h"
 #include "taichi/runtime/native_scan.h"
@@ -9078,10 +9079,8 @@ std::size_t Program::vulkan_bsr_spmv(Ndarray *row_offsets,
   TI_ERROR_IF(block_rows == 0 || block_cols == 0 || block_nnz == 0,
               "Vulkan native BSR SpMV requires non-empty dimensions and "
               "storage.");
-  TI_ERROR_IF(block_size != 2 && block_size != 3 && block_size != 6 &&
-                  block_size != 12,
-              "Vulkan native BSR SpMV supports block sizes 2, 3, 6, and "
-              "12, got {}.",
+  TI_ERROR_IF(!supported_bsr_block_size(block_size),
+              "Vulkan native BSR SpMV supports block sizes 2 through 12, got {}.",
               block_size);
   TI_ERROR_IF(block_rows > std::numeric_limits<uint32_t>::max() ||
                   block_cols > std::numeric_limits<uint32_t>::max() ||
@@ -12715,10 +12714,9 @@ std::size_t Program::vulkan_sparse_block_cholesky_refresh(
                   block_nnz > std::numeric_limits<uint32_t>::max(),
               "Vulkan sparse block Cholesky refresh geometry must fit in "
               "non-zero uint32 ranges.");
-  TI_ERROR_IF(block_size != 2 && block_size != 3 && block_size != 6 &&
-                  block_size != 12,
+  TI_ERROR_IF(!supported_bsr_block_size(block_size),
               "Vulkan sparse block Cholesky refresh supports block sizes "
-              "2, 3, 6, and 12, got {}.",
+              "2 through 12, got {}.",
               block_size);
   TI_ERROR_IF(block_nnz >
                       std::numeric_limits<std::size_t>::max() /
@@ -12830,10 +12828,8 @@ std::size_t Program::vulkan_sparse_block_diagonal_apply(
                   block_rows > std::numeric_limits<uint32_t>::max(),
               "Vulkan sparse block diagonal apply block_rows must be in "
               "[1, UINT32_MAX].");
-  TI_ERROR_IF(block_size != 2 && block_size != 3 && block_size != 6 &&
-                  block_size != 12,
-              "Vulkan sparse block diagonal apply supports block sizes 2, "
-              "3, 6, and 12, got {}.",
+  TI_ERROR_IF(!supported_bsr_block_size(block_size),
+              "Vulkan sparse block diagonal apply supports block sizes 2 through 12, got {}.",
               block_size);
   TI_ERROR_IF(
       block_rows > std::numeric_limits<std::size_t>::max() / block_size ||

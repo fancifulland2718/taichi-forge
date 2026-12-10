@@ -1968,11 +1968,22 @@ OperatorMathematicalTraits block_diagonal_operator_traits(
   std::vector<OperatorTraitClaim> self_adjoint;
   std::vector<OperatorTraitClaim> positive_definite;
   std::vector<OperatorTraitClaim> positive_semidefinite;
+  std::vector<OperatorTraitClaim> nonsingular;
+  nonsingular.reserve(blocks.size());
   self_adjoint.reserve(blocks.size());
   positive_definite.reserve(blocks.size());
   positive_semidefinite.reserve(blocks.size());
   for (const auto &block : blocks) {
     const auto &block_traits = block.action().mathematical_traits();
+    if (block.action().descriptor().domain != block.action().descriptor().range) {
+      return {};
+    }
+    auto claim = block_traits.singular;
+    if (claim.known() && claim.value) {
+      traits.singular = structurally_derived_claim(claim);
+    }
+    claim.value = !claim.value;
+    nonsingular.push_back(claim);
     self_adjoint.push_back(block_traits.self_adjoint);
     positive_definite.push_back(block_traits.positive_definite);
     positive_semidefinite.push_back(
@@ -1984,6 +1995,13 @@ OperatorMathematicalTraits block_diagonal_operator_traits(
       structurally_derived_all_true_claim(positive_definite);
   traits.positive_semidefinite =
       structurally_derived_all_true_claim(positive_semidefinite);
+  if (!traits.singular.known()) {
+    auto all_invertible = structurally_derived_all_true_claim(nonsingular);
+    if (all_invertible.known()) {
+      all_invertible.value = false;
+      traits.singular = all_invertible;
+    }
+  }
   if (traits.positive_definite.known() &&
       traits.positive_definite.value) {
     traits.singular = {false, traits.positive_definite.provenance,

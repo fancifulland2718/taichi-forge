@@ -483,16 +483,10 @@ SolvePlan operator 或 fixed-linear preconditioner。private subview 每次外�
 这是 dispatch composition，不是 kernel fusion。permutation、overlap、non-affine 或不具备
 recordable 资格的 layout 会明确失败。GPU f64 composition 仍不支持。
 
-`inverse_block_diagonal()` 是面向常见物理布局的 recordable fixed-linear preconditioner
-helper。调用方提供已经求逆、row-major 的 f32 block，并必须声明 `assume_spd=True`；Forge
-不会回读、求逆、正则化或推断其 SPD 性质。CPU、CUDA、Vulkan 支持 block size 1 到 4。
-每种尺寸使用静态专门化 kernel，并从 scalar index 推导 row/block offset；operator 只快照
-一个常数大小的 topology word，不再持有随 vector 长度增长的 offset table。兼容的
-values-only update 只复制 inverse values，并使用普通 immutable-generation rebind 合同，
-因此同一个单系统或 batched PCG Graph 可以安全消费更新后的 preconditioner。
+`inverse_block_diagonal()` 接受按行排列的 f32 逆块，阶数为 1 至 12。用于 PCG 的 SPD 算子传入 `assume_spd=True`。对于一般可逆块，传入 `assume_nonsingular=True` 即可作为 GMRES 的固定右预条件。CPU GMRES 通过块对角 BSR 读入逆块（标量块用 CSR）。CUDA 和 Vulkan 使用编译后的核，也能消费组合算子中的向量子区间。数值更新后可沿用同一个求解计划。调用方负责在发布新系数前检查失败块。
 
 `SmallBlockInverseBuilder` 可在 device 上构造上述 f32 row-major inverse block，固定 block
-size 为 1 到 4。它同时提供 direct `build()` 与单 dispatch `graph_action()`。带 partial pivot 的
+size 为 1 到 12。它同时提供 direct `build()` 与单 dispatch `graph_action()`。带 partial pivot 的
 Gauss-Jordan 会应用调用方给出的非负对角 regularization；`pivot_tolerance` 会乘以
 regularized block 的最大绝对系数，因此 block 整体缩放不会改变状态判断。无法由 f32 kernel
 表示的控制值会在构造时失败。builder 为每个 block 写入 device-resident status：0 表示成功、
@@ -688,7 +682,7 @@ result = plan.solve(rhs)
 CPU 为所有兼容的 CPU operator provider 提供 identity-preconditioned `f32/f64` MINRES。
 CUDA 与 Vulkan 为 fixed CSR/BSR 和 compiled provider 提供 `f32`
 identity-preconditioned MINRES。在 CUDA/Vulkan 上，fixed CSR 可选择 `"jacobi"`，block
-size 为 2、3、6 或 12 的 fixed BSR 可选择 `"block_jacobi"`，也可直接提供可信的
+size 为 2 至 12 的 fixed BSR 可选择 `"block_jacobi"`，也可直接提供可信的
 device-native fixed-linear `LinearOperator` 或 `PreconditionerPlan`。MINRES preconditioner
 必须 self-adjoint、positive-definite 且 nonsingular；应用仍需保证所选 scalar Jacobi
 inverse 满足该数学合同。
@@ -1300,7 +1294,7 @@ operator/preconditioner 资源。大型 solve
 | Compiled Graph | `f32` | `f32` | `f32` |
 | Identity | `f32`、`f64` | 不支持 | 不支持 |
 | fixed-layout block diagonal | `f32`、`f64` | qualified direct-affine leaf，`f32` | qualified direct-affine leaf，`f32` |
-| 调用方提供的 inverse block diagonal，size 1-4 | `f32` | `f32` | `f32` |
+| 调用方提供的 inverse block diagonal，size 1–12 | `f32` | `f32` | `f32` |
 | Scale/shift/sum/compose | `f32`、`f64` | `f32` | `f32` |
 
 kernel/Graph provider 支持矩形 shape 和显式 adjoint。通用 `alpha/beta` apply 支持 CPU，
@@ -1348,7 +1342,7 @@ numeric generation。in-flight work 会继续保留其 pinned generation；后�
 观察新 generation。stored Jacobi/block-Jacobi PCG plan 会在下一次 solve 前刷新 numeric
 preconditioner，同时保留 pattern 与 Krylov workspace。scalar CSR Jacobi 保存 diagonal
 reciprocal；BSR block-Jacobi 为每个 diagonal block 保存 lower Cholesky factor，支持的
-block size 为 2、3、6 和 12。每个 block 都必须有限、对称且正定；不合法的 block 会明确
+block size 为 2 至 12。每个 block 都必须有限、对称且正定；不合法的 block 会明确
 失败，不会执行对称化、正则化或 fallback，失败的 refresh 也不会发布新的 preconditioner
 generation。topology 改变后必须构造新 operator。
 

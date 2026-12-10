@@ -54,7 +54,7 @@ from taichi_forge.linalg._vector_io import (
     vector_io_capabilities as _vector_io_capabilities,
     vector_view,
 )
-from taichi_forge.linalg.sparse_matrix import SparseMatrix
+from taichi_forge.linalg.sparse_matrix import SparseMatrix, SparsePattern, _BSR_BLOCK_SIZES
 from taichi_forge.types import f32, f64, i32
 
 
@@ -3124,31 +3124,21 @@ def identity(size, dtype=f32):
     )
 
 
-def inverse_block_diagonal(inverse_blocks, block_size, *, assume_spd):
-    """Builds a recordable scalar or small-block inverse action.
+def inverse_block_diagonal(inverse_blocks, block_size, *, assume_spd=False, assume_nonsingular=False):
+    """Construct a fixed-linear action from flat row-major f32 inverse blocks.
 
-    ``inverse_blocks`` is a flat row-major f32 ndarray containing independent
-    1x1, 2x2, 3x3, or 4x4 inverse blocks. No device-to-host validation is
-    performed. Passing ``assume_spd=True`` is therefore an explicit assertion
-    that every supplied block is symmetric positive definite and suitable as
-    a fixed-linear CG/PCG preconditioner. Numeric generations can later be
-    published with :meth:`LinearOperator.update_numeric` without rebuilding a
-    compatible Graph.
+    Sizes 1 through 12 are supported. The caller asserts that every block is
+    SPD or nonsingular, including after numeric updates. Validate the inverse
+    builder's per-block status before publishing new coefficients.
     """
-    inverse_blocks = _require_current_scalar_ndarray(
-        inverse_blocks, "inverse_blocks", dtype=f32
-    )
+    inverse_blocks = _require_current_scalar_ndarray(inverse_blocks, "inverse_blocks", dtype=f32)
     block_size = _require_positive_size(block_size, "block_size")
-    if block_size not in (1, 2, 3, 4):
-        raise TaichiRuntimeError(
-            "inverse_block_diagonal supports block_size 1, 2, 3, or 4"
-        )
-    if assume_spd is not True:
-        raise TaichiRuntimeError(
-            "inverse_block_diagonal requires assume_spd=True; Forge does "
-            "not read back or infer the mathematical validity of device "
-            "preconditioner coefficients"
-        )
+    if block_size != 1 and block_size not in _BSR_BLOCK_SIZES:
+        raise TaichiRuntimeError("inverse_block_diagonal supports block_size 1 through 12")
+    if type(assume_spd) is not bool or type(assume_nonsingular) is not bool:
+        raise TypeError("assume_spd and assume_nonsingular must be bool")
+    if not (assume_spd or assume_nonsingular):
+        raise TaichiRuntimeError("inverse_block_diagonal requires assume_spd=True or assume_nonsingular=True")
     coefficients = int(inverse_blocks.shape[0])
     block_coefficients = block_size * block_size
     if coefficients == 0 or coefficients % block_coefficients != 0:
@@ -3158,28 +3148,29 @@ def inverse_block_diagonal(inverse_blocks, block_size, *, assume_spd):
         )
     block_count = coefficients // block_coefficients
     size = block_count * block_size
+    if not assume_spd and _current_program().config().arch in (_ti_core.Arch.x64, _ti_core.Arch.arm64):
+        # CPU GMRES consumes raw host vectors through the sparse action.
+        # GPU Krylov and Graph can use the compiled affine action below.
+        offsets = ScalarNdarray(i32, (block_count + 1,))
+        columns = ScalarNdarray(i32, (block_count,))
+        offsets.from_numpy(np.arange(block_count + 1, dtype=np.int32))
+        columns.from_numpy(np.arange(block_count, dtype=np.int32))
+        if block_size == 1:
+            pattern = SparsePattern.csr(block_count, block_count, offsets, columns)
+        else:
+            pattern = SparsePattern.bsr(block_count, block_count, block_size, offsets, columns)
+        return LinearOperator.from_sparse_matrix(
+            pattern.matrix(inverse_blocks), traits=OperatorTraits(singular=False)
+        )
+
+    from taichi_forge.linalg._preconditioner_kernels import apply_inverse_kernel
+
     topology = ScalarNdarray(i32, (1,))
     topology.fill(block_size)
-    from taichi_forge.linalg._preconditioner_kernels import (
-        apply_inverse_blocks_1_f32,
-        apply_inverse_blocks_2_f32,
-        apply_inverse_blocks_3_f32,
-        apply_inverse_blocks_4_f32,
-    )
-
-    kernel = {
-        1: apply_inverse_blocks_1_f32,
-        2: apply_inverse_blocks_2_f32,
-        3: apply_inverse_blocks_3_f32,
-        4: apply_inverse_blocks_4_f32,
-    }[block_size]
-
     return LinearOperator.from_kernel(
-        kernel,
-        size,
-        topology,
+        apply_inverse_kernel(block_size), size, topology,
         numeric=inverse_blocks,
-        traits=OperatorTraits.spd(),
+        traits=OperatorTraits.spd() if assume_spd else OperatorTraits(singular=False),
     )
 
 
@@ -3362,7 +3353,7 @@ class _SmallBlockInverseGraphNode(NativeGraphNode):
 class SmallBlockInverseBuilder:
     """Builds independent row-major f32 inverse blocks on the device.
 
-    The builder has fixed block size/count and supports only sizes 1--4.
+    The builder has fixed block size/count and supports sizes 1--12.
     Status remains device resident: 0 is success, 1 is non-finite input or
     result, and 2 is a singular/ill-conditioned pivot. Failed blocks are
     written as zero. This primitive does not infer or assert SPD.
@@ -3378,8 +3369,8 @@ class SmallBlockInverseBuilder:
     ):
         self.block_size = _require_positive_size(block_size, "block_size")
         self.block_count = _require_positive_size(block_count, "block_count")
-        if self.block_size not in (1, 2, 3, 4):
-            raise TaichiRuntimeError("SmallBlockInverseBuilder supports block_size 1, 2, 3, or 4")
+        if self.block_size != 1 and self.block_size not in _BSR_BLOCK_SIZES:
+            raise TaichiRuntimeError("SmallBlockInverseBuilder supports block_size 1 through 12")
         try:
             requested_regularization = float(regularization)
         except (TypeError, ValueError, OverflowError) as exc:
@@ -3399,19 +3390,9 @@ class SmallBlockInverseBuilder:
         if self.pivot_tolerance <= 0.0:
             raise TaichiRuntimeError("pivot_tolerance must be finite and positive")
         self.coefficient_count = self.block_count * self.block_size * self.block_size
-        from taichi_forge.linalg._preconditioner_kernels import (
-            build_inverse_blocks_1_f32,
-            build_inverse_blocks_2_f32,
-            build_inverse_blocks_3_f32,
-            build_inverse_blocks_4_f32,
-        )
+        from taichi_forge.linalg._preconditioner_kernels import build_inverse_kernel
 
-        self._kernel = {
-            1: build_inverse_blocks_1_f32,
-            2: build_inverse_blocks_2_f32,
-            3: build_inverse_blocks_3_f32,
-            4: build_inverse_blocks_4_f32,
-        }[self.block_size]
+        self._kernel = build_inverse_kernel(self.block_size)
         self._program = _current_program()
 
     def _ensure_valid(self):

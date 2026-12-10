@@ -17,7 +17,7 @@ Choose in this order:
 | Physics workload | Preferred starting point |
 |---|---|
 | Regular pressure Poisson | `LinearOperator` + `MatrixFreeCG`, or fixed CSR + `SparseCG` when an explicit matrix is required |
-| Mass-spring or SPD implicit FEM | Fixed CSR/BSR + CG with Jacobi/block-Jacobi; use BSR for natural 2/3/6/12-DOF blocks |
+| Mass-spring or SPD implicit FEM | Fixed CSR/BSR + CG with Jacobi/block-Jacobi; use BSR for natural 2–12 DOF blocks |
 | Implicit MPM with a changing active grid | Use SNodes for spatial assembly, then publish compact DOFs and an explicit or matrix-free operator before iteration |
 | Per-step particle/contact adjacency | Count-scan-fill or sorted arrays for topology; this is assembly, not a solver choice |
 | Bilateral constraints or symmetric KKT | Complete symmetric CSR/BSR or a compiled self-adjoint operator + `experimental.SolvePlan(method="minres")`; the legacy `SparseMINRES` class remains CPU-only |
@@ -108,10 +108,14 @@ Do not traverse pointer/hash SNodes inside every solver iteration after active
 coordinates already have stable DOFs. Conversely, do not use CSR as an online
 spatial activation directory.
 
-Fixed BSR supports block sizes 2, 3, 6, and 12. It is useful when each mesh
+Fixed BSR supports block sizes 2 through 12. It is useful when each mesh
 node or rigid body naturally owns a small dense block. Mixed KKT fields such as
 `6 + 6 + 1/3` should not be padded into uniform 6-lane BSR merely to reuse a
 solver interface.
+
+### Implicit finite-volume transport
+
+Run `python -m taichi_forge.examples.simulation.implicit_fvm --arch cuda --cells 128 --steps 4 --check`. Choose `cpu` or `vulkan` for those backends. The optional check uses SciPy for a float64 reference at each step. Five concentrations share each periodic cell. Upwind flux couples adjacent cells and nonlinear transfer couples the species within each cell. One linearization of backward Euler gives a nonsymmetric five-by-five block system. The example assembles new coefficients on the device, builds pivoted diagonal inverses, updates the fixed right preconditioner and reuses a GMRES plan. Larger meshes use the same two blocks per cell. `--timings` synchronizes around assembly and solve.
 
 ## Supported provider matrix
 

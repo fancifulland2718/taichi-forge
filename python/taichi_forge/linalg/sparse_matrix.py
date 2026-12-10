@@ -28,6 +28,9 @@ def _require_current_scalar_ndarray(value, role, dtype=None, one_dimensional=Fal
     return value
 
 
+_BSR_BLOCK_SIZES = range(2, 13)
+
+
 class SparsePattern:
     """An immutable sparse topology shared by one or more numeric matrices.
 
@@ -135,7 +138,7 @@ class SparsePattern:
         row_offsets and column_indices must be one-dimensional scalar ti.i32
         ndarrays on the current runtime. Columns must be in range, strictly
         increasing, and unique within each block row. Supported block sizes
-        are 2, 3, 6, and 12.
+        range from 2 through 12.
         """
         geometry = {
             "block_rows": block_rows,
@@ -154,9 +157,9 @@ class SparsePattern:
             raise TaichiRuntimeError(
                 "SparsePattern.bsr block_rows and block_cols must be positive."
             )
-        if block_size not in (2, 3, 6, 12):
+        if block_size not in _BSR_BLOCK_SIZES:
             raise TaichiRuntimeError(
-                f"SparsePattern.bsr block_size must be one of 2, 3, 6, and 12, got {block_size}."
+                f"SparsePattern.bsr block_size must be between 2 and 12, got {block_size}."
             )
         row_offsets = _require_current_scalar_ndarray(
             row_offsets,
@@ -944,7 +947,7 @@ class SparseMatrix:
                 "internal_block_pcg": is_bsr,
             },
             "constraints": {
-                "supported_block_sizes": [2, 3, 6, 12] if is_bsr else None,
+                "supported_block_sizes": list(_BSR_BLOCK_SIZES) if is_bsr else None,
                 "block_solver_requires_square": is_bsr,
                 "public_builder_available": scalar_public,
                 "public_bsr_available": is_bsr,

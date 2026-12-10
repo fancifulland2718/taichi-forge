@@ -1,4 +1,5 @@
 #include "taichi/rhi/cuda/primitives/hierarchical_ptx.h"
+#include "taichi/common/sparse_block_size.h"
 
 #include "taichi/common/core.h"
 #include "taichi/program/primitive_workspace.h"
@@ -1611,8 +1612,7 @@ void driver_sparse_block_cholesky_refresh_f32(
     int block_size,
     void *stream) {
   TI_ERROR_IF(block_rows <= 0 || block_nnz <= 0 ||
-                  (block_size != 2 && block_size != 3 && block_size != 6 &&
-                   block_size != 12) ||
+                  !supported_bsr_block_size(block_size) ||
                   !values || !diagonal_block_offsets || !staging_factors ||
                   !status,
               "CUDA Driver sparse block Cholesky refresh received invalid "
@@ -1645,8 +1645,7 @@ void driver_sparse_block_diagonal_apply_f32(void *factor_blocks,
                                             int block_size,
                                             void *stream) {
   TI_ERROR_IF(block_rows <= 0 ||
-                  (block_size != 2 && block_size != 3 && block_size != 6 &&
-                   block_size != 12) ||
+                  !supported_bsr_block_size(block_size) ||
                   !factor_blocks || !input || !output,
               "CUDA Driver sparse block diagonal apply received invalid "
               "geometry or a null pointer.");

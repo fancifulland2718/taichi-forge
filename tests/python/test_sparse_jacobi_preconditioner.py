@@ -882,7 +882,7 @@ def test_stored_bsr_block_jacobi_cholesky_apply_refresh_and_failures():
         else "cpu"
     )
 
-    for block_size in (2, 3, 6, 12):
+    for block_size in (2, 3, 5, 6, 7, 8, 9, 12):
         row_offsets = ti.ndarray(dtype=ti.i32, shape=block_rows + 1)
         column_indices = ti.ndarray(dtype=ti.i32, shape=block_rows)
         row_offsets.from_numpy(np.arange(block_rows + 1, dtype=np.int32))
@@ -1060,7 +1060,7 @@ def test_stored_bsr_block_jacobi_cholesky_apply_refresh_and_failures():
 def test_cpu_f64_block_jacobi_cholesky_supports_all_block_sizes():
     block_rows = 2
     prog = ti.lang.impl.get_runtime().prog
-    for block_size in (2, 3, 6, 12):
+    for block_size in (2, 3, 5, 6, 7, 8, 9, 12):
         row_offsets = ti.ndarray(dtype=ti.i32, shape=block_rows + 1)
         column_indices = ti.ndarray(dtype=ti.i32, shape=block_rows)
         row_offsets.from_numpy(np.arange(block_rows + 1, dtype=np.int32))

@@ -1374,7 +1374,7 @@ class VulkanSparseMatrix final : public SparseMatrix {
 };
 
 // Internal Vulkan-only fixed-pattern BSR baseline. It mirrors the CUDA
-// 2/3/6/12 block contract while keeping Program-owned ndarray storage and
+// 2--12 block contract while keeping Program-owned ndarray storage and
 // generation-qualified command replay.
 class VulkanSparseBsrMatrix final : public SparseMatrix {
  public:

@@ -1,4 +1,5 @@
 #include "taichi/program/sparse_preconditioner.h"
+#include "taichi/common/sparse_block_size.h"
 
 #include "taichi/program/linear_operator.h"
 #include "taichi/program/program.h"
@@ -1029,8 +1030,7 @@ SparseBlockJacobiPreconditionerPlan::SparseBlockJacobiPreconditionerPlan(
   rows_ = matrix_->num_rows();
   TI_ERROR_IF(block_rows_ <= 0 ||
                   block_nnz_ <= 0 ||
-                  (block_size_ != 2 && block_size_ != 3 &&
-                   block_size_ != 6 && block_size_ != 12) ||
+                  !supported_bsr_block_size(block_size_) ||
                   rows_ != block_rows_ * block_size_ ||
                   matrix_->num_cols() != rows_,
               "Sparse block-Jacobi received invalid BSR geometry.");

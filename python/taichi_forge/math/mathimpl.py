@@ -722,7 +722,7 @@ def inverse(mat):  # pylint: disable=R1710
 
     Args:
         mat (:class:`taichi_forge.Matrix`): The matrix of which to take the inverse. \
-            Supports only 2x2, 3x3 and 4x4 matrices.
+            Square matrices larger than 4x4 use pivoted elimination.
 
     Returns:
         Inverse of the input matrix.

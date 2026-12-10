@@ -1,5 +1,7 @@
 """Recordable kernels for trusted scalar and small-block inverse actions."""
 
+from functools import lru_cache
+
 from taichi_forge.lang._ndrange import ndrange
 from taichi_forge.lang.impl import static
 from taichi_forge.lang.kernel_impl import func, kernel
@@ -23,7 +25,7 @@ def _build_inverse_block_f32(
     source_offset = block * static(block_size * block_size)
     state = 0
     matrix_scale = 0.0
-    for row, column in static(ndrange(block_size, block_size)):
+    for row, column in ndrange(block_size, block_size):
         value = blocks[source_offset + row * block_size + column]
         if row == column:
             value += regularization
@@ -37,10 +39,10 @@ def _build_inverse_block_f32(
         state = 2
     pivot_threshold = pivot_tolerance * matrix_scale
 
-    for pivot in static(range(block_size)):
+    for pivot in range(block_size):
         selected = pivot
         magnitude = abs(augmented[pivot, pivot])
-        for candidate in static(range(pivot + 1, block_size)):
+        for candidate in range(pivot + 1, block_size):
             candidate_magnitude = abs(augmented[candidate, pivot])
             if candidate_magnitude > magnitude:
                 magnitude = candidate_magnitude
@@ -50,179 +52,66 @@ def _build_inverse_block_f32(
         elif magnitude <= pivot_threshold and state == 0:
             state = 2
         if state == 0:
-            for column in static(range(block_size * 2)):
+            for column in range(block_size * 2):
                 swap = augmented[pivot, column]
                 augmented[pivot, column] = augmented[selected, column]
                 augmented[selected, column] = swap
             pivot_value = augmented[pivot, pivot]
-            for column in static(range(block_size * 2)):
+            for column in range(block_size * 2):
                 augmented[pivot, column] /= pivot_value
-            for row in static(range(block_size)):
+            for row in range(block_size):
                 if row != pivot:
                     factor = augmented[row, pivot]
-                    for column in static(range(block_size * 2)):
+                    for column in range(block_size * 2):
                         augmented[row, column] -= factor * augmented[pivot, column]
 
+    if state == 0:
+        for row, column in ndrange(block_size, block_size):
+            value = augmented[row, block_size + column]
+            if isnan(value) or isinf(value):
+                state = 1
     status[block] = state
-    for row, column in static(ndrange(block_size, block_size)):
-        value = augmented[row, block_size + column] if state == 0 else 0.0
-        if isnan(value) or isinf(value):
+    for row, column in ndrange(block_size, block_size):
+        inverse_blocks[source_offset + row * block_size + column] = (
+            augmented[row, block_size + column] if state == 0 else 0.0
+        )
+
+
+@lru_cache(maxsize=12)
+def build_inverse_kernel(block_size):
+    @kernel
+    def build(
+        block_count: i32,
+        regularization: f32,
+        pivot_tolerance: f32,
+        blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
+        inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
+        status: ndarray_type.ndarray(dtype=i32, ndim=1),
+    ):
+        for block in range(block_count):
+            _build_inverse_block_f32(
+                block_size, block, blocks, inverse_blocks, status,
+                regularization, pivot_tolerance,
+            )
+
+    return build
+
+
+@lru_cache(maxsize=12)
+def apply_inverse_kernel(block_size):
+    @kernel
+    def apply(
+        active_size: i32,
+        topology: ndarray_type.ndarray(dtype=i32, ndim=1),
+        inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
+        input: ndarray_type.ndarray(dtype=f32, ndim=1),
+        output: ndarray_type.ndarray(dtype=f32, ndim=1),
+    ):
+        for index in range(active_size):
+            vector_offset = (index // block_size) * block_size
             value = 0.0
-            status[block] = 1
-        inverse_blocks[source_offset + row * block_size + column] = value
+            for column in static(range(block_size)):
+                value += inverse_blocks[index * block_size + column] * input[vector_offset + column]
+            output[index] = value
 
-
-@kernel
-def build_inverse_blocks_1_f32(
-    block_count: i32,
-    regularization: f32,
-    pivot_tolerance: f32,
-    blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    status: ndarray_type.ndarray(dtype=i32, ndim=1),
-):
-    for block in range(block_count):
-        _build_inverse_block_f32(
-            1,
-            block,
-            blocks,
-            inverse_blocks,
-            status,
-            regularization,
-            pivot_tolerance,
-        )
-
-
-@kernel
-def build_inverse_blocks_2_f32(
-    block_count: i32,
-    regularization: f32,
-    pivot_tolerance: f32,
-    blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    status: ndarray_type.ndarray(dtype=i32, ndim=1),
-):
-    for block in range(block_count):
-        _build_inverse_block_f32(
-            2,
-            block,
-            blocks,
-            inverse_blocks,
-            status,
-            regularization,
-            pivot_tolerance,
-        )
-
-
-@kernel
-def build_inverse_blocks_3_f32(
-    block_count: i32,
-    regularization: f32,
-    pivot_tolerance: f32,
-    blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    status: ndarray_type.ndarray(dtype=i32, ndim=1),
-):
-    for block in range(block_count):
-        _build_inverse_block_f32(
-            3,
-            block,
-            blocks,
-            inverse_blocks,
-            status,
-            regularization,
-            pivot_tolerance,
-        )
-
-
-@kernel
-def build_inverse_blocks_4_f32(
-    block_count: i32,
-    regularization: f32,
-    pivot_tolerance: f32,
-    blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    status: ndarray_type.ndarray(dtype=i32, ndim=1),
-):
-    for block in range(block_count):
-        _build_inverse_block_f32(
-            4,
-            block,
-            blocks,
-            inverse_blocks,
-            status,
-            regularization,
-            pivot_tolerance,
-        )
-
-
-@kernel
-def apply_inverse_blocks_1_f32(
-    active_size: i32,
-    topology: ndarray_type.ndarray(dtype=i32, ndim=1),
-    inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    input: ndarray_type.ndarray(dtype=f32, ndim=1),
-    output: ndarray_type.ndarray(dtype=f32, ndim=1),
-):
-    for index in range(active_size):
-        output[index] = inverse_blocks[index] * input[index]
-
-
-@kernel
-def apply_inverse_blocks_2_f32(
-    active_size: i32,
-    topology: ndarray_type.ndarray(dtype=i32, ndim=1),
-    inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    input: ndarray_type.ndarray(dtype=f32, ndim=1),
-    output: ndarray_type.ndarray(dtype=f32, ndim=1),
-):
-    for index in range(active_size):
-        block = index // 2
-        row = index % 2
-        matrix_offset = block * 4 + row * 2
-        vector_offset = block * 2
-        output[index] = (
-            inverse_blocks[matrix_offset] * input[vector_offset]
-            + inverse_blocks[matrix_offset + 1] * input[vector_offset + 1]
-        )
-
-
-@kernel
-def apply_inverse_blocks_3_f32(
-    active_size: i32,
-    topology: ndarray_type.ndarray(dtype=i32, ndim=1),
-    inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    input: ndarray_type.ndarray(dtype=f32, ndim=1),
-    output: ndarray_type.ndarray(dtype=f32, ndim=1),
-):
-    for index in range(active_size):
-        block = index // 3
-        row = index % 3
-        matrix_offset = block * 9 + row * 3
-        vector_offset = block * 3
-        output[index] = (
-            inverse_blocks[matrix_offset] * input[vector_offset]
-            + inverse_blocks[matrix_offset + 1] * input[vector_offset + 1]
-            + inverse_blocks[matrix_offset + 2] * input[vector_offset + 2]
-        )
-
-
-@kernel
-def apply_inverse_blocks_4_f32(
-    active_size: i32,
-    topology: ndarray_type.ndarray(dtype=i32, ndim=1),
-    inverse_blocks: ndarray_type.ndarray(dtype=f32, ndim=1),
-    input: ndarray_type.ndarray(dtype=f32, ndim=1),
-    output: ndarray_type.ndarray(dtype=f32, ndim=1),
-):
-    for index in range(active_size):
-        block = index // 4
-        row = index % 4
-        matrix_offset = block * 16 + row * 4
-        vector_offset = block * 4
-        output[index] = (
-            inverse_blocks[matrix_offset] * input[vector_offset]
-            + inverse_blocks[matrix_offset + 1] * input[vector_offset + 1]
-            + inverse_blocks[matrix_offset + 2] * input[vector_offset + 2]
-            + inverse_blocks[matrix_offset + 3] * input[vector_offset + 3]
-        )
+    return apply

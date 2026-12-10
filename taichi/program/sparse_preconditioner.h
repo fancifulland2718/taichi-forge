@@ -121,7 +121,7 @@ std::unique_ptr<SparseJacobiPreconditionerPlan>
 make_sparse_jacobi_preconditioner_plan(Program *program,
                                        SparseMatrix &matrix);
 
-// Internal CPU/CUDA/Vulkan BSR baseline for 2/3/6/12-DOF dense diagonal
+// Internal CPU/CUDA/Vulkan BSR baseline for 2--12-DOF dense diagonal
 // blocks. Each diagonal block must be symmetric positive definite. The plan
 // keeps one row-major lower Cholesky factor per block row and applies the
 // logical inverse with forward/back substitution. It shares scalar Jacobi's

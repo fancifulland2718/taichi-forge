@@ -15,7 +15,7 @@
 | 物理workload | 当前优先起点 |
 |---|---|
 | 规则pressure Poisson | `LinearOperator` + `MatrixFreeCG`；只有需要显式矩阵时才用fixed CSR + `SparseCG` |
-| mass-spring或SPD implicit FEM | fixed CSR/BSR + CG和Jacobi/block-Jacobi；天然2/3/6/12-DOF block优先BSR |
+| mass-spring或SPD implicit FEM | fixed CSR/BSR + CG和Jacobi/block-Jacobi；天然2–12 DOF block优先BSR |
 | active grid变化的implicit MPM | 空间装配使用SNode；迭代前发布compact DOF和显式或matrix-free operator |
 | 每步particle/contact adjacency | 用count-scan-fill或sorted arrays建立拓扑；这属于装配，不是solver选择 |
 | bilateral constraint或对称KKT | 完整对称 CSR/BSR 或 compiled self-adjoint operator + `experimental.SolvePlan(method="minres")`；旧 `SparseMINRES` class 仍仅支持 CPU |
@@ -93,9 +93,13 @@ Schur complement、contact preconditioner 或 nonlinear outer policy。
 active coordinate已经获得稳定DOF后，不要在每轮solver iteration里继续遍历pointer/hash
 SNode；反过来也不要把CSR当成online spatial activation目录。
 
-fixed BSR支持2、3、6、12 block size，适合每个mesh node或rigid body天然拥有小型
+fixed BSR支持2 至 12 block size，适合每个mesh node或rigid body天然拥有小型
 dense block的场景。`6 + 6 + 1/3`这类mixed KKT field不应只为复用solver接口就
 padding成统一6-lane BSR。
+
+### 隐式有限体积输运示例
+
+运行 `python -m taichi_forge.examples.simulation.implicit_fvm --arch cuda --cells 128 --steps 4 --check`。后端也可以选 `cpu` 或 `vulkan`。仅在启用 `--check` 时需要 SciPy，用双精度稀疏直接法逐步核对。周期网格的每个单元保存五个组分，迎风通量耦合相邻单元，非线性转化耦合同一单元内的组分。对后向 Euler 做一次线性化得到非对称的五阶块系统。示例在设备上装配新系数并求对角块逆，更新固定右预条件，复用同一个 GMRES 计划。扩大网格时，每个单元仍只有两个非零块。`--timings` 在装配和求解边界同步计时。
 
 ## 支持的provider矩阵
 

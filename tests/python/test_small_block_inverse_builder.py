@@ -12,7 +12,7 @@ def _array(dtype, values):
     return result
 
 
-@pytest.mark.parametrize("block_size", [1, 2, 3, 4])
+@pytest.mark.parametrize("block_size", [1, 2, 3, 4, 5, 7, 8, 9, 12])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_small_block_inverse_builder_matches_numpy_and_graph(block_size):
     block_count = 3
@@ -51,10 +51,11 @@ def test_small_block_inverse_builder_matches_numpy_and_graph(block_size):
     with pytest.raises(RuntimeError, match="must be proven disjoint"):
         bindings.update(inverse=source)
     assert bindings.revision == revision
+    source.from_numpy((blocks * 2).reshape(-1))
     graph.run(bindings)
     assert graph.binding_statistics()["version_fast_replays"] == 3
     assert np.all(status.to_numpy() == 0)
-    np.testing.assert_allclose(output.to_numpy().reshape(blocks.shape), expected, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(output.to_numpy().reshape(blocks.shape), expected * 0.5, rtol=2e-5, atol=2e-5)
     assert graph._debug_info["nodes"][0]["dispatch_count"] == 1
 
 
@@ -175,3 +176,51 @@ def test_small_block_inverse_builder_rejects_unrepresentable_f32_controls():
         ti.linalg.SmallBlockInverseBuilder(2, 1, pivot_tolerance=1.0e-100)
     with pytest.raises(RuntimeError, match="representable as f32"):
         ti.linalg.SmallBlockInverseBuilder(2, 1, regularization=1.0e-100)
+
+
+@pytest.mark.parametrize("n", [5, 9])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_pivoted_nonsymmetric_blocks_and_failure_status(n):
+    rng = np.random.default_rng(73)
+    # Exercise row exchange, a spread of scales and nonfinite input.
+    good = np.triu(rng.uniform(-0.1, 0.1, (n, n)), 1) + np.diag(np.geomspace(0.01, 1.0, n))
+    good[[0, -1]] = good[[-1, 0]]
+    near = np.diag([1.0] * (n - 1) + [1e-10])
+    invalid = np.eye(n)
+    invalid[-1, -1] = np.inf
+    blocks = np.array([good, near, invalid], dtype=np.float32)
+    result = ti.linalg.SmallBlockInverseBuilder(n, len(blocks), pivot_tolerance=1e-7).build(_array(ti.f32, blocks))
+    np.testing.assert_array_equal(result.status.to_numpy(), [0, 2, 1])
+    inverse = result.inverse_blocks.to_numpy().reshape(blocks.shape).astype(np.float64)
+    np.testing.assert_array_equal(inverse[1:], 0)
+    backward = np.linalg.norm(good @ inverse[0] - np.eye(n), np.inf)
+    assert backward / (np.linalg.norm(good, np.inf) * np.linalg.norm(inverse[0], np.inf)) < 1e-6
+
+    action = ti.linalg.inverse_block_diagonal(_array(ti.f32, inverse[0].astype(np.float32)), n, assume_nonsingular=True)
+    assert action.traits["singular"]["known"] and not action.traits["singular"]["value"]
+    assert not action.traits["positive_definite"]["known"]
+    assert not action.traits["self_adjoint"]["known"]
+    composite = ti.linalg.block_diagonal((action, action))
+    assert composite.traits["singular"]["known"] and not composite.traits["singular"]["value"]
+    assert not composite.traits["positive_definite"]["known"]
+    rhs = np.arange(n, dtype=np.float32)
+    np.testing.assert_allclose(action.apply(_array(ti.f32, rhs)).to_numpy(), inverse[0] @ rhs, rtol=1e-5, atol=1e-5)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_small_block_inverse_clears_partial_output_on_overflow():
+    n = 9
+    block = np.eye(n, dtype=np.float32) * 1e-6 + np.diag(np.ones(n - 1, dtype=np.float32), 1)
+    result = ti.linalg.SmallBlockInverseBuilder(n, 1, pivot_tolerance=1e-7).build(_array(ti.f32, block))
+    np.testing.assert_array_equal(result.status.to_numpy(), [1])
+    np.testing.assert_array_equal(result.inverse_blocks.to_numpy(), 0)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_implicit_fvm_updates_same_plan_against_scipy():
+    pytest.importorskip("scipy")
+    from taichi_forge.examples.simulation.implicit_fvm import simulate
+
+    state = simulate(cells=32, steps=3, check=True)
+    assert np.min(state) > 0
+    assert state.sum(axis=1).mean() == pytest.approx(3.0, abs=2e-6)

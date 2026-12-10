@@ -143,7 +143,7 @@ A = pattern.matrix(block_values)
 A.update_values(next_block_values)
 ```
 
-Supported square block sizes are 2, 3, 6, and 12. Rectangular BSR operators are
+Supported square block sizes are 2 through 12. Rectangular BSR operators are
 valid for SpMV, but stored-matrix solvers require a square operator.
 Do not pad mixed KKT fields into one uniform block size merely to reuse BSR.
 
@@ -262,7 +262,7 @@ Preconditioner behavior:
 After `update_values()`, fixed CSR/BSR CG refreshes its numeric preconditioner
 before the next solve while retaining the immutable pattern and solve
 workspace. CSR Jacobi stores diagonal reciprocals. BSR block-Jacobi stores
-lower Cholesky factors for block sizes 2, 3, 6, and 12 and requires every
+lower Cholesky factors for block sizes 2 through 12 and requires every
 diagonal block to be finite, symmetric, and positive definite. CUDA and Vulkan
 perform warm value-only refreshes on the device with stable committed resource
 addresses, no complete-values or factor transfer through the host, and no
