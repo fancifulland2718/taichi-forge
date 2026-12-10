@@ -9,6 +9,7 @@ Use the documentation at your release tag for version-specific API details.
 
 | Version | Main additions |
 | --- | --- |
+| [0.7.3](#073) | General BSR sizes, nonsymmetric block preconditioning and an implicit FVM example |
 | [0.7.2](#072) | Selective AOT rebuilds, JIT and array fixes, numerical algorithms, autodiff and Vulkan graphics |
 | [0.7.1](#071) | Portable definition-based AOT libraries, consumer specialization, incremental builds and JIT fixes |
 | [0.7.0](#070) | Compilation improvements, AOT coverage and backend/autodiff fixes |
@@ -25,6 +26,16 @@ Use the documentation at your release tag for version-specific API details.
 | [0.3.0](#030)–[0.3.12](#0312) | Vulkan sparse/quantized support and sparse-runtime improvements |
 | [0.2.4](#024) | Compile/cache and memory diagnostics |
 | [0.1.0](#010)–[0.1.3](#013) | Forge package/import identity and toolchain |
+
+<a id="073"></a>
+
+## 0.7.3 (local candidate)
+
+- Fixed-pattern BSR supports every square block size from 2 through 12. Native SpMV and SPD Cholesky block-Jacobi retain their dtype and backend contracts. CUDA fixed BSR matrix construction still requires cuSPARSE 12.6.3 or later with `cusparseCreateBsr`.
+- `SmallBlockInverseBuilder` builds f32 inverses from size 1 through 12, with partial pivoting, diagonal regularization and a per-block device status. For nonsymmetric invertible blocks, `inverse_block_diagonal(..., assume_nonsingular=True)` supplies a fixed right preconditioner without asserting SPD. A five-species finite-volume example updates matrix and preconditioner values while reusing GMRES. [Solver guide](physics_sparse_solver_selection.en.md)
+- Set `TI_CUBLAS_LIBRARY_PATH` or `TI_CUSPARSE_LIBRARY_PATH` to a specific library file before starting Python to override discovery. An explicit load failure identifies the requested library. The CUDA PTX target floor for synchronized warp code now accounts for `activemask`.
+- The AOT exporter preserves static exclusions in fixed layouts, supports rebinding independent owner sequences, and can rebuild outlined method bodies from recorded typed interfaces after arithmetic edits.
+- Install the matching 0.7.3 frontend and runtime wheels together.
 
 <a id="072"></a>
 

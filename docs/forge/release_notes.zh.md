@@ -8,6 +8,7 @@
 
 | 版本 | 主要内容 |
 | --- | --- |
+| [0.7.3](#073) | 通用 BSR 块尺寸、非对称块预条件与隐式有限体积示例 |
 | [0.7.2](#072) | AOT 局部重建、JIT 与数组修复、数值算法、自动微分及 Vulkan 图形 |
 | [0.7.1](#071) | 按定义导出的通用 AOT 库、消费端特化、增量构建及 JIT 修复 |
 | [0.7.0](#070) | 编译改进、AOT 覆盖与后端/自动微分修复 |
@@ -24,6 +25,16 @@
 | [0.3.0](#030)–[0.3.12](#0312) | Vulkan sparse/quantized 与稀疏 runtime |
 | [0.2.4](#024) | 编译/缓存、内存诊断 |
 | [0.1.0](#010)–[0.1.3](#013) | Forge 包/导入名称与工具链 |
+
+<a id="073"></a>
+
+## 0.7.3（本地候选）
+
+- 固定拓扑 BSR 支持 2 至 12 的所有方块阶数。原生 SpMV 和 SPD Cholesky 块 Jacobi 沿用各后端的数据类型约束。CUDA 构造固定 BSR 矩阵仍要求 cuSPARSE 12.6.3 或更新版本并提供 `cusparseCreateBsr`。
+- `SmallBlockInverseBuilder` 支持 1 至 12 阶 f32 块，提供部分主元、对角正则化和设备端逐块状态。一般非对称可逆块可以通过 `inverse_block_diagonal(..., assume_nonsingular=True)` 构造固定右预条件。新增五组分有限体积示例，展示如何更新矩阵和预条件数值并复用 GMRES。[求解器使用指南](physics_sparse_solver_selection.zh.md)
+- 如需指定 cuBLAS 或 cuSPARSE，可在启动 Python 前把 `TI_CUBLAS_LIBRARY_PATH` 或 `TI_CUSPARSE_LIBRARY_PATH` 设为具体库文件。显式加载失败时会给出相应文件名。CUDA 对同步 warp 指令的最低 PTX 版本已覆盖 `activemask`。
+- AOT 导出保留固定布局中的静态排除条件，支持独立 owner 序列的重新绑定。已独立导出的成员函数修改算式后，可沿用记录的类型接口重建函数体。
+- 本地安装时，前端和 Runtime 均选择 0.7.3。
 
 <a id="072"></a>
 
