@@ -34,7 +34,7 @@
 - `SmallBlockInverseBuilder` 支持 1 至 12 阶 f32 块，提供部分主元、对角正则化和设备端逐块状态。一般非对称可逆块可以通过 `inverse_block_diagonal(..., assume_nonsingular=True)` 构造固定右预条件。新增五组分有限体积示例，展示如何更新矩阵和预条件数值并复用 GMRES。[求解器使用指南](physics_sparse_solver_selection.zh.md)
 - 如需指定 cuBLAS 或 cuSPARSE，可在启动 Python 前把 `TI_CUBLAS_LIBRARY_PATH` 或 `TI_CUSPARSE_LIBRARY_PATH` 设为具体库文件。显式加载失败时会给出相应文件名。CUDA 对同步 warp 指令的最低 PTX 版本已覆盖 `activemask`。
 - AOT 导出保留固定布局中的静态排除条件，支持独立 owner 序列的重新绑定。已独立导出的成员函数修改算式后，可沿用记录的类型接口重建函数体。
-- Windows 已验证 x64 和 RTX 5090 的 CUDA/Vulkan。在实测的 AMD Radeon 核显（设备 ID 0x13c0）上，9×9 求逆的 SPIR-V 通过验证后，驱动仍可能拒绝创建管线。该机可显式选择 CPU。
+- Windows 已验证 x64 和 RTX 5090 的 CUDA/Vulkan。8×8 和 9×9 块逆也已在 AMD Radeon 核显（设备 ID 0x13c0，驱动 32.0.21045.16010）上通过实测，包括 Vulkan 专用包和统一 LLVM 包的 AOT 特化调用。
 - 本地安装时，前端和 Runtime 均选择 0.7.3。
 
 <a id="072"></a>

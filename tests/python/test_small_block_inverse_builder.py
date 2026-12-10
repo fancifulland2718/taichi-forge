@@ -216,6 +216,50 @@ def test_small_block_inverse_clears_partial_output_on_overflow():
     np.testing.assert_array_equal(result.inverse_blocks.to_numpy(), 0)
 
 
+@pytest.mark.parametrize("artifact_format", [None, "unified-bc-library"], ids=["spirv", "unified"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_small_block_inverse_vulkan_aot_replay(tmp_path, artifact_format):
+    from contextlib import ExitStack, closing
+
+    from taichi_forge.linalg._preconditioner_kernels import build_inverse_kernel
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    module = ti.aot.Module(artifact_format=artifact_format)
+    for n in (8, 9):
+        module.add_kernel(build_inverse_kernel(n), name=f"inverse{n}")
+    path = tmp_path / "inverse.tcm"
+    module.archive(str(path))
+    ti.reset()
+
+    with Runtime("vulkan") as runtime, runtime.load_module(path) as library:
+        for n in (8, 9):
+            count = 4
+            with ExitStack() as stack:
+                source = stack.enter_context(closing(runtime.ndarray("f32", (count * n * n,))))
+                out = stack.enter_context(closing(runtime.ndarray("f32", (count * n * n,))))
+                status = stack.enter_context(closing(runtime.ndarray("i32", (count,))))
+                call = library.kernel(f"inverse{n}").bind(
+                    Scalar("i32", count), Scalar("f32", 0.0), Scalar("f32", 1e-7), source, out, status
+                )
+                with call.prepare(specialize=True, constant_args=(0,)) as prepared:
+                    matrices = np.zeros((count, n, n), np.float32)
+                    matrices[0] = (np.eye(n) + np.diag(np.full(n - 1, 0.25), 1))[::-1]
+                    matrices[2] = np.eye(n)
+                    matrices[2, -1, -1] = 0
+                    matrices[3, 0, 0] = np.nan
+                    expected_status = np.array([0, 2, 2, 1], np.int32)
+                    for _ in range(2):
+                        source.write(matrices.ravel())
+                        prepared.run()
+                        np.testing.assert_array_equal(np.frombuffer(status.read(), np.int32), expected_status)
+                        inverse = np.frombuffer(out.read(), np.float32).reshape(matrices.shape)
+                        good = expected_status == 0
+                        np.testing.assert_allclose(inverse[good], np.linalg.inv(matrices[good].astype(np.float64)))
+                        np.testing.assert_array_equal(inverse[expected_status != 0], 0)
+                        matrices = np.roll(matrices * 2, 1, axis=0)
+                        expected_status = np.roll(expected_status, 1)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_implicit_fvm_updates_same_plan_against_scipy():
     pytest.importorskip("scipy")

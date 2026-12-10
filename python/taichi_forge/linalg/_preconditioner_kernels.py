@@ -39,7 +39,10 @@ def _build_inverse_block_f32(
         state = 2
     pivot_threshold = pivot_tolerance * matrix_scale
 
-    for pivot in range(block_size):
+    # Invalid input has no pivots to process. Keep this bound data-dependent:
+    # a literal trip count can break Radeon Vulkan pipeline compilation.
+    pivot_count = block_size if state == 0 else 0
+    for pivot in range(pivot_count):
         selected = pivot
         magnitude = abs(augmented[pivot, pivot])
         for candidate in range(pivot + 1, block_size):
