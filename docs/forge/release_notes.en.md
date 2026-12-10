@@ -35,6 +35,7 @@ Use the documentation at your release tag for version-specific API details.
 - `SmallBlockInverseBuilder` builds f32 inverses from size 1 through 12, with partial pivoting, diagonal regularization and a per-block device status. For nonsymmetric invertible blocks, `inverse_block_diagonal(..., assume_nonsingular=True)` supplies a fixed right preconditioner without asserting SPD. A five-species finite-volume example updates matrix and preconditioner values while reusing GMRES. [Solver guide](physics_sparse_solver_selection.en.md)
 - Set `TI_CUBLAS_LIBRARY_PATH` or `TI_CUSPARSE_LIBRARY_PATH` to a specific library file before starting Python to override discovery. An explicit load failure identifies the requested library. The CUDA PTX target floor for synchronized warp code now accounts for `activemask`.
 - The AOT exporter preserves static exclusions in fixed layouts, supports rebinding independent owner sequences, and can rebuild outlined method bodies from recorded typed interfaces after arithmetic edits.
+- Windows qualification covers x64 and RTX 5090 CUDA/Vulkan. On the tested integrated AMD Radeon (device ID 0x13c0), the Vulkan driver intermittently rejected the 9×9 inverse pipeline after successful SPIR-V validation. The explicit CPU route is available on that machine.
 - Install the matching 0.7.3 frontend and runtime wheels together.
 
 <a id="072"></a>

@@ -171,7 +171,7 @@ The fixed-BSR contract remains deliberately explicit:
 
 - row offsets and column indices must be current-runtime scalar ti.i32 ndarrays;
 - the pattern must be non-empty, canonical, and have sorted unique columns in each block row;
-- supported block sizes are 2, 3, 6, and 12;
+- square blocks can have any size from 2 through 12;
 - CPU values may be f32 or f64; CUDA and Vulkan values are currently f32;
 - fixed BSR supports scalar Taichi ndarray SpMV and same-count value updates;
 - square fixed-pattern CPU BSR exposes f32/f64 `SparseCG`, and square
@@ -183,7 +183,9 @@ The fixed-BSR contract remains deliberately explicit:
   reuses the immutable pattern and four-vector solve workspace;
 - CUDA BSR PCG currently uses host scalar reductions to drive adaptive
   convergence. It is not a device-resident Graph loop;
-- rectangular BSR and Vulkan BSR do not expose a public solver yet;
+- rectangular BSR supports SpMV. For square Vulkan BSR, use a compatible
+  `ti.linalg.experimental.SolvePlan`. The implicit finite-volume example
+  uses GMRES with a fixed right preconditioner on CPU, CUDA and Vulkan;
 - element access, matrix-matrix algebra, and public direct solvers remain
   unavailable for BSR;
 - SparseMatrixBuilder remains a scalar CSR triplet builder and does not accept BSR.
