@@ -122,15 +122,21 @@ std::string get_lib_name_windows(const std::string &lib_name,
 bool CUDADriverBase::try_load_lib_any_version(
     const std::string &lib_name,
     const std::string &win_arch_name,
-    const std::vector<int> &versions_to_try) {
+    const std::vector<int> &versions_to_try,
+    const char *path_variable) {
+  if (path_variable) {
+    const char *path = std::getenv(path_variable);
+    if (path && *path) {
+      return load_lib(path, path);
+    }
+  }
   // Check if any versions of this lib are already loaded.
   for (auto version : versions_to_try) {
     std::string lib_name_linux = get_lib_name_linux(lib_name, version);
     std::string lib_name_windows =
         get_lib_name_windows(lib_name, win_arch_name, version);
     if (check_lib_loaded(lib_name_linux, lib_name_windows)) {
-      load_lib(lib_name_linux, lib_name_windows);
-      return true;
+      return load_lib(lib_name_linux, lib_name_windows);
     }
   }
 
@@ -456,16 +462,12 @@ CUSPARSEDriver &CUSPARSEDriver::get_instance() {
 }
 
 bool CUSPARSEDriver::load_cusparse() {
-  /*
-  Load the cuSparse lib whose version follows the CUDA driver's version.
-  See load_cusolver() for more information.
-  */
-  // Get the CUDA Driver's version
-  int cuda_version = CUDADriver::get_instance().get_version_major();
-  // Try to load the cusparse lib whose version is derived from the CUDA driver
-  cusparse_loaded_ = try_load_lib_any_version("cusparse", "64_",
-                                              {cuda_version, cuda_version - 1});
-  if (!cusparse_loaded_) {
+  std::lock_guard<std::mutex> load_guard(load_lock_);
+  if (is_loaded())
+    return true;
+  const int cuda_version = CUDADriver::get_instance().get_version_major();
+  if (!try_load_lib_any_version("cusparse", "64_", {cuda_version, cuda_version - 1},
+                                "TI_CUSPARSE_LIBRARY_PATH")) {
     return false;
   }
 #define PER_CUSPARSE_FUNCTION(name, symbol_name, ...) \
@@ -636,7 +638,8 @@ bool CUSPARSEDriver::load_cusparse() {
   capabilities_.generic_bsr_spmv_available =
       capabilities_.bsr_descriptor_available && cpSpMV.available() &&
       version_at_least(12, 6, 3);
-  return cusparse_loaded_;
+  cusparse_loaded_.store(true, std::memory_order_release);
+  return true;
 }
 
 CUSOLVERDriver::CUSOLVERDriver() {
@@ -691,7 +694,8 @@ bool CUBLASDriver::load_cublas() {
    */
   const int cuda_version = CUDADriver::get_instance().get_version_major();
   if (!try_load_lib_any_version("cublas", "64_",
-                                {cuda_version, cuda_version - 1, 11, 10})) {
+                                {cuda_version, cuda_version - 1, 11, 10},
+                                "TI_CUBLAS_LIBRARY_PATH")) {
     return false;
   }
 #define PER_CUBLAS_FUNCTION(name, symbol_name, ...) \

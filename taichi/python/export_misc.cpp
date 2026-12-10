@@ -3,6 +3,8 @@
     The use of this software is governed by the LICENSE file.
 *******************************************************************************/
 
+#include <cstdlib>
+
 #include "taichi/rhi/metal/metal_api.h"
 #include "taichi/runtime/gfx/runtime.h"
 #include "taichi/rhi/dx/dx_api.h"
@@ -181,12 +183,14 @@ py::dict probe_cuda_external_library(const std::string &provider_id,
       cuda_major * 1000 + cuda_driver.get_version_minor() * 10;
   native_facts["cuda_driver_api_version"] = cuda_driver_api_version;
   std::string library_name;
+  const char *configured_path = nullptr;
   std::vector<int> versions;
   std::string provider_abi;
   std::vector<std::string> required_symbols;
   std::vector<std::string> optional_symbols;
   if (provider_id == "cublas") {
     library_name = "cublas";
+    configured_path = std::getenv("TI_CUBLAS_LIBRARY_PATH");
     versions = {cuda_major, cuda_major - 1, 11, 10};
     provider_abi = "cublas-dynamic-symbols-v1";
     required_symbols = {"cublasCreate_v2", "cublasDestroy_v2",
@@ -197,6 +201,7 @@ py::dict probe_cuda_external_library(const std::string &provider_id,
     native_facts["operation_contract"] = "gemm_f32";
   } else if (provider_id == "cusparse") {
     library_name = "cusparse";
+    configured_path = std::getenv("TI_CUSPARSE_LIBRARY_PATH");
     versions = {cuda_major, cuda_major - 1};
     provider_abi = "cusparse-dynamic-symbols-v1";
     required_symbols = {
@@ -244,7 +249,9 @@ py::dict probe_cuda_external_library(const std::string &provider_id,
     native_facts["workspace_allocation_check"] = "deferred_to_plan_creation";
   }
 
-  auto candidates = cuda_external_library_candidates(library_name, versions);
+  const auto candidates = configured_path && *configured_path
+                              ? std::vector<std::string>{configured_path}
+                              : cuda_external_library_candidates(library_name, versions);
   (void)library_path;
   std::unique_ptr<TransientExternalLibrary> loader;
   std::string selected_candidate;

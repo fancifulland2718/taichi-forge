@@ -279,7 +279,8 @@ class CUDADriverBase {
 
   bool try_load_lib_any_version(const std::string &lib_name,
                                 const std::string &win_arch_name,
-                                const std::vector<int> &versions_to_try);
+                                const std::vector<int> &versions_to_try,
+                                const char *path_variable = nullptr);
 
   bool disabled_by_env_{false};
 };
@@ -591,11 +592,12 @@ class CUSPARSEDriver : protected CUDADriverBase {
   bool load_cusparse();
 
   CUSPARSEProviderCapabilities capabilities() const {
-    return capabilities_;
+    return cusparse_loaded_.load(std::memory_order_acquire) ? capabilities_
+                                                            : CUSPARSEProviderCapabilities{};
   }
 
   inline bool is_loaded() {
-    return cusparse_loaded_;
+    return cusparse_loaded_.load(std::memory_order_acquire);
   }
 
   const std::string &loaded_library_name() const {
@@ -605,7 +607,8 @@ class CUSPARSEDriver : protected CUDADriverBase {
  private:
   CUSPARSEDriver();
   std::mutex lock_;
-  bool cusparse_loaded_{false};
+  std::mutex load_lock_;
+  std::atomic<bool> cusparse_loaded_{false};
   CUDADriverFunction<int, int *> cp_get_property_;
   CUSPARSEProviderCapabilities capabilities_;
 };

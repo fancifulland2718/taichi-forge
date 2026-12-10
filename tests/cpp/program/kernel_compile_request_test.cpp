@@ -44,7 +44,7 @@ TEST(KernelCompileRequest, ResolvesCudaTargetsWithoutBorrowingProducerCapabiliti
   explicit_caps.set(DeviceCapability::cuda_compute_capability, 60);
   const auto target = resolve_kernel_target(Arch::cuda, explicit_caps, CompilePurpose::aot, 120);
   EXPECT_EQ(target.source, CompileTargetSource::explicit_target);
-  EXPECT_EQ(target.capabilities.get(DeviceCapability::cuda_ptx_version), 60);
+  EXPECT_EQ(target.capabilities.get(DeviceCapability::cuda_ptx_version), 62);
   EXPECT_FALSE(explicit_caps.contains(DeviceCapability::cuda_ptx_version));
   explicit_caps.set(DeviceCapability::cuda_ptx_version, 50);
   EXPECT_ANY_THROW(resolve_kernel_target(Arch::cuda, explicit_caps, CompilePurpose::aot, 120));
