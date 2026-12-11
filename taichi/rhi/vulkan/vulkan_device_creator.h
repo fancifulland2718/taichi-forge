@@ -107,6 +107,7 @@ class TI_DLL_EXPORT VulkanDeviceCreator {
 
  private:
   void create_instance(uint32_t vk_api_version, bool manual_create);
+  void destroy() noexcept;
   void setup_debug_messenger();
   void pick_physical_device(VkSurfaceKHR test_surface,
                             std::optional<uint32_t> device_index);

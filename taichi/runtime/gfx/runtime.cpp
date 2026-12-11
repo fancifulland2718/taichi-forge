@@ -4112,10 +4112,8 @@ GfxRuntime::GraphReplayState GfxRuntime::record_fixed_graph(
     auto *stream = graphics_queue && !independent_graphics
                        ? graphics_device->get_graphics_stream()
                        : device_->get_compute_stream();
-    auto [primary, status] = stream->new_command_list_unique();
-    TI_ERROR_IF(status != RhiResult::success,
-                "Prepared Vulkan Graph command allocation failed");
-    commands = std::move(primary);
+    commands =
+        create_command_list_checked(*stream, "recording a prepared graph");
   }
   commands->memory_barrier();
   std::size_t kernel_index = 0;
@@ -4177,11 +4175,9 @@ GfxRuntime::GraphReplayState GfxRuntime::record_fixed_graph(
     if (operation.external) {
       if (independent_graphics) {
         prefix_commands = std::move(commands);
-        auto [graphics, status] =
-            graphics_device->get_graphics_stream()->new_command_list_unique();
-        TI_ERROR_IF(status != RhiResult::success,
-                    "Independent graphics command allocation failed");
-        commands = std::move(graphics);
+        commands = create_command_list_checked(
+            *graphics_device->get_graphics_stream(),
+            "recording independent graphics commands");
       }
       auto *stream = independent_graphics ? graphics_device->get_graphics_stream()
                                          : compute_timing_stream;
@@ -4224,11 +4220,8 @@ GfxRuntime::GraphReplayState GfxRuntime::record_fixed_graph(
           recorded_image_layouts[image.alloc_id] = ImageLayout::shader_read;
         }
         graphics_commands = std::move(commands);
-        auto [consumer, status] =
-            device_->get_compute_stream()->new_command_list_unique();
-        TI_ERROR_IF(status != RhiResult::success,
-                    "Independent graphics consumer allocation failed");
-        commands = std::move(consumer);
+        commands = create_command_list_checked(
+            *device_->get_compute_stream(), "recording the compute consumer");
       }
       commands->memory_barrier();
       continue;
@@ -6318,11 +6311,8 @@ bool GfxRuntime::launch_graph_impl(
                               workspace ? workspace->global_tmps_.get() : nullptr);
   }
   if (!recorded_cmdlist) {
-    auto [created, cmd_res] =
-        device_->get_compute_stream()->new_command_list_unique();
-    TI_ASSERT_INFO(cmd_res == RhiResult::success,
-                   "Failed to allocate Vulkan graph command list");
-    recorded_cmdlist = std::move(created);
+    recorded_cmdlist = create_command_list_checked(
+        *device_->get_compute_stream(), "recording a graph");
   }
   auto *cmdlist = recorded_cmdlist.get();
 
@@ -7981,9 +7971,8 @@ StreamSemaphore GfxRuntime::flush() {
       flush_pending_pool_to_submitted(sema);
     }
   } else {
-    auto [cmdlist, res] =
-        device_->get_compute_stream()->new_command_list_unique();
-    TI_ASSERT(res == RhiResult::success);
+    auto cmdlist = create_command_list_checked(*device_->get_compute_stream(),
+                                               "submitting a compute barrier");
     cmdlist->memory_barrier();
     sema = submit_compute_commands(cmdlist.get());
   }
@@ -8228,10 +8217,8 @@ void GfxRuntime::ensure_current_cmdlist() {
   if (!current_cmdlist_) {
     current_cmdlist_pending_since_ = high_res_clock::now();
     current_cmdlist_dispatch_count_ = 0;
-    auto [cmdlist, res] =
-        device_->get_compute_stream()->new_command_list_unique();
-    TI_ASSERT(res == RhiResult::success);
-    current_cmdlist_ = std::move(cmdlist);
+    current_cmdlist_ = create_command_list_checked(
+        *device_->get_compute_stream(), "recording compute work");
   }
 }
 
@@ -8344,9 +8331,8 @@ void GfxRuntime::ensure_listgen_buffer_bytes(size_t requested_bytes,
   listgen_buffer_used_ = false;
 
   Stream *stream = device_->get_compute_stream();
-  auto [cmdlist, cmd_res] =
-      device_->get_compute_stream()->new_command_list_unique();
-  TI_ASSERT(cmd_res == RhiResult::success);
+  auto cmdlist = create_command_list_checked(
+      *stream, "initializing the list generation buffer");
   cmdlist->buffer_fill(listgen_buffer_->get_ptr(0), kBufferSizeEntireSize,
                        /*data=*/0);
   stream->submit_synced(cmdlist.get());
@@ -8492,9 +8478,8 @@ void GfxRuntime::init_nonroot_buffers() {
 
   // Need to zero fill the buffers, otherwise there could be NaN.
   Stream *stream = device_->get_compute_stream();
-  auto [cmdlist, res] =
-      device_->get_compute_stream()->new_command_list_unique();
-  TI_ASSERT(res == RhiResult::success);
+  auto cmdlist =
+      create_command_list_checked(*stream, "initializing global temporaries");
 
   initialize_global_temporaries(*cmdlist, *global_tmps_buffer_, random_seed_);
   cmdlist->buffer_fill(hash_overflow_buffer_->get_ptr(0),
@@ -8554,9 +8539,8 @@ std::vector<int> GfxRuntime::allocate_aot_snode_trees(
     TI_ERROR_IF(result != RhiResult::success,
                 "GFX module sparse diagnostics allocation failed");
     auto *stream = device_->get_compute_stream();
-    auto [commands, status] = stream->new_command_list_unique();
-    TI_ERROR_IF(status != RhiResult::success,
-                "GFX module sparse diagnostics initialization failed");
+    auto commands =
+        create_command_list_checked(*stream, "initializing sparse diagnostics");
     commands->buffer_fill(buffer->get_ptr(), kBufferSizeEntireSize, 0);
     stream->submit_synced(commands.get());
     domain.buffer = std::move(buffer);
@@ -8624,9 +8608,8 @@ void GfxRuntime::add_root_buffer(int root_id, size_t root_buffer_size) {
   TI_ASSERT_INFO(res_buffer == RhiResult::success,
                  "Failed to allocate root buffer");
   Stream *stream = device_->get_compute_stream();
-  auto [cmdlist, res_cmdlist] =
-      device_->get_compute_stream()->new_command_list_unique();
-  TI_ASSERT(res_cmdlist == RhiResult::success);
+  auto cmdlist =
+      create_command_list_checked(*stream, "initializing root storage");
   cmdlist->buffer_fill(new_buffer->get_ptr(0), kBufferSizeEntireSize,
                        /*data=*/0);
   stream->submit_synced(cmdlist.get());
@@ -8847,13 +8830,8 @@ StreamSemaphore GfxRuntime::enqueue_graphics_op_lambda(
                              .slots[retained_slot_index]
                              .command_list.get();
   } else {
-    auto [new_commands, graphics_result] =
-        graphics_stream->new_command_list_unique();
-    TI_ERROR_IF(
-        graphics_result != RhiResult::success,
-        "Runtime graphics command-list allocation failed: RhiResult({})",
-        graphics_result);
-    graphics_commands = std::move(new_commands);
+    graphics_commands = create_command_list_checked(*graphics_stream,
+                                                    "recording graphics work");
 
     for (const auto &ref : image_refs) {
       const ImageLayout previous = last_image_layouts_.at(ref.image.alloc_id);

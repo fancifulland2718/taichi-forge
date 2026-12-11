@@ -740,6 +740,7 @@ class VulkanCommandList : public CommandList {
   void apply_raster_viewport_and_scissor();
 
   bool finalized_{false};
+  VkResult end_result_{VK_SUCCESS};
   VulkanDevice *ti_device_;
   VulkanStream *stream_;
   vkapi::DeviceHandle device_;
@@ -913,6 +914,7 @@ class VulkanStream : public Stream {
   ~VulkanStream() override;
 
   RhiResult new_command_list(CommandList **out_cmdlist) noexcept final;
+  std::unique_ptr<VulkanCommandList> begin_commands(VkCommandBufferLevel level);
   std::unique_ptr<CommandList> new_secondary_command_list() override;
   StreamSemaphore submit(
       CommandList *cmdlist,
@@ -1226,6 +1228,9 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
   std::pair<size_t, size_t> debug_stream_cache_counts();
 
   VulkanRuntimeTelemetrySnapshot runtime_telemetry_snapshot() const noexcept;
+  [[noreturn]] void raise_vk_error(VkResult result,
+                                   const char *operation,
+                                   const char *context) const;
   VulkanQueueSubmissionSnapshot queue_submission_snapshot() const noexcept;
 
   BackendWaitTelemetry *backend_wait_telemetry() noexcept {

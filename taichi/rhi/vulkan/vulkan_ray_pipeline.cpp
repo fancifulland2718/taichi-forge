@@ -156,12 +156,17 @@ VulkanPipeline::VulkanPipeline(const Params &params,
     }
     ray_group_handles_.resize(checked_mul(
         groups.size(), caps.ray_tracing_properties.shaderGroupHandleSize));
-    if (device_.functions().vkGetRayTracingShaderGroupHandlesKHR(
+    const auto result =
+        device_.functions().vkGetRayTracingShaderGroupHandlesKHR(
             device_, pipeline_->pipeline, 0, info.groupCount,
-            ray_group_handles_.size(),
-            ray_group_handles_.data()) != VK_SUCCESS) {
-      throw std::runtime_error(
-          "Failed to read Vulkan ray shader group handles");
+            ray_group_handles_.size(), ray_group_handles_.data());
+    if (result != VK_SUCCESS) {
+      auto error = vkapi::result_error(
+          result, "vkGetRayTracingShaderGroupHandlesKHR",
+          fmt::format("pipeline '{}', groups={}, handle bytes={}", name_,
+                      info.groupCount, ray_group_handles_.size()));
+      ti_device_.report_backend_error(error);
+      throw error;
     }
   } catch (...) {
     release_modules();

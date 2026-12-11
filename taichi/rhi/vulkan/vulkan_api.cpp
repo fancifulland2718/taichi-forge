@@ -7,14 +7,20 @@
 #include "taichi/rhi/backend_error.h"
 
 namespace vkapi {
+taichi::lang::BackendRuntimeError result_error(VkResult result,
+                                               const char *operation,
+                                               const std::string &context) {
+  return taichi::lang::BackendRuntimeError(
+      taichi::Arch::vulkan, result, operation,
+      fmt::format("{} returned VkResult {} ({})", operation, int(result),
+                  context));
+}
+
 namespace {
 [[noreturn]] void creation_failed(VkResult result,
                                   const char *operation,
                                   const std::string &context) {
-  throw taichi::lang::BackendRuntimeError(
-      taichi::Arch::vulkan, result, operation,
-      fmt::format("{} returned VkResult {} ({})", operation, int(result),
-                  context));
+  throw result_error(result, operation, context);
 }
 }  // namespace
 
@@ -48,7 +54,9 @@ DeviceObjVkCommandBuffer::~DeviceObjVkCommandBuffer() {
     --descriptor_set->recording_use_count;
   }
   std::lock_guard<std::mutex> lock(ref_pool->mutex);
-  if (this->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+  if (!reusable) {
+    device.functions().vkFreeCommandBuffers(device, ref_pool->pool, 1, &buffer);
+  } else if (this->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
     ref_pool->free_primary.push(buffer);
   } else {
     ref_pool->free_secondary.push(buffer);

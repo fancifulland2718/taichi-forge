@@ -49,6 +49,28 @@ fail_descriptor_allocation(VkDevice,
   return VK_ERROR_DEVICE_LOST;
 }
 
+int end_calls = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL fail_begin(VkCommandBuffer,
+                                          const VkCommandBufferBeginInfo *) {
+  return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL fail_end(VkCommandBuffer) {
+  ++end_calls;
+  return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL fail_reset(VkCommandBuffer,
+                                          VkCommandBufferResetFlags) {
+  return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fail_wait(VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t) {
+  return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
 class ScopedValidation {
  public:
   ScopedValidation() {
@@ -206,6 +228,108 @@ TEST(VulkanPipelineDiagnostics,
   table.vkAllocateDescriptorSets = restore.allocate;
   EXPECT_EQ(device->alloc_desc_set(layout, bindings).result,
             RhiResult::success);
+}
+
+TEST(VulkanPipelineDiagnostics, DeviceSelectionFailureCanBeRetried) {
+  if (!VulkanLoader::instance().init() ||
+      !VulkanLoader::instance().check_vulkan_device())
+    GTEST_SKIP() << "Vulkan device unavailable";
+  VulkanDeviceCreator::Params params{};
+  params.device_index = UINT32_MAX;
+  try {
+    VulkanDeviceCreator invalid(params);
+    FAIL() << "Expected an unavailable device index";
+  } catch (const std::invalid_argument &error) {
+    EXPECT_NE(std::string(error.what()).find("index 4294967295, enumerated"),
+              std::string::npos);
+  }
+  params.device_index.reset();
+  EXPECT_NO_THROW({ VulkanDeviceCreator valid(params); });
+}
+
+TEST(VulkanPipelineDiagnostics,
+     RecordingFailureCannotPublishOrRecycleCommands) {
+  if (!VulkanLoader::instance().init() ||
+      !VulkanLoader::instance().check_vulkan_device())
+    GTEST_SKIP() << "Vulkan device unavailable";
+
+  VulkanDeviceCreator creator(VulkanDeviceCreator::Params{});
+  auto *device = creator.device();
+  auto *stream = device->get_compute_stream();
+  auto reporter = std::make_shared<FailureRecorder>();
+  device->set_backend_fault_reporter(reporter);
+  auto &table = const_cast<VolkDeviceTable &>(device->vk_device().functions());
+  struct Restore {
+    VolkDeviceTable &table;
+    VolkDeviceTable original;
+    ~Restore() {
+      table = original;
+    }
+  } restore{table, table};
+
+  table.vkBeginCommandBuffer = fail_begin;
+  auto [failed, result] = stream->new_command_list_unique();
+  EXPECT_EQ(result, RhiResult::out_of_memory);
+  EXPECT_FALSE(failed);
+  EXPECT_EQ(reporter->operation, "vkBeginCommandBuffer");
+  try {
+    create_command_list_checked(*stream, "recording a graph");
+    FAIL() << "A failed begin must not return a command list";
+  } catch (const BackendRuntimeError &error) {
+    EXPECT_EQ(error.backend_code(), VK_ERROR_OUT_OF_HOST_MEMORY);
+    EXPECT_NE(
+        std::string(error.what())
+            .find(
+                "recording a graph: vkBeginCommandBuffer returned VkResult -1"),
+        std::string::npos);
+  }
+  EXPECT_EQ(reporter->reports, 2);
+
+  table.vkBeginCommandBuffer = restore.original.vkBeginCommandBuffer;
+  auto commands = create_command_list_checked(*stream, "test recording");
+  auto *list = static_cast<VulkanCommandList *>(commands.get());
+  auto buffer = list->vk_command_buffer();
+  end_calls = 0;
+  table.vkEndCommandBuffer = fail_end;
+  EXPECT_THROW(stream->submit(list), BackendRuntimeError);
+  EXPECT_EQ(reporter->operation, "vkEndCommandBuffer");
+  EXPECT_FALSE(buffer->reusable);
+  table.vkEndCommandBuffer = restore.original.vkEndCommandBuffer;
+  EXPECT_THROW(list->finalize(), BackendRuntimeError);
+  EXPECT_EQ(end_calls, 1);
+  EXPECT_EQ(reporter->reports, 3);
+  commands.reset();
+  buffer.reset();
+
+  commands = create_command_list_checked(*stream, "test abandonment");
+  buffer =
+      static_cast<VulkanCommandList *>(commands.get())->vk_command_buffer();
+  table.vkResetCommandBuffer = fail_reset;
+  commands.reset();
+  EXPECT_FALSE(buffer->reusable);
+  EXPECT_EQ(reporter->operation, "vkResetCommandBuffer");
+  EXPECT_EQ(reporter->reports, 4);
+  table.vkResetCommandBuffer = restore.original.vkResetCommandBuffer;
+  buffer.reset();
+
+  auto fence =
+      vkapi::create_fence(device->vk_device(), VK_FENCE_CREATE_SIGNALED_BIT);
+  VulkanStreamSemaphoreObject completion(reporter, nullptr, fence);
+  table.vkWaitForFences = fail_wait;
+  try {
+    completion.wait();
+    FAIL() << "Expected fence failure";
+  } catch (const BackendRuntimeError &error) {
+    EXPECT_EQ(error.operation(), "vkWaitForFences");
+    EXPECT_EQ(error.backend_code(), VK_ERROR_OUT_OF_HOST_MEMORY);
+    EXPECT_NE(
+        std::string(error.what()).find("vkWaitForFences returned VkResult -1"),
+        std::string::npos);
+  }
+  table.vkWaitForFences = restore.original.vkWaitForFences;
+  EXPECT_TRUE(completion.wait());
+  commands = create_command_list_checked(*stream, "retry");
+  EXPECT_NO_THROW(stream->submit_synced(commands.get()));
 }
 }  // namespace
 }  // namespace taichi::lang::vulkan

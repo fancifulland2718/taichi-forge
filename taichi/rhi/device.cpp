@@ -30,6 +30,25 @@ UPipeline create_compute_pipeline_checked(Device &device,
   return std::move(pipeline);
 }
 
+std::unique_ptr<CommandList> create_command_list_checked(Stream &stream,
+                                                         const char *purpose) {
+#if TI_WITH_VULKAN
+  if (auto *vk = dynamic_cast<vulkan::VulkanStream *>(&stream)) {
+    try {
+      return vk->begin_commands(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    } catch (const BackendRuntimeError &error) {
+      throw BackendRuntimeError(error.backend(), error.backend_code(),
+                                error.operation(),
+                                fmt::format("{}: {}", purpose, error.what()));
+    }
+  }
+#endif
+  auto [commands, result] = stream.new_command_list_unique();
+  TI_ERROR_IF(result != RhiResult::success || !commands, "{}: {}", purpose,
+              result);
+  return std::move(commands);
+}
+
 void Device::set_backend_fault_reporter(
     std::shared_ptr<BackendFaultReporter> reporter) noexcept {
   std::atomic_store_explicit(&backend_fault_reporter_,

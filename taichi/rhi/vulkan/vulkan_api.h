@@ -1,6 +1,7 @@
 #pragma once
 
 #include "taichi/rhi/vulkan/vulkan_common.h"
+#include "taichi/rhi/backend_error.h"
 
 #include <vk_mem_alloc.h>
 
@@ -12,6 +13,10 @@
 #include <unordered_map>
 
 namespace vkapi {
+
+taichi::lang::BackendRuntimeError result_error(VkResult result,
+                                               const char *operation,
+                                               const std::string &context);
 
 // Device entry points belong to the device that resolved them. Copying this
 // handle shares the immutable tables, not ownership of the Vulkan device.
@@ -127,6 +132,7 @@ IVkCommandPool create_command_pool(const DeviceHandle &device,
 // Should keep track of used objects in the ref_pool
 struct DeviceObjVkCommandBuffer : public DeviceObj {
   VkCommandBuffer buffer{VK_NULL_HANDLE};
+  bool reusable{true};
   VkCommandBufferLevel level{VK_COMMAND_BUFFER_LEVEL_PRIMARY};
   IVkCommandPool ref_pool{nullptr};
   std::vector<IDeviceObj> refs;

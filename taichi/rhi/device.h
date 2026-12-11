@@ -11,4 +11,6 @@ UPipeline create_compute_pipeline_checked(Device &device,
                                           const PipelineSourceDesc &source,
                                           std::string name,
                                           PipelineCache *cache = nullptr);
+std::unique_ptr<CommandList> create_command_list_checked(Stream &stream,
+                                                         const char *purpose);
 }  // namespace taichi::lang

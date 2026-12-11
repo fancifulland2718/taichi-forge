@@ -41,14 +41,18 @@ using namespace rhi_impl;
 namespace {
 // Boundaries returning RhiResult cannot throw. Keep the original operation
 // and VkResult available to the fault reporter and to the caller's log.
-RhiResult report_creation_failure(Device &device,
-                                  const BackendRuntimeError &error) {
-  device.report_backend_error(error);
+RhiResult log_rhi_failure(const BackendRuntimeError &error) {
   RHI_LOG_ERROR(error.what());
   return error.backend_code() == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
                  error.backend_code() == VK_ERROR_OUT_OF_HOST_MEMORY
              ? RhiResult::out_of_memory
              : RhiResult::error;
+}
+
+RhiResult report_creation_failure(Device &device,
+                                  const BackendRuntimeError &error) {
+  device.report_backend_error(error);
+  return log_rhi_failure(error);
 }
 
 VkDescriptorBindingFlags descriptor_binding_flags(
@@ -1547,15 +1551,35 @@ VulkanCommandList::VulkanCommandList(VulkanDevice *ti_device,
     info.pInheritanceInfo = &inheritance;
   }
 
-  buffer->device.functions().vkBeginCommandBuffer(buffer->buffer, &info);
+  const auto result =
+      buffer->device.functions().vkBeginCommandBuffer(buffer->buffer, &info);
+  if (result != VK_SUCCESS) {
+    buffer->reusable = false;
+    throw vkapi::result_error(result, "vkBeginCommandBuffer",
+                              buffer->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY
+                                  ? "primary command buffer"
+                                  : "secondary command buffer");
+  }
 }
 
 VulkanCommandList::~VulkanCommandList() {
-  if (!finalized_) {
+  if (!finalized_ && buffer_->reusable) {
     // Cold preparation may discard a list without ever submitting it. Return
     // an initial, not still-recording, buffer to the pool; vkBeginCommandBuffer
     // cannot implicitly reset a buffer left in the recording state.
-    buffer_->device.functions().vkResetCommandBuffer(buffer_->buffer, 0);
+    const auto result =
+        buffer_->device.functions().vkResetCommandBuffer(buffer_->buffer, 0);
+    if (result != VK_SUCCESS) {
+      buffer_->reusable = false;
+      try {
+        report_creation_failure(
+            *ti_device_,
+            vkapi::result_error(result, "vkResetCommandBuffer",
+                                "discarding an unsubmitted command list"));
+      } catch (...) {
+        // Destruction must still release profiler reservations and the buffer.
+      }
+    }
   }
   if (profiler_sampler_reservations_ != 0) {
     ti_device_->profiler_discard_reserved_samplers(
@@ -2799,7 +2823,17 @@ vkapi::IVkRenderPass VulkanCommandList::current_renderpass() {
 vkapi::IVkCommandBuffer VulkanCommandList::finalize() {
   if (!finalized_) {
     TI_ASSERT(!conditional_active_);
-    buffer_->device.functions().vkEndCommandBuffer(buffer_->buffer);
+    if (end_result_ != VK_SUCCESS) {
+      throw vkapi::result_error(end_result_, "vkEndCommandBuffer",
+                                "previously failed command list");
+    }
+    end_result_ =
+        buffer_->device.functions().vkEndCommandBuffer(buffer_->buffer);
+    if (end_result_ != VK_SUCCESS) {
+      buffer_->reusable = false;
+      ti_device_->raise_vk_error(end_result_, "vkEndCommandBuffer",
+                                 "finalizing a command list");
+    }
     finalized_ = true;
   }
   return buffer_;
@@ -2997,6 +3031,9 @@ void VulkanDevice::init_vulkan_structs(Params &params) {
 }
 
 VulkanDevice::~VulkanDevice() {
+  // The creator also owns a VulkanDevice while selecting the adapter.
+  if (!device_)
+    return;
   // Note: Ideally whoever allocated the buffer & image should be responsible
   // for deallocation as well.
   // These manual deallocations work as last resort for the case where we
@@ -3613,8 +3650,7 @@ void VulkanDevice::memcpy_internal(DevicePtr dst,
   // existing externally synchronized compute queue until such a workload is
   // demonstrated.
   Stream *stream = get_compute_stream();
-  auto [cmd, res] = stream->new_command_list_unique();
-  TI_ASSERT(res == RhiResult::success);
+  auto cmd = create_command_list_checked(*stream, "recording a device copy");
   cmd->buffer_copy(dst, src, size);
   stream->submit_synced(cmd.get());
 }
@@ -3795,9 +3831,8 @@ void VulkanDevice::profiler_collect_samplers(
         vk_device(), query_pool, 0, 2, sizeof(uint64_t) * 2, &t,
         sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
     if (query_result != VK_SUCCESS) {
-      raise_backend_error(static_cast<std::int64_t>(query_result),
-                          "vkGetQueryPoolResults",
-                          "Failed to get Vulkan profiler query results");
+      raise_vk_error(query_result, "vkGetQueryPoolResults",
+                     "Failed to get Vulkan profiler query results");
     }
     double duration_ms =
         (t[1] - t[0]) * vk_device_properties_.limits.timestampPeriod /
@@ -3866,9 +3901,8 @@ void VulkanDevice::profiler_sync() {
           fence->device, /*fenceCount=*/1, &fence->fence, VK_TRUE, UINT64_MAX);
     }
     if (result != VK_SUCCESS) {
-      raise_backend_error(static_cast<std::int64_t>(result),
-                          "vkWaitForFences",
-                          "Failed to wait for a Vulkan profiler fence");
+      raise_vk_error(result, "vkWaitForFences",
+                     "Failed to wait for a Vulkan profiler fence");
     }
   }
 
@@ -3997,6 +4031,14 @@ void VulkanCommandList::apply_raster_viewport_and_scissor() {
   buffer_->device.functions().vkCmdSetScissor(buffer_->buffer, 0, 1, &scissor);
 }
 
+void VulkanDevice::raise_vk_error(VkResult result,
+                                  const char *operation,
+                                  const char *context) const {
+  auto error = vkapi::result_error(result, operation, context);
+  report_backend_error(error);
+  throw error;
+}
+
 VulkanQueueSubmissionSnapshot
 VulkanDevice::queue_submission_snapshot() const noexcept {
   return {
@@ -4023,9 +4065,8 @@ bool VulkanStreamSemaphoreObject::is_ready() const {
   if (res == VK_NOT_READY) {
     return false;
   }
-  BackendRuntimeError error(Arch::vulkan, static_cast<std::int64_t>(res),
-                            "vkGetFenceStatus",
-                            "Failed to query Vulkan fence status");
+  auto error = vkapi::result_error(res, "vkGetFenceStatus",
+                                   "Failed to query Vulkan fence status");
   if (fault_reporter_) {
     fault_reporter_->report_backend_error(error, 0);
   }
@@ -4050,10 +4091,8 @@ bool VulkanStreamSemaphoreObject::wait() const {
         UINT64_MAX);
   }
   if (result != VK_SUCCESS) {
-    BackendRuntimeError error(Arch::vulkan,
-                              static_cast<std::int64_t>(result),
-                              "vkWaitForFences",
-                              "Failed to wait for Vulkan fence");
+    auto error = vkapi::result_error(result, "vkWaitForFences",
+                                     "Failed to wait for Vulkan fence");
     if (fault_reporter_) {
       fault_reporter_->report_backend_error(error, 0);
     }
@@ -4065,26 +4104,25 @@ bool VulkanStreamSemaphoreObject::wait() const {
 RhiResult VulkanStream::new_command_list(CommandList **out_cmdlist) noexcept
     try {
   *out_cmdlist = nullptr;
-  vkapi::IVkCommandBuffer buffer =
-      vkapi::allocate_command_buffer(command_pool_);
-
-  if (buffer == nullptr) {
-    return RhiResult::out_of_memory;
-  }
-
-  *out_cmdlist = new VulkanCommandList(&device_, this, buffer);
+  *out_cmdlist = begin_commands(VK_COMMAND_BUFFER_LEVEL_PRIMARY).release();
   return RhiResult::success;
 } catch (const BackendRuntimeError &error) {
-  return report_creation_failure(device_, error);
+  return log_rhi_failure(error);
 } catch (const std::bad_alloc &) {
   return RhiResult::out_of_memory;
 }
 
-std::unique_ptr<CommandList> VulkanStream::new_secondary_command_list() {
-  auto buffer = vkapi::allocate_command_buffer(
-      command_pool_, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
-  TI_ERROR_IF(!buffer, "Vulkan secondary command allocation failed");
+std::unique_ptr<VulkanCommandList> VulkanStream::begin_commands(
+    VkCommandBufferLevel level) try {
+  auto buffer = vkapi::allocate_command_buffer(command_pool_, level);
   return std::make_unique<VulkanCommandList>(&device_, this, std::move(buffer));
+} catch (const BackendRuntimeError &error) {
+  device_.report_backend_error(error);
+  throw;
+}
+
+std::unique_ptr<CommandList> VulkanStream::new_secondary_command_list() {
+  return begin_commands(VK_COMMAND_BUFFER_LEVEL_SECONDARY);
 }
 
 void VulkanStream::retire_completed_cmdbuffers() {
@@ -4109,9 +4147,8 @@ void VulkanStream::retire_completed_cmdbuffers() {
     if (res == VK_NOT_READY) {
       continue;
     }
-    device_.raise_backend_error(static_cast<std::int64_t>(res),
-                                "vkGetFenceStatus",
-                                "Failed to retire a Vulkan command buffer");
+    device_.raise_vk_error(res, "vkGetFenceStatus",
+                           "Failed to retire a Vulkan command buffer");
   }
   static_assert(std::is_nothrow_move_assignable_v<TrackedCmdbuf>);
   std::size_t retained = 0;
@@ -4150,8 +4187,8 @@ void VulkanStream::apply_in_flight_backpressure() {
         UINT64_MAX);
   }
   if (result != VK_SUCCESS) {
-    device_.raise_backend_error(
-        static_cast<std::int64_t>(result), "vkWaitForFences",
+    device_.raise_vk_error(
+        result, "vkWaitForFences",
         "Failed to apply Vulkan in-flight submission backpressure");
   }
   retire_completed_cmdbuffers();
@@ -4183,11 +4220,9 @@ StreamSemaphore VulkanStream::submit_with_semaphores(
     // command lists use SIMULTANEOUS_USE, so overlapping submissions need
     // neither a slot scan nor a host wait before reusing these commands.
     if (!dependency_commands_) {
-      auto commands = vkapi::allocate_command_buffer(command_pool_);
-      TI_ERROR_IF(!commands, "Vulkan dependency command allocation failed");
-      VulkanCommandList dependency(&device_, this, std::move(commands));
-      dependency.memory_barrier();
-      dependency_commands_ = dependency.finalize();
+      auto dependency = begin_commands(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      dependency->memory_barrier();
+      dependency_commands_ = dependency->finalize();
     }
     buffer = dependency_commands_;
   }
@@ -4350,9 +4385,8 @@ StreamSemaphore VulkanStream::submit_with_semaphores(
   if (submit_result != VK_SUCCESS) {
     if (profiler_lock.owns_lock())
       profiler_lock.unlock();
-    device_.raise_backend_error(
-        static_cast<std::int64_t>(submit_result), "vkQueueSubmit",
-        "Vulkan queue submission failed");
+    device_.raise_vk_error(submit_result, "vkQueueSubmit",
+                           "Vulkan queue submission failed");
   }
   if (prefix) {
     timeline_reserved_ = prefix->value();
@@ -4506,9 +4540,8 @@ StreamSemaphore VulkanStream::flush_submission_batch_locked() {
     pending_batch_submissions_.clear();
     submission_batch_fence_.reset();
     submission_batch_completion_.reset();
-    device_.raise_backend_error(
-        static_cast<std::int64_t>(submit_result), "vkQueueSubmit",
-        "Vulkan batched queue submission failed");
+    device_.raise_vk_error(submit_result, "vkQueueSubmit",
+                           "Vulkan batched queue submission failed");
   }
   if (const auto &prefix = pending_batch_submissions_.back().prefix)
     timeline_->highest_enqueued.store(prefix->value(), std::memory_order_release);
@@ -4571,9 +4604,8 @@ void VulkanStream::command_sync() {
             UINT64_MAX);
       }
       if (result != VK_SUCCESS) {
-        device_.raise_backend_error(
-            static_cast<std::int64_t>(result), "vkWaitForFences",
-            "Failed to wait for a Vulkan stream fence");
+        device_.raise_vk_error(result, "vkWaitForFences",
+                               "Failed to wait for a Vulkan stream fence");
       }
     }
     retire_completed_cmdbuffers();
@@ -5684,9 +5716,8 @@ bool VulkanSurface::handle_surface_result(VkResult result,
         RHI_LOG_ERROR(message);
       }
       device_lost_ = true;
-      device_->raise_backend_error(static_cast<std::int64_t>(result),
-                                   operation,
-                                   "Vulkan surface operation lost the device");
+      device_->raise_vk_error(result, operation,
+                              "Vulkan surface operation lost the device");
     case VulkanSurfaceResult::kError:
       char message[160];
       std::snprintf(message, sizeof(message),
@@ -5946,8 +5977,8 @@ class VulkanStreamGpuTimingObject final : public StreamGpuTimingObject {
       return result;
     }
     if (query_result != VK_SUCCESS) {
-      device_->raise_backend_error(
-          static_cast<std::int64_t>(query_result), "vkGetQueryPoolResults",
+      device_->raise_vk_error(
+          query_result, "vkGetQueryPoolResults",
           "Failed to read ticket-owned Vulkan GPU timestamps");
     }
 
@@ -6015,12 +6046,9 @@ StreamGpuTiming VulkanStream::begin_gpu_timing() {
       static_cast<double>(
           device_.get_vk_physical_device_props().limits.timestampPeriod),
       stream_id_);
-  auto [cmdlist, result] = new_command_list_unique();
-  TI_ERROR_IF(result != RhiResult::success,
-              "Unable to allocate Vulkan GPU timing begin command list");
-  static_cast<VulkanCommandList *>(cmdlist.get())
-      ->write_runtime_timestamp(timing->query_pool(), 0,
-                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, true);
+  auto cmdlist = begin_commands(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+  cmdlist->write_runtime_timestamp(timing->query_pool(), 0,
+                                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, true);
   submit(cmdlist.get());
   return timing;
 }
@@ -6059,12 +6087,9 @@ void VulkanStream::end_gpu_timing(const StreamGpuTiming &timing) {
       std::dynamic_pointer_cast<VulkanStreamGpuTimingObject>(timing);
   TI_ERROR_IF(!vulkan_timing,
               "Vulkan stream received a timing object from another backend");
-  auto [cmdlist, result] = new_command_list_unique();
-  TI_ERROR_IF(result != RhiResult::success,
-              "Unable to allocate Vulkan GPU timing end command list");
-  static_cast<VulkanCommandList *>(cmdlist.get())
-      ->write_runtime_timestamp(vulkan_timing->query_pool(), 1,
-                                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, false);
+  auto cmdlist = begin_commands(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+  cmdlist->write_runtime_timestamp(vulkan_timing->query_pool(), 1,
+                                   VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, false);
   submit(cmdlist.get());
   vulkan_timing->mark_ended();
 }

@@ -51,8 +51,7 @@ void VulkanTimelineState::check_retired() const {
 void VulkanTimelineState::check(VkResult result, const char *operation) const {
   if (result == VK_SUCCESS)
     return;
-  BackendRuntimeError error(Arch::vulkan, result, operation,
-                            "Vulkan execution timeline failed");
+  auto error = vkapi::result_error(result, operation, "execution timeline");
   if (reporter)
     reporter->report_backend_error(error, 0);
   throw error;

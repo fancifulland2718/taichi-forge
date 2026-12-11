@@ -391,49 +391,74 @@ VulkanDeviceCreator::VulkanDeviceCreator(
     manual_create = false;
   }
 
-  create_instance(vk_api_version, manual_create);
-  setup_debug_messenger();
   VkSurfaceKHR test_surface = VK_NULL_HANDLE;
-  if (params_.is_for_ui) {
-    test_surface = params_.surface_creator(instance_);
-    RHI_ASSERT((test_surface != VK_NULL_HANDLE) &&
-               "failed to create window surface!");
-  }
-  pick_physical_device(test_surface, params.device_index);
-  create_logical_device(manual_create);
+  try {
+    create_instance(vk_api_version, manual_create);
+    setup_debug_messenger();
+    if (params_.is_for_ui) {
+      test_surface = params_.surface_creator(instance_);
+      if (!test_surface)
+        throw std::runtime_error(
+            "Vulkan window surface creation returned a null handle");
+    }
+    pick_physical_device(test_surface, params.device_index);
+    create_logical_device(manual_create);
 
-  {
-    VulkanDevice::Params params;
-    params.instance = instance_;
-    params.physical_device = physical_device_;
-    params.device = device_;
-    params.compute_queue = compute_queue_;
-    params.additional_compute_queues = std::move(additional_compute_queues_);
-    params.additional_graphics_queues = std::move(additional_graphics_queues_);
-    params.timeline_semaphore = ti_device_->vk_caps().timeline_semaphore;
-    params.compute_queue_family_index =
-        queue_family_indices_.compute_family.value();
-    params.graphics_queue = graphics_queue_;
-    params.graphics_queue_family_index =
-        queue_family_indices_.graphics_family.value();
-    ti_device_->init_vulkan_structs(params);
-  }
+    {
+      VulkanDevice::Params params;
+      params.instance = instance_;
+      params.physical_device = physical_device_;
+      params.device = device_;
+      params.compute_queue = compute_queue_;
+      params.additional_compute_queues = std::move(additional_compute_queues_);
+      params.additional_graphics_queues =
+          std::move(additional_graphics_queues_);
+      params.timeline_semaphore = ti_device_->vk_caps().timeline_semaphore;
+      params.compute_queue_family_index =
+          queue_family_indices_.compute_family.value();
+      params.graphics_queue = graphics_queue_;
+      params.graphics_queue_family_index =
+          queue_family_indices_.graphics_family.value();
+      ti_device_->init_vulkan_structs(params);
+    }
 
+  } catch (...) {
+    if (test_surface)
+      vkDestroySurfaceKHR(instance_, test_surface, kNoVkAllocCallbacks);
+    destroy();
+    throw;
+  }
   if (params_.is_for_ui) {
     vkDestroySurfaceKHR(instance_, test_surface, kNoVkAllocCallbacks);
   }
 }
 
 VulkanDeviceCreator::~VulkanDeviceCreator() {
-  const auto device_dispatch = ti_device_->vk_device();
+  destroy();
+}
+
+void VulkanDeviceCreator::destroy() noexcept {
+  const auto dispatch = ti_device_->vk_device();
   ti_device_.reset();
-  if (params_.enable_validation_layer) {
+  if (!instance_)
+    return;
+  if (debug_messenger_)
     destroy_debug_utils_messenger_ext(instance_, debug_messenger_,
                                       kNoVkAllocCallbacks);
+  // Initialization may have acquired native handles before installing the
+  // per-device dispatch table. Resolve teardown on the owning instance.
+  if (device_) {
+    const auto destroy_device =
+        dispatch ? dispatch.functions().vkDestroyDevice
+                 : reinterpret_cast<PFN_vkDestroyDevice>(
+                       vkGetDeviceProcAddr(device_, "vkDestroyDevice"));
+    destroy_device(device_, kNoVkAllocCallbacks);
   }
-  device_dispatch.functions().vkDestroyDevice(device_, kNoVkAllocCallbacks);
-  device_dispatch.instance_functions().vkDestroyInstance(instance_,
-                                                         kNoVkAllocCallbacks);
+  const auto destroy_instance =
+      dispatch ? dispatch.instance_functions().vkDestroyInstance
+               : reinterpret_cast<PFN_vkDestroyInstance>(
+                     vkGetInstanceProcAddr(instance_, "vkDestroyInstance"));
+  destroy_instance(instance_, kNoVkAllocCallbacks);
 }
 
 void VulkanDeviceCreator::create_instance(uint32_t vk_api_version,
@@ -548,7 +573,11 @@ void VulkanDeviceCreator::create_instance(uint32_t vk_api_version,
   }
 
   if (res != VK_SUCCESS) {
-    throw std::runtime_error("failed to create instance");
+    instance_ = VK_NULL_HANDLE;
+    throw vkapi::result_error(
+        res, "vkCreateInstance",
+        fmt::format("API {}.{}", VK_VERSION_MAJOR(app_info.apiVersion),
+                    VK_VERSION_MINOR(app_info.apiVersion)));
   }
 
   instance_api_version_ = app_info.apiVersion;
@@ -593,20 +622,35 @@ void VulkanDeviceCreator::setup_debug_messenger() {
   VkDebugUtilsMessengerCreateInfoEXT create_info{};
   populate_debug_messenger_create_info(&create_info);
 
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(
-      create_debug_utils_messenger_ext(instance_, &create_info,
-                                       kNoVkAllocCallbacks, &debug_messenger_),
-      "failed to set up debug messenger");
+  const auto result = create_debug_utils_messenger_ext(
+      instance_, &create_info, kNoVkAllocCallbacks, &debug_messenger_);
+  if (result != VK_SUCCESS) {
+    debug_messenger_ = VK_NULL_HANDLE;
+    throw vkapi::result_error(result, "vkCreateDebugUtilsMessengerEXT",
+                              "enabling validation messages");
+  }
 }
 
 void VulkanDeviceCreator::pick_physical_device(
     VkSurfaceKHR test_surface, std::optional<uint32_t> device_index) {
   uint32_t device_count = 0;
-  vkEnumeratePhysicalDevices(instance_, &device_count, nullptr);
-  RHI_ASSERT(device_count > 0 && "failed to find GPUs with Vulkan support");
-
-  std::vector<VkPhysicalDevice> devices(device_count);
-  vkEnumeratePhysicalDevices(instance_, &device_count, devices.data());
+  std::vector<VkPhysicalDevice> devices;
+  VkResult result;
+  do {
+    result = vkEnumeratePhysicalDevices(instance_, &device_count, nullptr);
+    if (result != VK_SUCCESS)
+      throw vkapi::result_error(result, "vkEnumeratePhysicalDevices",
+                                "querying device count");
+    if (device_count == 0)
+      throw std::runtime_error("Vulkan reported no physical devices");
+    devices.resize(device_count);
+    result =
+        vkEnumeratePhysicalDevices(instance_, &device_count, devices.data());
+  } while (result == VK_INCOMPLETE);
+  if (result != VK_SUCCESS)
+    throw vkapi::result_error(result, "vkEnumeratePhysicalDevices",
+                              "reading the device list");
+  devices.resize(device_count);
   physical_device_ = VK_NULL_HANDLE;
 
   for (int i = 0; i < device_count; i++) {
@@ -621,9 +665,16 @@ void VulkanDeviceCreator::pick_physical_device(
 
   const auto &device_id = VulkanLoader::instance().visible_device_id;
   if (device_index) {
-    if (*device_index >= devices.size() ||
-        !supports_required_queues(devices[*device_index], test_surface))
-      throw std::invalid_argument("Requested Vulkan device is unavailable");
+    if (*device_index >= devices.size())
+      throw std::invalid_argument(
+          fmt::format("Requested Vulkan device is unavailable: index {}, "
+                      "enumerated {} devices",
+                      *device_index, devices.size()));
+    if (!supports_required_queues(devices[*device_index], test_surface))
+      throw std::invalid_argument(
+          fmt::format("Requested Vulkan device is unavailable: device {} lacks "
+                      "the required queues",
+                      *device_index));
     physical_device_ = devices[*device_index];
   } else if (!device_id.empty()) {
     int id = std::stoi(device_id);
@@ -665,8 +716,10 @@ void VulkanDeviceCreator::pick_physical_device(
       }
     }
   }
-  RHI_ASSERT(physical_device_ != VK_NULL_HANDLE &&
-             "failed to find a suitable GPU");
+  if (!physical_device_)
+    throw std::runtime_error(
+        "No Vulkan physical device satisfies the requested queue and "
+        "presentation requirements");
 
   queue_family_indices_ = find_queue_families(physical_device_, test_surface);
 }
@@ -1714,9 +1767,17 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
   // remain empty, including when the runtime requests validation explicitly.
   create_info.enabledLayerCount = 0;
   create_info.ppEnabledLayerNames = nullptr;
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(vkCreateDevice(physical_device_, &create_info,
-                                                 kNoVkAllocCallbacks, &device_),
-                                  "failed to create logical device");
+  const auto result = vkCreateDevice(physical_device_, &create_info,
+                                     kNoVkAllocCallbacks, &device_);
+  if (result != VK_SUCCESS) {
+    device_ = VK_NULL_HANDLE;
+    throw vkapi::result_error(
+        result, "vkCreateDevice",
+        fmt::format("device '{}', queue families={}, extensions={}",
+                    physical_device_properties.deviceName,
+                    create_info.queueCreateInfoCount,
+                    create_info.enabledExtensionCount));
+  }
   const auto get_device_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(
       vkGetDeviceProcAddr(device_, "vkGetDeviceQueue"));
 

@@ -330,6 +330,40 @@ TEST(VulkanRayPipeline, TraversesSharedInstancesAndOrdersRefitAndConsumer) {
   program.destroy_vulkan_ray_resource(blas);
 }
 
+TEST(VulkanRayPipeline, ShaderGroupHandleFailurePreservesDriverResult) {
+  if (!is_vulkan_api_available())
+    GTEST_SKIP() << "Vulkan unavailable";
+  VulkanDeviceCreator creator({});
+  auto *device = creator.device();
+  if (!device->vk_caps().ray_tracing_pipeline)
+    GTEST_SKIP() << "Vulkan RT unavailable";
+  auto params = record_pipeline_params(device);
+  {
+    auto &table = const_cast<VolkDeviceTable &>(device->vk_device().functions());
+    struct Restore {
+      VolkDeviceTable &table;
+      PFN_vkGetRayTracingShaderGroupHandlesKHR original;
+      ~Restore() { table.vkGetRayTracingShaderGroupHandlesKHR = original; }
+    } restore{table, table.vkGetRayTracingShaderGroupHandlesKHR};
+    table.vkGetRayTracingShaderGroupHandlesKHR =
+        [](VkDevice, VkPipeline, uint32_t, uint32_t, size_t, void *) -> VkResult {
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+    };
+    try {
+      VulkanPipeline pipeline(params, record_groups());
+      FAIL() << "Expected shader group handle failure";
+    } catch (const BackendRuntimeError &error) {
+      EXPECT_EQ(error.operation(), "vkGetRayTracingShaderGroupHandlesKHR");
+      EXPECT_EQ(error.backend_code(), VK_ERROR_OUT_OF_HOST_MEMORY);
+      const std::string message = error.what();
+      EXPECT_NE(message.find("VkResult -1"), std::string::npos);
+      EXPECT_NE(message.find("sbt_record_test"), std::string::npos);
+      EXPECT_NE(message.find("groups=2"), std::string::npos);
+    }
+  }
+  EXPECT_NO_THROW({ VulkanPipeline valid(params, record_groups()); });
+}
+
 TEST(VulkanRayPipeline, RejectsInvalidProgramsAndSbtAtPreparation) {
   if (!is_vulkan_api_available())
     GTEST_SKIP() << "Vulkan unavailable";
