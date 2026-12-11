@@ -3,6 +3,7 @@
 #include <taichi/common/core.h>
 #include <taichi/rhi/cuda/cuda_capability.h>
 #include <taichi/rhi/cuda/cuda_context.h>
+#include <taichi/rhi/cuda/cuda_profiler.h>
 #include <taichi/rhi/host_transfer.h>
 #include <taichi/rhi/cuda/cuda_device.h>
 #include <taichi/rhi/cuda/cusparse_plan.h>
@@ -158,6 +159,68 @@ TEST(CUDAContext, RejectedLaunchReportsTaskAndDimensions) {
   context.launch(function, "valid_block_task", {}, {}, 1, 1, 0);
   driver.stream_synchronize(nullptr);
   driver.module_unload(module);
+}
+
+TEST(CUDAContext,
+     ProfilingUsesLaunchStreamAndDropsRejectedAndCapturedLaunches) {
+  auto &driver = CUDADriver::get_instance();
+  if (!driver.nvidia_extensions_available() ||
+      !CUDAContext::get_instance().detected())
+    GTEST_SKIP() << "CUDA device unavailable";
+  auto &context = CUDAContext::get_instance();
+  auto guard = context.get_guard();
+  const char ptx[] =
+      ".version 6.0\n.target sm_50\n.address_size 64\n"
+      ".visible .entry noop(){ ret; }\n";
+  void *module = nullptr, *function = nullptr, *stream = nullptr;
+  driver.module_load_data_ex(&module, ptx, 0, nullptr, nullptr);
+  driver.module_get_function(&function, module, "noop");
+  driver.stream_create(&stream, CU_STREAM_NON_BLOCKING);
+  KernelProfilerCUDA profiler(true);
+  context.set_profiler(&profiler);
+  auto saved = driver.event_record;
+  static decltype(saved) *record_event;
+  static void *expected_stream;
+  static int mismatches;
+  record_event = &saved;
+  expected_stream = stream;
+  mismatches = 0;
+  struct Restore {
+    CUDAContext &context;
+    CUDADriver &driver;
+    decltype(saved) original;
+    void *stream, *module;
+    ~Restore() {
+      context.set_profiler(nullptr);
+      driver.event_record = original;
+      driver.stream_destroy.call(stream);
+      driver.module_unload.call(module);
+    }
+  } restore{context, driver, saved, stream, module};
+  auto observe = +[](void *event, void *recorded_stream) -> uint32_t {
+    if (recorded_stream != expected_stream)
+      ++mismatches;
+    // The enclosing driver call already owns its submission lock.
+    return record_event->call_concurrent(event, recorded_stream);
+  };
+  driver.event_record.set(reinterpret_cast<void *>(observe));
+  EXPECT_THROW(context.launch(function, "rejected_grid", {}, {}, UINT32_MAX, 1,
+                              0, stream),
+               BackendRuntimeError);
+  EXPECT_EQ(profiler.record_count(), 0u);
+  context.launch(function, "profiled_retry", {}, {}, 1, 1, 0, stream);
+  EXPECT_EQ(mismatches, 0);
+  profiler.update();
+  auto records = profiler.get_traced_records();
+  ASSERT_EQ(records.size(), 1u);
+  EXPECT_EQ(records.front().name, "profiled_retry");
+
+  void *graph = nullptr;
+  driver.stream_begin_capture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+  context.launch(function, "captured_noop", {}, {}, 1, 1, 0, stream);
+  driver.stream_end_capture(stream, &graph);
+  driver.graph_destroy(graph);
+  EXPECT_EQ(profiler.record_count(), 1u);
 }
 
 TEST(CUDAVersion, ReportsTheBundledLibdeviceCompatibilityVersion) {

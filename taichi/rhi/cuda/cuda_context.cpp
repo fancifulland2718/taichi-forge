@@ -350,43 +350,10 @@ void CUDAContext::launch(void *func,
   // Recursive ownership is intentional when a regular or captured Taichi
   // kernel already owns the wider submission transaction.
   auto submission_lock = get_submission_lock_guard();
-  // It is important to keep a handle since in async mode (deleted)
-  // a constant folding kernel may happen during a kernel launch
-  // then profiler->start and profiler->stop mismatch.
-  // TODO: should we keep the handle?
-
-  // The task launcher binds model-sized shared memory to the actual loaded
-  // function/device capacity and validates every task before submission. Direct
-  // driver callers remain subject to CUDA's function allocation limit.
-
-  KernelProfilerBase::TaskHandle task_handle;
-  // Kernel launch
-  if (profiler_) {
-    KernelProfilerCUDA *profiler_cuda =
-        dynamic_cast<KernelProfilerCUDA *>(profiler_);
-    std::string primal_task_name, key;
-    bool valid =
-        offline_cache::try_demangle_name(task_name, primal_task_name, key);
-    profiler_cuda->trace(task_handle, valid ? primal_task_name : task_name,
-                         func, grid_dim, block_dim, dynamic_shared_mem_bytes);
-  }
-
-  auto context_guard = CUDAContext::get_instance().get_guard();
-
-  // TODO: remove usages of get_current_program here.
-  // Make sure there are not too many threads for the device.
-  // Note that the CUDA random number generator does not allow more than
-  // [saturating_grid_dim * max_block_dim] threads.
-
-  // These asserts are currently remove so that when GGUI calls CUDA kernels,
-  // the grid and block dim won't be limited by the limits set by Program. With
-  // these limits, GGUI would have to use kernels with grid strided loops, which
-  // is harmful to performance. A simple example of rendering a bunny can drop
-  // from 2000FPS to 1000FPS because of this. TI_ASSERT(grid_dim <=
-  // get_current_program().config.saturating_grid_dim); TI_ASSERT(block_dim <=
-  // get_current_program().config.max_block_dim);
-
-  if (grid_dim > 0) {
+  auto context_guard = get_guard();
+  const auto submit = [&] {
+    if (grid_dim == 0)
+      return;
     auto lock = get_lock_guard();
     const auto result = driver_.launch_kernel.call(
         func, grid_dim, 1, 1, block_dim, 1, 1, dynamic_shared_mem_bytes, stream,
@@ -398,21 +365,34 @@ void CUDAContext::launch(void *func,
           task_name, grid_dim, block_dim, dynamic_shared_mem_bytes);
       driver_.launch_kernel.check_result(result, context.c_str());
     }
+  };
+  // Captured kernels execute at replay. Recording/synchronizing timing events
+  // here would measure capture and can invalidate the graph.
+  std::uint32_t capture_status = 0;
+  if ((profiler_ || debug_) && stream)
+    driver_.stream_get_capture_info_v2(stream, &capture_status, nullptr,
+                                       nullptr, nullptr, nullptr);
+  if (profiler_ && capture_status == 0) {
+    auto *profiler = static_cast<KernelProfilerCUDA *>(profiler_);
+    std::string primal_task_name, key;
+    const bool demangled =
+        offline_cache::try_demangle_name(task_name, primal_task_name, key);
+    KernelProfilerBase::TaskHandle handle{};
+    profiler->trace(handle, demangled ? primal_task_name : task_name, func,
+                    grid_dim, block_dim, dynamic_shared_mem_bytes, stream);
+    try {
+      submit();
+      profiler->stop_on_stream(handle, stream);
+    } catch (...) {
+      profiler->discard_trace();
+      throw;
+    }
+  } else {
+    submit();
   }
-  if (profiler_)
-    profiler_->stop(task_handle);
 
-  if (debug_) {
-    // Captured launches describe work; they cannot synchronize that stream.
-    // Keep ordinary debug synchronization and let replay/wait report runtime
-    // assertions after the recorded graph has actually executed.
-    std::uint32_t capture_status = 0;
-    if (stream)
-      driver_.stream_get_capture_info_v2(stream, &capture_status, nullptr,
-                                          nullptr, nullptr, nullptr);
-    if (capture_status == 0)
-      driver_.stream_synchronize(stream);
-  }
+  if (debug_ && capture_status == 0)
+    driver_.stream_synchronize(stream);
 }
 
 void CUDAContext::launch_graph(void *executable, void *stream) {

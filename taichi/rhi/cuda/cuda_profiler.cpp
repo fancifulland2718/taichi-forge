@@ -102,7 +102,8 @@ void KernelProfilerCUDA::trace(KernelProfilerBase::TaskHandle &task_handle,
                                void *kernel,
                                uint32_t grid_size,
                                uint32_t block_size,
-                               uint32_t dynamic_smem_size) {
+                               uint32_t dynamic_smem_size,
+                               void *stream) {
   ensure_record_capacity();
   int register_per_thread = 0;
   int static_shared_mem_per_block = 0;
@@ -117,9 +118,6 @@ void KernelProfilerCUDA::trace(KernelProfilerBase::TaskHandle &task_handle,
       &max_active_blocks_per_multiprocessor, kernel, block_size,
       dynamic_smem_size);
 
-  if (tool_ == ProfilingToolkit::event) {
-    task_handle = event_toolkit_->start_with_handle(kernel_name);
-  }
   KernelProfileTracedRecord record;
   record.name = kernel_name;
   record.register_per_thread = register_per_thread;
@@ -129,7 +127,21 @@ void KernelProfilerCUDA::trace(KernelProfilerBase::TaskHandle &task_handle,
   record.active_blocks_per_multiprocessor =
       max_active_blocks_per_multiprocessor;
 
-  traced_records_.push_back(record);
+  traced_records_.push_back(std::move(record));
+  if (tool_ == ProfilingToolkit::event) {
+    try {
+      task_handle = event_toolkit_->start_with_handle(kernel_name, stream);
+    } catch (...) {
+      traced_records_.pop_back();
+      throw;
+    }
+  }
+}
+
+void KernelProfilerCUDA::discard_trace() noexcept {
+  if (tool_ == ProfilingToolkit::event)
+    event_toolkit_->discard_current();
+  traced_records_.pop_back();
 }
 
 void KernelProfilerCUDA::stop(KernelProfilerBase::TaskHandle handle) {
@@ -289,7 +301,14 @@ void KernelProfilerCUDA::trace(KernelProfilerBase::TaskHandle &task_handle,
                                void *kernel,
                                uint32_t grid_size,
                                uint32_t block_size,
-                               uint32_t dynamic_smem_size) {
+                               uint32_t dynamic_smem_size,
+                               void *stream) {
+  TI_NOT_IMPLEMENTED;
+}
+void KernelProfilerCUDA::discard_trace() noexcept {
+}
+void KernelProfilerCUDA::stop_on_stream(KernelProfilerBase::TaskHandle,
+                                        void *) {
   TI_NOT_IMPLEMENTED;
 }
 void KernelProfilerCUDA::stop(KernelProfilerBase::TaskHandle handle) {
@@ -320,48 +339,36 @@ bool KernelProfilerCUDA::record_kernel_attributes(void *kernel,
 #if defined(TI_WITH_CUDA)
 KernelProfilerBase::TaskHandle EventToolkit::start_with_handle(
     const std::string &kernel_name, void *stream) {
-  EventRecord record;
-  record.name = kernel_name;
-
-  CUDADriver::get_instance().event_create(&(record.start_event),
-                                          CU_EVENT_DEFAULT);
-  CUDADriver::get_instance().event_create(&(record.stop_event),
-                                          CU_EVENT_DEFAULT);
+  auto &driver = CUDADriver::get_instance();
   if (!base_event_) {
-    // Note that CUDA driver API only allows querying relative time difference
-    // between two events, therefore we need to manually build a mapping
-    // between GPU and CPU time.
-    // Keep one stable base for all records owned by this toolkit. Periodic
-    // replacement would require storing a calibration segment per record;
-    // otherwise records queued before replacement would be mapped with the
-    // wrong base.
-    int n_iters = 100;
-    // Warm up CUDA driver, and use the final event as the base event.
-    for (int i = 0; i < n_iters; i++) {
-      void *e;
-      CUDADriver::get_instance().event_create(&e, CU_EVENT_DEFAULT);
-      CUDADriver::get_instance().event_record(e, stream);
-      CUDADriver::get_instance().event_synchronize(e);
-      auto final_t = Time::get_time();
-      if (i == n_iters - 1) {
-        base_event_ = e;
-        // CUDA events expose relative GPU time only. This one-time offset is a
-        // legacy timeline approximation, not a duration measurement contract;
-        // replacing it requires a versioned, multi-segment calibration model.
-        constexpr float64 cuda_time_offset = 3e-4;
-        // Since event recording and synchronization can take 5 us, it's hard
-        // to exactly measure the real event time. Also note there seems to be
-        // a systematic time offset on CUDA, so adjust for that using a 3e-4 s
-        // magic number.
-        base_time_ = final_t + cuda_time_offset;
-      } else {
-        CUDADriver::get_instance().event_destroy(e);
+    // Calibrate once, outside the measured interval, on the submission stream.
+    // Reusing the event preserves the original 100 warm-up samples.
+    void *base = nullptr;
+    driver.event_create(&base, CU_EVENT_DEFAULT);
+    try {
+      for (int i = 0; i < 100; ++i) {
+        driver.event_record(base, stream);
+        driver.event_synchronize(base);
       }
+    } catch (...) {
+      driver.event_destroy.call(base);
+      throw;
     }
+    constexpr float64 cuda_time_offset = 3e-4;
+    base_time_ = Time::get_time() + cuda_time_offset;
+    base_event_ = base;
   }
-  // Calibration is setup, not part of the first kernel/Graph interval.
-  CUDADriver::get_instance().event_record(record.start_event, stream);
-  event_records_.push_back(record);
+
+  event_records_.push_back(EventRecord{kernel_name});
+  auto &record = event_records_.back();
+  try {
+    driver.event_create(&record.start_event, CU_EVENT_DEFAULT);
+    driver.event_create(&record.stop_event, CU_EVENT_DEFAULT);
+    driver.event_record(record.start_event, stream);
+  } catch (...) {
+    discard_current();
+    throw;
+  }
   return record.stop_event;
 }
 

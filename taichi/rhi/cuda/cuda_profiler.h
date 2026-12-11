@@ -32,7 +32,10 @@ class KernelProfilerCUDA : public KernelProfilerBase {
              void *kernel,
              uint32_t grid_size,
              uint32_t block_size,
-             uint32_t dynamic_smem_size);
+             uint32_t dynamic_smem_size,
+             void *stream);
+  void discard_trace() noexcept;
+  void stop_on_stream(KernelProfilerBase::TaskHandle handle, void *stream);
   void sync() override;
   void update() override;
   void clear() override;
@@ -52,7 +55,6 @@ class KernelProfilerCUDA : public KernelProfilerBase {
                                 uint32_t dynamic_smem_size);
 
  private:
-  void stop_on_stream(KernelProfilerBase::TaskHandle handle, void *stream);
   ProfilingToolkit tool_ = ProfilingToolkit::undef;
 
   // Instances of these toolkits may exist at the same time,
