@@ -1383,10 +1383,11 @@ class BatchedSolvePlan:
                         )
                 except Exception as exc:  # fault remains in RuntimeFaultDomain
                     submission._failure = exc
-                self._mark_sessions_synchronized(
-                    submission._operator_session,
-                    submission._preconditioner_session,
-                )
+                else:
+                    self._mark_sessions_synchronized(
+                        submission._operator_session,
+                        submission._preconditioner_session,
+                    )
                 submission._invalid_reason = (
                     "SolveSubmission cannot be used after ti.reset()"
                 )
@@ -1425,6 +1426,16 @@ class BatchedSolvePlan:
             operator_session._mark_synchronized()
         if preconditioner_session is not None:
             preconditioner_session._mark_synchronized()
+
+    def _drain_failed_submission(self, transaction, operator_session, preconditioner_session):
+        try:
+            transaction._mark_submission()
+            transaction._finish().wait()
+        except Exception:
+            # One provider session may have submitted no work. Only a
+            # program-wide wait establishes completion for both sessions here.
+            self._program.synchronize()
+        self._mark_sessions_synchronized(operator_session, preconditioner_session)
 
     def _read_counters(self, operator_session, preconditioner_session):
         counters = self._counters.to_numpy()
@@ -1905,21 +1916,13 @@ class BatchedSolvePlan:
                     )
                     transaction._mark_submission()
                     completion = transaction._finish()
-                except Exception:
+                except Exception as submit_error:
                     try:
-                        transaction._mark_submission()
-                        failed_completion = transaction._finish()
-                        failed_completion.wait()
-                    except Exception:
-                        if operator_session is not None:
-                            try:
-                                operator_session._wait()
-                            except Exception:
-                                pass
-                    if operator_session is not None:
-                        self._mark_sessions_synchronized(
-                            operator_session, preconditioner_session
+                        self._drain_failed_submission(
+                            transaction, operator_session, preconditioner_session
                         )
+                    except Exception as wait_error:
+                        raise submit_error from wait_error
                     raise
 
                 self._solve_calls += 1

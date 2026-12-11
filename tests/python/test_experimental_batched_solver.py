@@ -9,6 +9,31 @@ from taichi_forge.lang import impl
 from tests import test_utils
 
 
+@pytest.mark.parametrize("ticket_fails,program_fails", [(False, False), (True, False), (True, True)])
+def test_failed_batched_submission_only_retires_completed_sessions(ticket_fails, program_fails):
+    from unittest.mock import Mock
+
+    from taichi_forge.linalg._batched_solver import BatchedSolvePlan
+
+    plan = object.__new__(BatchedSolvePlan)
+    plan._program = Mock()
+    transaction, operator, preconditioner = Mock(), Mock(), Mock()
+    if ticket_fails:
+        transaction._finish.return_value.wait.side_effect = RuntimeError("ticket wait failed")
+    if program_fails:
+        plan._program.synchronize.side_effect = RuntimeError("program wait failed")
+        with pytest.raises(RuntimeError, match="program wait failed") as exc:
+            plan._drain_failed_submission(transaction, operator, preconditioner)
+        assert str(exc.value.__context__) == "ticket wait failed"
+        operator._mark_synchronized.assert_not_called()
+        preconditioner._mark_synchronized.assert_not_called()
+    else:
+        plan._drain_failed_submission(transaction, operator, preconditioner)
+        operator._mark_synchronized.assert_called_once_with()
+        preconditioner._mark_synchronized.assert_called_once_with()
+    assert plan._program.synchronize.call_count == int(ticket_fails)
+
+
 def _vector(values):
     values = np.asarray(values, dtype=np.float32)
     result = ti.ndarray(ti.f32, shape=values.size)
