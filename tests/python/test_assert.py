@@ -41,7 +41,7 @@ def test_assert_message():
         x = 20
         assert 10 <= x < 20, "Foo bar"
 
-    with pytest.raises(AssertionError, match="Foo bar"):
+    with pytest.raises(ti.TaichiAssertionError, match=r"Foo bar\n  at test_assert\.py:\d+ in func"):
         func()
 
 
@@ -78,14 +78,14 @@ def test_assert_message_formatted_fstring():
     @ti.kernel
     def assert_formatted():
         for i in x:
-            assert x[i] == 0, f"x[{i}] expect={0} got={x[i]}"
+            assert x[i] == 0, f"x[{i}] expect={0} got={x[i]} (100%)"
 
     @ti.kernel
     def assert_float():
         y = 0.5
         assert y < 0, f"y = {y}"
 
-    with pytest.raises(AssertionError, match=r"x\[10\] expect=0 got=42"):
+    with pytest.raises(ti.TaichiAssertionError, match=r"x\[10\] expect=0 got=42 \(100%\)"):
         assert_formatted()
     with pytest.raises(AssertionError, match=r"y = 0.5"):
         assert_float()

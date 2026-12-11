@@ -4,6 +4,7 @@ import copy
 import functools
 import itertools
 import operator
+import os
 import re
 import warnings
 from collections import ChainMap
@@ -412,7 +413,7 @@ class ASTTransformer(Builder):
             return node.ptr
         values = node.format_spec.values
         assert len(values) == 1
-        format_str = values[0].s
+        format_str = values[0].value
         assert format_str is not None
         # distinguished from normal list
         return ["__ti_fmt_value__", node.ptr, format_str]
@@ -427,8 +428,6 @@ class ASTTransformer(Builder):
                 args.append(build_stmt(ctx, sub_node))
             elif isinstance(sub_node, ast.Constant):
                 str_spec += sub_node.value
-            elif isinstance(sub_node, ast.Str):
-                str_spec += sub_node.s
             else:
                 raise TaichiSyntaxError("Invalid value for fstring.")
 
@@ -2359,15 +2358,12 @@ class ASTTransformer(Builder):
         # 1. str % (a, b, c, ...)
         # 2. str % single_item
         # Note that |msg.right| may not be a tuple.
-        if not isinstance(msg, ast.BinOp):
-            return False
-        if not isinstance(msg.op, ast.Mod):
-            return False
-        if isinstance(msg.left, ast.Str):
-            return True
-        if isinstance(msg.left, ast.Constant) and isinstance(msg.left.value, str):
-            return True
-        return False
+        return (
+            isinstance(msg, ast.BinOp)
+            and isinstance(msg.op, ast.Mod)
+            and isinstance(msg.left, ast.Constant)
+            and isinstance(msg.left.value, str)
+        )
 
     @staticmethod
     def _handle_string_mod_args(ctx, node):
@@ -2386,7 +2382,7 @@ class ASTTransformer(Builder):
         args = []
         for entry in entries:
             if isinstance(entry, str):
-                msg += entry
+                msg += entry.replace("%", "%%")
             elif isinstance(entry, _ti_core.Expr):
                 ty = entry.get_rvalue_type()
                 if ty in primitive_types.real_types:
@@ -2409,17 +2405,19 @@ class ASTTransformer(Builder):
             else:
                 msg = build_stmt(ctx, node.msg)
                 if isinstance(node.msg, ast.Constant):
-                    msg = str(msg)
-                elif isinstance(node.msg, ast.Str):
-                    pass
+                    msg = str(msg).replace("%", "%%")
                 elif isinstance(msg, collections.abc.Sequence) and len(msg) > 0 and msg[0] == "__ti_format__":
                     msg, extra_args = ASTTransformer.ti_format_list_to_assert_msg(msg)
                 else:
                     raise TaichiSyntaxError(f"assert info must be constant or formatted string, not {type(msg)}")
         else:
-            msg = unparse(node.test)
+            msg = unparse(node.test).replace("%", "%%")
         test = build_stmt(ctx, node.test)
-        impl.ti_assert(test, msg.strip(), extra_args, _ti_core.DebugInfo(ctx.get_pos_info(node)))
+        msg = msg.strip()
+        if impl.current_cfg().debug:
+            filename = os.path.basename(ctx.file).replace("%", "%%")
+            msg += f"\n  at {filename}:{node.lineno + ctx.lineno_offset} in {ctx.func.func.__name__}"
+        impl.ti_assert(test, msg, extra_args, _ti_core.DebugInfo(ctx.get_pos_info(node)))
         return None
 
     @staticmethod

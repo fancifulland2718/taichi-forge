@@ -43,13 +43,19 @@ std::string format_error_message(const std::string &error_message_template,
       error_message_formatted += error_message_template[i];
     } else {
       const auto dtype = error_message_template[i + 1];
-      const auto argument = fetcher(argument_id);
+      if (dtype == '%') {
+        error_message_formatted += '%';
+        ++i;
+        continue;
+      }
       if (dtype == 'd') {
-        error_message_formatted += fmt::format(
-            "{}", taichi_union_cast_with_different_sizes<int32>(argument));
+        error_message_formatted +=
+            fmt::format("{}", taichi_union_cast_with_different_sizes<int32>(
+                                  fetcher(argument_id)));
       } else if (dtype == 'f') {
-        error_message_formatted += fmt::format(
-            "{}", taichi_union_cast_with_different_sizes<float32>(argument));
+        error_message_formatted +=
+            fmt::format("{}", taichi_union_cast_with_different_sizes<float32>(
+                                  fetcher(argument_id)));
       } else {
         TI_ERROR("Data type identifier %{} is not supported", dtype);
       }
