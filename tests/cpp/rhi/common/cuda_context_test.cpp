@@ -75,6 +75,35 @@ class ControllableTelemetryMutex {
 
 }  // namespace
 
+TEST(CUDAContext, RejectedLaunchReportsTaskAndDimensions) {
+  auto &driver = CUDADriver::get_instance();
+  if (!driver.nvidia_extensions_available())
+    GTEST_SKIP() << "NVIDIA CUDA driver unavailable";
+  auto &context = CUDAContext::get_instance();
+  if (!context.detected())
+    GTEST_SKIP() << "CUDA device unavailable";
+  auto guard = context.get_guard();
+  const char ptx[] = ".version 6.0\n.target sm_50\n.address_size 64\n"
+                     ".visible .entry noop(){ ret; }\n";
+  void *module = nullptr;
+  void *function = nullptr;
+  driver.module_load_data_ex(&module, ptx, 0, nullptr, nullptr);
+  driver.module_get_function(&function, module, "noop");
+  try {
+    context.launch(function, "invalid_block_task", {}, {}, 1, 2048, 0);
+    ADD_FAILURE() << "Expected the driver to reject a 2048-thread block";
+  } catch (const BackendRuntimeError &error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("cuLaunchKernel"), std::string::npos);
+    EXPECT_NE(message.find("invalid_block_task"), std::string::npos);
+    EXPECT_NE(message.find("grid=(1,1,1), block=(2048,1,1)"), std::string::npos);
+    EXPECT_NE(message.find("dynamic shared memory=0 bytes"), std::string::npos);
+  }
+  context.launch(function, "valid_block_task", {}, {}, 1, 1, 0);
+  driver.stream_synchronize(nullptr);
+  driver.module_unload(module);
+}
+
 TEST(CUDAVersion, ReportsTheBundledLibdeviceCompatibilityVersion) {
   const auto version = get_cuda_version_string();
   EXPECT_FALSE(version.empty());

@@ -237,14 +237,19 @@ class CUDADriverFunction {
 
   // Report a result already obtained by a nonblocking query. Never repeat a
   // failed driver operation merely to route it through the fault reporter.
-  void check_result(uint32 err) {
+  void check_result(uint32 err, const char *context = nullptr) {
     if (!err) {
       return;
     }
-    if (fault_reporter_slot_ == nullptr) {
-      TI_ERROR("{}", get_error_message(err));
+    auto message = get_error_message(err);
+    if (context) {
+      message += ": ";
+      message += context;
     }
-    BackendRuntimeError error(Arch::cuda, err, name_, get_error_message(err));
+    if (fault_reporter_slot_ == nullptr) {
+      TI_ERROR("{}", message);
+    }
+    BackendRuntimeError error(Arch::cuda, err, name_, std::move(message));
     auto reporter = std::atomic_load_explicit(fault_reporter_slot_,
                                               std::memory_order_acquire);
     if (reporter) {

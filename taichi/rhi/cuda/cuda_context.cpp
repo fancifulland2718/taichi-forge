@@ -388,9 +388,16 @@ void CUDAContext::launch(void *func,
 
   if (grid_dim > 0) {
     auto lock = get_lock_guard();
-    driver_.launch_kernel(func, grid_dim, 1, 1, block_dim, 1, 1,
-                          dynamic_shared_mem_bytes, stream, arg_pointers.data(),
-                          nullptr);
+    const auto result = driver_.launch_kernel.call(
+        func, grid_dim, 1, 1, block_dim, 1, 1, dynamic_shared_mem_bytes, stream,
+        arg_pointers.data(), nullptr);
+    if (result) {
+      const auto context = fmt::format(
+          "launch request for task '{}', grid=({},1,1), block=({},1,1), "
+          "dynamic shared memory={} bytes",
+          task_name, grid_dim, block_dim, dynamic_shared_mem_bytes);
+      driver_.launch_kernel.check_result(result, context.c_str());
+    }
   }
   if (profiler_)
     profiler_->stop(task_handle);
