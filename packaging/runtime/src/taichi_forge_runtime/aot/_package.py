@@ -1244,6 +1244,13 @@ class _ResourceScope:
     def __getattr__(self, name):
         return getattr(self._owner, name)
 
+    @property
+    def _forge_package_contract(self):
+        # The fallback contract lives on the wrapped class, not the scope type.
+        from ._package_values import owner_type
+
+        return owner_type(self._owner)
+
     def __setattr__(self, name, value):
         if self._parent is not None:
             raise TypeError("A resource record describes existing members and is read-only")

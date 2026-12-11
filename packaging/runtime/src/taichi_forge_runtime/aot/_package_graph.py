@@ -140,6 +140,14 @@ class _Bindings:
         if key not in self.captures:
             self.captures[key] = (self.name(), owner, dict(item))
         name, previous_owner, previous = self.captures[key]
+        # Two kernels can read the same scalar with different preparation
+        # domains. Keep the domain check on its own argument, in either order.
+        if (previous_owner is owner and entry is None and item["kind"] == "value"
+                and previous.get("prepare_static") != item.get("prepare_static")
+                and {k: v for k, v in previous.items() if k != "prepare_static"}
+                == {k: v for k, v in item.items() if k != "prepare_static"}):
+            domain = tuple(map(tuple, item.get("prepare_static", ())))
+            return self.capture(owner, item, entry=("prepare_static", domain))
         # The same field can be unconditional in one dispatch and bind an
         # empty descriptor in another. Share identical captures as usual and
         # separate only the binding whose presence contract actually differs.

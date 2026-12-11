@@ -21814,6 +21814,30 @@ def test_package_graph_reuses_live_parameter_lanes(tmp_path, monkeypatch):
             graph.submit(dict(increment=4))
 
 
+@pytest.mark.parametrize("static_first", [False, True])
+def test_graph_captures_keep_entry_specific_prepare_domains(static_first):
+    import itertools
+    from types import SimpleNamespace
+
+    from taichi_forge_runtime.aot._package_graph import _Bindings
+    from taichi_forge_runtime.aot._package_values import capture_value
+
+    bindings = _Bindings(SimpleNamespace(_graph_ids=itertools.count()))
+    owner = SimpleNamespace(enabled=True)
+    live = dict(name="enabled", kind="value", dtype="i32")
+    fixed = dict(live, prepare_static=[["bool", False], ["bool", True]])
+    order = (fixed, live) if static_first else (live, fixed)
+    first, second = (bindings.capture(owner, spec)[0] for spec in order)
+    assert first != second
+    assert [bindings.capture(owner, spec)[0] for spec in order] == [first, second]
+    owner.enabled = 2
+    assert capture_value(*bindings.capture(owner, live)[1]) == 2
+    with pytest.raises(ValueError, match="outside its declared package domain"):
+        capture_value(*bindings.capture(owner, fixed)[1])
+    with pytest.raises(ValueError, match="incompatible Graph uses"):
+        bindings.capture(owner, dict(live, dtype="f32"))
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_graph_captures_are_instance_snapshots_without_new_code(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, OWNER_GRAPH_SOURCE)
@@ -28862,7 +28886,7 @@ class Wider(Model):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-@pytest.mark.parametrize("name_source", ["inline", "module", "qualified", "scope_extent"])
+@pytest.mark.parametrize("name_source", ["inline", "module", "qualified", "scope_extent", "scope_receiver"])
 def test_package_definition_constants_preserve_dependencies_and_snapshots(tmp_path, monkeypatch, name_source):
     source, modules = CONSTANT_SOURCE, None
     if name_source == "scope_extent":
@@ -28875,6 +28899,10 @@ def test_package_definition_constants_preserve_dependencies_and_snapshots(tmp_pa
             "        fixed.scratch = fixed.field(ti.i32, shape=(fixed.dim('n'), width))\n"
             "        self.scratch_tree = fields.finalize()",
         )
+    elif name_source == "scope_receiver":
+        begin = source.index("        scope = ti.experimental.ResourceScope(self)")
+        end = source.index("    @ti.kernel", begin)
+        source = source[:begin] + source[begin:end].replace("scope", "self") + source[end:]
     elif name_source != "inline":
         declarations = "        declare_constant(scope, 'group_size')\n        scope.constant('scale')\n        scope.constant('unused')"
         if name_source == "module":
@@ -28894,7 +28922,16 @@ def test_package_definition_constants_preserve_dependencies_and_snapshots(tmp_pa
     assert manifest["version"] >= 68
     assert sys.modules["definition_fixture.model"].constructors == 0
     entries = [entry for entry in manifest["entries"].values() if ".model." in entry["definition"]]
-    assert len(entries) == 5  # Four used static combinations and one shared clear.
+    steps = [entry for entry in entries if entry["definition"].endswith(".step")]
+    if any("prepare_static" in cap for entry in steps for cap in entry["captures"]):
+        # Each owner's definition constants specialize its code. The consumer
+        # selects the Boolean mode without a second copy of either step.
+        assert len(entries) == 3 and len(steps) == 2
+        for entry in steps:
+            mode = next(cap for cap in entry["captures"] if cap["name"] == "mode")
+            assert set(map(tuple, mode["prepare_static"])) == {("bool", False), ("bool", True)}
+    else:
+        assert len(entries) == 5 and len(steps) == 4
     assert all(set(family["domain"]) == {"mode"} for family in manifest["entry_families"].values())
     clear = next(entry for entry in manifest["entries"].values() if entry["definition"].endswith(".clear"))
     assert not clear.get("admission")
