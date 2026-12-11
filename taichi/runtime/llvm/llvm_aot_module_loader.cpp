@@ -105,11 +105,13 @@ void optimize_cpu_materialization(llvm::Module &module, const CompileConfig &con
 std::string read_artifact(const io::VirtualDir &directory,
                           const std::string &name) {
   size_t size = 0;
-  TI_ERROR_IF(!directory.get_file_size(name, size),
-              "Cannot find AOT artifact {}", name);
+  if (!directory.get_file_size(name, size))
+    throw aot::ArtifactLoadError(
+        fmt::format("Cannot find AOT artifact {}", name));
   std::string bytes(size, '\0');
-  TI_ERROR_IF(directory.load_file(name, bytes.data(), size) != size,
-              "Failed to read AOT artifact {}", name);
+  if (directory.load_file(name, bytes.data(), size) != size)
+    throw aot::ArtifactLoadError(
+        fmt::format("Failed to read AOT artifact {}", name));
   return bytes;
 }
 
@@ -362,7 +364,7 @@ LlvmAotModule::~LlvmAotModule() {
     executor_->synchronize();
     kernel_launcher_->retire_all_kernels();
     for (const auto &[logical, physical] : tree_bindings_) {
-      if (!is_snode_tree_initialized(physical))
+      if (!initialized_snode_tree_ids.count(physical))
         continue;
       LLVM::SNodeTreeLayout field;
       TI_ASSERT(cache_reader_->get_field_cache(field, logical));
@@ -385,58 +387,75 @@ LlvmOfflineCache::KernelCacheData LlvmAotModule::load_kernel_from_cache(
   TI_ASSERT(reader != nullptr);
   LlvmOfflineCache::KernelCacheData loaded;
   auto ok = is_cuda_aot_artifact_format(metadata_.kernel_format)
-                ? reader->take_kernel_metadata(loaded, name)
+                ? reader->read_kernel_metadata(loaded, name)
                 : reader->take_kernel_cache(
                       loaded, name,
                       *executor_->get_llvm_context()->get_this_thread_context(),
-                      is_llvm_aot_bitcode_format(metadata_.kernel_format));
+                      /*retain_metadata=*/true);
   if (!ok) {
-    throw aot::ArtifactLoadError("Failed to read LLVM AOT kernel: " + name);
+    throw aot::ArtifactLoadError(
+        fmt::format("Failed to read LLVM AOT kernel {}: {}", name,
+                    reader->kernel_failure_reason(name)));
   }
   for (const auto &task : loaded.compiled_data.tasks) {
-    TI_ERROR_IF(task.host_block_dim &&
-                    (arch() != Arch::cuda || task.task_type != OffloadedTaskType::range_for ||
-                     task.block_dim <= 0 || !task.host_block_dim->valid(loaded.args_size)),
-                "AOT model block size requires a valid CUDA range argument expression");
+    if (task.host_block_dim &&
+        (arch() != Arch::cuda ||
+         task.task_type != OffloadedTaskType::range_for ||
+         task.block_dim <= 0 || !task.host_block_dim->valid(loaded.args_size)))
+      throw aot::ArtifactLoadError(
+          "AOT model block size requires a valid CUDA range argument "
+          "expression");
     if (!task.dynamic_shared_arrays.empty()) {
-      TI_ERROR_IF(arch() != Arch::cuda || task.task_type != OffloadedTaskType::range_for ||
-                      task.dynamic_shared_array_bytes != 0,
-                  "AOT dynamic shared memory requires a CUDA range task");
+      if (arch() != Arch::cuda ||
+          task.task_type != OffloadedTaskType::range_for ||
+          task.dynamic_shared_array_bytes != 0)
+        throw aot::ArtifactLoadError(
+            "AOT dynamic shared memory requires a CUDA range task");
       for (const auto &array : task.dynamic_shared_arrays)
         for (const auto &extent : array.extents)
-          TI_ERROR_IF(!extent.valid(loaded.args_size),
-                      "AOT shared-memory extent references an invalid argument");
+          if (!extent.valid(loaded.args_size))
+            throw aot::ArtifactLoadError(
+                "AOT shared-memory extent references an invalid argument");
     }
-    TI_ERROR_IF((task.requested_grid_residency_waves != 0 ||
-                 task.requested_range_work_per_thread_target != 1) &&
-                    (arch() != Arch::cuda ||
-                     metadata_.schema_version != kDynamicSharedAotSchemaVersion),
-                "Persisted CUDA task launch policy requires AOT schema {}: {}",
-                kDynamicSharedAotSchemaVersion, name);
+    if ((task.requested_grid_residency_waves != 0 ||
+         task.requested_range_work_per_thread_target != 1) &&
+        (arch() != Arch::cuda ||
+         metadata_.schema_version != kDynamicSharedAotSchemaVersion))
+      throw aot::ArtifactLoadError(fmt::format(
+          "Persisted CUDA task launch policy requires AOT schema {}: {}",
+          kDynamicSharedAotSchemaVersion, name));
   }
   for (int tree_id : loaded.used_snode_tree_ids) {
-    TI_ERROR_IF(!std::binary_search(snode_tree_ids_.begin(),
-                                     snode_tree_ids_.end(), tree_id),
-                "LLVM AOT kernel {} is missing SNodeTree {}", name, tree_id);
+    if (!std::binary_search(snode_tree_ids_.begin(), snode_tree_ids_.end(),
+                            tree_id))
+      throw aot::ArtifactLoadError(fmt::format(
+          "LLVM AOT kernel {} is missing SNodeTree {}", name, tree_id));
   }
   if (!metadata_.resource_binding.empty()) {
-    TI_ERROR_IF(
-        !std::is_sorted(loaded.used_snode_tree_ids.begin(),
+    if (!std::is_sorted(loaded.used_snode_tree_ids.begin(),
                         loaded.used_snode_tree_ids.end()) ||
-            std::adjacent_find(loaded.used_snode_tree_ids.begin(),
-                               loaded.used_snode_tree_ids.end()) !=
-                loaded.used_snode_tree_ids.end(),
-        "Relocatable LLVM AOT tree dependencies must be sorted and unique");
+        std::adjacent_find(loaded.used_snode_tree_ids.begin(),
+                           loaded.used_snode_tree_ids.end()) !=
+            loaded.used_snode_tree_ids.end())
+      throw aot::ArtifactLoadError(
+          "Relocatable LLVM AOT tree dependencies must be sorted and unique");
     for (const auto &task : loaded.compiled_data.tasks) {
-      TI_ERROR_IF(!is_relocatable_aot_task(
-                      task.task_type, metadata_.resource_binding != "dense_v1"),
-                  "Task is incompatible with the LLVM AOT resource binding");
+      if (!is_relocatable_aot_task(task.task_type,
+                                   metadata_.resource_binding != "dense_v1"))
+        throw aot::ArtifactLoadError(
+            "Task is incompatible with the LLVM AOT resource binding");
     }
     if (loaded.compiled_data.module) {
       std::map<int, int> bindings;
       for (int id : loaded.used_snode_tree_ids)
         bindings.emplace(id, tree_bindings_.at(id));
-      resolve_aot_tree_ids(*loaded.compiled_data.module, bindings);
+      try {
+        resolve_aot_tree_ids(*loaded.compiled_data.module, bindings);
+      } catch (const std::runtime_error &error) {
+        throw aot::ArtifactLoadError(error.what());
+      } catch (const std::string &error) {
+        throw aot::ArtifactLoadError(error);
+      }
     }
   }
   for (int &id : loaded.used_snode_tree_ids) {
@@ -450,9 +469,10 @@ LlvmOfflineCache::KernelCacheData LlvmAotModule::load_kernel_from_cache(
 void LlvmAotModule::verify_metadata_unchanged() const {
   // TCM owns immutable compressed bytes verified at module load. Directory
   // artifacts remain mutable: check their bytes before reusing the catalog.
-  if (!directory_->is_immutable())
-    TI_ERROR_IF(aot_artifact_sha256(read_artifact(*directory_, "metadata.tcb")) != metadata_.abi_sha256,
-                "AOT metadata changed after loading");
+  if (!directory_->is_immutable() &&
+      aot_artifact_sha256(read_artifact(*directory_, "metadata.tcb")) !=
+          metadata_.abi_sha256)
+    throw aot::ArtifactLoadError("AOT metadata changed after loading");
 }
 
 aot::Kernel *LlvmAotModule::specialize_kernel(
@@ -876,51 +896,26 @@ aot::Kernel *LlvmAotModule::specialize_kernel(
 
 std::unique_ptr<aot::Kernel> LlvmAotModule::make_new_kernel(
     const std::string &name) {
-  if (!is_cuda_aot_artifact_format(metadata_.kernel_format) && metadata_.resource_binding.empty()) {
-    return make_new_kernel_impl(name);
-  }
-  const auto failed = artifact_failures_.find(name);
-  if (failed != artifact_failures_.end()) {
-    throw aot::ArtifactLoadError(failed->second);
-  }
-  std::string diagnostic;
-  try {
-    return make_new_kernel_impl(name);
-  } catch (const std::exception &error) {
-    diagnostic = error.what();
-  } catch (const std::string &error) {
-    // TI_ERROR uses a string exception; preserve it in the same stable
-    // artifact failure path as decoding and allocation exceptions.
-    diagnostic = error;
-  }
-  auto message =
-      fmt::format("Failed to load LLVM AOT kernel {}: {}", name, diagnostic);
-  artifact_failures_.emplace(name, message);
-  throw aot::ArtifactLoadError(message);
-}
-
-std::unique_ptr<aot::Kernel> LlvmAotModule::make_new_kernel_impl(
-    const std::string &name) {
   const auto alias = metadata_.kernel_aliases.find(name);
   const auto &code = alias == metadata_.kernel_aliases.end() ? name : alias->second;
   const auto failed = payload_failures_.find(code);
   if (failed != payload_failures_.end())
-    throw aot::ArtifactLoadError(failed->second);
+    throw aot::ArtifactLoadError(fmt::format(
+        "LLVM AOT entry '{}' (code '{}'): {}", name, code, failed->second));
   auto payload = payload_kernels_.find(code);
   if (payload == payload_kernels_.end()) {
     if (!cache_reader_->has_kernel(code))
       return nullptr;
     try {
       payload = payload_kernels_.emplace(code, load_kernel_payload(code)).first;
-    } catch (const std::exception &error) {
-      const auto message = fmt::format("Failed to load LLVM AOT code {}: {}", code, error.what());
-      payload_failures_.emplace(code, message);
-      throw aot::ArtifactLoadError(message);
-    } catch (const std::string &error) {
-      const auto message = fmt::format("Failed to load LLVM AOT code {}: {}", code, error);
-      payload_failures_.emplace(code, message);
+    } catch (const aot::ArtifactLoadError &error) {
+      auto message = fmt::format("LLVM AOT entry '{}' (code '{}'): {}", name,
+                                 code, error.what());
+      payload_failures_.emplace(code, error.what());
       throw aot::ArtifactLoadError(message);
     }
+    if (!is_llvm_aot_bitcode_format(metadata_.kernel_format))
+      cache_reader_->release_kernel_metadata(code);
   }
   const auto selected = range_selections_.find(name);
   return std::make_unique<llvm_aot::KernelImpl>(
@@ -939,9 +934,14 @@ std::unique_ptr<llvm_aot::KernelImpl> LlvmAotModule::load_kernel_payload(
   const auto affine_arrays = array_declaration == metadata_.kernel_runtime_affine_arrays.end()
       ? std::vector<std::vector<int>>{} : array_declaration->second;
   for (const auto &argument : affine_arrays)
-    TI_ERROR_IF(std::none_of(kernel_cache.args.begin(), kernel_cache.args.end(),
-        [&](const auto &entry) { return entry.first == argument && entry.second.ptype == ParameterType::kNdarray; }),
-        "AOT ndarray layout qualification does not match a compiled parameter");
+    if (std::none_of(kernel_cache.args.begin(), kernel_cache.args.end(),
+                     [&](const auto &entry) {
+                       return entry.first == argument &&
+                              entry.second.ptype == ParameterType::kNdarray;
+                     }))
+      throw aot::ArtifactLoadError(
+          "AOT ndarray layout qualification does not match a compiled "
+          "parameter");
   const auto declaration = metadata_.kernel_launch_abis.find(name);
   const std::string launch_abi =
       declaration == metadata_.kernel_launch_abis.end() ? "ordinary"
@@ -965,33 +965,38 @@ std::unique_ptr<llvm_aot::KernelImpl> LlvmAotModule::load_kernel_payload(
     const bool cubin = metadata_.kernel_format == "cubin";
     if (cubin) {
       const auto provider = metadata_.cuda_cubin_providers.find(name);
-      TI_ERROR_IF(provider == metadata_.cuda_cubin_providers.end() ||
-                      provider->second.empty(),
-                  "Missing CUDA cubin AOT provider identity for kernel {}", name);
+      if (provider == metadata_.cuda_cubin_providers.end() ||
+          provider->second.empty())
+        throw aot::ArtifactLoadError(fmt::format(
+            "Missing CUDA cubin AOT provider identity for kernel {}", name));
     }
     const auto it = metadata_.cuda_artifacts.find(name);
-    TI_ERROR_IF(it == metadata_.cuda_artifacts.end(),
-                "Missing CUDA AOT manifest for kernel {}", name);
+    if (it == metadata_.cuda_artifacts.end())
+      throw aot::ArtifactLoadError(
+          fmt::format("Missing CUDA AOT manifest for kernel {}", name));
     const auto &item = it->second;
-    TI_ERROR_IF((cubin || !metadata_.resource_binding.empty()) &&
-                    item.contract_sha256 != aot_cuda_contract_sha256(item),
-                "CUDA AOT resource contract checksum mismatch for {}",
-                name);
+    if ((cubin || !metadata_.resource_binding.empty()) &&
+        item.contract_sha256 != aot_cuda_contract_sha256(item))
+      throw aot::ArtifactLoadError(fmt::format(
+          "CUDA AOT resource contract checksum mismatch for {}", name));
     auto bytes =
         read_artifact(*directory_, name + "." + metadata_.kernel_format);
-    TI_ERROR_IF(bytes.empty() || bytes.size() != item.size ||
-                    aot_artifact_sha256(bytes) != item.sha256 ||
-                    (!cubin && bytes.find('\0') != std::string::npos),
-                "CUDA AOT payload integrity failure for kernel {}", name);
-    TI_ERROR_IF(cubin && (bytes.size() < 64 || bytes[0] != '\177' ||
-                         bytes.compare(1, 3, "ELF") != 0),
-                "CUDA cubin AOT payload is not an ELF image for kernel {}", name);
+    if (bytes.empty() || bytes.size() != item.size ||
+        aot_artifact_sha256(bytes) != item.sha256 ||
+        (!cubin && bytes.find('\0') != std::string::npos))
+      throw aot::ArtifactLoadError(fmt::format(
+          "CUDA AOT payload integrity failure for kernel {}", name));
+    if (cubin && (bytes.size() < 64 || bytes[0] != '\177' ||
+                  bytes.compare(1, 3, "ELF") != 0))
+      throw aot::ArtifactLoadError(fmt::format(
+          "CUDA cubin AOT payload is not an ELF image for kernel {}", name));
     const auto target = fmt::format("sm_{}|+ptx{}",
         required_caps_.get(DeviceCapability::cuda_compute_capability),
         required_caps_.get(DeviceCapability::cuda_ptx_version));
-    TI_ERROR_IF(item.target_identity != target || item.max_registers < 0 ||
-                    item.llvm_opt_level < 0 || item.llvm_opt_level > 3,
-                "Invalid CUDA AOT target or compiler contract for {}", name);
+    if (item.target_identity != target || item.max_registers < 0 ||
+        item.llvm_opt_level < 0 || item.llvm_opt_level > 3)
+      throw aot::ArtifactLoadError(fmt::format(
+          "Invalid CUDA AOT target or compiler contract for {}", name));
     std::vector<std::string> task_names;
     for (const auto &task : kernel_cache.compiled_data.tasks) {
       task_names.push_back(task.name);
@@ -999,9 +1004,10 @@ std::unique_ptr<llvm_aot::KernelImpl> LlvmAotModule::load_kernel_payload(
     auto entries = item.entry_names;
     std::sort(entries.begin(), entries.end());
     std::sort(task_names.begin(), task_names.end());
-    TI_ERROR_IF(entries != task_names ||
-                    std::adjacent_find(entries.begin(), entries.end()) != entries.end(),
-                "CUDA AOT entry manifest mismatch for {}", name);
+    if (entries != task_names ||
+        std::adjacent_find(entries.begin(), entries.end()) != entries.end())
+      throw aot::ArtifactLoadError(
+          fmt::format("CUDA AOT entry manifest mismatch for {}", name));
     CUDAKernelArtifact artifact;
     artifact.kind = cubin ? CUDAArtifactKind::cubin : CUDAArtifactKind::ptx;
     artifact.payload.assign(bytes.begin(), bytes.end());
@@ -1017,14 +1023,14 @@ std::unique_ptr<llvm_aot::KernelImpl> LlvmAotModule::load_kernel_payload(
     std::map<int, int> bindings;
     for (int id : item.tree_relocations) {
       const auto binding = tree_bindings_.find(id);
-      TI_ERROR_IF(
-          metadata_.resource_binding.empty() ||
-              binding == tree_bindings_.end() ||
-              !std::binary_search(kernel_cache.used_snode_tree_ids.begin(),
-                                  kernel_cache.used_snode_tree_ids.end(),
-                                  binding->second) ||
-              !bindings.emplace(id, binding->second).second,
-          "Invalid CUDA AOT resource relocation {}", id);
+      if (metadata_.resource_binding.empty() ||
+          binding == tree_bindings_.end() ||
+          !std::binary_search(kernel_cache.used_snode_tree_ids.begin(),
+                              kernel_cache.used_snode_tree_ids.end(),
+                              binding->second) ||
+          !bindings.emplace(id, binding->second).second)
+        throw aot::ArtifactLoadError(
+            fmt::format("Invalid CUDA AOT resource relocation {}", id));
     }
     auto data = std::move(kernel_cache).take_llvm_ckd_data();
     auto *launcher = dynamic_cast<cuda::KernelLauncher *>(kernel_launcher_.get());
@@ -1042,26 +1048,29 @@ std::unique_ptr<llvm_aot::KernelImpl> LlvmAotModule::load_kernel_payload(
   }
   LLVM::CompiledKernelData compiled{
       arch(), std::move(kernel_cache).take_llvm_ckd_data()};
-  TI_ERROR_IF(runtime_affine_arrays(*compiled.get_internal_data().compiled_data.module) != affine_arrays,
-              "AOT LLVM code does not match its ndarray layout qualification");
-  TI_ERROR_IF(
-      LLVM::sparse_runtime_view_abi(
-          *compiled.get_internal_data().compiled_data.module) != view_abi,
-      "AOT LLVM code does not match its sparse runtime view qualification: {}",
-      name);
-  TI_ERROR_IF(state_declaration != metadata_.kernel_runtime_state.end() &&
-                  LLVM::runtime_state_use(
-                      *compiled.get_internal_data().compiled_data.module) !=
-                      runtime_state,
-              "AOT LLVM code does not match its runtime-state inventory: {}",
-              name);
-  TI_ERROR_IF(
-      LLVM::runtime_context_abi(
-          *compiled.get_internal_data().compiled_data.module) != context_abi,
-      "AOT LLVM code does not match its RuntimeContext layout: {}", name);
-  TI_ERROR_IF(compiled_kernel_launch_abi(
-                  *compiled.get_internal_data().compiled_data.module) != launch_abi,
-              "AOT LLVM code does not match its kernel launch ABI: {}", name);
+  if (runtime_affine_arrays(
+          *compiled.get_internal_data().compiled_data.module) != affine_arrays)
+    throw aot::ArtifactLoadError(
+        "AOT LLVM code does not match its ndarray layout qualification");
+  if (LLVM::sparse_runtime_view_abi(
+          *compiled.get_internal_data().compiled_data.module) != view_abi)
+    throw aot::ArtifactLoadError(
+        fmt::format("AOT LLVM code does not match its sparse runtime view "
+                    "qualification: {}",
+                    name));
+  if (state_declaration != metadata_.kernel_runtime_state.end() &&
+      LLVM::runtime_state_use(
+          *compiled.get_internal_data().compiled_data.module) != runtime_state)
+    throw aot::ArtifactLoadError(fmt::format(
+        "AOT LLVM code does not match its runtime-state inventory: {}", name));
+  if (LLVM::runtime_context_abi(
+          *compiled.get_internal_data().compiled_data.module) != context_abi)
+    throw aot::ArtifactLoadError(fmt::format(
+        "AOT LLVM code does not match its RuntimeContext layout: {}", name));
+  if (compiled_kernel_launch_abi(
+          *compiled.get_internal_data().compiled_data.module) != launch_abi)
+    throw aot::ArtifactLoadError(fmt::format(
+        "AOT LLVM code does not match its kernel launch ABI: {}", name));
   if (defer_registration && !gated &&
       is_llvm_aot_bitcode_format(metadata_.kernel_format)) {
     // Contract/dependency validation above still happens at lookup. A prepared
@@ -1242,19 +1251,22 @@ std::unique_ptr<aot::CompiledGraph> LlvmAotModule::get_graph(
 void LlvmAotModule::initialize_snode_tree(const LLVM::SNodeTreeLayout &field,
                                           uint64 *result_buffer) {
   TI_ERROR_IF(is_corrupted(), "Cannot initialize an invalid LLVM AOT module.");
-  if (is_snode_tree_initialized(field.tree_id))
-    return;
-  executor_->initialize_llvm_runtime_snodes(
-      field, result_buffer, element_list_tree_ids_.count(field.tree_id) != 0);
-  // Record ownership before upload so a failed payload also retires the root.
-  set_initialized_snode_tree(field.tree_id);
+  if (!initialized_snode_tree_ids.count(field.tree_id)) {
+    executor_->initialize_llvm_runtime_snodes(
+        field, result_buffer, element_list_tree_ids_.count(field.tree_id) != 0);
+    set_initialized_snode_tree(field.tree_id);
+  }
+  // Retain the pending snapshot until its upload succeeds. The allocation
+  // remains owned by the module and can be initialized again on a healthy
+  // device.
   const auto initial = initial_root_data_.find(field.tree_id);
   if (initial != initial_root_data_.end()) {
     try {
       initialize_root_data(initial->second,
                            executor_->get_snode_tree_device_ptr(field.tree_id));
-    } catch (...) {
-      mark_corrupted();
+      initial_root_data_.erase(initial);
+    } catch (const aot::ArtifactLoadError &error) {
+      mark_corrupted(error.what());
       throw;
     }
   }

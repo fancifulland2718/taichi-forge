@@ -83,12 +83,12 @@ class KernelImpl : public aot::Kernel {
       std::call_once(once, [&] {
         try {
           handle = materialize();
-        } catch (...) {
+        } catch (const aot::ArtifactLoadError &) {
           failure = std::current_exception();
         }
         // Retain neither compiler IR nor the factory after materialization.
-        // A failed registration is also final, rather than recompiling on
-        // every use of a second public alias.
+        // Only immutable artifact errors are final. Other failures leave
+        // the factory intact and call_once permits a subsequent retry.
         materialize = {};
       });
       if (failure)

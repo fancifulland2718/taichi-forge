@@ -27,6 +27,10 @@ def test_vulkan_aot_load_preserves_metadata_failure(tmp_path):
     good = tmp_path / "valid.tcm"
     module.archive(str(good))
     with ZipFile(good) as src, Runtime("vulkan") as runtime:
+        plain = tmp_path / "ordinary.txt"
+        plain.write_text("ordinary text")
+        with pytest.raises(AotError, match=r"ZIP archive signature.*ordinary\.txt"):
+            runtime.load_module(plain)
         original = json.loads(src.read("metadata.json"))
         for key, value, message in (
             ("metadata_version", 999, "Unsupported GFX AOT metadata version 999"),
@@ -42,6 +46,25 @@ def test_vulkan_aot_load_preserves_metadata_failure(tmp_path):
                 runtime.load_module(invalid)
         with runtime.load_module(good) as loaded:
             assert loaded.kernel("plus_one") is not None
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_graph_export_reports_failed_output(tmp_path):
+    @ti.kernel
+    def step(a: ti.types.ndarray(ti.i32, ndim=1)):
+        a[0] = 7
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(step, ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "a", dtype=ti.i32, ndim=1))
+    module = ti.aot.Module()
+    module.add_graph("step", builder.compile())
+    target = tmp_path / "graphs.json"
+    target.mkdir()
+    with pytest.raises(RuntimeError, match=r"open AOT Graph output .*graphs\.json"):
+        module.save(str(tmp_path))
+    target.rmdir()
+    module.save(str(tmp_path))
+    assert '"step"' in target.read_text()
 
 
 @pytest.mark.parametrize("artifact_format", ["bc", "unified-bc-library", "x64-bitcode", "unified-bitcode-library"])

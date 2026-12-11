@@ -6,6 +6,7 @@
 #include "taichi/program/kernel_profiler.h"
 #include "taichi/runtime/llvm/llvm_runtime_executor.h"
 #include "taichi/runtime/llvm/llvm_aot_module_loader.h"
+#include "taichi/runtime/llvm/aot_graph_data.h"
 #include "taichi/runtime/llvm/aot_snode_relocation.h"
 #include "taichi/runtime/llvm/aot_snode_resources.h"
 #include "taichi/runtime/llvm/aot_artifact_integrity.h"
@@ -29,6 +30,33 @@
 #undef TI_RUNTIME_HOST
 
 namespace taichi::lang {
+
+TEST(LlvmAotMetadataTest, DeferredRegistrationCanRetryAcrossAliases) {
+  cpu::KernelLauncher launcher(cpu::KernelLauncher::Config{});
+  int attempts = 0;
+  llvm_aot::KernelImpl kernel(&launcher, {}, Arch::x64, "physical", {}, {}, [&] {
+    if (++attempts == 1)
+      throw std::runtime_error("registration failed");
+    KernelLaunchHandle handle;
+    handle.set_launch_id(7);
+    return handle;
+  });
+  llvm_aot::KernelImpl alias(kernel, "public", {});
+  EXPECT_THROW(kernel.handle(), std::runtime_error);
+  EXPECT_EQ(alias.handle().get_launch_id(), 7);
+  EXPECT_EQ(kernel.handle().get_launch_id(), 7);
+  EXPECT_EQ(attempts, 2);
+
+  int invalid_attempts = 0;
+  llvm_aot::KernelImpl invalid(&launcher, {}, Arch::x64, "invalid", {}, {},
+                              [&]() -> KernelLaunchHandle {
+    ++invalid_attempts;
+    throw aot::ArtifactLoadError("invalid task contract");
+  });
+  EXPECT_THROW(invalid.handle(), aot::ArtifactLoadError);
+  EXPECT_THROW(invalid.handle(), aot::ArtifactLoadError);
+  EXPECT_EQ(invalid_attempts, 1);
+}
 
 TEST(LlvmAotMetadataTest, CurrentTaskSchemaSupportsOptionalEntryPolicies) {
   LLVM::LlvmAotMetadata metadata;

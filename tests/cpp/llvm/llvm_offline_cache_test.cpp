@@ -296,6 +296,8 @@ TEST_P(LlvmOfflineCacheTest, ConsumeFailureLeavesArtifactFilesUntouched) {
   LlvmOfflineCache::KernelCacheData result;
   EXPECT_FALSE(reader->take_kernel_cache(result, kKernelName, *ctx));
   EXPECT_TRUE(reader->has_kernel(kKernelName));
+  EXPECT_EQ(reader->kernel_failure_reason(kKernelName),
+            "Missing LLVM task definition: missing_function");
   EXPECT_FALSE(reader->take_kernel_cache(result, kKernelName, *ctx));
   EXPECT_EQ(result.compiled_data.module, nullptr);
   EXPECT_TRUE(fs::exists(payload));
@@ -328,6 +330,9 @@ TEST_P(LlvmOfflineCacheTest, SelectedFormatDoesNotFallBack) {
   LlvmOfflineCache::KernelCacheData result;
   EXPECT_FALSE(reader->take_kernel_cache(result, kKernelName, *ctx));
   EXPECT_FALSE(reader->take_kernel_cache(result, kKernelName, *ctx));
+  EXPECT_NE(reader->kernel_failure_reason(kKernelName)
+                .find("Cannot decode " + selected.filename().string()),
+            std::string::npos);
   EXPECT_TRUE(fs::exists(selected));
   EXPECT_EQ(result.compiled_data.module, nullptr);
 

@@ -36,6 +36,14 @@
 namespace taichi::lang::LLVM {
 namespace {
 
+void verify_unified_unit(llvm::Module &module, const std::string &name) {
+  std::string diagnostic;
+  llvm::raw_string_ostream output(diagnostic);
+  if (llvm::verifyModule(module, &output))
+    throw aot::ArtifactLoadError(fmt::format(
+        "LLVM verifier rejected unified unit '{}': {}", name, diagnostic));
+}
+
 DataType scalar_type(llvm::Type *type, bool is_signed = true) {
   auto &types = TypeFactory::get_instance();
   if (type->isIntegerTy(1))
@@ -261,11 +269,19 @@ void import_helpers(llvm::Module &module, llvm::Function &entry,
           throw aot::ArtifactLoadError("Changed unified LLVM helper " + digest);
         auto body = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, name), module.getContext());
         if (!body)
-          TI_ERROR("Invalid unified LLVM helper: {}", llvm::toString(body.takeError()));
+          throw aot::ArtifactLoadError(
+              fmt::format("Cannot decode unified LLVM helper {}: {}", name,
+                          llvm::toString(body.takeError())));
         auto *implementation = (*body)->getFunction("entry");
-        TI_ERROR_IF(!implementation || implementation->isDeclaration() ||
-                        implementation->getFunctionType() != target->getFunctionType() ||
-                        llvm::verifyModule(**body), "Invalid unified LLVM helper ABI {}", name);
+        if (!implementation || implementation->isDeclaration())
+          throw aot::ArtifactLoadError(
+              "Unified LLVM helper has no entry definition: " + name);
+        if (implementation->getFunctionType() != target->getFunctionType())
+          throw aot::ArtifactLoadError(
+              "Unified LLVM helper entry type differs from its call "
+              "declaration: " +
+              name);
+        verify_unified_unit(**body, name);
         implementation->setName(name);
         TI_ERROR_IF(linker.linkInModule(std::move(*body)), "Cannot link unified LLVM helper {}", name);
         target = module.getFunction(name);
@@ -1501,11 +1517,18 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
   llvm::LLVMContext context;
   auto module = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bitcode, name), context);
   if (!module)
-    TI_ERROR("Invalid unified LLVM unit: {}", llvm::toString(module.takeError()));
+    throw aot::ArtifactLoadError(
+        fmt::format("Cannot decode unified LLVM kernel {}: {}", name,
+                    llvm::toString(module.takeError())));
   auto *entry = (*module)->getFunction("entry");
-  TI_ERROR_IF(!entry || entry->isDeclaration() || entry->arg_size() != 1 ||
-              !entry->getReturnType()->isVoidTy() || llvm::verifyModule(**module),
-              "Invalid unified LLVM kernel {}", name);
+  if (!entry || entry->isDeclaration())
+    throw aot::ArtifactLoadError(
+        "Unified LLVM kernel has no entry definition: " + name);
+  if (entry->arg_size() != 1 || !entry->getReturnType()->isVoidTy())
+    throw aot::ArtifactLoadError(
+        "Unified LLVM kernel entry must take one argument and return void: " +
+        name);
+  verify_unified_unit(**module, name);
   std::string identity = source_identity.empty() ? aot_artifact_sha256(bitcode) : source_identity;
   if (products != ExactProductMode::off)
     identity += "|cuda-exact-products-v1";

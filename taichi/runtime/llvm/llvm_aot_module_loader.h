@@ -64,7 +64,8 @@ class LlvmAotModule final : public aot::Module {
   }
 
   bool is_snode_tree_initialized(int snode_tree_id) {
-    return initialized_snode_tree_ids.count(snode_tree_id);
+    return initialized_snode_tree_ids.count(snode_tree_id) &&
+           !initial_root_data_.count(snode_tree_id);
   }
 
   void initialize_snode_tree(const LLVM::SNodeTreeLayout &field,
@@ -101,7 +102,6 @@ class LlvmAotModule final : public aot::Module {
 
   std::unique_ptr<aot::Kernel> make_new_kernel(
       const std::string &name) override;
-  std::unique_ptr<aot::Kernel> make_new_kernel_impl(const std::string &name);
   std::unique_ptr<llvm_aot::KernelImpl> load_kernel_payload(
       const std::string &name, bool defer_registration = true);
 
@@ -126,7 +126,6 @@ class LlvmAotModule final : public aot::Module {
   DeviceCapabilityConfig required_caps_;
   std::shared_ptr<const io::VirtualDir> directory_;
   LlvmAotMetadata metadata_;
-  std::unordered_map<std::string, std::string> artifact_failures_;
   std::unordered_map<std::string, std::string> payload_failures_;
   std::unordered_map<std::string, std::unique_ptr<llvm_aot::KernelImpl>> payload_kernels_;
   std::unordered_map<std::string, std::unique_ptr<llvm_aot::KernelImpl>> specialized_kernels_;

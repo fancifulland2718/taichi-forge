@@ -179,35 +179,28 @@ bool LlvmOfflineCacheFileReader::take_kernel_cache(
   if (it == data_.kernels.end() || failed_kernels_.count(key)) return false;
   auto &cache = it->second;
   auto &compiled = cache.compiled_data;
+  if (!validate_task_metadata(key, cache))
+    return false;
   if (!compiled.module) {
+    std::string reason;
     try {
-      compiled.module = load_module(key, llvm_ctx);
-    } catch (const std::runtime_error &) {
-      failed_kernels_.insert(key);
+      compiled.module = load_module(key, llvm_ctx, &reason);
+    } catch (const std::runtime_error &error) {
+      reason = error.what();
+    } catch (const std::string &error) {
+      reason = error;
+    }
+    if (!compiled.module) {
+      failed_kernels_.emplace(key, std::move(reason));
       return false;
     }
   }
-  bool valid = compiled.module != nullptr;
-  if (valid) {
-    for (const auto &task : compiled.tasks) {
-      auto *function = compiled.module->getFunction(task.name);
-      if (!function || function->isDeclaration() ||
-          (task.range_bounds && !task.range_bounds->valid(cache.args_size)) ||
-          !task.valid_device_range_dispatch_contract()) {
-        valid = false;
-        break;
-      }
-    }
-  }
-  if (!valid) {
-    compiled.module.reset();
-    failed_kernels_.insert(key);
-    return false;
-  }
-  for (int tree_id : cache.used_snode_tree_ids) {
-    if (data_.fields.find(tree_id) == data_.fields.end()) {
+  for (const auto &task : compiled.tasks) {
+    auto *function = compiled.module->getFunction(task.name);
+    if (!function || function->isDeclaration()) {
+      failed_kernels_.emplace(key,
+                              "Missing LLVM task definition: " + task.name);
       compiled.module.reset();
-      failed_kernels_.insert(key);
       return false;
     }
   }
@@ -231,26 +224,47 @@ LlvmOfflineCacheFileReader::get_kernel_tree_dependencies() const {
   return result;
 }
 
-bool LlvmOfflineCacheFileReader::take_kernel_metadata(
+std::string LlvmOfflineCacheFileReader::kernel_failure_reason(
+    const std::string &key) const {
+  auto failure = failed_kernels_.find(key);
+  return failure == failed_kernels_.end() ? "kernel metadata is missing"
+                                          : failure->second;
+}
+
+bool LlvmOfflineCacheFileReader::validate_task_metadata(
+    const std::string &key,
+    const LlvmOfflineCache::KernelCacheData &cache) {
+  for (const auto &task : cache.compiled_data.tasks) {
+    if (task.range_bounds && !task.range_bounds->valid(cache.args_size)) {
+      failed_kernels_.emplace(key,
+                              "Invalid range bounds for task " + task.name);
+      return false;
+    }
+    if (!task.valid_device_range_dispatch_contract()) {
+      failed_kernels_.emplace(
+          key, "Invalid device range dispatch contract for task " + task.name);
+      return false;
+    }
+  }
+  for (int tree_id : cache.used_snode_tree_ids) {
+    if (data_.fields.find(tree_id) == data_.fields.end()) {
+      failed_kernels_.emplace(
+          key, fmt::format("Missing SNodeTree {} in kernel metadata", tree_id));
+      return false;
+    }
+  }
+  return true;
+}
+
+bool LlvmOfflineCacheFileReader::read_kernel_metadata(
     LlvmOfflineCache::KernelCacheData &res,
     const std::string &key) {
   auto it = data_.kernels.find(key);
-  if (it == data_.kernels.end() || failed_kernels_.count(key)) return false;
-  for (const auto &task : it->second.compiled_data.tasks) {
-    if ((task.range_bounds && !task.range_bounds->valid(it->second.args_size)) ||
-        !task.valid_device_range_dispatch_contract()) {
-      failed_kernels_.insert(key);
-      return false;
-    }
-  }
-  for (int tree_id : it->second.used_snode_tree_ids) {
-    if (data_.fields.find(tree_id) == data_.fields.end()) {
-      failed_kernels_.insert(key);
-      return false;
-    }
-  }
-  res = std::move(it->second);
-  data_.kernels.erase(it);
+  if (it == data_.kernels.end() || failed_kernels_.count(key))
+    return false;
+  if (!validate_task_metadata(key, it->second))
+    return false;
+  res = it->second.clone_metadata();
   return true;
 }
 
@@ -295,7 +309,14 @@ bool LlvmOfflineCacheFileReader::get_kernel_cache(
 
 std::unique_ptr<llvm::Module> LlvmOfflineCacheFileReader::load_module(
     const std::string &key,
-    llvm::LLVMContext &llvm_ctx) const {
+    llvm::LLVMContext &llvm_ctx,
+    std::string *reason) const {
+  auto fail = [&](std::string message) -> std::unique_ptr<llvm::Module> {
+    TI_DEBUG("{}", message);
+    if (reason)
+      *reason = std::move(message);
+    return nullptr;
+  };
   TI_AUTO_PROF;
   if (format_ & (Format::BC | Format::LL)) {
     const bool bitcode = (format_ & Format::BC) != 0;
@@ -305,29 +326,32 @@ std::unique_ptr<llvm::Module> LlvmOfflineCacheFileReader::load_module(
                  : offline_cache::kLlvmCacheFilenameLLExt);
     size_t size = 0;
     if (!directory_->get_file_size(filename, size)) {
-      TI_DEBUG("Fail to find {}", filename);
-      return nullptr;
+      return fail("Missing LLVM payload: " + filename);
     }
     auto buffer =
         llvm::WritableMemoryBuffer::getNewUninitMemBuffer(size, filename);
-    if (!buffer || directory_->load_file(filename, buffer->getBufferStart(),
-                                         size) != size) {
-      TI_DEBUG("Fail to read {}", filename);
-      return nullptr;
+    if (!buffer)
+      throw std::bad_alloc();
+    if (directory_->load_file(filename, buffer->getBufferStart(), size) !=
+        size) {
+      return fail("Failed to read LLVM payload: " + filename);
     }
     auto ret = decode_llvm_module(
         buffer->getMemBufferRef(), llvm_ctx,
         bitcode ? LLVMModuleEncoding::bitcode : LLVMModuleEncoding::assembly);
     if (!ret) {  // File not found or Parse failed
-      TI_DEBUG("Fail to parse {}: {}", filename, llvm::toString(ret.takeError()));
-      return nullptr;
+      return fail(fmt::format("Cannot decode {}: {}", filename,
+                              llvm::toString(ret.takeError())));
     }
     LLVM::link_code_units(**ret, *directory_);
     // Preserve the bitcode loader's IR verification without its fatal error
     // path; malformed deployment inputs are reported as artifact failures.
-    if (bitcode && llvm::verifyModule(**ret, &llvm::errs())) {
-      TI_DEBUG("Invalid LLVM bitcode module {}", filename);
-      return nullptr;
+    if (bitcode) {
+      std::string diagnostic;
+      llvm::raw_string_ostream stream(diagnostic);
+      if (llvm::verifyModule(**ret, &stream))
+        return fail(
+            fmt::format("LLVM verifier rejected {}: {}", filename, diagnostic));
     }
     return std::move(*ret);
   }

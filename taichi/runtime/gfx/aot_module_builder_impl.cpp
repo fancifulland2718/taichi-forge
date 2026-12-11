@@ -219,9 +219,14 @@ void AotModuleBuilderImpl::dump_impl(const std::string &output_dir,
     const aot::GraphMap empty;
     std::string json = liong::json::print(liong::json::serialize(
         aot::has_struct_graph_arguments(graphs_) ? empty : graphs_));
-    std::fstream f(output_dir + "/graphs.json",
-                   std::ios::trunc | std::ios::out);
+    const auto path = output_dir + "/graphs.json";
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f)
+      throw std::runtime_error("Cannot open AOT Graph output " + path);
     f.write(json.data(), json.size());
+    f.close();
+    if (!f)
+      throw std::runtime_error("Failed to write AOT Graph output " + path);
   }
 }
 

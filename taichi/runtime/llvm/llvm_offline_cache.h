@@ -110,13 +110,17 @@ class LlvmOfflineCacheFileReader {
                          llvm::LLVMContext &llvm_ctx,
                          bool retain_metadata);
   bool has_kernel(const std::string &key) const;
+  std::string kernel_failure_reason(const std::string &key) const;
+  void release_kernel_metadata(const std::string &key) {
+    data_.kernels.erase(key);
+  }
   // Cold entry validation without loading executable payloads.
   const LlvmOfflineCache::KernelCacheData *kernel_metadata(
       const std::string &key) const;
 
   // PTX carries executable code separately; retain the same task and ABI data
   // without parsing or manufacturing an LLVM module.
-  bool take_kernel_metadata(LlvmOfflineCache::KernelCacheData &res,
+  bool read_kernel_metadata(LlvmOfflineCache::KernelCacheData &res,
                             const std::string &key);
 
   bool get_field_cache(LLVM::SNodeTreeLayout &res, int snode_tree_id);
@@ -149,13 +153,17 @@ class LlvmOfflineCacheFileReader {
                              LlvmOfflineCache &&data,
                              LlvmOfflineCache::Format format);
 
-  std::unique_ptr<llvm::Module> load_module(const std::string &key,
-                                            llvm::LLVMContext &llvm_ctx) const;
+  std::unique_ptr<llvm::Module> load_module(
+      const std::string &key,
+      llvm::LLVMContext &llvm_ctx,
+      std::string *reason = nullptr) const;
+  bool validate_task_metadata(const std::string &key,
+                              const LlvmOfflineCache::KernelCacheData &cache);
 
   std::shared_ptr<const io::VirtualDir> directory_;
   LlvmOfflineCache data_;
   LlvmOfflineCache::Format format_;
-  std::unordered_set<std::string> failed_kernels_;
+  std::unordered_map<std::string, std::string> failed_kernels_;
 };
 
 class LlvmOfflineCacheFileWriter {

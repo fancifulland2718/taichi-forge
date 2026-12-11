@@ -1,3 +1,4 @@
+#include "taichi/rhi/host_transfer.h"
 #include "taichi/aot/module_loader.h"
 #include "taichi/aot/word_plane_storage.h"
 #include "taichi/common/virtual_dir.h"
@@ -192,11 +193,12 @@ void Module::initialize_root_data(
     return;
   const void *source = preloaded->data();
   size_t bytes = preloaded->size();
-  const auto status =
-      destination.device->upload_data(&destination, &source, &bytes, 1);
-  if (status != RhiResult::success)
-    throw ArtifactLoadError("Failed to initialize AOT root " +
-                            std::to_string(entry.tree_id));
+  auto transfer =
+      upload_data(*destination.device, &destination, &source, &bytes);
+  if (transfer.status != RhiResult::success)
+    transfer.check(
+        fmt::format("Uploading {} bytes for AOT root {}", bytes, entry.tree_id)
+            .c_str());
 }
 
 KernelTemplate *Module::get_kernel_template(const std::string &name) {
