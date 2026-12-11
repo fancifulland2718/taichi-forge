@@ -3,6 +3,7 @@
 #ifdef TI_WITH_VULKAN
 #include <cstdlib>
 #include "taichi/rhi/device.h"
+#include "taichi/rhi/host_transfer.h"
 #include "taichi/rhi/vulkan/vulkan_device.h"
 #include "taichi/rhi/vulkan/vulkan_device_creator.h"
 #include "taichi/rhi/vulkan/vulkan_loader.h"
@@ -228,6 +229,77 @@ TEST(VulkanPipelineDiagnostics,
   table.vkAllocateDescriptorSets = restore.allocate;
   EXPECT_EQ(device->alloc_desc_set(layout, bindings).result,
             RhiResult::success);
+}
+
+TEST(VulkanPipelineDiagnostics, MappingFailuresReleaseTheMappingBeforeRetry) {
+  if (!VulkanLoader::instance().init())
+    GTEST_SKIP() << "Vulkan device unavailable";
+  VulkanDeviceCreator creator(VulkanDeviceCreator::Params{});
+  auto *device = creator.device();
+  auto [alloc, status] = device->allocate_memory_unique(
+      {256, true, true, false, AllocUsage::Storage});
+  ASSERT_EQ(status, RhiResult::success);
+  auto buffer = device->get_vkbuffer(*alloc);
+  auto &vk = const_cast<VolkDeviceTable &>(device->vk_device().functions());
+  struct Restore {
+    VolkDeviceTable &vk;
+    VolkDeviceTable original;
+    vkapi::IVkBuffer buffer;
+    VmaAllocator allocator;
+    ~Restore() {
+      vk = original;
+      buffer->allocator = allocator;
+    }
+  } restore{vk, vk, buffer, buffer->allocator};
+  // Exercise explicit cache maintenance even on a host-coherent GPU. Only
+  // the test's mapped range callbacks touch this host array.
+  buffer->allocator = nullptr;
+  static std::vector<uint8_t> storage;
+  storage.resize(
+      256 + device->get_vk_physical_device_props().limits.nonCoherentAtomSize);
+  static int unmaps;
+  unmaps = 0;
+  vk.vkMapMemory = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize,
+                      VkMemoryMapFlags, void **out) -> VkResult {
+    *out = storage.data();
+    return VK_SUCCESS;
+  };
+  vk.vkUnmapMemory = [](VkDevice, VkDeviceMemory) { ++unmaps; };
+  auto fail = +[](VkDevice, uint32_t, const VkMappedMemoryRange *) -> VkResult {
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  };
+  auto succeed =
+      +[](VkDevice, uint32_t, const VkMappedMemoryRange *) -> VkResult {
+    return VK_SUCCESS;
+  };
+  void *mapped = storage.data();
+  vk.vkInvalidateMappedMemoryRanges = fail;
+  auto result = map_memory(*device, *alloc, &mapped);
+  ASSERT_EQ(result.status, RhiResult::out_of_memory);
+  ASSERT_TRUE(result.cause);
+  try {
+    std::rethrow_exception(result.cause);
+  } catch (const BackendRuntimeError &failure) {
+    EXPECT_EQ(failure.operation(), "vkInvalidateMappedMemoryRanges");
+  }
+  EXPECT_EQ(mapped, nullptr);
+  EXPECT_EQ(unmaps, 1);
+  vk.vkInvalidateMappedMemoryRanges = succeed;
+  ASSERT_EQ(device->map_range(alloc->get_ptr(4), 4, &mapped),
+            RhiResult::success);
+  vk.vkFlushMappedMemoryRanges = fail;
+  try {
+    device->unmap(*alloc);
+    FAIL() << "Expected flush failure";
+  } catch (const BackendRuntimeError &failure) {
+    EXPECT_EQ(failure.operation(), "vkFlushMappedMemoryRanges");
+    EXPECT_EQ(failure.backend_code(), VK_ERROR_OUT_OF_HOST_MEMORY);
+  }
+  EXPECT_EQ(unmaps, 2);
+  vk.vkFlushMappedMemoryRanges = succeed;
+  ASSERT_EQ(device->map(*alloc, &mapped), RhiResult::success);
+  device->unmap(*alloc);
+  EXPECT_EQ(unmaps, 3);
 }
 
 TEST(VulkanPipelineDiagnostics, DeviceSelectionFailureCanBeRetried) {

@@ -3,6 +3,7 @@
 #include <taichi/common/core.h>
 #include <taichi/rhi/cuda/cuda_capability.h>
 #include <taichi/rhi/cuda/cuda_context.h>
+#include <taichi/rhi/host_transfer.h>
 #include <taichi/rhi/cuda/cuda_device.h>
 #include <taichi/rhi/cuda/cusparse_plan.h>
 #include <taichi/runtime/cuda/graph_memory_pool.h>
@@ -74,6 +75,61 @@ class ControllableTelemetryMutex {
 };
 
 }  // namespace
+
+TEST(CUDAContext, TransferErrorsReachTheCallerAndAllowRetry) {
+  auto &driver = CUDADriver::get_instance();
+  if (!driver.nvidia_extensions_available() ||
+      !CUDAContext::get_instance().detected())
+    GTEST_SKIP() << "CUDA device unavailable";
+  auto guard = CUDAContext::get_instance().get_guard();
+  cuda::CudaDevice device;
+  int value = 37, observed = 0;
+  size_t bytes = sizeof(value);
+  void *memory = nullptr;
+  driver.malloc(&memory, bytes);
+  auto allocation = device.import_memory(memory, bytes);
+  auto ptr = allocation.get_ptr();
+  const void *source = &value;
+  void *dest = &observed;
+  {
+    const auto upload = driver.memcpy_host_to_device;
+    const auto readback = driver.memcpy_device_to_host;
+    struct Restore {
+      CUDADriver &driver;
+      decltype(upload) up;
+      decltype(readback) down;
+      ~Restore() {
+        driver.memcpy_host_to_device = up;
+        driver.memcpy_device_to_host = down;
+      }
+    } restore{driver, upload, readback};
+    auto fail_copy = +[](void *, void *, size_t) -> uint32_t { return 2; };
+    driver.memcpy_host_to_device.set(reinterpret_cast<void *>(fail_copy));
+    driver.memcpy_device_to_host.set(reinterpret_cast<void *>(fail_copy));
+    EXPECT_EQ(device.upload_data(&ptr, &source, &bytes),
+              RhiResult::out_of_memory);
+    EXPECT_EQ(device.readback_data(&ptr, &dest, &bytes),
+              RhiResult::out_of_memory);
+    auto check = [&](HostTransferResult result, const char *operation) {
+      EXPECT_EQ(result.status, RhiResult::out_of_memory);
+      ASSERT_TRUE(result.cause);
+      try {
+        std::rethrow_exception(result.cause);
+      } catch (const BackendRuntimeError &failure) {
+        EXPECT_EQ(failure.backend_code(), 2);
+        EXPECT_NE(std::string(failure.what()).find(operation),
+                  std::string::npos);
+      }
+    };
+    check(upload_data(device, &ptr, &source, &bytes), "cuMemcpyHtoD");
+    check(readback_data(device, &ptr, &dest, &bytes), "cuMemcpyDtoH");
+  }
+  EXPECT_EQ(device.upload_data(&ptr, &source, &bytes), RhiResult::success);
+  EXPECT_EQ(device.readback_data(&ptr, &dest, &bytes), RhiResult::success);
+  EXPECT_EQ(observed, value);
+  device.dealloc_memory(allocation);
+  driver.mem_free(memory);
+}
 
 TEST(CUDAContext, RejectedLaunchReportsTaskAndDimensions) {
   auto &driver = CUDADriver::get_instance();

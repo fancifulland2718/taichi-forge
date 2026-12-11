@@ -1,4 +1,5 @@
 #pragma once
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -147,6 +148,21 @@ class CudaDevice : public LlvmDevice {
 
   uint64_t *allocate_llvm_runtime_memory_jit(
       const LlvmRuntimeAllocParams &params) override;
+
+  RhiResult upload_data(DevicePtr *device_ptr,
+                        const void **data,
+                        size_t *size,
+                        int num_alloc,
+                        std::exception_ptr *error) noexcept;
+  RhiResult readback_data(DevicePtr *device_ptr,
+                          void **data,
+                          size_t *size,
+                          int num_alloc,
+                          const std::vector<StreamSemaphore> &wait_sema,
+                          std::exception_ptr *error) noexcept;
+  RhiResult map(DeviceAllocation alloc,
+                void **mapped_ptr,
+                std::exception_ptr *error);
 
   RhiResult upload_data(DevicePtr *device_ptr,
                         const void **data,

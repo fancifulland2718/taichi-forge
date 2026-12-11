@@ -333,10 +333,41 @@ void CudaDevice::dealloc_memory(DeviceAllocation handle) {
   }
 }
 
+namespace {
+RhiResult cuda_transfer_failure(std::exception_ptr *error) noexcept {
+  if (error)
+    *error = std::current_exception();
+  try {
+    throw;
+  } catch (const BackendRuntimeError &failure) {
+    if (!error)
+      TI_WARN("{}", failure.what());
+    return failure.backend_code() == 2 /* CUDA_ERROR_OUT_OF_MEMORY */
+               ? RhiResult::out_of_memory
+               : RhiResult::error;
+  } catch (const std::bad_alloc &) {
+    return RhiResult::out_of_memory;
+  } catch (const std::exception &failure) {
+    if (!error)
+      TI_WARN("{}", failure.what());
+  } catch (...) {
+  }
+  return RhiResult::error;
+}
+}  // namespace
+
 RhiResult CudaDevice::upload_data(DevicePtr *device_ptr,
                                   const void **data,
                                   size_t *size,
                                   int num_alloc) noexcept {
+  return upload_data(device_ptr, data, size, num_alloc, nullptr);
+}
+
+RhiResult CudaDevice::upload_data(DevicePtr *device_ptr,
+                                  const void **data,
+                                  size_t *size,
+                                  int num_alloc,
+                                  std::exception_ptr *error) noexcept try {
   if (!device_ptr || !data || !size || num_alloc < 0) {
     return RhiResult::invalid_usage;
   }
@@ -360,6 +391,8 @@ RhiResult CudaDevice::upload_data(DevicePtr *device_ptr,
     }
   }
   return RhiResult::success;
+} catch (...) {
+  return cuda_transfer_failure(error);
 }
 
 RhiResult CudaDevice::readback_data(
@@ -368,6 +401,16 @@ RhiResult CudaDevice::readback_data(
     size_t *size,
     int num_alloc,
     const std::vector<StreamSemaphore> &wait_sema) noexcept {
+  return readback_data(device_ptr, data, size, num_alloc, wait_sema, nullptr);
+}
+
+RhiResult CudaDevice::readback_data(
+    DevicePtr *device_ptr,
+    void **data,
+    size_t *size,
+    int num_alloc,
+    const std::vector<StreamSemaphore> &wait_sema,
+    std::exception_ptr *error) noexcept try {
   if (!device_ptr || !data || !size || num_alloc < 0) {
     return RhiResult::invalid_usage;
   }
@@ -391,9 +434,17 @@ RhiResult CudaDevice::readback_data(
     }
   }
   return RhiResult::success;
+} catch (...) {
+  return cuda_transfer_failure(error);
 }
 
 RhiResult CudaDevice::map(DeviceAllocation alloc, void **mapped_ptr) {
+  return map(alloc, mapped_ptr, nullptr);
+}
+
+RhiResult CudaDevice::map(DeviceAllocation alloc,
+                          void **mapped_ptr,
+                          std::exception_ptr *error) {
   if (mapped_ptr == nullptr || alloc.device != this) {
     return RhiResult::invalid_usage;
   }
@@ -417,10 +468,9 @@ RhiResult CudaDevice::map(DeviceAllocation alloc, void **mapped_ptr) {
       CUDADriver::get_instance().memcpy_device_to_host(
           mapping.staging.get(), lease->ptr, lease->size);
     }
-  } catch (const std::bad_alloc &) {
-    return RhiResult::out_of_memory;
   } catch (...) {
-    return RhiResult::error;
+    mapping.staging.reset();
+    return cuda_transfer_failure(error);
   }
   mapping.mapped = true;
   ++mapped_allocation_count_;

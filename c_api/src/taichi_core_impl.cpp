@@ -10,6 +10,7 @@
 #include "taichi_vulkan_impl.h"
 #include "taichi_llvm_impl.h"
 #include "taichi_metal_impl.h"
+#include "taichi/rhi/host_transfer.h"
 #include "taichi/program/ndarray.h"
 #include "taichi/program/texture.h"
 #include "taichi/program/matrix.h"
@@ -753,6 +754,51 @@ void ti_free_memory(TiRuntime runtime, TiMemory devmem) {
   TI_CAPI_TRY_CATCH_END();
 }
 
+namespace {
+void check_transfer_result(taichi::lang::RhiResult result,
+                           const std::exception_ptr &cause = {}) {
+  using taichi::lang::RhiResult;
+  if (result == RhiResult::success)
+    return;
+  TiError code;
+  const char *fallback;
+  switch (result) {
+    case RhiResult::out_of_memory:
+      code = TI_ERROR_OUT_OF_MEMORY;
+      fallback = "Host transfer allocation failed";
+      break;
+    case RhiResult::not_supported:
+      code = TI_ERROR_NOT_SUPPORTED;
+      fallback = "Host transfer is not supported";
+      break;
+    case RhiResult::invalid_usage:
+      code = TI_ERROR_INVALID_ARGUMENT;
+      fallback = "Invalid host transfer";
+      break;
+    default:
+      code = TI_ERROR_INVALID_STATE;
+      fallback = "Host transfer failed";
+  }
+  if (cause) {
+    try {
+      std::rethrow_exception(cause);
+    } catch (const std::exception &failure) {
+      ti_set_last_error(code, failure.what());
+      return;
+    } catch (...) {
+      // Retain the status of a non-standard backend error at the C boundary.
+    }
+  }
+  ti_set_last_error(code, fallback);
+}
+
+taichi::lang::RhiResult check_transfer_result(
+    const taichi::lang::HostTransferResult &transfer) {
+  check_transfer_result(transfer.status, transfer.cause);
+  return transfer.status;
+}
+}  // namespace
+
 void *ti_map_memory(TiRuntime runtime, TiMemory devmem) {
   void *out = nullptr;
   TI_CAPI_TRY_CATCH_BEGIN();
@@ -763,10 +809,7 @@ void *ti_map_memory(TiRuntime runtime, TiMemory devmem) {
   const auto memory = runtime2->get_memory(devmem);
   if (memory.dense_layout)
     throw MemoryBindingError("Strided ndarray storage requires logical ndarray transfers");
-  TI_ASSERT(runtime2->get().map(memory.allocation, &out) ==
-                taichi::lang::RhiResult::success &&
-            "RHI map memory failed: "
-            "Mapping Memory without VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT set");
+  check_transfer_result(map_memory(runtime2->get(), memory.allocation, &out));
   if (out)
     out = static_cast<char *>(out) + memory.byte_offset;
   TI_CAPI_TRY_CATCH_END();
@@ -877,28 +920,6 @@ taichi::lang::DevicePtr resolve_memory_slice(Runtime &runtime,
   return allocation.allocation.get_ptr(allocation.byte_offset + slice.offset);
 }
 
-void check_transfer_result(taichi::lang::RhiResult result) {
-  using taichi::lang::RhiResult;
-  switch (result) {
-    case RhiResult::success:
-      break;
-    case RhiResult::out_of_memory:
-      ti_set_last_error(TI_ERROR_OUT_OF_MEMORY,
-                        "Host transfer allocation failed");
-      break;
-    case RhiResult::not_supported:
-      ti_set_last_error(TI_ERROR_NOT_SUPPORTED,
-                        "Host transfer is not supported");
-      break;
-    case RhiResult::invalid_usage:
-      ti_set_last_error(TI_ERROR_INVALID_ARGUMENT, "Invalid host transfer");
-      break;
-    default:
-      ti_set_last_error(TI_ERROR_INVALID_STATE, "Host transfer failed");
-      break;
-  }
-}
-
 void transfer_ndarray(Runtime &runtime, const TiNdArray &array, void *host,
                       uint64_t size, bool upload) {
   using namespace taichi::lang;
@@ -916,9 +937,11 @@ void transfer_ndarray(Runtime &runtime, const TiNdArray &array, void *host,
     size_t bytes = size;
     if (upload) {
       const void *source = host;
-      check_transfer_result(runtime.get().upload_data(&pointer, &source, &bytes));
+      check_transfer_result(
+          upload_data(runtime.get(), &pointer, &source, &bytes));
     } else {
-      check_transfer_result(runtime.get().readback_data(&pointer, &host, &bytes));
+      check_transfer_result(
+          readback_data(runtime.get(), &pointer, &host, &bytes));
     }
     return;
   }
@@ -958,12 +981,13 @@ void transfer_ndarray(Runtime &runtime, const TiNdArray &array, void *host,
     RhiResult status;
     if (upload) {
       const void *source = packed.data();
-      status = runtime.get().upload_data(&pointer, &source, &bytes);
+      status = check_transfer_result(
+          upload_data(runtime.get(), &pointer, &source, &bytes));
     } else {
       void *destination = packed.data();
-      status = runtime.get().readback_data(&pointer, &destination, &bytes);
+      status = check_transfer_result(
+          readback_data(runtime.get(), &pointer, &destination, &bytes));
     }
-    check_transfer_result(status);
     if (!upload && status == RhiResult::success)
       reorder();
     return;
@@ -1038,9 +1062,9 @@ void transfer_ndarray(Runtime &runtime, const TiNdArray &array, void *host,
     }
     void *mapped = nullptr;
     if (upload) {
-      const auto result = runtime.get().map(*staging, &mapped);
+      const auto result =
+          check_transfer_result(map_memory(runtime.get(), *staging, &mapped));
       if (result != RhiResult::success) {
-        check_transfer_result(result);
         return;
       }
       std::memcpy(mapped, host, size);
@@ -1059,9 +1083,9 @@ void transfer_ndarray(Runtime &runtime, const TiNdArray &array, void *host,
     }
     stream->submit_synced(commands.get());
     if (!upload) {
-      const auto result = runtime.get().map(*staging, &mapped);
+      const auto result =
+          check_transfer_result(map_memory(runtime.get(), *staging, &mapped));
       if (result != RhiResult::success) {
-        check_transfer_result(result);
         return;
       }
       std::memcpy(host, mapped, size);
@@ -1121,9 +1145,11 @@ void transfer_ndarray_element(Runtime &runtime, const TiNdArray &array,
     targets.push_back(static_cast<char *>(host) + lane * width);
   }
   runtime.wait();
-  check_transfer_result(upload
-      ? runtime.get().upload_data(pointers.data(), sources.data(), sizes.data(), int(count))
-      : runtime.get().readback_data(pointers.data(), targets.data(), sizes.data(), int(count)));
+  check_transfer_result(
+      upload ? upload_data(runtime.get(), pointers.data(), sources.data(),
+                           sizes.data(), int(count))
+             : readback_data(runtime.get(), pointers.data(), targets.data(),
+                             sizes.data(), int(count)));
 }
 }  // namespace
 
@@ -1182,7 +1208,7 @@ void ti_copy_memory_from_host_ext(TiRuntime runtime,
   TI_CAPI_ARGUMENT_NULL(src);
   size_t size = dst_memory->size;
   runtime2.wait();
-  check_transfer_result(runtime2.get().upload_data(&dst, &src, &size));
+  check_transfer_result(upload_data(runtime2.get(), &dst, &src, &size));
   TI_CAPI_TRY_CATCH_END();
 }
 
@@ -1200,7 +1226,7 @@ void ti_copy_memory_to_host_ext(TiRuntime runtime,
   TI_CAPI_ARGUMENT_NULL(dst);
   size_t size = src_memory->size;
   runtime2.wait();
-  check_transfer_result(runtime2.get().readback_data(&src, &dst, &size));
+  check_transfer_result(readback_data(runtime2.get(), &src, &dst, &size));
   TI_CAPI_TRY_CATCH_END();
 }
 

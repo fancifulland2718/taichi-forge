@@ -1,5 +1,10 @@
 #include <taichi/rhi/device.h>
 
+#include "taichi/rhi/host_transfer.h"
+#if TI_WITH_CUDA
+#include "taichi/rhi/cuda/cuda_device.h"
+#endif
+
 #if TI_WITH_VULKAN
 #include <taichi/rhi/vulkan/vulkan_device.h>
 #include <taichi/rhi/interop/vulkan_cpu_interop.h>
@@ -7,12 +12,68 @@
 #include <taichi/rhi/cpu/cpu_device.h>
 #endif
 #if TI_WITH_CUDA
-#include <taichi/rhi/cuda/cuda_device.h>
 #include <taichi/rhi/interop/vulkan_cuda_interop.h>
 #endif  // TI_WITH_CUDA
 #endif  // TI_WITH_VULKAN
 
 namespace taichi::lang {
+
+namespace {
+// Keep the public Device vtable and the status-only contract of other RHIs.
+template <typename Detailed, typename Basic>
+RhiResult host_access(Device &device, Detailed detailed, Basic basic) {
+#if TI_WITH_CUDA
+  if (auto *cuda = dynamic_cast<cuda::CudaDevice *>(&device))
+    return detailed(*cuda);
+#endif
+#if TI_WITH_VULKAN
+  if (auto *vk = dynamic_cast<vulkan::VulkanDevice *>(&device))
+    return detailed(*vk);
+#endif
+  return basic(device);
+}
+}  // namespace
+
+HostTransferResult upload_data(Device &device,
+                               DevicePtr *pointers,
+                               const void **data,
+                               size_t *sizes,
+                               int count) {
+  HostTransferResult result;
+  result.status = host_access(
+      device,
+      [&](auto &gpu) {
+        return gpu.upload_data(pointers, data, sizes, count, &result.cause);
+      },
+      [&](Device &d) { return d.upload_data(pointers, data, sizes, count); });
+  return result;
+}
+
+HostTransferResult readback_data(Device &device,
+                                 DevicePtr *pointers,
+                                 void **data,
+                                 size_t *sizes,
+                                 int count) {
+  HostTransferResult result;
+  result.status = host_access(
+      device,
+      [&](auto &gpu) {
+        return gpu.readback_data(pointers, data, sizes, count, {},
+                                 &result.cause);
+      },
+      [&](Device &d) { return d.readback_data(pointers, data, sizes, count); });
+  return result;
+}
+
+HostTransferResult map_memory(Device &device,
+                              DeviceAllocation alloc,
+                              void **pointer) {
+  HostTransferResult result;
+  result.status = host_access(
+      device, [&](auto &gpu) { return gpu.map(alloc, pointer, &result.cause); },
+      [&](Device &d) { return d.map(alloc, pointer); });
+  return result;
+}
 
 UPipeline create_compute_pipeline_checked(Device &device,
                                           const PipelineSourceDesc &source,
@@ -342,7 +403,7 @@ RhiResult Device::readback_data_packed(
     int num_alloc,
     DevicePtr staging,
     size_t staging_size,
-    const std::vector<StreamSemaphore> &wait_sema) noexcept {
+    const std::vector<StreamSemaphore> &wait_sema) noexcept try {
   if (!device_ptr || !data || !size || num_alloc < 0 ||
       staging.device != this || staging.offset != 0) {
     return RhiResult::invalid_usage;
@@ -407,6 +468,11 @@ RhiResult Device::readback_data_packed(
   }
   this->unmap(staging);
   return RhiResult::success;
+} catch (const std::bad_alloc &) {
+  return RhiResult::out_of_memory;
+} catch (const std::exception &failure) {
+  TI_WARN("Packed readback failed: {}", failure.what());
+  return RhiResult::error;
 }
 
 }  // namespace taichi::lang

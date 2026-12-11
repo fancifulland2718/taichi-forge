@@ -1,4 +1,5 @@
 #pragma once
+#include <exception>
 
 #include "taichi/rhi/device.h"
 #include "taichi/rhi/reusable_stream_dependency.h"
@@ -1197,6 +1198,21 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
   RhiResult upload_data(DevicePtr *device_ptr,
                         const void **data,
                         size_t *size,
+                        int num_alloc,
+                        std::exception_ptr *error) noexcept;
+  RhiResult readback_data(DevicePtr *device_ptr,
+                          void **data,
+                          size_t *size,
+                          int num_alloc,
+                          const std::vector<StreamSemaphore> &wait_sema,
+                          std::exception_ptr *error) noexcept;
+  RhiResult map(DeviceAllocation alloc,
+                void **mapped_ptr,
+                std::exception_ptr *error);
+
+  RhiResult upload_data(DevicePtr *device_ptr,
+                        const void **data,
+                        size_t *size,
                         int num_alloc = 1) noexcept final;
 
   RhiResult readback_data(
@@ -1647,10 +1663,14 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
     return *reinterpret_cast<ImageAllocInternal *>(alloc.alloc_id);
   }
 
+  VkMappedMemoryRange mapped_range(const AllocationInternal &allocation,
+                                   VkDeviceSize offset,
+                                   VkDeviceSize size) const;
   RhiResult map_internal(AllocationInternal &alloc_int,
                          size_t offset,
                          size_t size,
-                         void **mapped_ptr);
+                         void **mapped_ptr,
+                         std::exception_ptr *error = nullptr);
 
   void profiler_collect_samplers(std::vector<VulkanProfilerSampler> samplers);
 

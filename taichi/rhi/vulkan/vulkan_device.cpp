@@ -3386,72 +3386,93 @@ VkDeviceAddress VulkanDevice::get_buffer_device_address(
 RhiResult VulkanDevice::map_internal(AllocationInternal &alloc_int,
                                      size_t offset,
                                      size_t size,
-                                     void **mapped_ptr) {
+                                     void **mapped_ptr,
+                                     std::exception_ptr *error) {
+  if (!mapped_ptr)
+    return RhiResult::invalid_usage;
+  *mapped_ptr = nullptr;
   if (alloc_int.mapped != nullptr) {
     RHI_LOG_ERROR("Memory can not be mapped multiple times");
     return RhiResult::invalid_usage;
   }
-
-  if (size != VK_WHOLE_SIZE && alloc_int.alloc_info.size < offset + size) {
+  if (offset > alloc_int.alloc_info.size ||
+      (size != VK_WHOLE_SIZE && size > alloc_int.alloc_info.size - offset)) {
     RHI_LOG_ERROR("Mapping out of range");
     return RhiResult::invalid_usage;
   }
 
-  VkResult res;
+  auto failed = [&](VkResult result, const char *operation) {
+    auto failure = vkapi::result_error(result, operation,
+                                       "mapping host-visible buffer memory");
+    report_backend_error(failure);
+    if (error)
+      *error = std::make_exception_ptr(failure);
+    auto status = log_rhi_failure(failure);
+    return result == VK_ERROR_MEMORY_MAP_FAILED ? RhiResult::invalid_usage
+                                                : status;
+  };
+  void *mapped = nullptr;
   if (alloc_int.buffer->allocator) {
-    res = vmaMapMemory(alloc_int.buffer->allocator,
-                       alloc_int.buffer->allocation, &alloc_int.mapped);
-    if (res == VK_SUCCESS && alloc_int.host_read) {
-      vmaInvalidateAllocation(alloc_int.buffer->allocator,
-                              alloc_int.buffer->allocation, offset, size);
+    auto allocator = alloc_int.buffer->allocator;
+    auto allocation = alloc_int.buffer->allocation;
+    VkResult res = vmaMapMemory(allocator, allocation, &mapped);
+    if (res != VK_SUCCESS)
+      return failed(res, "vmaMapMemory");
+    if (alloc_int.host_read) {
+      res = vmaInvalidateAllocation(allocator, allocation, offset, size);
+      if (res != VK_SUCCESS) {
+        vmaUnmapMemory(allocator, allocation);
+        return failed(res, "vmaInvalidateAllocation");
+      }
     }
-    alloc_int.mapped = (uint8_t *)(alloc_int.mapped) + offset;
+    mapped = static_cast<uint8_t *>(mapped) + offset;
   } else {
-    res = device_.functions().vkMapMemory(
-        device_, alloc_int.alloc_info.deviceMemory,
-        alloc_int.alloc_info.offset + offset, size, 0, &alloc_int.mapped);
-    if (res == VK_SUCCESS && alloc_int.host_read) {
-      const VkDeviceSize atom =
-          vk_device_properties_.limits.nonCoherentAtomSize;
-      const VkDeviceSize mapped_begin = alloc_int.alloc_info.offset + offset;
-      const VkDeviceSize mapped_end =
-          size == VK_WHOLE_SIZE
-              ? alloc_int.alloc_info.offset + alloc_int.alloc_info.size
-              : mapped_begin + size;
-      const VkDeviceSize range_begin = mapped_begin / atom * atom;
-      const VkDeviceSize range_end =
-          std::min((mapped_end + atom - 1) / atom * atom,
-                   alloc_int.alloc_info.offset + alloc_int.alloc_info.size);
-      VkMappedMemoryRange range{};
-      range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-      range.memory = alloc_int.alloc_info.deviceMemory;
-      range.offset = range_begin;
-      range.size = range_end - range_begin;
-      device_.functions().vkInvalidateMappedMemoryRanges(device_, 1, &range);
+    // A flush/invalidate range must lie inside the mapped region, including
+    // any padding up to a non-coherent atom boundary.
+    const auto range = mapped_range(alloc_int, offset, size);
+    const auto &vk = device_.functions();
+    VkResult res = vk.vkMapMemory(device_, range.memory, range.offset,
+                                  range.size, 0, &mapped);
+    if (res != VK_SUCCESS)
+      return failed(res, "vkMapMemory");
+    if (alloc_int.host_read) {
+      res = vk.vkInvalidateMappedMemoryRanges(device_, 1, &range);
+      if (res != VK_SUCCESS) {
+        vk.vkUnmapMemory(device_, range.memory);
+        return failed(res, "vkInvalidateMappedMemoryRanges");
+      }
     }
+    mapped = static_cast<uint8_t *>(mapped) +
+             (alloc_int.alloc_info.offset + offset - range.offset);
   }
-
-  if (alloc_int.mapped == nullptr || res == VK_ERROR_MEMORY_MAP_FAILED) {
-    RHI_LOG_ERROR(
-        "cannot map memory, potentially because the memory is not "
-        "accessible from the host: ensure your memory is allocated with "
-        "`host_read=true` or `host_write=true` (or `host_access=true` in C++ "
-        "wrapper)");
-    return RhiResult::invalid_usage;
-  } else if (res != VK_SUCCESS) {
-    std::array<char, 256> msg_buf;
-    RHI_DEBUG_SNPRINTF(
-        msg_buf.data(), msg_buf.size(),
-        "failed to map memory for unknown reasons. VkResult = %d", res);
-    RHI_LOG_ERROR(msg_buf.data());
-    return RhiResult::error;
-  }
-
-  *mapped_ptr = alloc_int.mapped;
+  *mapped_ptr = alloc_int.mapped = mapped;
   alloc_int.mapped_offset = offset;
   alloc_int.mapped_size = size;
-
   return RhiResult::success;
+}
+
+VkMappedMemoryRange VulkanDevice::mapped_range(
+    const AllocationInternal &allocation,
+    VkDeviceSize offset,
+    VkDeviceSize size) const {
+  VkMappedMemoryRange range{};
+  range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+  range.memory = allocation.alloc_info.deviceMemory;
+  const auto begin = allocation.alloc_info.offset + offset;
+  if (!allocation.host_read && !allocation.host_write) {
+    range.offset = begin;
+    range.size = size;
+    return range;
+  }
+  const VkDeviceSize atom = vk_device_properties_.limits.nonCoherentAtomSize;
+  range.offset = begin - begin % atom;
+  if (size == VK_WHOLE_SIZE || size == allocation.alloc_info.size - offset) {
+    range.size = VK_WHOLE_SIZE;
+  } else {
+    const VkDeviceSize end = begin + size;
+    range.size = end - range.offset + (atom - end % atom) % atom;
+  }
+  return range;
 }
 
 void VulkanDevice::dealloc_memory(DeviceAllocation handle) {
@@ -3486,7 +3507,14 @@ RhiResult VulkanDevice::map_range(DevicePtr ptr,
 }
 
 RhiResult VulkanDevice::map(DeviceAllocation alloc, void **mapped_ptr) {
-  return map_internal(get_alloc_internal(alloc), 0, VK_WHOLE_SIZE, mapped_ptr);
+  return map(alloc, mapped_ptr, nullptr);
+}
+
+RhiResult VulkanDevice::map(DeviceAllocation alloc,
+                            void **mapped_ptr,
+                            std::exception_ptr *error) {
+  return map_internal(get_alloc_internal(alloc), 0, VK_WHOLE_SIZE, mapped_ptr,
+                      error);
 }
 
 void VulkanDevice::unmap(DevicePtr ptr) {
@@ -3501,47 +3529,46 @@ void VulkanDevice::unmap(DeviceAllocation alloc) {
     return;
   }
 
-  if (alloc_int.buffer->allocator) {
+  VkResult result = VK_SUCCESS;
+  const bool managed = alloc_int.buffer->allocator != nullptr;
+  if (managed) {
     if (alloc_int.host_write) {
-      vmaFlushAllocation(alloc_int.buffer->allocator,
-                         alloc_int.buffer->allocation,
-                         alloc_int.mapped_offset, alloc_int.mapped_size);
+      result = vmaFlushAllocation(
+          alloc_int.buffer->allocator, alloc_int.buffer->allocation,
+          alloc_int.mapped_offset, alloc_int.mapped_size);
     }
     vmaUnmapMemory(alloc_int.buffer->allocator, alloc_int.buffer->allocation);
   } else {
     if (alloc_int.host_write) {
-      const VkDeviceSize atom =
-          vk_device_properties_.limits.nonCoherentAtomSize;
-      const VkDeviceSize mapped_begin =
-          alloc_int.alloc_info.offset + alloc_int.mapped_offset;
-      const VkDeviceSize mapped_end =
-          alloc_int.mapped_size == VK_WHOLE_SIZE
-              ? alloc_int.alloc_info.offset + alloc_int.alloc_info.size
-              : mapped_begin + alloc_int.mapped_size;
-      const VkDeviceSize range_begin = mapped_begin / atom * atom;
-      const VkDeviceSize range_end =
-          std::min((mapped_end + atom - 1) / atom * atom,
-                   alloc_int.alloc_info.offset + alloc_int.alloc_info.size);
-      VkMappedMemoryRange range{};
-      range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-      range.memory = alloc_int.alloc_info.deviceMemory;
-      range.offset = range_begin;
-      range.size = range_end - range_begin;
-      device_.functions().vkFlushMappedMemoryRanges(device_, 1, &range);
+      const auto range = mapped_range(alloc_int, alloc_int.mapped_offset,
+                                      alloc_int.mapped_size);
+      result =
+          device_.functions().vkFlushMappedMemoryRanges(device_, 1, &range);
     }
     device_.functions().vkUnmapMemory(device_,
                                       alloc_int.alloc_info.deviceMemory);
   }
-
   alloc_int.mapped = nullptr;
   alloc_int.mapped_offset = 0;
   alloc_int.mapped_size = VK_WHOLE_SIZE;
+  if (result != VK_SUCCESS)
+    raise_vk_error(result,
+                   managed ? "vmaFlushAllocation" : "vkFlushMappedMemoryRanges",
+                   "flushing host writes before unmapping buffer memory");
 }
 
 RhiResult VulkanDevice::upload_data(DevicePtr *device_ptr,
                                     const void **data,
                                     size_t *size,
-                                    int num_alloc) noexcept try {
+                                    int num_alloc) noexcept {
+  return upload_data(device_ptr, data, size, num_alloc, nullptr);
+}
+
+RhiResult VulkanDevice::upload_data(DevicePtr *device_ptr,
+                                    const void **data,
+                                    size_t *size,
+                                    int num_alloc,
+                                    std::exception_ptr *error) noexcept try {
   if (!device_ptr || !data || !size || num_alloc < 0) {
     return RhiResult::invalid_usage;
   }
@@ -3563,7 +3590,7 @@ RhiResult VulkanDevice::upload_data(DevicePtr *device_ptr,
     }
 
     void *mapped{nullptr};
-    res = map(*staging, &mapped);
+    res = map(*staging, &mapped, error);
     if (res != RhiResult::success) {
       return res;
     }
@@ -3582,10 +3609,16 @@ RhiResult VulkanDevice::upload_data(DevicePtr *device_ptr,
   }
   stream->submit_synced(cmdlist.get());
   return RhiResult::success;
-} catch (const BackendRuntimeError &error) {
-  return report_creation_failure(*this, error);
+} catch (const BackendRuntimeError &failure) {
+  if (error)
+    *error = std::current_exception();
+  return log_rhi_failure(failure);
 } catch (const std::bad_alloc &) {
   return RhiResult::out_of_memory;
+} catch (...) {
+  if (error)
+    *error = std::current_exception();
+  return RhiResult::error;
 }
 
 RhiResult VulkanDevice::readback_data(
@@ -3593,7 +3626,17 @@ RhiResult VulkanDevice::readback_data(
     void **data,
     size_t *size,
     int num_alloc,
-    const std::vector<StreamSemaphore> &wait_sema) noexcept try {
+    const std::vector<StreamSemaphore> &wait_sema) noexcept {
+  return readback_data(device_ptr, data, size, num_alloc, wait_sema, nullptr);
+}
+
+RhiResult VulkanDevice::readback_data(
+    DevicePtr *device_ptr,
+    void **data,
+    size_t *size,
+    int num_alloc,
+    const std::vector<StreamSemaphore> &wait_sema,
+    std::exception_ptr *error) noexcept try {
   if (!device_ptr || !data || !size || num_alloc < 0) {
     return RhiResult::invalid_usage;
   }
@@ -3627,7 +3670,7 @@ RhiResult VulkanDevice::readback_data(
 
   for (int i = 0; i < num_alloc; i++) {
     void *mapped{nullptr};
-    res = map(*stagings[i], &mapped);
+    res = map(*stagings[i], &mapped, error);
     if (res != RhiResult::success) {
       return res;
     }
@@ -3635,10 +3678,16 @@ RhiResult VulkanDevice::readback_data(
     unmap(*stagings[i]);
   }
   return RhiResult::success;
-} catch (const BackendRuntimeError &error) {
-  return report_creation_failure(*this, error);
+} catch (const BackendRuntimeError &failure) {
+  if (error)
+    *error = std::current_exception();
+  return log_rhi_failure(failure);
 } catch (const std::bad_alloc &) {
   return RhiResult::out_of_memory;
+} catch (...) {
+  if (error)
+    *error = std::current_exception();
+  return RhiResult::error;
 }
 
 void VulkanDevice::memcpy_internal(DevicePtr dst,
