@@ -83,7 +83,7 @@ class TaichiMain:
         if args.command not in self.registered_commands:  # pylint: disable=E1101
             # TODO: do we really need this?
             if args.command.endswith(".py"):
-                TaichiMain._exec_python_file(args.command)
+                return TaichiMain._exec_python_file(args.command, sys.argv[2:])
             else:
                 print(f"{args.command} is not a valid command!")
                 self.main_parser.print_help()
@@ -110,10 +110,10 @@ class TaichiMain:
         return msg
 
     @staticmethod
-    def _exec_python_file(filename: str):
+    def _exec_python_file(filename: str, arguments=()):
         """Execute a Python file based on filename."""
         # TODO: do we really need this?
-        subprocess.call([sys.executable, filename] + sys.argv[1:])
+        return subprocess.call([sys.executable, filename, *arguments])
 
     @staticmethod
     def _get_examples_dir() -> Path:
@@ -931,9 +931,9 @@ class TaichiMain:
 
         subcmd = arguments[0]
         if subcmd not in subcmds_map:
-            print(f"'ti cache {subcmd}' is not a valid command!")
+            print(f"'ti cache {subcmd}' is not a valid command!", file=sys.stderr)
             print_help()
-            return
+            return 1
 
         func, description = subcmds_map[subcmd]
         parser = argparse.ArgumentParser(prog=f"ti cache {subcmd}", description=description)

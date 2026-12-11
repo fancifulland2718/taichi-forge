@@ -38,6 +38,15 @@ def test_cli_exit_one_with_bogus_command_provided():
         assert cli() == 1
 
 
+def test_cli_propagates_script_and_cache_failures(tmp_path):
+    script = tmp_path / "arguments.py"
+    script.write_text("import sys\nassert sys.argv[1:] == ['first']\nsys.exit(7)\n")
+    with patch_sys_argv_helper(["ti", str(script), "first"]):
+        assert TaichiMain()() == 7
+    with patch_sys_argv_helper(["ti", "cache", "unknown-subcommand"]):
+        assert TaichiMain()() == 1
+
+
 def test_cli_can_dispatch_commands_to_methods_correctly():
     with patch_sys_argv_helper(["ti", "example", "bogus_example_name_for_test"]):
         with patch.object(TaichiMain, "example", return_value=None) as mock_method:
