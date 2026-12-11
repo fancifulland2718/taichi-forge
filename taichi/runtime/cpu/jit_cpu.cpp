@@ -240,11 +240,13 @@ class OrderedCoffSectionMemoryManager final : public RTDyldMemoryManager {
 std::pair<JITTargetMachineBuilder, llvm::DataLayout> get_host_target_info() {
   auto expected_jtmb = JITTargetMachineBuilder::detectHost();
   if (!expected_jtmb)
-    TI_ERROR("LLVM TargetMachineBuilder has failed.");
+    TI_ERROR("CPU JIT host target detection failed: {}",
+             toString(expected_jtmb.takeError()));
   auto jtmb = *expected_jtmb;
   auto expected_data_layout = jtmb.getDefaultDataLayoutForTarget();
   if (!expected_data_layout) {
-    TI_ERROR("LLVM TargetMachineBuilder has failed when getting data layout.");
+    TI_ERROR("CPU JIT target data layout failed: {}",
+             toString(expected_data_layout.takeError()));
   }
   auto data_layout = *expected_data_layout;
   return std::make_pair(jtmb, data_layout);
@@ -331,17 +333,25 @@ class JITSessionCPU : public JITSession {
     TI_ASSERT(max_reg == 0);  // No need to specify max_reg on CPUs
     TI_ASSERT(M);
     std::lock_guard<std::mutex> _(mut_);
+    auto generator = DynamicLibrarySearchGenerator::GetForCurrentProcess(
+        dl_.getGlobalPrefix());
+    if (!generator)
+      TI_ERROR("CPU JIT process symbol generator for module {}: {}",
+               module_counter_, toString(generator.takeError()));
     auto dylib_expect = es_.createJITDylib(fmt::format("{}", module_counter_));
-    TI_ASSERT(dylib_expect);
-    auto &dylib = dylib_expect.get();
-    dylib.addGenerator(
-        cantFail(llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
-            dl_.getGlobalPrefix())));
+    if (!dylib_expect)
+      TI_ERROR("CPU JIT create library for module {}: {}", module_counter_,
+               toString(dylib_expect.takeError()));
+    auto &dylib = *dylib_expect;
+    dylib.addGenerator(std::move(*generator));
     auto *thread_safe_context =
         this->tlctx_->get_this_thread_thread_safe_context();
-    cantFail(compile_layer_.add(
-        dylib,
-        llvm::orc::ThreadSafeModule(std::move(M), *thread_safe_context)));
+    if (auto err = compile_layer_.add(
+            dylib, ThreadSafeModule(std::move(M), *thread_safe_context))) {
+      auto reason = joinErrors(std::move(err), es_.removeJITDylib(dylib));
+      TI_ERROR("CPU JIT add IR module {}: {}", module_counter_,
+               toString(std::move(reason)));
+    }
     all_libs_.push_back(&dylib);
     auto new_module = std::make_unique<JITModuleCPU>(this, &dylib);
     auto new_module_raw_ptr = new_module.get();
@@ -365,11 +375,15 @@ class JITSessionCPU : public JITSession {
     auto lib_it =
         std::find(all_libs_.begin(), all_libs_.end(), cpu_module->dylib_);
     TI_ASSERT(lib_it != all_libs_.end());
-    cantFail(es_.removeJITDylib(*cpu_module->dylib_));
+    const auto name = cpu_module->dylib_->getName();
+    auto removal = es_.removeJITDylib(*cpu_module->dylib_);
     // RTDyldObjectLinkingLayer owns the per-object memory manager and performs
     // EH-frame deregistration before releasing it.
     all_libs_.erase(lib_it);
     modules.erase(module_it);
+    if (removal)
+      TI_ERROR("CPU JIT remove library {}: {}", name,
+               toString(std::move(removal)));
     return true;
   }
 
@@ -412,7 +426,8 @@ std::unique_ptr<JITSession> create_llvm_jit_session_cpu(
   TI_ASSERT(arch_is_cpu(arch));
   auto target_info = get_host_target_info();
   auto EPC = SelfExecutorProcessControl::Create();
-  TI_ASSERT(EPC);
+  if (!EPC)
+    TI_ERROR("CPU JIT executor creation failed: {}", toString(EPC.takeError()));
   return std::make_unique<JITSessionCPU>(tlctx, std::move(*EPC), config,
                                          target_info.first, target_info.second);
 }

@@ -80,20 +80,26 @@ bool fold_prepared_vector(llvm::LoadInst &load, int offset,
 }
 
 void optimize_cpu_materialization(llvm::Module &module, const CompileConfig &config) {
-  auto target = llvm::cantFail(llvm::orc::JITTargetMachineBuilder::detectHost());
+  auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
+  if (!target)
+    TI_ERROR("CPU AOT host target for {}: {}", module.getName().str(),
+             llvm::toString(target.takeError()));
   const auto effective = LLVMModuleOptions::read(module, config);
-  auto &options = target.getOptions();
+  auto &options = target->getOptions();
   options.AllowFPOpFusion = effective.fast_math ? llvm::FPOpFusion::Fast : llvm::FPOpFusion::Strict;
   options.UnsafeFPMath = effective.fast_math;
   options.NoInfsFPMath = effective.fast_math;
   options.NoNaNsFPMath = effective.fast_math;
-  auto machine = llvm::cantFail(target.createTargetMachine());
+  auto machine = target->createTargetMachine();
+  if (!machine)
+    TI_ERROR("CPU AOT target machine for {}: {}", module.getName().str(),
+             llvm::toString(machine.takeError()));
   LLVMOptPipelineOptions passes;
   passes.opt_level = llvm_opt_level_from_int(effective.opt_level);
   passes.loop_vectorize = true;
   passes.slp_vectorize = true;
   passes.run_post_gep_passes = true;
-  run_module_opt_pipeline(module, machine.get(), passes);
+  run_module_opt_pipeline(module, machine->get(), passes);
 }
 
 std::string read_artifact(const io::VirtualDir &directory,
