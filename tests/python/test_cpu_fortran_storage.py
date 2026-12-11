@@ -221,3 +221,25 @@ def test_fortran_whole_matrix_with_explicit_scalarization_options(real, force):
         np.testing.assert_array_equal(output, source + 2)
     finally:
         ti.reset()
+
+
+@test_utils.test(arch=ti.cpu, real_matrix_scalarize=False, force_scalarize_matrix=False)
+def test_packed_staging_rejects_overlapping_layouts_before_launch():
+    array = ti.types.ndarray(ti.i32, ndim=2)
+
+    @ti.kernel
+    def update(first: array, second: array):
+        first[0, 0] += 5
+        second[0, 0] += 2
+
+    values = np.zeros((4, 3), dtype=np.int32, order="F")
+    # Same address, dtype and shape, but a different component order.
+    flat_view = values.ravel(order="K").reshape(values.shape)
+    for args in ((values, flat_view), (flat_view, values), (values, values[:, 1:])):
+        with pytest.raises(ti.TaichiRuntimeError, match="incompatible CPU staging layouts"):
+            update(*args)
+        np.testing.assert_array_equal(values, 0)
+    update(values, values.view())
+    assert values[0, 0] == 7
+    update(values[:, :1], values[:, 1:])
+    np.testing.assert_array_equal(values[0], [12, 2, 0])

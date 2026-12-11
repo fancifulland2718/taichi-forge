@@ -2086,6 +2086,22 @@ class Kernel:
             )
             for indices, v, array_shape, read_only_binding in numpy_bindings:
                 bind_numpy_array(indices, v, array_shape, read_only_binding, direct_fortran)
+            if numpy_copies and len(numpy_bindings) > 1:
+                # Direct views share their original storage. Identical staged
+                # views share a temporary. Other overlapping writes cannot be
+                # represented by this packed CPU staging path.
+                layouts = []
+                for _, view, _, _ in numpy_bindings:
+                    key = None if view.flags.c_contiguous else (view.ctypes.data, view.shape, view.dtype)
+                    for other, other_key in layouts:
+                        if (key != other_key and (view.flags.writeable or other.flags.writeable)
+                                and np.shares_memory(view, other)):
+                            raise TaichiRuntimeError(
+                                "Overlapping NumPy arguments require incompatible CPU staging layouts. "
+                                "Use the same layout for aliased arguments or enable matrix scalarization "
+                                "for direct Fortran bindings."
+                            )
+                    layouts.append((view, key))
 
         def set_arg_ndarray(indices, v):
             v_primal = v.arr
