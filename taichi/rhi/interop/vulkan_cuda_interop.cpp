@@ -1,3 +1,4 @@
+#include "taichi/rhi/host_transfer.h"
 #include "taichi/rhi/interop/vulkan_cuda_interop.h"
 #include "taichi/rhi/interop/cuda_external_interop.h"
 
@@ -585,12 +586,12 @@ void memcpy_cuda_to_vulkan_impl(VulkanDevice *vk_dev,
     DevicePtr source = src;
     void *host_ptr = host_staging.data();
     size_t copy_size = host_staging.size();
-    TI_ASSERT(cuda_dev->readback_data(&source, &host_ptr, &copy_size) ==
-              RhiResult::success);
+    readback_data(*cuda_dev, &source, &host_ptr, &copy_size)
+        .check("CUDA to Vulkan: reading into host staging");
     DevicePtr destination = dst;
     const void *input_ptr = host_staging.data();
-    TI_ASSERT(vk_dev->upload_data(&destination, &input_ptr, &copy_size) ==
-              RhiResult::success);
+    upload_data(*vk_dev, &destination, &input_ptr, &copy_size)
+        .check("CUDA to Vulkan: uploading host staging");
     return;
   }
 
@@ -1026,12 +1027,12 @@ void memcpy_vulkan_to_cuda(DevicePtr dst, DevicePtr src, uint64_t size) {
     DevicePtr source = src;
     void *host_ptr = host_staging.data();
     size_t copy_size = host_staging.size();
-    TI_ASSERT(vk_dev->readback_data(&source, &host_ptr, &copy_size) ==
-              RhiResult::success);
+    readback_data(*vk_dev, &source, &host_ptr, &copy_size)
+        .check("Vulkan to CUDA: reading into host staging");
     DevicePtr destination = dst;
     const void *input_ptr = host_staging.data();
-    TI_ASSERT(cuda_dev->upload_data(&destination, &input_ptr, &copy_size) ==
-              RhiResult::success);
+    upload_data(*cuda_dev, &destination, &input_ptr, &copy_size)
+        .check("Vulkan to CUDA: uploading host staging");
     return;
   }
   auto context_guard = CUDAContext::get_instance().get_guard();

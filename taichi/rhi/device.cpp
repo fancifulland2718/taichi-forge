@@ -34,6 +34,27 @@ RhiResult host_access(Device &device, Detailed detailed, Basic basic) {
 }
 }  // namespace
 
+void HostTransferResult::check(const char *operation) const {
+  if (status == RhiResult::success)
+    return;
+  if (cause) {
+    try {
+      std::rethrow_exception(cause);
+    } catch (const BackendRuntimeError &error) {
+      throw BackendRuntimeError(error.backend(), error.backend_code(),
+                                error.operation(),
+                                fmt::format("{}: {}", operation, error.what()));
+    } catch (const std::bad_alloc &) {
+      throw;
+    } catch (const std::exception &error) {
+      throw std::runtime_error(fmt::format("{}: {}", operation, error.what()));
+    } catch (const std::string &error) {
+      throw std::runtime_error(fmt::format("{}: {}", operation, error));
+    }
+  }
+  throw std::runtime_error(fmt::format("{}: {}", operation, status));
+}
+
 HostTransferResult upload_data(Device &device,
                                DevicePtr *pointers,
                                const void **data,
@@ -54,14 +75,25 @@ HostTransferResult readback_data(Device &device,
                                  void **data,
                                  size_t *sizes,
                                  int count) {
+  return readback_data(device, pointers, data, sizes, count, {});
+}
+
+HostTransferResult readback_data(Device &device,
+                                 DevicePtr *pointers,
+                                 void **data,
+                                 size_t *sizes,
+                                 int count,
+                                 const std::vector<StreamSemaphore> &wait) {
   HostTransferResult result;
   result.status = host_access(
       device,
       [&](auto &gpu) {
-        return gpu.readback_data(pointers, data, sizes, count, {},
+        return gpu.readback_data(pointers, data, sizes, count, wait,
                                  &result.cause);
       },
-      [&](Device &d) { return d.readback_data(pointers, data, sizes, count); });
+      [&](Device &d) {
+        return d.readback_data(pointers, data, sizes, count, wait);
+      });
   return result;
 }
 
@@ -396,16 +428,18 @@ RhiResult Device::readback_data(
   return RhiResult::success;
 }
 
-RhiResult Device::readback_data_packed(
+static RhiResult readback_packed_impl(
+    Device &device,
     DevicePtr *device_ptr,
     void **data,
     size_t *size,
     int num_alloc,
     DevicePtr staging,
     size_t staging_size,
-    const std::vector<StreamSemaphore> &wait_sema) noexcept try {
+    const std::vector<StreamSemaphore> &wait_sema,
+    bool detailed) {
   if (!device_ptr || !data || !size || num_alloc < 0 ||
-      staging.device != this || staging.offset != 0) {
+      staging.device != &device || staging.offset != 0) {
     return RhiResult::invalid_usage;
   }
   if (num_alloc == 0) {
@@ -417,7 +451,7 @@ RhiResult Device::readback_data_packed(
   offsets.reserve(num_alloc);
   size_t packed_size = 0;
   for (int i = 0; i < num_alloc; ++i) {
-    if (device_ptr[i].device != this || !data[i]) {
+    if (device_ptr[i].device != &device || !data[i]) {
       return RhiResult::invalid_usage;
     }
     if (device_ptr[i].offset % kCopyAlignment != 0 ||
@@ -440,10 +474,16 @@ RhiResult Device::readback_data_packed(
     return RhiResult::invalid_usage;
   }
 
-  Stream *stream = this->get_compute_stream();
-  auto [cmdlist, res] = stream->new_command_list_unique();
-  if (res != RhiResult::success) {
-    return res;
+  Stream *stream = device.get_compute_stream();
+  std::unique_ptr<CommandList> cmdlist;
+  if (detailed) {
+    cmdlist = create_command_list_checked(
+        *stream, "recording packed observation readback");
+  } else {
+    auto [commands, result] = stream->new_command_list_unique();
+    if (result != RhiResult::success)
+      return result;
+    cmdlist = std::move(commands);
   }
   for (int i = 0; i < num_alloc; ++i) {
     if (size[i] == 0) {
@@ -456,23 +496,57 @@ RhiResult Device::readback_data_packed(
   stream->submit_synced(cmdlist.get(), wait_sema);
 
   void *mapped = nullptr;
-  res = this->map_range(staging, packed_size, &mapped);
-  if (res != RhiResult::success) {
-    return res;
-  }
+  HostTransferResult mapping;
+#if TI_WITH_VULKAN
+  if (auto *vk = dynamic_cast<vulkan::VulkanDevice *>(&device))
+    mapping.status = vk->map_range(staging, packed_size, &mapped,
+                                   detailed ? &mapping.cause : nullptr);
+  else
+#endif
+    mapping.status = device.map_range(staging, packed_size, &mapped);
+  if (mapping.cause)
+    mapping.check("Mapping packed observation readback");
+  if (mapping.status != RhiResult::success)
+    return mapping.status;
   for (int i = 0; i < num_alloc; ++i) {
     if (size[i] != 0) {
       std::memcpy(data[i], static_cast<uint8_t *>(mapped) + offsets[i],
                   size[i]);
     }
   }
-  this->unmap(staging);
+  device.unmap(staging);
   return RhiResult::success;
+}
+
+RhiResult Device::readback_data_packed(
+    DevicePtr *device_ptr,
+    void **data,
+    size_t *size,
+    int num_alloc,
+    DevicePtr staging,
+    size_t staging_size,
+    const std::vector<StreamSemaphore> &wait_sema) noexcept try {
+  return readback_packed_impl(*this, device_ptr, data, size, num_alloc, staging,
+                              staging_size, wait_sema, false);
 } catch (const std::bad_alloc &) {
   return RhiResult::out_of_memory;
 } catch (const std::exception &failure) {
   TI_WARN("Packed readback failed: {}", failure.what());
   return RhiResult::error;
+} catch (...) {
+  return RhiResult::error;
+}
+
+RhiResult readback_packed(Device &device,
+                          DevicePtr *device_ptr,
+                          void **data,
+                          size_t *size,
+                          int num_alloc,
+                          DevicePtr staging,
+                          size_t staging_size,
+                          const std::vector<StreamSemaphore> &wait_sema) {
+  return readback_packed_impl(device, device_ptr, data, size, num_alloc,
+                              staging, staging_size, wait_sema, true);
 }
 
 }  // namespace taichi::lang

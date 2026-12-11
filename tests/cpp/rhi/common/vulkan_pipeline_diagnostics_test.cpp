@@ -302,6 +302,46 @@ TEST(VulkanPipelineDiagnostics, MappingFailuresReleaseTheMappingBeforeRetry) {
   EXPECT_EQ(unmaps, 3);
 }
 
+TEST(VulkanPipelineDiagnostics, PackedReadbackPreservesRecordingFailure) {
+  if (!VulkanLoader::instance().init())
+    GTEST_SKIP() << "Vulkan device unavailable";
+  VulkanDeviceCreator creator(VulkanDeviceCreator::Params{});
+  auto *device = creator.device();
+  auto [source, src_status] = device->allocate_memory_unique(
+      {16, true, true, false, AllocUsage::Storage});
+  auto [staging, dst_status] = device->allocate_memory_unique(
+      {16, false, true, false, AllocUsage::None});
+  ASSERT_EQ(src_status, RhiResult::success);
+  ASSERT_EQ(dst_status, RhiResult::success);
+  auto src = source->get_ptr(0), dst = staging->get_ptr(0);
+  int value = 37, observed = 0;
+  void *out = &observed;
+  const void *input = &value;
+  size_t size = sizeof(value);
+  ASSERT_EQ(device->upload_data(&src, &input, &size), RhiResult::success);
+  auto &vk = const_cast<VolkDeviceTable &>(device->vk_device().functions());
+  {
+    struct Restore {
+      VolkDeviceTable &vk;
+      PFN_vkBeginCommandBuffer begin;
+      ~Restore() { vk.vkBeginCommandBuffer = begin; }
+    } restore{vk, vk.vkBeginCommandBuffer};
+    vk.vkBeginCommandBuffer = fail_begin;
+    EXPECT_EQ(device->readback_data_packed(&src, &out, &size, 1, dst, 16),
+              RhiResult::out_of_memory);
+    try {
+      readback_packed(*device, &src, &out, &size, 1, dst, 16);
+      FAIL() << "Expected a recording failure";
+    } catch (const BackendRuntimeError &error) {
+      EXPECT_EQ(error.operation(), "vkBeginCommandBuffer");
+      EXPECT_EQ(error.backend_code(), VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+  }
+  ASSERT_EQ(readback_packed(*device, &src, &out, &size, 1, dst, 16),
+            RhiResult::success);
+  EXPECT_EQ(observed, value);
+}
+
 TEST(VulkanPipelineDiagnostics, DeviceSelectionFailureCanBeRetried) {
   if (!VulkanLoader::instance().init() ||
       !VulkanLoader::instance().check_vulkan_device())

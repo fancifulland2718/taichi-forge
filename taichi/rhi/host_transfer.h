@@ -10,6 +10,8 @@ namespace taichi::lang {
 struct HostTransferResult {
   RhiResult status{RhiResult::success};
   std::exception_ptr cause;
+
+  void check(const char *operation) const;
 };
 
 HostTransferResult upload_data(Device &device,
@@ -22,6 +24,20 @@ HostTransferResult readback_data(Device &device,
                                  void **data,
                                  size_t *sizes,
                                  int count = 1);
+HostTransferResult readback_data(Device &device,
+                                 DevicePtr *pointers,
+                                 void **data,
+                                 size_t *sizes,
+                                 int count,
+                                 const std::vector<StreamSemaphore> &wait);
+RhiResult readback_packed(Device &device,
+                          DevicePtr *pointers,
+                          void **data,
+                          size_t *sizes,
+                          int count,
+                          DevicePtr staging,
+                          size_t capacity,
+                          const std::vector<StreamSemaphore> &wait = {});
 HostTransferResult map_memory(Device &device,
                               DeviceAllocation alloc,
                               void **pointer);

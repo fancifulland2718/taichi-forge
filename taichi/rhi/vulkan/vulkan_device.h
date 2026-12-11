@@ -1172,6 +1172,10 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
   RhiResult allocate_buffer(const AllocParams &params,
                             DeviceAllocation *out,
                             bool exclusive_compute);
+  RhiResult allocate_buffer(const AllocParams &params,
+                            DeviceAllocation *out,
+                            bool exclusive_compute,
+                            std::exception_ptr *error);
   RhiResult allocate_memory(const AllocParams &params,
                             DeviceAllocation *out_devalloc) override;
   void dealloc_memory(DeviceAllocation handle) override;
@@ -1190,6 +1194,10 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
   RasterResources *create_raster_resources() final;
 
   RhiResult map_range(DevicePtr ptr, uint64_t size, void **mapped_ptr) final;
+  RhiResult map_range(DevicePtr ptr,
+                      uint64_t size,
+                      void **mapped_ptr,
+                      std::exception_ptr *error);
   RhiResult map(DeviceAllocation alloc, void **mapped_ptr) final;
 
   void unmap(DevicePtr ptr) final;

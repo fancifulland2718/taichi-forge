@@ -1,6 +1,7 @@
 // Program, context for Taichi program execution
 
 #include "program.h"
+#include "taichi/rhi/host_transfer.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
 
 #include "taichi/ir/statements.h"
@@ -9631,8 +9632,12 @@ void Program::copy_graph_observations_to_host(
         graph_observation_staging_.readback = std::move(allocation);
         graph_observation_staging_.capacity = capacity;
         graph_observation_staging_.allocations += 1;
-      } else {
+      } else if (result == RhiResult::out_of_memory ||
+                 result == RhiResult::not_supported) {
         graph_observation_staging_.fallback_batches += 1;
+      } else {
+        TI_ERROR("Allocating {} bytes of Graph observation staging failed: {}",
+                 capacity, result);
       }
     }
     if (graph_observation_staging_.readback != nullptr &&
@@ -9640,8 +9645,8 @@ void Program::copy_graph_observations_to_host(
       if (reused) {
         graph_observation_staging_.reuses += 1;
       }
-      const RhiResult result = device->readback_data_packed(
-          device_ptrs.data(), host_ptrs.data(), copy_sizes.data(),
+      const RhiResult result = readback_packed(
+          *device, device_ptrs.data(), host_ptrs.data(), copy_sizes.data(),
           static_cast<int>(device_ptrs.size()),
           graph_observation_staging_.readback->get_ptr(0),
           graph_observation_staging_.capacity);
@@ -9650,17 +9655,19 @@ void Program::copy_graph_observations_to_host(
         graph_observation_staging_.packed_payload_bytes += total_bytes;
         return;
       }
+      TI_ERROR_IF(
+          result != RhiResult::not_supported,
+          "Packed Graph observation readback ({} arrays, {} bytes) failed: {}",
+          device_ptrs.size(), total_bytes, result);
       graph_observation_staging_.fallback_batches += 1;
     }
   } else {
     graph_observation_staging_.direct_batches += 1;
   }
 
-  const RhiResult result = device->readback_data(
-      device_ptrs.data(), host_ptrs.data(), copy_sizes.data(),
-      static_cast<int>(device_ptrs.size()));
-  TI_ERROR_IF(result != RhiResult::success,
-              "copy_graph_observations_to_host failed: {}", result);
+  readback_data(*device, device_ptrs.data(), host_ptrs.data(),
+                copy_sizes.data(), static_cast<int>(device_ptrs.size()))
+      .check("Reading Graph observations");
 }
 
 void Program::copy_host_readable_graph_observations_to_host(

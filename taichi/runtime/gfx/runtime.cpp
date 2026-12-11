@@ -1,5 +1,6 @@
 #include "taichi/runtime/gfx/runtime.h"
 #include "taichi/rhi/device.h"
+#include "taichi/rhi/host_transfer.h"
 #include "taichi/runtime/gfx/snode_tree_resources.h"
 #include "taichi/runtime/gfx/descriptor_binding.h"
 #include "taichi/runtime/gfx/cooperative_matrix.h"
@@ -877,10 +878,10 @@ class HostDeviceContextBlitter {
         device_->wait_idle();
 
         // In this case `readback_data` syncs
-        TI_ASSERT(device_->readback_data(
-                      readback_dev_ptrs.data(), readback_host_ptrs.data(),
-                      readback_sizes.data(), int(readback_sizes.size()),
-                      {command_complete_sema}) == RhiResult::success);
+        readback_data(*device_, readback_dev_ptrs.data(),
+                      readback_host_ptrs.data(), readback_sizes.data(),
+                      int(readback_sizes.size()), {command_complete_sema})
+            .check("Copying GFX kernel external array results to the host");
       } else {
         submit(cmdlist);
         device_->get_compute_stream()->command_sync();

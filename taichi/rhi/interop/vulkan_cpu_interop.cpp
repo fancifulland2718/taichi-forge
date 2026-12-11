@@ -1,50 +1,41 @@
 #include "taichi/rhi/interop/vulkan_cpu_interop.h"
-#include "taichi/rhi/cpu/cpu_device.h"
+#include "taichi/rhi/device.h"
+#include "taichi/rhi/host_transfer.h"
 
 #if TI_WITH_VULKAN
 #include "taichi/rhi/vulkan/vulkan_device.h"
 #endif  // TI_WITH_VULKAN
-
-#include <unordered_map>
 
 namespace taichi::lang {
 
 #if TI_WITH_VULKAN && defined(TI_WITH_LLVM)
 
 using namespace taichi::lang::vulkan;
-using namespace taichi::lang::cpu;
+namespace {
+void copy_into_host_visible_vulkan(DevicePtr dst, DevicePtr src, size_t size) {
+  auto &device = static_cast<VulkanDevice &>(*dst.device);
+  void *mapped = nullptr;
+  HostTransferResult mapping;
+  mapping.status = device.map_range(dst, size, &mapped, &mapping.cause);
+  mapping.check("Mapping Vulkan destination for a CPU copy");
+  const auto transfer = readback_data(*src.device, &src, &mapped, &size);
+  device.unmap(dst);
+  transfer.check("Reading CPU source into Vulkan memory");
+}
+}  // namespace
 
 void memcpy_cpu_to_vulkan(DevicePtr dst, DevicePtr src, uint64_t size) {
-  // Note that `dst` must point to host-visible memory, if `dst` point to
-  // device-local memory, please choose to use `memcpy_via_staging`.
-  VulkanDevice *vk_dev = dynamic_cast<VulkanDevice *>(dst.device);
-  CpuDevice *cpu_dev = dynamic_cast<CpuDevice *>(src.device);
-
-  void *dst_ptr{nullptr};
-  TI_ASSERT(vk_dev->map_range(dst, size, &dst_ptr) == RhiResult::success);
-  size_t copy_size = size;
-  TI_ASSERT(cpu_dev->readback_data(&src, &dst_ptr, &copy_size) ==
-            RhiResult::success);
-  vk_dev->unmap(dst);
+  copy_into_host_visible_vulkan(dst, src, size);
 }
 
 void memcpy_cpu_to_vulkan_via_staging(DevicePtr dst,
                                       DevicePtr staging,
                                       DevicePtr src,
                                       uint64_t size) {
-  VulkanDevice *vk_dev = dynamic_cast<VulkanDevice *>(dst.device);
-  CpuDevice *cpu_dev = dynamic_cast<CpuDevice *>(src.device);
-
-  void *dst_ptr{nullptr};
-  TI_ASSERT(vk_dev->map_range(staging, size, &dst_ptr) == RhiResult::success);
-  size_t copy_size = size;
-  TI_ASSERT(cpu_dev->readback_data(&src, &dst_ptr, &copy_size) ==
-            RhiResult::success);
-  vk_dev->unmap(staging);
-
-  auto stream = vk_dev->get_compute_stream();
-  auto [cmd_list, res] = stream->new_command_list_unique();
-  TI_ASSERT(res == RhiResult::success);
+  copy_into_host_visible_vulkan(staging, src, size);
+  auto stream = dst.device->get_compute_stream();
+  auto cmd_list = create_command_list_checked(
+      *stream, "recording CPU to Vulkan staging copy");
   cmd_list->buffer_copy(dst, staging, size);
   stream->submit_synced(cmd_list.get());
 }

@@ -255,12 +255,13 @@ RhiResult CpuDevice::map_range_for_cpu_native(DevicePtr ptr,
 
 void CpuDevice::unmap(DevicePtr ptr) {
   if (ptr.device != this) {
-    TI_WARN("invalid DevicePtr");
-    return;
+    throw std::invalid_argument(
+        "CPU unmap requires an allocation owned by this device");
   }
   std::lock_guard<std::mutex> lock(mapping_lifecycle_mutex_);
   if (mapped_allocations_.erase(ptr.alloc_id) == 0) {
-    TI_WARN("unmapping a CPU allocation that is not mapped");
+    throw std::invalid_argument(
+        fmt::format("CPU allocation {} is not mapped", ptr.alloc_id));
   }
 }
 

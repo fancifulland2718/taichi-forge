@@ -99,6 +99,14 @@ class ExecutionDomainRegistry;
     return TI_NULL_HANDLE;                                       \
   }
 
+class CApiCallError : public std::runtime_error {
+ public:
+  CApiCallError(TiError code, const std::string &message)
+      : std::runtime_error(message), code(code) {
+  }
+  const TiError code;
+};
+
 class MemoryBindingError : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
@@ -106,6 +114,12 @@ class MemoryBindingError : public std::runtime_error {
 
 #define TI_CAPI_TRY_CATCH_BEGIN() try {
 #define TI_CAPI_TRY_CATCH_END()                                 \
+  }                                                             \
+  catch (const CApiCallError &e) {                              \
+    ti_set_last_error(e.code, e.what());                        \
+  }                                                             \
+  catch (const std::bad_alloc &e) {                             \
+    ti_set_last_error(TI_ERROR_OUT_OF_MEMORY, e.what());        \
   }                                                             \
   catch (const MemoryBindingError &e) {                         \
     ti_set_last_error(TI_ERROR_INVALID_ARGUMENT, e.what());     \
@@ -268,9 +282,10 @@ class Runtime {
   // Required backend hook: LLVM loads from a filesystem path; GFX uses the
   // default VirtualDir adapter below. create_aot_module cannot replace both.
   virtual TiAotModule load_aot_module(const char *module_path) {
-    auto dir = taichi::io::VirtualDir::open(module_path);
+    std::string reason;
+    auto dir = taichi::io::VirtualDir::open(module_path, reason);
     if (!dir) {
-      ti_set_last_error(TI_ERROR_CORRUPTED_DATA, module_path);
+      ti_set_last_error(TI_ERROR_CORRUPTED_DATA, reason.c_str());
       return TI_NULL_HANDLE;
     }
     TiAotModule aot_module = TI_NULL_HANDLE;

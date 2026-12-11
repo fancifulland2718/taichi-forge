@@ -161,31 +161,44 @@ struct ZipArchiveVirtualDir : public VirtualDir {
   }
 };
 
-inline bool is_zip_file(const std::string &path) {
-  std::fstream f(path, std::ios::in | std::ios::binary);
-  if (!f.is_open()) {
-    return false;
-  }
-
-  // Ensure the file magic matches the Zip format.
-  char magic[2];
-  f.read(magic, 2);
-  size_t n = f.gcount();
-  if (n == 2 && magic[0] == 'P' && magic[1] == 'K') {
-    return true;
-  }
-
-  return false;
+std::unique_ptr<VirtualDir> VirtualDir::open(const std::string &path) {
+  std::string reason;
+  return open(path, reason);
 }
 
-std::unique_ptr<VirtualDir> VirtualDir::open(const std::string &path) {
-  if (is_zip_file(path)) {
-    return ZipArchiveVirtualDir::create(path);
-  } else {
-    // (penguinliong) I wanted to use `std::filesyste::is_directory`. But it
-    // seems `<filesystem>` is only supported in MSVC.
+std::unique_ptr<VirtualDir> VirtualDir::open(const std::string &path,
+                                             std::string &reason) {
+  reason.clear();
+  std::error_code ec;
+  const auto status = std::filesystem::status(path.empty() ? "." : path, ec);
+  if (ec) {
+    reason = "Cannot inspect AOT path '" + path + "': " + ec.message();
+  } else if (std::filesystem::is_directory(status)) {
     return FilesystemVirtualDir::create(path);
+  } else if (!std::filesystem::is_regular_file(status)) {
+    reason = "AOT path is neither a directory nor a regular file: " + path;
+  } else {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+      reason = "Cannot open AOT file for reading: " + path;
+      return nullptr;
+    }
+    char magic[2];
+    file.read(magic, sizeof(magic));
+    if (file.bad()) {
+      reason = "Failed to read AOT archive signature: " + path;
+      return nullptr;
+    }
+    if (file.gcount() != sizeof(magic) || magic[0] != 'P' || magic[1] != 'K') {
+      reason = "AOT file does not have a ZIP archive signature: " + path;
+      return nullptr;
+    }
+    auto archive = ZipArchiveVirtualDir::create(path);
+    if (archive)
+      return archive;
+    reason = "Cannot open AOT ZIP archive: " + path;
   }
+  return nullptr;
 }
 
 std::unique_ptr<VirtualDir> VirtualDir::from_zip(const void *data,

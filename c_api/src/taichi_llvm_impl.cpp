@@ -155,7 +155,12 @@ std::unique_ptr<taichi::lang::LLVM::KernelLauncher> make_llvm_aot_launcher(
 TiAotModule LlvmRuntime::load_aot_module(const char *module_path) {
   std::unique_ptr<taichi::lang::aot::Module> aot_module{nullptr};
   taichi::lang::LLVM::AotModuleParams aot_params;
-  aot_params.source = taichi::io::VirtualDir::open(module_path);
+  std::string reason;
+  aot_params.source = taichi::io::VirtualDir::open(module_path, reason);
+  if (!aot_params.source) {
+    ti_set_last_error(TI_ERROR_CORRUPTED_DATA, reason.c_str());
+    return TI_NULL_HANDLE;
+  }
   aot_params.module_path = module_path;
   aot_params.executor_ = executor_;
   aot_params.allocation_result_buffer = result_buffer;

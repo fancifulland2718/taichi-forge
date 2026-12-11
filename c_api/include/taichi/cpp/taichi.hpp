@@ -1,6 +1,9 @@
 // C++ wrapper of Taichi C-API
 #pragma once
 #include <iostream>
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -91,11 +94,14 @@ inline Error get_last_error() {
 inline void check_last_error() {
   Error error = get_last_error();
   if (error != TI_ERROR_SUCCESS) {
-#ifdef TI_WITH_EXCEPTIONS
-    throw std::runtime_error(error.message);
+    const auto message = "Taichi C API error " + std::to_string(int(error.error)) +
+                         ": " + error.message;
+#if defined(TI_WITH_EXCEPTIONS) || defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    throw std::runtime_error(message);
 #else
-    assert(false);
-#endif  // TI_WITH_EXCEPTIONS
+    std::fprintf(stderr, "%s\n", message.c_str());
+    std::abort();
+#endif
   }
 }
 inline void set_last_error(TiError error) {
@@ -218,10 +224,10 @@ class Memory {
 
  public:
   constexpr bool is_valid() const {
-    return runtime_ != nullptr;
+    return memory_ != TI_NULL_HANDLE;
   }
   inline void destroy() {
-    if (should_destroy_) {
+    if (should_destroy_ && memory_) {
       ti_free_memory(runtime_, memory_);
       memory_ = TI_NULL_HANDLE;
       should_destroy_ = false;
@@ -272,15 +278,15 @@ class Memory {
     void *src = map();
     if (src != nullptr) {
       std::memcpy(dst, src, size);
+      unmap();
     }
-    unmap();
   }
   inline void write(const void *src, size_t size) const {
     void *dst = map();
     if (dst != nullptr) {
       std::memcpy(dst, src, size);
+      unmap();
     }
-    unmap();
   }
 
   inline void copy_to(const ti::Memory &dst) const {

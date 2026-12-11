@@ -259,6 +259,22 @@ capi::MetalRuntime *Runtime::as_mtl() {
 #endif
 }
 
+namespace {
+TiError rhi_error_code(taichi::lang::RhiResult result) {
+  using taichi::lang::RhiResult;
+  switch (result) {
+    case RhiResult::out_of_memory:
+      return TI_ERROR_OUT_OF_MEMORY;
+    case RhiResult::not_supported:
+      return TI_ERROR_NOT_SUPPORTED;
+    case RhiResult::invalid_usage:
+      return TI_ERROR_INVALID_ARGUMENT;
+    default:
+      return TI_ERROR_INVALID_STATE;
+  }
+}
+}  // namespace
+
 TiMemory Runtime::allocate_memory(
     const taichi::lang::Device::AllocParams &params) {
   taichi::lang::DeviceAllocation devalloc;
@@ -270,10 +286,28 @@ TiMemory Runtime::allocate_memory(
     allocation_params.usage =
         params.usage | taichi::lang::AllocUsage::Indirect;
   }
-  taichi::lang::RhiResult res =
-      this->get().allocate_memory(allocation_params, &devalloc);
-  if (res != taichi::lang::RhiResult::success) {
-    throw std::bad_alloc();
+  using taichi::lang::RhiResult;
+  auto &device = get();
+  std::exception_ptr cause;
+  RhiResult result;
+#ifdef TI_WITH_VULKAN
+  if (auto *vk = dynamic_cast<taichi::lang::vulkan::VulkanDevice *>(&device))
+    result = vk->allocate_buffer(allocation_params, &devalloc, false, &cause);
+  else
+#endif
+    result = device.allocate_memory(allocation_params, &devalloc);
+  if (result != RhiResult::success) {
+    auto message = fmt::format("{} buffer allocation ({} bytes, usage {}): {}",
+                               taichi::arch_name(arch), params.size,
+                               int(params.usage), result);
+    if (cause) {
+      try {
+        std::rethrow_exception(cause);
+      } catch (const taichi::lang::BackendRuntimeError &error) {
+        message += fmt::format(" ({})", error.what());
+      }
+    }
+    throw CApiCallError(rhi_error_code(result), message);
   }
   return devalloc2devmem(*this, devalloc, params.size);
 }
@@ -737,7 +771,10 @@ TiMemory ti_allocate_memory(TiRuntime runtime,
     if (local_tensor && out)
       reinterpret_cast<Runtime *>(runtime)->mark_local_tensor_workspace(out);
   } catch (const std::bad_alloc &e) {
-    ti_set_last_error(TI_ERROR_OUT_OF_MEMORY, "allocate_memory");
+    const auto message =
+        fmt::format("Allocating {} bytes for {}: {}", params.size,
+                    taichi::arch_name(((Runtime *)runtime)->arch), e.what());
+    ti_set_last_error(TI_ERROR_OUT_OF_MEMORY, message.c_str());
     return TI_NULL_HANDLE;
   }
   TI_CAPI_TRY_CATCH_END();
@@ -760,23 +797,19 @@ void check_transfer_result(taichi::lang::RhiResult result,
   using taichi::lang::RhiResult;
   if (result == RhiResult::success)
     return;
-  TiError code;
+  const auto code = rhi_error_code(result);
   const char *fallback;
   switch (result) {
     case RhiResult::out_of_memory:
-      code = TI_ERROR_OUT_OF_MEMORY;
       fallback = "Host transfer allocation failed";
       break;
     case RhiResult::not_supported:
-      code = TI_ERROR_NOT_SUPPORTED;
       fallback = "Host transfer is not supported";
       break;
     case RhiResult::invalid_usage:
-      code = TI_ERROR_INVALID_ARGUMENT;
       fallback = "Invalid host transfer";
       break;
     default:
-      code = TI_ERROR_INVALID_STATE;
       fallback = "Host transfer failed";
   }
   if (cause) {
@@ -821,7 +854,11 @@ void ti_unmap_memory(TiRuntime runtime, TiMemory devmem) {
   TI_CAPI_ARGUMENT_NULL(devmem);
 
   Runtime *runtime2 = (Runtime *)runtime;
-  runtime2->get().unmap(devmem2devalloc(*runtime2, devmem));
+  try {
+    runtime2->get().unmap(devmem2devalloc(*runtime2, devmem));
+  } catch (const std::invalid_argument &error) {
+    ti_set_last_error(TI_ERROR_INVALID_ARGUMENT, error.what());
+  }
   TI_CAPI_TRY_CATCH_END();
 }
 
@@ -1394,6 +1431,20 @@ TiKernel ti_get_aot_module_kernel(TiAotModule aot_module, const char *name) {
   TiKernel kernel = TI_NULL_HANDLE;
   try {
     kernel = ((AotModule *)aot_module)->get_kernel_handle(name);
+  } catch (const taichi::lang::BackendRuntimeError &error) {
+    bool device_oom = error.backend() == taichi::Arch::cuda &&
+                      error.backend_code() == 2 /* CUDA_ERROR_OUT_OF_MEMORY */;
+#ifdef TI_WITH_VULKAN
+    device_oom |= error.backend() == taichi::Arch::vulkan &&
+                  (error.backend_code() == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                   error.backend_code() == VK_ERROR_OUT_OF_HOST_MEMORY);
+#endif
+    const auto reason =
+        fmt::format("Loading AOT kernel '{}': {}", name, error.what());
+    ti_set_last_error(
+        device_oom ? TI_ERROR_OUT_OF_MEMORY : TI_ERROR_INVALID_STATE,
+        reason.c_str());
+    return TI_NULL_HANDLE;
   } catch (const taichi::lang::aot::ArtifactLoadError &e) {
     ti_set_last_error(TI_ERROR_CORRUPTED_DATA, e.what());
     return TI_NULL_HANDLE;

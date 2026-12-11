@@ -3185,6 +3185,13 @@ RhiResult VulkanDevice::allocate_memory(const AllocParams &params,
 RhiResult VulkanDevice::allocate_buffer(const AllocParams &params,
                                         DeviceAllocation *out_devalloc,
                                         bool exclusive_compute) {
+  return allocate_buffer(params, out_devalloc, exclusive_compute, nullptr);
+}
+
+RhiResult VulkanDevice::allocate_buffer(const AllocParams &params,
+                                        DeviceAllocation *out_devalloc,
+                                        bool exclusive_compute,
+                                        std::exception_ptr *error) {
   RHI_ASSERT(params.size > 0);
 
   VkBufferCreateInfo buffer_info{};
@@ -3320,8 +3327,10 @@ RhiResult VulkanDevice::allocate_buffer(const AllocParams &params,
     buffer = vkapi::create_buffer(
         device_, export_sharing ? allocator_export_ : allocator_, &buffer_info,
         &alloc_info);
-  } catch (const BackendRuntimeError &error) {
-    return report_creation_failure(*this, error);
+  } catch (const BackendRuntimeError &failure) {
+    if (error)
+      *error = std::current_exception();
+    return report_creation_failure(*this, failure);
   }
   AllocationInternal &alloc = allocations_.acquire();
   alloc.generation =
@@ -3503,7 +3512,15 @@ uint64_t VulkanDevice::get_memory_physical_pointer(DeviceAllocation handle) {
 RhiResult VulkanDevice::map_range(DevicePtr ptr,
                                   uint64_t size,
                                   void **mapped_ptr) {
-  return map_internal(get_alloc_internal(ptr), ptr.offset, size, mapped_ptr);
+  return map_range(ptr, size, mapped_ptr, nullptr);
+}
+
+RhiResult VulkanDevice::map_range(DevicePtr ptr,
+                                  uint64_t size,
+                                  void **mapped_ptr,
+                                  std::exception_ptr *error) {
+  return map_internal(get_alloc_internal(ptr), ptr.offset, size, mapped_ptr,
+                      error);
 }
 
 RhiResult VulkanDevice::map(DeviceAllocation alloc, void **mapped_ptr) {
@@ -3525,8 +3542,8 @@ void VulkanDevice::unmap(DeviceAllocation alloc) {
   AllocationInternal &alloc_int = get_alloc_internal(alloc);
 
   if (alloc_int.mapped == nullptr) {
-    RHI_LOG_ERROR("Unmapping memory that is not mapped");
-    return;
+    throw std::invalid_argument(
+        fmt::format("Vulkan allocation {} is not mapped", alloc.alloc_id));
   }
 
   VkResult result = VK_SUCCESS;
