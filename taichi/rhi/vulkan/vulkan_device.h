@@ -1155,6 +1155,10 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
       size_t initial_size = 0,
       const void *initial_data = nullptr) noexcept final;
 
+  UPipeline create_compute_pipeline_checked(const PipelineSourceDesc &src,
+                                            std::string name,
+                                            PipelineCache *cache);
+
   RhiResult create_pipeline(Pipeline **out_pipeline,
                             const PipelineSourceDesc &src,
                             std::string name,

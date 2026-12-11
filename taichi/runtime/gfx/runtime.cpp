@@ -1,4 +1,5 @@
 #include "taichi/runtime/gfx/runtime.h"
+#include "taichi/rhi/device.h"
 #include "taichi/runtime/gfx/snode_tree_resources.h"
 #include "taichi/runtime/gfx/descriptor_binding.h"
 #include "taichi/runtime/gfx/cooperative_matrix.h"
@@ -704,13 +705,7 @@ std::unique_ptr<Pipeline> create_structured_pipeline(
   PipelineSourceDesc source{PipelineSourceType::spirv_binary, spirv.data(),
                             spirv.size() * sizeof(uint32_t),
                             PipelineStageType::compute};
-  auto [pipeline, result] =
-      device->create_pipeline_unique(source, name);
-  TI_ERROR_IF(result != RhiResult::success || !pipeline,
-              "Failed to create Vulkan structured control pipeline '{}': "
-              "RhiResult({})",
-              name, result);
-  return std::move(pipeline);
+  return create_compute_pipeline_checked(*device, source, name);
 }
 
 void bind_descriptor_array(ShaderResourceSet *bindings,
@@ -1295,9 +1290,9 @@ CompiledTaichiKernel::CompiledTaichiKernel(const Params &ti_params)
     PipelineSourceDesc source_desc{PipelineSourceType::spirv_binary,
                                    (void *)spirv_bins[i].data(),
                                    spirv_bins[i].size() * sizeof(uint32_t)};
-    auto [vp, res] = ti_params.device->create_pipeline_unique(
-        source_desc, task_attribs[i].name, ti_params.backend_cache);
-    pipelines_.emplace_back(std::move(vp));
+    pipelines_.emplace_back(create_compute_pipeline_checked(
+        *ti_params.device, source_desc, task_attribs[i].name,
+        ti_params.backend_cache));
   }
 }
 
@@ -1376,10 +1371,8 @@ Pipeline *CompiledTaichiKernel::bound_pipeline(int i,
   auto code = vulkan::specialize_spirv_shader(model.spirv, constants);
   PipelineSourceDesc source{PipelineSourceType::spirv_binary, code.data(),
                             code.size() * sizeof(uint32_t)};
-  auto [pipeline, result] =
-      device_->create_pipeline_unique(source, task.name, backend_cache_);
-  TI_ERROR_IF(result != RhiResult::success || !pipeline,
-              "Failed to materialize Vulkan model workgroup");
+  auto pipeline = create_compute_pipeline_checked(*device_, source, task.name,
+                                                  backend_cache_);
   return model.variants.emplace(std::move(shape), std::move(pipeline))
       .first->second.get();
 #else

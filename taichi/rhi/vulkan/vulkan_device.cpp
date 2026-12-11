@@ -381,8 +381,11 @@ VkShaderModule VulkanPipeline::create_shader_module(
   VkShaderModule shader_module;
   VkResult res = device.functions().vkCreateShaderModule(
       device, &create_info, kNoVkAllocCallbacks, &shader_module);
-  RHI_THROW_UNLESS(res == VK_SUCCESS,
-                   std::runtime_error("vkCreateShaderModule failed"));
+  RHI_THROW_UNLESS(
+      res == VK_SUCCESS,
+      BackendRuntimeError(Arch::vulkan, res, "vkCreateShaderModule",
+                          "vkCreateShaderModule returned VkResult " +
+                              std::to_string(res)));
   return shader_module;
 }
 
@@ -3041,18 +3044,17 @@ RhiResult VulkanDevice::create_pipeline_cache(
   return RhiResult::success;
 }
 
-RhiResult VulkanDevice::create_pipeline(Pipeline **out_pipeline,
-                                        const PipelineSourceDesc &src,
-                                        std::string name,
-                                        PipelineCache *cache) noexcept {
+UPipeline VulkanDevice::create_compute_pipeline_checked(
+    const PipelineSourceDesc &src,
+    std::string name,
+    PipelineCache *cache) {
   if (src.type != PipelineSourceType::spirv_binary ||
       src.stage != PipelineStageType::compute) {
-    return RhiResult::invalid_usage;
+    throw std::invalid_argument("Expected a SPIR-V compute pipeline");
   }
 
   if (src.data == nullptr || src.size == 0) {
-    RHI_LOG_ERROR("pipeline source cannot be empty");
-    return RhiResult::invalid_usage;
+    throw std::invalid_argument("Pipeline source cannot be empty");
   }
 
   SpirvCodeView code;
@@ -3063,30 +3065,39 @@ RhiResult VulkanDevice::create_pipeline(Pipeline **out_pipeline,
   VulkanPipeline::Params params;
   params.code = {code};
   params.device = this;
-  params.name = name;
+  params.name = std::move(name);
   params.cache =
       cache ? static_cast<VulkanPipelineCache *>(cache)->vk_pipeline_cache()
             : nullptr;
 
   try {
-    *out_pipeline = new VulkanPipeline(params);
+    return std::make_unique<VulkanPipeline>(params);
+  } catch (const BackendRuntimeError &error) {
+    report_backend_error(error);
+    throw;
+  }
+}
+
+RhiResult VulkanDevice::create_pipeline(Pipeline **out_pipeline,
+                                        const PipelineSourceDesc &src,
+                                        std::string name,
+                                        PipelineCache *cache) noexcept {
+  *out_pipeline = nullptr;
+  try {
+    *out_pipeline =
+        create_compute_pipeline_checked(src, std::move(name), cache).release();
   } catch (const BackendRuntimeError &error) {
     // BackendRuntimeError derives from TaichiError, not std::runtime_error.
     // Keep the raw failure inside this noexcept RHI boundary.
-    *out_pipeline = nullptr;
-    report_backend_error(error);
     RHI_LOG_ERROR(error.what());
     return RhiResult::error;
   } catch (std::invalid_argument &e) {
-    *out_pipeline = nullptr;
     RHI_LOG_ERROR(e.what());
     return RhiResult::invalid_usage;
   } catch (std::runtime_error &e) {
-    *out_pipeline = nullptr;
     RHI_LOG_ERROR(e.what());
     return RhiResult::error;
   } catch (std::bad_alloc &e) {
-    *out_pipeline = nullptr;
     RHI_LOG_ERROR(e.what());
     return RhiResult::out_of_memory;
   }

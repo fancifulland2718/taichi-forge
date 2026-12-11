@@ -1,3 +1,4 @@
+#include "taichi/rhi/device.h"
 #include "taichi/program/program.h"
 #include "taichi/common/sparse_block_size.h"
 #include "taichi/runtime/native_operation.h"
@@ -1621,11 +1622,7 @@ std::unique_ptr<Pipeline> create_pipeline_from_spv(Device *device,
                           spv,
                           spv_bytes,
                           PipelineStageType::compute};
-  auto [pipeline, res] = device->create_pipeline_unique(desc, name);
-  TI_ERROR_IF(res != RhiResult::success,
-              "Failed to create Vulkan sort pipeline '{}': RhiResult({})",
-              name, res);
-  return std::move(pipeline);
+  return create_compute_pipeline_checked(*device, desc, name);
 }
 
 template <size_t N>
@@ -2173,13 +2170,8 @@ struct VulkanRadixSortCache {
                                      rank_data[pass],
                                      rank_sizes[pass],
                                      PipelineStageType::compute};
-        auto [rank_pipeline, rank_res] = dev->create_pipeline_unique(
-            rank_desc, fmt::format("vulkan_sort_rank_hist_{}", pass));
-        TI_ERROR_IF(rank_res != RhiResult::success,
-                    "Failed to create Vulkan sort rank pipeline {}: "
-                    "RhiResult({})",
-                    pass, rank_res);
-        rank_hist[pass] = std::move(rank_pipeline);
+        rank_hist[pass] = create_compute_pipeline_checked(
+            *dev, rank_desc, fmt::format("vulkan_sort_rank_hist_{}", pass));
 
         if (subgroup_rank_enabled) {
           PipelineSourceDesc rank_subgroup_desc{
@@ -2187,112 +2179,64 @@ struct VulkanRadixSortCache {
               rank_subgroup_data[pass],
               rank_subgroup_sizes[pass],
               PipelineStageType::compute};
-          auto [rank_subgroup_pipeline, rank_subgroup_res] =
-              dev->create_pipeline_unique(
-                  rank_subgroup_desc,
-                  fmt::format("vulkan_sort_rank_hist_subgroup_{}", pass));
-          TI_ERROR_IF(rank_subgroup_res != RhiResult::success,
-                      "Failed to create Vulkan sort subgroup rank pipeline {}: "
-                      "RhiResult({})",
-                      pass, rank_subgroup_res);
-          rank_hist_subgroup[pass] = std::move(rank_subgroup_pipeline);
+          rank_hist_subgroup[pass] = create_compute_pipeline_checked(
+              *dev, rank_subgroup_desc,
+              fmt::format("vulkan_sort_rank_hist_subgroup_{}", pass));
         }
 
         PipelineSourceDesc scatter_key_desc{PipelineSourceType::spirv_binary,
                                             scatter_key_data[pass],
                                             scatter_key_sizes[pass],
                                             PipelineStageType::compute};
-        auto [scatter_key_pipeline, scatter_key_res] =
-            dev->create_pipeline_unique(
-                scatter_key_desc,
-                fmt::format("vulkan_sort_scatter_keys_{}", pass));
-        TI_ERROR_IF(scatter_key_res != RhiResult::success,
-                    "Failed to create Vulkan sort key scatter pipeline {}: "
-                    "RhiResult({})",
-                    pass, scatter_key_res);
-        scatter_keys[pass] = std::move(scatter_key_pipeline);
+        scatter_keys[pass] = create_compute_pipeline_checked(
+            *dev, scatter_key_desc,
+            fmt::format("vulkan_sort_scatter_keys_{}", pass));
 
         PipelineSourceDesc scatter_key_inline_desc{
             PipelineSourceType::spirv_binary,
             scatter_key_inline_data[pass],
             scatter_key_inline_sizes[pass],
             PipelineStageType::compute};
-        auto [scatter_key_inline_pipeline, scatter_key_inline_res] =
-            dev->create_pipeline_unique(
-                scatter_key_inline_desc,
-                fmt::format("vulkan_sort_scatter_keys_inline_chunks_{}",
-                            pass));
-        TI_ERROR_IF(scatter_key_inline_res != RhiResult::success,
-                    "Failed to create Vulkan sort inline key scatter pipeline "
-                    "{}: RhiResult({})",
-                    pass, scatter_key_inline_res);
-        scatter_keys_inline_chunks[pass] =
-            std::move(scatter_key_inline_pipeline);
+        scatter_keys_inline_chunks[pass] = create_compute_pipeline_checked(
+            *dev, scatter_key_inline_desc,
+            fmt::format("vulkan_sort_scatter_keys_inline_chunks_{}", pass));
 
         PipelineSourceDesc scatter_pair_desc{PipelineSourceType::spirv_binary,
                                              scatter_pair_data[pass],
                                              scatter_pair_sizes[pass],
                                              PipelineStageType::compute};
-        auto [scatter_pair_pipeline, scatter_pair_res] =
-            dev->create_pipeline_unique(
-                scatter_pair_desc,
-                fmt::format("vulkan_sort_scatter_pairs_{}", pass));
-        TI_ERROR_IF(scatter_pair_res != RhiResult::success,
-                    "Failed to create Vulkan sort pair scatter pipeline {}: "
-                    "RhiResult({})",
-                    pass, scatter_pair_res);
-        scatter_pairs[pass] = std::move(scatter_pair_pipeline);
+        scatter_pairs[pass] = create_compute_pipeline_checked(
+            *dev, scatter_pair_desc,
+            fmt::format("vulkan_sort_scatter_pairs_{}", pass));
 
         PipelineSourceDesc scatter_pair_raw64_desc{
             PipelineSourceType::spirv_binary,
             scatter_pair_raw64_data[pass],
             scatter_pair_raw64_sizes[pass],
             PipelineStageType::compute};
-        auto [scatter_pair_raw64_pipeline, scatter_pair_raw64_res] =
-            dev->create_pipeline_unique(
-                scatter_pair_raw64_desc,
-                fmt::format("vulkan_sort_scatter_pairs_raw64_{}", pass));
-        TI_ERROR_IF(scatter_pair_raw64_res != RhiResult::success,
-                    "Failed to create Vulkan sort raw64 pair scatter pipeline "
-                    "{}: RhiResult({})",
-                    pass, scatter_pair_raw64_res);
-        scatter_pairs_raw64[pass] = std::move(scatter_pair_raw64_pipeline);
+        scatter_pairs_raw64[pass] = create_compute_pipeline_checked(
+            *dev, scatter_pair_raw64_desc,
+            fmt::format("vulkan_sort_scatter_pairs_raw64_{}", pass));
 
         PipelineSourceDesc scatter_pair_inline_desc{
             PipelineSourceType::spirv_binary,
             scatter_pair_inline_data[pass],
             scatter_pair_inline_sizes[pass],
             PipelineStageType::compute};
-        auto [scatter_pair_inline_pipeline, scatter_pair_inline_res] =
-            dev->create_pipeline_unique(
-                scatter_pair_inline_desc,
-                fmt::format("vulkan_sort_scatter_pairs_inline_chunks_{}",
-                            pass));
-        TI_ERROR_IF(scatter_pair_inline_res != RhiResult::success,
-                    "Failed to create Vulkan sort inline pair scatter pipeline "
-                    "{}: RhiResult({})",
-                    pass, scatter_pair_inline_res);
-        scatter_pairs_inline_chunks[pass] =
-            std::move(scatter_pair_inline_pipeline);
+        scatter_pairs_inline_chunks[pass] = create_compute_pipeline_checked(
+            *dev, scatter_pair_inline_desc,
+            fmt::format("vulkan_sort_scatter_pairs_inline_chunks_{}", pass));
 
         PipelineSourceDesc scatter_pair_inline_raw64_desc{
             PipelineSourceType::spirv_binary,
             scatter_pair_inline_raw64_data[pass],
             scatter_pair_inline_raw64_sizes[pass],
             PipelineStageType::compute};
-        auto [scatter_pair_inline_raw64_pipeline,
-              scatter_pair_inline_raw64_res] =
-            dev->create_pipeline_unique(
-                scatter_pair_inline_raw64_desc,
+        scatter_pairs_inline_chunks_raw64[pass] =
+            create_compute_pipeline_checked(
+                *dev, scatter_pair_inline_raw64_desc,
                 fmt::format("vulkan_sort_scatter_pairs_inline_chunks_raw64_{}",
                             pass));
-        TI_ERROR_IF(
-            scatter_pair_inline_raw64_res != RhiResult::success,
-            "Failed to create Vulkan sort inline raw64 pair scatter pipeline "
-            "{}: RhiResult({})",
-            pass, scatter_pair_inline_raw64_res);
-        scatter_pairs_inline_chunks_raw64[pass] =
-            std::move(scatter_pair_inline_raw64_pipeline);
       }
     }
 
@@ -2536,25 +2480,16 @@ struct VulkanRadixSortCache {
                                   rank_subgroup_data[pass],
                                   rank_subgroup_sizes[pass],
                                   PipelineStageType::compute};
-          auto [pipeline, res] = dev->create_pipeline_unique(
-              desc, fmt::format("vulkan_sort_rank_hist_subgroup_{}", pass));
-          TI_ERROR_IF(res != RhiResult::success,
-                      "Failed to create Vulkan sort subgroup rank pipeline {}: "
-                      "RhiResult({})",
-                      pass, res);
-          rank_hist_subgroup[pass] = std::move(pipeline);
+          rank_hist_subgroup[pass] = create_compute_pipeline_checked(
+              *dev, desc,
+              fmt::format("vulkan_sort_rank_hist_subgroup_{}", pass));
         }
       } else if (!rank_hist[pass]) {
         PipelineSourceDesc desc{PipelineSourceType::spirv_binary,
                                 rank_data[pass], rank_sizes[pass],
                                 PipelineStageType::compute};
-        auto [pipeline, res] = dev->create_pipeline_unique(
-            desc, fmt::format("vulkan_sort_rank_hist_{}", pass));
-        TI_ERROR_IF(res != RhiResult::success,
-                    "Failed to create Vulkan sort rank pipeline {}: "
-                    "RhiResult({})",
-                    pass, res);
-        rank_hist[pass] = std::move(pipeline);
+        rank_hist[pass] = create_compute_pipeline_checked(
+            *dev, desc, fmt::format("vulkan_sort_rank_hist_{}", pass));
       }
 
       if (!use_payload) {
@@ -2564,27 +2499,17 @@ struct VulkanRadixSortCache {
                                     scatter_key_inline_data[pass],
                                     scatter_key_inline_sizes[pass],
                                     PipelineStageType::compute};
-            auto [pipeline, res] = dev->create_pipeline_unique(
-                desc, fmt::format("vulkan_sort_scatter_keys_inline_chunks_{}",
-                                  pass));
-            TI_ERROR_IF(res != RhiResult::success,
-                        "Failed to create Vulkan sort inline key scatter "
-                        "pipeline {}: RhiResult({})",
-                        pass, res);
-            scatter_keys_inline_chunks[pass] = std::move(pipeline);
+            scatter_keys_inline_chunks[pass] = create_compute_pipeline_checked(
+                *dev, desc,
+                fmt::format("vulkan_sort_scatter_keys_inline_chunks_{}", pass));
           }
         } else if (!scatter_keys[pass]) {
           PipelineSourceDesc desc{PipelineSourceType::spirv_binary,
                                   scatter_key_data[pass],
                                   scatter_key_sizes[pass],
                                   PipelineStageType::compute};
-          auto [pipeline, res] = dev->create_pipeline_unique(
-              desc, fmt::format("vulkan_sort_scatter_keys_{}", pass));
-          TI_ERROR_IF(res != RhiResult::success,
-                      "Failed to create Vulkan sort key scatter pipeline {}: "
-                      "RhiResult({})",
-                      pass, res);
-          scatter_keys[pass] = std::move(pipeline);
+          scatter_keys[pass] = create_compute_pipeline_checked(
+              *dev, desc, fmt::format("vulkan_sort_scatter_keys_{}", pass));
         }
         continue;
       }
@@ -2596,29 +2521,21 @@ struct VulkanRadixSortCache {
                                     scatter_pair_inline_raw64_data[pass],
                                     scatter_pair_inline_raw64_sizes[pass],
                                     PipelineStageType::compute};
-            auto [pipeline, res] = dev->create_pipeline_unique(
-                desc, fmt::format(
-                          "vulkan_sort_scatter_pairs_inline_chunks_raw64_{}",
-                          pass));
-            TI_ERROR_IF(
-                res != RhiResult::success,
-                "Failed to create Vulkan sort inline raw64 pair scatter "
-                "pipeline {}: RhiResult({})",
-                pass, res);
-            scatter_pairs_inline_chunks_raw64[pass] = std::move(pipeline);
+            scatter_pairs_inline_chunks_raw64[pass] =
+                create_compute_pipeline_checked(
+                    *dev, desc,
+                    fmt::format(
+                        "vulkan_sort_scatter_pairs_inline_chunks_raw64_{}",
+                        pass));
           }
         } else if (!scatter_pairs_raw64[pass]) {
           PipelineSourceDesc desc{PipelineSourceType::spirv_binary,
                                   scatter_pair_raw64_data[pass],
                                   scatter_pair_raw64_sizes[pass],
                                   PipelineStageType::compute};
-          auto [pipeline, res] = dev->create_pipeline_unique(
-              desc, fmt::format("vulkan_sort_scatter_pairs_raw64_{}", pass));
-          TI_ERROR_IF(res != RhiResult::success,
-                      "Failed to create Vulkan sort raw64 pair scatter "
-                      "pipeline {}: RhiResult({})",
-                      pass, res);
-          scatter_pairs_raw64[pass] = std::move(pipeline);
+          scatter_pairs_raw64[pass] = create_compute_pipeline_checked(
+              *dev, desc,
+              fmt::format("vulkan_sort_scatter_pairs_raw64_{}", pass));
         }
       } else if (inline_chunk_offsets) {
         if (!scatter_pairs_inline_chunks[pass]) {
@@ -2626,27 +2543,17 @@ struct VulkanRadixSortCache {
                                   scatter_pair_inline_data[pass],
                                   scatter_pair_inline_sizes[pass],
                                   PipelineStageType::compute};
-          auto [pipeline, res] = dev->create_pipeline_unique(
-              desc, fmt::format("vulkan_sort_scatter_pairs_inline_chunks_{}",
-                                pass));
-          TI_ERROR_IF(res != RhiResult::success,
-                      "Failed to create Vulkan sort inline pair scatter "
-                      "pipeline {}: RhiResult({})",
-                      pass, res);
-          scatter_pairs_inline_chunks[pass] = std::move(pipeline);
+          scatter_pairs_inline_chunks[pass] = create_compute_pipeline_checked(
+              *dev, desc,
+              fmt::format("vulkan_sort_scatter_pairs_inline_chunks_{}", pass));
         }
       } else if (!scatter_pairs[pass]) {
         PipelineSourceDesc desc{PipelineSourceType::spirv_binary,
                                 scatter_pair_data[pass],
                                 scatter_pair_sizes[pass],
                                 PipelineStageType::compute};
-        auto [pipeline, res] = dev->create_pipeline_unique(
-            desc, fmt::format("vulkan_sort_scatter_pairs_{}", pass));
-        TI_ERROR_IF(res != RhiResult::success,
-                    "Failed to create Vulkan sort pair scatter pipeline {}: "
-                    "RhiResult({})",
-                    pass, res);
-        scatter_pairs[pass] = std::move(pipeline);
+        scatter_pairs[pass] = create_compute_pipeline_checked(
+            *dev, desc, fmt::format("vulkan_sort_scatter_pairs_{}", pass));
       }
     }
   }

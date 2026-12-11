@@ -2,6 +2,7 @@
 
 #ifdef TI_WITH_VULKAN
 #include <cstdlib>
+#include "taichi/rhi/device.h"
 #include "taichi/rhi/vulkan/vulkan_device.h"
 #include "taichi/rhi/vulkan/vulkan_device_creator.h"
 #include "taichi/rhi/vulkan/vulkan_loader.h"
@@ -118,14 +119,24 @@ TEST(VulkanPipelineDiagnostics,
   EXPECT_EQ(reporter->code, VK_ERROR_INITIALIZATION_FAILED);
   EXPECT_EQ(reporter->operation, "vkCreateComputePipelines");
 
+  try {
+    create_compute_pipeline_checked(*device, source, "checked_failure");
+    FAIL() << "Expected the driver's pipeline error";
+  } catch (const BackendRuntimeError &error) {
+    EXPECT_EQ(error.operation(), "vkCreateComputePipelines");
+    EXPECT_EQ(error.backend_code(), VK_ERROR_INITIALIZATION_FAILED);
+  }
+  EXPECT_EQ(pipeline_calls, 2);
+  EXPECT_EQ(reporter->reports, 2);
+
   // Truncated module must be rejected before reaching the injected driver.
   source.size = 5 * sizeof(uint32_t);
   EXPECT_EQ(
       device->create_pipeline(&pipeline, source, "invalid_spirv", nullptr),
       RhiResult::invalid_usage);
   EXPECT_EQ(pipeline, nullptr);
-  EXPECT_EQ(pipeline_calls, 1);
-  EXPECT_EQ(reporter->reports, 1);
+  EXPECT_EQ(pipeline_calls, 2);
+  EXPECT_EQ(reporter->reports, 2);
 }
 }  // namespace
 }  // namespace taichi::lang::vulkan

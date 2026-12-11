@@ -1,3 +1,4 @@
+#include "taichi/rhi/device.h"
 #include "taichi/runtime/vulkan_ray_query.h"
 
 #if defined(TI_WITH_VULKAN)
@@ -106,10 +107,8 @@ void VulkanRayQueryPipelines::prepare(vulkan::VulkanDevice *device,
   PipelineSourceDesc source{PipelineSourceType::spirv_binary,
                             code[variant].first, code[variant].second,
                             PipelineStageType::compute};
-  auto [pipeline, result] = device->create_pipeline_unique(
-      source, "vulkan_ray_query_triangles_" + std::to_string(variant));
-  TI_ERROR_IF(result != RhiResult::success || !pipeline,
-              "Failed to create Vulkan ray query pipeline: {}.", result);
+  auto pipeline = create_compute_pipeline_checked(
+      *device, source, "vulkan_ray_query_triangles_" + std::to_string(variant));
   std::unique_ptr<ShaderResourceSet> bindings(device->create_resource_set());
   pipelines_[variant] = std::move(pipeline);
   bindings_[variant] = std::move(bindings);

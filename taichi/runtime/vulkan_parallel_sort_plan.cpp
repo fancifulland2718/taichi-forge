@@ -1,3 +1,4 @@
+#include "taichi/rhi/device.h"
 #include "taichi/runtime/vulkan_parallel_sort_plan.h"
 
 #include <limits>
@@ -182,14 +183,13 @@ std::shared_ptr<VulkanParallelSortPlanCore> make_vulkan_parallel_sort_plan(
     const auto &shader = shaders[step];
     PipelineSourceDesc source{PipelineSourceType::spirv_binary, shader.data(),
                               shader.size() * 4, PipelineStageType::compute};
-    auto [pipeline, result] = device.create_pipeline_unique(
-        source, std::string("fidelityfx_parallel_sort_") +
-                    (fused ? (step == 0   ? "count"
-                              : step == 1 ? "prefix"
-                                          : "scatter")
-                           : names[step]));
-    TI_ERROR_IF(result != RhiResult::success,
-                "Parallel Sort pipeline creation failed: {}", int(result));
+    auto pipeline = create_compute_pipeline_checked(
+        device, source,
+        std::string("fidelityfx_parallel_sort_") +
+            (fused ? (step == 0   ? "count"
+                      : step == 1 ? "prefix"
+                                  : "scatter")
+                   : names[step]));
     resources->pipelines.push_back(std::move(pipeline));
   }
   const uint32_t dispatches[] = {groups, parameters.scan_values, 1,

@@ -14,6 +14,22 @@
 
 namespace taichi::lang {
 
+UPipeline create_compute_pipeline_checked(Device &device,
+                                          const PipelineSourceDesc &source,
+                                          std::string name,
+                                          PipelineCache *cache) {
+#if TI_WITH_VULKAN
+  if (auto *vk_device = dynamic_cast<vulkan::VulkanDevice *>(&device)) {
+    return vk_device->create_compute_pipeline_checked(source, std::move(name),
+                                                      cache);
+  }
+#endif
+  auto [pipeline, result] = device.create_pipeline_unique(source, name, cache);
+  TI_ERROR_IF(result != RhiResult::success || !pipeline,
+              "Failed to create compute pipeline '{}': {}", name, result);
+  return std::move(pipeline);
+}
+
 void Device::set_backend_fault_reporter(
     std::shared_ptr<BackendFaultReporter> reporter) noexcept {
   std::atomic_store_explicit(&backend_fault_reporter_,

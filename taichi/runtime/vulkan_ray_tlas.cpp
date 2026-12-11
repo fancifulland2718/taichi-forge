@@ -1,3 +1,4 @@
+#include "taichi/rhi/device.h"
 #include "taichi/runtime/vulkan_ray_tlas.h"
 #if defined(TI_WITH_VULKAN)
 #include "taichi/runtime/vulkan_ray_build.h"
@@ -201,10 +202,8 @@ struct VulkanInstanceTlas::State {
     PipelineSourceDesc source{
         PipelineSourceType::spirv_binary, kRayInstanceTransformsSpv,
         sizeof(kRayInstanceTransformsSpv), PipelineStageType::compute};
-    auto [pipeline, result] = device_->create_pipeline_unique(
-        source, "vulkan_ray_instance_transforms");
-    TI_ERROR_IF(result != RhiResult::success || !pipeline,
-                "Failed to create Vulkan TLAS transform pipeline: {}.", result);
+    auto pipeline = create_compute_pipeline_checked(
+        *device_, source, "vulkan_ray_instance_transforms");
     std::unique_ptr<ShaderResourceSet> bindings(device_->create_resource_set());
     transform_pipeline_ = std::move(pipeline);
     transform_bindings_ = std::move(bindings);

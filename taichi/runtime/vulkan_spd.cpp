@@ -1,3 +1,4 @@
+#include "taichi/rhi/device.h"
 #include "taichi/runtime/vulkan_spd.h"
 
 #ifdef TI_WITH_VULKAN
@@ -87,10 +88,8 @@ VulkanSpdCommands prepare_vulkan_spd(vulkan::VulkanDevice &device,
   PipelineSourceDesc desc{PipelineSourceType::spirv_binary, shader.data(),
                           shader.size() * sizeof(uint32_t),
                           PipelineStageType::compute};
-  auto [pipeline, result] =
-      device.create_pipeline_unique(desc, "fidelityfx_spd");
-  TI_ERROR_IF(result != RhiResult::success, "SPD pipeline creation failed.");
-  resources->pipeline = std::move(pipeline);
+  resources->pipeline =
+      create_compute_pipeline_checked(device, desc, "fidelityfx_spd");
   resources->bindings.reset(device.create_resource_set());
   resources->bindings->rw_image(0, src, 0);
   resources->bindings->rw_buffer(1, *resources->counter);

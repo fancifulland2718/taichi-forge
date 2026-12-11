@@ -1,4 +1,5 @@
 #include "taichi/runtime/gfx/range_dispatch.h"
+#include "taichi/rhi/device.h"
 
 #include "taichi/codegen/spirv/spirv_ir_builder.h"
 #ifdef TI_WITH_VULKAN
@@ -121,11 +122,8 @@ RangeDispatch::RangeDispatch(Device &device,
   PipelineSourceDesc source{PipelineSourceType::spirv_binary, code.data(),
                             code.size() * sizeof(uint32_t),
                             PipelineStageType::compute};
-  auto [pipeline, status] =
-      device.create_pipeline_unique(source, "task_range_controller_v1");
-  TI_ERROR_IF(status != RhiResult::success || !pipeline,
-              "Device range controller pipeline creation failed");
-  pipeline_ = std::move(pipeline);
+  pipeline_ = create_compute_pipeline_checked(device, source,
+                                              "task_range_controller_v1");
   resources_ = device.create_resource_set_unique();
   resources_->rw_buffer(0, global_tmps_);
   resources_->rw_buffer(1, *packet_);

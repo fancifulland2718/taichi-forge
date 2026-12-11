@@ -1,3 +1,4 @@
+#include "taichi/rhi/device.h"
 #include "taichi/ui/utils/utils.h"
 #include "taichi/ui/ggui/app_context.h"
 #include "taichi/ui/ggui/swap_chain.h"
@@ -308,10 +309,11 @@ taichi::lang::Pipeline *AppContext::get_compute_pipeline(
     return iter->second.get();
   } else {
     auto comp_code = read_file(shader_path);
-    auto [pipeline, res] = device().create_pipeline_unique(
+    auto pipeline = create_compute_pipeline_checked(
+        device(),
         {PipelineSourceType::spirv_binary, comp_code.data(), comp_code.size(),
-         PipelineStageType::compute});
-    TI_ASSERT(res == RhiResult::success);
+         PipelineStageType::compute},
+        shader_path);
     Pipeline *pp = pipeline.get();
     pipelines_[key] = std::move(pipeline);
     return pp;
