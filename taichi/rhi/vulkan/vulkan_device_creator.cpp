@@ -369,9 +369,7 @@ void detail::record_shader_atomic_float2_capabilities(
 VulkanDeviceCreator::VulkanDeviceCreator(
     const VulkanDeviceCreator::Params &params)
     : params_(params) {
-  if (!VulkanLoader::instance().init()) {
-    throw std::runtime_error("Error loading vulkan");
-  }
+  VulkanLoader::instance().init_checked();
   std::lock_guard<std::mutex> creation_lock(
       VulkanLoader::instance().creation_mutex());
 

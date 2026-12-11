@@ -21,6 +21,7 @@ class TI_DLL_EXPORT VulkanLoader {
   void operator=(VulkanLoader const &) = delete;
 
   bool check_vulkan_device();
+  void init_checked(PFN_vkGetInstanceProcAddr get_proc_addr = nullptr);
 
   void load_instance(VkInstance instance_);
   bool init(PFN_vkGetInstanceProcAddr get_proc_addr = nullptr);
@@ -36,6 +37,7 @@ class TI_DLL_EXPORT VulkanLoader {
   std::string visible_device_id;
 
  private:
+  std::string failure_reason_;
   std::once_flag init_flag_;
   std::mutex creation_mutex_;
   bool initialized_{false};
