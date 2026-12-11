@@ -136,6 +136,62 @@ def _retire_during_submission(mode):
     holder.clear()  # Late cache destruction after runtime retirement remains safe.
 
 
+def _allocate_in_cold_submission(arch):
+    ti.init(arch=getattr(ti, arch), enable_fallback=False, offline_cache=False)
+
+    @ti.kernel
+    def write(dst: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+        for i in dst:
+            dst[i] = 2 * i + 1
+
+    # Reach the normal retirement threshold before entering the batch. The
+    # next allocation would record an eager completion on a stand-alone call.
+    impl.get_runtime().materialize()  # A submission pins the prepared field layout.
+    retired = [ti.ndarray(ti.i32, 4) for _ in range(16)]
+    retired.clear()
+    transaction = impl.get_runtime().prog._begin_runtime_submission_transaction()
+    output = ti.ndarray(ti.i32, 4)
+    write(output)  # First materialization can also schedule a definition sweep.
+    transaction._finish().wait()
+    np.testing.assert_array_equal(output.to_numpy(), [1, 3, 5, 7])
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan])
+def test_cold_submission_can_allocate_after_ndarray_retirement():
+    arch = "cuda" if impl.current_cfg().arch == ti.cuda else "vulkan"
+    _check_in_child(_allocate_in_cold_submission, arch)
+
+
+def _mutate_pinned_field_layout(arch):
+    ti.init(arch=getattr(ti, arch), enable_fallback=False, offline_cache=False)
+    runtime = impl.get_runtime()
+    runtime.materialize()
+    builder = ti.FieldsBuilder()
+    data = ti.field(ti.i32)
+    builder.dense(ti.i, 4).place(data)
+    transaction = runtime.prog._begin_runtime_submission_transaction()
+    try:
+        with pytest.raises(RuntimeError, match="Cannot finalize a FieldsBuilder"):
+            builder.finalize()
+    finally:
+        transaction._finish().wait()
+    tree = builder.finalize()
+    transaction = runtime.prog._begin_runtime_submission_transaction()
+    try:
+        with pytest.raises(RuntimeError, match=f"Cannot destroy SNode tree {tree.id}"):
+            tree.destroy()
+    finally:
+        transaction._finish().wait()
+    data[2] = 37
+    assert data[2] == 37
+    tree.destroy()
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_field_layout_mutation_is_retryable_after_submission():
+    _check_in_child(_mutate_pinned_field_layout, "vulkan")
+
+
 def _retire_external_during_submission(mode):
     ti.init(arch=ti.cpu, offline_cache=False)
     program = impl.get_runtime().prog

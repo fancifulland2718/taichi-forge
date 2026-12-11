@@ -198,14 +198,20 @@ class FieldsBuilder:
 
     def _finalize(self, raise_warning, compile_only):
         self._check_not_finalized()
+        runtime = impl.get_runtime()
+        if runtime.prog._inside_runtime_submission():
+            raise TaichiRuntimeError(
+                "Cannot finalize a FieldsBuilder while this thread is submitting work. "
+                "Finalize the field layout before opening the submission, or after it finishes."
+            )
         if self.empty and raise_warning:
             warning("Finalizing an empty FieldsBuilder!")
         self.finalized = True
-        impl.get_runtime().finalize_fields_builder(self)
-        tree = SNodeTree(_ti_core.finalize_snode_tree(_snode_registry, self.ptr, impl.get_runtime().prog, compile_only))
-        impl.get_runtime()._field_layout_lifetimes[tree.id] = self._lifetime
+        runtime.finalize_fields_builder(self)
+        tree = SNodeTree(_ti_core.finalize_snode_tree(_snode_registry, self.ptr, runtime.prog, compile_only))
+        runtime._field_layout_lifetimes[tree.id] = self._lifetime
         if compile_only:
-            impl.get_runtime()._pending_aot_snode_trees.append(tree)
+            runtime._pending_aot_snode_trees.append(tree)
         return tree
 
     def _check_not_finalized(self):

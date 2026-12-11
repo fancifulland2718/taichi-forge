@@ -272,7 +272,7 @@ class Ndarray:
             # Submit a marker and poll older leases before allocating again.
             # Finalizers only account for retirement and never submit work.
             runtime._retired_gpu_ndarrays = runtime._retired_gpu_ndarray_bytes = 0
-            runtime.prog._record_runtime_completion()
+            runtime.prog._record_ndarray_retirement_completion()
         self.host_accessor = None
         self.shape = None
         self.element_type = None

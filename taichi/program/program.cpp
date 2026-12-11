@@ -3530,6 +3530,10 @@ std::size_t Program::get_dense_field_stride(SNode *snode,
 }
 
 std::size_t Program::collect_unused_kernel_definitions(bool force) {
+  // A first launch can compile a kernel inside a submission transaction.
+  // Leave the sweep pending until an outer caller can take the write lock.
+  if (active_snode_tree_lifecycle_program == this)
+    return 0;
   // Match tree retirement's lock order. No device synchronization is needed:
   // submitted work owns executable state independently of frontend IR.
   std::unique_lock<std::shared_mutex> lifecycle_lock(snode_tree_lifecycle_mutex_);
@@ -4807,6 +4811,10 @@ static void remove_snode_frontend_caches(
 
 void Program::destroy_snode_tree(SNodeTree *snode_tree) {
   TI_COMPILE_PROFILER("cpp.snode.destroy.total");
+  if (active_snode_tree_lifecycle_program == this)
+    throw std::logic_error(fmt::format(
+        "Cannot destroy SNode tree {} while this thread holds its field layout for submission",
+        snode_tree ? snode_tree->id() : -1));
   if (active_runtime_storage_retirement_program)
     throw std::logic_error("Reentrant runtime storage destruction");
   // Both destructive operations can retire borrowed clients. Serialize them
@@ -5010,6 +5018,9 @@ void Program::destroy_snode_tree(SNodeTree *snode_tree) {
 SNodeTree *Program::add_snode_tree(std::unique_ptr<SNode> root,
                                    bool compile_only) {
   TI_COMPILE_PROFILER("cpp.snode.add.total");
+  if (active_snode_tree_lifecycle_program == this)
+    throw std::logic_error(
+        "Cannot add an SNode tree while this thread holds its field layout for submission");
   std::unique_lock<std::shared_mutex> lifecycle_lock;
   {
     TI_COMPILE_PROFILER("cpp.snode.add.lifecycle_lock");

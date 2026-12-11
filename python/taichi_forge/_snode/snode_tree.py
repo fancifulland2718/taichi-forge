@@ -30,6 +30,11 @@ class SNodeTree:
             return
         runtime = impl.get_runtime()
         dependency = (int(self.ptr.id()), int(self.ptr.generation()))
+        if runtime.prog._inside_runtime_submission():
+            raise TaichiRuntimeError(
+                f"Cannot destroy SNode tree {dependency[0]} while this thread is submitting work. "
+                "Destroy the tree after the submission finishes."
+            )
         notified = runtime.begin_snode_tree_destroy(dependency)
         try:
             self.ptr.destroy_snode_tree(runtime.prog)

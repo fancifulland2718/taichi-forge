@@ -2645,6 +2645,18 @@ void export_lang(py::module &m) {
       .def("_record_runtime_completion",
            [](Program &program) { return program.record_runtime_completion(); },
            py::call_guard<py::gil_scoped_release>())
+      .def("_inside_runtime_submission", [](Program &program) {
+        return runtime_completion_detail::active_runtime_submission_program() ==
+               &program;
+      })
+      .def("_record_ndarray_retirement_completion", [](Program &program) {
+        // Nested allocations can retire arrays while a submission holds the
+        // reader gate. Its closing completion covers those leases.
+        if (runtime_completion_detail::active_runtime_submission_program() !=
+            &program) {
+          program.record_runtime_completion();
+        }
+      }, py::call_guard<py::gil_scoped_release>())
       .def("_record_runtime_graph_submission", [](Program &program) {
         program.record_runtime_submission_stat(RuntimeSubmissionKind::kGraph);
       })
