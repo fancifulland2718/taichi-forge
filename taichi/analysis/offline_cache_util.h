@@ -223,7 +223,8 @@ class Function;
 // 104 - Bind SPIR-V model workgroup size and shared allocations per pipeline.
 // 105 - Respect packed tensor alignment in cross-task storage and LLVM accesses.
 // 106 - Retain complete memory effects across kernel returns and assertions.
-constexpr std::uint32_t kOfflineCacheSchemaVersion = 106;
+// 107 - Preserve aliases between external array descriptors on every target.
+constexpr std::uint32_t kOfflineCacheSchemaVersion = 107;
 
 // CPU array lowering also understands the Fortran-contiguous layout mode.
 // Keep GPU keys and metadata shards unchanged by this CPU-only contract.

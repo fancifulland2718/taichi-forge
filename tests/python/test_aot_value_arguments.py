@@ -523,3 +523,25 @@ def test_value_arguments_forward_adjoint_and_prepared_retirement(tmp_path):
         assert result.returncode == 0, output
         assert "VALUE_ARGUMENTS_PASSED" in output
         assert not any(item in output for item in ("VUID-", "Validation Error", "SYNC-HAZARD")), output
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], compile_tier="full", offline_cache=False)
+def test_full_aot_reads_writes_through_aliased_arguments(tmp_path):
+    @ti.kernel
+    def update(a: ti.types.ndarray(ti.i32, 1), b: ti.types.ndarray(ti.i32, 1), out: ti.types.ndarray(ti.i32, 1)):
+        a[3] += 5
+        b[3] += 2
+        out[0] = a[3]
+
+    artifact = tmp_path / "aliased.tcm"
+    module = ti.aot.Module()
+    module.add_kernel(update)
+    module.archive(str(artifact))
+    with ti.aot.borrow_runtime() as runtime, ExitStack() as stack:
+        pkg = stack.enter_context(runtime.load_module(artifact))
+        a, out = [stack.enter_context(closing(runtime.ndarray("i32", (n,)))) for n in (8, 1)]
+        for specialize in (False, True):
+            a.write(np.zeros(8, np.int32))
+            with pkg.kernel("update").bind(a, a, out).prepare(specialize=specialize) as prepared:
+                prepared.run()
+            assert np.frombuffer(out.read(), np.int32)[0] == 7
+            assert np.frombuffer(a.read(), np.int32)[3] == 7

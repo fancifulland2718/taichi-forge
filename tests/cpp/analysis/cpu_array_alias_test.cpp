@@ -13,7 +13,7 @@ struct TestCallable final : Callable {
   }
 };
 
-TEST(CpuArrayAlias, ParameterIdentityDoesNotProveSeparateStorage) {
+TEST(ArrayAlias, ParameterIdentityDoesNotProveSeparateStorage) {
   using irpass::analysis::alias_analysis;
   for (const auto arch : {Arch::x64, Arch::arm64, Arch::cuda, Arch::vulkan}) {
     TestCallable callable;
@@ -35,8 +35,7 @@ TEST(CpuArrayAlias, ParameterIdentityDoesNotProveSeparateStorage) {
     };
     auto *a = external(first, zero);
     auto *b = external(second, one);
-    const auto expected = arch_is_cpu(arch) ? AliasResult::uncertain
-                                           : AliasResult::different;
+    constexpr auto expected = AliasResult::uncertain;
     EXPECT_EQ(alias_analysis(a, b), expected);
     EXPECT_EQ(alias_analysis(b, a), expected);
     // Precise reasoning within one descriptor remains available.
@@ -45,6 +44,9 @@ TEST(CpuArrayAlias, ParameterIdentityDoesNotProveSeparateStorage) {
 
     auto *base = root.push_back<ExternalTensorBasePtrStmt>(
         std::vector<int>{0}, false);
+    auto *other_base =
+        root.push_back<ExternalTensorBasePtrStmt>(std::vector<int>{1}, false);
+    EXPECT_EQ(alias_analysis(base, other_base), expected);
     EXPECT_EQ(alias_analysis(base, b), expected);
     EXPECT_EQ(alias_analysis(b, base), expected);
 
@@ -58,7 +60,7 @@ TEST(CpuArrayAlias, ParameterIdentityDoesNotProveSeparateStorage) {
   }
 }
 
-TEST(CpuArrayAlias, DetachedOffloadRetainsItsTarget) {
+TEST(ArrayAlias, DetachedOffloadPreservesPossibleAliasing) {
   using irpass::analysis::alias_analysis;
   for (const auto arch : {Arch::x64, Arch::arm64, Arch::cuda, Arch::vulkan}) {
     // Match task codegen: a cloned offload in a block without a Callable owner.
@@ -80,8 +82,7 @@ TEST(CpuArrayAlias, DetachedOffloadRetainsItsTarget) {
     scalar->ret_type = types.get_pointer_type(PrimitiveType::i32);
     tensor->ret_type = types.get_pointer_type(
         types.get_tensor_type({2}, PrimitiveType::i32));
-    const auto expected = arch_is_cpu(arch) ? AliasResult::uncertain
-                                           : AliasResult::different;
+    constexpr auto expected = AliasResult::uncertain;
     EXPECT_EQ(alias_analysis(scalar, tensor), expected);
     EXPECT_EQ(alias_analysis(tensor, scalar), expected);
   }

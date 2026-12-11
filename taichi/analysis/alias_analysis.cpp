@@ -1,28 +1,10 @@
 #include "taichi/ir/ir.h"
 #include "taichi/ir/analysis.h"
 #include "taichi/ir/statements.h"
-#include "taichi/program/callable.h"
 
 namespace taichi::lang {
 
 namespace irpass::analysis {
-
-namespace {
-bool cpu_array_arguments_may_alias(Stmt *pointer) {
-  // Task codegen clones offloads into a temporary block without a Callable.
-  // The offload still owns its target, including during late CFG optimization.
-  for (auto *node = static_cast<IRNode *>(pointer); node;
-       node = node->get_parent()) {
-    if (const auto *offload = node->cast<OffloadedStmt>())
-      return arch_is_cpu(offload->device);
-    if (const auto *block = node->cast<Block>()) {
-      if (const auto *callable = block->parent_callable())
-        return arch_is_cpu(callable->arch);
-    }
-  }
-  return false;
-}
-}  // namespace
 
 AliasResult alias_analysis(Stmt *var1, Stmt *var2) {
   // If both stmts are allocas, they have the same address iff var1 == var2.
@@ -40,6 +22,12 @@ AliasResult alias_analysis(Stmt *var1, Stmt *var2) {
       base = var2->cast<ExternalTensorBasePtrStmt>();
       other = var1;
     }
+    if (auto *other_base = other->cast<ExternalTensorBasePtrStmt>()) {
+      if (base->arg_id != other_base->arg_id)
+        return AliasResult::uncertain;
+      return base->is_grad == other_base->is_grad ? AliasResult::same
+                                                  : AliasResult::different;
+    }
     auto *external_ptr = other->cast<ExternalPtrStmt>();
     if (!external_ptr) {
       if (auto *matrix_ptr = other->cast<MatrixPtrStmt>()) {
@@ -48,16 +36,10 @@ AliasResult alias_analysis(Stmt *var1, Stmt *var2) {
       if (!external_ptr)
         return AliasResult::different;
     }
-    if (base->arg_id != external_ptr->base_ptr->as<ArgLoadStmt>()->arg_id &&
-        cpu_array_arguments_may_alias(external_ptr)) {
-      return AliasResult::uncertain;
-    }
-    if (base->is_grad != external_ptr->is_grad)
+    if (base->arg_id == external_ptr->base_ptr->as<ArgLoadStmt>()->arg_id &&
+        base->is_grad != external_ptr->is_grad)
       return AliasResult::different;
-    if (base->arg_id == external_ptr->base_ptr->as<ArgLoadStmt>()->arg_id) {
-      return AliasResult::uncertain;
-    }
-    return AliasResult::different;
+    return AliasResult::uncertain;
   }
 
   // An element index does not imply local storage: ndarray and nested tensor
@@ -129,20 +111,13 @@ AliasResult alias_analysis(Stmt *var1, Stmt *var2) {
     if (ptr1->base_ptr != ptr2->base_ptr) {
       auto base1 = ptr1->base_ptr->as<ArgLoadStmt>();
       auto base2 = ptr2->base_ptr->as<ArgLoadStmt>();
-      // CPU array parameters may bind overlapping NumPy views or the same
-      // allocation. An argument id identifies a descriptor, not storage.
-      // Keep exact same-argument reasoning, but require a fresh read across
-      // a potentially aliased parameter store (including whole tensors).
-      if (base1->arg_id != base2->arg_id &&
-          cpu_array_arguments_may_alias(ptr1)) {
+      // A formal parameter identifies a descriptor. Distinct descriptors
+      // can refer to the same allocation on every backend.
+      if (base1->arg_id != base2->arg_id)
         return AliasResult::uncertain;
-      }
-      if (base1->arg_id != base2->arg_id || ptr1->is_grad != ptr2->is_grad) {
-        return AliasResult::different;
-      }
-    } else if (ptr1->is_grad != ptr2->is_grad) {
-      return AliasResult::different;
     }
+    if (ptr1->is_grad != ptr2->is_grad)
+      return AliasResult::different;
     // Struct ndarray member views reuse the same external tensor base pointer
     // but carry a byte address transform. Treating only base/index equality as
     // identity lets CSE merge distinct fields such as vec[0] and vec[1].
