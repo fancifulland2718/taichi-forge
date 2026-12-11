@@ -176,6 +176,7 @@ class Runtime {
     // Most kernels have no packs. Do not allocate an empty map sentinel for
     // every loaded callable; construct it only after successful reflection.
     mutable std::shared_ptr<ArgPackLayouts> argpack_layouts;
+    std::string export_name;
   };
   struct GraphBinding {
     class AotModule *owner;

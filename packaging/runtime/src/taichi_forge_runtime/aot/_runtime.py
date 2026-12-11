@@ -1916,7 +1916,11 @@ class Kernel:
             epoch = runtime._binding_epoch
             self._module._check()
             if len(arguments) != self._argument_layout.count:
-                raise ValueError("Argument count does not match the exported kernel ABI")
+                label = f"Kernel {self._name!r}" if self._name is not None else "Kernel"
+                raise ValueError(
+                    f"{label}: Argument count does not match the exported kernel ABI. "
+                    f"Expected {self._argument_layout.count}, got {len(arguments)}"
+                )
             owners = []
             buffers = []
             native = (abi.Argument * len(arguments))(*[

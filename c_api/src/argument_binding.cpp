@@ -195,6 +195,7 @@ uint64_t validate_array_storage(Runtime &runtime,
 
 void validate_kernel_array(Runtime &runtime,
                            taichi::lang::aot::Kernel &kernel,
+                           const std::string &export_name,
                            uint32_t index,
                            const TiNdArray &array,
                            bool prepared_external_access = false) {
@@ -220,13 +221,22 @@ void validate_kernel_array(Runtime &runtime,
       DataType(abi->get_element_type({TypeFactory::DATA_PTR_POS_IN_NDARRAY}))
           .ptr_removed()
           .get_element_type();
-  if (payload != primitive_type(array.elem_type) ||
+  const auto actual = primitive_type(array.elem_type);
+  if (payload != actual ||
       param.element_shape.size() != array.elem_shape.dim_count ||
       !std::equal(param.element_shape.begin(), param.element_shape.end(),
                   array.elem_shape.dims) ||
       array.shape.dim_count + array.elem_shape.dim_count != param.total_dim) {
-    throw MemoryBindingError(
-        "Ndarray dtype or shape does not match the exported kernel ABI");
+    throw MemoryBindingError(fmt::format(
+        "Kernel '{}', argument {}: Ndarray dtype or shape does not match the "
+        "exported kernel ABI. Expected dtype={}, rank={}, element shape=[{}]; "
+        "got dtype={}, rank={}, element shape=[{}]",
+        export_name, index, payload.to_string(),
+        param.total_dim - static_cast<int>(param.element_shape.size()),
+        fmt::join(param.element_shape, ", "), actual.to_string(),
+        array.shape.dim_count,
+        fmt::join(array.elem_shape.dims,
+                  array.elem_shape.dims + array.elem_shape.dim_count, ", ")));
   }
 }
 
@@ -334,7 +344,8 @@ void validate_kernel_ndarray_binding(Runtime &runtime,
   } else {
     if (binding && (binding->layout || binding->layout_version || !gradient))
       throw MemoryBindingError("Unexpected structure layout binding");
-    validate_kernel_array(runtime, *kernel.kernel, index, argument.value.ndarray);
+    validate_kernel_array(runtime, *kernel.kernel, kernel.export_name, index,
+                          argument.value.ndarray);
   }
   if (gradient && (!parameter->second.needs_grad ||
                    !validate_gradient_pair(argument, *gradient)))
@@ -650,7 +661,8 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
     const auto &arg = args[i];
     if (arg.type == TI_ARGUMENT_TYPE_NDARRAY) {
       if (!kernel_binding.layouts.count(i))
-        validate_kernel_array(runtime2, *ti_kernel, i, arg.value.ndarray,
+        validate_kernel_array(runtime2, *ti_kernel, kernel_binding.export_name,
+                              i, arg.value.ndarray,
                               prepared_external_access);
       result->memories.push_back(arg.value.ndarray.memory);
       if (gradient_args[i]) {

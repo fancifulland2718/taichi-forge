@@ -26,8 +26,8 @@ def read(value):
 def raises(error, function):
     try:
         function()
-    except error:
-        return
+    except error as exc:
+        return str(exc)
     raise AssertionError(f"Expected {error.__name__}")
 
 
@@ -135,10 +135,22 @@ def main(arch, module_path, order):
     raises(ValueError, lambda: tensor.write(memoryview(bytearray(48))[::2]))
     raises(ValueError, lambda: forward.bind(x, y, gradients={3: dx}))
     # Argument count is checked by the shared Python ABI binder before C API entry.
-    raises(ValueError, lambda: module.kernel("adjust")(0.5, 2))
+    detail = raises(ValueError, lambda: module.kernel("adjust")(0.5, 2))
+    assert "Kernel 'adjust'" in detail and "Expected 3, got 2" in detail, detail
     raises(aot.AotError, lambda: module.kernel("adjust")(aot.Scalar("f64", 0.5), 2, tensor))
-    raises(aot.AotError, lambda: module.kernel("adjust")(0.5, 2, runtime.ndarray("i32", 3, element_shape=(2,))))
-    raises(aot.AotError, lambda: module.kernel("adjust")(0.5, 2, runtime.ndarray("f32", 6)))
+    for dtype, shape, element, actual in (
+        ("i32", (3,), (2,), "dtype=i32, rank=1, element shape=[2]"),
+        ("f32", (3, 1), (2,), "dtype=f32, rank=2, element shape=[2]"),
+        ("f32", (3,), (3,), "dtype=f32, rank=1, element shape=[3]"),
+    ):
+        wrong = runtime.ndarray(dtype, shape, element_shape=element)
+        try:
+            detail = raises(aot.AotError, lambda: module.kernel("adjust")(0.5, 2, wrong))
+            assert "Kernel 'adjust', argument 2" in detail, detail
+            assert "Expected dtype=f32, rank=1, element shape=[2]" in detail, detail
+            assert f"got {actual}" in detail, detail
+        finally:
+            wrong.close()
     oversized = module.kernel("adjust").bind(0.5, 2, tensor)
     oversized._arguments[2].value.ndarray.shape.dims[0] = 4
     raises(aot.AotError, oversized)

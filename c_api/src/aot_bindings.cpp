@@ -332,6 +332,7 @@ TiKernel AotModule::get_kernel_handle(const std::string &name) {
   if (!kernel)
     return TI_NULL_HANDLE;
   Runtime::KernelBinding binding{this, kernel, {}};
+  binding.export_name = name;
   for (const auto &[index, parameter] : kernel->nested_parameters) {
     if (parameter.ptype != ParameterType::kNdarray)
       continue;
