@@ -631,13 +631,14 @@ class CUSOLVERDriver : protected CUDADriverBase {
   bool load_cusolver();
 
   inline bool is_loaded() {
-    return cusolver_loaded_;
+    return cusolver_loaded_.load(std::memory_order_acquire);
   }
 
  private:
   CUSOLVERDriver();
   std::mutex lock_;
-  bool cusolver_loaded_{false};
+  std::mutex load_lock_;
+  std::atomic<bool> cusolver_loaded_{false};
 };
 
 struct CUBLASProviderCapabilities {

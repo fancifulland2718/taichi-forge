@@ -933,11 +933,20 @@ def adaptive_arch_select(arch, enable_fallback):
         return cpu
     if not isinstance(arch, (list, tuple)):
         arch = [arch]
+    failures = []
     for a in arch:
+        if a == vulkan and not enable_fallback:
+            try:
+                _ti_core.check_vulkan()
+            except RuntimeError as error:
+                failures.append(f"Vulkan: {error}")
+                continue
+            return a
         if is_arch_supported(a):
             return a
     if not enable_fallback:
-        raise RuntimeError(f"Arch={arch} is not supported")
+        detail = " (" + "; ".join(failures) + ")" if failures else ""
+        raise RuntimeError(f"Arch={arch} is not supported{detail}")
     _logging.warn(f"Arch={arch} is not supported, falling back to CPU")
     return cpu
 

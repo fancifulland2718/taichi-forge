@@ -651,6 +651,9 @@ CUSOLVERDriver &CUSOLVERDriver::get_instance() {
 }
 
 bool CUSOLVERDriver::load_cusolver() {
+  std::lock_guard<std::mutex> guard(load_lock_);
+  if (is_loaded())
+    return true;
   /*
   Load the cuSolver lib whose version follows the CUDA driver's version.
   Note that cusolver's filename is NOT necessarily the same with CUDA Toolkit
@@ -661,9 +664,8 @@ bool CUSOLVERDriver::load_cusolver() {
   // Get the CUDA Driver's version
   int cuda_version = CUDADriver::get_instance().get_version_major();
   // Try to load the cusolver lib whose version is derived from the CUDA driver
-  cusolver_loaded_ = try_load_lib_any_version("cusolver", "64_",
-                                              {cuda_version, cuda_version - 1});
-  if (!cusolver_loaded_) {
+  if (!try_load_lib_any_version("cusolver", "64_",
+                                {cuda_version, cuda_version - 1})) {
     return false;
   }
 #define PER_CUSOLVER_FUNCTION(name, symbol_name, ...) \
@@ -672,7 +674,8 @@ bool CUSOLVERDriver::load_cusolver() {
   name.set_names(#name, #symbol_name);
 #include "taichi/rhi/cuda/cusolver_functions.inc.h"
 #undef PER_CUSOLVER_FUNCTION
-  return cusolver_loaded_;
+  cusolver_loaded_.store(true, std::memory_order_release);
+  return true;
 }
 
 CUBLASDriver::CUBLASDriver() {

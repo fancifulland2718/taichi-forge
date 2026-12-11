@@ -803,7 +803,31 @@ void export_misc(py::module &m) {
     const bool masked_latch_compiled =
         taichi::lang::cuda::driver_graph_mask_latch_compiled();
     auto &cublas = taichi::lang::CUBLASDriver::get_instance();
-    const bool cublas_loaded = cublas.is_loaded() ? true : cublas.load_cublas();
+    bool cublas_loaded = false;
+    std::string cublas_failure;
+    if (driver_loaded) {
+      try {
+        cublas_loaded = cublas.is_loaded() || cublas.load_cublas();
+        if (!cublas_loaded)
+          cublas_failure = "cuBLAS library could not be opened";
+        else if (!cublas.cubSetWorkspace.available())
+          cublas_failure = "cuBLAS does not export cublasSetWorkspace";
+      } catch (const std::exception &error) {
+        cublas_failure = error.what();
+      } catch (const std::string &error) {
+        cublas_failure = error;
+      }
+      if (!cublas_failure.empty()) {
+        const char *path = std::getenv("TI_CUBLAS_LIBRARY_PATH");
+        if (path && *path)
+          cublas_failure = fmt::format("{}: {}", path, cublas_failure);
+        else if (cublas_loaded)
+          cublas_failure = fmt::format("{}: {}", cublas.loaded_library_name(), cublas_failure);
+      }
+    } else {
+      cublas_failure = "CUDA driver is unavailable";
+    }
+    result["cublas_workspace_unavailable_reason"] = cublas_failure;
     const bool cublas_workspace_symbol_loaded =
         cublas_loaded && cublas.cubSetWorkspace.available();
     result["conditional_graph_symbols_loaded"] = symbols_loaded;
@@ -879,6 +903,8 @@ void export_misc(py::module &m) {
     result["ordinary_graph_symbols_loaded"] = false;
     result["internal_masked_latch_compiled"] = false;
     result["runtime_path_compiled"] = false;
+    result["cublas_workspace_unavailable_reason"] =
+        "CUDA support was not built";
     result["cublas_workspace_symbol_loaded"] = false;
     result["stored_solver_device_control_available"] = false;
     result["general_graph_device_control_available"] = false;
@@ -1042,10 +1068,14 @@ void export_misc(py::module &m) {
 #endif
 #ifdef TI_WITH_VULKAN
   m.def("with_vulkan", taichi::lang::vulkan::is_vulkan_api_available);
+  m.def("check_vulkan",
+        [] { taichi::lang::vulkan::VulkanLoader::instance().init_checked(); });
   m.def("set_vulkan_visible_device",
         taichi::lang::vulkan::set_vulkan_visible_device);
 #else
   m.def("with_vulkan", []() { return false; });
+  m.def("check_vulkan",
+        [] { throw std::runtime_error("Vulkan support was not built"); });
 #endif
 #ifdef TI_WITH_DX11
   m.def("with_dx11", taichi::lang::directx11::is_dx_api_available);
