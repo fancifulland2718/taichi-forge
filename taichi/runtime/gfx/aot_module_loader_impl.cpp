@@ -163,8 +163,7 @@ class AotModuleImpl : public aot::Module {
       bool succ = dir->load_file("metadata.json", metadata_json) != 0;
 
       if (!succ) {
-        mark_corrupted();
-        TI_WARN("'metadata.json' cannot be read");
+        mark_corrupted("'metadata.json' cannot be read");
         return;
       }
       try {
@@ -231,24 +230,23 @@ class AotModuleImpl : public aot::Module {
           required_caps_.set(str2devcap(name), level);
         }
       } catch (const std::exception &e) {
-        mark_corrupted();
-        TI_WARN("Invalid GFX AOT metadata: {}", e.what());
+        mark_corrupted(fmt::format("Invalid GFX AOT metadata: {}", e.what()));
         return;
       }
     }
 
     if (ti_aot_data_.metadata_version < 2 &&
         !ti_aot_data_.kernel_aliases.empty()) {
-      mark_corrupted();
-      TI_WARN("Legacy GFX AOT artifact contains unexpected kernel aliases");
+      mark_corrupted(
+          "Legacy GFX AOT artifact contains unexpected kernel aliases");
       return;
     }
     if (ti_aot_data_.metadata_version == 0) {
       // Backward-compatible view for legacy single-tree artifacts.
       ti_aot_data_.root_buffer_sizes = {ti_aot_data_.root_buffer_size};
       if (!ti_aot_data_.kernel_metadata.empty()) {
-        mark_corrupted();
-        TI_WARN("Legacy GFX AOT artifact contains unexpected kernel metadata");
+        mark_corrupted(
+            "Legacy GFX AOT artifact contains unexpected kernel metadata");
         return;
       }
       ti_aot_data_.kernel_metadata.resize(
@@ -257,9 +255,8 @@ class AotModuleImpl : public aot::Module {
                             /*used_snode_tree_ids=*/{0}});
     } else if (ti_aot_data_.metadata_version >
                TaichiAotData::kMetadataVersion) {
-      mark_corrupted();
-      TI_WARN("Unsupported GFX AOT metadata version {}",
-              ti_aot_data_.metadata_version);
+      mark_corrupted(fmt::format("Unsupported GFX AOT metadata version {}",
+                                 ti_aot_data_.metadata_version));
       return;
     } else {
       const size_t compatibility_root_size =
@@ -267,14 +264,14 @@ class AotModuleImpl : public aot::Module {
               ? 0
               : ti_aot_data_.root_buffer_sizes.front();
       if (ti_aot_data_.root_buffer_size != compatibility_root_size) {
-        mark_corrupted();
-        TI_WARN("GFX AOT first-root compatibility size is inconsistent");
+        mark_corrupted("GFX AOT first-root compatibility size is inconsistent");
         return;
       }
     }
     if (ti_aot_data_.kernel_metadata.size() != ti_aot_data_.kernels.size()) {
-      mark_corrupted();
-      TI_WARN("GFX AOT kernel metadata count does not match kernel count");
+      mark_corrupted(fmt::format(
+          "GFX AOT kernel metadata count {} does not match kernel count {}",
+          ti_aot_data_.kernel_metadata.size(), ti_aot_data_.kernels.size()));
       return;
     }
     TI_ERROR_IF((ti_aot_data_.metadata_version < 3 &&
@@ -319,8 +316,8 @@ class AotModuleImpl : public aot::Module {
           require_plain(view.tree_id);
       }
     } catch (const std::exception &error) {
-      mark_corrupted();
-      TI_WARN("Invalid GFX AOT SNode resources: {}", error.what());
+      mark_corrupted(
+          fmt::format("Invalid GFX AOT SNode resources: {}", error.what()));
       return;
     }
     if (!source_) {
@@ -342,8 +339,7 @@ class AotModuleImpl : public aot::Module {
                [](const auto &arg) {
                  return arg.second.ptype == ParameterType::kNdarray;
                }))) {
-        mark_corrupted();
-        TI_WARN("Invalid GFX AOT descriptor array-offset contract");
+        mark_corrupted("Invalid GFX AOT descriptor array-offset contract");
         return;
       }
       for (const auto &[indices, argument] :
@@ -355,8 +351,8 @@ class AotModuleImpl : public aot::Module {
              argument.element_shape[0] <= 0 || argument.field_dim > 2 ||
              argument.format != BufferFormat::unknown ||
              argument.texture_lod != 0)) {
-          mark_corrupted();
-          TI_WARN("Invalid GFX AOT texture-collection argument metadata");
+          mark_corrupted(
+              "Invalid GFX AOT texture-collection argument metadata");
           return;
         }
         if ((!storage && argument.texture_lod != 0) ||
@@ -365,15 +361,14 @@ class AotModuleImpl : public aot::Module {
              (argument.format == BufferFormat::unknown ||
               argument.texture_lod < 0 || argument.texture_lod > 30 ||
               (argument.texture_lod != 0 && argument.field_dim != 2)))) {
-          mark_corrupted();
-          TI_WARN("Invalid GFX AOT storage-image argument metadata");
+          mark_corrupted("Invalid GFX AOT storage-image argument metadata");
           return;
         }
       }
       const auto &metadata = ti_aot_data_.kernel_metadata[i];
       if (metadata.num_snode_trees != ti_aot_data_.root_buffer_sizes.size()) {
-        mark_corrupted();
-        TI_WARN("GFX AOT kernel {} has an inconsistent SNodeTree count", i);
+        mark_corrupted(fmt::format(
+            "GFX AOT kernel {} has an inconsistent SNodeTree count", i));
         return;
       }
       if (!std::is_sorted(metadata.used_snode_tree_ids.begin(),
@@ -387,8 +382,8 @@ class AotModuleImpl : public aot::Module {
                                static_cast<std::size_t>(tree_id) >=
                                    ti_aot_data_.root_buffer_sizes.size();
                       })) {
-        mark_corrupted();
-        TI_WARN("GFX AOT kernel {} has invalid SNodeTree dependencies", i);
+        mark_corrupted(fmt::format(
+            "GFX AOT kernel {} has invalid SNodeTree dependencies", i));
         return;
       }
       try {
@@ -439,8 +434,8 @@ class AotModuleImpl : public aot::Module {
           }
         }
       } catch (const std::exception &error) {
-        mark_corrupted();
-        TI_WARN("Invalid GFX AOT kernel resources: {}", error.what());
+        mark_corrupted(
+            fmt::format("Invalid GFX AOT kernel resources: {}", error.what()));
         return;
       }
       for (const auto &task : ti_aot_data_.kernels[i].tasks_attribs) {
@@ -450,8 +445,8 @@ class AotModuleImpl : public aot::Module {
                !std::binary_search(metadata.used_snode_tree_ids.begin(),
                                    metadata.used_snode_tree_ids.end(),
                                    bind.buffer.root_id.front()))) {
-            mark_corrupted();
-            TI_WARN("GFX AOT kernel {} has an undeclared root binding", i);
+            mark_corrupted(fmt::format(
+                "GFX AOT kernel {} has an undeclared root binding", i));
             return;
           }
         }
@@ -461,9 +456,9 @@ class AotModuleImpl : public aot::Module {
       if (field.snode_tree_id < 0 ||
           static_cast<std::size_t>(field.snode_tree_id) >=
               ti_aot_data_.root_buffer_sizes.size()) {
-        mark_corrupted();
-        TI_WARN("GFX AOT field '{}' has invalid SNodeTree id {}",
-                field.field_name, field.snode_tree_id);
+        mark_corrupted(
+            fmt::format("GFX AOT field '{}' has invalid SNodeTree id {}",
+                        field.field_name, field.snode_tree_id));
         return;
       }
     }
@@ -486,13 +481,11 @@ class AotModuleImpl : public aot::Module {
                                 .emplace(ti_aot_data_.kernels[i].name, canonical)
                                 .second;
       if (!inserted && ti_aot_data_.metadata_version >= 2) {
-        mark_corrupted();
-        TI_WARN("GFX AOT artifact contains a duplicate kernel name");
+        mark_corrupted("GFX AOT artifact contains a duplicate kernel name");
         return;
       }
       if (!source_ && !load_shader(*dir, canonical)) {
-        mark_corrupted();
-        TI_WARN("{}", shader_errors_[canonical]);
+        mark_corrupted(shader_errors_[canonical]);
         return;
       }
     }
@@ -501,9 +494,9 @@ class AotModuleImpl : public aot::Module {
           !kernel_indices_
                .emplace(alias.name, canonical_indices[alias.kernel_index])
                .second) {
-        mark_corrupted();
-        TI_WARN("GFX AOT artifact contains an invalid kernel alias '{}': {}",
-                alias.name, alias.kernel_index);
+        mark_corrupted(fmt::format(
+            "GFX AOT artifact contains an invalid kernel alias '{}': {}",
+            alias.name, alias.kernel_index));
         return;
       }
     }
@@ -519,8 +512,8 @@ class AotModuleImpl : public aot::Module {
         RangeDispatch::validate_selection(ti_aot_data_.kernels[found->second], entry.tasks, kGtmpBufferSize);
       }
     } catch (const std::exception &error) {
-      mark_corrupted();
-      TI_WARN("Invalid GFX AOT range selection: {}", error.what());
+      mark_corrupted(
+          fmt::format("Invalid GFX AOT range selection: {}", error.what()));
       return;
     }
 
@@ -528,16 +521,15 @@ class AotModuleImpl : public aot::Module {
       try {
         if (aot::load_struct_graph_artifact(*dir, graphs_)) return;
       } catch (const std::exception &e) {
-        mark_corrupted();
-        TI_WARN("Invalid GFX AOT Graph v2 metadata: {}", e.what());
+        mark_corrupted(
+            fmt::format("Invalid GFX AOT Graph v2 metadata: {}", e.what()));
         return;
       }
       std::vector<uint8_t> graphs_json{};
       bool succ = dir->load_file("graphs.json", graphs_json) != 0;
 
       if (!succ) {
-        mark_corrupted();
-        TI_WARN("'graphs.json' cannot be read");
+        mark_corrupted("'graphs.json' cannot be read");
         return;
       }
 
@@ -547,8 +539,8 @@ class AotModuleImpl : public aot::Module {
             (const char *)(graphs_json.data() + graphs_json.size()));
         liong::json::deserialize(json, graphs_);
       } catch (const std::exception &e) {
-        mark_corrupted();
-        TI_WARN("Invalid GFX AOT graph metadata: {}", e.what());
+        mark_corrupted(
+            fmt::format("Invalid GFX AOT graph metadata: {}", e.what()));
         return;
       }
     }

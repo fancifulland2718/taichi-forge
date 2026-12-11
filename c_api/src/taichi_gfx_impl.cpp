@@ -51,7 +51,7 @@ Error GfxRuntime::create_aot_module(
   std::unique_ptr<taichi::lang::aot::Module> aot_module =
       taichi::lang::aot::Module::load(arch, params);
   if (aot_module->is_corrupted()) {
-    return Error(TI_ERROR_CORRUPTED_DATA, "aot_module");
+    return Error(TI_ERROR_CORRUPTED_DATA, aot_module->corruption_reason());
   }
 
   const taichi::lang::DeviceCapabilityConfig &current_devcaps =

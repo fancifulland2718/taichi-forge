@@ -10,6 +10,11 @@
 
 namespace taichi::lang {
 namespace aot {
+void Module::mark_corrupted(std::string reason) {
+  corruption_reason_ = std::move(reason);
+  TI_WARN("{}", corruption_reason_);
+}
+
 DataType Module::get_ndarray_layout(const std::string &name) {
   if (is_corrupted())
     throw ArtifactLoadError("Cannot query layout from an invalid AOT module");

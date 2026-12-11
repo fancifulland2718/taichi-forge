@@ -11,6 +11,39 @@ from taichi_forge._lib import utils as runtime_utils
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_aot_load_preserves_metadata_failure(tmp_path):
+    import json
+
+    from taichi_forge_runtime.aot import Runtime
+    from taichi_forge_runtime.aot._c_api import AotError
+
+    @ti.kernel
+    def plus_one(value: ti.i32) -> ti.i32:
+        return value + 1
+
+    module = ti.aot.Module()
+    module.add_kernel(plus_one)
+    good = tmp_path / "valid.tcm"
+    module.archive(str(good))
+    with ZipFile(good) as src, Runtime("vulkan") as runtime:
+        original = json.loads(src.read("metadata.json"))
+        for key, value, message in (
+            ("metadata_version", 999, "Unsupported GFX AOT metadata version 999"),
+            ("kernel_metadata", [], "kernel metadata count 0 does not match kernel count 1"),
+        ):
+            invalid = tmp_path / f"{key}.tcm"
+            with ZipFile(invalid, "w") as dst:
+                for entry in src.namelist():
+                    data = (json.dumps({**original, key: value}).encode()
+                            if entry == "metadata.json" else src.read(entry))
+                    dst.writestr(entry, data)
+            with pytest.raises(AotError, match=message):
+                runtime.load_module(invalid)
+        with runtime.load_module(good) as loaded:
+            assert loaded.kernel("plus_one") is not None
+
+
 @pytest.mark.parametrize("artifact_format", ["bc", "unified-bc-library", "x64-bitcode", "unified-bitcode-library"])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_cpu_aot_real_function_references_in_standalone_process(tmp_path, artifact_format):

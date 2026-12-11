@@ -150,7 +150,11 @@ class TI_DLL_EXPORT Module {
   }
 
   inline bool is_corrupted() const {
-    return is_corrupted_;
+    return !corruption_reason_.empty();
+  }
+
+  const std::string &corruption_reason() const {
+    return corruption_reason_;
   }
 
  protected:
@@ -181,13 +185,12 @@ class TI_DLL_EXPORT Module {
   virtual std::unique_ptr<KernelTemplate> make_new_kernel_template(
       const std::string &name) = 0;
   virtual std::unique_ptr<Field> make_new_field(const std::string &name) = 0;
-  inline void mark_corrupted() {
-    is_corrupted_ = true;
-  }
+  void mark_corrupted() { corruption_reason_ = "Invalid AOT module"; }
+  void mark_corrupted(std::string reason);
   std::unordered_map<std::string, CompiledGraph> graphs_;
 
  private:
-  bool is_corrupted_{false};
+  std::string corruption_reason_;
   std::unordered_map<std::string, std::unique_ptr<Kernel>> loaded_kernels_;
   std::unordered_map<std::string, std::unique_ptr<KernelTemplate>>
       loaded_kernel_templates_;
