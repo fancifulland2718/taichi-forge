@@ -30,6 +30,25 @@ fail_pipeline(VkDevice,
   return VK_ERROR_INITIALIZATION_FAILED;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+fail_layout(VkDevice,
+            const VkDescriptorSetLayoutCreateInfo *,
+            const VkAllocationCallbacks *,
+            VkDescriptorSetLayout *layout) {
+  *layout = VK_NULL_HANDLE;
+  return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+int descriptor_allocation_calls = 0;
+VKAPI_ATTR VkResult VKAPI_CALL
+fail_descriptor_allocation(VkDevice,
+                           const VkDescriptorSetAllocateInfo *,
+                           VkDescriptorSet *set) {
+  ++descriptor_allocation_calls;
+  *set = VK_NULL_HANDLE;
+  return VK_ERROR_DEVICE_LOST;
+}
+
 class ScopedValidation {
  public:
   ScopedValidation() {
@@ -125,6 +144,8 @@ TEST(VulkanPipelineDiagnostics,
   } catch (const BackendRuntimeError &error) {
     EXPECT_EQ(error.operation(), "vkCreateComputePipelines");
     EXPECT_EQ(error.backend_code(), VK_ERROR_INITIALIZATION_FAILED);
+    EXPECT_NE(std::string(error.what()).find("checked_failure"),
+              std::string::npos);
   }
   EXPECT_EQ(pipeline_calls, 2);
   EXPECT_EQ(reporter->reports, 2);
@@ -137,6 +158,54 @@ TEST(VulkanPipelineDiagnostics,
   EXPECT_EQ(pipeline, nullptr);
   EXPECT_EQ(pipeline_calls, 2);
   EXPECT_EQ(reporter->reports, 2);
+}
+TEST(VulkanPipelineDiagnostics,
+     DescriptorFailurePreservesLocationAndAllowsRetry) {
+  if (!VulkanLoader::instance().init() ||
+      !VulkanLoader::instance().check_vulkan_device())
+    GTEST_SKIP() << "Vulkan device unavailable";
+  VulkanDeviceCreator creator(VulkanDeviceCreator::Params{});
+  auto *device = creator.device();
+  auto &table = const_cast<VolkDeviceTable &>(device->vk_device().functions());
+  struct Restore {
+    VolkDeviceTable &table;
+    PFN_vkCreateDescriptorSetLayout layout;
+    PFN_vkAllocateDescriptorSets allocate;
+    ~Restore() {
+      table.vkCreateDescriptorSetLayout = layout;
+      table.vkAllocateDescriptorSets = allocate;
+    }
+  } restore{table, table.vkCreateDescriptorSetLayout,
+            table.vkAllocateDescriptorSets};
+  VulkanResourceSet bindings(device);
+  bindings.rw_buffer(9, kDeviceNullPtr, 0);
+  table.vkCreateDescriptorSetLayout = fail_layout;
+  try {
+    device->get_desc_set_layout(bindings);
+    FAIL() << "Expected descriptor set layout failure";
+  } catch (const BackendRuntimeError &error) {
+    EXPECT_EQ(error.operation(), "vkCreateDescriptorSetLayout");
+    EXPECT_EQ(error.backend_code(), VK_ERROR_OUT_OF_HOST_MEMORY);
+    EXPECT_NE(std::string(error.what()).find("binding=9"), std::string::npos);
+  }
+  table.vkCreateDescriptorSetLayout = restore.layout;
+  auto layout = device->get_desc_set_layout(bindings);
+  ASSERT_TRUE(layout && layout->layout);
+  EXPECT_EQ(layout, device->get_desc_set_layout(bindings));
+
+  descriptor_allocation_calls = 0;
+  table.vkAllocateDescriptorSets = fail_descriptor_allocation;
+  try {
+    device->alloc_desc_set(layout, bindings);
+    FAIL() << "Expected descriptor allocation failure";
+  } catch (const BackendRuntimeError &error) {
+    EXPECT_EQ(error.operation(), "vkAllocateDescriptorSets");
+    EXPECT_EQ(error.backend_code(), VK_ERROR_DEVICE_LOST);
+  }
+  EXPECT_EQ(descriptor_allocation_calls, 1);
+  table.vkAllocateDescriptorSets = restore.allocate;
+  EXPECT_EQ(device->alloc_desc_set(layout, bindings).result,
+            RhiResult::success);
 }
 }  // namespace
 }  // namespace taichi::lang::vulkan

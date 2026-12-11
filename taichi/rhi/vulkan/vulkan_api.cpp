@@ -7,6 +7,16 @@
 #include "taichi/rhi/backend_error.h"
 
 namespace vkapi {
+namespace {
+[[noreturn]] void creation_failed(VkResult result,
+                                  const char *operation,
+                                  const std::string &context) {
+  throw taichi::lang::BackendRuntimeError(
+      taichi::Arch::vulkan, result, operation,
+      fmt::format("{} returned VkResult {} ({})", operation, int(result),
+                  context));
+}
+}  // namespace
 
 DeviceHandle::DeviceHandle(VkInstance instance, VkDevice device)
     : device_(device) {
@@ -128,7 +138,8 @@ IVkSemaphore create_semaphore(const DeviceHandle &device,
 
   VkResult res = device.functions().vkCreateSemaphore(device, &info, nullptr,
                                                       &obj->semaphore);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create semaphore");
+  if (res != VK_SUCCESS)
+    creation_failed(res, "vkCreateSemaphore", fmt::format("flags={}", flags));
   return obj;
 }
 
@@ -145,7 +156,8 @@ IVkFence create_fence(const DeviceHandle &device,
 
   VkResult res =
       device.functions().vkCreateFence(device, &info, nullptr, &obj->fence);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create fence");
+  if (res != VK_SUCCESS)
+    creation_failed(res, "vkCreateFence", fmt::format("flags={}", flags));
   return obj;
 }
 
@@ -157,8 +169,17 @@ IVkDescriptorSetLayout create_descriptor_set_layout(
   obj->device = device;
   VkResult res = device.functions().vkCreateDescriptorSetLayout(
       device, create_info, nullptr, &obj->layout);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res,
-                                  "failed to create descriptor set layout");
+  if (res != VK_SUCCESS) {
+    std::string bindings =
+        fmt::format("flags={}, bindings=[", create_info->flags);
+    for (uint32_t i = 0; i < create_info->bindingCount; ++i) {
+      const auto &b = create_info->pBindings[i];
+      bindings += fmt::format("{}binding={}, type={}, count={}, stages={}",
+                              i ? ", " : "", b.binding, int(b.descriptorType),
+                              b.descriptorCount, b.stageFlags);
+    }
+    creation_failed(res, "vkCreateDescriptorSetLayout", bindings + "]");
+  }
   return obj;
 }
 
@@ -169,10 +190,11 @@ IVkDescriptorPool create_descriptor_pool(
   obj->device = device;
   VkResult res = device.functions().vkCreateDescriptorPool(device, create_info,
                                                            nullptr, &obj->pool);
-  if (res != VK_SUCCESS) {
-    // All failure condition listed in spec are OOM
-    return nullptr;
-  }
+  if (res != VK_SUCCESS)
+    creation_failed(
+        res, "vkCreateDescriptorPool",
+        fmt::format("maxSets={}, poolSizes={}, flags={}", create_info->maxSets,
+                    create_info->poolSizeCount, create_info->flags));
   return obj;
 }
 
@@ -191,10 +213,10 @@ IVkDescriptorSet allocate_descriptor_sets(IVkDescriptorPool pool,
   info.descriptorSetCount = 1;
   info.pSetLayouts = &layout->layout;
 
-  if (pool->device.functions().vkAllocateDescriptorSets(
-          pool->device, &info, &obj->set) == VK_ERROR_OUT_OF_POOL_MEMORY) {
-    return nullptr;
-  }
+  VkResult res = pool->device.functions().vkAllocateDescriptorSets(
+      pool->device, &info, &obj->set);
+  if (res != VK_SUCCESS)
+    creation_failed(res, "vkAllocateDescriptorSets", "descriptorSetCount=1");
 
   return obj;
 }
@@ -214,7 +236,10 @@ IVkCommandPool create_command_pool(const DeviceHandle &device,
 
   VkResult res = device.functions().vkCreateCommandPool(device, &info, nullptr,
                                                         &obj->pool);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create command pool");
+  if (res != VK_SUCCESS)
+    creation_failed(
+        res, "vkCreateCommandPool",
+        fmt::format("queue family={}, flags={}", queue_family_index, flags));
 
   return obj;
 }
@@ -241,9 +266,10 @@ IVkCommandBuffer allocate_command_buffer(IVkCommandPool pool,
 
     VkResult res = pool->device.functions().vkAllocateCommandBuffers(
         pool->device, &info, &cmdbuf);
-    if (res != VK_SUCCESS) {
-      return nullptr;
-    }
+    if (res != VK_SUCCESS)
+      creation_failed(res, "vkAllocateCommandBuffers",
+                      fmt::format("queue family={}, level={}",
+                                  pool->queue_family_index, int(level)));
   }
 
   IVkCommandBuffer obj = std::make_shared<DeviceObjVkCommandBuffer>();
@@ -261,7 +287,11 @@ IVkRenderPass create_render_pass(const DeviceHandle &device,
   obj->device = device;
   VkResult res = device.functions().vkCreateRenderPass(
       device, create_info, nullptr, &obj->renderpass);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create render pass");
+  if (res != VK_SUCCESS)
+    creation_failed(
+        res, "vkCreateRenderPass",
+        fmt::format("attachments={}, subpasses={}",
+                    create_info->attachmentCount, create_info->subpassCount));
   return obj;
 }
 
@@ -315,14 +345,10 @@ IVkPipelineCache create_pipeline_cache(const DeviceHandle &device,
 
   VkResult res = device.functions().vkCreatePipelineCache(device, &info,
                                                           nullptr, &obj->cache);
-  if (res != VK_SUCCESS) {
-    char message[128];
-    std::snprintf(message, sizeof(message),
-                  "failed to create pipeline cache: VkResult %d",
-                  static_cast<int>(res));
-    RHI_LOG_ERROR(message);
-    return nullptr;
-  }
+  if (res != VK_SUCCESS)
+    creation_failed(
+        res, "vkCreatePipelineCache",
+        fmt::format("initial bytes={}, flags={}", initial_size, flags));
 
   return obj;
 }
@@ -483,10 +509,12 @@ IVkPipeline create_raytracing_pipeline(
   VkResult res = device.functions().vkCreateRayTracingPipelinesKHR(
       device, deferredOperation, cache ? cache->cache : VK_NULL_HANDLE, 1,
       create_info, nullptr, &obj->pipeline);
-  RHI_THROW_UNLESS(
-      res == VK_SUCCESS,
-      std::runtime_error("Failed to create ray-tracing pipeline: VkResult " +
-                         std::to_string(static_cast<int>(res))));
+  if (res != VK_SUCCESS)
+    creation_failed(
+        res, "vkCreateRayTracingPipelinesKHR",
+        fmt::format("stages={}, groups={}, recursionDepth={}",
+                    create_info->stageCount, create_info->groupCount,
+                    create_info->maxPipelineRayRecursionDepth));
 
   return obj;
 }
@@ -496,10 +524,12 @@ IVkSampler create_sampler(const DeviceHandle &device,
   IVkSampler sampler = std::make_shared<DeviceObjVkSampler>();
   sampler->device = device;
 
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(
-      device.functions().vkCreateSampler(device, &info, nullptr,
-                                         &sampler->sampler),
-      "failed to create texture sampler!");
+  VkResult res = device.functions().vkCreateSampler(device, &info, nullptr,
+                                                    &sampler->sampler);
+  if (res != VK_SUCCESS)
+    creation_failed(res, "vkCreateSampler",
+                    fmt::format("minFilter={}, magFilter={}",
+                                int(info.minFilter), int(info.magFilter)));
 
   return sampler;
 }
@@ -522,7 +552,12 @@ IVkImage create_image(const DeviceHandle &device,
 
   VkResult res = vmaCreateImage(allocator, image_info, alloc_info,
                                 &image->image, &image->allocation, nullptr);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create image");
+  if (res != VK_SUCCESS)
+    creation_failed(
+        res, "vmaCreateImage",
+        fmt::format("extent={}x{}x{}, format={}, mips={}, usage={}",
+                    image->width, image->height, image->depth,
+                    int(image->format), image->mip_levels, image->usage));
 
   return image;
 }
@@ -563,7 +598,15 @@ IVkImageView create_image_view(const DeviceHandle &device,
 
   VkResult res = device.functions().vkCreateImageView(device, create_info,
                                                       nullptr, &view->view);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create image view");
+  if (res != VK_SUCCESS)
+    creation_failed(
+        res, "vkCreateImageView",
+        fmt::format("format={}, baseMip={}, levels={}, baseLayer={}, layers={}",
+                    int(create_info->format),
+                    view->subresource_range.baseMipLevel,
+                    view->subresource_range.levelCount,
+                    view->subresource_range.baseArrayLayer,
+                    view->subresource_range.layerCount));
 
   return view;
 }
@@ -598,7 +641,10 @@ IVkFramebuffer create_framebuffer(VkFramebufferCreateFlags flags,
 
   VkResult res = renderpass->device.functions().vkCreateFramebuffer(
       renderpass->device, &info, nullptr, &obj->framebuffer);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create framebuffer");
+  if (res != VK_SUCCESS)
+    creation_failed(res, "vkCreateFramebuffer",
+                    fmt::format("extent={}x{}, layers={}, attachments={}",
+                                width, height, layers, views.size()));
 
   return obj;
 }
@@ -614,11 +660,10 @@ IVkBuffer create_buffer(const DeviceHandle &device,
 
   VkResult res = vmaCreateBuffer(allocator, buffer_info, alloc_info,
                                  &buffer->buffer, &buffer->allocation, nullptr);
-  if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
-      res == VK_ERROR_OUT_OF_HOST_MEMORY) {
-    return nullptr;
-  }
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create buffer");
+  if (res != VK_SUCCESS)
+    creation_failed(res, "vmaCreateBuffer",
+                    fmt::format("bytes={}, usage={}", buffer_info->size,
+                                buffer_info->usage));
 
   return buffer;
 }
@@ -657,7 +702,10 @@ IVkBufferView create_buffer_view(IVkBuffer buffer,
 
   VkResult res = buffer->device.functions().vkCreateBufferView(
       buffer->device, &info, nullptr, &view->view);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create buffer view");
+  if (res != VK_SUCCESS)
+    creation_failed(res, "vkCreateBufferView",
+                    fmt::format("format={}, offset={}, range={}", int(format),
+                                offset, range));
 
   return view;
 }
@@ -694,8 +742,10 @@ IVkAccelerationStructureKHR create_acceleration_structure(
   }
   VkResult res = create_acceleration_structure_khr(buffer->device, &info,
                                                    nullptr, &obj->accel);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res,
-                                  "failed to create acceleration structure");
+  if (res != VK_SUCCESS)
+    creation_failed(
+        res, "vkCreateAccelerationStructureKHR",
+        fmt::format("type={}, offset={}, bytes={}", int(type), offset, size));
 
   return obj;
 }
@@ -710,7 +760,10 @@ IVkQueryPool create_query_pool(const DeviceHandle &device) {
   VkQueryPool query_pool;
   VkResult res =
       device.functions().vkCreateQueryPool(device, &info, nullptr, &query_pool);
-  BAIL_ON_VK_BAD_RESULT_NO_RETURN(res, "failed to create query pool");
+  if (res != VK_SUCCESS)
+    creation_failed(res, "vkCreateQueryPool",
+                    fmt::format("queryType={}, count={}", int(info.queryType),
+                                info.queryCount));
 
   IVkQueryPool obj = std::make_shared<DeviceObjVkQueryPool>();
   obj->device = device;

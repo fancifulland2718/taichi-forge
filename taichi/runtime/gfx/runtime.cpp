@@ -14,6 +14,7 @@
 #include "taichi/system/profiler_annotation.h"
 #include "taichi/runtime/control_encoding_cost.h"
 #include "taichi/runtime/native_acceleration_structure.h"
+#include "taichi/rhi/backend_error.h"
 #include "taichi/rhi/reusable_stream_dependency.h"
 #include "taichi/runtime/native_array_contract.h"
 #include "taichi/runtime/native_kernel_result.h"
@@ -708,6 +709,23 @@ std::unique_ptr<Pipeline> create_structured_pipeline(
   return create_compute_pipeline_checked(*device, source, name);
 }
 
+// Add the public kernel name only on failure. The backend pipeline name can
+// be a content hash shared by several exported entries.
+UPipeline create_task_pipeline(Device &device,
+                               const PipelineSourceDesc &source,
+                               const TaichiKernelAttributes &kernel,
+                               size_t task_index,
+                               PipelineCache *cache) {
+  try {
+    return create_compute_pipeline_checked(
+        device, source, kernel.tasks_attribs[task_index].name, cache);
+  } catch (const BackendRuntimeError &error) {
+    throw BackendRuntimeError(error.backend(), error.backend_code(), error.operation(),
+                              fmt::format("kernel '{}', task {}: {}", kernel.name,
+                                          task_index, error.what()));
+  }
+}
+
 void bind_descriptor_array(ShaderResourceSet *bindings,
                            int slot,
                            const storage::ResolvedDenseBinding &binding,
@@ -1234,9 +1252,8 @@ CompiledTaichiKernel::CompiledTaichiKernel(const Params &ti_params)
     PipelineSourceDesc source_desc{PipelineSourceType::spirv_binary,
                                    (void *)spirv_bins[i].data(),
                                    spirv_bins[i].size() * sizeof(uint32_t)};
-    pipelines_.emplace_back(create_compute_pipeline_checked(
-        *ti_params.device, source_desc, task_attribs[i].name,
-        ti_params.backend_cache));
+    pipelines_.emplace_back(create_task_pipeline(
+        *ti_params.device, source_desc, ti_kernel_attribs_, i, ti_params.backend_cache));
   }
 }
 
@@ -1315,8 +1332,8 @@ Pipeline *CompiledTaichiKernel::bound_pipeline(int i,
   auto code = vulkan::specialize_spirv_shader(model.spirv, constants);
   PipelineSourceDesc source{PipelineSourceType::spirv_binary, code.data(),
                             code.size() * sizeof(uint32_t)};
-  auto pipeline = create_compute_pipeline_checked(*device_, source, task.name,
-                                                  backend_cache_);
+  auto pipeline = create_task_pipeline(*device_, source, ti_kernel_attribs_, i,
+                                       backend_cache_);
   return model.variants.emplace(std::move(shape), std::move(pipeline))
       .first->second.get();
 #else

@@ -39,6 +39,18 @@ namespace vulkan {
 using namespace rhi_impl;
 
 namespace {
+// Boundaries returning RhiResult cannot throw. Keep the original operation
+// and VkResult available to the fault reporter and to the caller's log.
+RhiResult report_creation_failure(Device &device,
+                                  const BackendRuntimeError &error) {
+  device.report_backend_error(error);
+  RHI_LOG_ERROR(error.what());
+  return error.backend_code() == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                 error.backend_code() == VK_ERROR_OUT_OF_HOST_MEMORY
+             ? RhiResult::out_of_memory
+             : RhiResult::error;
+}
+
 VkDescriptorBindingFlags descriptor_binding_flags(
     const VulkanResourceSet::Binding &binding,
     const VulkanCapabilities &caps) {
@@ -383,9 +395,11 @@ VkShaderModule VulkanPipeline::create_shader_module(
       device, &create_info, kNoVkAllocCallbacks, &shader_module);
   RHI_THROW_UNLESS(
       res == VK_SUCCESS,
-      BackendRuntimeError(Arch::vulkan, res, "vkCreateShaderModule",
-                          "vkCreateShaderModule returned VkResult " +
-                              std::to_string(res)));
+      BackendRuntimeError(
+          Arch::vulkan, res, "vkCreateShaderModule",
+          fmt::format("vkCreateShaderModule returned VkResult {} (entry='{}', "
+                      "stage={}, bytes={})",
+                      int(res), code.entry_point, int(code.stage), code.size)));
   return shader_module;
 }
 
@@ -813,7 +827,14 @@ void VulkanPipeline::create_descriptor_set_layout(const Params &params) {
 
     set_layouts_.resize(set_templates_.size(), nullptr);
     for (auto &[index, layout_template] : set_templates_) {
-      set_layouts_[index] = ti_device_.get_desc_set_layout(layout_template);
+      try {
+        set_layouts_[index] = ti_device_.get_desc_set_layout(layout_template);
+      } catch (const BackendRuntimeError &error) {
+        throw BackendRuntimeError(
+            error.backend(), error.backend_code(), error.operation(),
+            fmt::format("pipeline '{}', descriptor set {}: {}", name_, index,
+                        error.what()));
+      }
     }
   }
 }
@@ -1572,7 +1593,7 @@ void VulkanCommandList::bind_pipeline(Pipeline *p) {
 }
 
 RhiResult VulkanCommandList::bind_shader_resources(ShaderResourceSet *res,
-                                                   int set_index) noexcept {
+                                                   int set_index) noexcept try {
   VulkanResourceSet *set = static_cast<VulkanResourceSet *>(res);
   if (set->get_bindings().size() <= 0) {
     return RhiResult::success;
@@ -1631,6 +1652,10 @@ RhiResult VulkanCommandList::bind_shader_resources(ShaderResourceSet *res,
   buffer_->refs.push_back(vk_set);
 
   return RhiResult::success;
+} catch (const BackendRuntimeError &error) {
+  return report_creation_failure(*ti_device_, error);
+} catch (const std::bad_alloc &) {
+  return RhiResult::out_of_memory;
 }
 
 RhiResult VulkanCommandList::bind_raster_resources(
@@ -3038,6 +3063,8 @@ RhiResult VulkanDevice::create_pipeline_cache(
       return RhiResult::error;
     }
     *out_cache = cache;
+  } catch (const BackendRuntimeError &error) {
+    return report_creation_failure(*this, error);
   } catch (std::bad_alloc &) {
     return RhiResult::out_of_memory;
   }
@@ -3073,8 +3100,12 @@ UPipeline VulkanDevice::create_compute_pipeline_checked(
   try {
     return std::make_unique<VulkanPipeline>(params);
   } catch (const BackendRuntimeError &error) {
-    report_backend_error(error);
-    throw;
+    BackendRuntimeError located(
+        error.backend(), error.backend_code(), error.operation(),
+        fmt::format("compute pipeline '{}', SPIR-V {} bytes: {}", params.name,
+                    src.size, error.what()));
+    report_backend_error(located);
+    throw located;
   }
 }
 
@@ -3117,12 +3148,6 @@ RhiResult VulkanDevice::allocate_memory(const AllocParams &params,
 RhiResult VulkanDevice::allocate_buffer(const AllocParams &params,
                                         DeviceAllocation *out_devalloc,
                                         bool exclusive_compute) {
-  AllocationInternal &alloc = allocations_.acquire();
-  alloc.generation =
-      allocation_generation_counter_.fetch_add(1, std::memory_order_relaxed);
-  alloc.usage = params.usage;
-  alloc.buffer_size = params.size;
-
   RHI_ASSERT(params.size > 0);
 
   VkBufferCreateInfo buffer_info{};
@@ -3170,14 +3195,12 @@ RhiResult VulkanDevice::allocate_buffer(const AllocParams &params,
       int(params.usage & AllocUsage::AccelerationStructureStorage);
   if (int(params.usage & AllocUsage::ShaderBindingTable)) {
     if (!vk_caps().ray_tracing_pipeline) {
-      allocations_.release(&alloc);
       return RhiResult::not_supported;
     }
     buffer_info.usage |= VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
   }
   if (needs_device_address) {
     if (!vk_caps().buffer_device_address) {
-      allocations_.release(&alloc);
       return RhiResult::not_supported;
     }
     buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -3255,13 +3278,21 @@ RhiResult VulkanDevice::allocate_buffer(const AllocParams &params,
     buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR;
   }
 
-  alloc.buffer = vkapi::create_buffer(
-      device_, export_sharing ? allocator_export_ : allocator_, &buffer_info,
-      &alloc_info);
-  if (alloc.buffer == nullptr) {
-    return RhiResult::out_of_memory;
+  vkapi::IVkBuffer buffer;
+  try {
+    buffer = vkapi::create_buffer(
+        device_, export_sharing ? allocator_export_ : allocator_, &buffer_info,
+        &alloc_info);
+  } catch (const BackendRuntimeError &error) {
+    return report_creation_failure(*this, error);
   }
+  AllocationInternal &alloc = allocations_.acquire();
+  alloc.generation =
+      allocation_generation_counter_.fetch_add(1, std::memory_order_relaxed);
+  alloc.usage = params.usage;
+  alloc.buffer_size = params.size;
 
+  alloc.buffer = std::move(buffer);
   vmaGetAllocationInfo(alloc.buffer->allocator, alloc.buffer->allocation,
                        &alloc.alloc_info);
   alloc.host_read = params.host_read;
@@ -3473,7 +3504,7 @@ void VulkanDevice::unmap(DeviceAllocation alloc) {
 RhiResult VulkanDevice::upload_data(DevicePtr *device_ptr,
                                     const void **data,
                                     size_t *size,
-                                    int num_alloc) noexcept {
+                                    int num_alloc) noexcept try {
   if (!device_ptr || !data || !size || num_alloc < 0) {
     return RhiResult::invalid_usage;
   }
@@ -3514,6 +3545,10 @@ RhiResult VulkanDevice::upload_data(DevicePtr *device_ptr,
   }
   stream->submit_synced(cmdlist.get());
   return RhiResult::success;
+} catch (const BackendRuntimeError &error) {
+  return report_creation_failure(*this, error);
+} catch (const std::bad_alloc &) {
+  return RhiResult::out_of_memory;
 }
 
 RhiResult VulkanDevice::readback_data(
@@ -3521,7 +3556,7 @@ RhiResult VulkanDevice::readback_data(
     void **data,
     size_t *size,
     int num_alloc,
-    const std::vector<StreamSemaphore> &wait_sema) noexcept {
+    const std::vector<StreamSemaphore> &wait_sema) noexcept try {
   if (!device_ptr || !data || !size || num_alloc < 0) {
     return RhiResult::invalid_usage;
   }
@@ -3563,6 +3598,10 @@ RhiResult VulkanDevice::readback_data(
     unmap(*stagings[i]);
   }
   return RhiResult::success;
+} catch (const BackendRuntimeError &error) {
+  return report_creation_failure(*this, error);
+} catch (const std::bad_alloc &) {
+  return RhiResult::out_of_memory;
 }
 
 void VulkanDevice::memcpy_internal(DevicePtr dst,
@@ -4023,7 +4062,9 @@ bool VulkanStreamSemaphoreObject::wait() const {
   return true;
 }
 
-RhiResult VulkanStream::new_command_list(CommandList **out_cmdlist) noexcept {
+RhiResult VulkanStream::new_command_list(CommandList **out_cmdlist) noexcept
+    try {
+  *out_cmdlist = nullptr;
   vkapi::IVkCommandBuffer buffer =
       vkapi::allocate_command_buffer(command_pool_);
 
@@ -4033,6 +4074,10 @@ RhiResult VulkanStream::new_command_list(CommandList **out_cmdlist) noexcept {
 
   *out_cmdlist = new VulkanCommandList(&device_, this, buffer);
   return RhiResult::success;
+} catch (const BackendRuntimeError &error) {
+  return report_creation_failure(device_, error);
+} catch (const std::bad_alloc &) {
+  return RhiResult::out_of_memory;
 }
 
 std::unique_ptr<CommandList> VulkanStream::new_secondary_command_list() {
@@ -4829,7 +4874,7 @@ DeviceAllocation VulkanDevice::create_image(const ImageParams &params) {
   TI_ERROR_IF(num_mip_levels == 0 || num_mip_levels > max_mip_levels,
               "Vulkan image mip count is outside the complete chain");
 
-  ImageAllocInternal &alloc = image_allocations_.acquire();
+  ImageAllocInternal pending;
 
   bool is_depth = params.format == BufferFormat::depth16 ||
                   params.format == BufferFormat::depth24stencil8 ||
@@ -4913,11 +4958,11 @@ DeviceAllocation VulkanDevice::create_image(const ImageParams &params) {
   }
   alloc_info.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
-  alloc.image = vkapi::create_image(
+  pending.image = vkapi::create_image(
       device_, export_sharing ? allocator_export_ : allocator_, &image_info,
       &alloc_info);
-  vmaGetAllocationInfo(alloc.image->allocator, alloc.image->allocation,
-                       &alloc.alloc_info);
+  vmaGetAllocationInfo(pending.image->allocator, pending.image->allocation,
+                       &pending.alloc_info);
 
   VkImageViewCreateInfo view_info{};
   view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -4941,19 +4986,26 @@ DeviceAllocation VulkanDevice::create_image(const ImageParams &params) {
   view_info.subresourceRange.baseArrayLayer = 0;
   view_info.subresourceRange.layerCount = 1;
 
-  alloc.view = vkapi::create_image_view(device_, alloc.image, &view_info);
+  pending.view = vkapi::create_image_view(device_, pending.image, &view_info);
 
   for (int i = 0; i < num_mip_levels; i++) {
     view_info.subresourceRange.baseMipLevel = i;
     view_info.subresourceRange.levelCount = 1;
-    alloc.view_lods.push_back(
-        vkapi::create_image_view(device_, alloc.image, &view_info));
+    pending.view_lods.push_back(
+        vkapi::create_image_view(device_, pending.image, &view_info));
   }
 
+  auto &alloc = image_allocations_.acquire();
+  alloc = std::move(pending);
   DeviceAllocation handle{this, reinterpret_cast<uint64_t>(&alloc)};
 
   if (params.initial_layout != ImageLayout::undefined) {
-    image_transition(handle, ImageLayout::undefined, params.initial_layout);
+    try {
+      image_transition(handle, ImageLayout::undefined, params.initial_layout);
+    } catch (...) {
+      image_allocations_.release(&alloc);
+      throw;
+    }
   }
 
   return handle;
@@ -5217,29 +5269,20 @@ RhiReturn<vkapi::IVkDescriptorSet> VulkanDevice::alloc_desc_set(
     vkapi::IVkDescriptorSetLayout layout,
     const VulkanResourceSet &required_resources) {
   std::lock_guard<std::mutex> lock(descriptor_pool_mutex_);
-  const auto allocate = [&]() {
-    auto set = vkapi::allocate_descriptor_sets(desc_pool_, layout);
-    if (set == nullptr || set->set == VK_NULL_HANDLE) {
-      return vkapi::IVkDescriptorSet{};
-    }
-    return set;
-  };
-  // This returns nullptr if the pool is full or cannot satisfy this layout.
-  vkapi::IVkDescriptorSet set = allocate();
-
-  if (set == nullptr) {
-    RhiResult status = new_descriptor_pool_locked(&required_resources);
-    // Allocating new descriptor pool failed
-    if (status != RhiResult::success) {
-      return {status, nullptr};
-    }
-    set = allocate();
-    if (set == nullptr) {
-      return {RhiResult::out_of_memory, nullptr};
-    }
+  try {
+    return {RhiResult::success,
+            vkapi::allocate_descriptor_sets(desc_pool_, layout)};
+  } catch (const BackendRuntimeError &error) {
+    if (error.backend_code() != VK_ERROR_OUT_OF_POOL_MEMORY &&
+        error.backend_code() != VK_ERROR_FRAGMENTED_POOL)
+      throw;
   }
-
-  return {RhiResult::success, set};
+  const auto status = new_descriptor_pool_locked(&required_resources);
+  if (status != RhiResult::success)
+    return {status, nullptr};
+  // A failure on a fresh pool is actionable; propagate its original VkResult.
+  return {RhiResult::success,
+          vkapi::allocate_descriptor_sets(desc_pool_, layout)};
 }
 
 void VulkanDevice::update_descriptor_sets_locked(
