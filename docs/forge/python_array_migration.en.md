@@ -63,8 +63,12 @@ Fortran reshapes, contiguous column slices, and flat/vector/matrix arguments ove
 the same storage observe each other's updates during the call. Dynamic components,
 whole-element assignments, ArgPacks and real_func have CPU execution coverage.
 The `full` compilation tier also preserves reloads after potentially aliased writes.
-Existing calls need no changes. GPU binding and addressing retain their previous
-behavior; arbitrary strides, negative strides and broadcast views are not added.
+On CUDA and Vulkan, passing the same device ndarray twice preserves writes
+through either argument. For NumPy inputs, the runtime stages matching C-order
+byte spans or identical Fortran-order layouts once per call. A writable view
+that partially overlaps another argument or needs a different packed layout is
+rejected before launch. Use matching views for shared updates or pass disjoint
+arrays for independent updates.
 
 Staging remains when both `real_matrix_scalarize` and `force_scalarize_matrix` are
 explicitly disabled, or a call contains a read-only Fortran argument with incomplete
@@ -91,8 +95,9 @@ views with different shapes. Dense-field elements can be passed directly by refe
 CPU reverse-mode `.grad()` analyzes the differentiated memory accesses, including
 local AD stacks, so valid read-only NumPy inputs no longer fail during copyback.
 These paths add no input copies and do not change the default compilation tier.
-The CPU cache revision changes, so old kernel entries rebuild on first use;
-the GPU cache revision is unchanged.
+Older JIT kernel entries rebuild on first use. Re-export backend-specific AOT
+kernels that relied on aliasing between array parameters. Their precompiled
+code may already contain the stale read.
 Recursive calls and unknown effects still have gaps,
 tracked under H-06.
 

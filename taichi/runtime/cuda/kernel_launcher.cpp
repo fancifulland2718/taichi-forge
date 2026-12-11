@@ -1684,18 +1684,15 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
           ctx.get_context().arg_buffer, ctx.arg_buffer_size, &ctx.mutable_argument_ranges));
   }
 
-  // |transfers| is only used for external arrays whose data is originally on
-  // host. They are first transferred onto device and that device pointer is
-  // stored in |device_ptrs| below. |transfers| saves its original pointer so
-  // that we can copy the data back once kernel finishes. as well as the
-  // temporary device allocations, which can be freed after kernel finishes. Key
-  // is [arg_id, ptr_pos], where ptr_pos is TypeFactory::DATA_PTR_POS_IN_NDARRAY
-  // for data_ptr and TypeFactory::GRAD_PTR_POS_IN_NDARRAY for grad_ptr. Value
-  // is [host_ptr, temporary_device_alloc]. Invariant: temp_devallocs.size() !=
-  // 0 <==> transfer happened.
-  std::unordered_map<std::vector<int>, std::pair<void *, DeviceAllocation>,
-                     hashing::Hasher<std::vector<int>>>
-      transfers;
+  // A host span has one device allocation for the duration of this launch,
+  // even if passed through multiple primal or gradient descriptors.
+  struct HostTransfer {
+    void *host;
+    size_t bytes;
+    DeviceAllocation allocation;
+    void *device;
+  };
+  std::vector<HostTransfer> transfers;
 
   // |device_ptrs| stores pointers on device for all arrays args, including
   // external arrays and ndarrays, no matter whether the data is originally on
@@ -1726,6 +1723,20 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
       }
     }
     return device_result_buffer;
+  };
+  auto stage_host_span = [&](void *host, size_t bytes) -> void * {
+    if (!host)
+      return nullptr;
+    for (const auto &transfer : transfers) {
+      if (transfer.host == host && transfer.bytes == bytes)
+        return transfer.device;
+    }
+    auto allocation = executor->allocate_memory_on_device(
+        bytes, (uint64 *)ensure_device_result_buffer());
+    auto *device = executor->get_device_alloc_info_ptr(allocation);
+    transfers.push_back({host, bytes, allocation, device});
+    CUDADriver::get_instance().memcpy_host_to_device(device, host, bytes);
+    return device;
   };
   ctx.get_context().runtime = executor->get_llvm_runtime();
   for (int i = 0; i < (int)parameters.size(); i++) {
@@ -1771,28 +1782,8 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
           device_ptrs[data_ptr_idx] = data_ptr;
           device_ptrs[grad_ptr_idx] = grad_ptr;
         } else {
-          DeviceAllocation devalloc =
-              executor->allocate_memory_on_device(
-                  arr_sz, (uint64 *)ensure_device_result_buffer());
-          device_ptrs[data_ptr_idx] =
-              executor->get_device_alloc_info_ptr(devalloc);
-          transfers[data_ptr_idx] = {data_ptr, devalloc};
-
-          CUDADriver::get_instance().memcpy_host_to_device(
-              (void *)device_ptrs[data_ptr_idx], data_ptr, arr_sz);
-          if (grad_ptr != nullptr) {
-            DeviceAllocation grad_devalloc =
-                executor->allocate_memory_on_device(
-                    arr_sz, (uint64 *)ensure_device_result_buffer());
-            device_ptrs[grad_ptr_idx] =
-                executor->get_device_alloc_info_ptr(grad_devalloc);
-            transfers[grad_ptr_idx] = {grad_ptr, grad_devalloc};
-
-            CUDADriver::get_instance().memcpy_host_to_device(
-                (void *)device_ptrs[grad_ptr_idx], grad_ptr, arr_sz);
-          } else {
-            device_ptrs[grad_ptr_idx] = nullptr;
-          }
+          device_ptrs[data_ptr_idx] = stage_host_span(data_ptr, arr_sz);
+          device_ptrs[grad_ptr_idx] = stage_host_span(grad_ptr, arr_sz);
         }
 
         ctx.set_ndarray_ptrs(key, (uint64)device_ptrs[data_ptr_idx],
@@ -1982,14 +1973,10 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
   // copy data back to host
   if (transfers.size() > 0) {
     CUDADriver::get_instance().stream_synchronize(nullptr);
-    for (auto itr = transfers.begin(); itr != transfers.end(); itr++) {
-      auto &idx = itr->first;
-      auto arg_id = idx;
-      arg_id.pop_back();
+    for (const auto &transfer : transfers) {
       CUDADriver::get_instance().memcpy_device_to_host(
-          itr->second.first, (void *)device_ptrs[idx],
-          ctx.array_runtime_sizes[arg_id]);
-      executor->deallocate_memory_on_device(itr->second.second);
+          transfer.host, transfer.device, transfer.bytes);
+      executor->deallocate_memory_on_device(transfer.allocation);
     }
   }
 }

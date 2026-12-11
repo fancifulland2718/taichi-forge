@@ -2804,3 +2804,30 @@ def test_real_func_write_ndarray_cfg():
     a = ti.Vector.ndarray(3, float, shape=(2,))
     foo(a)
     assert (a[0] == vec3(3)).all()
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], compile_tier="full", offline_cache=False)
+def test_ndarray_alias_reads_and_numpy_transfers():
+    @ti.kernel
+    def update(a: ti.types.ndarray(ti.i32, ndim=2), b: ti.types.ndarray(ti.i32, ndim=2)) -> ti.i32:
+        a[1, 1] += 5
+        b[1, 1] += 2
+        return a[1, 1]
+
+    values = ti.ndarray(ti.i32, (3, 3))
+    values.fill(0)
+    assert update(values, values) == 7
+    assert values.to_numpy()[1, 1] == 7
+    for order in ("C", "F"):
+        host = np.zeros((3, 3), dtype=np.int32, order=order)
+        assert update(host, host.view()) == 7
+        assert host[1, 1] == 7
+        other = host.copy(order=order)
+        assert update(host, other) == 12
+        assert other[1, 1] == 9
+
+    if ti.cfg.arch != ti.cpu:
+        base = np.zeros((4, 3), np.int32)
+        for first, second in ((base[:-1], base[1:]), (base, base.T)):
+            with pytest.raises(TaichiRuntimeError, match="incompatible GPU staging"):
+                update(first, second)
+        assert not np.any(base)

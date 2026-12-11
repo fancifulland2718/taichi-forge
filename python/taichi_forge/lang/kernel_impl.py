@@ -2086,22 +2086,34 @@ class Kernel:
             )
             for indices, v, array_shape, read_only_binding in numpy_bindings:
                 bind_numpy_array(indices, v, array_shape, read_only_binding, direct_fortran)
-            if numpy_copies and len(numpy_bindings) > 1:
-                # Direct views share their original storage. Identical staged
-                # views share a temporary. Other overlapping writes cannot be
-                # represented by this packed CPU staging path.
-                layouts = []
-                for _, view, _, _ in numpy_bindings:
-                    key = None if view.flags.c_contiguous else (view.ctypes.data, view.shape, view.dtype)
-                    for other, other_key in layouts:
-                        if (key != other_key and (view.flags.writeable or other.flags.writeable)
-                                and np.shares_memory(view, other)):
+            if len(numpy_bindings) < 2:
+                return
+            cpu = self.runtime.prog.config().arch in (_ti_core.Arch.x64, _ti_core.Arch.arm64)
+            if cpu and not numpy_copies:
+                return
+            # Check original views before launching. GPU transfers coalesce
+            # equal contiguous spans. F-order packing also depends on shape.
+            layouts = []
+            for indices, view, _, _ in numpy_bindings:
+                if view.flags.c_contiguous:
+                    key = None if cpu else (view.ctypes.data, view.nbytes)
+                else:
+                    key = (view.ctypes.data, view.shape, view.dtype)
+                for other_indices, other, other_key in layouts:
+                    if key == other_key or not (view.flags.writeable or other.flags.writeable):
+                        continue
+                    if np.shares_memory(view, other):
+                        if cpu:
                             raise TaichiRuntimeError(
                                 "Overlapping NumPy arguments require incompatible CPU staging layouts. "
                                 "Use the same layout for aliased arguments or enable matrix scalarization "
                                 "for direct Fortran bindings."
                             )
-                    layouts.append((view, key))
+                        raise TaichiRuntimeError(
+                            f"Overlapping NumPy arguments {other_indices} and {indices} require "
+                            "incompatible GPU staging spans or layouts. Pass identical views or disjoint arrays."
+                        )
+                layouts.append((indices, view, key))
 
         def set_arg_ndarray(indices, v):
             v_primal = v.arr
@@ -2211,10 +2223,7 @@ class Kernel:
                     return
             if isinstance(v, np.ndarray):
                 read_only_binding = not v.flags.writeable and readonly_numpy_argument(indices)
-                if self.runtime.prog.config().arch in (_ti_core.Arch.x64, _ti_core.Arch.arm64):
-                    numpy_bindings.append((indices, v, array_shape, read_only_binding))
-                else:
-                    bind_numpy_array(indices, v, array_shape, read_only_binding)
+                numpy_bindings.append((indices, v, array_shape, read_only_binding))
                 return
             elif has_pytorch():
                 import torch  # pylint: disable=C0415

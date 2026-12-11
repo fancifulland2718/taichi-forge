@@ -723,6 +723,13 @@ void bind_descriptor_array(ShaderResourceSet *bindings,
   }
 }
 
+struct HostArrayTransfer {
+  void *host;
+  size_t bytes;
+  DeviceAllocation allocation;
+  uint32_t access;
+};
+
 class HostDeviceContextBlitter {
  public:
   HostDeviceContextBlitter(const KernelContextAttributes *ctx_attribs,
@@ -743,10 +750,7 @@ class HostDeviceContextBlitter {
   void host_to_device(
       const std::unordered_map<std::vector<int>,
                                DeviceAllocation,
-                               hashing::Hasher<std::vector<int>>> &ext_arrays,
-      const std::unordered_map<std::vector<int>,
-                               size_t,
-                               hashing::Hasher<std::vector<int>>> &ext_arr_size) {
+                               hashing::Hasher<std::vector<int>>> &ext_arrays) {
     if (!ctx_attribs_->has_args()) {
       return;
     }
@@ -754,99 +758,62 @@ class HostDeviceContextBlitter {
     for (const auto &array_arg : *runtime_array_args_) {
       const auto &indices = array_arg.indices;
       const auto alloc_type = host_ctx_.device_allocation_type[indices];
-      if (alloc_type == LaunchContextBuilder::DevAllocType::kNone &&
-          ext_arr_size.at(indices)) {
-          // Only need to blit ext arrs (host array)
-          // Bug B/C fix (forge 2026-05): always blit host→device for ext
-          // arrs regardless of ExternalPtrAccess flag. The previous READ-only
-          // optimization left WRITE-only device buffers uninitialized with
-          // recycled GPU memory; for kernels whose struct-for over a sparse
-          // SNode only writes a subset of cells (e.g. tensor_to_ext_arr from
-          // to_numpy on bitmasked/pointer fields after deactivate), the
-          // unwritten cells leaked stale data back to the user. The host
-          // ndarray (e.g. np.zeros from to_numpy) is the user's contract for
-          // the initial state of the buffer; device buffer must match it.
-          (void)array_arg.access;
-          {
-            DeviceAllocation buffer = ext_arrays.at(indices);
-            void *device_arr_ptr{nullptr};
-            TI_ASSERT(device_->map(buffer, &device_arr_ptr) ==
-                      RhiResult::success);
-            const void *host_ptr =
-                host_ctx_.array_ptrs[array_arg.data_ptr_indices];
-            std::memcpy(device_arr_ptr, host_ptr, ext_arr_size.at(indices));
-            device_->unmap(buffer);
-          }
-          if (array_arg.grad_access != 0) {
-            DeviceAllocation grad_buffer =
-                ext_arrays.at(array_arg.grad_ptr_indices);
-            void *device_grad_ptr{nullptr};
-            TI_ASSERT(device_->map(grad_buffer, &device_grad_ptr) ==
-                      RhiResult::success);
-            const void *host_grad_ptr =
-                host_ctx_.array_ptrs[array_arg.grad_ptr_indices];
-            TI_ASSERT(host_grad_ptr != nullptr);
-            std::memcpy(device_grad_ptr, host_grad_ptr,
-                        ext_arr_size.at(indices));
-            device_->unmap(grad_buffer);
-          }
-        }
-        // Substitute in the device address.
+      // Substitute in the device address.
 
-        if ((alloc_type == LaunchContextBuilder::DevAllocType::kNone ||
-             alloc_type == LaunchContextBuilder::DevAllocType::kNdarray ||
-             alloc_type == LaunchContextBuilder::DevAllocType::kDenseStorage) &&
-            ctx_attribs_->args_type()->get_layout() == "1b") {
-          uint64_t addr =
-              device_->get_memory_physical_pointer(ext_arrays.at(indices));
-          if (alloc_type ==
-              LaunchContextBuilder::DevAllocType::kDenseStorage) {
-            addr += host_ctx_.get_resolved_dense_storage(indices).byte_offset;
-          }
-          uint64_t grad_addr = 0;
-          if (alloc_type == LaunchContextBuilder::DevAllocType::kDenseStorage) {
-            if (const auto *gradient =
-                    host_ctx_.get_resolved_dense_storage_gradient(indices))
-              grad_addr =
-                  device_->get_memory_physical_pointer(gradient->allocation) +
-                  gradient->byte_offset;
-          } else if (alloc_type ==
-                         LaunchContextBuilder::DevAllocType::kNdarray &&
-                     host_ctx_.array_ptrs[array_arg.grad_ptr_indices] !=
-                         nullptr) {
-            auto grad_alloc =
-                *(DeviceAllocation *)(
-                    host_ctx_.array_ptrs[array_arg.grad_ptr_indices]);
-            grad_addr = device_->get_memory_physical_pointer(grad_alloc);
-          } else if (alloc_type == LaunchContextBuilder::DevAllocType::kNone &&
-                     array_arg.grad_access != 0) {
-            grad_addr = device_->get_memory_physical_pointer(
-                ext_arrays.at(array_arg.grad_ptr_indices));
-          }
-          host_ctx_.set_ndarray_ptrs(indices, addr, grad_addr);
-        } else if (ctx_attribs_->descriptor_array_offsets &&
-                   (alloc_type == LaunchContextBuilder::DevAllocType::kNone ||
-                    alloc_type ==
-                        LaunchContextBuilder::DevAllocType::kNdarray ||
-                    alloc_type ==
-                        LaunchContextBuilder::DevAllocType::kDenseStorage)) {
-          const auto limits = device_->get_storage_buffer_binding_limits();
-          auto byte_bias = [&](const std::vector<int> &member) {
-            return descriptor_array_byte_bias(
-                limits, host_ctx_.find_resolved_dense_storage_buffer(member));
-          };
-          host_ctx_.set_struct_arg_impl<uint32_t>(
-              array_arg.data_ptr_indices,
-              byte_bias(array_arg.data_ptr_indices));
-          const auto *array_type = ctx_attribs_->args_type()
-                                       ->get_element_type(indices)
-                                       ->as<lang::StructType>();
-          if (array_type->elements().size() >
-              TypeFactory::GRAD_PTR_POS_IN_NDARRAY)
-            host_ctx_.set_struct_arg_impl<uint32_t>(
-                array_arg.grad_ptr_indices,
-                byte_bias(array_arg.grad_ptr_indices));
+      if ((alloc_type == LaunchContextBuilder::DevAllocType::kNone ||
+           alloc_type == LaunchContextBuilder::DevAllocType::kNdarray ||
+           alloc_type == LaunchContextBuilder::DevAllocType::kDenseStorage) &&
+          ctx_attribs_->args_type()->get_layout() == "1b") {
+        uint64_t addr =
+            device_->get_memory_physical_pointer(ext_arrays.at(indices));
+        if (alloc_type ==
+            LaunchContextBuilder::DevAllocType::kDenseStorage) {
+          addr += host_ctx_.get_resolved_dense_storage(indices).byte_offset;
         }
+        uint64_t grad_addr = 0;
+        if (alloc_type == LaunchContextBuilder::DevAllocType::kDenseStorage) {
+          if (const auto *gradient =
+                  host_ctx_.get_resolved_dense_storage_gradient(indices))
+            grad_addr =
+                device_->get_memory_physical_pointer(gradient->allocation) +
+                gradient->byte_offset;
+        } else if (alloc_type ==
+                       LaunchContextBuilder::DevAllocType::kNdarray &&
+                   host_ctx_.array_ptrs[array_arg.grad_ptr_indices] !=
+                       nullptr) {
+          auto grad_alloc =
+              *(DeviceAllocation *)(
+                  host_ctx_.array_ptrs[array_arg.grad_ptr_indices]);
+          grad_addr = device_->get_memory_physical_pointer(grad_alloc);
+        } else if (alloc_type == LaunchContextBuilder::DevAllocType::kNone &&
+                   array_arg.grad_access != 0) {
+          grad_addr = device_->get_memory_physical_pointer(
+              ext_arrays.at(array_arg.grad_ptr_indices));
+        }
+        host_ctx_.set_ndarray_ptrs(indices, addr, grad_addr);
+      } else if (ctx_attribs_->descriptor_array_offsets &&
+                 (alloc_type == LaunchContextBuilder::DevAllocType::kNone ||
+                  alloc_type ==
+                      LaunchContextBuilder::DevAllocType::kNdarray ||
+                  alloc_type ==
+                      LaunchContextBuilder::DevAllocType::kDenseStorage)) {
+        const auto limits = device_->get_storage_buffer_binding_limits();
+        auto byte_bias = [&](const std::vector<int> &member) {
+          return descriptor_array_byte_bias(
+              limits, host_ctx_.find_resolved_dense_storage_buffer(member));
+        };
+        host_ctx_.set_struct_arg_impl<uint32_t>(
+            array_arg.data_ptr_indices,
+            byte_bias(array_arg.data_ptr_indices));
+        const auto *array_type = ctx_attribs_->args_type()
+                                     ->get_element_type(indices)
+                                     ->as<lang::StructType>();
+        if (array_type->elements().size() >
+            TypeFactory::GRAD_PTR_POS_IN_NDARRAY)
+          host_ctx_.set_struct_arg_impl<uint32_t>(
+              array_arg.grad_ptr_indices,
+              byte_bias(array_arg.grad_ptr_indices));
+      }
     }
 
     // Validate/resolve all arguments before mapping the pooled upload buffer.
@@ -861,16 +828,9 @@ class HostDeviceContextBlitter {
   }
 
   template <typename Submit>
-  bool device_to_host(
-      CommandList *cmdlist,
-      const std::unordered_map<std::vector<int>,
-                               DeviceAllocation,
-                               hashing::Hasher<std::vector<int>>> &ext_arrays,
-      const std::unordered_map<std::vector<int>,
-                               size_t,
-                               hashing::Hasher<std::vector<int>>>
-          &ext_arr_size,
-      Submit &&submit) {
+  bool device_to_host(CommandList *cmdlist,
+                      const std::vector<HostArrayTransfer> &transfers,
+                      Submit &&submit) {
     if (ctx_attribs_->empty()) {
       return false;
     }
@@ -882,29 +842,13 @@ class HostDeviceContextBlitter {
     std::vector<void *> readback_host_ptrs;
     std::vector<size_t> readback_sizes;
 
-    for (const auto &array_arg : *runtime_array_args_) {
-      const auto &indices = array_arg.indices;
-      if (host_ctx_.device_allocation_type[indices] ==
-              LaunchContextBuilder::DevAllocType::kNone &&
-          ext_arr_size.at(indices)) {
-        if (array_arg.access & uint32_t(irpass::ExternalPtrAccess::WRITE)) {
-          // Only need to blit ext arrs (host array)
-          readback_dev_ptrs.push_back(ext_arrays.at(indices).get_ptr(0));
-          readback_host_ptrs.push_back(
-              host_ctx_.array_ptrs[array_arg.data_ptr_indices]);
-          // TODO: readback grad_ptrs as well once ndarray ad is supported
-          readback_sizes.push_back(ext_arr_size.at(indices));
-          require_sync = true;
-        }
-        if (array_arg.grad_access &
-            uint32_t(irpass::ExternalPtrAccess::WRITE)) {
-          readback_dev_ptrs.push_back(
-              ext_arrays.at(array_arg.grad_ptr_indices).get_ptr(0));
-          readback_host_ptrs.push_back(
-              host_ctx_.array_ptrs[array_arg.grad_ptr_indices]);
-          readback_sizes.push_back(ext_arr_size.at(indices));
-          require_sync = true;
-        }
+    for (const auto &transfer : transfers) {
+      if (transfer.bytes &&
+          (transfer.access & uint32_t(irpass::ExternalPtrAccess::WRITE))) {
+        readback_dev_ptrs.push_back(transfer.allocation.get_ptr(0));
+        readback_host_ptrs.push_back(transfer.host);
+        readback_sizes.push_back(transfer.bytes);
+        require_sync = true;
       }
     }
 
@@ -2303,12 +2247,31 @@ void GfxRuntime::launch_kernel(KernelHandle handle,
   std::unordered_map<std::vector<int>, DeviceAllocation,
                      hashing::Hasher<std::vector<int>>>
       any_arrays;
-  // `ext_array_size` only holds the size of external arrays (host arrays)
-  // As buffer size information is only needed when it needs to be allocated
-  // and transferred by the host
-  std::unordered_map<std::vector<int>, size_t,
-                     hashing::Hasher<std::vector<int>>>
-      ext_array_size;
+  std::vector<HostArrayTransfer> host_transfers;
+  auto stage_host_span = [&](void *host, size_t bytes, uint32_t access) {
+    for (auto &transfer : host_transfers) {
+      if (transfer.host == host && transfer.bytes == bytes) {
+        transfer.access |= access;
+        return transfer.allocation;
+      }
+    }
+    auto [buffer, result] = device_->allocate_memory_unique(
+        {std::max(size_t(32), bytes), /*host_write=*/true, /*host_read=*/false,
+         /*export_sharing=*/false, AllocUsage::Storage});
+    TI_ASSERT_INFO(result == RhiResult::success,
+                   "Failed to allocate external array buffer");
+    const DeviceAllocation allocation = *buffer;
+    if (bytes) {
+      // A write-only kernel can leave some elements untouched.
+      void *mapped = nullptr;
+      TI_ASSERT(device_->map(allocation, &mapped) == RhiResult::success);
+      std::memcpy(mapped, host, bytes);
+      device_->unmap(allocation);
+    }
+    ctx_buffers_.push_back(std::move(buffer));
+    host_transfers.push_back({host, bytes, allocation, access});
+    return allocation;
+  };
   std::unordered_map<std::vector<int>, DeviceAllocation,
                      hashing::Hasher<std::vector<int>>>
       textures;
@@ -2387,26 +2350,11 @@ void GfxRuntime::launch_kernel(KernelHandle handle,
             TI_NOT_IMPLEMENTED;
           }
         } else {
-          ext_array_size[indices] = host_ctx.array_runtime_sizes[indices];
-          uint32_t access = array_arg.access;
-          // Alloc ext arr
-          size_t alloc_size = std::max(size_t(32), ext_array_size.at(indices));
-          // Bug B/C fix (forge 2026-05): host_write must be true regardless
-          // of the kernel's READ/WRITE access pattern, because we now always
-          // blit host→device for ext arrs (see host_to_device above) and the
-          // buffer therefore must be host-visible. The previous code keyed
-          // host_write off the READ flag, but mis-named it host_write — it's
-          // really "host-can-map".
-          (void)access;
-          bool host_write = true;
-          auto [allocated, res] = device_->allocate_memory_unique(
-              {alloc_size, host_write, false, /*export_sharing=*/false,
-               AllocUsage::Storage});
-          TI_ASSERT_INFO(res == RhiResult::success,
-                         "Failed to allocate ext arr buffer");
-          any_arrays[indices] = *allocated.get();
-          any_arrays[array_arg.data_ptr_indices] = *allocated.get();
-          ctx_buffers_.push_back(std::move(allocated));
+          const size_t bytes = host_ctx.array_runtime_sizes[indices];
+          void *host = bytes ? host_ctx.array_ptrs.at(array_arg.data_ptr_indices) : nullptr;
+          auto allocation = stage_host_span(host, bytes, array_arg.access);
+          any_arrays[indices] = allocation;
+          any_arrays[array_arg.data_ptr_indices] = allocation;
           if (array_arg.grad_access != 0) {
             auto grad_it =
                 host_ctx.array_ptrs.find(array_arg.grad_ptr_indices);
@@ -2415,14 +2363,8 @@ void GfxRuntime::launch_kernel(KernelHandle handle,
                     grad_it->second == nullptr,
                 "External ndarray gradient storage is required by this "
                 "GFX kernel but no gradient pointer was supplied");
-            auto [grad_allocated, grad_res] =
-                device_->allocate_memory_unique(
-                    {alloc_size, /*host_write=*/true, /*host_read=*/false,
-                     /*export_sharing=*/false, AllocUsage::Storage});
-            TI_ASSERT_INFO(grad_res == RhiResult::success,
-                           "Failed to allocate external ndarray gradient buffer");
-            any_arrays[array_arg.grad_ptr_indices] = *grad_allocated.get();
-            ctx_buffers_.push_back(std::move(grad_allocated));
+            any_arrays[array_arg.grad_ptr_indices] =
+                stage_host_span(grad_it->second, bytes, array_arg.grad_access);
           }
         }
     }
@@ -2443,7 +2385,7 @@ void GfxRuntime::launch_kernel(KernelHandle handle,
       argpack_allocations.push_back(devalloc);
     }
 
-    ctx_blitter->host_to_device(any_arrays, ext_array_size);
+    ctx_blitter->host_to_device(any_arrays);
   }
 
   ensure_current_cmdlist();
@@ -2747,8 +2689,8 @@ void GfxRuntime::launch_kernel(KernelHandle handle,
   // If we need to host sync, sync and remove in-flight references
   if (ctx_blitter) {
     insert_pending_dispatch_barriers();
-    if (ctx_blitter->device_to_host(current_cmdlist_.get(), any_arrays,
-                                    ext_array_size, [this](CommandList *commands) {
+    if (ctx_blitter->device_to_host(current_cmdlist_.get(), host_transfers,
+                                    [this](CommandList *commands) {
                                       return submit_compute_commands(commands);
                                     })) {
       // The readback path may consume the submitted binary signal. Its host
@@ -4136,7 +4078,7 @@ GfxRuntime::GraphReplayState GfxRuntime::record_fixed_graph(
         &pd.kernel->runtime_array_args(), *pd.host_ctx, device_, pd.args_buffer,
         nullptr);
     if (blitter) {
-      blitter->host_to_device(*pd.any_arrays, {});
+      blitter->host_to_device(*pd.any_arrays);
     }
   }
   std::unique_ptr<CommandList> prefix_commands;
@@ -4769,9 +4711,6 @@ bool GfxRuntime::launch_graph_impl(
   }
 
   using PreparedDispatch = GraphReplayExecutable::PreparedDispatch;
-  using SizeMap = std::unordered_map<std::vector<int>,
-                                     size_t,
-                                     hashing::Hasher<std::vector<int>>>;
 
   std::vector<uint64_t> key;
   std::vector<uint64_t> structure_key;
@@ -5535,7 +5474,6 @@ bool GfxRuntime::launch_graph_impl(
   const bool is_recapture = slot->recorded || slot->cmdlist != nullptr;
   slot->args_buffers.resize(prepared.size());
   slot->args_buffer_sizes.resize(prepared.size(), 0);
-  SizeMap empty_ext_sizes;
   for (size_t i = 0; i < prepared.size(); ++i) {
     auto &pd = prepared[i];
     const size_t args_size = pd.kernel->get_args_buffer_size();
@@ -5558,7 +5496,7 @@ bool GfxRuntime::launch_graph_impl(
         &pd.kernel->runtime_array_args(), *pd.host_ctx, device_,
         pd.args_buffer, nullptr);
     if (ctx_blitter) {
-      ctx_blitter->host_to_device(*pd.any_arrays, empty_ext_sizes);
+      ctx_blitter->host_to_device(*pd.any_arrays);
     }
   }
 
