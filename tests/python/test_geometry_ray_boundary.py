@@ -55,3 +55,14 @@ def test_held_out_planes():
         if step:
             # Some true outside hits round back to the closed endpoint.
             assert ((~mask) & (result[:, 3] > 0)).any()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_opaque_segments():
+    from benchmarks.geometry_occlusion import measure
+
+    cases = measure(n=8, count=32, frames=1)
+    assert cases["overlap"]["any"]["leaves"] == 1
+    assert cases["overlap"]["nearest"]["leaves"] == 8
+    assert cases["deep"]["any"]["leaves"] == 8
+    assert cases["short"]["any"]["leaves"] == 0

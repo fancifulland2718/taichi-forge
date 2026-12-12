@@ -47,3 +47,28 @@ breaking equal-depth ties by source ID. This cannot order distinct real
 depths that collapse to the same f32. On accepted wide intervals the fast
 depth differs from correctly rounded f32 in 18 CPU and 57,636 GPU rows across
 the grid. No interval is widened to compensate. Next measure early termination.
+
+
+## 3. Opaque segments
+
+`surface.occluded(o,d,x,lo,hi)` and `tree.occluded(...)` use the same
+candidate and closed interval as ray_cast. Both stop on a valid leaf.
+Run `python benchmarks/geometry_occlusion.py --output opaque.json`.
+4096 identical segments, 128 layers, median of 51 synchronized batches in ms,
+nearest / any. Counts come from separate static specializations.
+
+|case|visited nodes / leaves (nearest → any)|CPU|CUDA|Vulkan|
+|---|---|---|---|---|
+|clear|255 / 128 both|3.412 / 4.893|.196 / .194|.283 / .289|
+|front|8 / 1 both|.373 / .394|.087 / .085|.160 / .159|
+|deep|255 / 128 both|5.063 / 4.801|.196 / .200|.278 / .292|
+|short|1 / 0 both|.130 / .122|.085 / .089|.154 / .155|
+|coincident|255 / 128 → 8 / 1|5.654 / .290|.221 / .081|.283 / .159|
+
+The gain is specific to overlapping bounds. Nearest already prunes
+well-separated layers. Keep materials, transmission and multi-hit logic
+outside. The discarded boolean-only primitive loop is independently runnable
+in `benchmarks/geometry_boolean_probe.py`. Here Vulkan reports
+`Type [Tensor (3) f32] not supported` at spirv_ir_builder.cpp:671.
+Reusing the candidate struct passes without compiler changes. Next compare
+the consumer-visible attributes and reactions.

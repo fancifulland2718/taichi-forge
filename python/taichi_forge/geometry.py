@@ -508,6 +508,16 @@ class _Surface:
         return _finish_ray(hit)
 
     @_ti.func
+    def occluded(self, origin, direction, positions: _ti.template(), t_min, t_max):
+        """Whether any opaque face intersects the closed segment, either winding."""
+        i = 0
+        hit = _ray_hit(t_max)
+        while i < self.count and hit.index < 0:
+            hit = self._ray_candidate(origin, direction, positions, i, t_min, t_max, hit)
+            i += 1
+        return hit.index >= 0
+
+    @_ti.func
     def interpolate(self, hit, values: _ti.template()):
         """Gather a scalar or vector vertex attribute using the hit's weights."""
         ids = self.indices(hit.index)
@@ -720,15 +730,34 @@ class _BVH:
         return _finish_hit(hit)
 
     @_ti.func
-    def _walk(self, p, positions: _ti.template(), hit, ray: _ti.template(), d, t_min):
+    def occluded(self, origin, direction, positions: _ti.template(), t_min, t_max):
+        """Test opaque visibility using the current refit. Stop at the first blocker."""
+        hit = self._walk(origin, positions, _ray_hit(t_max), True, direction, t_min, True)
+        return hit.index >= 0
+
+    @_ti.func
+    def _walk(
+        self,
+        p,
+        positions: _ti.template(),
+        hit,
+        ray: _ti.template(),
+        d,
+        t_min,
+        any_hit: _ti.template() = False,
+        count: _ti.template() = False,
+    ):
         best, t_max = 0.0, 0.0
         if _ti.static(ray):
             best = hit.t
             t_max = hit.t
         else:
             best = hit.distance_squared
+        nodes, leaves = 0, 0
         node, pending = 1, 0
         while node > 0:
+            if _ti.static(count):
+                nodes += 1
             ascend = True
             if node < self._n:
                 left, right = node * 2, node * 2 + 1
@@ -741,8 +770,13 @@ class _BVH:
                     ascend = False
             else:
                 i = self._order[node - self._n]
+                if _ti.static(count):
+                    leaves += 1
                 if _ti.static(ray):
                     hit = self.surface._ray_candidate(p, d, positions, i, t_min, t_max, hit)
+                    if _ti.static(any_hit):
+                        if hit.index >= 0:
+                            break
                     best = hit.t
                 else:
                     hit = self.surface._consider(p, positions, i, hit)
@@ -759,6 +793,8 @@ class _BVH:
                     pending = pending >> 1
                 if node == 1:
                     node = 0
+        if _ti.static(count):
+            return hit, nodes, leaves
         return hit
 
 
