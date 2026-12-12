@@ -120,3 +120,54 @@ below 6e-8, 3e-8 and 1.2e-10 on the original four-particle input. The public
 contact solver path remains f32. Mixed solver distance differed by 1.49e-8.
 Leave zero-gap normals, nonwinning degeneracy flags and materials to the caller.
 Next measure throughput and frame costs before choosing a default.
+
+
+## 5. Cost and default decision
+
+```sh
+git show edb8717b7:python/taichi_forge/geometry.py > r4.py
+python benchmarks/geometry_precision_cost.py --output cost.json
+python benchmarks/geometry_segments.py --baseline r4.py --precision --sizes 256 --arch cuda --output bench5-cuda.json
+```
+
+Repeat with cpu and vulkan, changing the output file. The microbenchmark
+groups 65,536 consecutive rows in 32s as a proxy for clustering. It uses a
+separate counting specialization and 21 shuffled rounds of eight timed launches.
+Numbers below are median microseconds per batch, R4 / mixed / forced.
+R4 is **incorrect** on some off-lattice endpoints. Mixed and forced passed.
+
+|k20 endpoint rate|CPU|CUDA|Vulkan|
+|---|---|---|---|
+|0%|888 / 962 / 2922|162 / 154 / 198|103 / 106 / 283|
+|1% random|900 / 1043 / 2925|157 / 172 / 220|107 / 196 / 307|
+|10% packed|907 / 1424 / 2910|157 / 163 / 198|106 / 142 / 279|
+|10% random|882 / 1254 / 2894|190 / 249 / 264|115 / 333 / 342|
+|100%|1067 / 3868 / 2935|187 / 249 / 247|202 / 407 / 404|
+
+10% has 6,554 f64 rows in both layouts but 1 vs 1,986 heterogeneous
+groups of 32. With 100% *integer-representable* endpoints the mixed
+batches instead took 1637 / 158 / 119 us on CPU / CUDA / Vulkan.
+Retain the existing i64 path for its coverage and workload-specific cost.
+
+Full frames have 65,536 faces and 4,096 points, single refit, contact,
+primary and shadow. Same-device shuffled methods, three rounds of 300 hot
+frames per path and result mode. Medians of round p50 and p99 (ms).
+Overruns out of 900. Resident Graph, R4 → mixed.
+
+|backend|shape|p50|p99|over 4 ms|
+|---|---|---|---|---|
+|CPU|light|5.601 → 6.027|15.820 → 13.776|748 → 738|
+|CPU|fold|10.386 → 10.385|22.082 → 24.086|900 → 900|
+|CUDA|light|.792 → .793|2.093 → 1.885|0 → 0|
+|CUDA|fold|3.138 → 3.142|6.756 → 6.776|270 → 300|
+|Vulkan|light|1.079 → 1.086|5.162 → 5.070|14 → 15|
+|Vulkan|fold|4.128 → 4.265|7.724 → 7.523|445 → 483|
+
+Largest light GPU p50 increase was 2.79% across JIT, Graph and readback.
+Resident light JIT p99 rose 9.85% on CUDA and 7.61% on Vulkan. Tail
+neutrality is not established. Keep the mixed view opt-in for now.
+Cold mixed first JIT / Graph build / first Graph frame in ms were
+2281/1241/319 CPU, 1332/817/753 CUDA, 1241/651/547 Vulkan. The common
+deform kernel was warm. No new persistent geometry arrays, no extra
+runtime live resources on specialization. Vulkan device requested bytes
+and driver code residency are not available. Next isolate folded work.

@@ -1,4 +1,4 @@
-"""Interleaved full frames. Export geometry.py from 69e70658d as --baseline."""
+"""Interleaved frames. Baseline 69e70658d, or edb8717b7 with --precision."""
 
 import argparse
 from dataclasses import asdict
@@ -35,14 +35,21 @@ def run(arch, nx, old, options, info, save):
     scenes = {}
     info.update(device=device, vertices=n, faces=len(faces))
     info.setdefault("rounds", {})
-    for name, mod in (("v3", old), ("v4", ti.geometry)):
+    variants = (("v3", old), ("v4", ti.geometry))
+    if options.precision:
+        variants = (("r4", old), ("mixed", ti.geometry), ("full", ti.geometry))
+    for name, mod in variants:
+        memory_before = asdict(ti.runtime.stats().memory)
         s = mod._Topology(n, faces, None).faces
+        if options.precision and name != "r4":
+            s = s._with_ray_precision(name)
         ti.sync()
         start = time.perf_counter_ns()
         tree = s.build_bvh(pos)
         ti.sync()
         info[name] = dict(build_ms=(time.perf_counter_ns() - start) * 1e-6)
         scenes[name] = (s, tree)
+        info[name].update(memory_before=memory_before, memory_after=asdict(ti.runtime.stats().memory))
     rest = ti.Vector.field(3, ti.f32, shape=n)
     force = ti.Vector.field(3, ti.f32, shape=n)
     color = ti.field(ti.f32, shape=n)
@@ -105,11 +112,11 @@ def run(arch, nx, old, options, info, save):
 
         return jit, compile_graph, primary, shadow
 
-    functions = {k: kernels(*scene, k == "v4") for k, scene in scenes.items()}
+    functions = {k: kernels(*scene, k != "v3") for k, scene in scenes.items()}
     graphs = {}
     for fold in (False, True):
         rest.from_numpy(sheet(nx, fold)[0])
-        for count in (8, 4096):
+        for count in ((4096,) if options.precision else (8, 4096)):
             rng = np.random.default_rng(802)
             pts = rng.uniform([0.02, 0.02, 0.013], [0.47 if fold else 0.98, 0.48, 0.018], (count, 3)).astype(np.float32)
             p = ti.Vector.ndarray(3, ti.f32, shape=count)
@@ -122,6 +129,7 @@ def run(arch, nx, old, options, info, save):
             expected = None
             for name, (jit, build, primary, shadow) in functions.items():
                 tick[None] = 0
+                cold_memory = asdict(ti.runtime.stats().memory)
                 start = snapshot()
                 cold = once(lambda: jit(args))
                 if name not in graphs:
@@ -155,33 +163,44 @@ def run(arch, nx, old, options, info, save):
                         force.to_numpy().astype(float).sum(0), np.array([1, -2, 0.5]) * count, rtol=1e-5
                     )
                     routes[method] = route
+                routes[name + "_memory"] = [cold_memory, asdict(ti.runtime.stats().memory)]
                 for operation, fn in (("primary", primary), ("shadow", shadow)):
                     routes[name + "_" + operation] = timing([once(lambda: fn(pos, p, out)) for _ in range(51)])
             for rep in range(options.rounds):
                 row = f"{key}-{rep}"
                 if row in info["rounds"]:
                     continue
+                start = snapshot()
+                tick[None] = 0
+                ti.sync()
                 samples = {m: dict(device=[], read=[]) for m in calls}
+                phases = {m: [[], []] for m in calls}
                 for i in range(options.frames):
                     for method in rng.permutation(list(calls)):
                         call = calls[method]
                         for mode in (("device", "read") if i % 2 else ("read", "device")):
                             t = time.perf_counter_ns()
                             call()
+                            submitted = time.perf_counter_ns()
                             if mode == "read":
                                 out.to_numpy()
                             ti.sync()
-                            samples[method][mode].append((time.perf_counter_ns() - t) * 1e-6)
+                            end = time.perf_counter_ns()
+                            samples[method][mode].append((end - t) * 1e-6)
+                            if mode == "device":
+                                phases[method][i % 2].append(((submitted - t) * 1.0e-6, (end - submitted) * 1.0e-6))
+                info.setdefault("deltas", {})[row] = delta(start)
+                info.setdefault("phases", {})[row] = phases
                 info["rounds"][row] = {m: {k: timing(v) for k, v in r.items()} for m, r in samples.items()}
                 print(nx, row, [round(s["device"]["p50"], 3) for s in info["rounds"][row].values()], flush=True)
                 save()
     tick[None] = 0
-    graphs["v4"].run(args)
+    graphs["full" if options.precision else "v4"].run(args)
     before = out.to_numpy()
     info["reorder_ms"] = once(lambda: tree.rebuild(pos, method="device"))
     info["sort_peak"] = tree._sort_workspace.workspace_bytes_peak
     tick[None] = 0
-    graphs["v4"].run(args)
+    graphs["full" if options.precision else "v4"].run(args)
     np.testing.assert_array_equal(out.to_numpy(), before)
     info["memory"] = asdict(ti.runtime.stats().memory)
     info["complete"] = True
@@ -197,6 +216,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--sizes", type=int, nargs="+", default=[32, 256])
     parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--precision", action="store_true")
     args = parser.parse_args()
     spec = importlib.util.spec_from_file_location("geometry_round3", args.baseline)
     old = importlib.util.module_from_spec(spec)
@@ -211,5 +231,8 @@ if __name__ == "__main__":
 
     for width in args.sizes:
         info = data.setdefault(str(width), {})
+        config = dict(arch=args.arch, precision=args.precision, frames=args.frames, rounds=args.rounds)
+        if info.setdefault("config", config) != config:
+            raise ValueError("output file belongs to a different run")
         if not info.get("complete"):
             run(getattr(ti, args.arch), width, old, args, info, save)
