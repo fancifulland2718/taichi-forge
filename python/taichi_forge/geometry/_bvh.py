@@ -1,0 +1,293 @@
+from functools import cached_property as _cached_property
+
+import numpy as _np
+import taichi_forge as _ti
+
+from ._queries import _empty_hit
+from ._queries import _finish_hit
+from ._queries import _finish_ray
+from ._queries import _ray_hit
+from ._storage import _positions
+
+
+def _morton_order(centers):
+    """Stable 30-bit Morton sort. Equal keys keep the surface table order."""
+    low = centers.min(axis=0)
+    # Keep the three axes in the same units. Scaling each axis to fill
+    # the cube tears apart neighbours on a shallow, wrinkled surface.
+    span = (centers.max(axis=0) - low).max()
+    coords = ((centers - low) * (1023 / (span or 1))).astype(_np.uint32)
+    x = (coords | (coords << 16)) & 0x030000FF
+    x = (x | (x << 8)) & 0x0300F00F
+    x = (x | (x << 4)) & 0x030C30C3
+    x = (x | (x << 2)) & 0x09249249
+    keys = x[:, 0] | (x[:, 1] << 1) | (x[:, 2] << 2)
+    return _np.argsort(keys, kind="stable").astype(_np.int32)
+
+
+@_ti.data_oriented
+class _BVH:
+    """Complete binary heap. Nodes [1,n) are branches, [n,2n) are leaves.
+
+    There is one mutable set of bounds. Always submit refit(x) before
+    querying another binding or after a write to x, even at the same address.
+    """
+
+    def __init__(self, surface, positions):
+        self.surface = surface
+        self._n = surface.count
+        self.depth = (self._n - 1).bit_length()
+        # Both the heap index and the pending-sibling mask fit signed i32.
+        if self.depth > 30:
+            raise ValueError("BVH exceeds the 30-level i32 traversal limit")
+        self._validate(positions)
+        self._order = _ti.field(_ti.i32, shape=self._n)
+        self._lo = _ti.Vector.field(3, _ti.f32, shape=2 * self._n)
+        self._hi = _ti.Vector.field(3, _ti.f32, shape=2 * self._n)
+        self.rebuild(positions)
+
+    def _validate(self, positions):
+        if not isinstance(positions, (_ti.Field, _ti.Ndarray)):
+            raise TypeError("BVH requires device positions, e.g. mesh.positions")
+        _positions(positions, self.surface._vertex_count)
+
+    def rebuild(self, positions, *, method="host"):
+        """Reorder leaves in place using host sorting or a native device sort."""
+        self._validate(positions)
+        if method == "device":
+            self._rebuild_device(positions)
+            return
+        if method != "host":
+            raise ValueError("BVH rebuild method must be 'host' or 'device'")
+        ids = self.surface.vertices.to_numpy()
+        if self.surface._mapped:
+            ids = self.surface._map.to_numpy()[ids]
+        centers = positions.to_numpy()[ids].mean(axis=1, dtype=_np.float64)
+        order = _morton_order(centers)
+        # The deepest leaves occur first in a left-to-right traversal.
+        self._order.from_numpy(_np.roll(order, (1 << self.depth) - self._n))
+        self.refit(positions)
+
+    def _rebuild_device(self, positions):
+        methods = {
+            _ti.cpu: "cpu_native",
+            _ti.cuda: "cuda_device",
+            _ti.vulkan: "vulkan_native_radix_u32",
+        }
+        if _ti.cfg.arch not in methods:
+            raise RuntimeError("device BVH rebuild requires a native CPU, CUDA or Vulkan sort")
+        if not hasattr(self, "_sort_workspace"):
+            self._keys = _ti.field(_ti.u32, shape=self._n)
+            self._rows = _ti.field(_ti.i32, shape=self._n)
+            self._sort_workspace = _ti.algorithms.SortWorkspace(max_items=self._n)
+        # The old order is always a permutation. Fit it first to obtain
+        # the current spatial extent without a host bounds reduction.
+        self.refit(positions)
+        if isinstance(positions, _ti.Ndarray):
+            self._encode_array(positions)
+        else:
+            self._encode_field(positions)
+        _ti.algorithms.sort(
+            self._keys,
+            self._rows,
+            method=methods[_ti.cfg.arch],
+            workspace=self._sort_workspace,
+        )
+        self._install_order()
+        self.refit(positions)
+
+    @_ti.kernel
+    def _encode_array(self, positions: _ti.types.ndarray(_ti.types.vector(3, _ti.f32), 1)):
+        self._encode(positions)
+
+    @_ti.kernel
+    def _encode_field(self, positions: _ti.template()):
+        self._encode(positions)
+
+    @_ti.func
+    def _encode(self, positions: _ti.template()):
+        for i in range(self._n):
+            ids = self.surface.indices(i)
+            center = (positions[ids[0]] + positions[ids[1]] + positions[ids[2]]) / 3.0
+            span = (self._hi[1] - self._lo[1]).max()
+            coords = (center - self._lo[1]) * (1023.0 / _ti.max(span, 1e-30))
+            x = _ti.cast(_ti.min(1023.0, _ti.max(0.0, coords)), _ti.i32)
+            x = (x | (x << 16)) & 0x030000FF
+            x = (x | (x << 8)) & 0x0300F00F
+            x = (x | (x << 4)) & 0x030C30C3
+            x = (x | (x << 2)) & 0x09249249
+            self._keys[i] = _ti.cast(x[0] | (x[1] << 1) | (x[2] << 2), _ti.u32)
+            self._rows[i] = i
+
+    @_ti.kernel
+    def _install_order(self):
+        for i in range(self._n):
+            self._order[(i + (1 << self.depth) - self._n) % self._n] = self._rows[i]
+
+    def append_refit(self, builder, positions):
+        """Append refit after the last position writer and before any query.
+
+        Pass a graph vec3f Ndarray argument shared with the query kernels,
+        or a fixed vec3f Field. The tree must outlive the compiled graph.
+        """
+        if isinstance(positions, _ti.Field):
+            self._validate(positions)
+
+            @_ti.kernel
+            def fit_field():
+                self._fit(positions)
+
+            builder.dispatch(fit_field)
+        else:
+            builder.dispatch(self._fit_array, positions)
+
+    def refit(self, positions):
+        """Submit a full device refit. No position readback or identity cache."""
+        self._validate(positions)
+        if isinstance(positions, _ti.Ndarray):
+            self._fit_array(positions)
+        else:
+            self._fit_field(positions)
+
+    @_cached_property
+    def _fit_array(self):
+        # A closure gives JIT and Graph the same one-argument kernel.
+        @_ti.kernel
+        def fit(positions: _ti.types.ndarray(_ti.types.vector(3, _ti.f32), 1)):
+            self._fit(positions)
+
+        return fit
+
+    @_ti.kernel
+    def _fit_field(self, positions: _ti.template()):
+        self._fit(positions)
+
+    @_ti.func
+    def _fit(self, positions: _ti.template()):
+        for i in range(self._n):
+            ids = self.surface.indices(self._order[i])
+            a, b, c = positions[ids[0]], positions[ids[1]], positions[ids[2]]
+            self._lo[i + self._n] = _ti.min(a, b, c)
+            self._hi[i + self._n] = _ti.max(a, b, c)
+        # Separate outer loops give a device-wide dependency between levels.
+        for level in _ti.static(range(self.depth)):
+            for i in range(
+                1 << (self.depth - 1 - level),
+                _ti.static(min(self._n, 1 << (self.depth - level))),
+            ):
+                self._lo[i] = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
+                self._hi[i] = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
+
+    @_ti.func
+    def _lower(self, node, p):
+        d = _ti.max(self._lo[node] - p, p - self._hi[node], 0.0)
+        # The primitive clamps its rounded point to this box. Round the
+        # pruning bound down to accommodate contraction of the three squares.
+        return d.norm_sqr() * (1.0 - 8.0 * 1.1920928955078125e-7)
+
+    @_ti.func
+    def _bound(self, node, p, d, t_min, ray: _ti.template()):
+        if _ti.static(not ray):
+            return self._lower(node, p)
+        low, high = self._lo[node], self._hi[node]
+        near, far = _ti.cast(t_min, _ti.f32), _ti.math.inf
+        valid = True
+        for k in _ti.static(range(3)):
+            if d[k] == 0.0:
+                if p[k] < low[k] or p[k] > high[k]:
+                    valid = False
+            else:
+                a, b = (low[k] - p[k]) / d[k], (high[k] - p[k]) / d[k]
+                enter, leave = _ti.min(a, b), _ti.max(a, b)
+                # Expand only traversal bounds. Triangle acceptance always
+                # checks the caller's original closed interval.
+                near = _ti.max(near, enter - _ti.abs(enter) * 1e-6)
+                far = _ti.min(far, leave + _ti.abs(leave) * 1e-6)
+        return _ti.select(valid and near <= far, near, _ti.math.inf)
+
+    @_ti.func
+    def ray_cast(self, origin, direction, positions: _ti.template(), t_min, t_max):
+        """Use the current refit to find the smallest accepted ray parameter."""
+        hit = _ray_hit(t_max)
+        hit = self._walk(origin, positions, hit, True, direction, t_min)
+        return _finish_ray(hit)
+
+    @_ti.func
+    def closest_point(self, p, positions: _ti.template(), max_distance=-1.0):
+        """Query positions used in the last refit. Same contract as the scan."""
+        hit = _empty_hit(max_distance, _ti.static(self.surface._contact64))
+        hit = self._walk(p, positions, hit, False, p, 0.0)
+        return _finish_hit(hit)
+
+    @_ti.func
+    def occluded(self, origin, direction, positions: _ti.template(), t_min, t_max):
+        """Test opaque visibility using the current refit. Stop at the first blocker."""
+        hit = self._walk(origin, positions, _ray_hit(t_max), True, direction, t_min, True)
+        return hit.index >= 0
+
+    @_ti.func
+    def _walk(
+        self,
+        p,
+        positions: _ti.template(),
+        hit,
+        ray: _ti.template(),
+        d,
+        t_min,
+        any_hit: _ti.template() = False,
+        count: _ti.template() = False,
+    ):
+        best, t_max = 0.0, 0.0
+        if _ti.static(ray):
+            best = hit.t
+            t_max = hit.t
+        else:
+            best = _ti.cast(hit.distance_squared, _ti.f32)
+        nodes, leaves = 0, 0
+        node, pending = 1, 0
+        while node > 0:
+            if _ti.static(count):
+                nodes += 1
+            ascend = True
+            if node < self._n:
+                left, right = node * 2, node * 2 + 1
+                dl, dr = self._bound(left, p, d, t_min, ray), self._bound(right, p, d, t_min, ray)
+                if _ti.min(dl, dr) <= best:
+                    # One bit per descent says whether to try the sibling
+                    # on return. Its index is recovered from the heap.
+                    pending = pending * 2 + _ti.cast(_ti.max(dl, dr) <= best, _ti.i32)
+                    node = _ti.select(dl <= dr, left, right)
+                    ascend = False
+            else:
+                i = self._order[node - self._n]
+                if _ti.static(count):
+                    leaves += 1
+                if _ti.static(ray):
+                    hit = self.surface._ray_candidate(p, d, positions, i, t_min, t_max, hit)
+                    if _ti.static(any_hit):
+                        if hit.index >= 0:
+                            break
+                    best = hit.t
+                    if _ti.static(self.surface._policy & 2):
+                        if hit.index >= 0 and not hit.resolved:
+                            # Keep potential tie finalists reachable. The
+                            # actual segment passed to each leaf is unchanged.
+                            best = _ti.min(t_max, best + 8.0e-6 * _ti.abs(best))
+                else:
+                    hit = self.surface._consider(p, positions, i, hit)
+                    best = _ti.cast(hit.distance_squared, _ti.f32)
+            if ascend:
+                while node > 1:
+                    if pending & 1:
+                        pending -= 1
+                        node = node ^ 1
+                        # A nearer sibling may have tightened the bound.
+                        if self._bound(node, p, d, t_min, ray) <= best:
+                            break
+                    node = node >> 1
+                    pending = pending >> 1
+                if node == 1:
+                    node = 0
+        if _ti.static(count):
+            return hit, nodes, leaves
+        return hit
