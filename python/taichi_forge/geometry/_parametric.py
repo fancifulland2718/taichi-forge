@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from ._topology import SurfaceTopology, _inverse, _unique_rows
+from ._topology import SurfaceTopology, _inverse, _unique_rows, _face_weights, _sum_unit
 
 
 def _positive(value, size=()):
@@ -35,17 +35,6 @@ def _indices(a, shape, limit):
     if v.shape != shape or v.dtype.kind not in "iu" or v.min() < 0 or v.max() >= limit:
         raise ValueError("invalid corner indices")
     return _table(v, 3, np.int32)
-
-
-def _unit(x):
-    length = np.linalg.norm(x, axis=-1, keepdims=True)
-    return np.divide(x, length, out=np.zeros_like(x), where=length > 0)
-
-
-def _sum_unit(ids, vectors, n):
-    total = np.zeros((n, 3))
-    np.add.at(total, ids.ravel(), vectors.reshape(-1, 3))
-    return _unit(total)
 
 
 def _revolve(cls, profile, segments, scale=(1, 1, 1), cyclic=False, sharp=False):
@@ -200,18 +189,13 @@ class SurfaceData:
         v = self.positions if positions is None else np.asarray(positions)
         if v.shape != self.positions.shape or not np.isfinite(v).all():
             raise ValueError("invalid logical positions")
-        x = v.astype(float)[self.triangles]
-        e, f = np.roll(x, -1, axis=1) - x, np.roll(x, 1, axis=1) - x
-        cross = np.cross(e, f)
-        face = _unit(cross[:, 0])
-        angles = np.arctan2(np.linalg.norm(cross, axis=2), np.sum(e * f, axis=2))
-        weighted = face[:, None, :] * angles[:, :, None]
+        face, weighted = _face_weights(v, self.triangles)
         edges = self.incidence
         return SimpleNamespace(
             face=face,
             shading=_sum_unit(self.normal_indices, weighted, self.normal_count),
             vertex=_sum_unit(self.triangles, weighted, len(v)),
-            edge=_sum_unit(edges.opposite, np.broadcast_to(face[:, None, :], x.shape), len(edges.edges)),
+            edge=_sum_unit(edges.opposite, np.broadcast_to(face[:, None, :], weighted.shape), len(edges.edges)),
         )
 
     def mesh(self, positions=None, *, vertex_map=None, face_order=None):

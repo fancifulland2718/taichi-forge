@@ -323,3 +323,115 @@ class SurfaceTopology:
             near=np.flatnonzero((~zero) & (ratio <= near)),
             signed_volumes=tuple(volumes),
         )
+
+    def exact_f32(self, positions, *, groups=None, layers=None):
+        """Propose equal-f32 keys within optional per-vertex integer groups.
+
+        layers are independent audit labels, never a restriction. The returned
+        candidate preserves face and corner order. No mesh is modified.
+        """
+        return _Candidate(self, self._coordinates(positions), groups, layers)
+
+
+def _unit(x):
+    length = np.linalg.norm(x, axis=-1, keepdims=True)
+    return np.divide(x, length, out=np.zeros_like(x), where=length > 0)
+
+
+def _sums(ids, vectors, n):
+    total = np.zeros((n, 3))
+    np.add.at(total, ids.ravel(), vectors.reshape(-1, 3))
+    return total
+
+
+def _sum_unit(ids, vectors, n):
+    return _unit(_sums(ids, vectors, n))
+
+
+def _face_weights(v, t):
+    x = v.astype(float)[t]
+    e, f = np.roll(x, -1, axis=1) - x, np.roll(x, 1, axis=1) - x
+    cross = np.cross(e, f)
+    face = _unit(cross[:, 0])
+    angles = np.arctan2(np.linalg.norm(cross, axis=2), np.sum(e * f, axis=2))
+    weighted = face[:, None, :] * angles[:, :, None]
+
+    return face, weighted
+
+
+def _labels(a, count):
+    x = np.asarray(a)
+    if x.shape != (count,) or x.dtype.kind not in "iu":
+        raise ValueError("expected one integer label per input vertex")
+    return x
+
+
+class _Candidate:
+    """Detached f32 grouping. Detailed effects require an explicit changes read."""
+
+    def __init__(self, source, p, groups, layers):
+        self._source = source
+        self._input = _frozen(p.copy())
+        n = source.vertex_count
+        stored = p.astype(np.float32)
+        if not np.isfinite(stored).all():
+            raise ValueError("positions overflow f32")
+        keys = stored
+        if groups is not None:
+            # Compress integer labels first so that two large IDs cannot alias
+            # in a floating coordinate column.
+            _, group = np.unique(_labels(groups, n), return_inverse=True)
+            keys = np.column_stack((stored, group.astype(np.float64)))
+        _, first, ids, counts = np.unique(keys, axis=0, return_index=True, return_inverse=True, return_counts=True)
+        ids = ids.ravel().astype(np.int32)
+        self.positions = _frozen(stored[first])
+        self.old_to_new = _frozen(ids)
+        self.new_to_old = tuple(map(_frozen, _inverse(ids, len(first))))
+        self.topology = SurfaceTopology(len(first), ids[source.triangles])
+        affected = counts[ids] > 1
+        self.affected_vertices = np.flatnonzero(affected)
+        self.affected_corners = np.flatnonzero(affected[source.triangles])
+        self.affected_faces = np.unique(self.affected_corners // 3)
+        self.quantized_merges = np.unique(ids[(p != p[first[ids]]).any(1)])
+        self.cross_layer = None
+        self.affected_layers = None
+        if layers is not None:
+            label = _labels(layers, n)
+            self.affected_layers = np.unique(label[affected])
+            self.cross_layer = np.unique(ids[label != label[first[ids]]])
+
+    @cached_property
+    def changes(self):
+        """Quantization versus identification, with feature sums before normalization.
+
+        Compare sums at the *same* stored f32 positions, in input vertex and
+        opposite corner order. No arbitrary normal is substituted for a zero sum.
+        """
+        a, b = self._source, self.topology
+        ids = self.old_to_new
+        stored = self.positions[ids]
+        original = a.measure(self._input)
+        rounded = a.measure(stored)
+        before = a.diagnostics
+        after = b.diagnostics
+        face, weighted = _face_weights(stored, a.triangles)
+
+        def sums(topology):
+            edge = topology.incidence
+            vertices = _sums(topology.triangles, weighted, topology.vertex_count)
+            edges = _sums(edge.opposite, np.broadcast_to(face[:, None, :], weighted.shape), len(edge.edges))
+            return vertices, edges[edge.opposite]
+
+        old_v, old_e = sums(a)
+        new_v, new_e = sums(b)
+        return SimpleNamespace(
+            new_zero=np.setdiff1d(rounded.zero, original.zero),
+            new_repeated=np.setdiff1d(after.repeated_faces, before.repeated_faces),
+            link_changes=np.flatnonzero(
+                (before.links != after.links[ids]) | (before.link_components != after.link_components[ids])
+            ),
+            vertex_before=old_v,
+            vertex_after=new_v[ids],
+            edge_before=old_e,
+            edge_after=new_e,
+        )
