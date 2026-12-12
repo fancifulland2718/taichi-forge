@@ -33,7 +33,7 @@ def exact(tri, o, d, limits):
     num = determinant(e, f, r)
     sign = np.where(den < 0, -1, 1)
     den, u, w, num = (z * sign for z in (den, u, w, num))
-    l, h = np.broadcast_to(limits, (len(o), 2)).T
+    lower, h = np.broadcast_to(limits, (len(o), 2)).T
     ratios = np.frompyfunc(lambda val: float(val).as_integer_ratio(), 1, 1)
 
     def endpoint(value):
@@ -42,7 +42,7 @@ def exact(tri, o, d, limits):
             pairs
         )
 
-    mask = (den > 0) & (u >= 0) & (w >= 0) & (u + w <= den) & (endpoint(l) >= 0) & (endpoint(h) <= 0)
+    mask = (den > 0) & (u >= 0) & (w >= 0) & (u + w <= den) & (endpoint(lower) >= 0) & (endpoint(h) <= 0)
     return mask, np.array(num / np.where(den != 0, den, 1), np.float64)
 
 
@@ -83,11 +83,13 @@ def measure(full=True):
     @ti.kernel
     def evaluate(o: vec, d: vec, out: dst, lo: ti.f32, hi: ti.f32):
         for i in range(o.shape[0]):
-            valid, t, _, _ = ti.geometry._ray_triangle(o[i], d[i], x[0], x[1], x[2], lo, hi)
+            valid, t, _, _, uncertain, refined = ti.geometry._ray_test(o[i], d[i], x[0], x[1], x[2], lo, hi)
             scan = s.ray_cast(o[i], d[i], x, lo, hi)
             bvh = tree.ray_cast(o[i], d[i], x, lo, hi)
             out[i, 0] = ti.cast(valid, ti.f32)
             out[i, 1] = t
+            out[i, 5] = ti.cast(uncertain, ti.f32)
+            out[i, 6] = ti.cast(refined, ti.f32)
             out[i, 2] = ti.cast(scan.face, ti.f32)
             out[i, 3] = ti.cast(bvh.face, ti.f32)
             out[i, 4] = ti.cast(tree._bound(1, o[i], d[i], lo, True) <= hi, ti.f32)
@@ -100,7 +102,7 @@ def measure(full=True):
             out[i, 1] = t
 
     o, d = grid()
-    out = ti.ndarray(ti.f32, shape=(len(o), 5))
+    out = ti.ndarray(ti.f32, shape=(len(o), 7))
     result = {}
     orders = ORDERS if full else ORDERS[:1]
     for step in (-1, 0, 1):
@@ -109,8 +111,8 @@ def measure(full=True):
             p[:, 2] = np.nextafter(p[:, 2], np.float32(step * np.inf))
         for factor in ((1.0, -2.0, 0.5) if full else (1.0,)):
             origins, directions = arrays(p), arrays(d * factor)
-            for l, h in INTERVALS:
-                lo, hi = sorted([l / factor, h / factor])
+            for lower, h in INTERVALS:
+                lo, hi = sorted([lower / factor, h / factor])
                 expected, depth = exact(TRI, p, d * factor, (lo, hi))
                 for order in orders:
                     x.from_numpy(TRI[list(order)])
@@ -118,15 +120,26 @@ def measure(full=True):
                     evaluate(origins, directions, out, lo, hi)
                     y = out.to_numpy()
                     stats = dict(
+                        uncertain=int(y[:, 5].sum()),
+                        refined=int(y[:, 6].sum()),
                         false_positive=int((~expected & (y[:, 0] > 0)).sum()),
                         miss=int((expected & (y[:, 0] == 0)).sum()),
                         box_miss=int((expected & (y[:, 4] == 0)).sum()),
-                        rounded=int((expected & (y[:, 1] != depth.astype(np.float32))).sum()),
+                        rounded=int((expected & (y[:, 0] > 0) & (y[:, 1] != depth.astype(np.float32))).sum()),
                     )
                     for j, key in ((2, "scan"), (3, "tree")):
                         stats[key + "_wrong"] = int((y[:, j] != np.where(expected, 0, -1)).sum())
                         stats[key + "_tie"] = int((expected & (y[:, j] == 1)).sum())
-                    result[f"{step}/{factor}/{l}{h}/" + "".join(map(str, order))] = stats
+                    result[f"{step}/{factor}/{lower}{h}/" + "".join(map(str, order))] = stats
+    # Independent counting output. Production kernels have no diagnostic atomics.
+    rng = np.random.default_rng(418)
+    p = rng.uniform([-1, -1, 2.1], [2, 2, 3], o.shape).astype(np.float32)
+    v = rng.uniform([-0.2, -0.2, -2], [0.2, 0.2, -1], o.shape).astype(np.float32)
+    x.from_numpy(TRI)
+    tree.refit(x)
+    evaluate(arrays(p), arrays(v), out, 0.0, 8.0)
+    y = out.to_numpy()
+    ordinary = dict(count=len(o), uncertain=int(y[:, 5].sum()), refined=int(y[:, 6].sum()))
     extra = {}
     for seed in (21, 7107):
         tri, p, v = coplanar(seed, len(o))
@@ -148,7 +161,7 @@ def measure(full=True):
                 miss=int((truth & ~hit).sum()),
                 first=bool(hit[0]),
             )
-    return dict(grid=result, other=extra)
+    return dict(grid=result, other=extra, ordinary=ordinary)
 
 
 if __name__ == "__main__":
@@ -167,7 +180,7 @@ if __name__ == "__main__":
             print(
                 backend,
                 fast,
-                [g[f"0/1.0/{l}{h}/012"]["miss"] for l, h in INTERVALS],
+                [g[f"0/1.0/{lower}{h}/012"]["miss"] for lower, h in INTERVALS],
                 g["1/1.0/01/012"]["false_positive"],
                 report["other"]["plane21"],
                 flush=True,
@@ -175,3 +188,10 @@ if __name__ == "__main__":
             reports[backend + str(fast)] = report
             args.output.write_text(json.dumps(reports, indent=1) + "\n")
             ti.reset()
+            for key, row in g.items():
+                assert not any(row[k] for k in ("false_positive", "miss", "box_miss", "scan_wrong", "tree_wrong")), (
+                    key,
+                    row,
+                )
+            for key, row in report["other"].items():
+                assert row["false_positive"] == row["miss"] == 0, (key, row)

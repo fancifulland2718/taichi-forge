@@ -293,18 +293,109 @@ def _finish_ray(hit):
 
 
 @_ti.func
-def _ray_triangle(o, d, a, b, c, lo, hi):
-    # Shear along the dominant direction so the ray projects to the
-    # origin. Each edge function depends only on its two endpoints.
-    # Reject collapsed or parallel source geometry before the shear.
-    # A contracted product difference of identical projected points may
-    # otherwise leave a nonzero determinant.
-    facing = (b - a).cross(c - a).dot(d)
-    a, b, c = a - o, b - o, c - o
+def _ray_depth(num, den):
+    # Positive denominator. Normalize using integers, then emit the 23
+    # fraction bits. Keep the side of the rounded value for closed tests.
+    t, side = 0.0, 0
+    if num != 0:
+        r = _ti.abs(num)
+        exp = 127
+        while r < den:
+            r *= 2
+            exp -= 1
+        while r >= 2 * den:
+            den *= 2
+            exp += 1
+        r -= den
+        bits = 0
+        k = 0
+        while k < 23:
+            r *= 2
+            bits *= 2
+            if r >= den:
+                r -= den
+                bits += 1
+            k += 1
+        if r != 0:
+            side = 1
+            if 2 * r > den or (2 * r == den and (bits & 1) != 0):
+                bits += 1
+                side = -1
+        t = _ti.bit_cast((exp << 23) + bits, _ti.f32)
+        if num < 0:
+            t, side = -t, -side
+    return t, side
+
+
+@_ti.func
+def _lattice_ray(o, d, a, b, c, lo, hi):
+    # Change units by an exact power of two. Never snap geometry.
+    # Coordinates and direction < 2^13, origin < 2^28. Edge differences
+    # < 2^14, offsets < 2^29, hence every determinant < 6 * 2^57.
+    peak = _ti.max(_ti.abs(a), _ti.abs(b), _ti.abs(c), _ti.abs(o), _ti.abs(d)).max()
+    exp = _ti.bit_cast(peak, _ti.i32) >> 23
+    scale = _ti.bit_cast((266 - _ti.max(28, _ti.min(240, exp))) << 23, _ti.f32)
+    a, b, c, d, o = a * scale, b * scale, c * scale, d * scale, o * (scale * 32768.0)
+    ia, ib, ic, idr, io = (
+        _ti.cast(a, _ti.i32),
+        _ti.cast(b, _ti.i32),
+        _ti.cast(c, _ti.i32),
+        _ti.cast(d, _ti.i32),
+        _ti.cast(o, _ti.i32),
+    )
+    fits = (
+        exp >= 28
+        and exp <= 240
+        and (ia == a).all()
+        and (ib == b).all()
+        and (ic == c).all()
+        and (idr == d).all()
+        and (io == o).all()
+    )
+    ok, front, t = False, False, 0.0
+    weights = _ti.Vector([0.0, 0.0, 0.0])
+    if fits:
+        e, f, r, v = (
+            _ti.cast(ib - ia, _ti.i64),
+            _ti.cast(ic - ia, _ti.i64),
+            _ti.cast(io - ia * 32768, _ti.i64),
+            _ti.cast(-idr, _ti.i64),
+        )
+        n = e.cross(f)
+        det = n.dot(v) * 32768
+        front = det > 0
+        if det != 0:
+            sign = _ti.select(front, 1, -1)
+            det = det * sign
+            u = e.cross(r).dot(v) * sign
+            w = r.cross(f).dot(v) * sign
+            if u >= 0 and w >= 0 and u + w <= det:
+                t, side = _ray_depth(n.dot(r) * sign, det)
+                ok = (lo < t or (lo == t and side >= 0)) and (t < hi or (hi == t and side <= 0))
+                weights = _ti.cast(_ti.Vector([det - u - w, w, u]), _ti.f32) / _ti.cast(det, _ti.f32)
+    return fits, ok, t, weights, front
+
+
+def _integer_rays():
+    if _ti.cfg.arch == _ti.vulkan:
+        return bool(_ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_int64"))
+    return _ti.lang.misc.is_extension_supported(_ti.cfg.arch, _ti.extension.data64)
+
+
+@_ti.func
+def _ray_test(o, direction, va, vb, vc, lo, hi):
+    # Shear in the dominant direction. Keep the original coordinates for
+    # uncertain edge, parallel and endpoint tests only.
+    e, f, d = vb - va, vc - va, direction
+    normal = e.cross(f)
+    facing = normal.dot(d)
+    error_scale = 4e-6 * _ti.abs(e).max() * _ti.abs(f).max()
+    uncertain = _ti.abs(facing) <= error_scale * _ti.abs(d).max()
+    a, b, c = va - o, vb - o, vc - o
     if _ti.abs(d.x) > _ti.abs(d.z) and _ti.abs(d.x) >= _ti.abs(d.y):
-        a, b, c, d = a.yzx, b.yzx, c.yzx, d.yzx
+        a, b, c, d, normal = a.yzx, b.yzx, c.yzx, d.yzx, normal.yzx
     elif _ti.abs(d.y) > _ti.abs(d.z):
-        a, b, c, d = a.zxy, b.zxy, c.zxy, d.zxy
+        a, b, c, d, normal = a.zxy, b.zxy, c.zxy, d.zxy, normal.zxy
     valid, front = False, False
     t = 0.0
     weights = _ti.Vector([0.0, 0.0, 0.0])
@@ -313,18 +404,39 @@ def _ray_triangle(o, d, a, b, c, lo, hi):
         x = _ti.Vector([a.x, b.x, c.x]) - (d.x / d.z) * z
         y = _ti.Vector([a.y, b.y, c.y]) - (d.y / d.z) * z
         edges = x.cross(y)
-        if _ti.abs(edges).min() < _ti.abs(x).max() * _ti.abs(y).max() * (1.0 / 4096.0):
+        edge_scale = _ti.abs(x).max() * _ti.abs(y).max()
+        if _ti.abs(edges).min() < edge_scale * (1.0 / 4096.0):
             xh, xl = _split(x)
             yh, yl = _split(y)
             edges = _cross_parts(xh, xl, yh, yl)
+        uncertain = uncertain or _ti.abs(edges).min() <= 4.0e-6 * edge_scale
         det = edges.sum()
         if det != 0.0 and (edges.min() >= 0.0 or edges.max() <= 0.0):
             weights = edges / det
-            # Use the same reference depth for all vertices of a flat
-            # axial face, including exact closed interval endpoints.
-            t = (z[0] + weights[1] * (z[1] - z[0]) + weights[2] * (z[2] - z[0])) / d.z
-            front = (det < 0.0) != (d.z < 0.0)
+            # Fixed plane anchor for reversed winding and cyclic orders.
+            anchor = _ti.select(a.z <= b.z, a, b)
+            anchor = _ti.select(c.z < anchor.z, c, anchor)
+            t = normal.dot(anchor) / facing
+            if z.min() == z.max():
+                t = z[0] / d.z
+            front = facing < 0.0
+            # Test the plane residual before division. Grazing incidence
+            # magnifies even small errors in the numerator.
+            margin = error_scale * (_ti.abs(anchor).max() + _ti.abs(t * d.z))
+            uncertain = uncertain or _ti.min(_ti.abs(lo - t), _ti.abs(hi - t)) * _ti.abs(facing) <= margin
             valid = lo <= t and t <= hi
+    refined = False
+    if _ti.static(_integer_rays()):
+        if uncertain:
+            refined, ok, depth, w, side = _lattice_ray(o, direction, va, vb, vc, lo, hi)
+            if refined:
+                valid, t, weights, front = ok, depth, w, side
+    return valid, t, weights, front, uncertain, refined
+
+
+@_ti.func
+def _ray_triangle(o, d, a, b, c, lo, hi):
+    valid, t, weights, front, _, _ = _ray_test(o, d, a, b, c, lo, hi)
     return valid, t, weights, front
 
 
@@ -376,11 +488,11 @@ class _Surface:
         return _finish_hit(hit)
 
     @_ti.func
-    def _ray_candidate(self, o, d, positions: _ti.template(), i, lo, hit):
+    def _ray_candidate(self, o, d, positions: _ti.template(), i, lo, hi, hit):
         ids = self.indices(i)
-        valid, t, w, front = _ray_triangle(o, d, positions[ids[0]], positions[ids[1]], positions[ids[2]], lo, hit.t)
+        valid, t, w, front = _ray_triangle(o, d, positions[ids[0]], positions[ids[1]], positions[ids[2]], lo, hi)
         source = self.source_face[i]
-        if valid and (hit.index < 0 or t < hit.t or source < hit.face):
+        if valid and (hit.index < 0 or t < hit.t or (t == hit.t and source < hit.face)):
             hit.index, hit.face, hit.t = i, source, t
             hit.weights, hit.front_facing = w, front
         return hit
@@ -391,7 +503,7 @@ class _Surface:
         hit = _ray_hit(t_max)
         i = 0
         while i < self.count:
-            hit = self._ray_candidate(origin, direction, positions, i, t_min, hit)
+            hit = self._ray_candidate(origin, direction, positions, i, t_min, t_max, hit)
             i += 1
         return _finish_ray(hit)
 
@@ -609,9 +721,10 @@ class _BVH:
 
     @_ti.func
     def _walk(self, p, positions: _ti.template(), hit, ray: _ti.template(), d, t_min):
-        best = 0.0
+        best, t_max = 0.0, 0.0
         if _ti.static(ray):
             best = hit.t
+            t_max = hit.t
         else:
             best = hit.distance_squared
         node, pending = 1, 0
@@ -629,7 +742,7 @@ class _BVH:
             else:
                 i = self._order[node - self._n]
                 if _ti.static(ray):
-                    hit = self.surface._ray_candidate(p, d, positions, i, t_min, hit)
+                    hit = self.surface._ray_candidate(p, d, positions, i, t_min, t_max, hit)
                     best = hit.t
                 else:
                     hit = self.surface._consider(p, positions, i, hit)
