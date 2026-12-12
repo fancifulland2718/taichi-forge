@@ -266,19 +266,21 @@ def test_replay_and_live_ndarrays():
     vec = ti.types.ndarray(ti.math.vec3, ndim=1)
 
     @ti.kernel
-    def step(
-        pos: vec,
-        vel: vec,
-        attr: ti.types.ndarray(ti.f32, 1),
-        force: vec,
-        volume: ti.types.ndarray(ti.f32, 2),
-        out: ti.types.ndarray(ti.math.vec4, 1),
-        slot: ti.i32,
-    ):
+    def cell_volumes(pos: vec, volume: ti.types.ndarray(ti.f32, 2), slot: ti.i32):
         for i in cv:
             v = cv[i]
             origin = pos[v[0]]
             volume[slot, i] = (pos[v[1]] - origin).cross(pos[v[2]] - origin).dot(pos[v[3]] - origin) / 6.0
+
+    @ti.kernel
+    def contact(
+        pos: vec,
+        vel: vec,
+        attr: ti.types.ndarray(ti.f32, 1),
+        force: vec,
+        out: ti.types.ndarray(ti.math.vec4, 1),
+        slot: ti.i32,
+    ):
         p = ti.math.vec3(1, 2, 1) / 3.0
         q = surface.closest_point(p, pos)
         speed = surface.interpolate(q, vel)
@@ -298,13 +300,17 @@ def test_replay_and_live_ndarrays():
         expected = np.linalg.det(xyz[:, 1:] - xyz[:, :1]) / 6.0
         np.testing.assert_allclose(volumes.to_numpy(), np.tile(expected, (3, 1)), atol=1e-6)
 
-    step(a, **args, slot=0)
+    def step(pos, slot):
+        cell_volumes(pos, volumes, slot)
+        contact(pos, velocities, color, forces, result, slot)
+
+    step(a, 0)
     forces.fill(0)
     runtime = ti.lang.impl.get_runtime()
     compiled = runtime.get_num_compiled_functions()
     before = ti.runtime.stats()
     for slot, state in enumerate(configs):
-        step(state.positions, **args, slot=slot)
+        step(state.positions, slot)
     after = ti.runtime.stats()
     assert runtime.get_num_compiled_functions() == compiled
     assert before.transfer == after.transfer
@@ -315,15 +321,18 @@ def test_replay_and_live_ndarrays():
         return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, dtype, ndim=ndim)
 
     builder = ti.graph.GraphBuilder()
+    # One dispatch alone is below the Vulkan backend's replay threshold.
+    pos_arg = array("pos", ti.math.vec3)
+    slot_arg = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "slot", ti.i32)
+    builder.dispatch(cell_volumes, pos_arg, array("volume", ti.f32, 2), slot_arg)
     builder.dispatch(
-        step,
-        array("pos", ti.math.vec3),
+        contact,
+        pos_arg,
         array("vel", ti.math.vec3),
         array("attr", ti.f32),
         array("force", ti.math.vec3),
-        array("volume", ti.f32, 2),
         array("out", ti.math.vec4),
-        ti.graph.Arg(ti.graph.ArgKind.SCALAR, "slot", ti.i32),
+        slot_arg,
     )
     graph = builder.compile()
     forces.fill(0)
@@ -335,8 +344,17 @@ def test_replay_and_live_ndarrays():
     after = ti.runtime.stats()
     assert after.submission.graph_submissions - before.submission.graph_submissions == 3
     check()
+    # Reuse the first binding after completion. Observe actual native
+    # replays separately from successful Graph.run calls.
+    fixed = dict(args, pos=a, slot=0)
+    if ti.cfg.arch == ti.vulkan:
+        for _ in range(8):
+            graph.run(fixed)
+        ti.sync()
     a.from_numpy(moved)
-    graph.run(dict(args, pos=a, slot=0))
+    graph.run(fixed)
+    if ti.cfg.arch in (ti.cuda, ti.vulkan):
+        assert ti.runtime.stats().graph.replays > before.graph.replays
     assert result.to_numpy()[0, 0] == pytest.approx(11 / 3, abs=2e-6)
 
 

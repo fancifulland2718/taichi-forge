@@ -42,7 +42,7 @@ print(distance())  # 0.5
 
 保留 `load_meta`、`generate_meta`、`_create_instance`、旧 builder 和 `MeshInstance`。在支持 `ti.extension.mesh` 的后端，`Mesh.from_mesh_instance(model, model.verts.position)` 用一次 mesh-for 取得 CV 或 FV 的全局 ID，读回连接表并建立独立快照，不读回借用的位置。省略位置则复制文件中的初值。重排代理在索引和整表导入导出时应用 g2r，`get_member_field` 仍提供物理存储。普通几何路径不调用 mesh-for。
 
-[回归测试](../../tests/python/test_geometry.py) 覆盖新路径的 JIT、Graph 与 MeshInstance 接入。旧 AOT Mesh 测试覆盖关系表、属性快照和后缀梯度。新几何的 AOT 导出和反向传播尚未验证。
-[CUDA 最小复现](../../tests/python/mesh_local_vec3_probe.py) 可分别不加参数和加 `--local` 运行，对照旧 mesh-for 的向量属性缓存。接入测试对标量属性使用 `mesh_local`，向量位置直接读取。
+[回归测试](../../tests/python/test_geometry.py) 覆盖新路径的 JIT、Graph 与 MeshInstance 接入。体积与接触分成两次 dispatch，测试分别检查输出和原生重放计数。当前 Vulkan 单次 dispatch 会因 `insufficient_dispatches` 回退，单看 `Graph.run` 成功不能证明发生原生重放。旧 AOT Mesh 测试覆盖关系表、属性快照和后缀梯度。新几何的 AOT 导出和反向传播尚未验证。
+[CUDA 最小复现](../../tests/python/mesh_local_vec3_probe.py) 可分别不加参数和加 `--local` 运行，对照旧 mesh-for 的向量属性缓存。在 4060 Laptop 的 CUDA 上，加开关会触发 `promoted_type` 的 f32 与 vec3 类型冲突。接入测试对标量属性使用 `mesh_local`，向量位置直接读取。
 
 后续 BVH 需要按面表建立叶到源面映射、按构形更新包围盒和按距离下界剪枝的候选遍历。候选仍使用同一三角形函数，等距时不能提前剪掉更小的源面 ID。HashGrid 需要点 ID、位置、网格尺度、构形更新和按半径遍历候选的接口。两者的空间索引应随构形显式更新，不能仅按拓扑或地址缓存。
