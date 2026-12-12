@@ -300,10 +300,11 @@ def test_periodic_sampling_reset_and_unscaled_summary(arch, monkeypatch, capsys)
         ti.reset()
 
 
-def test_even_sampling_period_reaches_alternating_tasks(monkeypatch):
+@pytest.mark.parametrize("stride", [2, 16])
+def test_even_sampling_period_reaches_alternating_tasks(monkeypatch, stride):
     if ti.cpu not in test_utils.expected_archs():
         pytest.skip("CPU excluded")
-    monkeypatch.setenv("TI_KERNEL_PROFILER_SAMPLE_EVERY", "2")
+    monkeypatch.setenv("TI_KERNEL_PROFILER_SAMPLE_EVERY", str(stride))
     ti.init(arch=ti.cpu, kernel_profiler=True, offline_cache=False)
     try:
         state = ti.field(ti.i32, shape=())
@@ -323,18 +324,19 @@ def test_even_sampling_period_reaches_alternating_tasks(monkeypatch):
             first()
             second()
         summary = ti.profiler.kernel_profiler_summary(include_names=True)
-        assert summary["coverage"]["recorded_tasks"] == 16
+        assert summary["coverage"]["sampling_opportunities"] == 32
+        assert summary["coverage"]["recorded_tasks"] == 32 // stride
         assert len(summary["intervals"]) == 2
         # Repeating an identical tiny window always selects its first slot.
         # Only a continuous window allows the sampling phase to advance.
-        for _ in range(3):
+        for _ in range(5):
             ti.profiler.clear_kernel_profiler_info()
             first()
             second()
             short = ti.profiler.kernel_profiler_summary(include_names=True)
             assert short["coverage"]["sampling_opportunities"] == 2
             assert len(short["intervals"]) == 1 and "first" in short["intervals"][0]["name"]
-        assert state[None] == 60
+        assert state[None] == 66
     finally:
         ti.reset()
 
