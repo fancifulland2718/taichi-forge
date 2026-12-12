@@ -161,6 +161,39 @@ def _edges(p, a, b, c):
 
 
 @_ti.func
+def _split(x):
+    # Retain twelve significant bits. Products of two high parts are exact.
+    high = _ti.Vector([0.0, 0.0, 0.0])
+    for k in _ti.static(range(3)):
+        high[k] = _ti.bit_cast(_ti.bit_cast(x[k], _ti.i32) & -4096, _ti.f32)
+    return high, x - high
+
+
+@_ti.func
+def _split_difference(a, origin, delta):
+    # Subtract the quantized coordinates in parts. Splitting only the
+    # already rounded delta loses bits on rotated or translated inputs.
+    h, _ = _split(delta)
+    ah, al = _split(a)
+    oh, ol = _split(origin)
+    coarse = (ah - oh) - h
+    for k in _ti.static(range(3)):
+        coarse[k] = _ti.bit_cast(_ti.bit_cast(coarse[k], _ti.i32) & -2, _ti.f32)
+    return h, coarse + (al - ol)
+
+
+@_ti.func
+def _cross_parts(a, da, b, db):
+    major = a.cross(b)
+    minor = a.cross(db) + da.cross(b) + da.cross(db)
+    # A bit boundary keeps fast-math from folding the correction back
+    # into the large products. Discard at most one ULP of the correction.
+    for k in _ti.static(range(3)):
+        minor[k] = _ti.bit_cast(_ti.bit_cast(minor[k], _ti.i32) & -2, _ti.f32)
+    return major + minor
+
+
+@_ti.func
 def closest_point_triangle(p, a, b, c):
     """Closest point, weights in input order and squared distance (vec3f).
 
@@ -181,11 +214,24 @@ def closest_point_triangle(p, a, b, c):
     e, f, r = left - origin, right - origin, p - origin
     n = e.cross(f)
     area2 = n.dot(n)
+    # The altitude relative to the longest side controls cancellation.
+    # Keep the ordinary path free of split products.
+    longest = _ti.max(x, y, z)
+    hard = area2 < (longest * (1.0 / 256.0)) ** 2
+    v, w = 0.0, 0.0
+    if hard:
+        eh, el = _split_difference(left, origin, e)
+        fh, fl = _split_difference(right, origin, f)
+        rh, rl = _split_difference(p, origin, r)
+        n = _cross_parts(eh, el, fh, fl)
+        area2 = n.dot(n)
+        if area2 > 0.0:
+            v = _cross_parts(rh, rl, fh, fl).dot(n) / area2
+            w = _cross_parts(eh, el, rh, rl).dot(n) / area2
     weights = _ti.Vector([0.0, 0.0, 0.0])
     point = origin
     inside = False
-    if area2 > 0.0:
-        v, w = 0.0, 0.0
+    if not hard and area2 > 0.0:
         # Remove the component along the longer basis vector before
         # resolving the coefficient of the shorter one.
         if e.norm_sqr() < f.norm_sqr():
@@ -194,6 +240,7 @@ def closest_point_triangle(p, a, b, c):
         else:
             v = r.cross(f).dot(n) / area2
             w = e.cross(r - v * e).dot(n) / area2
+    if area2 > 0.0:
         u = 1.0 - v - w
         if u >= 0.0 and v >= 0.0 and w >= 0.0:
             weights = _ti.Vector([u, v, w])
@@ -201,7 +248,10 @@ def closest_point_triangle(p, a, b, c):
                 weights = weights.zxy
             elif pivot == 2:
                 weights = weights.yzx
-            point = p - n * (r.dot(n) / area2)
+            residual = r
+            if hard:
+                residual = r - v * e - w * f
+            point = p - n * (residual.dot(n) / area2)
             inside = True
     if not inside:
         point, weights = _edges(p, a, b, c)
