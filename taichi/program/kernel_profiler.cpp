@@ -12,6 +12,8 @@
 namespace taichi::lang {
 
 KernelProfilerBase::KernelProfilerBase() {
+  sample_every_ = std::max(
+      1, get_environ_config("TI_KERNEL_PROFILER_SAMPLE_EVERY", 1));
   const int configured = get_environ_config(
       "TI_KERNEL_PROFILER_MAX_RECORDS",
       static_cast<int>(kDefaultRecordCapacity));
@@ -135,24 +137,30 @@ class DefaultProfiler : public KernelProfilerBase {
   }
 
   void clear() override {
-    // sync(); //decoupled: trigger from the foront end
+    reset_sampling();
     total_time_ms_ = 0;
     traced_records_.clear();
     statistical_results_.clear();
   }
 
   void start(const std::string &kernel_name) override {
+    measuring_ = sample();
+    if (!measuring_)
+      return;
     start_t_ = Time::get_time();
     event_name_ = kernel_name;
   }
 
   void stop() override {
+    if (!measuring_)
+      return;
     auto t = Time::get_time() - start_t_;
     auto ms = t * 1000.0;
     insert_record(event_name_, ms);
   }
 
  private:
+  bool measuring_{false};
   double start_t_;
   std::string event_name_;
 };

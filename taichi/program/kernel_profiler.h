@@ -58,6 +58,42 @@ class KernelProfilerBase {
 
   KernelProfilerBase();
 
+  // Advance once per eligible task or native CUDA replay, before acquiring
+  // timing resources. The disabled profiler has no instance.
+  bool sample() noexcept {
+    if (!timing_available_) {
+      return false;
+    }
+    if (sample_every_ == 1)
+      return true;
+    // Fixed stride can permanently miss e.g. every range_for following a
+    // serial task. Rotate the selected slot with a Weyl sequence. The first
+    // interval is always selected and each full block contributes one.
+    const auto index = sample_index_++;
+    const auto phase =
+        static_cast<std::uint32_t>(index / sample_every_) * 2654435769u;
+    const auto slot = (std::uint64_t{phase} * sample_every_) >> 32;
+    return index % sample_every_ == slot;
+  }
+  void reset_sampling() noexcept { sample_index_ = 0; }
+  std::uint32_t sample_every() const noexcept { return sample_every_; }
+  void set_timestamp_capability(std::uint32_t bits, double period_ns) {
+    timestamp_bits_ = bits;
+    timestamp_period_ns_ = period_ns;
+    timing_available_ = bits > 0 && bits <= 64 && period_ns > 0;
+  }
+  bool timing_available() const noexcept { return timing_available_; }
+  std::uint32_t timestamp_bits() const noexcept { return timestamp_bits_; }
+  double timestamp_period_ns() const noexcept { return timestamp_period_ns_; }
+
+ private:
+  std::uint32_t sample_every_{1};
+  std::uint64_t sample_index_{0};
+  std::uint32_t timestamp_bits_{0};
+  double timestamp_period_ns_{0};
+  bool timing_available_{true};
+
+ public:
   // Needed for the CUDA backend since we need to know which task to "stop"
   using TaskHandle = void *;
 

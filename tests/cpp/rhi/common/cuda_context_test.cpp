@@ -179,6 +179,14 @@ TEST(CUDAContext,
   KernelProfilerCUDA profiler(true);
   context.set_profiler(&profiler);
   auto saved = driver.event_record;
+  auto saved_wait = driver.event_synchronize;
+  auto saved_create = driver.event_create;
+  static decltype(saved_wait) *wait;
+  static decltype(saved_create) *create;
+  static int waits, creates;
+  waits = creates = 0;
+  wait = &saved_wait;
+  create = &saved_create;
   static decltype(saved) *record_event;
   static void *expected_stream;
   static int mismatches;
@@ -189,14 +197,28 @@ TEST(CUDAContext,
     CUDAContext &context;
     CUDADriver &driver;
     decltype(saved) original;
+    decltype(saved_wait) original_wait;
+    decltype(saved_create) original_create;
     void *stream, *module;
     ~Restore() {
       context.set_profiler(nullptr);
       driver.event_record = original;
+      driver.event_synchronize = original_wait;
+      driver.event_create = original_create;
       driver.stream_destroy.call(stream);
       driver.module_unload.call(module);
     }
-  } restore{context, driver, saved, stream, module};
+  } restore{context, driver, saved, saved_wait, saved_create, stream, module};
+  auto observe_wait = +[](void *event) -> uint32_t {
+    ++waits;
+    return wait->call_concurrent(event);
+  };
+  auto observe_create = +[](void **event, uint32_t flags) -> uint32_t {
+    ++creates;
+    return create->call_concurrent(event, flags);
+  };
+  driver.event_synchronize.set(reinterpret_cast<void *>(observe_wait));
+  driver.event_create.set(reinterpret_cast<void *>(observe_create));
   auto observe = +[](void *event, void *recorded_stream) -> uint32_t {
     if (recorded_stream != expected_stream)
       ++mismatches;
@@ -210,7 +232,9 @@ TEST(CUDAContext,
   EXPECT_EQ(profiler.record_count(), 0u);
   context.launch(function, "profiled_retry", {}, {}, 1, 1, 0, stream);
   EXPECT_EQ(mismatches, 0);
+  EXPECT_EQ(waits, 0);
   profiler.update();
+  EXPECT_EQ(waits, 1);
   auto records = profiler.get_traced_records();
   ASSERT_EQ(records.size(), 1u);
   EXPECT_EQ(records.front().name, "profiled_retry");
@@ -221,6 +245,22 @@ TEST(CUDAContext,
   driver.stream_end_capture(stream, &graph);
   driver.graph_destroy(graph);
   EXPECT_EQ(profiler.record_count(), 1u);
+
+  profiler.clear();
+  const int before = creates;
+  for (int i = 0; i < 3; ++i)
+    context.launch(function, "batch", {}, {}, 1, 1, 0, stream);
+  EXPECT_EQ(creates, before + 4);  // one recycled pair, two new pairs
+  EXPECT_EQ(waits, 1);
+  profiler.sync();
+  profiler.update();
+  EXPECT_EQ(waits, 2);
+  EXPECT_EQ(profiler.record_count(), 3u);
+  profiler.clear();
+  context.launch(function, "reuse", {}, {}, 1, 1, 0, stream);
+  EXPECT_EQ(creates, before + 4);
+  profiler.sync();
+  EXPECT_EQ(waits, 3);
 }
 
 TEST(CUDAVersion, ReportsTheBundledLibdeviceCompatibilityVersion) {

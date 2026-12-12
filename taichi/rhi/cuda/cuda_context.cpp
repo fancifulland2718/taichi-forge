@@ -372,7 +372,7 @@ void CUDAContext::launch(void *func,
   if ((profiler_ || debug_) && stream)
     driver_.stream_get_capture_info_v2(stream, &capture_status, nullptr,
                                        nullptr, nullptr, nullptr);
-  if (profiler_ && capture_status == 0) {
+  if (profiler_ && capture_status == 0 && profiler_->sample()) {
     auto *profiler = static_cast<KernelProfilerCUDA *>(profiler_);
     std::string primal_task_name, key;
     const bool demangled =

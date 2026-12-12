@@ -69,38 +69,23 @@ class KernelProfilerCUDA : public KernelProfilerBase {
 // default profiling toolkit
 class EventToolkit {
  public:
-  void update_record(uint32_t records_size_after_sync,
-                     std::vector<KernelProfileTracedRecord> &traced_records);
-  KernelProfilerBase::TaskHandle start_with_handle(
-      const std::string &kernel_name, void *stream = nullptr);
+  ~EventToolkit();
+  void update_record(uint32_t first,
+                     std::vector<KernelProfileTracedRecord> &records);
+  KernelProfilerBase::TaskHandle start_with_handle(void *stream);
   void discard_current() noexcept;
-  void update_timeline(
-      uint32_t first_record,
-      const std::vector<KernelProfileTracedRecord> &traced_records);
-  void clear() {
-    event_records_.clear();
-  }
 
  private:
   struct EventRecord {
-    std::string name;
-    float kernel_elapsed_time_in_ms{0.0};
-    float time_since_base{0.0};
     void *start_event{nullptr};
     void *stop_event{nullptr};
+    void *stream{nullptr};
   };
-  float64 base_time_{0.0};
-  void *base_event_{nullptr};
-  // for cuEvent profiling, clear after sync()
-  std::vector<EventRecord> event_records_;
-
- public:
-  EventRecord *get_current_event_record() {
-    return &(event_records_.back());
-  }
-  void *get_base_event() const {
-    return base_event_;
-  }
+  // Active prefix owns outstanding pairs. Retain only a bounded idle set.
+  static constexpr std::size_t kMaxIdlePairs = 4096;
+  std::vector<EventRecord> events_;
+  std::size_t pending_{0};
+  void release_from(std::size_t first) noexcept;
 };
 
 }  // namespace taichi::lang

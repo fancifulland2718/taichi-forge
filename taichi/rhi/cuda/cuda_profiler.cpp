@@ -1,5 +1,7 @@
 #include "taichi/rhi/cuda/cuda_profiler.h"
 #include "taichi/rhi/cuda/cuda_types.h"
+
+#include <unordered_set>
 #include "taichi/rhi/cuda/cuda_driver.h"
 #include "taichi/rhi/cuda/cuda_context.h"
 
@@ -31,6 +33,9 @@ bool KernelProfilerCUDA::set_profiler_toolkit(std::string toolkit_name) {
   sync();
   ProfilingToolkit set_toolkit = get_toolkit_enum(toolkit_name);
   TI_TRACE("profiler toolkit enum = {} >>> {}", int(tool_), int(set_toolkit));
+  if (set_toolkit == ProfilingToolkit::undef ||
+      (set_toolkit == ProfilingToolkit::cupti && sample_every() != 1))
+    return false;
   if (set_toolkit == tool_)
     return true;
 
@@ -130,7 +135,7 @@ void KernelProfilerCUDA::trace(KernelProfilerBase::TaskHandle &task_handle,
   traced_records_.push_back(std::move(record));
   if (tool_ == ProfilingToolkit::event) {
     try {
-      task_handle = event_toolkit_->start_with_handle(kernel_name, stream);
+      task_handle = event_toolkit_->start_with_handle(stream);
     } catch (...) {
       traced_records_.pop_back();
       throw;
@@ -149,8 +154,9 @@ void KernelProfilerCUDA::stop(KernelProfilerBase::TaskHandle handle) {
 }
 
 void KernelProfilerCUDA::launch_graph(void *executable, void *stream) {
+  auto submission = CUDAContext::get_instance().get_submission_lock_guard();
   auto &driver = CUDADriver::get_instance();
-  if (tool_ != ProfilingToolkit::event) {
+  if (tool_ != ProfilingToolkit::event || !sample()) {
     driver.graph_launch(executable, stream);
     return;
   }
@@ -159,35 +165,24 @@ void KernelProfilerCUDA::launch_graph(void *executable, void *stream) {
   // and never add synthetic per-node records (conditional trips are dynamic).
   KernelProfileTracedRecord record;
   record.name = "__cuda_graph_replay__";
-  auto handle = event_toolkit_->start_with_handle(record.name, stream);
+  traced_records_.push_back(std::move(record));
+  TaskHandle handle = nullptr;
   try {
+    handle = event_toolkit_->start_with_handle(stream);
     driver.graph_launch(executable, stream);
     stop_on_stream(handle, stream);
   } catch (...) {
-    event_toolkit_->discard_current();
+    if (handle)
+      event_toolkit_->discard_current();
+    traced_records_.pop_back();
     throw;
   }
-  traced_records_.push_back(std::move(record));
 }
 
 void KernelProfilerCUDA::stop_on_stream(KernelProfilerBase::TaskHandle handle,
                                        void *stream) {
   if (tool_ == ProfilingToolkit::event) {
     CUDADriver::get_instance().event_record(handle, stream);
-    CUDADriver::get_instance().event_synchronize(handle);
-
-    // get elapsed time and destroy events
-    auto record = event_toolkit_->get_current_event_record();
-    CUDADriver::get_instance().event_elapsed_time(
-        &record->kernel_elapsed_time_in_ms, record->start_event, handle);
-    CUDADriver::get_instance().event_elapsed_time(
-        &record->time_since_base, event_toolkit_->get_base_event(),
-        record->start_event);
-
-    CUDADriver::get_instance().event_destroy(record->start_event);
-    record->start_event = nullptr;
-    CUDADriver::get_instance().event_destroy(record->stop_event);
-    record->stop_event = nullptr;
   }
 }
 
@@ -214,19 +209,25 @@ bool KernelProfilerCUDA::statistics_on_traced_records() {
 }
 
 void KernelProfilerCUDA::sync() {
-  // Public profiler queries can run with no current CUDA context, or with an
-  // application's unrelated context. Synchronize the profiler's owner and
-  // restore the caller just as ordinary Forge submissions do.
-  auto context_guard = CUDAContext::get_instance().get_guard();
-  CUDADriver::get_instance().stream_synchronize(nullptr);
+  if (tool_ == ProfilingToolkit::event) {
+    update();
+  } else {
+    auto context_guard = CUDAContext::get_instance().get_guard();
+    CUDADriver::get_instance().stream_synchronize(nullptr);
+  }
 }
 
 void KernelProfilerCUDA::update() {
   if (tool_ == ProfilingToolkit::event) {
+    auto &context = CUDAContext::get_instance();
+    auto submission = context.get_submission_lock_guard();
+    if (records_size_after_sync_ == traced_records_.size())
+      return;
+    auto guard = context.get_guard();
     event_toolkit_->update_record(records_size_after_sync_, traced_records_);
-    event_toolkit_->update_timeline(records_size_after_sync_, traced_records_);
+    records_size_after_sync_ = traced_records_.size();
     statistics_on_traced_records();
-    event_toolkit_->clear();
+    return;
   } else if (tool_ == ProfilingToolkit::cupti) {
     auto context_guard = CUDAContext::get_instance().get_guard();
     TI_ERROR_IF(!cupti_toolkit_->update_record(records_size_after_sync_,
@@ -240,8 +241,8 @@ void KernelProfilerCUDA::update() {
 }
 
 void KernelProfilerCUDA::clear() {
-  // sync(); //decoupled: trigger from the foront end
   update();
+  reset_sampling();
   total_time_ms_ = 0;
   records_size_after_sync_ = 0;
   records_size_after_statistics_ = 0;
@@ -334,36 +335,42 @@ bool KernelProfilerCUDA::record_kernel_attributes(void *kernel,
 }
 #endif
 
-// default profiling toolkit : cuEvent
-// for now put it together with KernelProfilerCUDA
 #if defined(TI_WITH_CUDA)
-KernelProfilerBase::TaskHandle EventToolkit::start_with_handle(
-    const std::string &kernel_name, void *stream) {
-  auto &driver = CUDADriver::get_instance();
-  if (!base_event_) {
-    // Calibrate once, outside the measured interval, on the submission stream.
-    // Reusing the event preserves the original 100 warm-up samples.
-    void *base = nullptr;
-    driver.event_create(&base, CU_EVENT_DEFAULT);
-    try {
-      for (int i = 0; i < 100; ++i) {
-        driver.event_record(base, stream);
-        driver.event_synchronize(base);
-      }
-    } catch (...) {
-      driver.event_destroy.call(base);
-      throw;
-    }
-    constexpr float64 cuda_time_offset = 3e-4;
-    base_time_ = Time::get_time() + cuda_time_offset;
-    base_event_ = base;
-  }
-
-  event_records_.push_back(EventRecord{kernel_name});
-  auto &record = event_records_.back();
+EventToolkit::~EventToolkit() {
+  if (events_.empty())
+    return;
   try {
-    driver.event_create(&record.start_event, CU_EVENT_DEFAULT);
-    driver.event_create(&record.stop_event, CU_EVENT_DEFAULT);
+    CUDAContext::check_runtime_health();
+    auto guard = CUDAContext::get_instance().get_guard();
+    release_from(0);
+  } catch (...) {
+    // Context teardown owns any remaining handles after a fatal error.
+  }
+}
+
+void EventToolkit::release_from(std::size_t first) noexcept {
+  auto &driver = CUDADriver::get_instance();
+  while (events_.size() > first) {
+    auto &record = events_.back();
+    if (record.start_event)
+      driver.event_destroy.call(record.start_event);
+    if (record.stop_event)
+      driver.event_destroy.call(record.stop_event);
+    events_.pop_back();
+  }
+}
+
+KernelProfilerBase::TaskHandle EventToolkit::start_with_handle(void *stream) {
+  auto &driver = CUDADriver::get_instance();
+  if (pending_ == events_.size())
+    events_.emplace_back();
+  auto &record = events_[pending_++];
+  try {
+    if (!record.start_event) {
+      driver.event_create(&record.start_event, CU_EVENT_DEFAULT);
+      driver.event_create(&record.stop_event, CU_EVENT_DEFAULT);
+    }
+    record.stream = stream;
     driver.event_record(record.start_event, stream);
   } catch (...) {
     discard_current();
@@ -373,76 +380,32 @@ KernelProfilerBase::TaskHandle EventToolkit::start_with_handle(
 }
 
 void EventToolkit::discard_current() noexcept {
-  auto &record = event_records_.back();
+  // Never recycle an incomplete pair. CUDA allows asynchronous destruction.
+  release_from(--pending_);
+}
+
+void EventToolkit::update_record(
+    uint32_t first, std::vector<KernelProfileTracedRecord> &records) {
+  TI_ASSERT(first + pending_ == records.size());
   auto &driver = CUDADriver::get_instance();
-  if (record.start_event)
-    driver.event_destroy.call(record.start_event);
-  if (record.stop_event)
-    driver.event_destroy.call(record.stop_event);
-  event_records_.pop_back();
-}
-
-void EventToolkit::update_record(
-    uint32_t records_size_after_sync,
-    std::vector<KernelProfileTracedRecord> &traced_records) {
-  uint32_t events_num = event_records_.size();
-  uint32_t records_num = traced_records.size();
-  TI_ERROR_IF(
-      records_size_after_sync + events_num != records_num,
-      "KernelProfilerCUDA::EventToolkitCUDA: event_records_.size({}) != "
-      "traced_records_.size({})",
-      records_size_after_sync + events_num, records_num);
-
-  uint32_t idx = 0;
-  for (auto &record : event_records_) {
-    // copy to traced_records_ then clear event_records_
-    traced_records[records_size_after_sync + idx].kernel_elapsed_time_in_ms =
-        record.kernel_elapsed_time_in_ms;
-    traced_records[records_size_after_sync + idx].time_since_base =
-        record.time_since_base;
-    idx++;
+  // A tail event covers earlier events only on its own stream. Keep all
+  // pairs live until every read succeeds so an interrupted query is retryable.
+  std::unordered_set<void *> waited;
+  for (auto i = pending_; i > 0; --i) {
+    const auto &event = events_[i - 1];
+    if (waited.insert(event.stream).second)
+      driver.event_synchronize(event.stop_event);
   }
-}
-
-void EventToolkit::update_timeline(
-    uint32_t first_record,
-    const std::vector<KernelProfileTracedRecord> &traced_records) {
-  if (Timelines::get_instance().get_enabled()) {
-    auto &timeline = Timeline::get_this_thread_instance();
-    for (std::size_t record_index = first_record;
-         record_index < traced_records.size(); ++record_index) {
-      const auto &record = traced_records[record_index];
-      // param of insert_event() :
-      // struct TimelineEvent @ taichi/taichi/system/timeline.h
-      timeline.insert_event({record.name, /*param_name=begin*/ true,
-                             base_time_ + record.time_since_base * 1e-3,
-                             "cuda"});
-      timeline.insert_event({record.name, /*param_name=begin*/ false,
-                             base_time_ + (record.time_since_base +
-                                           record.kernel_elapsed_time_in_ms) *
-                                              1e-3,
-                             "cuda"});
-    }
+  for (std::size_t i = 0; i < pending_; ++i) {
+    const auto &event = events_[i];
+    driver.event_elapsed_time(&records[first + i].kernel_elapsed_time_in_ms,
+                              event.start_event, event.stop_event);
   }
+  pending_ = 0;
+  release_from(kMaxIdlePairs);
 }
-
 #else
-KernelProfilerBase::TaskHandle EventToolkit::start_with_handle(
-    const std::string &kernel_name, void *stream) {
-  TI_NOT_IMPLEMENTED;
-}
-void EventToolkit::discard_current() noexcept {
-}
-void EventToolkit::update_record(
-    uint32_t records_size_after_sync,
-    std::vector<KernelProfileTracedRecord> &traced_records) {
-  TI_NOT_IMPLEMENTED;
-}
-void EventToolkit::update_timeline(
-    uint32_t first_record,
-    const std::vector<KernelProfileTracedRecord> &traced_records) {
-  TI_NOT_IMPLEMENTED;
-}
+EventToolkit::~EventToolkit() = default;
 #endif
 
 }  // namespace taichi::lang
