@@ -161,3 +161,79 @@ def test_frontend_error_preserves_the_original_reason():
     assert "invalid resource shape" in str(error.value)
     assert "Observed during kernel compile" in str(error.value)
     assert "test_execution_diagnostics.py" in str(error.value)
+
+
+@test_utils.test(arch=ti.cpu, kernel_profiler=True, offline_cache=False)
+def test_collection_fault_is_reported_before_more_backend_queries(monkeypatch):
+    prog = ti.lang.impl.get_runtime().prog
+
+    def fail(**kwargs):
+        prog._debug_inject_runtime_fault(-9, "private-wait", "private-original")
+        raise RuntimeError("private-error")
+
+    monkeypatch.setattr(ti.profiler, "kernel_profiler_summary", fail)
+    monkeypatch.setattr(ti.profiler, "query_cpu_scheduler_telemetry", lambda: pytest.fail("post-fault access"))
+    report = ti.runtime.diagnostic_report(collect_profiler=True, error=ValueError("primary"))
+    assert report["exception"] == {"type": "ValueError"}
+    assert report["fault"]["first_fault"]["backend_code"] == -9
+    assert report["unavailable_reasons"]["profiler"] == "collection_failed"
+    assert report["unavailable_reasons"]["statistics"] == "runtime_faulted"
+    assert "private-" not in json.dumps(report)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_ticket_report_does_not_poll_or_reassign_an_old_sequence(monkeypatch):
+    arch = ti.lang.impl.current_cfg().arch
+    value = ti.field(ti.i32, shape=())
+
+    @ti.kernel
+    def tick():
+        value[None] += 1
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(tick)
+    graph = builder.compile()
+    ticket = graph.submit({})
+    with monkeypatch.context() as patch:
+        patch.setattr(type(ticket), "wait", lambda self: pytest.fail("report waited"))
+        patch.setattr(type(ticket), "done", lambda self: pytest.fail("report polled"))
+        report = ti.runtime.diagnostic_report(ticket=ticket)
+    assert report["ticket"]["same_program"] and not report["ticket"]["origin_confirmed"]
+    assert report["program_domain"] == ticket.program_domain
+    assert report["ticket"]["sequence"] == ticket.sequence
+    ticket.wait()
+    assert value[None] == 1
+    ti.reset()
+    ti.init(arch=arch, enable_fallback=False)
+    fresh = ti.runtime.diagnostic_report(ticket=ticket)
+    assert not fresh["ticket"]["same_program"]
+    assert fresh["ticket"]["program_domain"] == report["program_domain"]
+
+
+def test_aot_load_failure_keeps_code_but_hides_paths(tmp_path):
+    from taichi_forge_runtime.aot import AotError, Runtime
+
+    bad = tmp_path / "private-broken.tcm"
+    bad.write_bytes(b"invalid archive")
+    with Runtime("cpu") as rt:
+        with pytest.raises(AotError) as exc:
+            rt.load_module(bad)
+        report = rt.diagnostic_report(artifact=bad, error=exc.value)
+        assert report["exception"] == {"type": "AotError", "code": exc.value.code}
+        assert exc.value.code != 0 and "private-broken" not in json.dumps(report)
+        assert rt.diagnostic_report(error=exc.value, include_sensitive=True)["exception"]["message"] == str(exc.value)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_device_capabilities_are_optional_in_a_failure_report(monkeypatch):
+    prog = ti.lang.impl.get_runtime().prog
+
+    def unavailable(self):
+        raise AttributeError("missing device properties")
+
+    monkeypatch.setattr(type(prog), "_vulkan_runtime_diagnostics", unavailable)
+    report = ti.runtime.diagnostic_report(error=ValueError("primary"))
+    assert report["exception"] == {"type": "ValueError"}
+    assert report["unavailable_reasons"]["device_capabilities"] == "AttributeError"
+    assert report["fault"]["state"] == "healthy"
+    assert "statistics" in report

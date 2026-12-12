@@ -19111,6 +19111,11 @@ class SubmissionTicket:
         return self._completion.backend
 
     @property
+    def program_domain(self):
+        """Owning JIT Program, available without polling or waiting."""
+        return self._completion.program_domain
+
+    @property
     def sequence(self):
         return self._completion.sequence
 

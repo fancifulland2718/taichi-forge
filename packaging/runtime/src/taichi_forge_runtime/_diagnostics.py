@@ -44,6 +44,7 @@ def runtime_report(backend, fault, *, include_sensitive, error):
         "fault": fault_facts(fault, include_sensitive),
         "sensitive_details": include_sensitive,
         "unavailable": [],
+        "unavailable_reasons": {},
     }
     if error is not None:
         result["exception"] = {"type": type(error).__name__}
@@ -60,4 +61,5 @@ def runtime_report(backend, fault, *, include_sensitive, error):
             result["build"] = contract
         except (AttributeError, RuntimeError, OSError):
             result["unavailable"].append("build")
+            result["unavailable_reasons"]["build"] = "contract_unavailable"
     return result

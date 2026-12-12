@@ -259,15 +259,20 @@ class Runtime:
             report["exception"]["code"] = error.code
         if artifact is not None:
             report["artifact"] = file_facts(artifact)
+            if report["artifact"] is None:
+                report["unavailable"].append("artifact")
+                report["unavailable_reasons"]["artifact"] = "file_unreadable"
         if fault.state == "healthy":
             try:
                 report["device_capabilities"] = {
                     str(key): value for key, value in self.device_capabilities().items()
                 }
-            except (RuntimeError, OSError):
+            except (AttributeError, RuntimeError, OSError) as exc:
                 report["unavailable"].append("device_capabilities")
+                report["unavailable_reasons"]["device_capabilities"] = type(exc).__name__
         else:
             report["unavailable"].append("device_capabilities")
+            report["unavailable_reasons"]["device_capabilities"] = "runtime_faulted"
         return report
 
     def _standalone_fault_snapshot(self):

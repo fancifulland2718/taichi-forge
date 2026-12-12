@@ -322,11 +322,13 @@ def _task_facts(task, include_sensitive):
     return result
 
 
-def diagnostic_report(*, tasks=(), error=None, collect_profiler=False, include_sensitive=False):
+def diagnostic_report(*, tasks=(), ticket=None, error=None, collect_profiler=False, include_sensitive=False):
     """Return a JSON-ready snapshot for sharing. Does not compile or launch tasks.
 
     Pass a previously obtained kernel or Graph task_manifest. Only explicit
     collect_profiler may wait. A faulted program skips device queries.
+    A JIT submission ticket supplies its own domain and sequence without a
+    poll. Task manifests supplied by the caller are static evidence only.
     """
     from taichi_forge._lib import core
     from taichi_forge.profiler import kernel_profiler_summary, query_cpu_scheduler_telemetry
@@ -351,12 +353,51 @@ def diagnostic_report(*, tasks=(), error=None, collect_profiler=False, include_s
         trace=prog._runtime_trace_snapshot(),
         tasks=[_task_facts(task, include_sensitive) for task in tasks],
     )
-    if fault.state != "healthy":
-        result["unavailable"].extend(["statistics", "device_capabilities", "completions", "profiler"])
+
+    def unavailable(key, reason):
+        result["unavailable"].append(key)
+        result["unavailable_reasons"][key] = reason
+
+    if ticket is not None:
+        from taichi_forge.graph import SubmissionTicket
+
+        if isinstance(ticket, SubmissionTicket):
+            result["ticket"] = dict(program_domain=ticket.program_domain, sequence=ticket.sequence,
+                                    same_program=ticket.program_domain == domain, origin_confirmed=False)
+        else:
+            unavailable("ticket", "not_a_jit_submission_ticket")
+    result["task_evidence"] = "caller_supplied_static_manifest" if result["tasks"] else "none"
+
+    def check_fault(snapshot, remaining):
+        if snapshot.state == "healthy":
+            return False
+        result["fault"] = fault_facts(snapshot, include_sensitive)
+        for key in remaining:
+            unavailable(key, "runtime_faulted")
+        return True
+
+    if check_fault(fault, ("statistics", "device_capabilities", "completions", "profiler")):
         return result
+    if collect_profiler:
+        try:
+            result["profiler"] = kernel_profiler_summary(include_names=include_sensitive)
+        except Exception as exc:
+            # Never mask the workload exception. The requested wait can be
+            # the first observation of a fatal backend error.
+            unavailable("profiler", "collection_failed")
+            result["profiler_error"] = {"type": type(exc).__name__}
+            if include_sensitive:
+                result["profiler_error"]["message"] = str(exc)
+        if check_fault(fault_snapshot(), ("statistics", "device_capabilities", "completions")):
+            return result
 
     if backend in ("x64", "arm64"):
-        result["cpu_scheduler"] = query_cpu_scheduler_telemetry()
+        try:
+            result["cpu_scheduler"] = query_cpu_scheduler_telemetry()
+        except (AttributeError, RuntimeError) as exc:
+            unavailable("cpu_scheduler", type(exc).__name__)
+            if check_fault(fault_snapshot(), ("statistics", "completions")):
+                return result
     try:
         if backend == "vulkan":
             import json
@@ -369,29 +410,29 @@ def diagnostic_report(*, tasks=(), error=None, collect_profiler=False, include_s
                 result["device_capabilities"][key] = caps.get(key)
         elif backend == "cuda":
             result["device_capabilities"] = prog._cuda_device_identity()
-    except (RuntimeError, ValueError, KeyError):
-        result["unavailable"].append("device_capabilities")
+    except (AttributeError, RuntimeError, ValueError, KeyError, OSError, TypeError) as exc:
+        result.pop("device_capabilities", None)
+        unavailable("device_capabilities", type(exc).__name__)
+        if check_fault(fault_snapshot(), ("statistics", "completions")):
+            return result
     try:
         snapshot = prog._runtime_statistics_snapshot()
         # The separate immutable fault snapshot above controls redaction.
         snapshot.pop("fault", None)
         result["statistics"] = snapshot
-    except RuntimeError:
-        result["unavailable"].append("statistics")
-    counts = prog._debug_runtime_completion_stats()
-    result["completions"] = {
-        key: value for key, value in counts.items()
-        if key in ("active", "pending", "failed") or key.startswith("cuda_completion_events_")
-    }
-    if collect_profiler:
-        try:
-            result["profiler"] = kernel_profiler_summary(include_names=include_sensitive)
-        except RuntimeError:
-            result["unavailable"].append("profiler")
-            # The explicit wait may itself be the first observation of a fault.
-            observed = fault_snapshot()
-            if observed.state != "healthy":
-                result["fault"] = fault_facts(observed, include_sensitive)
+    except (AttributeError, RuntimeError) as exc:
+        unavailable("statistics", type(exc).__name__)
+        if check_fault(fault_snapshot(), ("completions",)):
+            return result
+    try:
+        counts = prog._debug_runtime_completion_stats()
+        result["completions"] = {
+            key: value for key, value in counts.items()
+            if key in ("active", "pending", "failed") or key.startswith("cuda_completion_events_")
+        }
+    except (AttributeError, RuntimeError) as exc:
+        unavailable("completions", type(exc).__name__)
+        check_fault(fault_snapshot(), ())
     return result
 
 
