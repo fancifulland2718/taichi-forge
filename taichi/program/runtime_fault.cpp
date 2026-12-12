@@ -220,7 +220,7 @@ std::string RuntimeFaultDomain::rejection_message(const char *operation) const {
     const RuntimeFaultRecord &fault = *current.first_fault;
     message += fmt::format(
         ". First fatal backend error: backend={}, code={}, operation={}, "
-        "sequence={}: {}",
+        "observed_sequence={} (origin unconfirmed): {}",
         arch_name(fault.backend), fault.backend_code,
         fault.operation.empty() ? "unknown" : fault.operation,
         fault.submission_sequence,

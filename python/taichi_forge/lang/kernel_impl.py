@@ -1441,6 +1441,18 @@ class _FieldTemplateLaunchPlan(_OrdinaryLaunchPlan):
         return all(arg is not None and ref() is arg for ref, arg in zip(self.field_refs, args))
 
 
+def _kernel_failure_context(func, error):
+    """Describe where an error surfaced without inferring device causality."""
+    code = getattr(func, "__code__", None)
+    if code is None:
+        return ""
+    stage = "compile" if isinstance(error, TaichiCompilationError) else "call"
+    return (
+        f"\nObserved during kernel {stage} for {func.__qualname__} "
+        f"(definition at {os.path.basename(code.co_filename)}:{code.co_firstlineno})"
+    )
+
+
 class Kernel:
     counter = 0
 
@@ -4678,7 +4690,11 @@ def _kernel_impl(_func, verbose=False, opt_level=None):
             except (TaichiCompilationError, TaichiRuntimeError) as e:
                 if getattr(impl.get_runtime(), "print_full_traceback", False):
                     raise e
-                raise type(e)("\n" + str(e)) from None
+                raise type(e)("\n" + str(e) + _kernel_failure_context(_func, e)) from None
+            except RuntimeError as error:
+                if hasattr(error, "add_note"):
+                    error.add_note(_kernel_failure_context(_func, error))
+                raise
 
         wrapped.grad = adjoint
 
@@ -4767,7 +4783,11 @@ class _BoundedDifferentiableMethod:
         except (TaichiCompilationError, TaichiRuntimeError) as e:
             if impl.get_runtime().print_full_traceback:
                 raise e
-            raise type(e)("\n" + str(e)) from None
+            raise type(e)("\n" + str(e) + _kernel_failure_context(self._primal.func, e)) from None
+        except RuntimeError as error:
+            if hasattr(error, "add_note"):
+                error.add_note(_kernel_failure_context(self._primal.func, error))
+            raise
 
     def grad(self, *args, **kwargs):
         return self._adjoint(self._kernel_owner, *args, **kwargs)

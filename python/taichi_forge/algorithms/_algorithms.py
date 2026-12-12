@@ -5754,6 +5754,22 @@ class DeviceCheckResult:
             return self._read_count() != 0
         return self.to_bool()
 
+    def assert_ok(self, label="device check"):
+        """Read this result once and raise on failure. Call before workspace reuse."""
+        from taichi_forge.lang.exception import TaichiAssertionError
+
+        count = self.to_int()
+        expected = self._ok_when or self._truth_when
+        if (count == 0) == (expected == "zero"):
+            return
+        detail = ""
+        if self._plan is not None and self._plan.definition is not None:
+            check = self._plan.definition
+            detail = f" op={check.op} dtype={check.dtype} size={check.size}"
+            if check.op == "index_oob":
+                detail += f" allowed=[{check.lower}, {check.upper})"
+        raise TaichiAssertionError(f"{label} failed{detail} count={count} expected={expected}")
+
     def _as_graph_native_node(self):
         if self._plan is None:
             raise RuntimeError("DeviceCheckResult does not have a native replay plan.")

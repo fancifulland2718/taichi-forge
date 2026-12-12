@@ -291,6 +291,110 @@ def fault_snapshot() -> FaultStatistics:
     )
 
 
+def trace_tag(text: str) -> int:
+    """Return a compact correlation hint for a dispatch label or specialization."""
+    if not text:
+        return 0
+    value = 2166136261
+    for byte in text.encode("utf-8"):
+        value = ((value ^ byte) * 16777619) & 0xFFFFFFFF
+    return value
+
+
+def _task_facts(task, include_sensitive):
+    identity = task.task_id
+    key = identity[3:].rsplit(":", 2)[0] if identity.startswith("tf:") else ""
+    result = {
+        "specialization_tag": trace_tag(key),
+        "task_index": task.task_index,
+        "task_type": task.task_type,
+        "backend": task.backend,
+        "static_shared_bytes": task.static_shared_bytes,
+        "thread_local_bytes": task.thread_local_bytes,
+    }
+    if hasattr(task, "dispatch_index"):
+        result["dispatch_index"] = task.dispatch_index
+        result["label_tag"] = trace_tag(task.dispatch_label)
+    if include_sensitive:
+        result.update(task_id=identity, name=task.task_name, logical_task_id=task.logical_task_id)
+        if hasattr(task, "dispatch_label"):
+            result["label"] = task.dispatch_label
+    return result
+
+
+def diagnostic_report(*, tasks=(), error=None, collect_profiler=False, include_sensitive=False):
+    """Return a JSON-ready snapshot for sharing. Does not compile or launch tasks.
+
+    Pass a previously obtained kernel or Graph task_manifest. Only explicit
+    collect_profiler may wait. A faulted program skips device queries.
+    """
+    from taichi_forge._lib import core
+    from taichi_forge.profiler import kernel_profiler_summary, query_cpu_scheduler_telemetry
+    from taichi_forge_runtime._diagnostics import fault_facts, file_facts, runtime_report
+
+    prog = _require_program("diagnostic_report")
+    fault = fault_snapshot()
+    backend = core.arch_name(impl.current_cfg().arch)
+    result = runtime_report(backend, fault, include_sensitive=include_sensitive, error=error)
+    domain, sequence = prog._runtime_sequence_snapshot()
+    result.update(
+        mode="jit",
+        program_domain=domain,
+        last_allocated_sequence=sequence,
+        version=core.get_version_string(),
+        build_commit=core.get_commit_hash(),
+        llvm=core.get_llvm_target_support(),
+        extension_file=file_facts(core.__file__),
+        debug=impl.current_cfg().debug,
+        profiler_config=prog._kernel_profiler_config(),
+        compilation_seconds=prog.get_total_compilation_time(),
+        trace=prog._runtime_trace_snapshot(),
+        tasks=[_task_facts(task, include_sensitive) for task in tasks],
+    )
+    if fault.state != "healthy":
+        result["unavailable"].extend(["statistics", "device_capabilities", "completions", "profiler"])
+        return result
+
+    if backend in ("x64", "arm64"):
+        result["cpu_scheduler"] = query_cpu_scheduler_telemetry()
+    try:
+        if backend == "vulkan":
+            import json
+
+            data = json.loads(prog._vulkan_runtime_diagnostics()["device_json"])
+            keys = ("device_name", "vendor_id", "device_id", "api_version", "driver_version", "subgroup_size")
+            result["device_capabilities"] = {key: data.get(key) for key in keys}
+            caps = prog.get_device_caps()
+            for key in ("spirv_version", "spirv_has_float64", "spirv_has_int64"):
+                result["device_capabilities"][key] = caps.get(key)
+        elif backend == "cuda":
+            result["device_capabilities"] = prog._cuda_device_identity()
+    except (RuntimeError, ValueError, KeyError):
+        result["unavailable"].append("device_capabilities")
+    try:
+        snapshot = prog._runtime_statistics_snapshot()
+        # The separate immutable fault snapshot above controls redaction.
+        snapshot.pop("fault", None)
+        result["statistics"] = snapshot
+    except RuntimeError:
+        result["unavailable"].append("statistics")
+    counts = prog._debug_runtime_completion_stats()
+    result["completions"] = {
+        key: value for key, value in counts.items()
+        if key in ("active", "pending", "failed") or key.startswith("cuda_completion_events_")
+    }
+    if collect_profiler:
+        try:
+            result["profiler"] = kernel_profiler_summary(include_names=include_sensitive)
+        except RuntimeError:
+            result["unavailable"].append("profiler")
+            # The explicit wait may itself be the first observation of a fault.
+            observed = fault_snapshot()
+            if observed.state != "healthy":
+                result["fault"] = fault_facts(observed, include_sensitive)
+    return result
+
+
 def submit_pending() -> bool:
     """Offer pending eager Vulkan compute work to the queue before host work.
 
@@ -530,6 +634,8 @@ __all__ = [
     "TraceStatistics",
     "TransferStatistics",
     "capabilities",
+    "diagnostic_report",
+    "trace_tag",
     "configure_startup_profile",
     "fault_snapshot",
     "stats",

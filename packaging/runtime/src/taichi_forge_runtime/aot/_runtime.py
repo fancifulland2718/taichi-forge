@@ -244,6 +244,32 @@ class Runtime:
             data["first_fault"] = RuntimeFault(**data["first_fault"])
         return FaultStatistics(**data)
 
+    def diagnostic_report(self, *, artifact=None, error=None, include_sensitive=False):
+        """Return JSON-ready diagnostics without waiting or importing the DSL.
+
+        An optional archive path is read only for its byte count and SHA-256.
+        Operation and message text may contain user paths and are opt-in.
+        """
+        from .._diagnostics import file_facts, runtime_report
+
+        fault = self.fault_snapshot()
+        report = runtime_report(self.arch, fault, include_sensitive=include_sensitive, error=error)
+        report["mode"] = "borrowed_aot" if self._borrower is not None else "aot"
+        if isinstance(error, AotError):
+            report["exception"]["code"] = error.code
+        if artifact is not None:
+            report["artifact"] = file_facts(artifact)
+        if fault.state == "healthy":
+            try:
+                report["device_capabilities"] = {
+                    str(key): value for key, value in self.device_capabilities().items()
+                }
+            except (RuntimeError, OSError):
+                report["unavailable"].append("device_capabilities")
+        else:
+            report["unavailable"].append("device_capabilities")
+        return report
+
     def _standalone_fault_snapshot(self):
         with self._lock:
             self._check()
