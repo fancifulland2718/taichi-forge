@@ -104,3 +104,60 @@ def test_standalone_aot_report_has_no_artifact_path(tmp_path):
     assert report["mode"] == "aot"
     assert "native_abi_revision" in report["build"]
     assert "do-not-share" not in json.dumps(report)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_graph_and_native_trace_have_distinct_scopes(tmp_path):
+    counter = ti.field(ti.i32, shape=())
+
+    @ti.kernel
+    def tick():
+        counter[None] += 1
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(tick, label="private-first")
+    builder.dispatch(tick, label="private-second")
+    graph = builder.compile()
+    tasks = graph.task_manifest()
+    keys = ti.ndarray(ti.i32, shape=4)
+    keys.from_numpy(np.array([3, 1, 2, 1], dtype=np.int32))
+    path = tmp_path / "graph.json"
+    with ti.algorithms.prepare_sort(keys) as plan:
+        plan.run()
+        ti.sync()
+        before = ti.runtime.stats().submission
+        with ti.runtime.trace(path):
+            graph.run({})
+            plan.run()
+            ti.sync()
+        after = ti.runtime.stats().submission
+    report = ti.runtime.diagnostic_report(tasks=tasks)
+    assert {row["dispatch_index"] for row in report["tasks"]} == {0, 1}
+    assert {row["label_tag"] for row in report["tasks"]} == {
+        ti.runtime.trace_tag("private-first"),
+        ti.runtime.trace_tag("private-second"),
+    }
+    assert "private-" not in json.dumps(report)
+    assert "private-" not in path.read_text(encoding="utf-8")
+    events = json.loads(path.read_text(encoding="utf-8"))["traceEvents"]
+    runs = [e for e in events if e["name"] == "runtime.graph.run"]
+    assert len(runs) == 1 and runs[0]["ph"] == "X"
+    assert runs[0]["args"]["staticDispatches"] == 2
+    native = [e for e in events if e["name"] == "runtime.native.submit"]
+    assert len(native) == after.native_submissions - before.native_submissions == 1
+    assert native[0]["ph"] == "X"
+    assert counter[None] == 2
+    np.testing.assert_array_equal(keys.to_numpy(), [1, 1, 2, 3])
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_frontend_error_preserves_the_original_reason():
+    @ti.kernel
+    def invalid():
+        ti.static_assert(False, "invalid resource shape")
+
+    with pytest.raises(ti.TaichiCompilationError) as error:
+        invalid()
+    assert "invalid resource shape" in str(error.value)
+    assert "Observed during kernel compile" in str(error.value)
+    assert "test_execution_diagnostics.py" in str(error.value)
