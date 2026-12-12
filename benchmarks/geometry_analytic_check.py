@@ -79,8 +79,8 @@ def queries(x: ti.types.ndarray(ti.math.vec3, 2), y: ti.types.ndarray(ti.f32, 3)
         for j in ti.static(range(4)):
             s = [a, b, c, e][j]
             y[i, j, 0] = s.distance
-            for l in ti.static(range(3)):
-                y[i, j, 1 + l], y[i, j, 4 + l] = s.point[l], s.normal[l]
+            for axis in ti.static(range(3)):
+                y[i, j, 1 + axis], y[i, j, 4 + axis] = s.point[axis], s.normal[axis]
         f = ti.geometry.ray_sphere(p, d, h.x, lo, hi)
         g = ti.geometry.ray_box(p, d, h, lo, hi)
         m = ti.geometry.ray_capsule(p, d, h.x, h.z, lo, hi)
@@ -89,8 +89,8 @@ def queries(x: ti.types.ndarray(ti.math.vec3, 2), y: ti.types.ndarray(ti.f32, 3)
         for j in ti.static(range(5)):
             r = [f, g, m, n, q][j]
             y[i, j, 7], y[i, j, 8] = ti.cast(r.valid, ti.f32), r.t
-            for l in ti.static(range(3)):
-                y[i, j, 9 + l] = r.normal[l]
+            for axis in ti.static(range(3)):
+                y[i, j, 9 + axis] = r.normal[axis]
         clip = ti.geometry.ray_aabb_interval(p, d, -h, h, lo, hi)
         y[i, 4, 0], y[i, 4, 1], y[i, 4, 2] = ti.cast(clip.valid, ti.f32), clip.t_min, clip.t_max
 

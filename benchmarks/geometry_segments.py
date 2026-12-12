@@ -64,7 +64,11 @@ def run(arch, nx, old, options, info, save):
     info.update(device=device, vertices=n, faces=len(faces))
     info.setdefault("rounds", {})
     variants = (("v3", old), ("v4", ti.geometry))
-    if options.compare_order:
+    if options.same_api:
+        variants = (("baseline", old), ("package", ti.geometry))
+        if options.package_first:
+            variants = variants[::-1]
+    elif options.compare_order:
         variants = (("flat", old), ("reordered", old))
     elif options.candidate:
         variants = (("default", old), ("mixed", old), ("candidate", ti.geometry))
@@ -267,11 +271,17 @@ if __name__ == "__main__":
     parser.add_argument("--sizes", type=int, nargs="+", default=[32, 256])
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--package-first", action="store_true", help="Swap creation order with --same-api")
     group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--same-api", action="store_true", help="Use occluded on both sides of a module/package comparison"
+    )
     group.add_argument("--candidate", action="store_true")
     group.add_argument("--precision", action="store_true")
     group.add_argument("--compare-order", action="store_true")
     args = parser.parse_args()
+    if args.package_first and not args.same_api:
+        parser.error("--package-first needs --same-api")
     spec = importlib.util.spec_from_file_location("geometry_round3", args.baseline)
     old = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = old
@@ -286,6 +296,10 @@ if __name__ == "__main__":
     for width in args.sizes:
         info = data.setdefault(str(width), {})
         config = dict(arch=args.arch, precision=args.precision, frames=args.frames, rounds=args.rounds)
+        if args.same_api:
+            config["same_api"] = True
+            if args.package_first:
+                config["package_first"] = True
         if args.candidate or args.strict:
             config.update(candidate=args.candidate, fast_math=not args.strict)
         if args.compare_order:

@@ -17,12 +17,12 @@ EDGES = np.argwhere(((SIGNS[:, None] != SIGNS).sum(axis=2) == 1) & np.triu(np.on
 def segment_box(a, b, h):
     # Monotone derivative bisection, independent of the device's breakpoints.
     u = b - a
-    l, r = 0.0, 1.0
+    left, r = 0.0, 1.0
     for _ in range(56):
-        m = (l + r) / 2
+        m = (left + r) / 2
         q = a + m * u
         if u @ (q - np.clip(q, -h, h)) < 0:
-            l = m
+            left = m
         else:
             r = m
     p = a + r * u
