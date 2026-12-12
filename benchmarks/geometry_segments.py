@@ -1,0 +1,215 @@
+"""Interleaved full frames. Export geometry.py from 69e70658d as --baseline."""
+
+import argparse
+from dataclasses import asdict
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import time
+
+import numpy as np
+import taichi_forge as ti
+
+from benchmarks.geometry_frame import once, sheet, stats
+from benchmarks.geometry_refit import delta, snapshot
+
+
+def timing(samples):
+    return dict(**stats(samples), over_4ms=int(np.count_nonzero(np.asarray(samples) > 4)))
+
+
+def run(arch, nx, old, options, info, save):
+    ti.init(arch=arch, enable_fallback=False, offline_cache=False)
+    assert ti.cfg.arch == arch
+    runtime = ti.lang.impl.get_runtime()
+    device = ti.runtime.stats().backend
+    if arch == ti.cuda:
+        device = runtime.prog._cuda_device_identity()
+    if arch == ti.vulkan:
+        device = json.loads(runtime.prog._vulkan_runtime_diagnostics()["device_json"])["device_name"]
+    x, faces = sheet(nx, False)
+    n = len(x)
+    pos = ti.Vector.ndarray(3, ti.f32, shape=n)
+    pos.from_numpy(x)
+    scenes = {}
+    info.update(device=device, vertices=n, faces=len(faces))
+    info.setdefault("rounds", {})
+    for name, mod in (("v3", old), ("v4", ti.geometry)):
+        s = mod._Topology(n, faces, None).faces
+        ti.sync()
+        start = time.perf_counter_ns()
+        tree = s.build_bvh(pos)
+        ti.sync()
+        info[name] = dict(build_ms=(time.perf_counter_ns() - start) * 1e-6)
+        scenes[name] = (s, tree)
+    rest = ti.Vector.field(3, ti.f32, shape=n)
+    force = ti.Vector.field(3, ti.f32, shape=n)
+    color = ti.field(ti.f32, shape=n)
+    color.from_numpy(x[:, 0].copy())
+    tick = ti.field(ti.i32, shape=())
+    vec = ti.types.ndarray(ti.math.vec3, 1)
+    dst = ti.types.ndarray(ti.math.vec4, 1)
+
+    @ti.kernel
+    def deform(x: vec):
+        tick[None] = 1 - tick[None]
+        for i in range(n):
+            v = rest[i]
+            v.z += 0.002 * tick[None] * ti.sin(7 * v.x + 3 * v.y)
+            x[i] = v
+            force[i] = ti.math.vec3(0)
+
+    def kernels(s, tree, current):
+        @ti.kernel
+        def contact(x: vec, p: vec, out: dst):
+            for i in range(p.shape[0]):
+                hit = tree.closest_point(p[i], x)
+                s.scatter_add(hit, ti.math.vec3(1, -2, 0.5), force)
+                out[i] = ti.math.vec4(hit.face, s.interpolate(hit, color), -1.0, 0.0)
+
+        @ti.kernel
+        def primary(x: vec, p: vec, out: dst):
+            for i in range(p.shape[0]):
+                ray = ti.math.vec3(p[i].x, p[i].y, 1.0)
+                h = tree.ray_cast(ray, ti.math.vec3(0.0, 0.0, -2.0), x, 0.0, 1.0)
+                if h.index >= 0:
+                    out[i][2] = s.interpolate(h, color)
+
+        @ti.kernel
+        def shadow(x: vec, p: vec, out: dst):
+            for i in range(p.shape[0]):
+                d = ti.math.vec3(0.013, 0.009, 0.6)
+                if ti.static(current):
+                    out[i][3] = ti.cast(tree.occluded(p[i], d, x, 0.0, 1.0), ti.f32)
+                else:
+                    out[i][3] = ti.cast(tree.ray_cast(p[i], d, x, 0.0, 1.0).index >= 0, ti.f32)
+
+        def jit(args):
+            deform(args["pos"])
+            tree.refit(args["pos"])
+            for fn in (contact, primary, shadow):
+                fn(args["pos"], args["pts"], args["out"])
+
+        def compile_graph():
+            graph = ti.graph.GraphBuilder()
+            xa, pa, oa = [
+                ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, dtype, ndim=1)
+                for k, dtype in zip(("pos", "pts", "out"), (ti.math.vec3, ti.math.vec3, ti.math.vec4))
+            ]
+            graph.dispatch(deform, xa)
+            tree.append_refit(graph, xa)
+            for fn in (contact, primary, shadow):
+                graph.dispatch(fn, xa, pa, oa)
+            return graph.compile()
+
+        return jit, compile_graph, primary, shadow
+
+    functions = {k: kernels(*scene, k == "v4") for k, scene in scenes.items()}
+    graphs = {}
+    for fold in (False, True):
+        rest.from_numpy(sheet(nx, fold)[0])
+        for count in (8, 4096):
+            rng = np.random.default_rng(802)
+            pts = rng.uniform([0.02, 0.02, 0.013], [0.47 if fold else 0.98, 0.48, 0.018], (count, 3)).astype(np.float32)
+            p = ti.Vector.ndarray(3, ti.f32, shape=count)
+            p.from_numpy(pts)
+            out = ti.Vector.ndarray(4, ti.f32, shape=count)
+            args = dict(pos=pos, pts=p, out=out)
+            calls = {}
+            key = f"{int(fold)}-{count}"
+            routes = info.setdefault("routes", {}).setdefault(key, {})
+            expected = None
+            for name, (jit, build, primary, shadow) in functions.items():
+                tick[None] = 0
+                start = snapshot()
+                cold = once(lambda: jit(args))
+                if name not in graphs:
+                    info[name].update(cold_jit=cold, jit_delta=delta(start))
+                    begin = time.perf_counter_ns()
+                    graphs[name] = build()
+                    info[name]["graph_build"] = (time.perf_counter_ns() - begin) * 1e-6
+                for kind, call in (("jit", lambda fn=jit: fn(args)), ("graph", lambda gr=graphs[name]: gr.run(args))):
+                    method = name + "_" + kind
+                    calls[method] = call
+                    tick[None] = 0
+                    before = snapshot()
+                    first = once(call)
+                    route = dict(first=first, first_delta=delta(before))
+                    for _ in range(5):
+                        call()
+                    ti.sync()
+                    before = snapshot()
+                    call()
+                    route["warm_delta"] = delta(before)
+                    if kind == "graph":
+                        trace = graphs[name].execution_stats()
+                        route.update(path=trace.execution_path, reason=trace.fallback_reason)
+                    actual = out.to_numpy()
+                    if expected is None:
+                        expected = actual
+                    np.testing.assert_array_equal(actual[:, [0, 3]], expected[:, [0, 3]])
+                    np.testing.assert_allclose(actual[:, 1:3], expected[:, 1:3], atol=3e-6)
+                    np.testing.assert_allclose(actual[:, 2], 1 - pts[:, 0] if fold else pts[:, 0], atol=3e-6)
+                    np.testing.assert_allclose(
+                        force.to_numpy().astype(float).sum(0), np.array([1, -2, 0.5]) * count, rtol=1e-5
+                    )
+                    routes[method] = route
+                for operation, fn in (("primary", primary), ("shadow", shadow)):
+                    routes[name + "_" + operation] = timing([once(lambda: fn(pos, p, out)) for _ in range(51)])
+            for rep in range(options.rounds):
+                row = f"{key}-{rep}"
+                if row in info["rounds"]:
+                    continue
+                samples = {m: dict(device=[], read=[]) for m in calls}
+                for i in range(options.frames):
+                    for method in rng.permutation(list(calls)):
+                        call = calls[method]
+                        for mode in (("device", "read") if i % 2 else ("read", "device")):
+                            t = time.perf_counter_ns()
+                            call()
+                            if mode == "read":
+                                out.to_numpy()
+                            ti.sync()
+                            samples[method][mode].append((time.perf_counter_ns() - t) * 1e-6)
+                info["rounds"][row] = {m: {k: timing(v) for k, v in r.items()} for m, r in samples.items()}
+                print(nx, row, [round(s["device"]["p50"], 3) for s in info["rounds"][row].values()], flush=True)
+                save()
+    tick[None] = 0
+    graphs["v4"].run(args)
+    before = out.to_numpy()
+    info["reorder_ms"] = once(lambda: tree.rebuild(pos, method="device"))
+    info["sort_peak"] = tree._sort_workspace.workspace_bytes_peak
+    tick[None] = 0
+    graphs["v4"].run(args)
+    np.testing.assert_array_equal(out.to_numpy(), before)
+    info["memory"] = asdict(ti.runtime.stats().memory)
+    info["complete"] = True
+    save()
+    ti.reset()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--arch", choices=["cpu", "cuda", "vulkan"], required=True)
+    parser.add_argument("--frames", type=int, default=300)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--sizes", type=int, nargs="+", default=[32, 256])
+    parser.add_argument("--baseline", type=Path, required=True)
+    args = parser.parse_args()
+    spec = importlib.util.spec_from_file_location("geometry_round3", args.baseline)
+    old = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = old
+    spec.loader.exec_module(old)
+    data = json.loads(args.output.read_text()) if args.output.exists() else {}
+
+    def save():
+        tmp = args.output.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        tmp.replace(args.output)
+
+    for width in args.sizes:
+        info = data.setdefault(str(width), {})
+        if not info.get("complete"):
+            run(getattr(ti, args.arch), width, old, args, info, save)

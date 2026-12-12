@@ -107,3 +107,54 @@ No application assets or captures are distributed.
   trajectory checks, energy, quadrature and solve with the caller.
 
 Next check long-lived bindings and the cost of a complete frame.
+
+
+## 5. Complete frames
+
+Run `python python/taichi_forge/examples/features/folded_segments.py --arch cuda`.
+A/B/A followed by an in-place write gives faces 0/4/0/4 and shadow 0/1/0/1.
+Skipping refit incorrectly returns 0 on B. Device Morton reorder reuses
+the graph. On 1,000 further asynchronous frames after warmup each backend
+had zero per-phase drift, normalized force error 2.51e-6 or less, no added
+compiled functions or net live resource growth. Vulkan device-requested
+bytes were unavailable. CUDA replayed 1,000 times. Vulkan had 980 replays,
+6 captures and 14 ordinary submissions on replay-slot saturation (same
+device). A second run with combined drift/force diagnostics had 992/6/2.
+CPU uses ordinary dispatch.
+
+Export the round-three module with `git show 69e70658d:python/taichi_forge/geometry.py > old.py`
+and run `python benchmarks/geometry_segments.py --baseline old.py --arch cuda --output frames-cuda.json`.
+Use a new output per device and configuration. Completed rounds are resumable.
+The same sheet, deformation, single refit, contact, primary interpolation
+and finite shadow run on both revisions. v3 tests nearest-hit validity for
+shadows. Each path gets three rounds of 300 synchronized hot frames per
+result mode, with shuffled JIT / Graph / version order and alternating
+readback phase. Timings include host submission and completion. The table
+shows medians of round p50/p99 in ms for 65,536 triangles and 4,096 points.
+Overruns are totals out of 900 resident-result Graph frames.
+
+|device and shape|v3 Graph p50|v4 Graph p50 / p99|over 4 ms|v4 read p50 / p99|
+|---|---:|---:|---:|---:|
+|CPU light|5.361|5.198 / 12.668|672|5.516 / 12.911|
+|CPU fold|12.126|11.795 / 33.899|900|11.819 / 33.548|
+|CUDA light|.794|.797 / 2.017|0|.875 / 2.460|
+|CUDA fold|3.171|3.152 / 9.118|268|3.268 / 8.859|
+|Vulkan light|.431|.433 / 1.349|4|.577 / 1.871|
+|Vulkan fold|1.068|1.070 / 3.407|8|1.241 / 3.866|
+
+Across both sizes (1,024 and 65,536), counts (8 and 4,096), JIT, Graph
+and read modes, largest v4 median p50 increase was 4.14% on light deformation
+and 7.93% overall. Individual rounds fluctuated more. The 4 ms target is
+unreliable under heavy folding. The original flat leaf order remained fixed.
+
+|65,536 faces|first build ms|first JIT frame ms|Graph build ms|first Graph frame ms|sort workspace peak B|
+|---|---:|---:|---:|---:|---:|
+|CPU|337|870|955|239|524288|
+|CUDA|453|1125|687|711|1314816|
+|Vulkan|234|843|670|478|1082496|
+
+First calls include compilation or capture and execution, with the common
+deformation kernel warmed by v3. Graph build is timed separately. Sorting
+is outside the loop. Workspace is the sort provider's logical peak. Each
+tree also holds 52 bytes per face for order and boxes. No claim about total
+driver allocation. Next isolate individual failing rows in portable snapshots.
