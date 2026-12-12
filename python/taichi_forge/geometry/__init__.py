@@ -51,6 +51,7 @@ from ._analytic_rays import ray_ellipsoid as ray_ellipsoid
 from ._analytic_rays import ray_cylinder as ray_cylinder
 from ._analytic_rays import ray_capsule as ray_capsule
 from ._parametric import SurfaceData as SurfaceData
+from ._corners import interpolate_corners as interpolate_corners
 
 __all__ = [
     "Mesh",
@@ -59,6 +60,7 @@ __all__ = [
     "closest_point_triangle",
     "closest_segment_box",
     "closest_segments",
+    "interpolate_corners",
     "ray_aabb_interval",
     "ray_box",
     "ray_capsule",

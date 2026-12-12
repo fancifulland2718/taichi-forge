@@ -277,4 +277,13 @@ class SurfaceData:
         mesh = Mesh(positions, t, vertex_map=vertex_map)
         if face_order is not None:
             mesh.faces.source_face.from_numpy(np.ascontiguousarray(order, dtype=np.int32))
+        mesh._topology._samples = self
         return mesh
+
+    def corners(self, mesh, *, features=False, expanded=False):
+        """Allocate device attributes once. Call refresh for each configuration."""
+        from ._corners import _Corners
+
+        if getattr(mesh._topology, "_samples", None) is not self:
+            raise ValueError("expected a mesh from these samples")
+        return _Corners(self, mesh.faces, features, expanded)
