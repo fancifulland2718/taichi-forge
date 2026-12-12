@@ -352,5 +352,14 @@ def test_structured_graph_dispatch_labels_reach_profiler_events():
     graph.run({"counter": counter, "predicate": predicate})
     ti.sync()
     names = _profile_names()
+    coverage = ti.profiler.get_kernel_profiler_coverage()
+    if coverage.backend == "cuda" and coverage.backend_graph_launches:
+        # Native replay keeps the labels in the static manifest. The timing
+        # interval covers the entire launch, including dynamic loop trips.
+        assert coverage.recorded_graphs == coverage.backend_graph_launches
+        assert not coverage.complete
+        assert names.count("__cuda_graph_replay__") == coverage.recorded_graphs
+        assert int(counter.to_numpy()) == 3
+        return
     assert any("label=role=condition" in name for name in names), names
     assert any("label=role=body" in name for name in names), names

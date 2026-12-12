@@ -238,3 +238,71 @@ def test_profiler_coverage_marks_native_submissions():
         ):
             ti.profiler.get_kernel_profiler_total_time()
     np.testing.assert_array_equal(values.to_numpy(), [1, 1, 2, 3])
+
+
+@pytest.mark.parametrize("arch", [ti.cpu, ti.cuda, ti.vulkan])
+def test_periodic_sampling_reset_and_unscaled_summary(arch, monkeypatch, capsys):
+    if arch not in test_utils.expected_archs() or not ti.lang.misc.is_arch_supported(arch):
+        pytest.skip("backend unavailable")
+    monkeypatch.setenv("TI_KERNEL_PROFILER_SAMPLE_EVERY", "3")
+    ti.init(arch=arch, kernel_profiler=True, offline_cache=False, enable_fallback=False)
+    try:
+        state = ti.field(ti.i32, shape=())
+
+        @ti.kernel
+        def advance():
+            state[None] += 1
+
+        advance()
+        for _ in range(2):
+            ti.profiler.clear_kernel_profiler_info()
+            ti.profiler.print_kernel_profiler_info("trace")
+            with ti.profiler.dispatch_label("private/{sweep}"):
+                for _ in range(9):
+                    advance()
+            summary = ti.profiler.kernel_profiler_summary()
+            syncs = ti.runtime.stats().synchronization.program_syncs
+            assert summary == ti.profiler.kernel_profiler_summary()
+            assert ti.runtime.stats().synchronization.program_syncs == syncs
+            assert summary["coverage"]["recorded_tasks"] == 3
+            assert summary["coverage"]["sample_every"] == 3
+            assert not summary["coverage"]["total_time_complete"]
+            assert "periodic_sampling" in summary["coverage"]["reasons"]
+            assert "name" not in summary["intervals"][0]
+            assert summary["sum_ms"] == summary["intervals"][0]["sum_ms"]
+            ti.profiler.print_kernel_profiler_info("trace")
+            printed = capsys.readouterr().out
+            assert "start.time" not in printed and "private/{sweep}" in printed
+        assert state[None] == 19
+    finally:
+        ti.reset()
+
+
+def test_even_sampling_period_reaches_alternating_tasks(monkeypatch):
+    if ti.cpu not in test_utils.expected_archs():
+        pytest.skip("CPU excluded")
+    monkeypatch.setenv("TI_KERNEL_PROFILER_SAMPLE_EVERY", "2")
+    ti.init(arch=ti.cpu, kernel_profiler=True, offline_cache=False)
+    try:
+        state = ti.field(ti.i32, shape=())
+
+        @ti.kernel
+        def first():
+            state[None] += 1
+
+        @ti.kernel
+        def second():
+            state[None] += 2
+
+        first()
+        second()
+        ti.profiler.clear_kernel_profiler_info()
+        for _ in range(16):
+            first()
+            second()
+        summary = ti.profiler.kernel_profiler_summary(include_names=True)
+        assert summary["coverage"]["recorded_tasks"] == 16
+        assert len(summary["intervals"]) == 2
+        assert state[None] == 51
+    finally:
+        ti.reset()

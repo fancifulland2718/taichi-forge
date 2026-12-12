@@ -30,6 +30,7 @@ class KernelProfilerCoverage:
     recorded_graphs: int = 0
     graph_time_seconds: float = 0.0
     total_time_complete: bool = False
+    sample_every: int = 1
 
 
 class StatisticalResult:
@@ -93,6 +94,8 @@ class KernelProfiler:
         """Turn on or off :class:`~taichi_forge.profiler.kernel_profiler.KernelProfiler`."""
         if type(mode) is bool:
             self._profiling_mode = mode
+            self._profiling_toolkit = "default"
+            self._clear_frontend()
             self._coverage_baseline = None
             self._coverage_warnings.clear()
         else:
@@ -178,12 +181,19 @@ class KernelProfiler:
             baseline = (snapshot[0], 0, 0)
         graph_launches = snapshot[1] - baseline[1]
         native_submissions = snapshot[2] - baseline[2]
+        config = getattr(impl.get_runtime().prog, "_kernel_profiler_config", dict)()
+        stride = config.get("sample_every", 1)
+        available = config.get("timing_available", True)
         reasons = []
+        if not available:
+            reasons.append("timestamp_unavailable")
+        elif stride > 1:
+            reasons.append("periodic_sampling")
         if graph_launches or recorded_graphs:
             reasons.append(
                 "cuda_graph_node_timing_unavailable" if backend == "cuda" else "backend_graph_timing_not_qualified"
             )
-            if backend == "cuda" and recorded_graphs != graph_launches:
+            if backend == "cuda" and stride == 1 and recorded_graphs != graph_launches:
                 reasons.append("cuda_graph_aggregate_timing_incomplete")
         if native_submissions:
             reasons.append("native_submission_timing_not_qualified")
@@ -199,10 +209,11 @@ class KernelProfiler:
             native_submissions,
             recorded_graphs,
             graph_time_seconds,
-            not native_submissions and (
+            available and stride == 1 and not native_submissions and (
                 not graph_launches and not recorded_graphs
                 or backend == "cuda" and recorded_graphs == graph_launches
             ),
+            stride,
         )
 
     def _warn_incomplete_coverage(self, *, total_only=False):
@@ -299,6 +310,8 @@ class KernelProfiler:
                 f"Kernel profiler coverage: {coverage.status} "
                 f"({', '.join(coverage.reasons)}); recorded tasks only."
             )
+        if coverage.sample_every > 1:
+            print(f"Sampling one per {coverage.sample_every} eligible intervals. Totals are unscaled.")
         if coverage.recorded_graphs:
             print(
                 f"CUDA Graph aggregate timing: {coverage.recorded_graphs} replays, "
@@ -372,7 +385,7 @@ class KernelProfiler:
         """Print statistics of launched kernels during the profiling period."""
 
         # headers
-        table_header = table_header = self._make_table_header("count")
+        table_header = self._make_table_header("count")
         column_header = "[      %     total   count |      min       avg       max   ] Kernel name"
         # partition line
         line_length = max(len(column_header), len(table_header))
@@ -384,7 +397,7 @@ class KernelProfiler:
         values_list = []
         for key in self._statistical_results:
             result = self._statistical_results[key]
-            fraction = result.total_time / self._total_time_ms * 100.0
+            fraction = result.total_time / self._total_time_ms * 100.0 if self._total_time_ms else 0.0
             string_list.append("[{:6.2f}% {:7.3f} s {:6d}x |{:9.3f} {:9.3f} {:9.3f} ms] {}")
             values_list.append(
                 [
@@ -399,7 +412,7 @@ class KernelProfiler:
             )
 
         # summary
-        summary_line = "[100.00%] Total execution time: "
+        summary_line = "Sum of recorded intervals: "
         summary_line += f"{self._total_time_ms/1000:7.3f} s   "
         summary_line += f"number of results: {len(self._statistical_results)}"
 
@@ -418,6 +431,9 @@ class KernelProfiler:
 
     def _print_kernel_info(self):
         """Print a list of launched kernels during the profiling period."""
+        if not self._traced_records:
+            print("Number of records:  0")
+            return
         metric_list = self._metric_list
         values_num = len(self._traced_records[0].metric_values)
 
@@ -428,7 +444,7 @@ class KernelProfiler:
 
         # headers
         table_header = self._make_table_header("trace")
-        column_header = "[  start.time | kernel.time |"  # default
+        column_header = "[      record | duration    |"
         if kernel_attribute_state:
             column_header += "   regs  |   shared mem | grid size | block size | occupancy |"  # kernel_attributes
         for idx in range(values_num):
@@ -441,12 +457,11 @@ class KernelProfiler:
         inner_partition_line = "-" * line_length
 
         # message in one line: formatted_str.format(*values)
-        fake_timestamp = 0.0
         string_list = []
         values_list = []
-        for record in self._traced_records:
-            formatted_str = "[{:9.3f} ms |{:9.3f} ms |"  # default
-            values = [fake_timestamp, record.kernel_time]  # default
+        for index, record in enumerate(self._traced_records):
+            formatted_str = "[{:12d} |{:9.3f} ms |"
+            values = [index, record.kernel_time]
             if kernel_attribute_state:
                 formatted_str += "    {:4d} | {:6d} bytes |    {:6d} |     {:6d} | {:2d} blocks |"
                 values += [
@@ -459,10 +474,10 @@ class KernelProfiler:
             for idx in range(values_num):
                 formatted_str += metric_list[idx].val_format + "|"
                 values += [record.metric_values[idx] * metric_list[idx].scale]
-            formatted_str = formatted_str + "] " + record.name
+            formatted_str += "] {}"
+            values.append(record.name)
             string_list.append(formatted_str.replace("|]", "]"))
             values_list.append(values)
-            fake_timestamp += record.kernel_time
 
         # print
         print(outer_partition_line)
@@ -588,6 +603,42 @@ def get_kernel_profiler_total_time():
         time (float): total time in second.
     """
     return get_default_kernel_profiler().get_total_time()
+
+
+def kernel_profiler_summary(*, include_names=False):
+    """Collect recorded intervals by task, waiting for pending timings.
+
+    Labels and task names can contain application text and are opt-in.
+    Durations are unscaled sums even when sampling or streams overlap.
+    """
+    from dataclasses import asdict
+
+    profiler = get_default_kernel_profiler()
+    coverage = profiler.get_coverage()
+    result = {"coverage": asdict(coverage), "intervals": []}
+    if coverage.status == "disabled":
+        return result
+    profiler._count_statistics()
+    result["duration_domain"] = {
+        "cuda": "cuda_event" if coverage.toolkit == "default" else coverage.toolkit,
+        "vulkan": "vulkan_timestamp",
+        "x64": "host_wall",
+        "arm64": "host_wall",
+    }.get(coverage.backend, "unknown")
+    result["sum_ms"] = profiler._total_time_ms
+    for record in profiler._statistical_results.values():
+        row = {
+            "kind": "graph_replay" if record.name == _CUDA_GRAPH_RECORD else "task",
+            "count": record.counter,
+            "min_ms": record.min_time,
+            "mean_ms": record.total_time / record.counter,
+            "max_ms": record.max_time,
+            "sum_ms": record.total_time,
+        }
+        if include_names:
+            row["name"] = record.name
+        result["intervals"].append(row)
+    return result
 
 
 def get_kernel_profiler_coverage():
@@ -741,6 +792,7 @@ __all__ = [
     "collect_kernel_profiler_metrics",
     "get_kernel_profiler_total_time",
     "get_kernel_profiler_coverage",
+    "kernel_profiler_summary",
     "KernelProfilerCoverage",
     "print_kernel_profiler_info",
     "query_kernel_profiler_info",

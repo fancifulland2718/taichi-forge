@@ -1884,7 +1884,36 @@ void export_lang(py::module &m) {
       .def("config", &Program::compile_config,
            py::return_value_policy::reference)
       .def("sync_kernel_profiler",
-           [](Program *program) { program->profiler->sync(); })
+           [](Program *program) {
+             program->ensure_runtime_submission_allowed("kernel profiler query");
+             // Vulkan publishes sampled records only on GfxRuntime drain.
+#if defined(TI_WITH_VULKAN)
+             if (program->compile_config().arch == Arch::vulkan) {
+               auto *device = dynamic_cast<vulkan::VulkanDevice *>(
+                   program->get_compute_device());
+               if (device && device->profiler_has_unpublished_records())
+                 program->synchronize();
+               return;
+             }
+#endif
+             program->profiler->sync();
+           }, py::call_guard<py::gil_scoped_release>())
+      .def("_kernel_profiler_config", [](Program *program) {
+        py::dict config;
+        if (auto *profiler = program->profiler.get()) {
+          config["sample_every"] = profiler->sample_every();
+          config["timing_available"] = profiler->timing_available();
+          config["timestamp_valid_bits"] = profiler->timestamp_bits();
+          config["timestamp_period_ns"] = profiler->timestamp_period_ns();
+          config["record_capacity"] = profiler->record_capacity();
+        }
+        return config;
+      })
+      .def("_runtime_sequence_snapshot", [](const Program &program) {
+        auto domain = program.runtime_fault_domain();
+        return py::make_tuple(domain->program_domain(),
+                              domain->next_submission_sequence() - 1);
+      })
       .def("update_kernel_profiler",
            [](Program *program) { program->profiler->update(); })
       .def("clear_kernel_profiler",
