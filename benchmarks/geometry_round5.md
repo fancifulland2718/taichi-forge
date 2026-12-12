@@ -51,3 +51,40 @@ for an exact input predicate. It gives no guarantee for arbitrary exponent
 spread, underflow, invalid inputs or the initial risk filter. The original
 i64 case retains its precise quotient and remainder. Next check traversal,
 competition and capability masking.
+
+
+## 3. Public traversal and static masks
+
+```sh
+python benchmarks/geometry_ray_paths.py --output paths.json
+python benchmarks/geometry_ray_boundary.py --mode mixed --output integer.json
+python benchmarks/geometry_precision_ir.py --output masks.json
+```
+
+Use `s = mesh.faces._with_ray_precision("mixed")` before `s.build_bvh(x)`.
+This internal view shares all topology fields. Both s and its tree use
+the existing ray_cast and occluded signatures. Changing the policy creates
+a new specialization and requires rebuilding the graph. Position bindings
+remain vec3f. The default view keeps R4.
+
+A first run had 24 wrong k14 sources in 864 CPU fast rows, with zero
+membership errors. Reversed winding changed fast depths. With f64 enabled
+the two close finalists recompute plane depths before f32 comparison and
+source tie breaking. Six backend/settings combinations then had zero
+root/internal box losses, leaf, hit, shadow, source or facing errors on
+884,736 shift rows and 864 rows per fine family per combination. Fine
+families use 12 public meshes each, with full primitive coverage above.
+Additional tests include a near-parallel segment, two unequal real depths
+rounding to 1, and 432 public affine cases. Independent affine primitives
+(seed 817351, endpoints -0.75 and 1.5, six windings and both adjacent
+origins) passed 147,456/147,456 per configuration. R4 integer sweeps passed.
+
+The 4060 Vulkan runtime exposes spirv_has_float64 and spirv_has_int64
+independently, despite generic data64=false. CPU and CUDA support both
+through data64. No f64 atomics. Static masks on the actual devices simulate
+missing features. In the final lowered Taichi IR the f64 operation probe
+counts 400 (CPU/CUDA) or 405 (Vulkan) when enabled, zero when masked.
+The i64 arithmetic pattern appears 64 times or zero. These are IR checks,
+not driver disassembly. The 32-row shifted probe without f64 still runs
+and misses 12/1/2 on CPU/CUDA/Vulkan. With f64 only or both there are no
+misses. Next test whether promoting local inputs helps contact.

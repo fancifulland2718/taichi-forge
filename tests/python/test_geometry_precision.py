@@ -22,3 +22,12 @@ def test_ambiguous_segment_filter():
         assert not any(row[key] for key in ("miss", "extra", "skipped", "orientation")), (name, row)
     assert rows["mixed/shift13/0/11/012"]["integer"] == 0
     assert rows["mixed/k20/0/11/012"]["risk"] == 64
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_mixed_paths():
+    from benchmarks.geometry_ray_paths import public
+
+    rows = public(16, sample=3)
+    for name, row in rows.items():
+        assert all(v == 0 for k, v in row.items() if k not in ("count", "rounded")), (name, row)

@@ -103,10 +103,10 @@ def arrays(a):
     return out
 
 
-def measure(full=True):
+def measure(full=True, mode="r4"):
     x = ti.Vector.field(3, ti.f32, shape=3)
     x.from_numpy(TRI)
-    s = ti.Mesh(x, [[0, 1, 2], [2, 1, 0]]).faces
+    s = ti.Mesh(x, [[0, 1, 2], [2, 1, 0]]).faces._with_ray_precision(mode)
     tree = s.build_bvh(x)
     tree._order.from_numpy(np.array([1, 0], np.int32))
     tree.refit(x)
@@ -116,7 +116,9 @@ def measure(full=True):
     @ti.kernel
     def evaluate(o: vec, d: vec, out: dst, lo: ti.f32, hi: ti.f32):
         for i in range(o.shape[0]):
-            valid, t, _, _, uncertain, refined = ti.geometry._ray_test(o[i], d[i], x[0], x[1], x[2], lo, hi)
+            valid, t, _, _, uncertain, refined = ti.geometry._ray_dispatch(
+                o[i], d[i], x[0], x[1], x[2], lo, hi, ti.static(s._policy)
+            )
             scan = s.ray_cast(o[i], d[i], x, lo, hi)
             bvh = tree.ray_cast(o[i], d[i], x, lo, hi)
             out[i, 0] = ti.cast(valid, ti.f32)
@@ -130,7 +132,9 @@ def measure(full=True):
     @ti.kernel
     def primitives(tri: ti.types.ndarray(ti.math.vec3, 2), o: vec, d: vec, out: dst):
         for i in range(o.shape[0]):
-            ok, t, _, _ = ti.geometry._ray_triangle(o[i], d[i], tri[i, 0], tri[i, 1], tri[i, 2], 0.0, 2.0)
+            ok, t, _, _, _, _ = ti.geometry._ray_dispatch(
+                o[i], d[i], tri[i, 0], tri[i, 1], tri[i, 2], 0.0, 2.0, ti.static(s._policy)
+            )
             out[i, 0] = ti.cast(ok, ti.f32)
             out[i, 1] = t
 
@@ -200,6 +204,7 @@ def measure(full=True):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--mode", choices=["r4", "mixed", "full"], default="r4")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     reports = {}
@@ -208,7 +213,7 @@ if __name__ == "__main__":
             arch = getattr(ti, backend)
             ti.init(arch=arch, enable_fallback=False, offline_cache=False, fast_math=fast)
             assert ti.cfg.arch == arch
-            report = measure(not args.quick)
+            report = measure(not args.quick, args.mode)
             g = report["grid"]
             print(
                 backend,

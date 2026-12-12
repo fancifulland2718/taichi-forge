@@ -1,5 +1,6 @@
 """Portable geometry. Topology preparation happens in Python scope."""
 
+from copy import copy as _copy
 from functools import cached_property as _cached_property
 
 import numpy as _np
@@ -552,6 +553,7 @@ class _Surface:
         self._vertex_count = topology.count
         self.vertices = _field(vertices)
         self.source_face = _field(source_face)
+        self._policy = _ray_policy()
         self.source_cell = _field(source_cell)
         self._mapped = topology.mapping is not None
         self._map = topology.vertex_map if self._mapped else None
@@ -564,6 +566,12 @@ class _Surface:
             for k in _ti.static(range(3)):
                 ids[k] = self._map[ids[k]]
         return ids
+
+    def _with_ray_precision(self, mode, *, i64=True, f64=True):
+        """Experimental static specialization sharing connectivity, maps and attributes."""
+        view = _copy(self)
+        view._policy = _ray_policy(mode, i64=i64, f64=f64)
+        return view
 
     def build_bvh(self, positions):
         """Build and fit one mutable index. Refit after changing positions."""
@@ -591,10 +599,33 @@ class _Surface:
         return _finish_hit(hit)
 
     @_ti.func
+    def _tie_depth(self, o, d, positions: _ti.template(), i, fallback):
+        ids = self.indices(i)
+        a, b, c = (
+            _ti.cast(positions[ids[0]], _ti.f64),
+            _ti.cast(positions[ids[1]], _ti.f64),
+            _ti.cast(positions[ids[2]], _ti.f64),
+        )
+        n = (b - a).cross(c - a)
+        den = n.dot(_ti.cast(d, _ti.f64))
+        depth = fallback
+        if den != 0.0:
+            depth = _ti.cast(n.dot(a - _ti.cast(o, _ti.f64)) / den, _ti.f32)
+        return depth
+
+    @_ti.func
     def _ray_candidate(self, o, d, positions: _ti.template(), i, lo, hi, hit):
         ids = self.indices(i)
-        valid, t, w, front = _ray_triangle(o, d, positions[ids[0]], positions[ids[1]], positions[ids[2]], lo, hi)
+        valid, t, w, front, _, _ = _ray_dispatch(
+            o, d, positions[ids[0]], positions[ids[1]], positions[ids[2]], lo, hi, _ti.static(self._policy)
+        )
         source = self.source_face[i]
+        if _ti.static(self._policy & 2):
+            # Opposite winding can perturb a fast depth by a few ulps.
+            # Compare the same rounded f32 representation for both finalists.
+            if valid and hit.index >= 0 and _ti.abs(t - hit.t) <= 8.0e-6 * _ti.max(_ti.abs(t), _ti.abs(hit.t)):
+                t = self._tie_depth(o, d, positions, i, t)
+                hit.t = self._tie_depth(o, d, positions, hit.index, hit.t)
         if valid and (hit.index < 0 or t < hit.t or (t == hit.t and source < hit.face)):
             hit.index, hit.face, hit.t = i, source, t
             hit.weights, hit.front_facing = w, front
