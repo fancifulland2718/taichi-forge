@@ -36,7 +36,9 @@ def run(arch, nx, old, options, info, save):
     info.update(device=device, vertices=n, faces=len(faces))
     info.setdefault("rounds", {})
     variants = (("v3", old), ("v4", ti.geometry))
-    if options.precision:
+    if options.compare_order:
+        variants = (("flat", old), ("reordered", old))
+    elif options.precision:
         variants = (("r4", old), ("mixed", ti.geometry), ("full", ti.geometry))
     for name, mod in variants:
         memory_before = asdict(ti.runtime.stats().memory)
@@ -114,9 +116,9 @@ def run(arch, nx, old, options, info, save):
 
     functions = {k: kernels(*scene, k != "v3") for k, scene in scenes.items()}
     graphs = {}
-    for fold in (False, True):
+    for fold in ((True,) if options.compare_order else (False, True)):
         rest.from_numpy(sheet(nx, fold)[0])
-        for count in ((4096,) if options.precision else (8, 4096)):
+        for count in ((4096,) if options.precision or options.compare_order else (8, 4096)):
             rng = np.random.default_rng(802)
             pts = rng.uniform([0.02, 0.02, 0.013], [0.47 if fold else 0.98, 0.48, 0.018], (count, 3)).astype(np.float32)
             p = ti.Vector.ndarray(3, ti.f32, shape=count)
@@ -128,6 +130,13 @@ def run(arch, nx, old, options, info, save):
             routes = info.setdefault("routes", {}).setdefault(key, {})
             expected = None
             for name, (jit, build, primary, shadow) in functions.items():
+                if options.compare_order and name == "reordered":
+                    pos.from_numpy(sheet(nx, True)[0])
+                    fitted = scenes[name][1]
+                    info["first_sort_ms"] = once(lambda: fitted.rebuild(pos, method="device"))
+                    info["warm_sort_ms"] = timing(
+                        [once(lambda: fitted.rebuild(pos, method="device")) for _ in range(11)]
+                    )
                 tick[None] = 0
                 cold_memory = asdict(ti.runtime.stats().memory)
                 start = snapshot()
@@ -195,12 +204,12 @@ def run(arch, nx, old, options, info, save):
                 print(nx, row, [round(s["device"]["p50"], 3) for s in info["rounds"][row].values()], flush=True)
                 save()
     tick[None] = 0
-    graphs["full" if options.precision else "v4"].run(args)
+    graphs[variants[-1][0]].run(args)
     before = out.to_numpy()
     info["reorder_ms"] = once(lambda: tree.rebuild(pos, method="device"))
     info["sort_peak"] = tree._sort_workspace.workspace_bytes_peak
     tick[None] = 0
-    graphs["full" if options.precision else "v4"].run(args)
+    graphs[variants[-1][0]].run(args)
     np.testing.assert_array_equal(out.to_numpy(), before)
     info["memory"] = asdict(ti.runtime.stats().memory)
     info["complete"] = True
@@ -216,7 +225,9 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--sizes", type=int, nargs="+", default=[32, 256])
     parser.add_argument("--baseline", type=Path, required=True)
-    parser.add_argument("--precision", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--precision", action="store_true")
+    group.add_argument("--compare-order", action="store_true")
     args = parser.parse_args()
     spec = importlib.util.spec_from_file_location("geometry_round3", args.baseline)
     old = importlib.util.module_from_spec(spec)
@@ -232,6 +243,8 @@ if __name__ == "__main__":
     for width in args.sizes:
         info = data.setdefault(str(width), {})
         config = dict(arch=args.arch, precision=args.precision, frames=args.frames, rounds=args.rounds)
+        if args.compare_order:
+            config["compare_order"] = True
         if info.setdefault("config", config) != config:
             raise ValueError("output file belongs to a different run")
         if not info.get("complete"):

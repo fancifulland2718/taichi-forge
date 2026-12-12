@@ -171,3 +171,54 @@ Cold mixed first JIT / Graph build / first Graph frame in ms were
 deform kernel was warm. No new persistent geometry arrays, no extra
 runtime live resources on specialization. Vulkan device requested bytes
 and driver code residency are not available. Next isolate folded work.
+
+
+## 6. Folded work and tail latency
+
+```sh
+python benchmarks/geometry_traversal.py --output traversal.json
+python benchmarks/geometry_segments.py --baseline r4.py --compare-order --sizes 256 --arch cuda --output order5-cuda.json
+```
+
+Repeat the latter with vulkan. Counters are independent specializations.
+The timed graph contains no visit or precision counters. The two phases use
+the same deformation and queries as section 5. The flat and reordered
+experiment uses the *same R4 code* throughout, with one device reorder of
+the folded configuration outside the loop.
+
+In the precision sweep all 1,800 Graph runs per GPU round replayed
+natively. For the R4 folded workload, CUDA had 135/450 overruns in
+each phase, Vulkan 220 and 225. Time between return from submission and
+completion accounted for 96–98% of overrun wall time. This interval includes
+host waiting and scheduling. It does not isolate shader duration.
+Across all GPU rays, only 2/13,810 leaves entered f64 in phase 0 of the
+mixed fold, zero in phase 1. Contact leaves increased from 29,422–30,322
+to 205,813–211,792 with the flat order. Contact visits are the strongest
+repeatable change in work. That does not identify a unique cause of jitter.
+
+Reordering reduced phase-0 contact nodes 707,067 → 247,964 and contact
+leaves 205,813 → 47,142. Primary plus shadow nodes rose 144,434 → 224,122.
+Complete folded resident frames in the independent paired run (ms):
+
+|backend|method|p50 before → after|p99 before → after|over 4 ms / 900|
+|---|---|---:|---:|---:|
+|CUDA|JIT|1.114 → .810|1.869 → 1.608|0 → 0|
+|CUDA|Graph|.777 → .472|1.400 → .956|0 → 0|
+|Vulkan|JIT|1.347 → 1.015|3.118 → 2.566|6 → 1|
+|Vulkan|Graph|1.061 → .732|2.389 → 2.360|1 → 6|
+
+The unmodified baseline ran much faster in the order trial than in section 5.
+Only within-run comparisons support a speed claim. Warm sort p50 was
+1.370 ms CUDA and .901 ms Vulkan (first call 95 / 48 ms). At the observed
+median Graph savings, amortization needs about 5 / 3 similar frames
+after warmup. This does not establish improved deadline reliability.
+Retain explicit rebuild and the existing refit schedule.
+
+The counter experiment exposed a CUDA LLVM ICmp assertion. Run
+`python benchmarks/geometry_discard_probe.py --distinct` for the working
+form. Without the flag this isolated process can abort when the same
+underscore receives heterogeneous results. The working counters use
+separate names. No compiler change.
+
+Regression on the three configured backends passed 168 tests including
+legacy MeshTaichi, API, AOT Mesh, snapshots, thin faces and the precision suite.
