@@ -278,6 +278,56 @@ def _finish_hit(hit):
     return hit
 
 
+@_ti.func
+def _ray_hit(t_max):
+    return _ti.Struct(
+        index=-1, face=-1, t=_ti.cast(t_max, _ti.f32), front_facing=False, weights=_ti.Vector([0.0, 0.0, 0.0])
+    )
+
+
+@_ti.func
+def _finish_ray(hit):
+    if hit.index < 0:
+        hit.t = _ti.math.inf
+    return hit
+
+
+@_ti.func
+def _ray_triangle(o, d, a, b, c, lo, hi):
+    # Shear along the dominant direction so the ray projects to the
+    # origin. Each edge function depends only on its two endpoints.
+    # Reject collapsed or parallel source geometry before the shear.
+    # A contracted product difference of identical projected points may
+    # otherwise leave a nonzero determinant.
+    facing = (b - a).cross(c - a).dot(d)
+    a, b, c = a - o, b - o, c - o
+    if _ti.abs(d.x) > _ti.abs(d.z) and _ti.abs(d.x) >= _ti.abs(d.y):
+        a, b, c, d = a.yzx, b.yzx, c.yzx, d.yzx
+    elif _ti.abs(d.y) > _ti.abs(d.z):
+        a, b, c, d = a.zxy, b.zxy, c.zxy, d.zxy
+    valid, front = False, False
+    t = 0.0
+    weights = _ti.Vector([0.0, 0.0, 0.0])
+    if d.z != 0.0 and facing != 0.0:
+        z = _ti.Vector([a.z, b.z, c.z])
+        x = _ti.Vector([a.x, b.x, c.x]) - (d.x / d.z) * z
+        y = _ti.Vector([a.y, b.y, c.y]) - (d.y / d.z) * z
+        edges = x.cross(y)
+        if _ti.abs(edges).min() < _ti.abs(x).max() * _ti.abs(y).max() * (1.0 / 4096.0):
+            xh, xl = _split(x)
+            yh, yl = _split(y)
+            edges = _cross_parts(xh, xl, yh, yl)
+        det = edges.sum()
+        if det != 0.0 and (edges.min() >= 0.0 or edges.max() <= 0.0):
+            weights = edges / det
+            # Use the same reference depth for all vertices of a flat
+            # axial face, including exact closed interval endpoints.
+            t = (z[0] + weights[1] * (z[1] - z[0]) + weights[2] * (z[2] - z[0])) / d.z
+            front = (det < 0.0) != (d.z < 0.0)
+            valid = lo <= t and t <= hi
+    return valid, t, weights, front
+
+
 @_ti.data_oriented
 class _Surface:
     """Compact face table. Query indices are local, face IDs refer to all faces."""
@@ -324,6 +374,26 @@ class _Surface:
             hit = self._consider(p, positions, i, hit)
             i += 1
         return _finish_hit(hit)
+
+    @_ti.func
+    def _ray_candidate(self, o, d, positions: _ti.template(), i, lo, hit):
+        ids = self.indices(i)
+        valid, t, w, front = _ray_triangle(o, d, positions[ids[0]], positions[ids[1]], positions[ids[2]], lo, hit.t)
+        source = self.source_face[i]
+        if valid and (hit.index < 0 or t < hit.t or source < hit.face):
+            hit.index, hit.face, hit.t = i, source, t
+            hit.weights, hit.front_facing = w, front
+        return hit
+
+    @_ti.func
+    def ray_cast(self, origin, direction, positions: _ti.template(), t_min, t_max):
+        """Nearest double-sided hit on origin + t * direction in [t_min,t_max]."""
+        hit = _ray_hit(t_max)
+        i = 0
+        while i < self.count:
+            hit = self._ray_candidate(origin, direction, positions, i, t_min, hit)
+            i += 1
+        return _finish_ray(hit)
 
     @_ti.func
     def interpolate(self, hit, values: _ti.template()):
@@ -504,37 +574,79 @@ class _BVH:
         return d.norm_sqr() * (1.0 - 8.0 * 1.1920928955078125e-7)
 
     @_ti.func
+    def _bound(self, node, p, d, t_min, ray: _ti.template()):
+        if _ti.static(not ray):
+            return self._lower(node, p)
+        low, high = self._lo[node], self._hi[node]
+        near, far = _ti.cast(t_min, _ti.f32), _ti.math.inf
+        valid = True
+        for k in _ti.static(range(3)):
+            if d[k] == 0.0:
+                if p[k] < low[k] or p[k] > high[k]:
+                    valid = False
+            else:
+                a, b = (low[k] - p[k]) / d[k], (high[k] - p[k]) / d[k]
+                enter, leave = _ti.min(a, b), _ti.max(a, b)
+                # Expand only traversal bounds. Triangle acceptance always
+                # checks the caller's original closed interval.
+                near = _ti.max(near, enter - _ti.abs(enter) * 1e-6)
+                far = _ti.min(far, leave + _ti.abs(leave) * 1e-6)
+        return _ti.select(valid and near <= far, near, _ti.math.inf)
+
+    @_ti.func
+    def ray_cast(self, origin, direction, positions: _ti.template(), t_min, t_max):
+        """Use the current refit to find the smallest accepted ray parameter."""
+        hit = _ray_hit(t_max)
+        hit = self._walk(origin, positions, hit, True, direction, t_min)
+        return _finish_ray(hit)
+
+    @_ti.func
     def closest_point(self, p, positions: _ti.template(), max_distance=-1.0):
         """Query positions used in the last refit. Same contract as the scan."""
         hit = _empty_hit(max_distance)
+        hit = self._walk(p, positions, hit, False, p, 0.0)
+        return _finish_hit(hit)
+
+    @_ti.func
+    def _walk(self, p, positions: _ti.template(), hit, ray: _ti.template(), d, t_min):
+        best = 0.0
+        if _ti.static(ray):
+            best = hit.t
+        else:
+            best = hit.distance_squared
         node, pending = 1, 0
         while node > 0:
             ascend = True
             if node < self._n:
                 left, right = node * 2, node * 2 + 1
-                dl, dr = self._lower(left, p), self._lower(right, p)
-                if _ti.min(dl, dr) <= hit.distance_squared:
+                dl, dr = self._bound(left, p, d, t_min, ray), self._bound(right, p, d, t_min, ray)
+                if _ti.min(dl, dr) <= best:
                     # One bit per descent says whether to try the sibling
                     # on return. Its index is recovered from the heap.
-                    pending = pending * 2 + _ti.cast(_ti.max(dl, dr) <= hit.distance_squared, _ti.i32)
+                    pending = pending * 2 + _ti.cast(_ti.max(dl, dr) <= best, _ti.i32)
                     node = _ti.select(dl <= dr, left, right)
                     ascend = False
             else:
                 i = self._order[node - self._n]
-                hit = self.surface._consider(p, positions, i, hit)
+                if _ti.static(ray):
+                    hit = self.surface._ray_candidate(p, d, positions, i, t_min, hit)
+                    best = hit.t
+                else:
+                    hit = self.surface._consider(p, positions, i, hit)
+                    best = hit.distance_squared
             if ascend:
                 while node > 1:
                     if pending & 1:
                         pending -= 1
                         node = node ^ 1
                         # A nearer sibling may have tightened the bound.
-                        if self._lower(node, p) <= hit.distance_squared:
+                        if self._bound(node, p, d, t_min, ray) <= best:
                             break
                     node = node >> 1
                     pending = pending >> 1
                 if node == 1:
                     node = 0
-        return _finish_hit(hit)
+        return hit
 
 
 @_ti.kernel

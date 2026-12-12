@@ -1,5 +1,7 @@
 # 固定拓扑的几何查询（原型）
 
+第三轮的 [斜薄面补偿、Graph refit、设备排序与区间射线](geometry-dynamic.zh.md) 包含当前更新约定、双查询示例及实测。下文的数值与性能记录保留了前两轮对照。
+
 从仓库根目录运行 [四面体示例](../../python/taichi_forge/examples/features/tet_contact.py)。使用当前分支的 Python 包与配套原生库，最后一个参数可选 `cpu`、`cuda` 或 `vulkan`。
 
 ```sh
