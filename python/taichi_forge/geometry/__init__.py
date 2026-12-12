@@ -31,5 +31,18 @@ from ._bvh import _morton_order as _morton_order
 from ._mesh import _Surface as _Surface
 from ._mesh import _Topology as _Topology
 from ._mesh import _copy_connectivity as _copy_connectivity
+from ._features import closest_point_segment as closest_point_segment
+from ._features import closest_segments as closest_segments
+from ._features import closest_segment_box as closest_segment_box
+from ._features import triangle_sphere as triangle_sphere
+from ._features import triangle_box as triangle_box
 
-__all__ = ["Mesh", "closest_point_triangle"]
+__all__ = [
+    "Mesh",
+    "closest_point_triangle",
+    "closest_point_segment",
+    "closest_segments",
+    "closest_segment_box",
+    "triangle_sphere",
+    "triangle_box",
+]
