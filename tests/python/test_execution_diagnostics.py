@@ -239,11 +239,16 @@ def test_device_capabilities_are_optional_in_a_failure_report(monkeypatch):
     assert "statistics" in report
 
 
-def test_graph_benchmark_distinguishes_replay_from_timestamp_validity():
+@pytest.fixture
+def graph_bench():
     from pathlib import Path
     import runpy
 
-    bench = runpy.run_path(str(Path(__file__).resolve().parents[2] / "benchmarks/execution_diagnostics_bench.py"))
+    return runpy.run_path(str(Path(__file__).resolve().parents[2] / "benchmarks/execution_diagnostics_bench.py"))
+
+
+def test_graph_benchmark_distinguishes_replay_from_timestamp_validity(graph_bench):
+    bench = graph_bench
     compare = bench["replay_comparison"]
     assert compare("ordinary", "ordinary") == "baseline_not_qualified"
     assert compare("replay", "slot_saturation") == "unverified"
@@ -267,3 +272,96 @@ def test_graph_benchmark_distinguishes_replay_from_timestamp_validity():
     assert evidence["route"] == "slot_saturation" and evidence["median_gpu_ns"] == 0
     ticket["gpu_timestamp_scope"] = "unavailable"
     assert bench["graph_evidence"](result)["median_gpu_ns"] is None
+
+
+@pytest.mark.parametrize("replays,captures,recaptures,ordinary,saturated,route,reason,gap", [
+    (8, 0, 0, 0, 0, "replay", None, 0),
+    (7, 1, 0, 0, 0, "replay_with_capture", None, 0),
+    (7, 1, 1, 0, 0, "replay_with_capture", None, 0),
+    (6, 1, 1, 0, 0, "unverified", "route_count_mismatch", 1),
+    (8, 1, 0, 0, 0, "unverified", "route_count_mismatch", -1),
+    (8, 0, 1, 0, 0, "unverified", "recaptures_exceed_captures", 0),
+    (7, 0, 0, 1, 2, "unverified", "saturation_exceeds_fallbacks", 0),
+    (7, 0, 0, 1, 1, "slot_saturation", None, 0),
+    (7, 0, 0, 1, 0, "mixed", None, 0),
+    (0, 0, 0, 8, 0, "ordinary", None, 0),
+    (0, 8, 7, 0, 0, "unverified", "capture_only", 0),
+])
+def test_graph_benchmark_flat_vulkan_accounting(
+    graph_bench, replays, captures, recaptures, ordinary, saturated, route, reason, gap
+):
+    graph = dict(replays=replays, captures=captures, recaptures=recaptures, ordinary_fallbacks=ordinary,
+                 replay_slot_saturation_fallbacks=saturated)
+    result = _flat_graph_case(graph)
+    evidence = graph_bench["graph_evidence"](result)
+    assert (evidence["route"], evidence["route_reason"]) == (route, reason)
+    assert evidence["graph"] == graph
+    assert evidence["accounting"] == dict(
+        expected_submissions=8, graph_submissions=8, failed_submissions=0, submission_gap=0,
+        accounted_submissions=8 - gap, unaccounted_submissions=gap,
+    )
+    assert evidence["median_gpu_ns"] is None and evidence["measurement_path_changed"] is None
+
+
+def _flat_graph_case(graph):
+    return dict(backend="vulkan", workload="graph", calls=4, rounds=2, batches=[],
+                median_run_us=1, median_collect_us=0, median_with_clear_us=1,
+                counters=dict(graph=graph, submission=dict(graph_submissions=8, failed_submissions=0)))
+
+
+def test_graph_benchmark_incomplete_or_failed_counts(graph_bench):
+    graph = dict(replays=8, captures=0, recaptures=0, ordinary_fallbacks=0, replay_slot_saturation_fallbacks=0)
+    result = _flat_graph_case(graph)
+    for fields in result["counters"].values():
+        for key in list(fields):
+            original = fields.pop(key)
+            assert graph_bench["graph_evidence"](result)["route_reason"] == "missing_" + key
+            for invalid in (None, -1, False, 1.5):
+                fields[key] = invalid
+                evidence = graph_bench["graph_evidence"](result)
+                assert evidence["route"] == "unverified"
+                assert evidence["route_reason"] == ("missing_" if invalid is None else "invalid_") + key
+                assert evidence["accounting"]["unaccounted_submissions"] is None
+            fields[key] = original
+    sub = result["counters"]["submission"]
+    sub["failed_submissions"] = 1
+    assert graph_bench["graph_evidence"](result)["route_reason"] == "failed_submissions"
+    sub.update(failed_submissions=0, graph_submissions=7)
+    evidence = graph_bench["graph_evidence"](result)
+    assert evidence["route_reason"] == "submission_count_mismatch"
+    assert evidence["accounting"]["submission_gap"] == 1
+    sub["graph_submissions"] = 8
+    result.update(backend="cuda")
+    graph.update(replays=7, captures=1, recaptures=1)
+    assert graph_bench["graph_evidence"](result)["route"] == "replay_with_capture"
+    graph.update(captures=0, recaptures=0, ordinary_fallbacks=1, replay_slot_saturation_fallbacks=1)
+    assert graph_bench["graph_evidence"](result)["route_reason"] == "unexpected_cuda_slot_saturation"
+    result.update(workload="periodic")
+    assert graph_bench["graph_evidence"](result)["route"] == "unverified"
+
+
+def test_graph_benchmark_summary_links_the_unexplained_case(graph_bench, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    def child(command):
+        timestamps = command[command.index("--graph-entry") + 1] == "timestamps"
+        graph = dict(replays=6 if timestamps else 8, captures=int(timestamps), recaptures=int(timestamps),
+                     ordinary_fallbacks=0, replay_slot_saturation_fallbacks=0)
+        result = _flat_graph_case(graph)
+        result["identity"] = dict(device={}, adapter_tag="same", runtime_file={}, extension_file={}, program_domain=1)
+        return json.dumps(result).encode()
+
+    monkeypatch.setattr(graph_bench["subprocess"], "check_output", child)
+    directory = tmp_path / "compare"
+    args = SimpleNamespace(arch="vulkan", workload="graph", graph_entry="run", mode="off",
+                           inspect=False, compare_dir=directory, calls=4, rounds=2)
+    graph_bench["compare_graph"](args, None)
+    report = json.loads((directory / "comparison.json").read_text(encoding="utf-8"))
+    case = report["cases"]["D"]
+    assert report["replay_comparison"]["D_vs_B"] == "unverified"
+    assert case["route_reason"] == "route_count_mismatch"
+    assert case["accounting"]["unaccounted_submissions"] == 1
+    assert case["source_file"] == "D.json"
+    raw = json.loads((directory / case["source_file"]).read_text(encoding="utf-8"))
+    assert raw["counters"]["graph"] == case["graph"]
+    assert "program_domain" not in report["identity"]

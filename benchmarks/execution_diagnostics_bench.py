@@ -57,24 +57,67 @@ GRAPH_CASES = {
 }
 
 
+def _flat_graph_route(result, graph, sub, accounting):
+    """Validate the flat benchmark only. Compound graphs may record several paths per call."""
+    backend = result.get("backend", result.get("arch"))
+    if result.get("workload", "graph") != "graph" or backend not in (None, "cuda", "vulkan"):
+        return "unverified", "unsupported_workload_or_backend"
+    if accounting["expected_submissions"] is None:
+        return "unverified", "invalid_window"
+    for group, fields in (
+        (sub, ("graph_submissions", "failed_submissions")),
+        (graph, ("replays", "captures", "recaptures", "ordinary_fallbacks", "replay_slot_saturation_fallbacks")),
+    ):
+        for field in fields:
+            value = group.get(field)
+            if value is None:
+                return "unverified", f"missing_{field}"
+            if type(value) is not int or value < 0:
+                return "unverified", f"invalid_{field}"
+
+    # Both native flat paths count recaptures within captures. Vulkan also
+    # counts a saturated ordinary dispatch in both fallback counters.
+    count = sub["graph_submissions"]
+    accounted = graph["replays"] + graph["captures"] + graph["ordinary_fallbacks"]
+    accounting.update(accounted_submissions=accounted, unaccounted_submissions=count - accounted)
+    accounting["submission_gap"] = accounting["expected_submissions"] - count
+    if sub["failed_submissions"]:
+        return "unverified", "failed_submissions"
+    if count != accounting["expected_submissions"]:
+        return "unverified", "submission_count_mismatch"
+    if graph["recaptures"] > graph["captures"]:
+        return "unverified", "recaptures_exceed_captures"
+    if graph["replay_slot_saturation_fallbacks"] > graph["ordinary_fallbacks"]:
+        return "unverified", "saturation_exceeds_fallbacks"
+    if accounted != count:
+        return "unverified", "route_count_mismatch"
+    if graph["replay_slot_saturation_fallbacks"]:
+        if backend == "cuda":
+            return "unverified", "unexpected_cuda_slot_saturation"
+        return "slot_saturation", None
+    if graph["ordinary_fallbacks"]:
+        return ("ordinary" if graph["ordinary_fallbacks"] == count else "mixed"), None
+    if not graph["replays"]:
+        return "unverified", "capture_only"
+    return ("replay_with_capture" if graph["captures"] else "replay"), None
+
+
 def graph_evidence(result):
     """Classify only this unstructured four-dispatch benchmark."""
-    counters = result["counters"]
-    graph = counters["graph"]
-    sub = counters["submission"]
-    count = result["calls"] * result["rounds"]
-    if sub["failed_submissions"] or sub["graph_submissions"] != count:
-        route = "unverified"
-    elif graph["replay_slot_saturation_fallbacks"]:
-        route = "slot_saturation"
-    elif graph["ordinary_fallbacks"]:
-        route = "ordinary" if graph["ordinary_fallbacks"] == count else "mixed"
-    elif graph["replays"] == count:
-        route = "replay"
-    elif graph["replays"] and graph["replays"] + graph["captures"] + graph["recaptures"] == count:
-        route = "replay_with_capture"
-    else:
-        route = "unverified"
+    counters = result.get("counters") or {}
+    graph = counters.get("graph") or {}
+    sub = counters.get("submission") or {}
+    calls, rounds = result.get("calls"), result.get("rounds")
+    count = calls * rounds if all(type(n) is int and n > 0 for n in (calls, rounds)) else None
+    accounting = {
+        "expected_submissions": count,
+        "graph_submissions": sub.get("graph_submissions"),
+        "failed_submissions": sub.get("failed_submissions"),
+        "submission_gap": None,
+        "accounted_submissions": None,
+        "unaccounted_submissions": None,
+    }
+    route, reason = _flat_graph_route(result, graph, sub, accounting)
     batches = result["batches"]
     tickets = [row for b in batches for row in b.get("tickets", ())]
     valid = [
@@ -86,6 +129,8 @@ def graph_evidence(result):
     changed = {r.get("gpu_measurement_path_changed") for r in tickets}
     return {
         "route": route,
+        "route_reason": reason,
+        "accounting": accounting,
         "graph": graph,
         "timestamp_status": sorted({r["gpu_timestamp_status"] for r in tickets}),
         "exact_whole_tickets": len(valid),
@@ -137,7 +182,7 @@ def compare_graph(args, parser):
         ):
             raise RuntimeError("Adapter, driver or build changed between cases")
         identity = current
-        evidence[label] = graph_evidence(result)
+        evidence[label] = dict(graph_evidence(result), source_file=f"{label}.json")
 
     # Capabilities come from E_full. Never join Program-relative sequences
     # between fresh processes or attribute E's device measurements to D.
