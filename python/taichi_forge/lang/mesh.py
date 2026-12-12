@@ -261,7 +261,7 @@ class MeshElement:
 
         Example::
         >>> vec3 = ti.types.vector(3, ti.f32)
-        >>> mesh = ti.TriMesh()
+        >>> mesh = ti.lang.mesh._TriMesh()
         >>> mesh.faces.place({'area' : ti.f32}) # declares a mesh attribute `area` for each face element.
         >>> mesh.verts.place({'pos' : vec3}, reorder=True) # declares a mesh attribute `pos` for each vertex element, and reorder it in memory.
         """
@@ -497,17 +497,55 @@ class MeshBuilder:
 
 # Mesh First Class
 class Mesh:
-    """The Mesh type class.
+    """A fixed triangle or tetrahedron topology with a vertex position binding.
 
-    MeshTaichi offers first-class support for triangular/tetrahedral meshes
-    and allows efficient computation on these irregular data structures,
-    only available for backends supporting `ti.extension.mesh`.
-
-    See more details in https://github.com/taichi-dev/meshtaichi
+    Pass host arrays to own a copy, or borrow a rank-one vec3f Field/Ndarray.
+    Connectivity uses logical vertex IDs. Optional vertex_map[logical] gives
+    the storage row shared by positions and attributes. Build a new Mesh when
+    connectivity changes. The no-argument legacy metadata API remains available.
     """
 
-    def __init__(self):
-        pass
+    def __init__(self, vertices=None, elements=None, *, vertex_map=None):
+        if vertices is None and elements is None and vertex_map is None:
+            return  # Legacy namespace construction, e.g. Mesh().load_meta(...).
+        from taichi_forge import geometry
+
+        self._positions = geometry._positions(vertices)
+        self._topology = geometry._Topology(self._positions.shape[0], elements, vertex_map)
+
+    @property
+    def positions(self):
+        return self._positions
+
+    @property
+    def cells(self):
+        """Logical cell-to-vertex table, in input order."""
+        return self._topology.cells
+
+    @property
+    def vertex_map(self):
+        """Logical vertex ID to physical storage row."""
+        return self._topology.vertex_map
+
+    @property
+    def vertex_cells(self):
+        """CSR (offsets, incident element IDs) in logical vertex order."""
+        return self._topology.vertex_cells
+
+    def with_positions(self, vertices):
+        """Bind another configuration without changing a captured kernel."""
+        from taichi_forge import geometry
+
+        other = type(self).__new__(type(self))
+        other._topology = self._topology
+        other._positions = geometry._positions(vertices, self._topology.count)
+        return other
+
+    def vertex_field(self, dtype):
+        """Allocate an ordinary Field in this mesh's vertex storage order."""
+        if isinstance(dtype, CompoundType):
+            return dtype.field(shape=self._topology.count)
+        return impl.field(dtype, shape=self._topology.count)
 
     @staticmethod
     def _create_instance(metadata: MeshMetadata) -> MeshInstance:

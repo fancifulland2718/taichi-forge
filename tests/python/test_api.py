@@ -169,6 +169,7 @@ user_api[ti] = [
     "floor",
     "frexp",
     "func",
+    "geometry",
     "get_addr",
     "get_last_spv_stats",
     "gles",
@@ -279,6 +280,17 @@ user_api[ti] = [
     "x64",
     "x86_64",
     "zero",
+]
+user_api[ti.geometry] = ["Mesh"]
+user_api[ti.Mesh] = [
+    "cells",
+    "generate_meta",
+    "load_meta",
+    "positions",
+    "vertex_cells",
+    "vertex_field",
+    "vertex_map",
+    "with_positions",
 ]
 user_api[ti.ad] = [
     "FwdMode",

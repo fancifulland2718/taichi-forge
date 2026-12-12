@@ -683,12 +683,9 @@ def mesh_local(*args):
     Examples::
 
         # instantiate model
-        mesh_builder = ti.Mesh.tri()
-        mesh_builder.verts.place({
-            'x' : ti.f32,
-            'y' : ti.f32
-        })
-        model = mesh_builder.build(meta)
+        meta = ti.geometry.Mesh.load_meta("ell.json")
+        model = ti.geometry.Mesh._create_instance(meta)
+        model.verts.place({"x": ti.f32, "y": ti.f32})
 
         @ti.kernel
         def foo():

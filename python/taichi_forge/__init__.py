@@ -20,6 +20,7 @@ from taichi_forge import (
     ad,
     algorithms,
     experimental,
+    geometry,
     graph,
     hardware,
     interop,
