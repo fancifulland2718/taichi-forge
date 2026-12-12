@@ -237,3 +237,33 @@ def test_device_capabilities_are_optional_in_a_failure_report(monkeypatch):
     assert report["unavailable_reasons"]["device_capabilities"] == "AttributeError"
     assert report["fault"]["state"] == "healthy"
     assert "statistics" in report
+
+
+def test_graph_benchmark_distinguishes_replay_from_timestamp_validity():
+    from pathlib import Path
+    import runpy
+
+    bench = runpy.run_path(str(Path(__file__).resolve().parents[2] / "benchmarks/execution_diagnostics_bench.py"))
+    compare = bench["replay_comparison"]
+    assert compare("ordinary", "ordinary") == "baseline_not_qualified"
+    assert compare("replay", "slot_saturation") == "unverified"
+    assert compare("replay", "ordinary") == "lost_replay"
+    assert compare("replay", "replay_with_capture") == "replay_with_capture"
+    graph = dict(replays=1, captures=0, recaptures=0, ordinary_fallbacks=0, replay_slot_saturation_fallbacks=0)
+    ticket = dict(gpu_timestamp_status="unsupported", gpu_timestamp_scope="whole_ticket",
+                  gpu_timestamp_exact=False, gpu_measurement_path_changed=True, gpu_duration_ns=None)
+    batch = dict(tickets=[ticket], telemetry_wait_calls=1,
+                 collection_counters=dict(synchronization=dict(backend_waits=0, completion_wait_ns=15)))
+    result = dict(calls=1, rounds=1, batches=[batch], median_run_us=1, median_collect_us=1,
+                  median_with_clear_us=2, counters=dict(graph=graph, submission=dict(
+                      graph_submissions=1, failed_submissions=0)))
+    evidence = bench["graph_evidence"](result)
+    assert evidence["route"] == "replay" and evidence["median_gpu_ns"] is None
+    assert evidence["measurement_path_changed"]
+    assert evidence["collection_wait_calls"] == 1 and evidence["collection_backend_waits"] == [0]
+    graph.update(replays=0, ordinary_fallbacks=1, replay_slot_saturation_fallbacks=1)
+    ticket.update(gpu_timestamp_exact=True, gpu_timestamp_status="instrumented_exact", gpu_duration_ns=0)
+    evidence = bench["graph_evidence"](result)
+    assert evidence["route"] == "slot_saturation" and evidence["median_gpu_ns"] == 0
+    ticket["gpu_timestamp_scope"] = "unavailable"
+    assert bench["graph_evidence"](result)["median_gpu_ns"] is None
