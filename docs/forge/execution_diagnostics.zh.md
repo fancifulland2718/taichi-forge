@@ -52,6 +52,34 @@ Path("report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 - `runtime.graph.run` 覆盖 JIT 的普通和缓存入口，`staticDispatches` 是静态数量。Graph 提交和后端提交时点可能嵌套于其中。`runtime.native.submit` 可表示受跟踪的原生方法区间，外部回调入口只标时点。无法推断 Provider 内部任务耗时。`runtime.ndarray.create` 和 `retire` 描述主机生命周期，回收请求与底层释放可以相隔很久。
 - `runtime.completion.record` 记录创建完成凭证的工作。`sequence` 在所属 Program 内解释，不能据此认定某个任务已经完成或导致故障。部分路径只有聚合计数或时点。此文件不拼接未校准的设备时钟。
 
+## 在陌生 Vulkan 设备上检查重放
+
+日常先执行第一条命令获取 Host 块时间和实际路线。首次验证设备时另运行第二条，
+指定新的输出目录。它显式启动六个独立进程，不在应用中逐步探测。
+
+```text
+python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --calls 128 --rounds 7
+python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --compare-dir vk-first
+```
+
+先看 `comparison.json` 的设备、驱动、构建散列和 `replay_comparison`。程序域和
+序号只在各自进程内有意义。A 为 run，B 为无遥测 submit，C 为 summary，D 为
+timestamps。E_sample 和 E_full 使用 run 加任务计时。有效位与周期取自相同设备的
+E_full。每组独立 JSON 保留原始计数，B/C/D 另有逐票数据。
+
+1. 确认没有换卡或回退后端。先核对 A 和 B，再看 C 和 D。只要基准路线不明确、
+   混有普通回退或槽饱和，就停止比较原生重放性能。有捕获的块包含录制成本。
+   若 `replay_slot_saturation_fallbacks` 非零，可在新目录对**所有组**追加
+   `--calls 8 --rounds 7` 做节奏对照。新结果只代表这个节奏。
+2. 只有 `instrumented_exact`、`whole_ticket`、`gpu_timestamp_exact=true` 和非负
+   `gpu_duration_ns` 同时成立，才将该值解释为相应票据的设备区间。`median_gpu_ns`
+   仅在所有票据合格时提供。区间须短于一次计数器回绕周期。即使仍重放，
+   `gpu_measurement_path_changed=true` 也要求把结果标作插桩数据。
+3. `run_us` 包含块末同步，`collect_us` 包含票据读取与释放，均按调用均摊。
+   预备、执行和采集的计数分开。`ticket.telemetry()` 会调用 wait，调用次数
+   不说明实际阻塞。不要用 Host 时间减设备时间推算排队。缺少设备证据时保留
+   Host 结果和原因。详见[验证说明](execution_diagnostics_validation.md)。
+
 ## 有界采样和查询
 
 每 N 个符合条件的区间采一个，首个区间必采，每组轮换位置以减少周期性漏项。分组按后端任务或 CUDA 原生重放推进，末尾不足一组可能没有样本。清空记录会重置采样。`TI_KERNEL_PROFILER_MAX_RECORDS` 默认为 131072，上限 1048576，长任务请定期查询并清空。历史耗尽会报错。采样时 `coverage.reasons` 含 `periodic_sampling`，总量保留样本原值。

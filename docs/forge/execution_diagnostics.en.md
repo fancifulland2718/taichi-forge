@@ -52,6 +52,37 @@ The example explicitly waits at the batch boundary. Tracing by itself does not s
 - `runtime.graph.run` covers the ordinary and cached JIT entry points. `staticDispatches` counts static dispatches. Logical and backend submission markers can occur inside a run. `runtime.native.submit` covers tracked native methods. External callbacks can have just an entry marker, with no timing of provider internals. Ndarray creation and retirement events describe host lifetime operations. Actual reclamation may occur later.
 - `runtime.completion.record` traces recording a completion. Interpret its sequence within the owning Program. Neither a sequence allocation nor an enqueue establishes completion. Some paths expose counters or markers only. Device intervals have no calibrated position on this host trace.
 
+## Checking replay on an unfamiliar Vulkan device
+
+Use the first command for routine host timings and route counters. For first use on a device,
+run the second command with a new directory. It explicitly starts six fresh processes.
+
+```text
+python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --calls 128 --rounds 7
+python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --compare-dir vk-first
+```
+
+Check the device, driver, file digests and `replay_comparison` in `comparison.json`.
+Program domains and sequences are local to each process. A runs the graph. B submits
+without telemetry, C with summary and D with timestamps. E_sample and E_full use
+run with task timing. Valid bits and period come from E_full on the matched adapter.
+Each case retains raw counters. B/C/D also retain individual tickets.
+
+1. Compare A with B before checking C and D. Stop comparing native replay costs if
+   device identity is uncertain, the baseline is unqualified or fallback or saturation
+   occurs. Captures include recording cost. If `replay_slot_saturation_fallbacks` is
+   nonzero, repeat **all cases** at `--calls 8 --rounds 7` in another directory.
+   Conclusions apply only to that cadence.
+2. Require `instrumented_exact`, `whole_ticket`, `gpu_timestamp_exact=true` and a
+   nonnegative `gpu_duration_ns` for a ticket interval. `median_gpu_ns` requires every
+   ticket to qualify. Each interval must fit within one timestamp wrap period.
+   `gpu_measurement_path_changed=true` identifies instrumented execution even if replay survives.
+3. `run_us` includes the block sync. `collect_us` covers reading and releasing tickets.
+   Both are amortized per call. Preparation, execution and collection counters are separate.
+   `ticket.telemetry()` calls wait, which may return immediately. Subtracting GPU time
+   from host time cannot establish queue delay. When device evidence is missing use
+   the host results and reported reasons. See [validation](execution_diagnostics_validation.md).
+
 ## Interpret partial coverage
 
 Sampling rotates the selected position within successive blocks of N eligible backend tasks or CUDA replays. The first interval is selected. An incomplete final block may contribute no samples. Clear resets sampling. The default history limit is 131072 records, with a maximum of 1048576 via `TI_KERNEL_PROFILER_MAX_RECORDS`. Query and clear periodically to avoid exhausting the budget. `periodic_sampling` marks partial data. Sample sums remain unscaled.

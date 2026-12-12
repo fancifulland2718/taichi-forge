@@ -79,3 +79,43 @@ python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --c
 Run `off`, `trace`, `sample` and `full` separately. Each call performs three increments and one double increment over 4096 i32 elements. The driver verifies every element after 64 warmup calls and all measured calls. A block ends in one explicit sync. `run_us`, `clear_us` and `collect_us` are amortized per call. `median_with_clear_us` includes all three. `mean_with_trace_export_us` also amortizes activation and stop/export over all calls. Use `--inspect` separately to examine grouped samples outside the timed window. `first_ready_ms` starts after init and includes allocation, input preparation, any Graph construction, the first invocation and its wait.
 
 In a local 128-call window the x64 periodic sequence produced 64 samples from 1024 task opportunities at stride 16, including both functions. RTX 5090 CUDA preserved 896 replays in seven blocks in all four modes. Full timing measured 128 replay intervals per block with no node breakdown. On Radeon Vulkan the two uninstrumented candidate processes each recorded 893 replays and three captures. Task profiling yielded 896 ordinary fallbacks, 512 task opportunities per block and 32 samples per block at stride 16. This changes the execution route. Compare these counts before interpreting timing ratios. CUDA processes shared the device with other workloads, so these runs do not establish an isolated CUDA cost.
+
+## Graph entry, telemetry and replay
+
+From the repository root with a matching Forge environment, run
+`python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --compare-dir vk-first`.
+Use a new directory for every comparison. Six separate processes each perform 64 warmups and
+7 blocks of 128 Graph calls, then verify 4096 values against `5 * (64 + 7 * 128)`.
+For a single case choose `--graph-entry submit`, `summary` or `timestamps` with off mode.
+The equivalent `graph.submit` arguments are `telemetry=False`, `"summary"` and `"timestamps"`.
+A uses `graph.run`. E_sample and E_full use `graph.run` with task profiling.
+
+B, C and D retain tickets for one block and sync once at its end. C and D explicitly prepare
+enough slots for the larger of the block and the 63-call second warmup. The D preparation
+includes an empty transaction and a completion wait. `telemetry_preparation` reports these
+separately. B reads identities and releases tickets after sync. C and D also call
+`ticket.telemetry()` there. Compare `execution_counters` with `collection_counters`.
+Completion wait time includes the cost of checking an already complete ticket.
+`median_us` is the median of paired run plus collection times. It need not equal the sum
+of two separate medians. Use `median_with_clear_us` to include clearing in E.
+
+For the current flat Vulkan graph, `GfxRuntime::launch_graph_impl` in
+`taichi/runtime/gfx/runtime.cpp` rejects replay for an active task profiler before
+per-task sampling. Both E modes can therefore change the route. A missing timestamp
+capability can disable that profiler. Check the reported device and coverage before
+interpreting these counters on another driver.
+
+A second, independent fallback occurs when `GraphReplayExecutable::acquire_ready_slot`
+finds no available slot. The current ring has eight slots. Its saturation count is a
+subset of ordinary fallbacks. Do not add them together. The telemetry arena has a
+separate capacity. Captures and recaptures also cost time. Review the per-block counts
+before attributing a slowdown.
+
+On 2026-12-12 a loaded host showed saturation even in A on both Radeon and RTX 5090
+Vulkan. At a matched 7 × 8 cadence both devices retained the native route in A through D.
+The first Radeon D run had 55 replays and one capture. RTX D had 56 replays. Each returned
+56 exact whole-ticket durations marked as instrumented. Collection made 56 completion
+wait calls with zero additional backend waits and no snapshot readback bytes for this
+flat graph. Both E modes had 56 ordinary fallbacks and no slot saturation on each device.
+These observations qualify the tested cadence only. They do not establish a universal
+queue depth, production throughput or timings for other devices.
