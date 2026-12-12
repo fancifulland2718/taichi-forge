@@ -46,6 +46,39 @@ def exact(tri, o, d, limits):
     return mask, np.array(num / np.where(den != 0, den, 1), np.float64)
 
 
+def endpoint_families(n=4096):
+    """Interior t=1 before shifting the stored origin by one ULP."""
+    i, j = np.indices((64, 64)).reshape(2, -1)[:, :n] + 1
+    b, c = np.array([[977, 57, 353], [-53, 907, 633]], float) / 1024
+    d = np.column_stack([13 * i, 11 * j, np.full(n, -1025)]) / 1024
+    for exponent in (0, 13, 12):
+        shift = np.array([2.0**-exponent if exponent else 0.0, 0.0, 0.0])
+        tri = np.broadcast_to(np.array([np.zeros(3), b, c]) + shift, (n, 3, 3))
+        yield "shift" + str(exponent), quantized(tri, b / 4 + c / 2 - d + shift, d)
+    for k in (14, 20):
+        rng = np.random.default_rng(20261212)
+        u = 1 << (k - 3)
+        ranges = ((6, 8), (-1, 1), (2, 6), (-1, 1), (6, 8), (2, 6), (1, 6), (1, 6), (-10, -8))
+        b, c, d = np.stack([rng.integers(lo * u, hi * u, 4096)[:n] for lo, hi in ranges], axis=1).reshape(
+            n, 3, 3
+        ).transpose(1, 0, 2) / (1 << k)
+        yield "k" + str(k), quantized(np.stack([np.zeros_like(b), b, c], axis=1), b / 4 + c / 2 - d, d)
+
+
+def quantized(*columns):
+    values = tuple(np.ascontiguousarray(a, np.float32) for a in columns)
+    for a, stored in zip(columns, values):
+        np.testing.assert_array_equal(stored, a)
+    return values
+
+
+def adjacent(p, step):
+    o = p.copy()
+    if step:
+        o[:, 2] = np.nextafter(o[:, 2], np.float32(step * np.inf))
+    return o
+
+
 def grid():
     i, j = np.indices((64, 64), dtype=np.float32).reshape(2, -1) + 1
     d = np.column_stack((i, j, np.full_like(i, -65))) / 64
