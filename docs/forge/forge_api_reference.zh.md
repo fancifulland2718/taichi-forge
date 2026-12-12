@@ -1335,9 +1335,9 @@ trace 默认关闭。启用的 session 一次分配固定的
 最多允许 64 个 thread shard 和 1,048,576 个总 event。无法取得 shard 的线程和超出
 容量的 event 都累计到 `dropped_events`。
 
-当前 event 覆盖 host submission、Program synchronization 与 bulk transfer 边界。
-它们不是 GPU timestamp，不能替代 CUDA、Vulkan 或厂商 GPU profiler。trace-on 开销
-可观测，因此应只围住有限的诊断窗口，不应长期保留在生产热循环中。
+事件覆盖主机准备、Kernel 和 Graph 调用、受跟踪的原生方法、ndarray 生命周期、
+完成凭证创建、同步与批量传输。区分区间 `X` 和时点 `i`。可以用
+`ti.runtime.trace_tag(text)` 在本地核对 32 位标记。建议限制跟踪窗口以控制扰动。
 
 一个 Python 进程同一时间只允许一个 runtime trace context；nested/concurrent context
 会被拒绝。context 会优先保留 workload exception，同时仍尝试 stop/export。若 context
@@ -1347,6 +1347,17 @@ Program 上的工作不会混入该 session。
 旧有 `ti.compile_profile()` 和 C++ timeline 拥有不同 owner、schema 与用途：
 compile profiling 测量编译，`ti.runtime.trace()` 测量有界 runtime host event。
 Program 上以 `_runtime_` 开头的 private method 是实现细节，不属于公开 API。
+
+### `ti.runtime.diagnostic_report(*, tasks=(), error=None, collect_profiler=False, include_sensitive=False)`
+
+返回可写成 JSON 的当前 Program 报告。可传入事先获取的任务清单。文件散列按需计算，
+默认隐藏应用文本并跳过分析器查询。独立 Runtime 用户可以调用
+`rt.diagnostic_report(artifact=path, error=exc)`。
+
+### `ti.profiler.kernel_profiler_summary(*, include_names=False)`
+
+按名称汇总已记录的区间并返回覆盖情况。收集可能等待。解读未经放大的累计时间前，
+请核对时间域和缺失原因。详见[执行诊断与计时](execution_diagnostics.zh.md)。
 
 ### CPU scheduler telemetry
 

@@ -1640,11 +1640,11 @@ when full. At most 64 thread shards and 1,048,576 total events are accepted.
 Threads that cannot claim a shard and events that exceed capacity increment
 `dropped_events`.
 
-Current trace events cover host submission, Program synchronization, and bulk
-transfer boundaries. They are not GPU timestamps and do not replace a CUDA,
-Vulkan, or vendor GPU profiler. Trace-on overhead is observable, so use it for
-bounded diagnostic windows rather than leaving it around a production hot
-loop.
+Trace events cover host preparation, kernel and Graph calls, tracked native
+methods, ndarray lifetime, completion recording, synchronization and bulk
+transfers. Distinguish duration events (`X`) from instant markers (`i`).
+Use `ti.runtime.trace_tag(text)` to check a 32-bit correlation hint locally.
+Use short windows to limit timing interference.
 
 Only one runtime trace context may be active in a Python process; nested and
 concurrent contexts are rejected. The context preserves a workload exception
@@ -1657,6 +1657,19 @@ owners, schemas, and purposes. Compile profiling measures compilation;
 `ti.runtime.trace()` measures bounded runtime host events. Private Program
 methods whose names begin with `_runtime_` are implementation details, not
 public APIs.
+
+### `ti.runtime.diagnostic_report(*, tasks=(), error=None, collect_profiler=False, include_sensitive=False)`
+
+Return a JSON-ready report for the current Program. Pass previously captured
+task manifests. File digests are computed on demand. By default application
+text is omitted and no profiling wait is requested. Standalone Runtime users
+can call `rt.diagnostic_report(artifact=path, error=exc)`.
+
+### `ti.profiler.kernel_profiler_summary(*, include_names=False)`
+
+Collect recorded intervals by name and return timing coverage. Collection
+can wait. Check the duration domain and coverage reasons before interpreting
+the unscaled sum. See [Execution diagnostics](execution_diagnostics.en.md).
 
 ### CPU scheduler telemetry
 

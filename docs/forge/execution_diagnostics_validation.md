@@ -1,0 +1,67 @@
+# 0.7.3 execution diagnostics validation
+
+[Usage](execution_diagnostics.en.md) · [使用方法](execution_diagnostics.zh.md)
+
+## What was measured
+
+Windows x64, 2026-12-12. This is a local diagnostic workload with correctness checks. Use an idle, controlled host and freshly identified release binaries before drawing throughput or regression conclusions.
+
+| Target | Evidence |
+|---|---|
+| AMD Ryzen 9 9950X | x64, 4 CPU workers for the microbenchmark |
+| GeForce RTX 5090 | CUDA and Vulkan, NVIDIA 610.88. Vulkan compute timestamps have 64 valid bits, 1 ns per tick, subgroup size 32 |
+| AMD Radeon(TM) Graphics | Vulkan, Windows driver 32.0.21045.16010. Compute timestamps have 64 valid bits, 10 ns per tick, subgroup size 64 |
+| Build | CPython 3.14.3, LLVM 20.1.7, Release, incremental MSVC/Ninja build. Staged Python trees and matching runtime bitcode. No fallback in the microbenchmark |
+
+Source changes start at `7f3002315`. The candidate code through `f12fb533b` ran with the following on-disk SHA-256 identities. The reference was the locally available pre-change binary pair. Both builds printed the cached revision `ac7a7809`. The reference has no independently confirmed clean-build source identity. This limits attribution of differences to a specific patch.
+
+| Binary | Reference | Candidate |
+|---|---|---|
+| Runtime DLL | `f3e24f6e5009dc866c13a5cbcb56a8b363c0b7b9b9d2c819a8e4767d08d58ae3` | `f16823e065700edf123681a8ef6ea5b7117c74618b459ac8551076bf36c9feb4` |
+| Python extension | `8f0c62111d05fa0ef0fa66ece57efb6422e25fbaea496fd8b581f2bfb13bf1e5` | `b2dab2ddcaf91ffef46a9bcb99546031fbf7069bd0b7294823992edcffa8dfab` |
+
+## Small-kernel overhead
+
+Run [the benchmark](../../benchmarks/execution_diagnostics_bench.py) once per process. Select a Vulkan driver through the loader and confirm the device independently with `ti.runtime.diagnostic_report()`. These Windows driver manifest filters worked on this machine. Adjust them for other installations.
+
+```powershell
+$env:VK_LOADER_DRIVERS_SELECT = '*amd*'
+python benchmarks/execution_diagnostics_bench.py vulkan off
+python benchmarks/execution_diagnostics_bench.py vulkan sample
+python benchmarks/execution_diagnostics_bench.py vulkan full --inspect
+python benchmarks/execution_diagnostics_bench.py vulkan trace
+python benchmarks/execution_diagnostics_bench.py vulkan debug
+```
+
+Use `*nv*` for the second Vulkan path here, and `cpu` or `cuda` for other targets. Leave `--inspect` off for wall-time comparisons. It additionally reads interval sums outside timed batches and can affect later batches.
+
+The workload increments 4096 i32 elements, warms up for 64 calls and measures nine batches of 512 calls with one explicit synchronization per batch. Offline cache is off. Each element must end at 4672. There were two tasks per CPU call and one per GPU call. The sample window recorded 64 CPU or 32 GPU tasks per batch at 1/16. Full profiling recorded 1024 or 512 respectively. All 84 primary processes passed. Trace used one thread shard and 8192 slots. The timed loop excluded trace activation and export, compilation, clearing, warmup and final validation. Each timed profiling batch included one coverage query after synchronization. Query time includes copying the records. Debug used `debug=True` with the regular kernel and no separate validation kernel.
+
+Values are **host microseconds per Python kernel call**, median of three fresh-process medians of batch cost including collection. Each cell gives the median followed by the sample coefficient of variation across those three medians. The two reference columns used the same workload in a separate package environment. Process ordering was reference off, off, reference full, full, sample, trace, debug, then reversed, then sample, debug, trace, reference full, full, reference off, off.
+
+| Target | Reference off | Off | Host trace | Sample 1/16 | Full | Debug | Reference full |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CPU | 22.55 ± 0.9% | 24.23 ± 4.5% | 22.78 ± 2.6% | 22.50 ± 2.2% | 24.69 ± 4.7% | 25.75 ± 0.8% | 24.47 ± 2.3% |
+| CUDA | 27.63 ± 11.9% | 27.94 ± 6.3% | 30.08 ± 3.3% | 24.15 ± 18.2% | 61.66 ± 15.7% | 239.00 ± 3.5% | 142.47 ± 27.6% |
+| Vulkan NVIDIA | 8.39 ± 11.9% | 8.35 ± 5.9% | 8.40 ± 7.9% | 9.01 ± 9.7% | 9.16 ± 3.6% | 19.66 ± 12.8% | 12.00 ± 3.4% |
+| Vulkan AMD | 7.79 ± 3.8% | 8.30 ± 8.8% | 7.85 ± 0.9% | 8.13 ± 3.1% | 11.11 ± 2.7% | 19.09 ± 13.7% | 14.45 ± 8.1% |
+
+The ± values describe variability, not confidence intervals. Candidate median coverage collection costs per call in sample/full mode were 0.15/0.79 µs on CPU, 0.14/1.04 µs on CUDA, 0.13/0.41 µs on NVIDIA Vulkan and 0.13/0.39 µs on AMD Vulkan. These separately aggregated medians cannot be subtracted to recover exact batch timings. A sampled run below the off median is consistent with noise.
+
+## Follow-up checks and limitations
+
+- Alternating six reference/candidate pairs at `--calls 1536 --rounds 15` with profiling off gave median paired deltas of +3.4% on CPU (range −8.4% to +12.4%), +1.1% on AMD Vulkan (−3.8% to +12.7%) and +5.6% on NVIDIA Vulkan (−0.3% to +10.4%). Another NVIDIA Vulkan series gave +0.6% with competing GPU work. Small off-path effects remain unresolved.
+- Additional CUDA pairs were unstable. Per-process medians ranged from 14 to 211 µs per call across the two follow-ups. A separate Python GPU process was observed and pre-run graphics utilization sometimes reached 98%. Low utilization at launch did not guarantee isolation. These runs do not establish CUDA performance. No other process was interrupted.
+- For an independent nine-batch `--inspect` check, sample/full recorded interval sums had CVs of 6.7/9.7% (CPU), 1.3/1.0% (NVIDIA Vulkan), 14.8/16.0% (AMD Vulkan), and 40.3/55.5% (CUDA under interference). Sampling changes the task mix. Interval sums and host wall time answer different questions.
+- The disabled path skips event/query allocation, host tag hashing and trace clock reads. Existing runtime accounting, atomic enable checks and ordinary launch costs remain. No general zero-overhead or cross-machine speedup claim follows from these samples.
+
+## Functional checks
+
+- The combined Python run passed 228 tests with two existing Python warnings. It covered runtime trace, public APIs, CUDA event profiling, coverage and reset, task manifests, runtime faults, CPU scheduling, statistics, completion, device checks, Vulkan diagnostics, execution diagnostics, batched readback, assertions, execution domain timing, CUDA memory pools and launch allocation. Additional cases covered cached Vulkan secondary timestamp reuse, CUDA/Vulkan region telemetry, summary and preparation modes, bounded ticket timing and whole-Graph timing.
+- The Radeon selection ran with `TI_WANTED_ARCHS=vulkan`. It passed 30 cases and skipped 19 under the architecture filters. The usage example recorded 128 calls, zero drops and the expected final array on Radeon.
+- A targeted C++ executable passed 25 profiler, pipeline, fault and trace tests plus five diagnostic memory tests. Eight Vulkan tests were repeated on Radeon. A **separate** Windows executable for `VulkanSubmitClosureProbe` passed all six cases on each GPU, including allocation failure, rejected submissions and ownership after partial fence queries. Its allocator override must stay isolated from production and other tests.
+- CUDA stream-tail collection, event reuse and capture exclusion were checked. Vulkan exercised discarded recordings, 131 scopes across pools, single collection and synthetic 16/36/64-bit wrap cases. GGUI destruction and fresh Program initialization were tested after an injected fatal fault. Real hardware loss and zero-valid-bit hardware were unavailable.
+- A unified bitcode archive was exported once on CPU. Isolated `-I -S` interpreter processes with only the staged Runtime package visible consumed it on x64, CUDA and both Vulkan devices. Prepared calls with specialization off and on alternated disjoint, aliased and disjoint storage. Observed and final values were 5, 7, 5. The report matched the runtime file and the 3327-byte archive digest `d6639cf04d3cd81f51b0df9c8e18a54a4a670bf38461827d0a1f2399ab70dfd0`. This checks package isolation and execution, without qualifying a newly packaged wheel.
+- GeoPhys at local revision `0dd8f7243` with existing working changes ran `test/verification/mpm/mpm_graph_smoke.py` through its test runner on CUDA and AMD Vulkan. The 64-particle dense MPM case checked Graph equivalence, reuse and hook fallback. It provides application correctness evidence only.
+
+No other GPU models, operating systems, hardware counters or external profiler comparisons were qualified. Provider internals and GPU instruction-level fault locations remain outside the measured scope.

@@ -1,0 +1,73 @@
+# 执行诊断与计时
+
+[English](execution_diagnostics.en.md) · [验证与开销](execution_diagnostics_validation.md) · [Vulkan](vulkan_diagnostics.md) · [Graph 执行](graph_runtime_optimization.zh.md)
+
+先在关闭诊断的运行中测量应用的端到端时间。需要解释峰值时，选取一个短窗口，按下表选择测量对象。CPU、CUDA Driver Event、Vulkan Timestamp Query 均可独立使用，无需 CUPTI 或外部分析器。
+
+| 想查什么 | 入口 | 如何解读 |
+|---|---|---|
+| 第一次调用慢在哪里 | `with ti.compile_profile() as p`，退出后 `p.records()`、`p.dump_python_csv("frontend.csv")`、`p.dump_chrome_trace("compile.json")` | 分析前端、IR、后端、管线等已有分段。立即导出，内部阶段可能嵌套。Runtime Trace 的 prepare 区间也可能包含缓存查找与加载 |
+| 哪个线程在提交、申请资源或等待 | `ti.runtime.trace`，配合 `ti.runtime.stats()` 前后差值 | 主机单调时钟。统计包含提交、Graph 回退、同步次数及等待、存活和退役资源、传输逻辑字节数。未知项保留为空，字节数无法直接推出总线耗时 |
+| 哪个任务开销大 | `ti.profiler.kernel_profiler_summary()` | CPU 为任务墙钟时间，CUDA 为同一流的事件间隔，Vulkan 为队列时间戳间隔。精度和执行粒度随设备变化 |
+| CPU 调度是否受限 | `ti.profiler.set_cpu_scheduler_telemetry(True, reset=True)`，再用 `ti.profiler.query_cpu_scheduler_telemetry()` | 单独观察线程池作业与参与情况。开启后增加每个作业的读钟和工作线程计数，结束后传 `False` 关闭 |
+| 一次 Graph 或异步提交用了多久 | Graph 的 `telemetry` 和完成票据的 `gpu_timing` | 只按对应票据、作用域与采样状态解读。提交、任务、执行区间和等待经常重叠，不可相加 |
+
+## 从已知的调用开始
+
+下面的例子可以直接运行。切换设备时修改 `arch`，保留 `enable_fallback=False`。如需采样，在启动进程前设置环境变量 `TI_KERNEL_PROFILER_SAMPLE_EVERY=16`。默认值 1 会测量每个可计时任务。
+
+```python
+import json
+from pathlib import Path
+import taichi_forge as ti
+
+ti.init(arch=ti.vulkan, enable_fallback=False, kernel_profiler=True)
+x = ti.ndarray(ti.i32, shape=4096)
+x.fill(0)
+
+@ti.kernel
+def advance(a: ti.types.ndarray(ti.i32, ndim=1)):
+    for i in a:
+        a[i] += 1
+
+advance(x)
+ti.sync()
+tasks = advance.task_manifest(x)
+ti.profiler.clear_kernel_profiler_info()
+with ti.runtime.trace("run.json", max_threads=2, events_per_thread=4096) as capture:
+    with ti.profiler.dispatch_label("phase=advance"):
+        for _ in range(128):
+            advance(x)
+    ti.sync()
+print(capture.summary.dropped_events)
+report = ti.runtime.diagnostic_report(tasks=tasks, collect_profiler=True)
+print(report["profiler"]["coverage"])
+Path("report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+```
+
+这里显式等待一次以界定批次。跟踪器自身不会插入设备同步。打开 Perfetto 的 Trace Viewer 并载入 `run.json`。`X` 表示主机区间，`i` 表示时点，JSON 中 `ts` 和 `dur` 的单位为微秒。检查 `programDomain`、`session` 和 `droppedEvents`。线程分片和每线程事件槽在开启时分配，溢出会计数。关闭时不构造事件标签、不读跟踪时钟。导出耗时应单独计量。
+
+- `runtime.kernel.submit` 包含实际经过的主机检查和提交工作，可能包含同步。`specializationTag` 与报告任务中的 `specialization_tag` 对照，`labelTag` 可用 `ti.runtime.trace_tag("phase=advance")` 核对。32 位标签有碰撞和猜测风险，不能作为唯一身份或保密手段。
+- `kernel.task_manifest(*args)` 可以触发特化与编译，不执行该任务。已有 `task_id`、`logical_task_id`、任务序号和类型用于核实编译产物与 offload 的对应关系。`graph.task_manifest()` 另有静态 dispatch 序号和标签，同一特化可出现多次。标签限 JIT，不为 AOT 增加源码、缓存键或标签表。
+- `runtime.graph.run` 覆盖 JIT 的普通和缓存入口，`staticDispatches` 是静态数量。Graph 提交和后端提交时点可能嵌套于其中。`runtime.native.submit` 可表示受跟踪的原生方法区间，外部回调入口只标时点。无法推断 Provider 内部任务耗时。`runtime.ndarray.create` 和 `retire` 描述主机生命周期，回收请求与底层释放可以相隔很久。
+- `runtime.completion.record` 记录创建完成凭证的工作。`sequence` 在所属 Program 内解释，不能据此认定某个任务已经完成或导致故障。部分路径只有聚合计数或时点。此文件不拼接未校准的设备时钟。
+
+## 有界采样和查询
+
+每 N 个符合条件的区间采一个，首个区间必采，每组轮换位置以减少周期性漏项。分组按后端任务或 CUDA 原生重放推进，末尾不足一组可能没有样本。清空记录会重置采样。`TI_KERNEL_PROFILER_MAX_RECORDS` 默认为 131072，上限 1048576，长任务请定期查询并清空。历史耗尽会报错。采样时 `coverage.reasons` 含 `periodic_sampling`，总量保留样本原值。
+
+`kernel_profiler_summary(include_names=True)` 按完整记录名分组，含次数、最小、平均、最大和累计毫秒。默认省略名称。`sum_ms` 是已记录区间之和，并发流之间可能重叠。`print_kernel_profiler_info("trace")` 按记录打印时长。旧接口 `query_kernel_profiler_info` 按正则前缀匹配，可能把多个同计数任务的极值相加，无法据此得到一次调用的极值。检查 `coverage.complete`、`total_time_complete` 和缺失原因。缺少时间戳时不可把空记录当作零耗时。
+
+查询、打印和清空可能等待并复制记录，请放到批次外。CUDA 在收集时按记录流等待尾事件，成功读取后最多保留 4096 对空闲事件。Vulkan 在同一命令列表内每池容纳 64 对时间戳，关联围栏完成后批量读取。查询时有未发布的结果才请求 Program 同步。按实际队列有效位计算模差，乘以设备的 `timestampPeriod`。要求区间短于一次计数周期，无法恢复多次回绕。采样模式用于通用计时，不与 CUPTI 组合。
+
+保留原生重放时，CUDA 的 `__cuda_graph_replay__` 只给出整次重放。部分 Vulkan 重放路径会因开启任务分析而改变。优先在 `kernel_profiler=False` 的独立运行中使用 `graph.submit(args, telemetry="timestamps").telemetry()`，检查 `gpu_timestamp_status`、`gpu_timestamp_scope`、`gpu_duration_ns` 与 `gpu_measurement_path_changed`。`summary` 模式不要求 GPU 时间戳。支持的执行域可以在创建时指定 `gpu_timing=True`，为个别提交传入 `sample_gpu=True`。用票据的 owner 和 sequence 关联结果，只在 `ready` 后读取时长。原生算法和外部 Provider 没有通用的逐任务完整性保证。
+
+## 故障定位和分享
+
+在可疑计算前后显式调用 `ti.algorithms.all_finite(velocity).assert_ok("velocity")` 或 `ti.algorithms.index_bounds_check(indices, lower=0, upper=n).assert_ok("neighbors")`。每次断言会读取一次计数，须在复用工作区前完成。错误给出检查条件、数量及可用的类型和范围，不定位首个坏元素。`debug=True`、`check_out_of_bound` 和 DSL 断言取决于后端支持，可能显著改变执行成本。Vulkan 可用 `ti.tools.vulkan_runtime_diagnostics()` 查看管线缓存来源，按需设置 `TI_VULKAN_VALIDATE_SPIRV=1` 或用 `ti.tools.export_vulkan_kernel(advance, x, directory="shader")` 单独导出敏感的实际特化。
+
+在 `except Exception as exc` 内、重置前调用 `ti.runtime.diagnostic_report(error=exc, tasks=tasks)`。请预先保存任务清单，编译失败时可省略。默认不查询分析器，不提交新任务。报告包含构建元数据、磁盘文件散列、可用设备能力、统计和首个致命错误。散列读取可能产生明显的文件 I/O。元数据可能来自缓存构建，应以实际加载路径所指文件的散列辅助核对。
+
+异常保留底层消息，附注中的定义位置和观察阶段用于定位调用。`last_allocated_sequence` 只是分配进度，`first_fault` 的序号也可能只指向观察到错误的等待。致命故障后跳过设备查询，查看 `unavailable`。无法确认图形资源已安全退役时，Vulkan 会将相关所有者和分配器保留到进程结束。真实设备丢失后可能需要重启进程。
+
+仅安装 Runtime 的用户可以对现有 `taichi_forge_runtime.aot.Runtime` 实例调用 `rt.diagnostic_report(artifact="model.tcm", error=exc)`。归档参数可省略，仅按文件计算大小与 SHA-256。C 用户可调用 `ti_get_runtime_fault_snapshot_ext` 和 `ti_get_completion_gpu_timing_ext`。原始 C 故障文本及 `ti.runtime.fault_snapshot()` 可能含应用信息。默认分享报告省略路径、任务名、用户标签和错误原文。`include_sensitive=True` 会添加可用名称、标识和消息。分享前仍应检查设备、标记和散列。独立的编译记录与 Shader 导出需要另外审阅。

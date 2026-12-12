@@ -150,6 +150,7 @@ Forge 默认从已物化的 SNode 树推导 CUDA sparse SNode pool，并在同�
 | `TI_VULKAN_POOL_FRACTION` | `(0.0, 1.0]` | `1.0` | 缩减每个 `pointer` SNode 的物理 cell pool 到 `max(num_cells_per_container, round(total × fraction))`。越界地址会被安全钳制，并在下一个同步边界抛出诊断。非法 / `≤ 0` / `> 1` 回退 `1.0`。详细语义见 [sparse_snode_on_vulkan.zh.md](sparse_snode_on_vulkan.zh.md)。 |
 | `TI_VULKAN_QUANT` | `0` / `1` | `0` | **0.3.0 新增**。等价于 `ti.init(arch=ti.vulkan, vulkan_quant_experimental=True)`。开启后 `quant_array` 与 `BitpackedFields` / `bit_struct` 的读、写、`ti.atomic_add` 均可用。`QuantFloat` 共享指数、非 add 原子明确不支持。OFF 时行为与 vanilla 1.7.4 相同。 |
 | `TI_KERNEL_PROFILER_MAX_RECORDS` | `1`–`1048576` | `131072` | kernel profiler raw record 的进程内预算；达到上限时明确报错，不继续增长。长期 profiling 应定期调用 `ti.profiler.clear_kernel_profiler_info()`；只在确认 host-memory 预算后调高。 |
+| `TI_KERNEL_PROFILER_SAMPLE_EVERY` | `1`–`2147483647` | `1` | 启用任务分析时每组轮换选择一个符合条件的区间。初始化前设置，样本总量不放大。 [执行诊断与计时](execution_diagnostics.zh.md) |
 
 > 上游 taichi 已有的环境变量（`TI_ARCH` / `TI_DEVICE_MEMORY_GB` 等）保持原行为，不在此重列。
 

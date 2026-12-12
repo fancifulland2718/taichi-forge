@@ -46,6 +46,7 @@ vendor 库及 Vulkan shader 编译 addon 另有显式依赖。
 | 选择初始化与编译配置 | [配置项](forge_options.zh.md)、[编译缓存](cache_compile.zh.md)、[取舍](compilation_tradeoffs.zh.md) |
 | 迁移 Taichi Graph | [迁移指南](graph_migration_guide.zh.md)、[Dense Field Graph](dense_field_graph.zh.md) |
 | 绑定、提交、等待、关闭与诊断 Graph | [Graph 执行](graph_runtime_optimization.zh.md) |
+| 跟踪主机提交、测量设备任务或分享故障报告 | [执行诊断与计时](execution_diagnostics.zh.md) |
 | 搜索、报告、恢复完整 recipe | [Recipe 接入](graph_recipe_integration.zh.md) |
 | sort、scan、reduce 与保留 primitive plan | [Native algorithms](native_algorithms.zh.md)、[sort](sort_api.zh.md) |
 | 无 staging 地使用 field/view | [存储 view](storage_views.zh.md)、[互通](zero_copy_interop.zh.md) |

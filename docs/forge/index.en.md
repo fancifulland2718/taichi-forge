@@ -46,6 +46,7 @@ Release artifacts, source archives and maintainer steps: [release process](../de
 | Choose initialization/compile settings | [Options](forge_options.en.md), [compile/cache](cache_compile.en.md), [trade-offs](compilation_tradeoffs.en.md) |
 | Migrate a Taichi Graph | [Migration](graph_migration_guide.en.md), [dense Field Graph](dense_field_graph.en.md) |
 | Bind, submit, wait, close or diagnose a Graph | [Graph execution](graph_runtime_optimization.en.md) |
+| Trace host work, profile tasks or share an error report | [Execution diagnostics](execution_diagnostics.en.md) |
 | Search, report and restore a complete recipe | [Recipe integration](graph_recipe_integration.en.md) |
 | Sort, scan, reduce or reuse a primitive plan | [Native algorithms](native_algorithms.en.md), [sort](sort_api.en.md) |
 | Use a field/view without staging | [Storage views](storage_views.en.md), [interop](zero_copy_interop.en.md) |
