@@ -6228,6 +6228,10 @@ void CompiledGraph::jit_run(
       "Selected parallel Graph requires prepare(execution_domain=...) "
       "on this backend; ordinary replay cannot discard its schedule");
   Program *program = jit_graph_program(*this);
+  std::optional<RuntimeTraceRecorder::Scope> graph_trace;
+  if (program && program->runtime_trace().enabled())
+    graph_trace.emplace(&program->runtime_trace(), RuntimeTraceEventKind::kGraphRun,
+                        dispatches.size());
   if (program != nullptr) {
     program->ensure_runtime_submission_allowed("Graph launch");
   }
@@ -6326,6 +6330,10 @@ void CompiledGraph::jit_run_cached(
               "Graph indirect dispatch is currently supported only by the "
               "Vulkan backend");
   Program *program = jit_graph_program(*this);
+  std::optional<RuntimeTraceRecorder::Scope> graph_trace;
+  if (program && program->runtime_trace().enabled())
+    graph_trace.emplace(&program->runtime_trace(), RuntimeTraceEventKind::kGraphRun,
+                        dispatches.size());
   if (program != nullptr) {
     program->ensure_runtime_submission_allowed("cached Graph launch");
   }

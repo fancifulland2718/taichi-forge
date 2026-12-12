@@ -3778,6 +3778,9 @@ const CompiledKernelData &Program::compile_kernel(
     const CompileConfig &compile_config,
     const DeviceCapabilityConfig &caps,
     const Kernel &kernel_def) {
+  std::optional<RuntimeTraceRecorder::Scope> trace;
+  if (runtime_trace_.enabled())
+    trace.emplace(&runtime_trace_, RuntimeTraceEventKind::kKernelPreparation);
   auto start_t = Time::get_time();
   TI_AUTO_PROF;
   auto &mgr = program_impl_->get_kernel_compilation_manager();
@@ -3817,6 +3820,9 @@ Program::compile_kernel_execution_handle(
     const DeviceCapabilityConfig &caps,
     const Kernel &kernel_def,
     const std::function<std::unique_ptr<Kernel>()> &restore_source) {
+  std::optional<RuntimeTraceRecorder::Scope> trace;
+  if (runtime_trace_.enabled())
+    trace.emplace(&runtime_trace_, RuntimeTraceEventKind::kKernelPreparation);
   auto start_t = Time::get_time();
   TI_AUTO_PROF;
   auto &mgr = program_impl_->get_kernel_compilation_manager();
@@ -4057,12 +4063,31 @@ void Program::compile_kernels(
   }
 }
 
+namespace {
+// Compact correlation hints for the existing 32-byte trace slot. The full
+// specialization remains authoritative in task_manifest(), never in the trace.
+std::uint32_t trace_tag(const std::string &text) noexcept {
+  if (text.empty())
+    return 0;
+  std::uint32_t hash = 2166136261u;
+  for (unsigned char c : text)
+    hash = (hash ^ c) * 16777619u;
+  return hash;
+}
+}  // namespace
+
 void Program::launch_kernel(const KernelExecutionHandle &execution,
                             LaunchContextBuilder &ctx) {
   TI_ERROR_IF(!execution.active(), "Kernel execution has retired");
   const auto &compiled_kernel_data = execution.compiled();
   const auto *registration = &execution.registration();
   ensure_runtime_submission_allowed("kernel launch");
+  std::optional<RuntimeTraceRecorder::Scope> trace;
+  if (runtime_trace_.enabled()) {
+    const auto key = trace_tag(compiled_kernel_data.kernel_identity());
+    trace.emplace(&runtime_trace_, RuntimeTraceEventKind::kKernelSubmission,
+                  (std::uint64_t{key} << 32) | trace_tag(ctx.dispatch_label()));
+  }
   if (ctx.argpack_ptrs.empty() && ctx.ndarray_ptrs.empty() &&
       ctx.texture_ptrs.empty() && ctx.dense_storage_ptrs.empty()) {
     const bool attribute = ordinary_launch_attribution_.enabled;
@@ -4085,7 +4110,7 @@ void Program::launch_kernel(const KernelExecutionHandle &execution,
     };
     auto account_completion = [&] {
       const std::uint64_t started = attribute ? ordinary_launch_now_ns() : 0;
-      mark_runtime_submission();
+      account_runtime_submission(RuntimeSubmissionKind::kKernel);
       check_runtime_error_after_kernel_launch(compiled_kernel_data);
       if (attribute) {
         ordinary_launch_attribution_.completion_accounting_ns.fetch_add(
@@ -4176,7 +4201,7 @@ void Program::launch_kernel(const KernelExecutionHandle &execution,
     }
     const std::uint64_t completion_started =
         attribute ? ordinary_launch_now_ns() : 0;
-    mark_runtime_submission();
+    account_runtime_submission(RuntimeSubmissionKind::kKernel);
     check_runtime_error_after_kernel_launch(compiled_kernel_data);
     if (attribute) {
       ordinary_launch_attribution_.completion_accounting_ns.fetch_add(
@@ -4196,6 +4221,12 @@ void Program::launch_registered_kernel(
     KernelLaunchHandle handle,
     LaunchContextBuilder &ctx) {
   ensure_runtime_submission_allowed("registered kernel launch");
+  std::optional<RuntimeTraceRecorder::Scope> trace;
+  if (runtime_trace_.enabled()) {
+    const auto key = trace_tag(compiled_kernel_data.kernel_identity());
+    trace.emplace(&runtime_trace_, RuntimeTraceEventKind::kKernelSubmission,
+                  (std::uint64_t{key} << 32) | trace_tag(ctx.dispatch_label()));
+  }
   launch_kernel_impl(compiled_kernel_data, ctx, &handle, nullptr);
 }
 
@@ -4279,7 +4310,7 @@ void Program::launch_kernel_impl(const CompiledKernelData &compiled_kernel_data,
     }
     const std::uint64_t completion_started =
         attribute ? ordinary_launch_now_ns() : 0;
-    mark_runtime_submission();
+    account_runtime_submission(RuntimeSubmissionKind::kKernel);
     check_runtime_error_after_kernel_launch(compiled_kernel_data);
     if (attribute) {
       ordinary_launch_attribution_.completion_accounting_ns.fetch_add(
@@ -4312,7 +4343,7 @@ void Program::launch_kernel_impl(const CompiledKernelData &compiled_kernel_data,
     }
     const std::uint64_t completion_started =
         attribute ? ordinary_launch_now_ns() : 0;
-    mark_runtime_submission();
+    account_runtime_submission(RuntimeSubmissionKind::kKernel);
     check_runtime_error_after_kernel_launch(compiled_kernel_data);
     if (attribute) {
       ordinary_launch_attribution_.completion_accounting_ns.fetch_add(
@@ -4391,7 +4422,7 @@ void Program::launch_kernel_impl(const CompiledKernelData &compiled_kernel_data,
       }
       const std::uint64_t completion_started =
           attribute ? ordinary_launch_now_ns() : 0;
-      mark_runtime_submission();
+      account_runtime_submission(RuntimeSubmissionKind::kKernel);
       pin_after_submission();
       check_runtime_error_after_kernel_launch(compiled_kernel_data);
       if (attribute) {
@@ -4513,7 +4544,7 @@ void Program::launch_kernel_impl(const CompiledKernelData &compiled_kernel_data,
     }
     const std::uint64_t completion_started =
         attribute ? ordinary_launch_now_ns() : 0;
-    mark_runtime_submission();
+    account_runtime_submission(RuntimeSubmissionKind::kKernel);
     pin_after_submission();
     check_runtime_error_after_kernel_launch(compiled_kernel_data);
     if (attribute) {
@@ -7058,6 +7089,10 @@ RuntimeCompletion Program::record_runtime_completion_with_wait_mode(
 
     const std::uint64_t sequence =
         runtime_fault_domain_->allocate_submission_sequence();
+    std::optional<RuntimeTraceRecorder::Scope> trace;
+    if (runtime_trace_.enabled())
+      trace.emplace(&runtime_trace_, RuntimeTraceEventKind::kCompletionRecord,
+                    sequence);
 
     try {
       if (arch_is_cpu(compile_config().arch)) {
@@ -8406,6 +8441,9 @@ Ndarray *Program::create_ndarray_impl(
     const DebugInfo &dbg_info,
     bool host_read,
     const std::function<DeviceAllocation(std::size_t)> &allocator) {
+  std::optional<RuntimeTraceRecorder::Scope> trace;
+  if (runtime_trace_.enabled())
+    trace.emplace(&runtime_trace_, RuntimeTraceEventKind::kArrayCreate);
   std::lock_guard<std::recursive_mutex> submission_lock(
       runtime_resource_submission_mutex_);
   {
@@ -8541,6 +8579,9 @@ ArgPack *Program::create_argpack(const DataType dt) {
 }
 
 void Program::delete_ndarray(Ndarray *ndarray) {
+  std::optional<RuntimeTraceRecorder::Scope> trace;
+  if (runtime_trace_.enabled())
+    trace.emplace(&runtime_trace_, RuntimeTraceEventKind::kArrayRetire);
   // [Note] Ndarray memory deallocation
   // Ndarray's memory allocation is managed by Taichi and Python can control
   // this via Taichi indirectly. For example, when an ndarray is GC-ed in
@@ -8901,6 +8942,8 @@ void Program::invoke_external_cuda_prepared(
     }
     // Resource generations are checked and pinned before the adapter can
     // enqueue work, including a partially successful call that then fails.
+    // An arbitrary provider callback may itself stop tracing. Do not hold a
+    // scope that stop() would have to drain on this same thread.
     mark_runtime_submission(RuntimeSubmissionKind::kNative);
     try {
       invoke();

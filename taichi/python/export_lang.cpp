@@ -700,15 +700,19 @@ py::dict compiled_kernel_gpu_semantics_to_python(
 template <typename Result, typename... Args>
 auto tracked_native_program_method(Result (lang::Program::*method)(Args...)) {
   return [method](lang::Program *program, Args... args) -> Result {
+    std::optional<lang::RuntimeTraceRecorder::Scope> trace;
+    if (program->runtime_trace().enabled())
+      trace.emplace(&program->runtime_trace(),
+                    lang::RuntimeTraceEventKind::kNativeSubmission);
     try {
       if constexpr (std::is_void_v<Result>) {
         (program->*method)(std::forward<Args>(args)...);
         program->record_runtime_submission_stat(
-            lang::RuntimeSubmissionKind::kNative);
+            lang::RuntimeSubmissionKind::kNative, /*emit_instant=*/false);
       } else {
         Result result = (program->*method)(std::forward<Args>(args)...);
         program->record_runtime_submission_stat(
-            lang::RuntimeSubmissionKind::kNative);
+            lang::RuntimeSubmissionKind::kNative, /*emit_instant=*/false);
         return result;
       }
     } catch (...) {

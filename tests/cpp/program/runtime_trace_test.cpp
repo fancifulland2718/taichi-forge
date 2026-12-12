@@ -171,6 +171,8 @@ TEST(RuntimeTrace, ChromeExportIsBoundedAndSelfDescribing) {
   const std::string content((std::istreambuf_iterator<char>(input)),
                             std::istreambuf_iterator<char>());
   EXPECT_NE(content.find("runtime.kernel.submit"), std::string::npos);
+  EXPECT_NE(content.find(R"JSON("ph":"i","s":"t")JSON"), std::string::npos);
+  EXPECT_NE(content.find(R"JSON("ph":"X")JSON"), std::string::npos);
   EXPECT_NE(content.find("runtime.transfer.h2d"), std::string::npos);
   EXPECT_NE(content.find(R"JSON("bytes":4096)JSON"), std::string::npos);
   EXPECT_NE(content.find(R"JSON("failed":true)JSON"), std::string::npos);

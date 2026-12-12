@@ -15,6 +15,11 @@ namespace taichi::lang {
 
 enum class RuntimeTraceEventKind : std::uint16_t {
   kKernelSubmission,
+  kKernelPreparation,
+  kGraphRun,
+  kArrayCreate,
+  kArrayRetire,
+  kCompletionRecord,
   kGraphSubmission,
   kGraphBackendSubmission,
   kNativeSubmission,
@@ -70,6 +75,7 @@ class TI_DLL_EXPORT RuntimeTraceRecorder final {
     RuntimeTraceEventKind kind_{RuntimeTraceEventKind::kKernelSubmission};
     std::uint32_t thread_index_{0};
     bool failed_{false};
+    int uncaught_{0};
   };
 
   RuntimeTraceRecorder(RuntimeStatistics &statistics,
@@ -104,7 +110,8 @@ class TI_DLL_EXPORT RuntimeTraceRecorder final {
               std::uint64_t start_ns,
               std::uint64_t duration_ns,
               std::uint64_t value,
-              bool failed) noexcept;
+              bool failed,
+              bool instant = false) noexcept;
   RuntimeTraceSnapshot snapshot_locked() const noexcept;
   static std::uint64_t timestamp_ns() noexcept;
 

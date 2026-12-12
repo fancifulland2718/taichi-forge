@@ -701,21 +701,25 @@ class TI_DLL_EXPORT Program {
   }
   TI_FORCE_INLINE void mark_runtime_submission(
       RuntimeSubmissionKind kind = RuntimeSubmissionKind::kKernel) noexcept {
+    account_runtime_submission(kind);
+    if (runtime_trace_.enabled()) {
+      runtime_trace_.record_instant(runtime_trace_kind(kind));
+    }
+  }
+  TI_FORCE_INLINE void account_runtime_submission(
+      RuntimeSubmissionKind kind) noexcept {
     // The reader gate supplies ordering once completion tracking is enabled.
     // The dirty publication and schema-v1 telemetry are independent relaxed
     // operations; neither imposes cross-counter event ordering.
     mark_runtime_submission_pending();
     record_runtime_submission_transaction_stat(kind);
     runtime_fault_domain_->statistics().record_submission(kind);
-    if (runtime_trace_.enabled()) {
-      runtime_trace_.record_instant(runtime_trace_kind(kind));
-    }
   }
   TI_FORCE_INLINE void record_runtime_submission_stat(
-      RuntimeSubmissionKind kind) noexcept {
+      RuntimeSubmissionKind kind, bool emit_instant = true) noexcept {
     record_runtime_submission_transaction_stat(kind);
     runtime_fault_domain_->statistics().record_submission(kind);
-    if (runtime_trace_.enabled()) {
+    if (emit_instant && runtime_trace_.enabled()) {
       runtime_trace_.record_instant(runtime_trace_kind(kind));
     }
   }

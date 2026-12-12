@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <fstream>
+#include <locale>
 #include <iomanip>
 #include <limits>
 #include <thread>
@@ -29,6 +31,16 @@ const char *runtime_trace_event_name(RuntimeTraceEventKind kind) noexcept {
   switch (kind) {
     case RuntimeTraceEventKind::kKernelSubmission:
       return "runtime.kernel.submit";
+    case RuntimeTraceEventKind::kKernelPreparation:
+      return "runtime.kernel.prepare";
+    case RuntimeTraceEventKind::kGraphRun:
+      return "runtime.graph.run";
+    case RuntimeTraceEventKind::kArrayCreate:
+      return "runtime.ndarray.create";
+    case RuntimeTraceEventKind::kArrayRetire:
+      return "runtime.ndarray.retire";
+    case RuntimeTraceEventKind::kCompletionRecord:
+      return "runtime.completion.record";
     case RuntimeTraceEventKind::kGraphSubmission:
       return "runtime.graph.submit";
     case RuntimeTraceEventKind::kGraphBackendSubmission:
@@ -53,6 +65,14 @@ const char *runtime_trace_event_name(RuntimeTraceEventKind kind) noexcept {
 
 const char *runtime_trace_event_category(RuntimeTraceEventKind kind) noexcept {
   switch (kind) {
+    case RuntimeTraceEventKind::kArrayCreate:
+    case RuntimeTraceEventKind::kArrayRetire:
+      return "taichi.runtime.memory";
+    case RuntimeTraceEventKind::kKernelPreparation:
+      return "taichi.runtime.preparation";
+    case RuntimeTraceEventKind::kCompletionRecord:
+      return "taichi.runtime.completion";
+    case RuntimeTraceEventKind::kGraphRun:
     case RuntimeTraceEventKind::kKernelSubmission:
     case RuntimeTraceEventKind::kGraphSubmission:
     case RuntimeTraceEventKind::kGraphBackendSubmission:
@@ -92,7 +112,7 @@ struct RuntimeTraceRecorder::RuntimeTraceEvent {
   std::uint32_t thread_index;
   RuntimeTraceEventKind kind;
   std::uint8_t failed;
-  std::uint8_t reserved;
+  std::uint8_t instant;
 };
 
 struct RuntimeTraceRecorder::ThreadBuffer {
@@ -276,10 +296,11 @@ void RuntimeTraceRecorder::finish(void *slot,
                                   std::uint64_t start_ns,
                                   std::uint64_t duration_ns,
                                   std::uint64_t value,
-                                  bool failed) noexcept {
+                                  bool failed,
+                                  bool instant) noexcept {
   auto *event = static_cast<RuntimeTraceEvent *>(slot);
   *event = {start_ns, duration_ns, value, thread_index, kind,
-            static_cast<std::uint8_t>(failed), 0};
+            static_cast<std::uint8_t>(failed), static_cast<std::uint8_t>(instant)};
   recorded_events_.fetch_add(1, std::memory_order_relaxed);
   statistics_.record_trace_events(1, 0);
   const std::uint64_t previous =
@@ -294,6 +315,7 @@ RuntimeTraceRecorder::Scope::Scope(RuntimeTraceRecorder *recorder,
   if (recorder_ != nullptr) {
     slot_ = recorder_->reserve(thread_index_);
     if (slot_ != nullptr) {
+      uncaught_ = std::uncaught_exceptions();
       start_ns_ = RuntimeTraceRecorder::timestamp_ns();
     }
   }
@@ -306,7 +328,7 @@ RuntimeTraceRecorder::Scope::~Scope() {
   const std::uint64_t end_ns = RuntimeTraceRecorder::timestamp_ns();
   recorder_->finish(slot_, thread_index_, kind_, start_ns_,
                     end_ns >= start_ns_ ? end_ns - start_ns_ : 0, value_,
-                    failed_);
+                    failed_ || std::uncaught_exceptions() > uncaught_);
 }
 
 void RuntimeTraceRecorder::record_instant(RuntimeTraceEventKind kind,
@@ -316,7 +338,7 @@ void RuntimeTraceRecorder::record_instant(RuntimeTraceEventKind kind,
   if (slot == nullptr) {
     return;
   }
-  finish(slot, thread_index, kind, timestamp_ns(), 0, value, false);
+  finish(slot, thread_index, kind, timestamp_ns(), 0, value, false, true);
 }
 
 bool RuntimeTraceRecorder::export_chrome_trace(
@@ -350,6 +372,7 @@ bool RuntimeTraceRecorder::export_chrome_trace(
   if (!output) {
     return false;
   }
+  output.imbue(std::locale::classic());
   output << R"JSON({
   "traceEvents": [
 )JSON";
@@ -367,16 +390,29 @@ bool RuntimeTraceRecorder::export_chrome_trace(
     output << R"JSON(    {"name":")JSON"
            << runtime_trace_event_name(event.kind) << R"JSON(","cat":")JSON"
            << runtime_trace_event_category(event.kind)
-           << R"JSON(","ph":"X","pid":1,"tid":)JSON"
-           << event.thread_index + 1;
-    output << R"JSON(,"ts":)JSON"
-           << static_cast<double>(relative_ns) / 1000.0
-           << R"JSON(,"dur":)JSON"
-           << static_cast<double>(event.duration_ns) / 1000.0
-           << R"JSON(,"args":{)JSON";
+           << (event.instant ? R"JSON(","ph":"i","s":"t")JSON"
+                             : R"JSON(","ph":"X")JSON")
+           << R"JSON(,"pid":1,"tid":)JSON" << event.thread_index + 1
+           << R"JSON(,"ts":)JSON" << static_cast<double>(relative_ns) / 1000.0;
+    if (!event.instant) {
+      output << R"JSON(,"dur":)JSON"
+             << static_cast<double>(event.duration_ns) / 1000.0;
+    }
+    output << R"JSON(,"args":{)JSON";
     bool has_arg = false;
     if (runtime_trace_event_has_bytes(event.kind)) {
       output << R"JSON("bytes":)JSON" << event.value;
+      has_arg = true;
+    }
+    if (event.kind == RuntimeTraceEventKind::kKernelSubmission && event.value) {
+      output << R"JSON("specializationTag":)JSON" << (event.value >> 32)
+             << R"JSON(,"labelTag":)JSON" << (event.value & 0xffffffffu);
+      has_arg = true;
+    } else if (event.kind == RuntimeTraceEventKind::kGraphRun) {
+      output << R"JSON("staticDispatches":)JSON" << event.value;
+      has_arg = true;
+    } else if (event.kind == RuntimeTraceEventKind::kCompletionRecord) {
+      output << R"JSON("sequence":")JSON" << event.value << '"';
       has_arg = true;
     }
     if (event.failed != 0) {
@@ -390,13 +426,14 @@ bool RuntimeTraceRecorder::export_chrome_trace(
   output << R"JSON(
   ],
   "displayTimeUnit": "ns",
-  "taichiRuntimeTrace": {"schemaVersion": 1, "programDomain": )JSON"
+  "taichiRuntimeTrace": {"schemaVersion": 1, "clock": "host_steady", "programDomain": )JSON"
          << program_domain_ << R"JSON(, "session": )JSON"
          << session_.load(std::memory_order_relaxed)
          << R"JSON(, "recordedEvents": )JSON"
          << recorded_events_.load(std::memory_order_relaxed)
          << R"JSON(, "droppedEvents": )JSON"
          << dropped_events_.load(std::memory_order_relaxed) << "}\n}\n";
+  output.close();
   return static_cast<bool>(output);
 }
 
