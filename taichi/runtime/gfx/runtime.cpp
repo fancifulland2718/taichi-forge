@@ -1369,6 +1369,17 @@ GfxRuntime::GfxRuntime(const Params &params)
               : size_t{0}),
       debug_mode_(params.debug),
       random_seed_(params.random_seed) {
+#ifdef TI_WITH_VULKAN
+  if (profiler_) {
+    if (auto *vk = dynamic_cast<vulkan::VulkanDevice *>(device_)) {
+      profiler_->set_timestamp_capability(
+          vk->queue_timestamp_valid_bits(vk->compute_queue_family_index()),
+          vk->get_vk_physical_device_props().limits.timestampPeriod);
+      if (!profiler_->timing_available())
+        profiler_ = nullptr;
+    }
+  }
+#endif
   graph_replay_registry_ = std::make_shared<GraphReplayRegistry>(this);
   TI_ERROR_IF(params.listgen_buffer_MB < 0,
               "vulkan_listgen_buffer_MB must be >= 0, got {}",
@@ -2659,14 +2670,15 @@ void GfxRuntime::launch_kernel(KernelHandle handle,
           attribs.name, attribs.task_id, host_ctx.dispatch_label());
       annotation.emplace(trace_name);
     }
-    if (profiler_) {
+    const bool measure = profiler_ && profiler_->sample();
+    if (measure) {
       current_cmdlist_->begin_profiler_scope(
           trace_name.empty() ? attribs.name : trace_name);
     }
 
     status = current_cmdlist_->dispatch(group_x);
 
-    if (profiler_) {
+    if (measure) {
       current_cmdlist_->end_profiler_scope();
     }
 

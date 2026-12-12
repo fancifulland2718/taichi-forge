@@ -19,6 +19,48 @@ const uint32_t kShader[] = {
     0x00000003, 0x00000002, 0x00050036, 0x00000002, 0x00000001, 0x00000000,
     0x00000003, 0x000200f8, 0x00000004, 0x000100fd, 0x00010038};
 
+TEST(VulkanProfiler, TimestampDeltaUsesOnlyValidBits) {
+  EXPECT_EQ(timestamp_delta(0xfeedfffe, 0xdead0003, 16), 5u);
+  EXPECT_EQ(timestamp_delta((1ull << 36) - 7, 9, 36), 16u);
+  EXPECT_EQ(timestamp_delta(UINT64_MAX, 0, 64), 1u);
+  EXPECT_EQ(timestamp_delta(13, 13, 64), 0u);
+}
+
+TEST(VulkanProfiler, QueryBatchesRetireOnTheOwningFence) {
+  if (!VulkanLoader::instance().init() ||
+      !VulkanLoader::instance().check_vulkan_device())
+    GTEST_SKIP() << "Vulkan device unavailable";
+  VulkanDeviceCreator creator(VulkanDeviceCreator::Params{});
+  auto *device = creator.device();
+  auto *stream = device->get_compute_stream();
+  if (!device->queue_timestamp_valid_bits(device->compute_queue_family_index()))
+    GTEST_SKIP() << "No compute timestamps";
+
+  auto commands = create_command_list_checked(*stream, "discard");
+  commands->begin_profiler_scope("unsubmitted");
+  commands->end_profiler_scope();
+  EXPECT_EQ(device->profiler_get_sampler_count(), 1u);
+  commands.reset();
+  EXPECT_EQ(device->profiler_get_sampler_count(), 0u);
+
+  commands = create_command_list_checked(*stream, "profile");
+  for (int i = 0; i < 131; ++i) {
+    commands->begin_profiler_scope(std::to_string(i));
+    commands->end_profiler_scope();
+  }
+  EXPECT_EQ(device->profiler_get_sampler_count(), 131u);
+  stream->submit_synced(commands.get());
+  device->profiler_sync();
+  const auto records = device->profiler_flush_sampled_time();
+  ASSERT_EQ(records.size(), 131u);
+  for (int i = 0; i < 131; ++i) {
+    EXPECT_EQ(records[i].first, std::to_string(i));
+    EXPECT_GE(records[i].second, 0.0);
+  }
+  EXPECT_EQ(device->profiler_get_sampler_count(), 0u);
+  EXPECT_TRUE(device->profiler_flush_sampled_time().empty());
+}
+
 int pipeline_calls = 0;
 VKAPI_ATTR VkResult VKAPI_CALL
 fail_pipeline(VkDevice,

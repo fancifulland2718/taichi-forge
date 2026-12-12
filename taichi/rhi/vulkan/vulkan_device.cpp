@@ -3833,28 +3833,48 @@ uint32_t VulkanDevice::queue_timestamp_valid_bits(
   return properties[queue_family_index].timestampValidBits;
 }
 
+namespace {
+constexpr uint32_t kProfilerQueriesPerPool = 128;
+}
+
 void VulkanCommandList::begin_profiler_scope(const std::string &kernel_name) {
-  auto pool = vkapi::create_query_pool(ti_device_->vk_device());
-  buffer_->device.functions().vkCmdResetQueryPool(buffer_->buffer,
-                                                  pool->query_pool, 0, 2);
+  const uint32_t bits = stream_->timestamp_valid_bits();
+  TI_ERROR_IF(bits == 0 || bits > 64, "Vulkan queue lacks usable timestamps");
+  VulkanProfilerSampler scope{kernel_name, nullptr, nullptr, 0, bits};
+  // Only reuse disjoint slots in this recording. A replay or another queue
+  // must never reset a pool whose earlier timestamps still have a reader.
+  if (profiler_scopes_.empty() && !completed_profiler_samplers_.empty()) {
+    const auto &last = completed_profiler_samplers_.back();
+    if (last.first_query + 2 < kProfilerQueriesPerPool) {
+      scope.query_pool = last.query_pool;
+      scope.first_query = last.first_query + 2;
+    }
+  }
+  if (!scope.query_pool) {
+    scope.query_pool = vkapi::create_query_pool(ti_device_->vk_device(),
+                                                 kProfilerQueriesPerPool);
+    buffer_->refs.push_back(scope.query_pool);
+    buffer_->device.functions().vkCmdResetQueryPool(
+        buffer_->buffer, scope.query_pool->query_pool, 0, kProfilerQueriesPerPool);
+  }
+  profiler_scopes_.push_back(std::move(scope));
+  const auto &active = profiler_scopes_.back();
   buffer_->device.functions().vkCmdWriteTimestamp(
-      buffer_->buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, pool->query_pool, 0);
-  profiler_scopes_.push_back({kernel_name, pool});
+      buffer_->buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      active.query_pool->query_pool, active.first_query);
 }
 
 void VulkanCommandList::end_profiler_scope() {
   RHI_ASSERT(!profiler_scopes_.empty() &&
              "Profiler scope ended without a matching begin");
-  auto scope = std::move(profiler_scopes_.back());
-  profiler_scopes_.pop_back();
-  auto pool = scope.query_pool;
-  ti_device_->profiler_reserve_samplers(1);
+  auto &active = profiler_scopes_.back();
   buffer_->device.functions().vkCmdWriteTimestamp(
-      buffer_->buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, pool->query_pool, 1);
-  buffer_->refs.push_back(pool);
-  completed_profiler_samplers_.push_back(
-      {std::move(scope.kernel_name), pool, nullptr});
+      buffer_->buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      active.query_pool->query_pool, active.first_query + 1);
+  ti_device_->profiler_reserve_samplers(1);
   ++profiler_sampler_reservations_;
+  completed_profiler_samplers_.push_back(std::move(active));
+  profiler_scopes_.pop_back();
 }
 
 void VulkanCommandList::write_runtime_timestamp(
@@ -3887,30 +3907,39 @@ void VulkanDevice::profiler_collect_samplers(
   }
 
   std::vector<std::pair<std::string, double>> records;
+  ProfilerSamplerReservation reservation(*this, samplers.size());
   records.reserve(samplers.size());
-  for (auto &sampler : samplers) {
-    TI_ASSERT(sampler.query_pool != nullptr);
-    auto query_pool = sampler.query_pool->query_pool;
-
-    uint64_t t[2];
-    const VkResult query_result = vk_device().functions().vkGetQueryPoolResults(
-        vk_device(), query_pool, 0, 2, sizeof(uint64_t) * 2, &t,
-        sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
-    if (query_result != VK_SUCCESS) {
-      raise_vk_error(query_result, "vkGetQueryPoolResults",
+  uint64_t ticks[kProfilerQueriesPerPool];
+  for (size_t i = 0; i < samplers.size();) {
+    const auto &first = samplers[i];
+    uint32_t count = 1;
+    while (i + count < samplers.size() &&
+           samplers[i + count].query_pool == first.query_pool &&
+           samplers[i + count].first_query == first.first_query + count * 2) {
+      ++count;
+    }
+    const VkResult result = vk_device().functions().vkGetQueryPoolResults(
+        vk_device(), first.query_pool->query_pool, first.first_query, count * 2,
+        sizeof(ticks), ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (result != VK_SUCCESS) {
+      raise_vk_error(result, "vkGetQueryPoolResults",
                      "Failed to get Vulkan profiler query results");
     }
-    double duration_ms =
-        (t[1] - t[0]) * vk_device_properties_.limits.timestampPeriod /
-        1000000.0;
-    records.push_back(std::make_pair(std::move(sampler.kernel_name),
-                                     duration_ms));
+    const double period = vk_device_properties_.limits.timestampPeriod;
+    for (uint32_t j = 0; j < count; ++j) {
+      const auto elapsed = timestamp_delta(ticks[2 * j], ticks[2 * j + 1],
+                                           first.valid_bits);
+      records.emplace_back(std::move(samplers[i + j].kernel_name),
+                           elapsed * period / 1e6);
+    }
+    i += count;
   }
 
   {
     std::lock_guard<std::mutex> lock(profiler_mutex_);
     TI_ASSERT(profiler_pending_sampler_count_ >= samplers.size());
     profiler_pending_sampler_count_ -= samplers.size();
+    reservation.transfer();
     sampled_records_.insert(sampled_records_.end(),
                             std::make_move_iterator(records.begin()),
                             std::make_move_iterator(records.end()));
@@ -3928,6 +3957,7 @@ void VulkanDevice::profiler_sync_fences(
     std::lock_guard<std::mutex> lock(profiler_mutex_);
     std::vector<VulkanProfilerSampler> still_pending;
     still_pending.reserve(samplers_.size());
+    completed_samplers.reserve(samplers_.size());
     for (auto &sampler : samplers_) {
       bool completed = std::find(fences.begin(), fences.end(), sampler.fence) !=
                        fences.end();
@@ -3950,6 +3980,7 @@ void VulkanDevice::profiler_sync() {
   }
 
   std::vector<vkapi::IVkFence> fences;
+  ProfilerSamplerReservation reservation(*this, samplers.size());
   fences.reserve(samplers.size());
   for (const auto &sampler : samplers) {
     TI_ASSERT(sampler.fence != nullptr);
@@ -3972,6 +4003,7 @@ void VulkanDevice::profiler_sync() {
     }
   }
 
+  reservation.transfer();
   profiler_collect_samplers(std::move(samplers));
 }
 
@@ -6048,14 +6080,8 @@ class VulkanStreamGpuTimingObject final : public StreamGpuTimingObject {
           "Failed to read ticket-owned Vulkan GPU timestamps");
     }
 
-    const std::uint64_t mask =
-        timestamp_valid_bits_ >= 64
-            ? (std::numeric_limits<std::uint64_t>::max)()
-            : (std::uint64_t{1} << timestamp_valid_bits_) - 1;
-    const std::uint64_t start = timestamps[0] & mask;
-    const std::uint64_t end = timestamps[1] & mask;
-    const std::uint64_t ticks =
-        end >= start ? end - start : (mask - start) + end + 1;
+    const auto ticks =
+        timestamp_delta(timestamps[0], timestamps[1], timestamp_valid_bits_);
     const long double duration_ns =
         static_cast<long double>(ticks) * timestamp_period_ns_;
     if (duration_ns < 0.0L ||
@@ -6099,11 +6125,23 @@ VulkanStream::VulkanStream(VulkanDevice &device,
       queue_family_index);
 }
 
+uint32_t VulkanStream::timestamp_valid_bits() {
+  auto bits = timestamp_valid_bits_.load(std::memory_order_relaxed);
+  if (bits == UINT32_MAX) {
+    bits = device_.queue_timestamp_valid_bits(queue_family_index_);
+    const auto period =
+        device_.get_vk_physical_device_props().limits.timestampPeriod;
+    if (bits > 64 || !(period > 0))
+      bits = 0;
+    timestamp_valid_bits_.store(bits, std::memory_order_relaxed);
+  }
+  return bits;
+}
+
 StreamGpuTiming VulkanStream::begin_gpu_timing() {
   TI_ERROR_IF(submission_batch_depth_ == 0,
               "Vulkan GPU timing requires an active submission batch");
-  const std::uint32_t valid_bits =
-      device_.queue_timestamp_valid_bits(queue_family_index_);
+  const std::uint32_t valid_bits = timestamp_valid_bits();
   if (valid_bits == 0) {
     return nullptr;
   }
@@ -6125,8 +6163,7 @@ StreamGpuTiming VulkanStream::begin_gpu_timing_inline(
   // Its owner must prevent query reuse until completion snapshots are frozen.
   TI_ERROR_IF(cmdlist == nullptr,
               "Vulkan inline GPU timing requires a command list");
-  const std::uint32_t valid_bits =
-      device_.queue_timestamp_valid_bits(queue_family_index_);
+  const std::uint32_t valid_bits = timestamp_valid_bits();
   if (valid_bits == 0) {
     return nullptr;
   }

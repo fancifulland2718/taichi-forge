@@ -351,6 +351,6 @@ struct DeviceObjVkQueryPool : public DeviceObj {
   ~DeviceObjVkQueryPool() override;
 };
 using IVkQueryPool = std::shared_ptr<DeviceObjVkQueryPool>;
-IVkQueryPool create_query_pool(const DeviceHandle &device);
+IVkQueryPool create_query_pool(const DeviceHandle &device, uint32_t count = 2);
 
 }  // namespace vkapi

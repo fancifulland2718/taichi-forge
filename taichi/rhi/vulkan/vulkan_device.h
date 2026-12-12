@@ -43,11 +43,18 @@ class VulkanTimelinePoint;
 struct VulkanRayTracingPipelineParams;
 class VulkanShaderBindingTable;
 
+// The interval must be shorter than one counter period.
+inline uint64_t timestamp_delta(uint64_t start, uint64_t end, uint32_t bits) {
+  return bits >= 64 ? end - start : (end - start) & ((uint64_t{1} << bits) - 1);
+}
+
 struct VulkanProfilerSampler {
   std::string kernel_name;
   vkapi::IVkQueryPool query_pool;
   // Assigned only after the command buffer has been submitted successfully.
   vkapi::IVkFence fence;
+  uint32_t first_query{0};
+  uint32_t valid_bits{0};
 };
 
 struct SpirvCodeView {
@@ -749,11 +756,7 @@ class VulkanCommandList : public CommandList {
   VulkanPipeline *current_pipeline_{nullptr};
   bool conditional_active_{false};
 
-  struct ProfilerScope {
-    std::string kernel_name;
-    vkapi::IVkQueryPool query_pool;
-  };
-  std::vector<ProfilerScope> profiler_scopes_;
+  std::vector<VulkanProfilerSampler> profiler_scopes_;
   // Each completed scope reserves one device-level sampler slot. The
   // reservation is released by the device after its result is collected, or
   // by this command list if it is discarded before submission.
@@ -913,6 +916,7 @@ class VulkanStream : public Stream {
                VkQueue queue,
                uint32_t queue_family_index);
   ~VulkanStream() override;
+  uint32_t timestamp_valid_bits();
 
   RhiResult new_command_list(CommandList **out_cmdlist) noexcept final;
   std::unique_ptr<VulkanCommandList> begin_commands(VkCommandBufferLevel level);
@@ -976,6 +980,7 @@ class VulkanStream : public Stream {
   VulkanDevice &device_;
   VkQueue queue_;
   uint32_t queue_family_index_;
+  std::atomic<uint32_t> timestamp_valid_bits_{UINT32_MAX};
   std::uint64_t stream_id_{0};
 
   // Command pools are per-thread
@@ -1503,6 +1508,11 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
   size_t profiler_get_sampler_count() override {
     std::lock_guard<std::mutex> lock(profiler_mutex_);
     return profiler_pending_sampler_count_;
+  }
+
+  bool profiler_has_unpublished_records() {
+    std::lock_guard<std::mutex> lock(profiler_mutex_);
+    return profiler_pending_sampler_count_ != 0 || !sampled_records_.empty();
   }
 
   void profiler_sync() override;

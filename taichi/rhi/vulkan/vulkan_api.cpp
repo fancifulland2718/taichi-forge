@@ -758,11 +758,11 @@ IVkAccelerationStructureKHR create_acceleration_structure(
   return obj;
 }
 
-IVkQueryPool create_query_pool(const DeviceHandle &device) {
+IVkQueryPool create_query_pool(const DeviceHandle &device, uint32_t count) {
   VkQueryPoolCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
   info.pNext = nullptr;
-  info.queryCount = 2;
+  info.queryCount = count;
   info.queryType = VK_QUERY_TYPE_TIMESTAMP;
 
   VkQueryPool query_pool;
