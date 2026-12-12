@@ -289,6 +289,14 @@ user_api[ti.geometry] = [
     "closest_segment_box",
     "triangle_sphere",
     "triangle_box",
+    "sdf_sphere",
+    "surface_sphere",
+    "sdf_capsule",
+    "surface_capsule",
+    "sdf_box",
+    "surface_box",
+    "sdf_cylinder",
+    "surface_cylinder",
 ]
 user_api[ti.Mesh] = [
     "boundary",

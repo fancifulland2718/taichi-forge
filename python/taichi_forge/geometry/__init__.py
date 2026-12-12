@@ -36,6 +36,14 @@ from ._features import closest_segments as closest_segments
 from ._features import closest_segment_box as closest_segment_box
 from ._features import triangle_sphere as triangle_sphere
 from ._features import triangle_box as triangle_box
+from ._shapes import sdf_sphere as sdf_sphere
+from ._shapes import surface_sphere as surface_sphere
+from ._shapes import sdf_capsule as sdf_capsule
+from ._shapes import surface_capsule as surface_capsule
+from ._shapes import sdf_box as sdf_box
+from ._shapes import surface_box as surface_box
+from ._shapes import sdf_cylinder as sdf_cylinder
+from ._shapes import surface_cylinder as surface_cylinder
 
 __all__ = [
     "Mesh",
@@ -45,4 +53,12 @@ __all__ = [
     "closest_segment_box",
     "triangle_sphere",
     "triangle_box",
+    "sdf_sphere",
+    "surface_sphere",
+    "sdf_capsule",
+    "surface_capsule",
+    "sdf_box",
+    "surface_box",
+    "sdf_cylinder",
+    "surface_cylinder",
 ]
