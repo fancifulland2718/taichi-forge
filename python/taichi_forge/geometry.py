@@ -126,38 +126,75 @@ def _segment_parameter(p, a, b):
 
 
 @_ti.func
-def closest_point_triangle(p, a, b, c):
-    """Return point, weights (A,B,C) and squared distance on a closed triangle.
+def _edges(p, a, b, c):
+    # Original winding fixes the result for non-unique degenerate weights.
+    t = _segment_parameter(p, a, b)
+    point = a + t * (b - a)
+    weights = _ti.Vector([1.0 - t, t, 0.0])
+    best = (p - point).norm_sqr()
+    t = _segment_parameter(p, b, c)
+    q = b + t * (c - b)
+    d2 = (p - q).norm_sqr()
+    if d2 < best:
+        best, point = d2, q
+        weights = _ti.Vector([0.0, 1.0 - t, t])
+    t = _segment_parameter(p, c, a)
+    q = c + t * (a - c)
+    if (p - q).norm_sqr() < best:
+        point = q
+        weights = _ti.Vector([t, 0.0, 1.0 - t])
+    return point, weights
 
-    Use oriented areas, avoiding the cancellation in the Gram determinant
-    for thin triangles. If the computed normal vanishes or the projection
-    lies outside, minimize over AB, BC, CA in that order (first wins ties).
+
+@_ti.func
+def closest_point_triangle(p, a, b, c):
+    """Closest point, weights in input order and squared distance (vec3f).
+
+    Rotate the origin opposite a longest edge to minimize the product
+    of incident edge lengths in the cross product. Project directly in
+    the interior so tangential reconstruction error cannot inflate a gap.
+    Zero computed area falls back to AB, BC, CA (first wins exact ties).
     """
-    ab, ac, ap = b - a, c - a, p - a
-    normal = ab.cross(ac)
-    area2 = normal.dot(normal)
+    x, y, z = (b - c).norm_sqr(), (a - c).norm_sqr(), (a - b).norm_sqr()
+    origin, left, right = a, b, c
+    pivot = 0
+    if y > x and y >= z:
+        origin, left, right = b, c, a
+        pivot = 1
+    elif z > x and z > y:
+        origin, left, right = c, a, b
+        pivot = 2
+    e, f, r = left - origin, right - origin, p - origin
+    n = e.cross(f)
+    area2 = n.dot(n)
     weights = _ti.Vector([0.0, 0.0, 0.0])
+    point = origin
     inside = False
     if area2 > 0.0:
-        v = ap.cross(ac).dot(normal) / area2
-        w = ab.cross(ap).dot(normal) / area2
+        v, w = 0.0, 0.0
+        # Remove the component along the longer basis vector before
+        # resolving the coefficient of the shorter one.
+        if e.norm_sqr() < f.norm_sqr():
+            w = e.cross(r).dot(n) / area2
+            v = (r - w * f).cross(f).dot(n) / area2
+        else:
+            v = r.cross(f).dot(n) / area2
+            w = e.cross(r - v * e).dot(n) / area2
         u = 1.0 - v - w
         if u >= 0.0 and v >= 0.0 and w >= 0.0:
             weights = _ti.Vector([u, v, w])
+            if pivot == 1:
+                weights = weights.zxy
+            elif pivot == 2:
+                weights = weights.yzx
+            point = p - n * (r.dot(n) / area2)
             inside = True
     if not inside:
-        t = _segment_parameter(p, a, b)
-        weights = _ti.Vector([1.0 - t, t, 0.0])
-        best = (ap - t * ab).norm_sqr()
-        t = _segment_parameter(p, b, c)
-        d2 = ((p - b) - t * (c - b)).norm_sqr()
-        if d2 < best:
-            best = d2
-            weights = _ti.Vector([0.0, 1.0 - t, t])
-        t = _segment_parameter(p, c, a)
-        if ((p - c) - t * (a - c)).norm_sqr() < best:
-            weights = _ti.Vector([t, 0.0, 1.0 - t])
-    point = a + weights[1] * ab + weights[2] * ac
+        point, weights = _edges(p, a, b, c)
+    # Keep the rounded point inside its exact vertex bounds, including
+    # projections on a coordinate plane and rounded segment endpoints.
+    lo, hi = _ti.min(a, b, c), _ti.max(a, b, c)
+    point = _ti.min(hi, _ti.max(lo, point))
     return _ti.Struct(point=point, weights=weights, distance_squared=(p - point).norm_sqr())
 
 
