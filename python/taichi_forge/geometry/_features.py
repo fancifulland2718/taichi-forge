@@ -20,7 +20,10 @@ def closest_segments(a, b, c, d):
     area = n.dot(n)
     s, t = 0.0, 0.0
     interior = False
-    if area > 0:
+    # A contracted product difference can leave a roundoff-sized
+    # cross even for identical directions. Resolve the overlap before
+    # dividing by this residual (sin(angle) <= two f32 epsilons).
+    if area > (2.0**-46) * x * y:
         s = r.cross(v).dot(n) / area
         t = r.cross(u).dot(n) / area
         interior = 0 <= s and s <= 1 and 0 <= t and t <= 1

@@ -30,3 +30,27 @@ def test_signed_triangle_features():
 
     for z in (0.0625, 0.125, 0.75):
         np.testing.assert_allclose(query(z).to_numpy(), [z - 0.125, z - 0.25, 1, 0, 1, 1, 1], atol=2e-6)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_oblique_parallel_witness():
+    # Different rows prevent compile-time cancellation of the two products.
+    @ti.kernel
+    def contact(x: ti.types.ndarray(ti.math.vec3, 2), y: ti.types.ndarray(ti.f32, 2)):
+        for i in range(x.shape[0]):
+            h = ti.geometry.closest_segments(x[i, 0], x[i, 1], x[i, 2], x[i, 3])
+            y[i, 0], y[i, 1], y[i, 2] = h.s, h.t, h.distance_squared
+            # Apply a unit transverse force to the first segment by endpoint weights.
+            force = ti.math.vec3(0.0, 1.0, 0.0)
+            origin = (x[i, 0] + x[i, 1]) / 2.0
+            m = (x[i, 0] - origin).cross((1.0 - h.s) * force) + (x[i, 1] - origin).cross(h.s * force)
+            y[i, 3] = m.norm()
+
+    x = np.zeros((512, 4, 3), np.float32)
+    x[:, 1, :2] = np.random.default_rng(611).uniform(0.4, 1.0, (len(x), 2))
+    x[:, 2, 2] = 1.0
+    x[:, 3] = x[:, 2] + x[:, 1]
+    y = np.empty((len(x), 4), np.float32)
+    for order in ([0, 1, 2, 3], [3, 2, 0, 1], [1, 0, 3, 2]):
+        contact(np.ascontiguousarray(x[:, order]), y)
+        np.testing.assert_allclose(y, np.tile([0.5, 0.5, 1.0, 0.0], (len(x), 1)), atol=5e-7)
