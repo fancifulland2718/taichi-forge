@@ -5,7 +5,11 @@ from tests import test_utils
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_dynamic_graph():
-    from taichi_forge.examples.features.analytic_contact import build
+    from pathlib import Path
+    from runpy import run_path
+
+    # Load as a script so this test does not attach examples to the public namespace.
+    build = run_path(str(Path(ti.__file__).parent / "examples/features/analytic_contact.py"))["build"]
 
     jit, replay, clock, y = build(64)
     for _ in range(22):
