@@ -284,6 +284,7 @@ user_api[ti] = [
 user_api[ti.geometry] = ["Mesh", "closest_point_triangle"]
 user_api[ti.Mesh] = [
     "boundary",
+    "cell_indices",
     "cells",
     "faces",
     "from_mesh_instance",

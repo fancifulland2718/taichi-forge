@@ -30,7 +30,7 @@ print(distance())  # 0.5
 
 ## 编号与数值约定
 
-`cells`、`surface.vertices` 使用逻辑顶点 ID。若提供 `vertex_map[g] = r`，则位置和属性第 r 行属于顶点 g。手写遍历时可在 Python 侧取 `mesh.vertex_map`，在 kernel 内查表。`surface.indices(i)` 已返回物理行，查询、`interpolate(hit, values)`、`scatter_add(hit, value, output)` 都使用这一映射。没有映射时查询直接索引。
+`cells`、`surface.vertices` 使用逻辑顶点 ID。若提供 `vertex_map[g] = r`，则位置和属性第 r 行属于顶点 g。在 kernel 内调用 `mesh.cell_indices(i)` 可取四个物理行，MeshTaichi 已重排的属性代理直接按逻辑编号访问。`surface.indices(i)` 已返回物理行，查询、`interpolate(hit, values)`、`scatter_add(hit, value, output)` 都使用这一映射。没有映射时查询直接索引。
 
 三角网格的 `faces` 保留输入顺序，`source_cell` 为 -1。四面体的全部面按排序后的逻辑顶点三元组字典序编号，方向取首个关联单元诱导的方向。`boundary` 仅含出现一次的面，输入四面体须一致正向才能保证朝外。顶点移动或单元翻转不会自动改绕序。拒绝多于两个单元共享的面和空边界，不修复无效网格。
 
@@ -55,3 +55,10 @@ print(distance())  # 0.5
 只做投影时 CPU 上命中点与权重重建点的最大距离仍有 6.29e-4。两者合用时这个量降至 4.15e-8，但最大权重误差仍为 1.19e-4。再用残差求第二个系数后，三后端权重误差均低于 1.2e-7。此结果只适用于该输入族。斜向、没有短边的近共线对照上，CPU 最大距离误差约 1.3e-6（间隙约 1e-5），最大重建偏差约 1.7e-5。此时两个基向量仍近乎平行，不能据此保证任意薄面的接触排序。
 
 每批 24576 组双面计算，预热后交错顺序，41 组各 10 次调用后同步。原式、旋转、投影、合用、公开实现的每次中位耗时（微秒）依次为 CPU 198/227/189/225/301、CUDA 106/106/108/106/110、Vulkan 78/77/79/77/78。包括启动和结果写入，GPU 小批次受提交及频率波动影响。消融保留边分支，输入均为面内点。
+
+
+## 并发与换绑
+
+[并发测试](../../tests/python/test_geometry_scatter.py) 固定命中与权重，4096 个点落在同一面或两张共享顶点的面。CPU、CUDA、Vulkan 上可精确表示的载荷逐顶点零误差。随机 f32 载荷与逐顶点 f64 累加相比，三次执行的最大分量误差低于 8.2e-5。GPU 结果随顺序有小幅变化。另查合力、偏心力矩和虚功。虚功使用设备插值速度，也包含插值舍入。
+
+运行 `python benchmarks/geometry_binding.py --output binding.json`。仅换位置 Ndarray，输出游标在设备递增。查询与插值两次 dispatch，每次提交前后读累计计数，省略零增量和计时字段。变形 kernel 预热后单独计数，每组三次后才读回。首个 JIT 新编译两个函数，Graph 在 JIT 之后构建。CPU 走 ordinary。4060 Laptop 的 CUDA 首轮 A/B/A 捕获两次、等待两次、重放一次，热态换绑三次 exact replay。Vulkan 首轮记录一次、修补重放两次，热态换绑重放一次、修补重放两次。两者固定 A 和原地变形各自的窗口均为三次原生重放，回退原因均为 none。热窗口未观测到额外编译、程序同步、后端等待或计数器覆盖的传输。记录和槽复用随运行时状态变化，按每次实际路径解读。

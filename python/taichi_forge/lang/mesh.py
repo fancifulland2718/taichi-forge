@@ -540,6 +540,11 @@ class Mesh:
         return self._topology.cells
 
     @property
+    def cell_indices(self):
+        """Call mesh.cell_indices(i) in Taichi scope for four physical rows."""
+        return self._topology.cell_indices
+
+    @property
     def vertex_map(self):
         """Logical vertex ID to physical storage row."""
         return self._topology.vertex_map

@@ -45,6 +45,7 @@ def _positions(values, count=None):
     return result
 
 
+@_ti.data_oriented
 class _Topology:
     def __init__(self, count, elements, vertex_map):
         indices = _np.asarray(elements)
@@ -65,6 +66,17 @@ class _Topology:
         # Primary connectivity is immediately usable as mesh.cells[i] in a
         # kernel. Only derived tables require explicit Python preparation.
         self._cells = _field(self.elements) if self.elements.shape[1] == 4 else None
+        self._mapped = self.mapping is not None
+        if self._mapped and self._cells is not None:
+            self._map = self.vertex_map
+
+    @_ti.func
+    def cell_indices(self, i):
+        ids = self.cells[i]
+        if _ti.static(self._mapped):
+            for k in _ti.static(range(4)):
+                ids[k] = self._map[ids[k]]
+        return ids
 
     @property
     def cells(self):

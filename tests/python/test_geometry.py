@@ -168,6 +168,25 @@ def test_boundary_and_contact():
     )
 
 
+def _check_volumes(mesh, x, cells):
+    np.testing.assert_array_equal(mesh.cells.to_numpy(), cells)
+    out = ti.field(ti.f32, shape=len(cells))
+
+    @ti.kernel
+    def volumes():
+        for i in mesh.cells:
+            ids = mesh.cell_indices(i)
+            a = mesh.positions[ids[0]]
+            b, c, d = mesh.positions[ids[1]], mesh.positions[ids[2]], mesh.positions[ids[3]]
+            out[i] = (b - a).cross(c - a).dot(d - a) / 6.0
+
+    volumes()
+    xyz = x[cells].astype(np.float64)
+    actual = out.to_numpy()
+    np.testing.assert_allclose(actual, np.linalg.det(xyz[:, 1:] - xyz[:, :1]) / 6, atol=1e-7)
+    assert actual.astype(np.float64).sum() == pytest.approx(5.0, abs=3e-7)
+
+
 def _reference(p, triangles):
     # Independent double-precision least squares on each affine hull. The
     # constrained minimum is either feasible there or on a closed segment.
@@ -187,16 +206,24 @@ def _reference(p, triangles):
 
 
 @test_utils.test(arch=ARCHS)
-def test_reordered_vertices_and_query_order():
+@pytest.mark.parametrize("cycle", [False, True])
+def test_reordered_vertices_and_query_order(cycle):
     x, cells, _ = _ell()
     perm = np.arange(len(x))
-    perm[[4, 16]] = [16, 4]
-    stored = x[perm]
+    if cycle:
+        perm[[4, 16, 7]] = [16, 7, 4]
+    else:
+        perm[[4, 16]] = [16, 4]
+    inverse = np.argsort(perm)
+    stored = np.empty_like(x)
+    stored[perm] = x
     mesh = ti.Mesh(stored, cells, vertex_map=perm)
     faces = mesh.faces
     logical = faces.vertices.to_numpy()
     expected = x[logical].mean(axis=1)
-    assert np.count_nonzero(np.any(stored[logical].mean(axis=1) != expected, axis=1)) == 18
+    if not cycle:
+        assert np.count_nonzero(np.any(stored[logical].mean(axis=1) != expected, axis=1)) == 18
+    _check_volumes(mesh, x, cells)
     centers = ti.Vector.field(3, ti.f32, shape=faces.count)
 
     @ti.kernel
@@ -213,7 +240,7 @@ def test_reordered_vertices_and_query_order():
         mesh._topology, s.vertices.to_numpy()[::-1], s.source_face.to_numpy()[::-1], s.source_cell.to_numpy()[::-1]
     )
     attribute = mesh.vertex_field(ti.f32)
-    attribute.from_numpy((perm**2).astype(np.float32))
+    attribute.from_numpy((inverse**2).astype(np.float32))
     forces = mesh.vertex_field(ti.math.vec3)
 
     @ti.kernel
@@ -359,11 +386,16 @@ def test_replay_and_live_ndarrays():
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], require=ti.extension.mesh)
-def test_meshtaichi_reordered_bridge():
+@pytest.mark.parametrize("cycle", [False, True])
+def test_meshtaichi_reordered_bridge(cycle):
     data = json.loads(ELL.read_text())
     x, cells, faces = _ell()
     perm = np.arange(len(x))
-    perm[[4, 16]] = [16, 4]
+    if cycle:
+        perm[[4, 16, 7]] = [16, 7, 4]
+    else:
+        perm[[4, 16]] = [16, 4]
+    inverse = np.argsort(perm)
     vertex = next(e for e in data["elements"] if e["order"] == 0)
     # A one-patch MeshTaichi layout stores owned vertices in local order.
     # Relabel the local rows and both incoming relations, preserving global IDs.
@@ -378,17 +410,18 @@ def test_meshtaichi_reordered_bridge():
     raw = model.verts.get_member_field("position")
     model.verts.position.from_numpy(x)
     model.verts.value.from_numpy(np.arange(len(x), dtype=np.float32) ** 2)
-    np.testing.assert_array_equal(raw.to_numpy(), x[perm])
-    np.testing.assert_array_equal(model.verts.get_member_field("value").to_numpy(), perm**2)
+    np.testing.assert_array_equal(raw.to_numpy(), x[inverse])
+    np.testing.assert_array_equal(model.verts.get_member_field("value").to_numpy(), inverse**2)
     np.testing.assert_array_equal(model.verts.position.to_numpy(), x)
     np.testing.assert_array_equal(model.verts.value.to_numpy(), np.arange(len(x)) ** 2)
     plain = ti.field(ti.f32, shape=len(x))
     plain.copy_from(model.verts.value)
     np.testing.assert_array_equal(plain.to_numpy(), np.arange(len(x)) ** 2)
     model.verts.value.copy_from(plain)
-    np.testing.assert_array_equal(model.verts.get_member_field("value").to_numpy(), perm**2)
+    np.testing.assert_array_equal(model.verts.get_member_field("value").to_numpy(), inverse**2)
     m = ti.geometry.Mesh.from_mesh_instance(model, model.verts.position)
     assert m.positions is model.verts.position
+    _check_volumes(m, x, cells)
     np.testing.assert_array_equal(m.cells.to_numpy(), cells)
     surface = m.boundary
     centers = ti.Vector.field(3, ti.f32, shape=len(model.faces))
@@ -411,7 +444,7 @@ def test_meshtaichi_reordered_bridge():
     np.testing.assert_allclose(centers.to_numpy(), x[faces].mean(axis=1), atol=1e-6)
     np.testing.assert_array_equal(values.to_numpy(), (faces**2).sum(axis=1))
     assert distance() == pytest.approx(1 / 3, abs=1e-6)
-    raw.from_numpy(x[perm] + np.array([0, 0, 4], np.float32))
+    raw.from_numpy(x[inverse] + np.array([0, 0, 4], np.float32))
     assert distance() == pytest.approx(11 / 3, abs=1e-6)
 
     # Triangle-only metadata with no cell table uses FV in input face order.
