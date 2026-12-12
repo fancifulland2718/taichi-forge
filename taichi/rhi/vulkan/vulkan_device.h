@@ -1298,6 +1298,16 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
                             BufferFormat destination_format,
                             bool linear_filter) const;
 
+  // A quarantined graphics owner still holds VMA allocations and may have
+  // unsealed readers. Its borrowed device must outlive that owner.
+  void quarantine_graphics_resources() noexcept {
+    graphics_quarantined_.store(true, std::memory_order_release);
+  }
+
+  bool graphics_quarantined() const noexcept {
+    return graphics_quarantined_.load(std::memory_order_acquire);
+  }
+
   uint32_t queue_timestamp_valid_bits(uint32_t queue_family_index) const;
   VkQueueFlags queue_family_flags(uint32_t queue_family_index) const;
 
@@ -1517,6 +1527,7 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
       const std::vector<VkWriteDescriptorSet> &desc_writes);
   bool should_touch_desc_set_cache_lru_locked() const;
 
+  std::atomic<bool> graphics_quarantined_{false};
   VulkanCapabilities vk_caps_;
   VkPhysicalDeviceProperties vk_device_properties_;
 

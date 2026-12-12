@@ -152,7 +152,11 @@ def test_faulted_vulkan_ggui_destroy_skips_backend_waits():
         window.show()
 
     # Window and Renderer destructors must abandon unsafe backend waits while
-    # still releasing host-side owners. Neither destroy() nor reset() may
-    # terminate the process or replace the first fault.
+    # keeping unproven owners with their allocator. Neither destroy() nor
+    # reset() may terminate the process or replace the first fault.
+    before = ti.runtime.fault_snapshot()
     window.destroy()
+    assert ti.runtime.fault_snapshot().first_fault == before.first_fault
     ti.reset()
+    ti.init(arch=ti.vulkan, enable_fallback=False)
+    assert ti.runtime.fault_snapshot().state == "healthy"

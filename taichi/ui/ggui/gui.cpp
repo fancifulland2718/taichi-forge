@@ -281,8 +281,11 @@ bool Gui::retirement_failed() const noexcept {
 void Gui::validate_retirement() {
   auto &device = static_cast<VulkanDevice &>(app_context_->device());
   GuiVulkanCall call(imgui_context_, device);
-  TI_ERROR_IF(backend_resources_failed_ || !device.backend_calls_safe() ||
-                  active_reservation_ ||
+  if (!device.backend_calls_safe()) {
+    device.throw_if_backend_submission_disallowed("ImGui Vulkan retirement");
+    TI_ERROR("Cannot retire ImGui after a fatal backend error");
+  }
+  TI_ERROR_IF(backend_resources_failed_ || active_reservation_ ||
                   ImGui_ImplVulkan_ForgeGetFontState() ==
                       ImGui_ImplVulkan_ForgeFontState::unsealed,
               "Cannot release unproven ImGui Vulkan resources");

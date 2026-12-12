@@ -221,6 +221,12 @@ VulkanProgramImpl::debug_graphics_command_replay_stats() const {
 
 void VulkanProgramImpl::finalize() {
   GfxProgramImpl::finalize();
+  if (embedded_device_ && embedded_device_->device()->graphics_quarantined()) {
+    // Window deliberately retained the unproven graphics closure. Its VMA
+    // blocks, device and instance must remain together until process exit.
+    (void)embedded_device_.release();
+    return;
+  }
   embedded_device_.reset();
 }
 

@@ -287,7 +287,12 @@ Window::~Window() {
       }
     } catch (...) {
       // Preserve Gui, renderer, attachments and all known/unknown reader
-      // owners together. Borrowed Program lifetime is still an outer contract.
+      // owners together. A borrowed allocator cannot be destroyed while
+      // these owners still hold allocations, even after device loss.
+      if (vulkan_gui) {
+        static_cast<taichi::lang::vulkan::VulkanDevice &>(
+            renderer_->app_context().device()).quarantine_graphics_resources();
+      }
       TI_WARN("GGUI retirement failed; retaining its graphics resources");
       (void)gui_.release();
       (void)renderer_.release();
