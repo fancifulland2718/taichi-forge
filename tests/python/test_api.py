@@ -72,6 +72,9 @@ user_api[ti] = [
     "Format",
     "GUI",
     "GraphTaskManifest",
+    "HostRangeBound",
+    "HostRangeBounds",
+    "HostRangeInstruction",
     "INFO",
     "Layout",
     "Matrix",
@@ -81,6 +84,8 @@ user_api[ti] = [
     "MeshInstance",
     "Ndarray",
     "OffloadedTaskManifest",
+    "RangeBound",
+    "RangeForBounds",
     "SNode",
     "ScalarField",
     "ScalarNdarray",
@@ -102,6 +107,7 @@ user_api[ti] = [
     "TaskLaunchReport",
     "TaskLaunchResourceReport",
     "Texture",
+    "TextureCollection",
     "Vector",
     "VectorNdarray",
     "WARN",
@@ -312,7 +318,12 @@ user_api[ti.algorithms] = [
     "PRIMITIVE_CAPABILITY_SCHEMA_VERSION",
     "PRIMITIVE_DEPENDENCY_CLASSES",
     "PrefixSumExecutor",
+    "PreparedCompactPlan",
+    "PreparedPrefixSortPlan",
+    "PreparedSortPlan",
+    "PreparedUniquePlan",
     "PrimitiveADCapability",
+    "PrimitiveAOTRoute",
     "PrimitiveCapability",
     "PrimitiveMethodCapability",
     "PrimitiveOperandCapability",
@@ -372,6 +383,11 @@ user_api[ti.algorithms] = [
     "max_abs_delta",
     "nan_count",
     "parallel_sort",
+    "prepare_compact",
+    "prepare_compact_columns",
+    "prepare_sort",
+    "prepare_unique",
+    "prepare_unique_by_key",
     "primitive_capabilities",
     "primitive_capability",
     "primitive_sequence",
@@ -422,8 +438,10 @@ user_api[ti.hardware] = [
     "UPDATE_POLICIES",
     "WORKSPACE_OWNERSHIP",
     "capability",
+    "capture_trial_environment",
     "execution_report",
     "fft",
+    "gpu_environment",
     "graphics",
     "image",
     "linalg",
@@ -437,8 +455,10 @@ user_api[ti.hardware] = [
     "ray",
     "report",
     "sampling",
+    "sort",
     "status",
     "telemetry",
+    "tensor",
 ]
 user_api[ti.Field] = [
     "copy_from",
@@ -448,11 +468,13 @@ user_api[ti.Field] = [
     "from_paddle",
     "from_torch",
     "parent",
+    "read_at",
     "shape",
     "snode",
     "to_numpy",
     "to_paddle",
     "to_torch",
+    "write_at",
 ]
 user_api[ti.FieldsBuilder] = [
     "bitmasked",
@@ -550,11 +572,13 @@ user_api[ti.MatrixField] = [
     "from_torch",
     "get_scalar_field",
     "parent",
+    "read_at",
     "shape",
     "snode",
     "to_numpy",
     "to_paddle",
     "to_torch",
+    "write_at",
 ]
 user_api[ti.MatrixNdarray] = [
     "copy_from",
@@ -565,7 +589,14 @@ user_api[ti.MatrixNdarray] = [
     "to_numpy",
 ]
 user_api[ti.Ndarray] = ["copy_from", "element_shape", "fill", "get_type"]
-user_api[ti.Texture] = ["from_field", "from_image", "from_ndarray", "to_image"]
+user_api[ti.Texture] = [
+    "from_field",
+    "from_image",
+    "from_ndarray",
+    "mip_levels",
+    "mip_shape",
+    "to_image",
+]
 user_api[ti.DeviceExtent] = [
     "binding",
     "capacity",
@@ -606,6 +637,7 @@ user_api[ti.SNode] = [
     "parent",
     "place",
     "pointer",
+    "ptr",
     "quant_array",
     "shape",
 ]
@@ -617,11 +649,13 @@ user_api[ti.ScalarField] = [
     "from_paddle",
     "from_torch",
     "parent",
+    "read_at",
     "shape",
     "snode",
     "to_numpy",
     "to_paddle",
     "to_torch",
+    "write_at",
 ]
 user_api[ti.ScalarNdarray] = [
     "copy_from",
@@ -643,11 +677,13 @@ user_api[ti.StructField] = [
     "get_member_field",
     "keys",
     "parent",
+    "read_at",
     "shape",
     "snode",
     "to_numpy",
     "to_paddle",
     "to_torch",
+    "write_at",
 ]
 user_api[ti.VectorNdarray] = [
     "copy_from",
