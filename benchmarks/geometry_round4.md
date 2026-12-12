@@ -72,3 +72,38 @@ in `benchmarks/geometry_boolean_probe.py`. Here Vulkan reports
 `Type [Tensor (3) f32] not supported` at spirv_ir_builder.cpp:671.
 Reusing the candidate struct passes without compiler changes. Next compare
 the consumer-visible attributes and reactions.
+
+
+## 4. Consumer boundary
+
+`python benchmarks/geometry_consumers.py --output consumers.json` runs
+portable self-generated frames (including nonuniform velocities) on all
+three backends. The measurements below use a separate local adapter on CUDA.
+No application assets or captures are distributed.
+
+* A generated four-layer instance went through the application's SAH builder,
+  instance-local traversal and UV interpolation. 96 × 64 rays, rigid rotation
+  and translation, non-unit directions, opaque double-sided materials.
+  The adapter used the same biased origin and moved the strict f32 bounds
+  inward by one representable step. 4,428 nearest hits (1,287 back faces),
+  2,304 blocked segments. Extending the point-light segments admitted 3,840
+  extra blockers. Zero ID, orientation or shadow disagreements. Maximum
+  depth and UV errors were 5.97e-8 and 2.39e-7. Orientation was derived from
+  the selected winding. This tests the instance entry, excluding scene
+  selection, pixel shading and TLAS. Keep determinant epsilon, strict-edge
+  policy, single-sided filtering, material rejection and transmission upstream.
+  Inward rounding only aligns these samples, not all real-valued open limits.
+* At half a step of the solver's two-surface, four-particle case, the original
+  minimum-distance function and Forge agreed on f32 face, nonzero-gap normal,
+  distance and velocity. Fixed-load force, independent-origin moment and
+  virtual work residuals were 5.96e-8, 2.89e-8 and 1.20e-10. Eight queries
+  per configuration with one versus eight refits took .748 vs 3.095 ms,
+  and .328 vs 1.270 ms for the ray frame (71 alternating batches, median).
+  These measure avoided refits, not a speedup over either application.
+* The mixed local-coordinate solve differed by 1.49e-8 in distance. It
+  preserved a 2^-28 offset at world x=.25 which f32 lost. At zero gap the
+  solver returns a face normal. It also reports degeneracy on a *nonwinning*
+  face. A nearest-only BVH cannot supply that flag. Keep these policies,
+  trajectory checks, energy, quadrature and solve with the caller.
+
+Next check long-lived bindings and the cost of a complete frame.
