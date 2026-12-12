@@ -12,6 +12,8 @@ __all__ = ["Mesh", "closest_point_triangle"]
 
 def _field(values):
     """Upload one dense scalar/vector table. Connectivity is always i32."""
+    if _ti.lang.impl.inside_kernel():
+        raise _ti.TaichiSyntaxError("Prepare the requested mesh table in Python scope before launching the kernel")
     array = _np.ascontiguousarray(values, dtype=_np.int32)
     if array.ndim == 1:
         result = _ti.field(_ti.i32, shape=len(array))
@@ -26,6 +28,9 @@ def _positions(values, count=None):
         vector = isinstance(values, _ti.VectorNdarray) or (isinstance(values, _ti.MatrixField) and values.ndim == 1)
         if not vector or values.n != 3 or values.dtype != _ti.f32 or len(values.shape) != 1:
             raise TypeError("expected a rank-one Field or Ndarray of vec3f")
+        values._check_runtime()
+        if isinstance(values, _ti.Field) and any(values.snode.ptr.offset):
+            raise ValueError("position Fields must be zero-based")
         if values.shape[0] == 0 or (count is not None and values.shape[0] != count):
             raise ValueError("vertex count does not match topology")
         return values
@@ -57,11 +62,15 @@ class _Topology:
                 raise ValueError("vertex_map must be a permutation of [0, n)")
             self.mapping = _np.array(mapping, dtype=_np.int32, copy=True)
 
-    @_cached_property
+        # Primary connectivity is immediately usable as mesh.cells[i] in a
+        # kernel. Only derived tables require explicit Python preparation.
+        self._cells = _field(self.elements) if self.elements.shape[1] == 4 else None
+
+    @property
     def cells(self):
-        if self.elements.shape[1] != 4:
+        if self._cells is None:
             raise ValueError("a triangle mesh has no tetrahedra")
-        return _field(self.elements)
+        return self._cells
 
     @_cached_property
     def vertex_map(self):

@@ -25,6 +25,12 @@ def test_storage_and_topology():
     x.fill(4)
     cells[0, 3] = 4
     assert m.positions.to_numpy()[0, 0] == 1
+
+    @ti.kernel
+    def last_corner() -> ti.i32:
+        return m.cells[0][3]
+
+    assert last_corner() == 3
     np.testing.assert_array_equal(m.cells.to_numpy(), [[0, 1, 2, 3]])
     offsets, incident = m.vertex_cells
     np.testing.assert_array_equal(offsets.to_numpy(), [0, 1, 2, 3, 4, 4])
@@ -50,6 +56,27 @@ def test_storage_and_topology():
         ti.Mesh(field, [[0, 1, 2, -1]])
     with pytest.raises(TypeError, match="vec3f"):
         m.with_positions(ti.ndarray(ti.f32, (5, 3)))
+    with pytest.raises(ValueError, match="zero-based"):
+        m.with_positions(ti.Vector.field(3, ti.f32, shape=5, offset=1))
+
+
+@test_utils.test(arch=ARCHS)
+def test_borrowed_field_live_binding():
+    x = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
+    pos = ti.Vector.field(3, ti.f32, shape=3, layout=ti.Layout.SOA)
+    pos.from_numpy(x)
+    mesh = ti.geometry.Mesh(pos, [[0, 1, 2]])
+    faces = mesh.faces
+    assert mesh.positions is pos
+
+    @ti.kernel
+    def distance() -> ti.f32:
+        hit = faces.closest_point(ti.math.vec3(0.25, 0.25, -1.0), mesh.positions)
+        return ti.sqrt(hit.distance_squared)
+
+    assert distance() == pytest.approx(1.0)
+    pos.from_numpy(x + np.array([0, 0, 4], np.float32))
+    assert distance() == pytest.approx(5.0)
 
 
 def _ell():
