@@ -42,9 +42,11 @@ class MeshReorderedScalarFieldProxy(ScalarField):
         element_type: MeshElementType,
         g2r_field: ScalarField,
     ):
+        self._runtime_generation = field._runtime_generation
         self.vars = field.vars
         self.host_accessors = field.host_accessors
         self.grad = field.grad
+        self.dual = field.dual
 
         self.mesh_ptr = mesh_ptr
         self.element_type = element_type
@@ -71,9 +73,11 @@ class MeshReorderedMatrixFieldProxy(MatrixField):
         element_type: MeshElementType,
         g2r_field: ScalarField,
     ):
+        self._runtime_generation = field._runtime_generation
         self.vars = field.vars
         self.host_accessors = field.host_accessors
         self.grad = field.grad
+        self.dual = field.dual
         self.n = field.n
         self.m = field.m
         self.ndim = field.ndim
