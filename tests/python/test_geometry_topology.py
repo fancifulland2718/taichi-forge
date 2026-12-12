@@ -182,3 +182,17 @@ def test_many_incidents_keep_all_source_corners():
     assert len(topo.fans[0]) == n
     assert list(topo.fans[0][j][0] for j in range(n)) == list(range(0, 3 * n, 3))
     assert d.link_components.tolist() == [1, 1, 1]
+
+
+def test_nonzero_skinny_face_survives_host_norm_and_product_rounding():
+    topo = Topology(3, [[0, 1, 2]])
+    eps = 2.0**-52
+    for points, area in [
+        ([[0, 0, 0], [1, 0, 0], [0.25, 1e-180, 0]], 5e-181),
+        ([[0, 0, 0], [1 + eps, 1, 0], [1, 1 - eps, 0]], eps**2 / 2),
+    ]:
+        measurement = topo.measure(points)
+        assert measurement.near.tolist() == [0] and not measurement.zero.size
+        assert measurement.area[0] == area
+    with pytest.raises(ValueError, match="rescale"):
+        topo.measure([[0.0, 0, 0], [1e-200, 0, 0], [0, 1e-200, 0]])

@@ -176,6 +176,28 @@ def _components_and_orientation(topology, labels, invalid, bad_simplex):
     return tuple(components)
 
 
+def _area_vectors(a, b, c):
+    """Avoid losing an almost collinear triangle to norm squaring or cancellation."""
+    cross = np.cross(b - a, c - a)
+    uncertain = ~cross.any(axis=1)
+    if uncertain.any():
+        from fractions import Fraction
+
+        for i in np.flatnonzero(uncertain):
+            if np.array_equal(a[i], b[i]) or np.array_equal(a[i], c[i]) or np.array_equal(b[i], c[i]):
+                continue
+            # Only a computed zero with three distinct positions needs a
+            # second look. Use the original binary values before subtraction.
+            x, y, z = [list(map(Fraction, row.tolist())) for row in (a[i], b[i], c[i])]
+            e = [v - u for u, v in zip(x, y)]
+            f = [v - u for u, v in zip(x, z)]
+            exact = [e[j] * f[k] - e[k] * f[j] for j, k in ((1, 2), (2, 0), (0, 1))]
+            cross[i] = [float(value) for value in exact]
+            if any(exact) and not cross[i].any():
+                raise ValueError("rescale geometry for f64 measurement")
+    return cross
+
+
 class SurfaceTopology:
     """Snapshot integer connectivity only. No coordinate comparisons or repairs.
 
@@ -308,8 +330,8 @@ class SurfaceTopology:
             raise ValueError("expected a nonnegative finite shape threshold")
         p = self._coordinates(positions)
         a, b, c = p[self.triangles].transpose(1, 0, 2)
-        n = np.cross(b - a, c - a)
-        area2 = np.linalg.norm(n, axis=1)
+        n = _area_vectors(a, b, c)
+        area2 = np.hypot.reduce(n, axis=1)
         longest = np.maximum.reduce([np.sum(v * v, axis=1) for v in (b - a, c - a, c - b)])
         if not np.isfinite(area2).all() or not np.isfinite(longest).all():
             raise ValueError("rescale geometry for f64 measurement")
@@ -321,6 +343,8 @@ class SurfaceTopology:
             volume = None
             if component.volume_applicable and not zero[ids].any():
                 volume = float(np.sum((a[ids] - a[ids[0]]) * n[ids]) / 6)
+                if not np.isfinite(volume):
+                    raise ValueError("rescale geometry for f64 volume")
             volumes.append(volume)
         return SimpleNamespace(
             area=area2 * 0.5,
