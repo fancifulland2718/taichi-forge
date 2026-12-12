@@ -62,3 +62,42 @@ def test_closed_payload():
         if name != "grazing":
             assert row["membership"] == row["source"] == row["facing"] == row["endpoint"] == 0, (name, row)
     assert rows["pair"]["first"] == [[0.0, 0.0], [0.0, 0.0]]
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_contact_selection():
+    from benchmarks.geometry_contact_paths import compare as project
+
+    x = ti.Vector.field(3, ti.f32, shape=3)
+    surface = ti.Mesh(x, [[0, 1, 2]]).faces
+    assert not surface._with_contact_precision(f64=False)._contact64
+    assert not surface._contact64
+    if not ti.geometry._double_rays():
+        return
+    for name, row in project(32).items():
+        assert row["winner"] == row["region"] == 0, (name, row)
+        for key in ("distance", "point", "weight", "attribute", "force", "net", "moment", "work"):
+            assert row[key] < 2e-7, (name, key, row)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_contact_shared_feature():
+    # The same exterior edge, then the same vertex. Reversed traversal must
+    # choose the same source ID with and without the f64 specialization.
+    x = ti.Vector.field(3, ti.f32, shape=4)
+    x.from_numpy(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], np.float32))
+    s = ti.Mesh(x, [[0, 1, 2], [1, 0, 3]]).faces
+    out = ti.Vector.field(4, ti.f32, shape=2)
+
+    @ti.kernel
+    def project(tree: ti.template()):
+        for i in range(2):
+            hit = tree.closest_point(ti.math.vec3(0.25 - 0.5 * i, -0.5, -0.5), x)
+            out[i] = ti.math.vec4(hit.face, hit.point.x, hit.weights.x, hit.distance_squared)
+
+    for enabled in (False, True):
+        tree = s._with_contact_precision(f64=enabled).build_bvh(x)
+        tree._order.from_numpy(np.array([1, 0], np.int32))
+        tree.refit(x)
+        project(tree)
+        np.testing.assert_array_equal(out.to_numpy(), [[0, 0.25, 0.75, 0.5], [0, 0, 1, 0.5625]])

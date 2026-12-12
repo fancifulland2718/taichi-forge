@@ -52,40 +52,6 @@ def samples(n):
         yield label, np.array([x + 2**-28, 0.25, 0.25]), base[:, [2, 0, 1]] + [x, 0, 0], base + [0, 0, 2], 1.0
 
 
-@ti.func
-def closest64(p, a, b, c):
-    q, x, y, z = ti.cast(p, ti.f64), ti.cast(a, ti.f64), ti.cast(b, ti.f64), ti.cast(c, ti.f64)
-    e, f, r = y - x, z - x, q - x
-    normal = e.cross(f)
-    area = normal.dot(normal)
-    best = ti.cast(1.0e20, ti.f64)
-    gap, weights = ti.Vector.zero(ti.f64, 3), ti.Vector.zero(ti.f64, 3)
-    if area > 0.0:
-        v = r.cross(f).dot(normal) / area
-        w = e.cross(r).dot(normal) / area
-        if v >= 0.0 and w >= 0.0 and v + w <= 1.0:
-            weights = ti.Vector([1.0 - v - w, v, w])
-            gap = normal * (normal.dot(r) / area)
-            best = gap.dot(gap)
-    if weights.sum() == 0.0:
-        for j in ti.static(range(3)):
-            start = ti.static((0, 1, 2)[j])
-            end = ti.static((1, 2, 0)[j])
-            vertices = [x, y, z]
-            h = vertices[end] - vertices[start]
-            r = q - vertices[start]
-            t = ti.cast(0.0, ti.f64)
-            if h.dot(h) > 0.0:
-                t = ti.min(1.0, ti.max(0.0, r.dot(h) / h.dot(h)))
-            residual = r - t * h
-            d2 = residual.dot(residual)
-            if d2 < best:
-                gap, best = residual, d2
-                weights = ti.Vector.zero(ti.f64, 3)
-                weights[start], weights[end] = 1.0 - t, t
-    return weights, gap, best
-
-
 def compare(n):
     cases = list(samples(n))
     names, p, a, b, radii = zip(*cases)
@@ -112,7 +78,7 @@ def compare(n):
                 d2 = ti.cast(0.0, ti.f64)
                 w, norm = ti.math.vec3(0.0), ti.math.vec3(0.0)
                 if ti.static(wide):
-                    weights, gap, dist = closest64(p[i], a, b, c)
+                    weights, gap, dist = ti.geometry._project64(p[i], a, b, c)
                     d2 = dist
                     w = ti.cast(weights, ti.f32)
                     if dist > 0.0:

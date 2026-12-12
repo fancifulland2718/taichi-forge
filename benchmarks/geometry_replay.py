@@ -176,7 +176,8 @@ def main():
     run.add_argument("arch", choices=["cpu", "cuda", "vulkan"])
     run.add_argument("files", type=Path, nargs="+")
     run.add_argument("--negative", type=Path)
-    run.add_argument("--precision", choices=["r4", "mixed", "full"], default="r4")
+    run.add_argument("--strict", action="store_true")
+    run.add_argument("--precision", choices=["r4", "mixed", "full", "candidate"], default="r4")
     args = parser.parse_args()
     if args.cmd == "demo":
         exercise(args.directory)
@@ -188,7 +189,7 @@ def main():
                 export(args.output, raw, args.ids)
     else:
         arch = getattr(ti, args.arch)
-        ti.init(arch=arch, enable_fallback=False, offline_cache=False)
+        ti.init(arch=arch, enable_fallback=False, offline_cache=False, fast_math=not args.strict)
         assert ti.cfg.arch == arch
         for path in args.files:
             print(args.arch, path.name, json.dumps(replay(path, args.precision)), flush=True)

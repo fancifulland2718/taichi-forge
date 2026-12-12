@@ -129,14 +129,14 @@ class _Topology:
 
 
 @_ti.func
-def _segment(p, a, b):
+def _segment(p, a, b, dtype: _ti.template()):
     # Two incident triangles can traverse their common edge in opposite
     # directions. Use identical arithmetic for the point in either winding.
     flip = a.x > b.x or (a.x == b.x and (a.y > b.y or (a.y == b.y and a.z > b.z)))
     start, end = _ti.select(flip, b, a), _ti.select(flip, a, b)
     ab = end - start
     length2 = ab.dot(ab)
-    t = 0.0
+    t = _ti.cast(0.0, dtype)
     if length2 > 0.0:
         t = _ti.max(0.0, _ti.min(1.0, (p - start).dot(ab) / length2))
     point = _ti.select(t == 1.0, end, start + t * ab)
@@ -144,17 +144,17 @@ def _segment(p, a, b):
 
 
 @_ti.func
-def _edges(p, a, b, c):
+def _edges(p, a, b, c, dtype: _ti.template() = _ti.f32):
     # Original winding fixes the result for non-unique degenerate weights.
-    point, u, v = _segment(p, a, b)
+    point, u, v = _segment(p, a, b, dtype)
     weights = _ti.Vector([u, v, 0.0])
     best = (p - point).norm_sqr()
-    q, v, w = _segment(p, b, c)
+    q, v, w = _segment(p, b, c, dtype)
     d2 = (p - q).norm_sqr()
     if d2 < best:
         best, point = d2, q
         weights = _ti.Vector([0.0, v, w])
-    q, w, u = _segment(p, c, a)
+    q, w, u = _segment(p, c, a, dtype)
     if (p - q).norm_sqr() < best:
         point = q
         weights = _ti.Vector([u, 0.0, w])
@@ -203,6 +203,12 @@ def closest_point_triangle(p, a, b, c):
     the interior so tangential reconstruction error cannot inflate a gap.
     Zero computed area falls back to AB, BC, CA (first wins exact ties).
     """
+    q, _risk = _project_triangle(p, a, b, c, False)
+    return q
+
+
+@_ti.func
+def _project_triangle(p, a, b, c, filtered: _ti.template()):
     x, y, z = (b - c).norm_sqr(), (a - c).norm_sqr(), (a - b).norm_sqr()
     origin, left, right = a, b, c
     pivot = 0
@@ -220,7 +226,8 @@ def closest_point_triangle(p, a, b, c):
     longest = _ti.max(x, y, z)
     hard = area2 < (longest * (1.0 / 256.0)) ** 2
     v, w = 0.0, 0.0
-    if hard:
+    risk = hard or area2 == 0.0
+    if hard and not _ti.static(filtered):
         eh, el = _split_difference(left, origin, e)
         fh, fl = _split_difference(right, origin, f)
         rh, rl = _split_difference(p, origin, r)
@@ -243,6 +250,9 @@ def closest_point_triangle(p, a, b, c):
             w = e.cross(r - v * e).dot(n) / area2
     if area2 > 0.0:
         u = 1.0 - v - w
+        if _ti.static(filtered):
+            # Test before the fallback to closed segments loses the side.
+            risk = risk or _ti.abs(_ti.min(u, v, w)) <= 4e-6
         if u >= 0.0 and v >= 0.0 and w >= 0.0:
             weights = _ti.Vector([u, v, w])
             if pivot == 1:
@@ -260,11 +270,37 @@ def closest_point_triangle(p, a, b, c):
     # projections on a coordinate plane and rounded segment endpoints.
     lo, hi = _ti.min(a, b, c), _ti.max(a, b, c)
     point = _ti.min(hi, _ti.max(lo, point))
-    return _ti.Struct(point=point, weights=weights, distance_squared=(p - point).norm_sqr())
+    return _ti.Struct(point=point, weights=weights, distance_squared=(p - point).norm_sqr()), risk
 
 
 @_ti.func
-def _empty_hit(radius):
+def _project64(p, a, b, c):
+    q, x, y, z = _ti.cast(p, _ti.f64), _ti.cast(a, _ti.f64), _ti.cast(b, _ti.f64), _ti.cast(c, _ti.f64)
+    e, f, r = y - x, z - x, q - x
+    n = e.cross(f)
+    area = n.dot(n)
+    gap, weights = _ti.Vector.zero(_ti.f64, 3), _ti.Vector.zero(_ti.f64, 3)
+    inside = False
+    if area > 0.0:
+        v, w = r.cross(f).dot(n) / area, e.cross(r).dot(n) / area
+        if v >= 0.0 and w >= 0.0 and v + w <= 1.0:
+            weights = _ti.Vector([1.0 - v - w, v, w])
+            gap = n * (n.dot(r) / area)
+            inside = True
+    if not inside:
+        point, weights = _edges(q, x, y, z, _ti.f64)
+        gap = q - point
+    return weights, gap, gap.dot(gap)
+
+
+@_ti.func
+def _empty_hit(radius, mixed: _ti.template() = False):
+    if _ti.static(mixed):
+        bound = _ti.cast(_ti.math.inf, _ti.f64)
+        if radius >= 0.0:
+            bound = _ti.cast(radius, _ti.f64) ** 2
+        zero = _ti.Vector([0.0, 0.0, 0.0])
+        return _ti.Struct(index=-1, face=-1, point=zero, weights=zero, distance_squared=bound, resolved=True)
     limit = _ti.math.inf
     if radius >= 0.0:
         limit = radius * radius
@@ -276,7 +312,13 @@ def _empty_hit(radius):
 def _finish_hit(hit):
     if hit.index < 0:
         hit.distance_squared = _ti.math.inf
-    return hit
+    return _ti.Struct(
+        index=hit.index,
+        face=hit.face,
+        point=hit.point,
+        weights=hit.weights,
+        distance_squared=_ti.cast(hit.distance_squared, _ti.f32),
+    )
 
 
 @_ti.func
@@ -571,6 +613,7 @@ class _Surface:
         self.vertices = _field(vertices)
         self.source_face = _field(source_face)
         self._policy = _ray_policy()
+        self._contact64 = False
         self.source_cell = _field(source_cell)
         self._mapped = topology.mapping is not None
         self._map = topology.vertex_map if self._mapped else None
@@ -590,12 +633,77 @@ class _Surface:
         view._policy = _ray_policy(mode, i64=i64, f64=f64)
         return view
 
+    def _with_contact_precision(self, *, f64=True):
+        """Opt in to filtered closest-point decisions without changing the result type."""
+        view = _copy(self)
+        view._contact64 = bool(f64 and _double_rays())
+        return view
+
     def build_bvh(self, positions):
         """Build and fit one mutable index. Refit after changing positions."""
         return _BVH(self, positions)
 
     @_ti.func
+    def _support(self, ids, w):
+        # Canonical ID pair for a segment or a repeated ID for a vertex.
+        return _ti.Vector([_ti.select(w > 0, ids, self._vertex_count).min(), _ti.select(w > 0, ids, -1).max()])
+
+    @_ti.func
+    def _consider_mixed(self, p, positions: _ti.template(), i, hit, count: _ti.template() = False):
+        ids = self.indices(i)
+        q, risk = _project_triangle(p, positions[ids[0]], positions[ids[1]], positions[ids[2]], True)
+        d2 = q.distance_squared
+        best = _ti.cast(hit.distance_squared, _ti.f32)
+        # Local f32 gap uncertainty includes rounding the point in world
+        # coordinates. This only schedules work, never relaxes the radius.
+        # First-order sensitivity of squared distance is componentwise.
+        # Tangential coordinates should not dominate an almost normal gap.
+        gap32 = p - q.point
+        scale = _ti.abs(gap32).dot(_ti.abs(p))
+        close = _ti.abs(d2 - best) <= 1e-6 * (d2 + scale + 1e-6 * p.norm_sqr())
+        shared = False
+        if close and not risk and not hit.resolved and q.weights.min() == 0.0 and hit.weights.min() == 0.0:
+            # Both candidates projected onto the same closed feature.
+            # Canonical segment arithmetic already gives the same point.
+            if (hit.point == q.point).all():
+                shared = (self._support(ids, q.weights) == self._support(self.indices(hit.index), hit.weights)).all()
+        wide = risk or (close and not shared)
+        dist = hit.distance_squared
+        source = self.source_face[i]
+        wins = d2 < best or (shared and source < hit.face)
+        # Resolve a provisional incumbent too, using one copy of the slow
+        # path. Retain the unrounded squared gap until the query returns.
+        if wide:
+            incumbent = not hit.resolved
+            while True:
+                j = _ti.select(incumbent, hit.index, i)
+                rows = self.indices(j)
+                w, gap, value = _project64(p, positions[rows[0]], positions[rows[1]], positions[rows[2]])
+                point = _ti.cast(_ti.cast(p, _ti.f64) - gap, _ti.f32)
+                weights = _ti.cast(w, _ti.f32)
+                if _ti.static(count):
+                    hit.wide += 1
+                if incumbent:
+                    hit.point, hit.weights, hit.distance_squared = point, weights, value
+                    hit.resolved = True
+                    incumbent = False
+                else:
+                    q.point, q.weights, dist = point, weights, value
+                    break
+            wins = dist < hit.distance_squared or (
+                dist == hit.distance_squared and (hit.index < 0 or source < hit.face)
+            )
+        elif wins:
+            dist = _ti.cast(d2, _ti.f64)
+        if wins:
+            hit.index, hit.face, hit.resolved = i, source, wide
+            hit.point, hit.weights, hit.distance_squared = q.point, q.weights, dist
+        return hit
+
+    @_ti.func
     def _consider(self, p, positions: _ti.template(), i, hit):
+        if _ti.static(self._contact64):
+            return self._consider_mixed(p, positions, i, hit)
         ids = self.indices(i)
         q = closest_point_triangle(p, positions[ids[0]], positions[ids[1]], positions[ids[2]])
         d2, source = q.distance_squared, self.source_face[i]
@@ -608,7 +716,7 @@ class _Surface:
     @_ti.func
     def closest_point(self, p, positions: _ti.template(), max_distance=-1.0):
         """Scan sequentially per query. A nonnegative radius is inclusive."""
-        hit = _empty_hit(max_distance)
+        hit = _empty_hit(max_distance, _ti.static(self._contact64))
         i = 0
         while i < self.count:
             hit = self._consider(p, positions, i, hit)
@@ -905,7 +1013,7 @@ class _BVH:
     @_ti.func
     def closest_point(self, p, positions: _ti.template(), max_distance=-1.0):
         """Query positions used in the last refit. Same contract as the scan."""
-        hit = _empty_hit(max_distance)
+        hit = _empty_hit(max_distance, _ti.static(self.surface._contact64))
         hit = self._walk(p, positions, hit, False, p, 0.0)
         return _finish_hit(hit)
 
@@ -932,7 +1040,7 @@ class _BVH:
             best = hit.t
             t_max = hit.t
         else:
-            best = hit.distance_squared
+            best = _ti.cast(hit.distance_squared, _ti.f32)
         nodes, leaves = 0, 0
         node, pending = 1, 0
         while node > 0:
@@ -965,7 +1073,7 @@ class _BVH:
                             best = _ti.min(t_max, best + 8.0e-6 * _ti.abs(best))
                 else:
                     hit = self.surface._consider(p, positions, i, hit)
-                    best = hit.distance_squared
+                    best = _ti.cast(hit.distance_squared, _ti.f32)
             if ascend:
                 while node > 1:
                     if pending & 1:
