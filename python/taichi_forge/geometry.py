@@ -128,33 +128,35 @@ class _Topology:
 
 
 @_ti.func
-def _segment_parameter(p, a, b):
-    ab = b - a
+def _segment(p, a, b):
+    # Two incident triangles can traverse their common edge in opposite
+    # directions. Use identical arithmetic for the point in either winding.
+    flip = a.x > b.x or (a.x == b.x and (a.y > b.y or (a.y == b.y and a.z > b.z)))
+    start, end = _ti.select(flip, b, a), _ti.select(flip, a, b)
+    ab = end - start
     length2 = ab.dot(ab)
     t = 0.0
     if length2 > 0.0:
-        t = _ti.max(0.0, _ti.min(1.0, (p - a).dot(ab) / length2))
-    return t
+        t = _ti.max(0.0, _ti.min(1.0, (p - start).dot(ab) / length2))
+    point = _ti.select(t == 1.0, end, start + t * ab)
+    return point, _ti.select(flip, t, 1.0 - t), _ti.select(flip, 1.0 - t, t)
 
 
 @_ti.func
 def _edges(p, a, b, c):
     # Original winding fixes the result for non-unique degenerate weights.
-    t = _segment_parameter(p, a, b)
-    point = a + t * (b - a)
-    weights = _ti.Vector([1.0 - t, t, 0.0])
+    point, u, v = _segment(p, a, b)
+    weights = _ti.Vector([u, v, 0.0])
     best = (p - point).norm_sqr()
-    t = _segment_parameter(p, b, c)
-    q = b + t * (c - b)
+    q, v, w = _segment(p, b, c)
     d2 = (p - q).norm_sqr()
     if d2 < best:
         best, point = d2, q
-        weights = _ti.Vector([0.0, 1.0 - t, t])
-    t = _segment_parameter(p, c, a)
-    q = c + t * (a - c)
+        weights = _ti.Vector([0.0, v, w])
+    q, w, u = _segment(p, c, a)
     if (p - q).norm_sqr() < best:
         point = q
-        weights = _ti.Vector([t, 0.0, 1.0 - t])
+        weights = _ti.Vector([u, 0.0, w])
     return point, weights
 
 
@@ -210,12 +212,29 @@ def closest_point_triangle(p, a, b, c):
     return _ti.Struct(point=point, weights=weights, distance_squared=(p - point).norm_sqr())
 
 
+@_ti.func
+def _empty_hit(radius):
+    limit = _ti.math.inf
+    if radius >= 0.0:
+        limit = radius * radius
+    zero = _ti.Vector([0.0, 0.0, 0.0])
+    return _ti.Struct(index=-1, face=-1, point=zero, weights=zero, distance_squared=limit)
+
+
+@_ti.func
+def _finish_hit(hit):
+    if hit.index < 0:
+        hit.distance_squared = _ti.math.inf
+    return hit
+
+
 @_ti.data_oriented
 class _Surface:
     """Compact face table. Query indices are local, face IDs refer to all faces."""
 
     def __init__(self, topology, vertices, source_face, source_cell):
         self.count = len(vertices)
+        self._vertex_count = topology.count
         self.vertices = _field(vertices)
         self.source_face = _field(source_face)
         self.source_cell = _field(source_cell)
@@ -231,24 +250,30 @@ class _Surface:
                 ids[k] = self._map[ids[k]]
         return ids
 
+    def build_bvh(self, positions):
+        """Build and fit one mutable index. Refit after changing positions."""
+        return _BVH(self, positions)
+
     @_ti.func
-    def closest_point(self, p, positions: _ti.template()):
-        """Sequential scan per query. Parallelize over points in the caller."""
-        index, face = -1, -1
-        point = _ti.Vector([0.0, 0.0, 0.0])
-        weights = _ti.Vector([0.0, 0.0, 0.0])
-        best = 0.0
+    def _consider(self, p, positions: _ti.template(), i, hit):
+        ids = self.indices(i)
+        q = closest_point_triangle(p, positions[ids[0]], positions[ids[1]], positions[ids[2]])
+        d2, source = q.distance_squared, self.source_face[i]
+        if d2 < hit.distance_squared or (d2 == hit.distance_squared and (hit.index < 0 or source < hit.face)):
+            hit.index, hit.face = i, source
+            hit.point, hit.weights = q.point, q.weights
+            hit.distance_squared = d2
+        return hit
+
+    @_ti.func
+    def closest_point(self, p, positions: _ti.template(), max_distance=-1.0):
+        """Scan sequentially per query. A nonnegative radius is inclusive."""
+        hit = _empty_hit(max_distance)
         i = 0
         while i < self.count:
-            ids = self.indices(i)
-            q = closest_point_triangle(p, positions[ids[0]], positions[ids[1]], positions[ids[2]])
-            d2 = q.distance_squared
-            source = self.source_face[i]
-            if index < 0 or d2 < best or (d2 == best and source < face):
-                best, index, face = d2, i, source
-                point, weights = q.point, q.weights
+            hit = self._consider(p, positions, i, hit)
             i += 1
-        return _ti.Struct(index=index, face=face, point=point, weights=weights, distance_squared=best)
+        return _finish_hit(hit)
 
     @_ti.func
     def interpolate(self, hit, values: _ti.template()):
@@ -263,6 +288,129 @@ class _Surface:
         ids = self.indices(hit.index)
         for k in _ti.static(range(3)):
             output[ids[k]] += hit.weights[k] * value
+
+
+def _morton_order(centers):
+    """Stable 30-bit Morton sort. Equal keys keep the surface table order."""
+    low = centers.min(axis=0)
+    # Keep the three axes in the same units. Scaling each axis to fill
+    # the cube tears apart neighbours on a shallow, wrinkled surface.
+    span = (centers.max(axis=0) - low).max()
+    coords = ((centers - low) * (1023 / (span or 1))).astype(_np.uint32)
+    x = (coords | (coords << 16)) & 0x030000FF
+    x = (x | (x << 8)) & 0x0300F00F
+    x = (x | (x << 4)) & 0x030C30C3
+    x = (x | (x << 2)) & 0x09249249
+    keys = x[:, 0] | (x[:, 1] << 1) | (x[:, 2] << 2)
+    return _np.argsort(keys, kind="stable").astype(_np.int32)
+
+
+@_ti.data_oriented
+class _BVH:
+    """Complete binary heap. Nodes [1,n) are branches, [n,2n) are leaves.
+
+    There is one mutable set of bounds. Always submit refit(x) before
+    querying another binding or after a write to x, even at the same address.
+    """
+
+    def __init__(self, surface, positions):
+        self.surface = surface
+        self._n = surface.count
+        self.depth = (self._n - 1).bit_length()
+        # Both the heap index and the pending-sibling mask fit signed i32.
+        if self.depth > 30:
+            raise ValueError("BVH exceeds the 30-level i32 traversal limit")
+        self._validate(positions)
+        self._order = _ti.field(_ti.i32, shape=self._n)
+        self._lo = _ti.Vector.field(3, _ti.f32, shape=2 * self._n)
+        self._hi = _ti.Vector.field(3, _ti.f32, shape=2 * self._n)
+        self.rebuild(positions)
+
+    def _validate(self, positions):
+        if not isinstance(positions, (_ti.Field, _ti.Ndarray)):
+            raise TypeError("BVH requires device positions, e.g. mesh.positions")
+        _positions(positions, self.surface._vertex_count)
+
+    def rebuild(self, positions):
+        """Read positions and connectivity once, reorder leaves and refit."""
+        self._validate(positions)
+        ids = self.surface.vertices.to_numpy()
+        if self.surface._mapped:
+            ids = self.surface._map.to_numpy()[ids]
+        centers = positions.to_numpy()[ids].mean(axis=1, dtype=_np.float64)
+        order = _morton_order(centers)
+        # The deepest leaves occur first in a left-to-right traversal.
+        self._order.from_numpy(_np.roll(order, (1 << self.depth) - self._n))
+        self.refit(positions)
+
+    def refit(self, positions):
+        """Submit a full device refit. No position readback or identity cache."""
+        self._validate(positions)
+        if isinstance(positions, _ti.Ndarray):
+            self._fit_array(positions)
+        else:
+            self._fit_field(positions)
+
+    @_ti.kernel
+    def _fit_array(self, positions: _ti.types.ndarray(_ti.types.vector(3, _ti.f32), 1)):
+        self._fit(positions)
+
+    @_ti.kernel
+    def _fit_field(self, positions: _ti.template()):
+        self._fit(positions)
+
+    @_ti.func
+    def _fit(self, positions: _ti.template()):
+        for i in range(self._n):
+            ids = self.surface.indices(self._order[i])
+            a, b, c = positions[ids[0]], positions[ids[1]], positions[ids[2]]
+            self._lo[i + self._n] = _ti.min(a, b, c)
+            self._hi[i + self._n] = _ti.max(a, b, c)
+        # Separate outer loops give a device-wide dependency between levels.
+        for level in _ti.static(range(self.depth)):
+            for i in range(1 << (self.depth - 1 - level), _ti.static(min(self._n, 1 << (self.depth - level)))):
+                self._lo[i] = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
+                self._hi[i] = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
+
+    @_ti.func
+    def _lower(self, node, p):
+        d = _ti.max(self._lo[node] - p, p - self._hi[node], 0.0)
+        # The primitive clamps its rounded point to this box. Round the
+        # pruning bound down to accommodate contraction of the three squares.
+        return d.norm_sqr() * (1.0 - 8.0 * 1.1920928955078125e-7)
+
+    @_ti.func
+    def closest_point(self, p, positions: _ti.template(), max_distance=-1.0):
+        """Query positions used in the last refit. Same contract as the scan."""
+        hit = _empty_hit(max_distance)
+        node, pending = 1, 0
+        while node > 0:
+            ascend = True
+            if node < self._n:
+                left, right = node * 2, node * 2 + 1
+                dl, dr = self._lower(left, p), self._lower(right, p)
+                if _ti.min(dl, dr) <= hit.distance_squared:
+                    # One bit per descent says whether to try the sibling
+                    # on return. Its index is recovered from the heap.
+                    pending = pending * 2 + _ti.cast(_ti.max(dl, dr) <= hit.distance_squared, _ti.i32)
+                    node = _ti.select(dl <= dr, left, right)
+                    ascend = False
+            else:
+                i = self._order[node - self._n]
+                hit = self.surface._consider(p, positions, i, hit)
+            if ascend:
+                while node > 1:
+                    if pending & 1:
+                        pending -= 1
+                        node = node ^ 1
+                        # A nearer sibling may have tightened the bound.
+                        if self._lower(node, p) <= hit.distance_squared:
+                            break
+                    node = node >> 1
+                    pending = pending >> 1
+                if node == 1:
+                    node = 0
+        return _finish_hit(hit)
 
 
 @_ti.kernel
