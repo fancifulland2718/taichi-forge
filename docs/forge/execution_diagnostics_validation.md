@@ -119,3 +119,39 @@ wait calls with zero additional backend waits and no snapshot readback bytes for
 flat graph. Both E modes had 56 ordinary fallbacks and no slot saturation on each device.
 These observations qualify the tested cadence only. They do not establish a universal
 queue depth, production throughput or timings for other devices.
+
+### Reading a comparison by field
+
+For this flat benchmark a replay, a capture or an ordinary fallback accounts for one
+Graph submission. Vulkan and CUDA both count recaptures inside captures. Vulkan slot
+saturation is a subset of ordinary fallbacks. Check zero failed submissions and the
+expected number of submissions before checking these subsets and the sum. Compound
+graphs may record several paths per submission and need separate validation.
+
+```python
+import json
+from pathlib import Path
+
+case = json.loads(Path("vk-first/comparison.json").read_text(encoding="utf-8"))["cases"]["D"]
+a = case.get("accounting", {})
+print(case.get("source_file", "D.json"), case["route"], case.get("route_reason"),
+      a.get("expected_submissions"), a.get("graph_submissions"),
+      a.get("accounted_submissions"), a.get("unaccounted_submissions"))
+```
+
+Synthetic example with six replays, one capture and one recapture in eight submissions.
+
+```text
+D.json unverified route_count_mismatch 8 8 7 1
+```
+
+`submission_gap` is expected minus submitted. `unaccounted_submissions` is submitted
+minus accounted. Negative gaps indicate excess counts. A missing count produces a
+`missing_<field>` reason and unknown totals stay null. Older summaries lack these
+additions. Recheck their original case files before qualifying a route. Use `graph`
+for raw counts and inspect `batches[].execution_counters` in `source_file` to find
+the affected block. `capture_only` has no replay to compare. `replay_with_capture`
+includes capture costs. Check `timestamp_status`, `exact_whole_tickets` and
+`measurement_path_changed` independently. For task profiling check the same case's
+`batches[].coverage` and `reasons`. Its `identity` contains build and device facts
+from `diagnostic_report()`. Keep Program domains and ticket sequences process-local.
