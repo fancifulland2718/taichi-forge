@@ -48,3 +48,17 @@ def test_precision_boundaries():
     for index in (0, 9):
         frame = example(index, "shift13")
         check(frame, *evaluate(frame, precision="mixed"))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_closed_payload():
+    from benchmarks.geometry_ray_payload import compare as check_depth
+
+    if not ti.geometry._double_rays():
+        return
+    rows = check_depth()
+    for name, row in rows.items():
+        assert row["illegal"] == row["reconstruction"] == 0, (name, row)
+        if name != "grazing":
+            assert row["membership"] == row["source"] == row["facing"] == row["endpoint"] == 0, (name, row)
+    assert rows["pair"]["first"] == [[0.0, 0.0], [0.0, 0.0]]

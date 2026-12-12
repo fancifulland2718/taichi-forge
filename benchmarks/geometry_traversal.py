@@ -20,6 +20,7 @@ class CountRay:
         self.tree = tree
         self._n, self._order = tree._n, tree._order
         self.surface = self
+        self._policy = tree.surface._policy
 
     @ti.func
     def _bound(self, node, p, d, lo, ray: ti.template()):
@@ -29,7 +30,14 @@ class CountRay:
     def _ray_candidate(self, o, d, pos: ti.template(), i, lo, hi, hit):
         ids = self.tree.surface.indices(i)
         _ok, _depth, _weights, _front, risk, integer = ti.geometry._ray_dispatch(
-            o, d, pos[ids[0]], pos[ids[1]], pos[ids[2]], lo, hi, ti.static(self.tree.surface._policy)
+            o,
+            d,
+            pos[ids[0]],
+            pos[ids[1]],
+            pos[ids[2]],
+            lo,
+            hi,
+            ti.static(self.tree.surface._policy),
         )
         hit.risk = hit.risk + ti.cast(risk, ti.i32)
         hit.integer = hit.integer + ti.cast(integer, ti.i32)
@@ -37,7 +45,16 @@ class CountRay:
 
     @ti.func
     def visits(self, o, d, pos: ti.template(), shadow: ti.template()):
-        state = ti.Struct(index=-1, face=-1, t=1.0, front_facing=False, weights=ti.math.vec3(0.0), risk=0, integer=0)
+        state = ti.Struct(
+            index=-1,
+            face=-1,
+            t=1.0,
+            resolved=False,
+            front_facing=False,
+            weights=ti.math.vec3(0.0),
+            risk=0,
+            integer=0,
+        )
         hit, nodes, leaves = self._walk(o, pos, state, True, d, 0.0, shadow, True)
         return ti.math.ivec4(nodes, leaves, hit.risk, hit.integer)
 

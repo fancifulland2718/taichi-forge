@@ -282,7 +282,12 @@ def _finish_hit(hit):
 @_ti.func
 def _ray_hit(t_max):
     return _ti.Struct(
-        index=-1, face=-1, t=_ti.cast(t_max, _ti.f32), front_facing=False, weights=_ti.Vector([0.0, 0.0, 0.0])
+        index=-1,
+        face=-1,
+        t=_ti.cast(t_max, _ti.f32),
+        resolved=False,
+        front_facing=False,
+        weights=_ti.Vector([0.0, 0.0, 0.0]),
     )
 
 
@@ -290,7 +295,14 @@ def _ray_hit(t_max):
 def _finish_ray(hit):
     if hit.index < 0:
         hit.t = _ti.math.inf
-    return hit
+    # Do not expose the traversal's refinement state on the public hit.
+    return _ti.Struct(
+        index=hit.index,
+        face=hit.face,
+        t=hit.t,
+        front_facing=hit.front_facing,
+        weights=hit.weights,
+    )
 
 
 @_ti.func
@@ -433,9 +445,9 @@ def _wide_ray(o, d, a, b, c, lo, hi):
     p, v = _ti.cast(o, _ti.f64), _ti.cast(d, _ti.f64)
     ra, rb, rc = va - p, vb - p, vc - p
     e, f = vb - va, vc - va
-    values = _ti.Vector.zero(_ti.f64, 6)
+    values = _ti.Vector.zero(_ti.f64, 7)
     j = 0
-    while j < 6:
+    while j < 7:
         x, y, z = e, f, v
         if j == 1:
             x, y = rb, rc
@@ -447,6 +459,10 @@ def _wide_ray(o, d, a, b, c, lo, hi):
             z = ra - _ti.cast(lo, _ti.f64) * v
         elif j == 5:
             z = ra - _ti.cast(hi, _ti.f64) * v
+        elif j == 6:
+            # The denominator and numerator must use the same cancellation
+            # handling, including when zero is interior to the interval.
+            z = ra
         values[j] = _triple(x, y, z)
         j += 1
     den = values[0]
@@ -460,11 +476,12 @@ def _wide_ray(o, d, a, b, c, lo, hi):
     weights = _ti.Vector([0.0, 0.0, 0.0])
     if valid:
         weights = _ti.cast(edges / den, _ti.f32)
-        t = _ti.cast(e.cross(f).dot(ra) / den, _ti.f32)
+        t = _ti.cast(values[6] / den, _ti.f32)
         if values[4] == 0.0:
             t = _ti.cast(lo, _ti.f32)
         elif values[5] == 0.0:
             t = _ti.cast(hi, _ti.f32)
+        valid = (_ti.bit_cast(t, _ti.i32) & 0x7F800000) != 0x7F800000 and lo <= t and t <= hi
     return valid, t, weights, front
 
 
@@ -599,7 +616,7 @@ class _Surface:
         return _finish_hit(hit)
 
     @_ti.func
-    def _tie_depth(self, o, d, positions: _ti.template(), i, fallback):
+    def _tie_depth(self, o, d, positions: _ti.template(), i, fallback, lo, hi):
         ids = self.indices(i)
         a, b, c = (
             _ti.cast(positions[ids[0]], _ti.f64),
@@ -610,25 +627,42 @@ class _Surface:
         den = n.dot(_ti.cast(d, _ti.f64))
         depth = fallback
         if den != 0.0:
-            depth = _ti.cast(n.dot(a - _ti.cast(o, _ti.f64)) / den, _ti.f32)
+            refined = _ti.cast(n.dot(a - _ti.cast(o, _ti.f64)) / den, _ti.f32)
+            if lo <= refined and refined <= hi:
+                depth = refined
         return depth
 
     @_ti.func
     def _ray_candidate(self, o, d, positions: _ti.template(), i, lo, hi, hit):
         ids = self.indices(i)
-        valid, t, w, front, _, _ = _ray_dispatch(
-            o, d, positions[ids[0]], positions[ids[1]], positions[ids[2]], lo, hi, _ti.static(self._policy)
+        valid, t, w, front, resolved, _integer = _ray_dispatch(
+            o,
+            d,
+            positions[ids[0]],
+            positions[ids[1]],
+            positions[ids[2]],
+            lo,
+            hi,
+            _ti.static(self._policy),
         )
         source = self.source_face[i]
         if _ti.static(self._policy & 2):
             # Opposite winding can perturb a fast depth by a few ulps.
             # Compare the same rounded f32 representation for both finalists.
             if valid and hit.index >= 0 and _ti.abs(t - hit.t) <= 8.0e-6 * _ti.max(_ti.abs(t), _ti.abs(hit.t)):
-                t = self._tie_depth(o, d, positions, i, t)
-                hit.t = self._tie_depth(o, d, positions, hit.index, hit.t)
+                # A plain plane quotient can undo an exact endpoint or an
+                # integer decision. Only provisional depths need refinement.
+                if not resolved:
+                    t = self._tie_depth(o, d, positions, i, t, lo, hi)
+                    resolved = True
+                if not hit.resolved:
+                    hit.t = self._tie_depth(o, d, positions, hit.index, hit.t, lo, hi)
+                    hit.resolved = True
         if valid and (hit.index < 0 or t < hit.t or (t == hit.t and source < hit.face)):
             hit.index, hit.face, hit.t = i, source, t
             hit.weights, hit.front_facing = w, front
+            if _ti.static(self._policy & 2):
+                hit.resolved = resolved
         return hit
 
     @_ti.func
@@ -725,7 +759,11 @@ class _BVH:
         self.refit(positions)
 
     def _rebuild_device(self, positions):
-        methods = {_ti.cpu: "cpu_native", _ti.cuda: "cuda_device", _ti.vulkan: "vulkan_native_radix_u32"}
+        methods = {
+            _ti.cpu: "cpu_native",
+            _ti.cuda: "cuda_device",
+            _ti.vulkan: "vulkan_native_radix_u32",
+        }
         if _ti.cfg.arch not in methods:
             raise RuntimeError("device BVH rebuild requires a native CPU, CUDA or Vulkan sort")
         if not hasattr(self, "_sort_workspace"):
@@ -739,7 +777,12 @@ class _BVH:
             self._encode_array(positions)
         else:
             self._encode_field(positions)
-        _ti.algorithms.sort(self._keys, self._rows, method=methods[_ti.cfg.arch], workspace=self._sort_workspace)
+        _ti.algorithms.sort(
+            self._keys,
+            self._rows,
+            method=methods[_ti.cfg.arch],
+            workspace=self._sort_workspace,
+        )
         self._install_order()
         self.refit(positions)
 
@@ -818,7 +861,10 @@ class _BVH:
             self._hi[i + self._n] = _ti.max(a, b, c)
         # Separate outer loops give a device-wide dependency between levels.
         for level in _ti.static(range(self.depth)):
-            for i in range(1 << (self.depth - 1 - level), _ti.static(min(self._n, 1 << (self.depth - level)))):
+            for i in range(
+                1 << (self.depth - 1 - level),
+                _ti.static(min(self._n, 1 << (self.depth - level))),
+            ):
                 self._lo[i] = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
                 self._hi[i] = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
 
@@ -912,6 +958,11 @@ class _BVH:
                         if hit.index >= 0:
                             break
                     best = hit.t
+                    if _ti.static(self.surface._policy & 2):
+                        if hit.index >= 0 and not hit.resolved:
+                            # Keep potential tie finalists reachable. The
+                            # actual segment passed to each leaf is unchanged.
+                            best = _ti.min(t_max, best + 8.0e-6 * _ti.abs(best))
                 else:
                     hit = self.surface._consider(p, positions, i, hit)
                     best = hit.distance_squared
