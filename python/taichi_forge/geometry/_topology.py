@@ -103,8 +103,10 @@ def _link_parts(triangles, corners):
         graph.setdefault(a, []).append(b)
         graph.setdefault(b, []).append(a)
     count = 0
-    while graph:
-        todo = [next(iter(graph))]
+    for seed in list(graph):
+        if seed not in graph:
+            continue
+        todo = [seed]
         count += 1
         while todo:
             todo.extend(graph.pop(todo.pop(), ()))
@@ -228,8 +230,12 @@ class SurfaceTopology:
         for start, stop in zip(offsets, offsets[1:]):
             remaining = {int(i // 3): int(i % 3) for i in corners[start:stop]}
             fans = []
-            while remaining:
-                queue = [next(iter(remaining))]
+            # Repeated next(iter(remaining)) would rescan deleted hash slots
+            # for every single-face fan on a high-valence edge.
+            for seed in list(remaining):
+                if seed not in remaining:
+                    continue
+                queue = [seed]
                 fan = []
                 while queue:
                     f = queue.pop()

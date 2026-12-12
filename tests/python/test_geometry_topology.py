@@ -170,3 +170,15 @@ def test_relabel_defects():
         mapped = np.argsort(vertex)[q.incidence.edges[q.incidence.opposite]]
         expected = ref.incidence.edges[ref.incidence.opposite[face[:, None], corner]]
         np.testing.assert_array_equal(np.sort(mapped, axis=2), expected)
+
+
+def test_many_incidents_keep_all_source_corners():
+    n = 4096
+    topo = Topology(3, np.tile([0, 1, 2], (n, 1)))
+    d = topo.diagnostics
+    assert len(topo.incidence.nonmanifold) == 3
+    assert d.components[0].orientable is None and len(d.components) == 1
+    assert d.duplicate_same.tolist() == list(range(n))
+    assert len(topo.fans[0]) == n
+    assert list(topo.fans[0][j][0] for j in range(n)) == list(range(0, 3 * n, 3))
+    assert d.link_components.tolist() == [1, 1, 1]
