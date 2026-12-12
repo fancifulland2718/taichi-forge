@@ -31,3 +31,20 @@ def test_mixed_paths():
     rows = public(16, sample=3)
     for name, row in rows.items():
         assert all(v == 0 for k, v in row.items() if k not in ("count", "rounded")), (name, row)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_precision_boundaries():
+    from benchmarks.geometry_contact_precision import compare as contact
+    from benchmarks.geometry_mixed_replay import example
+    from benchmarks.geometry_consumers import check, evaluate
+
+    rows = contact(16)
+    assert rows["world_wide"]["first_distance"] == 0.0
+    assert rows["local_wide"]["first_distance"] == 2.0**-28
+    assert rows["edge_wide"]["region"] == 0
+    for name in ("winner", "radius", "thin", "segment"):
+        assert rows[name + "_wide"]["winner"] == 0
+    for index in (0, 9):
+        frame = example(index, "shift13")
+        check(frame, *evaluate(frame, precision="mixed"))

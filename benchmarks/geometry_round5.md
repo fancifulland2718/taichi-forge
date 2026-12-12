@@ -88,3 +88,35 @@ The i64 arithmetic pattern appears 64 times or zero. These are IR checks,
 not driver disassembly. The 32-row shifted probe without f64 still runs
 and misses 12/1/2 on CPU/CUDA/Vulkan. With f64 only or both there are no
 misses. Next test whether promoting local inputs helps contact.
+
+
+## 4. Contact and application replay
+
+```sh
+python benchmarks/geometry_contact_precision.py --n 128 --output nearest.json
+python benchmarks/geometry_mixed_replay.py snapshots
+python benchmarks/geometry_replay.py check cuda snapshots/normal.npz snapshots/cpu-first.npz snapshots/gpu-first.npz snapshots/rays.npz snapshots/contact.npz --precision mixed
+```
+
+The independent projection and closed-segment solve uses Python fractions
+over stored bits. Across all six settings the local f64 experiment reduced
+wrong near-edge regions from 16/128 to zero. Thin-face maximum normal component
+error fell from 0.0083 (CPU) or 0.017 (GPU) to below 3e-8. The f32
+comparison missed a nearer second face and accepted an outside radius
+neighbor. Keeping the squared gap wide until selection fixed both.
+The experiment is isolated in the benchmark. It returns a normal from
+the wide residual, which the public rounded-point contract cannot recover.
+
+|storage of a true 2^-28 gap|stored gap|f32 calculation|wide calculation|
+|---|---:|---:|---:|
+|world x=.25|0|0|0|
+|subtract .25 first|2^-28|2^-28|2^-28|
+
+Minimal R4 failure IDs come from the stage-one primitive (CPU 0, GPU 9).
+All three devices passed the synthetic and original local frames including
+6,144 instance rays, UV error <=2.39e-7, no face, orientation or shadow
+mismatches. Fixed reaction force, moment and virtual work residuals remained
+below 6e-8, 3e-8 and 1.2e-10 on the original four-particle input. The public
+contact solver path remains f32. Mixed solver distance differed by 1.49e-8.
+Leave zero-gap normals, nonwinning degeneracy flags and materials to the caller.
+Next measure throughput and frame costs before choosing a default.

@@ -78,9 +78,10 @@ def synthetic(kind):
     return data
 
 
-def evaluate(data, repeats=0):
+def evaluate(data, repeats=0, *, precision="r4"):
     x = field(data["xyz"])
     s = ti.Mesh(x, data["faces"], vertex_map=data["mapping"]).faces
+    s = s._with_ray_precision(precision)
     tree = s.build_bvh(x)
     points, attr = field(data["queries"]), field(data["attributes"])
     n = len(data["queries"])

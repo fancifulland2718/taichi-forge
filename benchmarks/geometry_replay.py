@@ -83,9 +83,9 @@ def load(path):
     return frame
 
 
-def replay(path):
+def replay(path, precision="r4"):
     frame = load(path)
-    actual, report = evaluate(frame)
+    actual, report = evaluate(frame, precision=precision)
     check(frame, actual, report)
     return report
 
@@ -176,6 +176,7 @@ def main():
     run.add_argument("arch", choices=["cpu", "cuda", "vulkan"])
     run.add_argument("files", type=Path, nargs="+")
     run.add_argument("--negative", type=Path)
+    run.add_argument("--precision", choices=["r4", "mixed", "full"], default="r4")
     args = parser.parse_args()
     if args.cmd == "demo":
         exercise(args.directory)
@@ -190,7 +191,7 @@ def main():
         ti.init(arch=arch, enable_fallback=False, offline_cache=False)
         assert ti.cfg.arch == arch
         for path in args.files:
-            print(args.arch, path.name, json.dumps(replay(path)), flush=True)
+            print(args.arch, path.name, json.dumps(replay(path, args.precision)), flush=True)
         if args.negative:
             try:
                 replay(args.negative)
