@@ -1,4 +1,4 @@
-"""Interleaved frames. Baseline 69e70658d, or edb8717b7 with --precision."""
+"""Interleaved frames. Baseline 69e70658d, edb8717b7 with --precision, 4ea58f2bb with --candidate."""
 
 import argparse
 from dataclasses import asdict
@@ -19,8 +19,36 @@ def timing(samples):
     return dict(**stats(samples), over_4ms=int(np.count_nonzero(np.asarray(samples) > 4)))
 
 
+def verify_changed(expected, actual, points, positions, faces, color):
+    """Re-solve changed contacts on the phase actually dispatched, outside timing."""
+    from benchmarks.geometry_contact_precision import reference
+
+    changed = np.flatnonzero(expected[:, 0] != actual[:, 0])
+    if not len(changed):
+        return []
+    tri = positions.to_numpy()[faces]
+    low, high = tri.min(1).astype(float), tri.max(1).astype(float)
+    records = []
+    for i in changed:
+        p = points[i]
+        a, b = int(expected[i, 0]), int(actual[i, 0])
+        assert 0 <= a < len(tri) and 0 <= b < len(tri)
+        base = reference(p, tri[a])[0]
+        # Filter only by a conservative f64 box bound, then compare rational gaps.
+        offset = np.maximum(np.maximum(low - p, p - high), 0.0)
+        pool = np.flatnonzero((offset * offset).sum(1) <= np.nextafter(float(base) * (1 + 1e-12), np.inf))
+        dist, winner, weights = min((d, j, w) for j in pool for d, w, _gap in [reference(p, tri[j])])
+        record = dict(
+            query=int(i), previous=a, selected=b, exact=int(winner), gap_gain=float(base) ** 0.5 - float(dist) ** 0.5
+        )
+        assert b == winner, record
+        np.testing.assert_allclose(actual[i, 1], weights @ color[faces[winner]], atol=3e-6)
+        records.append(record)
+    return records
+
+
 def run(arch, nx, old, options, info, save):
-    ti.init(arch=arch, enable_fallback=False, offline_cache=False)
+    ti.init(arch=arch, enable_fallback=False, offline_cache=False, fast_math=not options.strict)
     assert ti.cfg.arch == arch
     runtime = ti.lang.impl.get_runtime()
     device = ti.runtime.stats().backend
@@ -38,11 +66,18 @@ def run(arch, nx, old, options, info, save):
     variants = (("v3", old), ("v4", ti.geometry))
     if options.compare_order:
         variants = (("flat", old), ("reordered", old))
+    elif options.candidate:
+        variants = (("default", old), ("mixed", old), ("candidate", ti.geometry))
     elif options.precision:
         variants = (("r4", old), ("mixed", ti.geometry), ("full", ti.geometry))
     for name, mod in variants:
         memory_before = asdict(ti.runtime.stats().memory)
         s = mod._Topology(n, faces, None).faces
+        if options.candidate and name != "default":
+            s = s._with_ray_precision("mixed")
+            if name == "candidate":
+                s = s._with_contact_precision()
+                assert s._contact64 and s._policy & 2
         if options.precision and name != "r4":
             s = s._with_ray_precision(name)
         ti.sync()
@@ -118,7 +153,7 @@ def run(arch, nx, old, options, info, save):
     graphs = {}
     for fold in ((True,) if options.compare_order else (False, True)):
         rest.from_numpy(sheet(nx, fold)[0])
-        for count in ((4096,) if options.precision or options.compare_order else (8, 4096)):
+        for count in ((4096,) if options.candidate or options.precision or options.compare_order else (8, 4096)):
             rng = np.random.default_rng(802)
             pts = rng.uniform([0.02, 0.02, 0.013], [0.47 if fold else 0.98, 0.48, 0.018], (count, 3)).astype(np.float32)
             p = ti.Vector.ndarray(3, ti.f32, shape=count)
@@ -165,8 +200,14 @@ def run(arch, nx, old, options, info, save):
                     actual = out.to_numpy()
                     if expected is None:
                         expected = actual
-                    np.testing.assert_array_equal(actual[:, [0, 3]], expected[:, [0, 3]])
-                    np.testing.assert_allclose(actual[:, 1:3], expected[:, 1:3], atol=3e-6)
+                    np.testing.assert_array_equal(actual[:, 3], expected[:, 3])
+                    if name == "candidate":
+                        route["changed"] = verify_changed(expected, actual, pts, pos, faces, x[:, 0])
+                    else:
+                        np.testing.assert_array_equal(actual[:, 0], expected[:, 0])
+                    same = actual[:, 0] == expected[:, 0]
+                    np.testing.assert_allclose(actual[same, 1], expected[same, 1], atol=3e-6)
+                    np.testing.assert_allclose(actual[:, 2], expected[:, 2], atol=3e-6)
                     np.testing.assert_allclose(actual[:, 2], 1 - pts[:, 0] if fold else pts[:, 0], atol=3e-6)
                     np.testing.assert_allclose(
                         force.to_numpy().astype(float).sum(0), np.array([1, -2, 0.5]) * count, rtol=1e-5
@@ -225,7 +266,9 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--sizes", type=int, nargs="+", default=[32, 256])
     parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--strict", action="store_true")
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--candidate", action="store_true")
     group.add_argument("--precision", action="store_true")
     group.add_argument("--compare-order", action="store_true")
     args = parser.parse_args()
@@ -243,6 +286,8 @@ if __name__ == "__main__":
     for width in args.sizes:
         info = data.setdefault(str(width), {})
         config = dict(arch=args.arch, precision=args.precision, frames=args.frames, rounds=args.rounds)
+        if args.candidate or args.strict:
+            config.update(candidate=args.candidate, fast_math=not args.strict)
         if args.compare_order:
             config["compare_order"] = True
         if info.setdefault("config", config) != config:
