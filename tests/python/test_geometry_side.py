@@ -100,3 +100,45 @@ def test_sign_reuses_hit():
         np.testing.assert_allclose(z[:3, 5] / scale, [-0.2, np.sqrt(2) / 4, np.sqrt(3) / 4], atol=1e-6)
         np.testing.assert_allclose(z[5, 1] / scale, 0.2, atol=1e-6)
         np.testing.assert_array_equal(z[:6, 6], order[z[:6, 7].astype(int)])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_sign_after_rebinding():
+    data = ti.geometry.SurfaceData.box([0.5] * 3)
+    mapping = np.roll(np.arange(8), 2)
+    order = np.arange(12)[::-1].copy()
+    mesh = data.mesh(vertex_map=mapping, face_order=order)
+    attrs = data.corners(mesh, features=True)
+    tree = mesh.faces.build_bvh(mesh.positions)
+    out = ti.field(ti.f32, shape=())
+
+    @ti.kernel
+    def query(x: ti.types.ndarray(ti.math.vec3, 1)):
+        p = ti.math.vec3(0.37, 0.06, -0.09)
+        h = tree.closest_point(p, x)
+        r = side(p, h, attrs, x, 1)
+        out[None] = ti.select(r.signed_valid, r.signed_distance, ti.math.inf)
+
+    builder = ti.graph.GraphBuilder()
+    arg = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.math.vec3, ndim=1)
+    attrs.append_refresh(builder, arg)
+    tree.append_refit(builder, arg)
+    builder.dispatch(query, arg)
+    graph = builder.compile()
+    # A rotation and shear move the opposite source face to x + y/2 = 1/4.
+    a = data.positions
+    b = a @ np.array([[-0.5, 0.5, 0], [0, -1, 0], [0, 0, 1]], np.float32).T
+    bindings = [ti.Vector.ndarray(3, ti.f32, len(a)) for _ in range(2)]
+    for use_graph in [False, True]:
+        for i, v in [(0, a), (1, b), (0, a), (0, b)]:
+            assert orientation(data, v, embedded=True) == 1
+            x = bindings[i]
+            x.from_numpy(v[np.argsort(mapping)])
+            if use_graph:
+                graph.run({"x": x})
+            else:
+                attrs.refresh(x)
+                tree.refit(x)
+                query(x)
+            expected = -0.13 if v is a else 0.15 / np.sqrt(1.25)
+            np.testing.assert_allclose(out[None], expected, atol=2e-6)
