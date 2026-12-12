@@ -381,9 +381,14 @@ class _BVH:
             raise TypeError("BVH requires device positions, e.g. mesh.positions")
         _positions(positions, self.surface._vertex_count)
 
-    def rebuild(self, positions):
-        """Read positions and connectivity once, reorder leaves and refit."""
+    def rebuild(self, positions, *, method="host"):
+        """Reorder leaves in place using host sorting or a native device sort."""
         self._validate(positions)
+        if method == "device":
+            self._rebuild_device(positions)
+            return
+        if method != "host":
+            raise ValueError("BVH rebuild method must be 'host' or 'device'")
         ids = self.surface.vertices.to_numpy()
         if self.surface._mapped:
             ids = self.surface._map.to_numpy()[ids]
@@ -393,6 +398,70 @@ class _BVH:
         self._order.from_numpy(_np.roll(order, (1 << self.depth) - self._n))
         self.refit(positions)
 
+    def _rebuild_device(self, positions):
+        methods = {_ti.cpu: "cpu_native", _ti.cuda: "cuda_device", _ti.vulkan: "vulkan_native_radix_u32"}
+        if _ti.cfg.arch not in methods:
+            raise RuntimeError("device BVH rebuild requires a native CPU, CUDA or Vulkan sort")
+        if not hasattr(self, "_sort_workspace"):
+            self._keys = _ti.field(_ti.u32, shape=self._n)
+            self._rows = _ti.field(_ti.i32, shape=self._n)
+            self._sort_workspace = _ti.algorithms.SortWorkspace(max_items=self._n)
+        # The old order is always a permutation. Fit it first to obtain
+        # the current spatial extent without a host bounds reduction.
+        self.refit(positions)
+        if isinstance(positions, _ti.Ndarray):
+            self._encode_array(positions)
+        else:
+            self._encode_field(positions)
+        _ti.algorithms.sort(self._keys, self._rows, method=methods[_ti.cfg.arch], workspace=self._sort_workspace)
+        self._install_order()
+        self.refit(positions)
+
+    @_ti.kernel
+    def _encode_array(self, positions: _ti.types.ndarray(_ti.types.vector(3, _ti.f32), 1)):
+        self._encode(positions)
+
+    @_ti.kernel
+    def _encode_field(self, positions: _ti.template()):
+        self._encode(positions)
+
+    @_ti.func
+    def _encode(self, positions: _ti.template()):
+        for i in range(self._n):
+            ids = self.surface.indices(i)
+            center = (positions[ids[0]] + positions[ids[1]] + positions[ids[2]]) / 3.0
+            span = (self._hi[1] - self._lo[1]).max()
+            coords = (center - self._lo[1]) * (1023.0 / _ti.max(span, 1e-30))
+            x = _ti.cast(_ti.min(1023.0, _ti.max(0.0, coords)), _ti.i32)
+            x = (x | (x << 16)) & 0x030000FF
+            x = (x | (x << 8)) & 0x0300F00F
+            x = (x | (x << 4)) & 0x030C30C3
+            x = (x | (x << 2)) & 0x09249249
+            self._keys[i] = _ti.cast(x[0] | (x[1] << 1) | (x[2] << 2), _ti.u32)
+            self._rows[i] = i
+
+    @_ti.kernel
+    def _install_order(self):
+        for i in range(self._n):
+            self._order[(i + (1 << self.depth) - self._n) % self._n] = self._rows[i]
+
+    def append_refit(self, builder, positions):
+        """Append refit after the last position writer and before any query.
+
+        Pass a graph vec3f Ndarray argument shared with the query kernels,
+        or a fixed vec3f Field. The tree must outlive the compiled graph.
+        """
+        if isinstance(positions, _ti.Field):
+            self._validate(positions)
+
+            @_ti.kernel
+            def fit_field():
+                self._fit(positions)
+
+            builder.dispatch(fit_field)
+        else:
+            builder.dispatch(self._fit_array, positions)
+
     def refit(self, positions):
         """Submit a full device refit. No position readback or identity cache."""
         self._validate(positions)
@@ -401,9 +470,14 @@ class _BVH:
         else:
             self._fit_field(positions)
 
-    @_ti.kernel
-    def _fit_array(self, positions: _ti.types.ndarray(_ti.types.vector(3, _ti.f32), 1)):
-        self._fit(positions)
+    @_cached_property
+    def _fit_array(self):
+        # A closure gives JIT and Graph the same one-argument kernel.
+        @_ti.kernel
+        def fit(positions: _ti.types.ndarray(_ti.types.vector(3, _ti.f32), 1)):
+            self._fit(positions)
+
+        return fit
 
     @_ti.kernel
     def _fit_field(self, positions: _ti.template()):
