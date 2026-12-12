@@ -50,12 +50,14 @@ from ._analytic_rays import ray_sphere as ray_sphere
 from ._analytic_rays import ray_ellipsoid as ray_ellipsoid
 from ._analytic_rays import ray_cylinder as ray_cylinder
 from ._analytic_rays import ray_capsule as ray_capsule
+from ._topology import SurfaceTopology as SurfaceTopology
 from ._parametric import SurfaceData as SurfaceData
 from ._corners import interpolate_corners as interpolate_corners
 
 __all__ = [
     "Mesh",
     "SurfaceData",
+    "SurfaceTopology",
     "closest_point_segment",
     "closest_point_triangle",
     "closest_segment_box",

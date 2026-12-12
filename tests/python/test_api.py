@@ -284,6 +284,7 @@ user_api[ti] = [
 user_api[ti.geometry] = [
     "Mesh",
     "SurfaceData",
+    "SurfaceTopology",
     "closest_point_segment",
     "closest_point_triangle",
     "closest_segment_box",

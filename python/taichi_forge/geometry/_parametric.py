@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from ._topology import SurfaceTopology, _inverse, _unique_rows
+
 
 def _positive(value, size=()):
     x = np.asarray(value, dtype=float)
@@ -33,16 +35,6 @@ def _indices(a, shape, limit):
     if v.shape != shape or v.dtype.kind not in "iu" or v.min() < 0 or v.max() >= limit:
         raise ValueError("invalid corner indices")
     return _table(v, 3, np.int32)
-
-
-def _unique_rows(a):
-    rows, ids = np.unique(a, axis=0, return_inverse=True)
-    return rows, ids.reshape(-1, 3).astype(np.int32)
-
-
-def _inverse(ids, n):
-    offsets = np.r_[0, np.bincount(ids, minlength=n).cumsum()]
-    return offsets, np.argsort(ids, kind="stable").astype(np.int32)
 
 
 def _unit(x):
@@ -183,50 +175,17 @@ class SurfaceData:
         )
 
     @cached_property
-    def incidence(self):
-        """Opposite edge k joins corners k+1 and k+2. Incident corner c = 3*face+k."""
-        t = self.triangles
-        pairs = t[:, [[1, 2], [2, 0], [0, 1]]].reshape(-1, 2)
-        edges, ids = _unique_rows(np.sort(pairs, axis=1))
-        offsets, corners = _inverse(ids.ravel(), len(edges))
-        counts = np.diff(offsets)
-        interior = offsets[:-1][counts == 2]
-        left, right = corners[interior], corners[interior + 1]
-        adjacent = np.where(counts[ids.ravel()] == 1, -1, -2).astype(np.int32)
-        adjacent[left], adjacent[right] = right // 3, left // 3
-        conflicts = ids.ravel()[left[np.all(pairs[left] == pairs[right], axis=1)]]
-        return SimpleNamespace(
-            edges=edges,
-            opposite=ids,
-            adjacent=adjacent.reshape(t.shape),
-            boundary=np.flatnonzero(counts == 1),
-            nonmanifold=np.flatnonzero(counts > 2),
-            winding=conflicts,
-            edge_corners=(offsets, corners),
-            vertex_corners=_inverse(t.ravel(), len(self.positions)),
-        )
+    def topology(self):
+        """Lazy host diagnostics in the same logical order as the corner charts."""
+        return SurfaceTopology(len(self.positions), self.triangles)
 
-    @cached_property
+    @property
+    def incidence(self):
+        return self.topology.incidence
+
+    @property
     def fans(self):
-        """Components of the incident triangles connected across two-sided edges."""
-        offsets, corners = self.incidence.vertex_corners
-        adj = self.incidence.adjacent
-        result = []
-        for start, stop in zip(offsets, offsets[1:]):
-            remaining = {int(i // 3): int(i % 3) for i in corners[start:stop]}
-            fans = []
-            while remaining:
-                queue = [next(iter(remaining))]
-                fan = []
-                while queue:
-                    f = queue.pop()
-                    if f in remaining:
-                        k = remaining.pop(f)
-                        fan.append(3 * f + k)
-                        queue.extend((adj[f, (k + 1) % 3], adj[f, (k + 2) % 3]))
-                fans.append(tuple(fan))
-            result.append(tuple(fans))
-        return tuple(result)
+        return self.topology.fans
 
     @cached_property
     def render(self):
