@@ -147,6 +147,12 @@ def test_cuda_profiler_coverage_clear_replay_and_mixed(route, capsys):
             assert coverage.recorded_graphs == coverage.backend_graph_launches
             assert coverage.recorded_tasks == 0
             assert coverage.graph_time_seconds > 0
+            summary = ti.profiler.kernel_profiler_summary(include_records=True)
+            assert summary["coverage"]["total_time_complete"]
+            assert not summary["coverage"]["complete"]
+            assert summary["replay_path"] == "native_replay_observed"
+            assert all(row["kind"] == "graph_replay" for row in summary["records"])
+            assert summary["sum_ms"] == pytest.approx(coverage.graph_time_seconds * 1000)
             assert coverage.total_time_complete
             assert coverage.reasons == ("cuda_graph_node_timing_unavailable",)
             total = ti.profiler.get_kernel_profiler_total_time()
@@ -215,6 +221,11 @@ def test_profiler_coverage_disabled_and_new_program():
             assert coverage.recorded_tasks == 0
             ti.reset()
         assert ti.profiler.get_kernel_profiler_coverage().status == "disabled"
+        ti.init(arch=ti.cpu, kernel_profiler=False)
+        summary = ti.profiler.kernel_profiler_summary(include_records=True)
+        assert summary["window_state"] == "disabled" and summary["sum_ms"] is None
+        assert summary["coverage"]["backend"] in ("x64", "arm64")
+        assert summary["records"] == []
     finally:
         ti.reset()
 
@@ -256,6 +267,9 @@ def test_periodic_sampling_reset_and_unscaled_summary(arch, monkeypatch, capsys)
         advance()
         for _ in range(2):
             ti.profiler.clear_kernel_profiler_info()
+            empty = ti.profiler.kernel_profiler_summary()
+            assert empty["window_state"] == "empty" and empty["sum_ms"] is None
+            assert empty["coverage"]["sampling_opportunities"] == 0
             ti.profiler.print_kernel_profiler_info("trace")
             with ti.profiler.dispatch_label("private/{sweep}"):
                 for _ in range(9):
@@ -266,6 +280,14 @@ def test_periodic_sampling_reset_and_unscaled_summary(arch, monkeypatch, capsys)
             assert ti.runtime.stats().synchronization.program_syncs == syncs
             assert summary["coverage"]["recorded_tasks"] == 3
             assert summary["coverage"]["sample_every"] == 3
+            assert summary["coverage"]["sampling_opportunities"] == 9
+            raw = ti.profiler.kernel_profiler_summary(include_records=True)
+            assert raw["recorded_intervals"] == len(raw["records"]) == 3
+            assert raw["window_state"] == "recorded"
+            assert sum(row["duration_ms"] for row in raw["records"]) == pytest.approx(summary["sum_ms"])
+            assert all("name" not in row for row in raw["records"])
+            if arch == ti.vulkan:
+                assert 0 < raw["timestamp_valid_bits"] <= 64 and raw["timestamp_period_ns"] > 0
             assert not summary["coverage"]["total_time_complete"]
             assert "periodic_sampling" in summary["coverage"]["reasons"]
             assert "name" not in summary["intervals"][0]
@@ -303,6 +325,49 @@ def test_even_sampling_period_reaches_alternating_tasks(monkeypatch):
         summary = ti.profiler.kernel_profiler_summary(include_names=True)
         assert summary["coverage"]["recorded_tasks"] == 16
         assert len(summary["intervals"]) == 2
-        assert state[None] == 51
+        # Repeating an identical tiny window always selects its first slot.
+        # Only a continuous window allows the sampling phase to advance.
+        for _ in range(3):
+            ti.profiler.clear_kernel_profiler_info()
+            first()
+            second()
+            short = ti.profiler.kernel_profiler_summary(include_names=True)
+            assert short["coverage"]["sampling_opportunities"] == 2
+            assert len(short["intervals"]) == 1 and "first" in short["intervals"][0]["name"]
+        assert state[None] == 60
     finally:
         ti.reset()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, kernel_profiler=True)
+def test_native_provider_prevents_total_coverage_of_mixed_replay():
+    state = ti.field(ti.i32, shape=())
+    keys = ti.ndarray(ti.i32, shape=4)
+    keys.from_numpy(np.array([3, 1, 2, 1], dtype=np.int32))
+
+    @ti.kernel
+    def advance():
+        state[None] += 1
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(advance)
+    builder.dispatch(advance)
+    graph = builder.compile()
+    with ti.algorithms.prepare_sort(keys) as plan:
+        graph.run({})
+        advance()
+        plan.run()
+        ti.sync()
+        ti.profiler.clear_kernel_profiler_info()
+        graph.run({})
+        advance()
+        plan.run()
+        summary = ti.profiler.kernel_profiler_summary(include_records=True)
+        coverage = summary["coverage"]
+        assert coverage["recorded_graphs"] == coverage["backend_graph_launches"] == 1
+        assert coverage["recorded_tasks"] >= 1 and coverage["native_submissions"] > 0
+        assert not coverage["complete"] and not coverage["total_time_complete"]
+        assert "native_submission_timing_not_qualified" in coverage["reasons"]
+        assert sum(row["duration_ms"] for row in summary["records"]) == pytest.approx(summary["sum_ms"])
+        assert state[None] == 6
+    np.testing.assert_array_equal(keys.to_numpy(), [1, 1, 2, 3])

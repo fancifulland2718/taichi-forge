@@ -64,17 +64,19 @@ class KernelProfilerBase {
     if (!timing_available_) {
       return false;
     }
+    // Attempts include launches subsequently rejected by the driver.
+    const auto index = sample_index_++;
     if (sample_every_ == 1)
       return true;
     // Fixed stride can permanently miss e.g. every range_for following a
     // serial task. Rotate the selected slot with a Weyl sequence. The first
     // interval is always selected and each full block contributes one.
-    const auto index = sample_index_++;
     const auto phase =
         static_cast<std::uint32_t>(index / sample_every_) * 2654435769u;
     const auto slot = (std::uint64_t{phase} * sample_every_) >> 32;
     return index % sample_every_ == slot;
   }
+  std::uint64_t sampling_opportunities() const noexcept { return sample_index_; }
   void reset_sampling() noexcept { sample_index_ = 0; }
   std::uint32_t sample_every() const noexcept { return sample_every_; }
   void set_timestamp_capability(std::uint32_t bits, double period_ns) {

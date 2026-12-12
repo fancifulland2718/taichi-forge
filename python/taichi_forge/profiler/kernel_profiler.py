@@ -31,6 +31,11 @@ class KernelProfilerCoverage:
     graph_time_seconds: float = 0.0
     total_time_complete: bool = False
     sample_every: int = 1
+    program_domain: Optional[int] = None
+    sampling_opportunities: Optional[int] = None
+    kernel_submissions: Optional[int] = None
+    graph_submissions: Optional[int] = None
+    failed_submissions: Optional[int] = None
 
 
 class StatisticalResult:
@@ -134,7 +139,7 @@ class KernelProfiler:
         """Return coverage without treating missing event records as timings."""
         if not self._profiling_mode or impl.get_runtime().prog is None:
             return KernelProfilerCoverage(
-                "",
+                _ti_core.arch_name(impl.current_cfg().arch) if impl.get_runtime().prog is not None else "",
                 self._profiling_toolkit,
                 "disabled",
                 False,
@@ -156,6 +161,9 @@ class KernelProfiler:
             raw["program_domain"],
             int(submission["backend_graph_launches"]),
             int(submission["native_submissions"]),
+            int(submission["kernel_submissions"]),
+            int(submission["graph_submissions"]),
+            int(submission["failed_submissions"]),
         )
 
     def _coverage(self):
@@ -172,19 +180,27 @@ class KernelProfiler:
                 "unknown",
                 False,
                 ("runtime_submission_statistics_unavailable",),
-                recorded,
+                recorded - recorded_graphs,
                 None,
                 None,
+                recorded_graphs,
+                graph_time_seconds,
             )
         baseline = self._coverage_baseline
         if baseline is None or baseline[0] != snapshot[0]:
-            baseline = (snapshot[0], 0, 0)
+            baseline = (snapshot[0], 0, 0, 0, 0, 0)
         graph_launches = snapshot[1] - baseline[1]
         native_submissions = snapshot[2] - baseline[2]
         config = getattr(impl.get_runtime().prog, "_kernel_profiler_config", dict)()
         stride = config.get("sample_every", 1)
         available = config.get("timing_available", True)
+        opportunities = config.get("sampling_opportunities") if available and backend in (
+            "x64", "arm64", "cuda", "vulkan"
+        ) else None
+        kernels, graphs, failed = (snapshot[i] - baseline[i] for i in (3, 4, 5))
         reasons = []
+        if failed:
+            reasons.append("submission_failed")
         if not available:
             reasons.append("timestamp_unavailable")
         elif stride > 1:
@@ -197,6 +213,12 @@ class KernelProfiler:
                 reasons.append("cuda_graph_aggregate_timing_incomplete")
         if native_submissions:
             reasons.append("native_submission_timing_not_qualified")
+        missing = available and stride == 1 and (
+            (opportunities is not None and opportunities > recorded)
+            or (not recorded and bool(kernels or graphs) and not native_submissions and not graph_launches)
+        )
+        if missing:
+            reasons.append("missing_intervals")
         status = "complete" if not reasons else ("partial" if recorded else "unsupported")
         return KernelProfilerCoverage(
             backend,
@@ -209,11 +231,16 @@ class KernelProfiler:
             native_submissions,
             recorded_graphs,
             graph_time_seconds,
-            available and stride == 1 and not native_submissions and (
+            available and stride == 1 and not (native_submissions or missing or failed) and (
                 not graph_launches and not recorded_graphs
                 or backend == "cuda" and recorded_graphs == graph_launches
             ),
             stride,
+            snapshot[0],
+            opportunities,
+            kernels,
+            graphs,
+            failed,
         )
 
     def _warn_incomplete_coverage(self, *, total_only=False):
@@ -605,19 +632,53 @@ def get_kernel_profiler_total_time():
     return get_default_kernel_profiler().get_total_time()
 
 
-def kernel_profiler_summary(*, include_names=False):
+def kernel_profiler_summary(*, include_names=False, include_records=False):
     """Collect recorded intervals by task, waiting for pending timings.
 
     Labels and task names can contain application text and are opt-in.
     Durations are unscaled sums even when sampling or streams overlap.
+    include_records adds individual durations in collection order. These
+    are the same samples as intervals, never a second set of measurements.
+    A null sum means there was no measured interval. Collection errors
+    propagate to direct callers. Use runtime.diagnostic_report for triage.
     """
     from dataclasses import asdict
 
     profiler = get_default_kernel_profiler()
     coverage = profiler.get_coverage()
-    result = {"coverage": asdict(coverage), "intervals": []}
+    n = coverage.recorded_tasks + coverage.recorded_graphs
+    result = dict(coverage=asdict(coverage), intervals=[], recorded_intervals=n, sum_ms=None,
+                  duration_domain=None, window_state="disabled", replay_path="unknown")
+    if include_records:
+        result["records"] = []
     if coverage.status == "disabled":
         return result
+    cfg = getattr(impl.get_runtime().prog, "_kernel_profiler_config", dict)()
+    if coverage.backend == "vulkan":
+        result["timestamp_valid_bits"] = cfg.get("timestamp_valid_bits")
+        result["timestamp_period_ns"] = cfg.get("timestamp_period_ns")
+        # Eligibility can change even if no native launch remains to count.
+        result["replay_path"] = "task_profiling_can_inhibit_replay"
+    elif coverage.recorded_graphs:
+        result["replay_path"] = "native_replay_observed"
+    elif coverage.backend in ("x64", "arm64"):
+        result["replay_path"] = "not_applicable"
+    if "timestamp_unavailable" in coverage.reasons:
+        state = "unsupported"
+    elif coverage.failed_submissions:
+        state = "submission_failed"
+    elif n:
+        state = "recorded"
+    elif coverage.sampling_opportunities and coverage.sample_every > 1:
+        state = "not_sampled"
+    elif coverage.program_domain is None:
+        state = "unknown"
+    elif any((coverage.kernel_submissions, coverage.graph_submissions, coverage.backend_graph_launches,
+              coverage.native_submissions, coverage.sampling_opportunities)):
+        state = "unobserved"
+    else:
+        state = "empty"
+    result["window_state"] = state
     profiler._count_statistics()
     result["duration_domain"] = {
         "cuda": "cuda_event" if coverage.toolkit == "default" else coverage.toolkit,
@@ -625,7 +686,15 @@ def kernel_profiler_summary(*, include_names=False):
         "x64": "host_wall",
         "arm64": "host_wall",
     }.get(coverage.backend, "unknown")
-    result["sum_ms"] = profiler._total_time_ms
+    if n:
+        result["sum_ms"] = profiler._total_time_ms
+    if include_records:
+        for record in profiler._traced_records:
+            row = dict(kind="graph_replay" if record.name == _CUDA_GRAPH_RECORD else "task",
+                       duration_ms=record.kernel_time)
+            if include_names:
+                row["name"] = record.name
+            result["records"].append(row)
     for record in profiler._statistical_results.values():
         row = {
             "kind": "graph_replay" if record.name == _CUDA_GRAPH_RECORD else "task",

@@ -1906,6 +1906,7 @@ void export_lang(py::module &m) {
         py::dict config;
         if (auto *profiler = program->profiler.get()) {
           config["sample_every"] = profiler->sample_every();
+          config["sampling_opportunities"] = profiler->sampling_opportunities();
           config["timing_available"] = profiler->timing_available();
           config["timestamp_valid_bits"] = profiler->timestamp_bits();
           config["timestamp_period_ns"] = profiler->timestamp_period_ns();
