@@ -158,3 +158,32 @@ deformation kernel warmed by v3. Graph build is timed separately. Sorting
 is outside the loop. Workspace is the sort provider's logical peak. Each
 tree also holds 52 bytes per face for order and boxes. No claim about total
 driver allocation. Next isolate individual failing rows in portable snapshots.
+
+
+## 6. Portable failure capture
+
+```sh
+python benchmarks/geometry_replay.py demo snapshots
+python benchmarks/geometry_replay.py pack snapshots/rays.npz selected.npz --ids 63 10 77 3
+python benchmarks/geometry_replay.py check cuda selected.npz
+```
+
+The versioned NPZ reads with pickle disabled. It holds physical f32 positions
+and attributes, logical triangles, vertex map, external source IDs, original
+query IDs, inputs and expected values. Ray records store both finite intervals
+and both directions from the same origin. Columns are source, t, front, u, v,
+blocked. The consumer encodes a miss with source -1 and zero payload. Contact
+records store the applied load and expect source, distance, normal and velocity.
+Query subsets retain the full candidate mesh, winding, order and clip limits.
+Application IDs translate the chosen Forge face after tie breaking.
+
+The demo writes both fixtures and starts separate CPU, CUDA and Vulkan
+processes. All passed full and reordered subsets plus the closed-edge frame.
+A changed permutation fails the mapping checksum. A bad map hashed at export
+still fails at original query 63, column 2 (orientation). The digest checks
+accidental mismatch only. The two local consumer captures were also replayed
+on all three backends, including a four-row shadow subset. They remain local.
+
+The combined Geometry, MeshTaichi, public API and legacy AOT Mesh suite
+passed 154 tests. Four more snapshot tests passed separately. New AOT export
+and AD coverage are outside these checks.
