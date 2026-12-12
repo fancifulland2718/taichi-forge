@@ -56,7 +56,18 @@ The example explicitly waits at the batch boundary. Tracing by itself does not s
 
 Sampling rotates the selected position within successive blocks of N eligible backend tasks or CUDA replays. The first interval is selected. An incomplete final block may contribute no samples. Clear resets sampling. The default history limit is 131072 records, with a maximum of 1048576 via `TI_KERNEL_PROFILER_MAX_RECORDS`. Query and clear periodically to avoid exhausting the budget. `periodic_sampling` marks partial data. Sample sums remain unscaled.
 
+Clearing after every A, B pair at stride 2 always selects A. Warm up, clear once, then run multiple periods in one continuous window. Repeating the same short window does not give independent samples.
+
 `kernel_profiler_summary(include_names=True)` groups by exact record name and reports count, minimum, mean, maximum and sum in milliseconds. Names are hidden by default. `sum_ms` adds recorded intervals, which can overlap on different streams. Trace-mode printing lists durations in record order. The legacy `query_kernel_profiler_info` performs a regex prefix match and can add extrema from equal-count tasks. These extrema cannot establish invocation extrema. Inspect `coverage.complete`, `total_time_complete` and `reasons` before interpreting totals. Missing timestamps do not imply zero cost.
+
+`include_records=True` adds `kind` and `duration_ms` per interval in collection order. Names still require consent. `duration_domain` identifies the clock source. Check `replay_path` and compare `ti.runtime.stats().graph` deltas for the same input. `coverage.sampling_opportunities` counts entries into the sampler since clear, including attempts subsequently rejected by the driver. It has no fixed ratio to DSL calls or Graph nodes. An unavailable count is `None`. `recorded_intervals` counts the intervals obtained. With no records `sum_ms` is `None`. A measured zero remains 0. Inspect `window_state` for empty, unsupported, unobserved and failed windows. Direct collection errors propagate.
+
+| Example | recorded_tasks | recorded_graphs | sampling_opportunities | complete | total_time_complete |
+|---|---:|---:|---:|---|---|
+| Full CUDA native replay | 0 | 128 | 128 | false | true |
+| Radeon Vulkan tasks sampled at 1/16 | 32 | 0 | 512 | false | false |
+
+The first case has no node detail. The second changed the replay path. Both used the same four-dispatch Graph. See [validation](execution_diagnostics_validation.md).
 
 Query, printing and clearing may wait or copy history. CUDA waits on a tail event per recorded stream at collection and retains up to 4096 idle pairs after successful reads. Vulkan uses up to 64 disjoint pairs per pool within one recording and batches reads after fence completion. A profiler query asks for a Program drain only with unpublished samples. Elapsed ticks use modular subtraction over queue-valid bits and the device timestamp period. Intervals must be shorter than one wrap period. Multiple wraps cannot be recovered. The sampled event mode excludes CUPTI.
 
@@ -65,6 +76,8 @@ CUDA native replay is one `__cuda_graph_replay__` record. Some Vulkan replay pat
 ## Triage and sharing
 
 Explicitly check a boundary with `ti.algorithms.all_finite(velocity).assert_ok("velocity")` or `ti.algorithms.index_bounds_check(indices, lower=0, upper=n).assert_ok("neighbors")`. Each assertion reads one result before workspace reuse and reports a count with available contract details. It does not identify the first offending element. DSL assertions, `debug=True` and `check_out_of_bound` depend on backend support and can change timing substantially. For Vulkan pipeline issues see `ti.tools.vulkan_runtime_diagnostics()`, `TI_VULKAN_VALIDATE_SPIRV=1` and the separate, sensitive `ti.tools.export_vulkan_kernel(advance, x, directory="shader")` export.
+
+Passing `ticket=ticket` reads only the JIT ticket's `program_domain` and `sequence`. Check `same_program` after reset. A static manifest, shared domain or recent sequence cannot establish the faulting instruction. Explicit collection can be the first point of failure. The report then refreshes the fault, explains skipped queries in `unavailable_reasons`, and keeps the primary exception separate from the collection error.
 
 Inside `except Exception as exc`, before reset, call `ti.runtime.diagnostic_report(error=exc, tasks=tasks)`. Obtain manifests in advance or omit them on compilation failure. The default snapshot launches no work and skips profiler collection. Hashing the on-disk libraries may incur significant file I/O. Check file digests alongside build metadata because a cached build can carry an older revision.
 

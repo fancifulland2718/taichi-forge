@@ -56,7 +56,18 @@ Path("report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 每 N 个符合条件的区间采一个，首个区间必采，每组轮换位置以减少周期性漏项。分组按后端任务或 CUDA 原生重放推进，末尾不足一组可能没有样本。清空记录会重置采样。`TI_KERNEL_PROFILER_MAX_RECORDS` 默认为 131072，上限 1048576，长任务请定期查询并清空。历史耗尽会报错。采样时 `coverage.reasons` 含 `periodic_sampling`，总量保留样本原值。
 
+短窗口每次 clear 都从相同位置开始。例如交替提交 A、B 且间隔为 2，每两次提交就清空会一直只记录 A。要观察周期任务，请先预热、清空一次，再连续执行多个周期。不要按倍率放大样本或将同一短窗口反复清空后的结果视为独立抽样。
+
 `kernel_profiler_summary(include_names=True)` 按完整记录名分组，含次数、最小、平均、最大和累计毫秒。默认省略名称。`sum_ms` 是已记录区间之和，并发流之间可能重叠。`print_kernel_profiler_info("trace")` 按记录打印时长。旧接口 `query_kernel_profiler_info` 按正则前缀匹配，可能把多个同计数任务的极值相加，无法据此得到一次调用的极值。检查 `coverage.complete`、`total_time_complete` 和缺失原因。缺少时间戳时不可把空记录当作零耗时。
+
+`include_records=True` 按收集顺序附加各区间的 `kind` 和 `duration_ms`，名称仍需单独开启。`duration_domain` 描述区间来源，`replay_path` 提示原生重放或准入限制。用相同输入对比 `ti.runtime.stats().graph` 的增量来确认实际路径。`coverage.sampling_opportunities` 统计清空后进入采样选择的次数，包括随后提交失败的尝试。它与 DSL 调用数和 Graph 节点数没有固定比例，缺少计数时为 `None`。`recorded_intervals` 是到手的区间数。没有记录时 `sum_ms=None`，实测零时长仍为 0。结合 `window_state` 区分空窗口、不可用、未观测和提交失败。直接查询失败会抛异常。
+
+| 示例 | recorded_tasks | recorded_graphs | sampling_opportunities | complete | total_time_complete |
+|---|---:|---:|---:|---|---|
+| CUDA 原生 Graph 完整计时 | 0 | 128 | 128 | false | true |
+| Radeon Vulkan 任务采样 1/16 | 32 | 0 | 512 | false | false |
+
+前者看不到节点。后者启用计时改变了重放路径。示例对应同一个四次 dispatch 的 Graph，详见[验证方法](execution_diagnostics_validation.md)。
 
 查询、打印和清空可能等待并复制记录，请放到批次外。CUDA 在收集时按记录流等待尾事件，成功读取后最多保留 4096 对空闲事件。Vulkan 在同一命令列表内每池容纳 64 对时间戳，关联围栏完成后批量读取。查询时有未发布的结果才请求 Program 同步。按实际队列有效位计算模差，乘以设备的 `timestampPeriod`。要求区间短于一次计数周期，无法恢复多次回绕。采样模式用于通用计时，不与 CUPTI 组合。
 
@@ -65,6 +76,8 @@ Path("report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 ## 故障定位和分享
 
 在可疑计算前后显式调用 `ti.algorithms.all_finite(velocity).assert_ok("velocity")` 或 `ti.algorithms.index_bounds_check(indices, lower=0, upper=n).assert_ok("neighbors")`。每次断言会读取一次计数，须在复用工作区前完成。错误给出检查条件、数量及可用的类型和范围，不定位首个坏元素。`debug=True`、`check_out_of_bound` 和 DSL 断言取决于后端支持，可能显著改变执行成本。Vulkan 可用 `ti.tools.vulkan_runtime_diagnostics()` 查看管线缓存来源，按需设置 `TI_VULKAN_VALIDATE_SPIRV=1` 或用 `ti.tools.export_vulkan_kernel(advance, x, directory="shader")` 单独导出敏感的实际特化。
+
+传入 `ticket=ticket` 只读取 JIT 票据的 `program_domain` 和 `sequence`。重置后检查 `same_program`。不要用静态清单、同域或最近的序号推断失败操作。`collect_profiler=True` 可能首次暴露设备故障，此时报告刷新首错并在 `unavailable_reasons` 标明跳过的查询。原异常和分析器采集错误分开保留。
 
 在 `except Exception as exc` 内、重置前调用 `ti.runtime.diagnostic_report(error=exc, tasks=tasks)`。请预先保存任务清单，编译失败时可省略。默认不查询分析器，不提交新任务。报告包含构建元数据、磁盘文件散列、可用设备能力、统计和首个致命错误。散列读取可能产生明显的文件 I/O。元数据可能来自缓存构建，应以实际加载路径所指文件的散列辅助核对。
 

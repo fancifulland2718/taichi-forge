@@ -1348,15 +1348,15 @@ Program 上的工作不会混入该 session。
 compile profiling 测量编译，`ti.runtime.trace()` 测量有界 runtime host event。
 Program 上以 `_runtime_` 开头的 private method 是实现细节，不属于公开 API。
 
-### `ti.runtime.diagnostic_report(*, tasks=(), error=None, collect_profiler=False, include_sensitive=False)`
+### `ti.runtime.diagnostic_report(*, tasks=(), ticket=None, error=None, collect_profiler=False, include_sensitive=False)`
 
-返回可写成 JSON 的当前 Program 报告。可传入事先获取的任务清单。文件散列按需计算，
+返回可写成 JSON 的当前 Program 报告。可选的 `ticket` 提供 JIT 提交域和序号，不轮询或等待。可传入事先获取的任务清单。文件散列按需计算，
 默认隐藏应用文本并跳过分析器查询。独立 Runtime 用户可以调用
 `rt.diagnostic_report(artifact=path, error=exc)`。
 
-### `ti.profiler.kernel_profiler_summary(*, include_names=False)`
+### `ti.profiler.kernel_profiler_summary(*, include_names=False, include_records=False)`
 
-按名称汇总已记录的区间并返回覆盖情况。收集可能等待。解读未经放大的累计时间前，
+按名称汇总已记录的区间并返回覆盖情况。`include_records` 另附各区间。空记录的 `sum_ms` 为 `None`，检查 `window_state`。收集可能等待。解读未经放大的累计时间前，
 请核对时间域和缺失原因。详见[执行诊断与计时](execution_diagnostics.zh.md)。
 
 ### CPU scheduler telemetry

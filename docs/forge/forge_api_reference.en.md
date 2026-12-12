@@ -1658,16 +1658,16 @@ owners, schemas, and purposes. Compile profiling measures compilation;
 methods whose names begin with `_runtime_` are implementation details, not
 public APIs.
 
-### `ti.runtime.diagnostic_report(*, tasks=(), error=None, collect_profiler=False, include_sensitive=False)`
+### `ti.runtime.diagnostic_report(*, tasks=(), ticket=None, error=None, collect_profiler=False, include_sensitive=False)`
 
-Return a JSON-ready report for the current Program. Pass previously captured
+Return a JSON-ready report for the current Program. An optional JIT `ticket` identifies its Program and sequence without polling or waiting. Pass previously captured
 task manifests. File digests are computed on demand. By default application
 text is omitted and no profiling wait is requested. Standalone Runtime users
 can call `rt.diagnostic_report(artifact=path, error=exc)`.
 
-### `ti.profiler.kernel_profiler_summary(*, include_names=False)`
+### `ti.profiler.kernel_profiler_summary(*, include_names=False, include_records=False)`
 
-Collect recorded intervals by name and return timing coverage. Collection
+Collect recorded intervals by name and return timing coverage. Pass `include_records` for individual intervals. An empty record set yields `sum_ms=None`. Check `window_state`. Collection
 can wait. Check the duration domain and coverage reasons before interpreting
 the unscaled sum. See [Execution diagnostics](execution_diagnostics.en.md).
 
