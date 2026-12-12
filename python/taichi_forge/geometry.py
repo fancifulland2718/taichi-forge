@@ -21,9 +21,7 @@ def _field(values):
 
 def _positions(values, count=None):
     if isinstance(values, (_ti.Field, _ti.Ndarray)):
-        vector = isinstance(values, _ti.VectorNdarray) or (
-            isinstance(values, _ti.MatrixField) and values.ndim == 1
-        )
+        vector = isinstance(values, _ti.VectorNdarray) or (isinstance(values, _ti.MatrixField) and values.ndim == 1)
         if not vector or values.n != 3 or values.dtype != _ti.f32 or len(values.shape) != 1:
             raise TypeError("expected a rank-one Field or Ndarray of vec3f")
         if values.shape[0] == 0 or (count is not None and values.shape[0] != count):
@@ -75,3 +73,133 @@ class _Topology:
         offsets = _np.r_[0, counts.cumsum()]
         incident = _np.argsort(corners, kind="stable") // self.elements.shape[1]
         return _field(offsets), _field(incident)
+
+    @_cached_property
+    def _tet_faces(self):
+        # Induced boundary of an oriented simplex. Group by unordered logical
+        # triples, never by storage rows or (possibly coincident) coordinates.
+        if self.elements.shape[1] != 4:
+            raise ValueError("boundary triangles require tetrahedra")
+        local = [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]]
+        oriented = self.elements[:, local].reshape(-1, 3)
+        _, first, counts = _np.unique(_np.sort(oriented, axis=1), axis=0, return_index=True, return_counts=True)
+        if _np.any(counts > 2):
+            raise ValueError("non-manifold face with more than two incident cells")
+        return oriented[first], first // 4, counts
+
+    @_cached_property
+    def faces(self):
+        if self.elements.shape[1] == 3:
+            n = len(self.elements)
+            return _Surface(self, self.elements, _np.arange(n), _np.full(n, -1))
+        vertices, cells, _ = self._tet_faces
+        return _Surface(self, vertices, _np.arange(len(vertices)), cells)
+
+    @_cached_property
+    def boundary(self):
+        vertices, cells, counts = self._tet_faces
+        ids = _np.flatnonzero(counts == 1)
+        if not len(ids):
+            raise ValueError("tetrahedra have no boundary triangles")
+        return _Surface(self, vertices[ids], ids, cells[ids])
+
+
+@_ti.func
+def _segment_parameter(p, a, b):
+    ab = b - a
+    length2 = ab.dot(ab)
+    t = 0.0
+    if length2 > 0.0:
+        t = _ti.max(0.0, _ti.min(1.0, (p - a).dot(ab) / length2))
+    return t
+
+
+@_ti.func
+def closest_point_triangle(p, a, b, c):
+    """Return point, weights (A,B,C) and squared distance on a closed triangle.
+
+    Use oriented areas, avoiding the cancellation in the Gram determinant
+    for thin triangles. If the computed normal vanishes or the projection
+    lies outside, minimize over AB, BC, CA in that order (first wins ties).
+    """
+    ab, ac, ap = b - a, c - a, p - a
+    normal = ab.cross(ac)
+    area2 = normal.dot(normal)
+    weights = _ti.Vector([0.0, 0.0, 0.0])
+    inside = False
+    if area2 > 0.0:
+        v = ap.cross(ac).dot(normal) / area2
+        w = ab.cross(ap).dot(normal) / area2
+        u = 1.0 - v - w
+        if u >= 0.0 and v >= 0.0 and w >= 0.0:
+            weights = _ti.Vector([u, v, w])
+            inside = True
+    if not inside:
+        t = _segment_parameter(p, a, b)
+        weights = _ti.Vector([1.0 - t, t, 0.0])
+        best = (ap - t * ab).norm_sqr()
+        t = _segment_parameter(p, b, c)
+        d2 = ((p - b) - t * (c - b)).norm_sqr()
+        if d2 < best:
+            best = d2
+            weights = _ti.Vector([0.0, 1.0 - t, t])
+        t = _segment_parameter(p, c, a)
+        if ((p - c) - t * (a - c)).norm_sqr() < best:
+            weights = _ti.Vector([t, 0.0, 1.0 - t])
+    point = a + weights[1] * ab + weights[2] * ac
+    return _ti.Struct(point=point, weights=weights, distance_squared=(p - point).norm_sqr())
+
+
+@_ti.data_oriented
+class _Surface:
+    """Compact face table. Query indices are local, face IDs refer to all faces."""
+
+    def __init__(self, topology, vertices, source_face, source_cell):
+        self.count = len(vertices)
+        self.vertices = _field(vertices)
+        self.source_face = _field(source_face)
+        self.source_cell = _field(source_cell)
+        self._mapped = topology.mapping is not None
+        self._map = topology.vertex_map if self._mapped else None
+
+    @_ti.func
+    def indices(self, i):
+        """Return the three physical storage rows in winding order."""
+        ids = self.vertices[i]
+        if _ti.static(self._mapped):
+            for k in _ti.static(range(3)):
+                ids[k] = self._map[ids[k]]
+        return ids
+
+    @_ti.func
+    def closest_point(self, p, positions: _ti.template()):
+        """Sequential scan per query. Parallelize over points in the caller."""
+        index, face = -1, -1
+        point = _ti.Vector([0.0, 0.0, 0.0])
+        weights = _ti.Vector([0.0, 0.0, 0.0])
+        best = 0.0
+        i = 0
+        while i < self.count:
+            ids = self.indices(i)
+            q = closest_point_triangle(p, positions[ids[0]], positions[ids[1]], positions[ids[2]])
+            d2 = q.distance_squared
+            source = self.source_face[i]
+            if index < 0 or d2 < best or (d2 == best and source < face):
+                best, index, face = d2, i, source
+                point, weights = q.point, q.weights
+            i += 1
+        return _ti.Struct(index=index, face=face, point=point, weights=weights, distance_squared=best)
+
+    @_ti.func
+    def interpolate(self, hit, values: _ti.template()):
+        """Gather a scalar or vector vertex attribute using the hit's weights."""
+        ids = self.indices(hit.index)
+        w = hit.weights
+        return w[0] * values[ids[0]] + w[1] * values[ids[1]] + w[2] * values[ids[2]]
+
+    @_ti.func
+    def scatter_add(self, hit, value, output: _ti.template()):
+        """Accumulate the transpose of interpolation into caller-owned storage."""
+        ids = self.indices(hit.index)
+        for k in _ti.static(range(3)):
+            output[ids[k]] += hit.weights[k] * value

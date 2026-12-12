@@ -532,6 +532,16 @@ class Mesh:
         """CSR (offsets, incident element IDs) in logical vertex order."""
         return self._topology.vertex_cells
 
+    @property
+    def faces(self):
+        """All unique tetrahedral faces, or the input triangles."""
+        return self._topology.faces
+
+    @property
+    def boundary(self):
+        """Oriented triangles incident to a single tetrahedron."""
+        return self._topology.boundary
+
     def with_positions(self, vertices):
         """Bind another configuration without changing a captured kernel."""
         from taichi_forge import geometry

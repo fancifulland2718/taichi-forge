@@ -281,9 +281,11 @@ user_api[ti] = [
     "x86_64",
     "zero",
 ]
-user_api[ti.geometry] = ["Mesh"]
+user_api[ti.geometry] = ["Mesh", "closest_point_triangle"]
 user_api[ti.Mesh] = [
+    "boundary",
     "cells",
+    "faces",
     "generate_meta",
     "load_meta",
     "positions",
