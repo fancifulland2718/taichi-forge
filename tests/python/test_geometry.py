@@ -311,3 +311,61 @@ def test_replay_and_live_ndarrays():
     a.from_numpy(moved)
     graph.run(dict(args, pos=a, slot=0))
     assert result.to_numpy()[0, 0] == pytest.approx(11 / 3, abs=2e-6)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], require=ti.extension.mesh)
+def test_meshtaichi_reordered_bridge():
+    data = json.loads(ELL.read_text())
+    x, cells, faces = _ell()
+    perm = np.arange(len(x))
+    perm[[4, 16]] = [16, 4]
+    vertex = next(e for e in data["elements"] if e["order"] == 0)
+    # A one-patch MeshTaichi layout stores owned vertices in local order.
+    # Relabel the local rows and both incoming relations, preserving global IDs.
+    vertex["g2r_mapping"] = perm.tolist()
+    vertex["l2g_mapping"] = np.argsort(perm).tolist()
+    data["relations"] = [r for r in data["relations"] if r["from_order"] in (2, 3) and r["to_order"] == 0]
+    for relation in data["relations"]:
+        relation["value"] = perm[relation["value"]].tolist()
+    model = ti.Mesh._create_instance(ti.geometry.Mesh.generate_meta(data))
+    assert isinstance(model, ti.MeshInstance)
+    model.verts.place({"position": ti.math.vec3, "value": ti.f32}, reorder=True)
+    raw = model.verts.get_member_field("position")
+    raw.from_numpy(x[perm])
+    model.verts.get_member_field("value").from_numpy((perm**2).astype(np.float32))
+    m = ti.geometry.Mesh.from_mesh_instance(model, model.verts.position)
+    assert m.positions is model.verts.position
+    np.testing.assert_array_equal(m.cells.to_numpy(), cells)
+    surface = m.boundary
+    centers = ti.Vector.field(3, ti.f32, shape=len(model.faces))
+    values = ti.field(ti.f32, shape=len(model.faces))
+
+    @ti.kernel
+    def legacy():
+        ti.mesh_local(model.verts.value)
+        for f in model.faces:
+            for j in range(f.verts.size):
+                centers[f.id] += f.verts[j].position / 3.0
+                values[f.id] += f.verts[j].value
+
+    @ti.kernel
+    def distance() -> ti.f32:
+        q = surface.closest_point(ti.math.vec3(1, 2, 1) / 3.0, m.positions)
+        return ti.sqrt(q.distance_squared)
+
+    legacy()
+    np.testing.assert_allclose(centers.to_numpy(), x[faces].mean(axis=1), atol=1e-6)
+    np.testing.assert_array_equal(values.to_numpy(), (faces**2).sum(axis=1))
+    assert distance() == pytest.approx(1 / 3, abs=1e-6)
+    raw.from_numpy(x[perm] + np.array([0, 0, 4], np.float32))
+    assert distance() == pytest.approx(11 / 3, abs=1e-6)
+
+    # Triangle-only metadata with no cell table uses FV in input face order.
+    data["elements"] = [e for e in data["elements"] if e["order"] != 3]
+    data["relations"] = [r for r in data["relations"] if r["from_order"] == 2]
+    triangle_model = ti.Mesh._create_instance(ti.Mesh.generate_meta(data))
+    triangle_mesh = ti.Mesh.from_mesh_instance(triangle_model)
+    np.testing.assert_array_equal(triangle_mesh.faces.vertices.to_numpy(), faces)
+    np.testing.assert_array_equal(triangle_mesh.positions.to_numpy(), x)
+    with pytest.raises(ValueError, match="tetrahedra"):
+        _ = triangle_mesh.boundary

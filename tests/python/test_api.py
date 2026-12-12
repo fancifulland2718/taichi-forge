@@ -286,6 +286,7 @@ user_api[ti.Mesh] = [
     "boundary",
     "cells",
     "faces",
+    "from_mesh_instance",
     "generate_meta",
     "load_meta",
     "positions",

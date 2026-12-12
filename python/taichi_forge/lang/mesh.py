@@ -561,6 +561,29 @@ class Mesh:
             return dtype.field(shape=self._topology.count)
         return impl.field(dtype, shape=self._topology.count)
 
+    @classmethod
+    def from_mesh_instance(cls, instance, positions=None):
+        """Snapshot global CV or FV indices once, optionally borrowing live positions.
+
+        A MeshTaichi attribute proxy already maps global vertex IDs. Do not
+        apply its g2r map again. Without an attribute, use the file positions.
+        """
+        from taichi_forge import geometry
+
+        if not isinstance(instance, MeshInstance):
+            raise TypeError("expected a MeshInstance")
+        if not lang.misc.is_extension_supported(impl.current_cfg().arch, lang.extension.mesh):
+            raise RuntimeError("reading a MeshInstance requires ti.extension.mesh")
+        order = 3 if MeshElementType.Cell in instance.fields else 2
+        if MeshRelationType(relation_by_orders(order, 0)) not in instance.relation_set:
+            raise ValueError("MeshInstance requires a cell or face to vertex relation")
+        count = len(instance.cells if order == 3 else instance.faces)
+        indices = np.empty((count, order + 1), dtype=np.int32)
+        geometry._copy_connectivity(instance, order, indices)
+        if positions is None:
+            positions = instance.get_position_as_numpy()
+        return cls(geometry._positions(positions, len(instance.verts)), indices)
+
     @staticmethod
     def _create_instance(metadata: MeshMetadata) -> MeshInstance:
         instance = MeshInstance()

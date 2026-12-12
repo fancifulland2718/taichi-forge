@@ -7,6 +7,8 @@ import numpy as _np
 import taichi_forge as _ti
 from taichi_forge.lang.mesh import Mesh
 
+__all__ = ["Mesh", "closest_point_triangle"]
+
 
 def _field(values):
     """Upload one dense scalar/vector table. Connectivity is always i32."""
@@ -203,3 +205,17 @@ class _Surface:
         ids = self.indices(hit.index)
         for k in _ti.static(range(3)):
             output[ids[k]] += hit.weights[k] * value
+
+
+@_ti.kernel
+def _copy_connectivity(model: _ti.template(), order: _ti.template(), out: _ti.types.ndarray(_ti.i32, 2)):
+    # MeshTaichi owns patch offsets, ghosts and l2g. Never reshape patch-local
+    # relation buffers as a global table, even for fixed-arity relations.
+    if _ti.static(order == 3):
+        for cell in model.cells:
+            for j in _ti.static(range(4)):
+                out[cell.id, j] = cell.verts[j].id
+    else:
+        for face in model.faces:
+            for j in _ti.static(range(3)):
+                out[face.id, j] = face.verts[j].id
