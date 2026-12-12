@@ -74,9 +74,41 @@ def run(arch, nx, old, options, info, save):
         variants = (("default", old), ("mixed", old), ("candidate", ti.geometry))
     elif options.precision:
         variants = (("r4", old), ("mixed", ti.geometry), ("full", ti.geometry))
+    payload = None
+    if options.corners:
+        # One cut through the grid. UV splits vertically, normals horizontally.
+        variants = (("plain", ti.geometry), ("shared", ti.geometry), ("expanded", ti.geometry))
+        if options.package_first:
+            variants = variants[::-1]
+        start = time.perf_counter()
+
+        def cut(axis, threshold):
+            side = (x[faces, axis].mean(1) > threshold).repeat(3)
+            slots, inverse = np.unique(np.column_stack((faces.ravel(), side)), axis=0, return_inverse=True)
+            return slots, inverse.reshape(faces.shape)
+
+        keys, uv_ids = cut(0, 0.5)
+        _, normal_ids = cut(1, 0.25)
+        uv = x[keys[:, 0], :2].copy()
+        uv[:, 0] -= keys[:, 1]
+        data = ti.geometry.SurfaceData(x, faces, uv, uv_ids, normal_ids)
+        info["generate_ms"] = (time.perf_counter() - start) * 1000
+        start = time.perf_counter()
+        info["render_rows"] = len(data.render.rows)
+        info["expand_ms"] = (time.perf_counter() - start) * 1000
+        payload = ti.Vector.field(8, ti.f32, shape=4096)
     for name, mod in variants:
         memory_before = asdict(ti.runtime.stats().memory)
-        s = mod._Topology(n, faces, None).faces
+        attrs = None
+        first = time.perf_counter()
+        if name in ("shared", "expanded"):
+            mesh = data.mesh(pos)
+            s = mesh.faces
+            attrs = data.corners(mesh, expanded=name == "expanded")
+        else:
+            s = mod._Topology(n, faces, None).faces
+        ti.sync()
+        upload_ms = (time.perf_counter() - first) * 1000
         if options.candidate and name != "default":
             s = s._with_ray_precision("mixed")
             if name == "candidate":
@@ -89,7 +121,8 @@ def run(arch, nx, old, options, info, save):
         tree = s.build_bvh(pos)
         ti.sync()
         info[name] = dict(build_ms=(time.perf_counter_ns() - start) * 1e-6)
-        scenes[name] = (s, tree)
+        info[name]["upload_ms"] = upload_ms
+        scenes[name] = (s, tree, attrs)
         info[name].update(memory_before=memory_before, memory_after=asdict(ti.runtime.stats().memory))
     rest = ti.Vector.field(3, ti.f32, shape=n)
     force = ti.Vector.field(3, ti.f32, shape=n)
@@ -108,7 +141,9 @@ def run(arch, nx, old, options, info, save):
             x[i] = v
             force[i] = ti.math.vec3(0)
 
-    def kernels(s, tree, current):
+    def kernels(s, tree, attrs, current):
+        render = attrs is not None
+
         @ti.kernel
         def contact(x: vec, p: vec, out: dst):
             for i in range(p.shape[0]):
@@ -123,6 +158,20 @@ def run(arch, nx, old, options, info, save):
                 h = tree.ray_cast(ray, ti.math.vec3(0.0, 0.0, -2.0), x, 0.0, 1.0)
                 if h.index >= 0:
                     out[i][2] = s.interpolate(h, color)
+                    if ti.static(render):
+                        z = ti.math.vec3(0)
+                        uv = ti.math.vec2(0)
+                        normal = ti.math.vec3(0)
+                        if ti.static(attrs.expanded):
+                            ids = attrs.indices[h.face]
+                            z = ti.geometry.interpolate_corners(ids, h.weights, attrs.positions)
+                            uv = ti.geometry.interpolate_corners(ids, h.weights, attrs.texcoords)
+                            normal = ti.geometry.interpolate_corners(ids, h.weights, attrs.normals).normalized()
+                        else:
+                            z = s.interpolate(h, x)
+                            uv = attrs.texcoord(h)
+                            normal = attrs.normal(h)
+                        payload[i] = ti.Vector([z.x, z.y, z.z, uv.x, uv.y, normal.x, normal.y, normal.z])
 
         @ti.kernel
         def shadow(x: vec, p: vec, out: dst):
@@ -135,6 +184,8 @@ def run(arch, nx, old, options, info, save):
 
         def jit(args):
             deform(args["pos"])
+            if render:
+                attrs.refresh(args["pos"])
             tree.refit(args["pos"])
             for fn in (contact, primary, shadow):
                 fn(args["pos"], args["pts"], args["out"])
@@ -146,6 +197,8 @@ def run(arch, nx, old, options, info, save):
                 for k, dtype in zip(("pos", "pts", "out"), (ti.math.vec3, ti.math.vec3, ti.math.vec4))
             ]
             graph.dispatch(deform, xa)
+            if render:
+                attrs.append_refresh(graph, xa)
             tree.append_refit(graph, xa)
             for fn in (contact, primary, shadow):
                 graph.dispatch(fn, xa, pa, oa)
@@ -167,6 +220,7 @@ def run(arch, nx, old, options, info, save):
             calls = {}
             key = f"{int(fold)}-{count}"
             routes = info.setdefault("routes", {}).setdefault(key, {})
+            reference_payload = None
             expected = None
             for name, (jit, build, primary, shadow) in functions.items():
                 if options.compare_order and name == "reordered":
@@ -202,6 +256,13 @@ def run(arch, nx, old, options, info, save):
                         trace = graphs[name].execution_stats()
                         route.update(path=trace.execution_path, reason=trace.fallback_reason)
                     actual = out.to_numpy()
+                    if name in ("shared", "expanded"):
+                        corners = payload.to_numpy()[:count]
+                        if reference_payload is None:
+                            reference_payload = corners.copy()
+                        np.testing.assert_allclose(corners, reference_payload, atol=2e-6)
+                        np.testing.assert_allclose(corners[:, :2], pts[:, :2], atol=2e-6)
+                        np.testing.assert_allclose(np.linalg.norm(corners[:, 5:], axis=1), 1.0, atol=2e-6)
                     if expected is None:
                         expected = actual
                     np.testing.assert_array_equal(actual[:, 3], expected[:, 3])
@@ -276,12 +337,13 @@ if __name__ == "__main__":
     group.add_argument(
         "--same-api", action="store_true", help="Use occluded on both sides of a module/package comparison"
     )
+    group.add_argument("--corners", action="store_true", help="Compare plain and indexed or expanded rendering")
     group.add_argument("--candidate", action="store_true")
     group.add_argument("--precision", action="store_true")
     group.add_argument("--compare-order", action="store_true")
     args = parser.parse_args()
-    if args.package_first and not args.same_api:
-        parser.error("--package-first needs --same-api")
+    if args.package_first and not (args.same_api or args.corners):
+        parser.error("--package-first needs --same-api or --corners")
     spec = importlib.util.spec_from_file_location("geometry_round3", args.baseline)
     old = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = old
@@ -296,8 +358,8 @@ if __name__ == "__main__":
     for width in args.sizes:
         info = data.setdefault(str(width), {})
         config = dict(arch=args.arch, precision=args.precision, frames=args.frames, rounds=args.rounds)
-        if args.same_api:
-            config["same_api"] = True
+        if args.same_api or args.corners:
+            config["same_api" if args.same_api else "corners"] = True
             if args.package_first:
                 config["package_first"] = True
         if args.candidate or args.strict:
