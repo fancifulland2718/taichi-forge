@@ -34,7 +34,20 @@ class MeshAttrType:
         self.needs_grad = needs_grad
 
 
-class MeshReorderedScalarFieldProxy(ScalarField):
+class _MeshReorderedTransfers:
+    # Dense bulk copies use the backing SNode's physical order. Leave these
+    # transfers to the existing kernels, whose subscripts apply g2r.
+    def _try_native_dense_to_numpy(self, *args, **kwargs):
+        return False
+
+    def _try_native_dense_from_numpy(self, *args, **kwargs):
+        return False
+
+    def _try_native_dense_copy_from(self, *args, **kwargs):
+        return False
+
+
+class MeshReorderedScalarFieldProxy(_MeshReorderedTransfers, ScalarField):
     def __init__(
         self,
         field: ScalarField,
@@ -65,7 +78,7 @@ class MeshReorderedScalarFieldProxy(ScalarField):
         return self.host_accessors[0].getter(*self._pad_key(key))
 
 
-class MeshReorderedMatrixFieldProxy(MatrixField):
+class MeshReorderedMatrixFieldProxy(_MeshReorderedTransfers, MatrixField):
     def __init__(
         self,
         field: MatrixField,

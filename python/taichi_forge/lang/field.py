@@ -777,7 +777,8 @@ class ScalarField(Field):
         return True
 
     def _native_dense_copy_plan_from(self, other):
-        if not isinstance(other, ScalarField):
+        # As for MatrixField, a subclass may remap indices (MeshTaichi g2r).
+        if type(self) is not type(other):
             return None
         if self.dtype != other.dtype:
             return None
