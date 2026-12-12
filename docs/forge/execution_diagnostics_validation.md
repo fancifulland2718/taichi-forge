@@ -65,3 +65,17 @@ The ± values describe variability, not confidence intervals. Candidate median c
 - GeoPhys at local revision `0dd8f7243` with existing working changes ran `test/verification/mpm/mpm_graph_smoke.py` through its test runner on CUDA and AMD Vulkan. The 64-particle dense MPM case checked Graph equivalence, reuse and hook fallback. It provides application correctness evidence only.
 
 No other GPU models, operating systems, hardware counters or external profiler comparisons were qualified. Provider internals and GPU instruction-level fault locations remain outside the measured scope.
+
+## Four-dispatch windows
+
+Use a fresh process for each mode. Repeat in reverse order and compare two identical runs first.
+
+```text
+python benchmarks/execution_diagnostics_bench.py cpu sample --workload periodic --calls 128 --rounds 7
+python benchmarks/execution_diagnostics_bench.py cuda full --workload graph --calls 128 --rounds 7 --inspect
+python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --calls 128 --rounds 7
+```
+
+Run `off`, `trace`, `sample` and `full` separately. Each call performs three increments and one double increment over 4096 i32 elements. The driver verifies every element after 64 warmup calls and all measured calls. A block ends in one explicit sync. `run_us`, `clear_us` and `collect_us` are amortized per call. `median_with_clear_us` includes all three. `mean_with_trace_export_us` also amortizes activation and stop/export over all calls. Use `--inspect` separately to examine grouped samples outside the timed window. `first_ready_ms` starts after init and includes allocation, input preparation, any Graph construction, the first invocation and its wait.
+
+In a local 128-call window the x64 periodic sequence produced 64 samples from 1024 task opportunities at stride 16, including both functions. RTX 5090 CUDA preserved 896 replays in seven blocks in all four modes. Full timing measured 128 replay intervals per block with no node breakdown. On Radeon Vulkan the two uninstrumented candidate processes each recorded 893 replays and three captures. Task profiling yielded 896 ordinary fallbacks, 512 task opportunities per block and 32 samples per block at stride 16. This changes the execution route. Compare these counts before interpreting timing ratios. CUDA processes shared the device with other workloads, so these runs do not establish an isolated CUDA cost.
