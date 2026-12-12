@@ -1,0 +1,51 @@
+import numpy as np
+import taichi_forge as ti
+from tests import test_utils
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_analytic_roots():
+    v = ti.math.vec3
+
+    @ti.kernel
+    def ray(o: v, d: v, lo: ti.f32, hi: ti.f32, out: ti.types.ndarray(ti.f32, 2)):
+        a = ti.geometry.ray_box(o, d, v(1.0), lo, hi)
+        b = ti.geometry.ray_sphere(o, d, 1.0, lo, hi)
+        c = ti.geometry.ray_capsule(o, d, 1.0, 1.0, lo, hi)
+        f = ti.geometry.ray_cylinder(o, d, 1.0, 1.0, lo, hi)
+        g = ti.geometry.ray_ellipsoid(o, d, v(1.0, 2.0, 3.0), lo, hi)
+        h = ti.geometry.ray_capsule(o, d, 1.0, 0.0, lo, hi)
+        box = ti.geometry.ray_aabb_interval(o, d, v(-1.0), v(1.0), lo, hi)
+        for j in ti.static(range(6)):
+            hit = [a, b, c, f, g, h][j]
+            out[j, 0], out[j, 1] = ti.cast(hit.valid, ti.f32), hit.t
+            for k in ti.static(range(3)):
+                out[j, 2 + k] = hit.normal[k]
+        out[6, 0] = ti.cast(box.valid, ti.f32)
+        out[6, 1], out[6, 2] = box.t_min, box.t_max
+
+    y = np.empty((7, 5), np.float32)
+    for x, dx, lo, hi, t, n in [
+        (0, 4, 0.25, 0.25, 0.25, 1),
+        (-3, 2, 0, 1, 1, -1),
+        (-3, 2, 1.5, 2, 2, 1),
+        (3, 2, -2, -1, -2, -1),
+        (-3, -2, -1, -1, -1, -1),
+    ]:
+        ray(v(x, 0, 0), v(dx, 0, 0), lo, hi, y)
+        np.testing.assert_allclose(y[:6], np.tile([1, t, n, 0, 0], (6, 1)), atol=1e-6)
+        assert y[6, 0] == 1 and y[6, 1] <= t <= y[6, 2]
+    for x, dx, lo, hi, solid in [(0, 1, 0, 0.5, 1), (0, 0, 0, 5, 0), (-3, 1, 0, 1, 0), (-3, 1, 4, 2, 0)]:
+        ray(v(x, 0, 0), v(dx, 0, 0), lo, hi, y)
+        assert y[6, 0] == solid and not y[:6, 0].any() and np.isposinf(y[:6, 1]).all()
+    ray(v(0), v(0, 0, -2), 0, 2, y)
+    np.testing.assert_allclose(y[:6, 1], [0.5, 0.5, 1, 0.5, 1.5, 0.5])
+    np.testing.assert_allclose(y[:6, 4], -1.0)
+    ray(v(-2, 1, 0), v(2, 0, 0), 0, 2, y)
+    np.testing.assert_allclose(y[[1, 2, 3, 5], 1:], np.tile([1, 0, 1, 0], (4, 1)))
+    ray(v(1, 0, 0), v(0, 0, 2), 0.25, 0.25, y)
+    np.testing.assert_allclose(y[[0, 2, 3], 1:], np.tile([0.25, 1, 0, 0], (3, 1)))
+    ray(v(-2, 0, 1), v(1, 0, 0), 0, 3, y)
+    np.testing.assert_allclose(y[[2, 3], 1], 1.0)
+    ray(v(0), v(1, 2, 0), 0, 1, y)
+    np.testing.assert_allclose(y[4, 2:], [2 / np.sqrt(5), 1 / np.sqrt(5), 0], atol=1e-6)

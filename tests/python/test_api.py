@@ -297,6 +297,12 @@ user_api[ti.geometry] = [
     "surface_box",
     "sdf_cylinder",
     "surface_cylinder",
+    "ray_aabb_interval",
+    "ray_box",
+    "ray_sphere",
+    "ray_ellipsoid",
+    "ray_cylinder",
+    "ray_capsule",
 ]
 user_api[ti.Mesh] = [
     "boundary",

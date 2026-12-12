@@ -44,6 +44,12 @@ from ._shapes import sdf_box as sdf_box
 from ._shapes import surface_box as surface_box
 from ._shapes import sdf_cylinder as sdf_cylinder
 from ._shapes import surface_cylinder as surface_cylinder
+from ._analytic_rays import ray_aabb_interval as ray_aabb_interval
+from ._analytic_rays import ray_box as ray_box
+from ._analytic_rays import ray_sphere as ray_sphere
+from ._analytic_rays import ray_ellipsoid as ray_ellipsoid
+from ._analytic_rays import ray_cylinder as ray_cylinder
+from ._analytic_rays import ray_capsule as ray_capsule
 
 __all__ = [
     "Mesh",
@@ -61,4 +67,10 @@ __all__ = [
     "surface_box",
     "sdf_cylinder",
     "surface_cylinder",
+    "ray_aabb_interval",
+    "ray_box",
+    "ray_sphere",
+    "ray_ellipsoid",
+    "ray_cylinder",
+    "ray_capsule",
 ]
