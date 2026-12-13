@@ -1,0 +1,105 @@
+import numpy as np
+import pytest
+import taichi_forge as ti
+
+pytest.importorskip("scipy")
+from scipy.spatial import ConvexHull
+
+from benchmarks.geometry_convex_partition import fixture, host_distance, sweep, windows
+from taichi_forge.geometry._acd import partition
+from taichi_forge.examples.features.surface_moments import integrate
+
+
+def cook(v, t, limit=8, **kw):
+    return partition(ti.geometry.SurfaceTopology(len(v), t), v, max_pieces=limit, **kw)
+
+
+def check(v, t, result, n):
+    assert result.status == "accepted", result.reason
+    assert len(result.pieces) == n
+    assert {i for piece in result.pieces for i in piece.source_faces} == set(range(len(t)))
+    volume = 0.0
+    for piece in result.pieces:
+        x = piece.vertices
+        topo = ti.geometry.SurfaceTopology(len(x), piece.triangles)
+        assert topo.diagnostics.components[0].volume_applicable
+        hull = ConvexHull(x)
+        assert hull.volume > 0 and not x.flags.writeable
+        assert integrate(topo, x).volume == pytest.approx(hull.volume, rel=1e-12, abs=1e-19)
+        for i, sign in piece.cuts:
+            a, b, c = v[t[i]]
+            assert np.min(sign * ((x - a) @ np.cross(b - a, c - a))) >= -1.0e-17
+        volume += hull.volume
+    assert volume == pytest.approx(
+        integrate(ti.geometry.SurfaceTopology(len(v), t), v).volume, rel=1.0e-12, abs=1.0e-19
+    )
+
+
+@pytest.mark.parametrize("kind,n", [("hole", 4), ("skew", 4), ("slot", 3)])
+def test_closed_channels(kind, n):
+    v, t = fixture(kind)
+    source = v.copy()
+    for strategy in ["first", "cost"]:
+        result = cook(v, t, n, strategy=strategy, max_error=1e-10)
+        check(v, t, result, n)
+        assert not result.merged
+        for positions, expected in sweep(kind):
+            distances = host_distance(result.pieces, positions)
+            np.testing.assert_allclose(distances, expected, rtol=0, atol=2e-16)
+            for radius in [0.00075, 0.0011]:
+                np.testing.assert_array_equal(distances <= radius, expected <= radius)
+    np.testing.assert_array_equal(v, source)
+    rng = np.random.default_rng(15)
+    order = rng.permutation(len(v))
+    x, u = v[order], np.argsort(order)[np.roll(rng.permutation(t), 1, axis=1)]
+    check(x, u, cook(x, u, n, max_error=1e-10), n)
+
+
+def test_three_pieces_and_optimistic_global_budget():
+    v, t = fixture()
+    a = cook(v, t, 3)
+    assert a.status == "inconclusive" and not a.pieces
+    b = cook(v, t, 4)
+    # Four material witnesses. Any one hull covering a pair would cover
+    # a midpoint strictly inside the required clearance cylinder.
+    pts = 0.00102 * np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]])
+    a1, a2 = np.triu_indices(4, 1)
+    assert np.max(np.linalg.norm(0.5 * (pts[a1] + pts[a2]), axis=1)) < 0.00075
+    inside = np.stack([host_distance([p], pts) == 0 for p in b.pieces])
+    assert np.all(inside.sum(axis=1) == 1) and np.all(inside.sum(axis=0) == 1)
+    assert host_distance(b.pieces, np.zeros((1, 3)))[0] == pytest.approx(0.001)
+    c = cook(v, t, 1, max_error=0.01)
+    assert c.merged and len(c.pieces) == 1
+    assert host_distance(c.pieces, np.zeros((1, 3)))[0] == 0
+    assert cook(v, t, max_nodes=1).status == "inconclusive"
+
+
+def test_many_loops_taper_and_convex():
+    v, t = windows(4)
+    check(v, t, cook(v, t, 7), 7)
+    v, t = fixture()
+    v[8:, :2] *= 0.5
+    check(v, t, cook(v, t, 4, max_error=1e-10), 4)
+    d = ti.geometry.SurfaceData.box([1, 2, 3])
+    result = cook(d.positions, d.triangles, 1, max_nodes=1)
+    assert result.nodes == 1
+    check(d.positions, d.triangles, result, 1)
+
+
+def test_bad_input_and_ambiguous_support():
+    v, t = fixture()
+    for bad in [t[::-1, ::-1], t[:-1], np.vstack((t, t[0])), np.vstack((t[0, ::-1], t[1:]))]:
+        assert cook(v, bad).status == "rejected"
+    x = v.copy()
+    x[1] = x[0]
+    assert cook(x, t).status == "rejected"
+    x = v.copy()
+    x[4] = (x[0] + x[1]) / 2
+    assert "self-intersection" in cook(x, t).reason
+    x = v.copy()
+    x[8, 2] = np.nextafter(x[8, 2], np.inf)
+    ans = cook(x, t)
+    if ans.status == "accepted":
+        check(x, t, ans, len(ans.pieces))
+    else:
+        assert ans.status == "inconclusive" and not ans.pieces
