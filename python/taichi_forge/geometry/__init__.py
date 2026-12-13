@@ -54,6 +54,9 @@ from ._topology import SurfaceTopology as SurfaceTopology
 from ._parametric import SurfaceData as SurfaceData
 from ._corners import interpolate_corners as interpolate_corners
 
+from ._grid import grid_stencil as grid_stencil
+from ._grid import sample_grid as sample_grid
+
 __all__ = [
     "Mesh",
     "SurfaceData",
@@ -62,6 +65,7 @@ __all__ = [
     "closest_point_triangle",
     "closest_segment_box",
     "closest_segments",
+    "grid_stencil",
     "interpolate_corners",
     "ray_aabb_interval",
     "ray_box",
@@ -69,6 +73,7 @@ __all__ = [
     "ray_cylinder",
     "ray_ellipsoid",
     "ray_sphere",
+    "sample_grid",
     "sdf_box",
     "sdf_capsule",
     "sdf_cylinder",

@@ -1,0 +1,130 @@
+"""Optional trilinear queries over caller-owned, zero-based scalar f32 grids."""
+
+import taichi_forge as ti
+
+
+@ti.func
+def _finite(x):
+    return (ti.bit_cast(x, ti.i32) & 0x7F800000) != 0x7F800000
+
+
+@ti.func
+def grid_stencil(p, first, spacing, shape):
+    """Locate a clamped XYZ stencil. first is the position of sample [0,0,0].
+
+    Pass vec3f positions and positive steps and an ivec3 shape. Each axis
+    needs at least two distinct, representable samples. covered refers to
+    the closed sample hull. valid also permits finite points outside it.
+    """
+    base = ti.math.ivec3(0)
+    fraction = ti.math.vec3(0)
+    outside = ti.math.ivec3(0)
+    valid = True
+    for a in ti.static(range(3)):
+        n, h, x, lo = shape[a], spacing[a], p[a], first[a]
+        # Nonnegative node offsets round to f32 before adding the origin.
+        # Contraction can otherwise move the last stored sample by one ULP.
+        hi = lo + ti.max(0.0, ti.cast(n - 1, ti.f32) * h)
+        ok = (
+            2 <= n <= 16777216
+            and h > 0.0
+            and lo + h > lo
+            and hi - h < hi
+            and hi > lo
+            and _finite(x)
+            and _finite(lo)
+            and _finite(hi)
+            and _finite(h)
+            and _finite(hi - lo)
+        )
+        if ok:
+            outside[a] = ti.cast(x < lo or x > hi, ti.i32)
+            if x >= hi:
+                base[a], fraction[a] = n - 2, 1.0
+            elif x > lo:
+                u = (x - lo) / h
+                if _finite(u):
+                    # Recover exact samples before choosing the right-hand cell.
+                    j = ti.round(u)
+                    knot = lo + ti.max(0.0, j * h)
+                    cell = ti.cast(j, ti.i32) - ti.cast(x < knot, ti.i32)
+                    base[a] = ti.math.clamp(cell, 0, n - 2)
+                    if x == knot:
+                        u = j
+                    fraction[a] = ti.math.clamp(u - ti.cast(base[a], ti.f32), 0.0, 1.0)
+                else:
+                    ok = False
+        valid = valid and ok
+    return ti.Struct(
+        base=base,
+        fraction=fraction,
+        spacing=spacing,
+        shape=shape,
+        outside=outside,
+        valid=valid,
+        covered=valid and outside.max() == 0,
+    )
+
+
+@ti.func
+def sample_grid(
+    values: ti.template(),
+    stencil,
+    mask: ti.template() = None,
+    extend: ti.template() = False,
+    fill=0.0,
+    gradient: ti.template() = False,
+):
+    """Sample an f32 Field or Ndarray. A nonzero integer mask marks usable nodes.
+
+    Rejected samples return fill and valid=False. extend=True uses a constant
+    continuation per axis. Request gradient=True for physical derivatives
+    and per-component gradient_valid. Interior knots use the positive side,
+    the last knot the negative side. Invalid derivative payloads are zero.
+    """
+    good = stencil.covered
+    if ti.static(extend):
+        good = stencil.valid
+    for a in ti.static(range(3)):
+        good = good and stencil.shape[a] == values.shape[a]
+        if ti.static(mask is not None):
+            good = good and stencil.shape[a] == mask.shape[a]
+    value = 0.0
+    grad = ti.math.vec3(0)
+    usable = ti.math.ivec3(ti.cast(good, ti.i32))
+    if good:
+        for i, j, k in ti.static(ti.ndrange(2, 2, 2)):
+            offset = ti.math.ivec3(i, j, k)
+            idx = stencil.base + offset
+            factors = ti.select(offset == 0, 1.0 - stencil.fraction, stencil.fraction)
+            v = values[idx]
+            known = _finite(v)
+            if ti.static(mask is not None):
+                known = known and mask[idx] != 0
+            # Never multiply a missing value by zero. A derivative can
+            # depend on a different set of corners than the value.
+            if not known:
+                v = 0.0
+                if factors.min() > 0.0:
+                    good = False
+            value += factors[0] * factors[1] * factors[2] * v
+            if ti.static(gradient):
+                for a in ti.static(range(3)):
+                    b, c = factors[(a + 1) % 3], factors[(a + 2) % 3]
+                    if stencil.outside[a] == 0:
+                        if not known and b > 0.0 and c > 0.0:
+                            usable[a] = 0
+                        grad[a] += (2 * offset[a] - 1) * b * c * v
+    good = good and _finite(value)
+    value = ti.select(good, value, fill)
+    if ti.static(gradient):
+        for a in ti.static(range(3)):
+            if usable[a] != 0:
+                grad[a] /= stencil.spacing[a]
+                if not _finite(grad[a]):
+                    usable[a] = 0
+            if usable[a] == 0:
+                grad[a] = 0.0
+        return ti.Struct(value=value, valid=good, gradient=grad, gradient_valid=usable)
+    else:
+        return ti.Struct(value=value, valid=good)
