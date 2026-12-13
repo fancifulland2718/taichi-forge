@@ -9,9 +9,38 @@ import taichi_forge as ti
 from ._features import closest_point_segment, closest_segments
 from ._material_rows import gather, transpose_add
 from ._overlap_pairs import BoxRows, OverlapPairs
+from ._queries import _double_rays, _segment
 from ._storage import _vector_table
 
-KEEP, SHARED, ONE_RING, TOO_FAR = 0, 1, 2, 3
+KEEP, SHARED, ONE_RING, TOO_FAR, UNRESOLVED = 0, 1, 2, 3, 4
+
+
+@ti.func
+def _recheck(a, b, c, d):
+    # An overlap midpoint is not a separation certificate for skew lines.
+    a, b, c, d = ti.cast(a, ti.f64), ti.cast(b, ti.f64), ti.cast(c, ti.f64), ti.cast(d, ti.f64)
+    u, v, r = b - a, d - c, c - a
+    best = ti.cast(ti.math.inf, ti.f64)
+    st = ti.Vector.zero(ti.f64, 2)
+    for j in ti.static(range(4)):
+        x = [a, b, c, d][j]
+        y, _, t = _segment(x, [c, c, a, a][j], [d, d, b, b][j], ti.f64)
+        dist = (x - y).norm_sqr()
+        if dist < best:
+            best = dist
+            if ti.static(j < 2):
+                st = ti.Vector([ti.cast(j, ti.f64), t])
+            else:
+                st = ti.Vector([t, ti.cast(j - 2, ti.f64)])
+    n = u.cross(v)
+    det = n.norm_sqr()
+    if det > 0:
+        s, t = r.cross(v).dot(n) / det, r.cross(u).dot(n) / det
+        if 0 <= s <= 1 and 0 <= t <= 1:
+            dist = (s * u - r - t * v).norm_sqr()
+            if dist < best:
+                best, st = dist, ti.Vector([s, t])
+    return st, ti.sqrt(best)
 
 
 @ti.data_oriented
@@ -43,6 +72,7 @@ class ChainPairs:
         self.shared = bool(reject_shared)
         self.ring = bool(reject_ring)
         self.ball = balls is not None
+        self.wide = _double_rays()
         labels = np.column_stack((np.repeat(np.arange(path.count), np.diff(path.offsets)), np.arange(self.n)))
         self.segments = BoxRows(ti.Vector.field(3, ti.f32, shape=2 * path.worlds * self.n), labels, path.version)
         left, right = self.segments, None
@@ -166,6 +196,21 @@ class ChainPairs:
                 self.params[k], self.gap[k], self.normal[k], self.direction[k] = st, gap, n, valid
                 if gap > self.limit:
                     reason = TOO_FAR
+                    if ti.static(not self.ball):
+                        if not valid:
+                            # Keep uncertain rows for audit, never for scatter.
+                            reason = UNRESOLVED
+                            if ti.static(self.wide):
+                                a, b = self._edge(key[0], i)
+                                c, d = self._edge(key[0], j)
+                                uv, dist = _recheck(a, b, c, d)
+                                ra = ti.cast(self.path.radius[key[1]], ti.f64)
+                                rb = ti.cast(self.path.radius[key[3]], ti.f64)
+                                g = dist - (ra + rb)
+                                self.params[k] = ti.cast(uv, ti.f32)
+                                self.gap[k] = ti.cast(g, ti.f32)
+                                if g <= ti.cast(self.limit, ti.f64):
+                                    reason = KEEP
             self.reason[k] = reason
 
     def emit(self):

@@ -6,6 +6,7 @@ from taichi_forge.geometry._chain_pairs import (
     ONE_RING,
     SHARED,
     TOO_FAR,
+    UNRESOLVED,
     ChainPairs,
 )
 
@@ -183,3 +184,32 @@ def test_reject_incomplete_batch():
     assert q.pairs.require() == 4
     q.apply(1.0)
     np.testing.assert_allclose(b[2].to_numpy(), [[8, 10, 8]] * 2)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_parallel_midpoint_cannot_reject_contact():
+    e = 2.0**-25
+    for y, z, r, expected, t in (
+        (2.0**-5 - e, 2.0**-5 + 3 * e, 2.0**-6, -e, 0.0),
+        (-e, 3 * e, 2.0**-28, -(2.0**-27), 0.25),
+    ):
+        a = make([[0, 0, 0], [1, 0, 0], [0, y, 0], [1, z, 0]], [[0, 1], [2, 3]], [0, 1, 2], [r, r])
+        a.update_all()
+        for indexed in (False, True):
+            q = ChainPairs(a, capacity=1, indexed=indexed)
+            q.run()
+            assert q.pairs.require() == 1 and q.direction[0] == 0
+            if q.wide:
+                assert q.reason[0] == KEEP
+                assert q.gap[0] == expected
+                np.testing.assert_array_equal(q.params[0], [t, t])
+            else:
+                assert q.reason[0] == UNRESOLVED
+            q.apply(1.0)
+            np.testing.assert_array_equal(a.out.to_numpy(), 0)
+        masked = ChainPairs(a, capacity=1)
+        masked.wide = False
+        masked.run()
+        assert masked.pairs.require() == 1 and masked.reason[0] == UNRESOLVED
+        masked.apply(1.0)
+        np.testing.assert_array_equal(a.out.to_numpy(), 0)
