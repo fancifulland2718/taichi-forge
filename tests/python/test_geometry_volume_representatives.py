@@ -63,3 +63,29 @@ def test_multiple_material_patches_and_rank_deficiency():
     assert 2 <= len(a.rows) <= 4 and np.all(a.weights > 0)
     np.testing.assert_allclose(a.weights @ a.positions, p.sum(0), atol=1e-12)
     assert a.weights.sum() == pytest.approx(18)
+
+
+def test_box_two_point_quadrature_and_overcompression():
+    block = ti.geometry.SurfaceData.box([1.5, 0.5, 2])
+    moment = run_path(str(Path(ti.__file__).parent / "examples/features/surface_moments.py"))
+    ref = moment["integrate"](block.topology, block.positions)
+    _, cov = ref.central()
+    for n in (2, 6):
+        nodes, weights = np.polynomial.legendre.leggauss(n)
+        xyz = np.indices([n] * 3).reshape(3, -1).T
+        p = nodes[xyz] * [1.5, 0.5, 2]
+        w = np.prod(weights[xyz], axis=1) * 1.5
+        np.testing.assert_allclose(p.T @ (w[:, None] * p) / ref.volume, cov, atol=1e-14)
+        result = []
+        for sign in np.ndindex(2, 2, 2):
+            group = np.all((p > 0) == sign, axis=1)
+            point = represent(p[group], w[group], lambda x: (abs(x) < [1.5, 0.5, 2]).all(1))
+            assert point.rows is None
+            assert point.weights[0] == pytest.approx(ref.volume / 8)
+            result.append(point.positions[0])
+        points = np.array(result, dtype=float)
+        measured = points.T @ points / 8
+        if n == 2:
+            np.testing.assert_allclose(measured, cov, rtol=1e-7, atol=1e-14)
+        else:
+            assert np.all(np.diag(measured) < 0.85 * np.diag(cov))
