@@ -20,7 +20,7 @@ def _level(
     poly: ti.types.ndarray(dtype=ti.math.vec3, ndim=3),
     sizes: ti.types.ndarray(dtype=ti.i32, ndim=2),
     planes: ti.types.ndarray(dtype=ti.math.vec4, ndim=1),
-    scores: ti.types.ndarray(dtype=ti.math.ivec3, ndim=2),
+    scores: ti.types.ndarray(dtype=ti.math.ivec4, ndim=2),
     winner: ti.types.ndarray(dtype=ti.i32, ndim=1),
     first: ti.i32,
     end: ti.i32,
@@ -28,14 +28,19 @@ def _level(
     nc: ti.i32,
     nreflex: ti.i32,
     expand: ti.i32,
+    lanes: ti.i32,
 ):
-    for pair in range((end - first) * nc):
+    # Root levels can have fewer planes than a single hardware warp. Split
+    # each candidate over independent strips of source triangles.
+    for work in range((end - first) * nc * lanes):
+        pair, lane = work // lanes, work % lanes
         node = first + pair // nc
         c = pair % nc
         lhs, rhs, both, same = 0, 0, 0, 0
         if node == 0 or winner[ti.max(0, (node - 1) // 2)] >= 0:
             p = planes[c]
-            for i in range(nt):
+            for strip in range((nt + lanes - 1 - lane) // lanes):
+                i = strip * lanes + lane
                 size = sizes[node, i]
                 if size >= 3:
                     low, high = 0, 0
@@ -47,19 +52,20 @@ def _level(
                     rhs += high
                     both += low & high
                     same += 1 - (low | high)
-        # Reflex candidates first. Within a class remove coplanar patches,
-        # avoid fragmentation and balance the children. Plane ID breaks ties.
-        # Among equal support counts prefer cuts with fewer nonzero
-        # components. Coordinate-aligned caps survive f32 T junctions.
-        normal = planes[c].xyz
-        sparse = ti.cast(normal.x == 0, ti.i32) + ti.cast(normal.y == 0, ti.i32) + ti.cast(normal.z == 0, ti.i32)
-        rank = 3 * (ti.select(c < nreflex, nt + 1, 0) + same) + sparse
-        scores[node, c] = ti.Vector([ti.select(same > 0 and lhs > 0 and rhs > 0, rank, 0), both, ti.max(lhs, rhs)])
+        counts = ti.Vector([lhs, rhs, both, same])
+        if lanes == 1:
+            scores[node, c] = counts
+        elif lhs + rhs + same > 0:
+            ti.atomic_add(scores[node, c], counts)
     for node in range(first, end):
         best = ti.Vector([0, 0, 0])
         selected = -1
         for c in range(nc):
-            v = scores[node, c]
+            lhs, rhs, both, same = scores[node, c]
+            normal = planes[c].xyz
+            sparse = ti.cast(normal.x == 0, ti.i32) + ti.cast(normal.y == 0, ti.i32) + ti.cast(normal.z == 0, ti.i32)
+            rank = 3 * (ti.select(c < nreflex, nt + 1, 0) + same) + sparse
+            v = ti.Vector([ti.select(same > 0 and lhs > 0 and rhs > 0, rank, 0), both, ti.max(lhs, rhs)])
             if v.x > best.x or (v.x == best.x and (v.y < best.y or (v.y == best.y and v.z < best.z))):
                 selected = c
                 best = v
@@ -98,12 +104,17 @@ def _seed(
     tri: ti.types.ndarray(dtype=ti.math.vec3, ndim=2),
     poly: ti.types.ndarray(dtype=ti.math.vec3, ndim=3),
     sizes: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    scores: ti.types.ndarray(dtype=ti.math.ivec4, ndim=2),
     nt: ti.i32,
+    nc: ti.i32,
 ):
-    for i in range(nt):
-        sizes[0, i] = 3
-        for j in ti.static(range(3)):
-            poly[0, i, j] = tri[i, j]
+    for i in range(ti.max(nt, scores.shape[0] * nc)):
+        if i < scores.shape[0] * nc:
+            scores[i // nc, i % nc] = ti.Vector([0, 0, 0, 0])
+        if i < nt:
+            sizes[0, i] = 3
+            for j in ti.static(range(3)):
+                poly[0, i, j] = tri[i, j]
 
 
 class CutSearch:
@@ -115,15 +126,18 @@ class CutSearch:
         nodes = (1 << depth) - 1
         width = depth + 2
         self.depth = depth
+        # A single stream per candidate suffices for short host loops.
+        # Integer strip totals commute, including for reused workspaces.
+        self.lanes = 1 if ti.cfg.arch == ti.cpu and faces <= 512 else 32
         self.capacity = (faces, candidates)
-        self.bytes = 4 * (nodes * (faces * (3 * width + 1) + 3 * candidates + 1) + faces * 9 + 4 * candidates)
+        self.bytes = 4 * (nodes * (faces * (3 * width + 1) + 4 * candidates + 1) + faces * 9 + 4 * candidates)
         if self.bytes > 256 * 1024**2:
             raise ValueError("reduce the search depth or capacities")
         self.tri = ti.Vector.ndarray(3, ti.f32, (faces, 3))
         self.planes = ti.Vector.ndarray(4, ti.f32, candidates)
         self.poly = ti.Vector.ndarray(3, ti.f32, (nodes, faces, width))
         self.sizes = ti.ndarray(ti.i32, (nodes, faces))
-        self.scores = ti.Vector.ndarray(3, ti.i32, (nodes, candidates))
+        self.scores = ti.Vector.ndarray(4, ti.i32, (nodes, candidates))
         self.winner = ti.ndarray(ti.i32, nodes)
 
     def upload(self, triangles, planes):
@@ -141,7 +155,7 @@ class CutSearch:
         rows, cols = self.capacity
         if not (0 < nt <= rows and 0 < nc <= cols and 0 <= nreflex <= nc):
             raise ValueError("invalid active search shape")
-        _seed(self.tri, self.poly, self.sizes, nt)
+        _seed(self.tri, self.poly, self.sizes, self.scores, nt, nc)
         for level in range(self.depth):
             first = (1 << level) - 1
             end = 2 * first + 1
@@ -157,6 +171,7 @@ class CutSearch:
                 nc,
                 nreflex,
                 int(level + 1 < self.depth),
+                self.lanes,
             )
 
     def plan(self, x, t, candidates, reflex, scale):

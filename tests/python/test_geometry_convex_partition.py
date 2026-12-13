@@ -126,7 +126,18 @@ def test_internal_cut_search_and_reuse():
         check(v, t, result, n)
         assert result.planned == n and result.fallback == 0
         assert [p.cuts for p in result.pieces] == [p.cuts for p in cook(v, t, n, max_error=1e-10).pieces]
+    # Counts must reset between levels, changes of active sizes and
+    # repeated submissions. Exercise more than one strip per candidate.
     v, t = windows(4)
+    for args in [(v, t), fixture("slot"), (v, t)]:
+        vertices, faces = args
+        expected = cook(vertices, faces, 8, max_error=1e-10)
+        actual = cook(vertices, faces, 8, max_error=1e-10, search=search)
+        assert expected.status == actual.status == "accepted"
+        assert [p.cuts for p in actual.pieces] == [p.cuts for p in expected.pieces]
+        root = search.scores.to_numpy()[0, : 10 if len(faces) > 32 else 3]
+        # left + right - both + coplanar partitions the input.
+        assert np.all(root[:, 0] + root[:, 1] - root[:, 2] + root[:, 3] == len(faces))
     r = cook(v, t, 7, search=CutSearch(len(t), 12, depth=1))
     check(v, t, r, 7)
     assert r.planned > 0 and r.fallback > 0
