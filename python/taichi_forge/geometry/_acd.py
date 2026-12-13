@@ -9,7 +9,6 @@ from fractions import Fraction as F
 from math import gcd, isfinite
 
 import numpy as np
-from taichi_forge.geometry._topology import SurfaceTopology
 
 
 @dataclass(frozen=True)
@@ -100,22 +99,74 @@ def _clip(poly, p):
     return tuple(dict.fromkeys(out))
 
 
+def _pairs(lo, hi):
+    """Sweep the axis with fewest interval overlaps, including touching boxes."""
+    n = len(lo)
+    if n < 2:
+        return
+    ids = np.arange(n)
+    best = None
+    for k in range(3):
+        order = np.argsort(lo[:, k], kind="stable")
+        ends = np.searchsorted(lo[order, k], hi[order, k], side="right")
+        offsets = np.cumsum(ends - ids - 1, dtype=np.int64)
+        if best is None or offsets[-1] < best[0]:
+            best = (offsets[-1], order, offsets, ends)
+    total, order, offsets, ends = best
+    # Bound temporary storage even for a dense set of coplanar triangles.
+    for start in range(0, total, 65536):
+        pos = np.arange(start, min(total, start + 65536), dtype=np.int64)
+        row = np.searchsorted(offsets, pos, side="right")
+        a, b = order[row], order[ends[row] - (offsets[row] - pos)]
+        keep = np.all((lo[a] <= hi[b]) & (lo[b] <= hi[a]), axis=1)
+        yield a[keep], b[keep]
+
+
 def _embedded(points, faces, polygons, planes):
-    # Exact triangle/triangle intersection by clipping to the second triangle's
-    # infinite prism, then to its plane. Adjacent contacts may use only shared IDs.
-    lo, hi = points[faces].min(1), points[faces].max(1)
-    for j, tri in enumerate(polygons):
-        n = planes[j][:3]
-        walls = []
-        for a, b in zip(tri, tri[1:] + tri[:1]):
-            m = _cross(_delta(b, a), n)
-            walls.append((*[v * a[3] for v in m], -_dot(m, a)))
-        overlap = np.all((lo[:j] <= hi[j]) & (hi[:j] >= lo[j]), axis=1)
-        for i in np.flatnonzero(overlap):
-            shared = set(polygons[i]) & set(tri)
-            test = _clip(_clip(polygons[i], planes[j]), _neg(planes[j]))
-            for wall in walls:
+    # For a validated oriented manifold the common edge already accounts
+    # for the entire intersection unless the two triangles fold back onto
+    # the same half-plane. Compare primitive normals, not rounded angles.
+    xyz = points[faces]
+    lo, hi = xyz.min(1), xyz.max(1)
+    for left, right in _pairs(lo, hi):
+        # Interval contact on a coordinate forces any common point onto
+        # the corresponding exposed vertex or edge of each triangle.
+        touch = (lo[left] == hi[right]) | (hi[left] == lo[right])
+        known = np.zeros(len(left), dtype=bool)
+        coords = np.maximum(lo[left], lo[right])
+        for i, j in ((left, right), (right, left)):
+            viable = np.all(~touch[:, None, :] | (xyz[i] == coords[:, None, :]), axis=2)
+            common = np.any(faces[i, :, None] == faces[j, None, :], axis=2)
+            known |= np.all(~viable | common, axis=1)
+        for i, j in zip(left[~known].tolist(), right[~known].tolist()):
+            tri, other = polygons[i], polygons[j]
+            shared = set(tri).intersection(other)
+            pi, pj = planes[i], planes[j]
+            if len(shared) == 2:
+                if pi == _neg(pj):
+                    raise ValueError(f"self-intersection at faces {i}, {j}")
+                continue
+            # A plane on which only the shared corner lies proves the
+            # intersection is confined to that corner. Without a common
+            # corner require strictly one-sided vertices.
+            a, b, c = tri
+            da, db, dc = _dot(a, pj), _dot(b, pj), _dot(c, pj)
+            if min(da, db, dc) > 0 or max(da, db, dc) < 0:
+                continue
+            if shared:
+                if da * db > 0 or db * dc > 0 or dc * da > 0:
+                    continue
+                a, b, c = other
+                da, db, dc = _dot(a, pi), _dot(b, pi), _dot(c, pi)
+                if da * db > 0 or db * dc > 0 or dc * da > 0:
+                    continue
+            test = _clip(_clip(tri, pj), _neg(pj))
+            for a, b in zip(other, other[1:] + other[:1]):
+                m = _cross(_delta(b, a), pj[:3])
+                wall = (*[v * a[3] for v in m], -_dot(m, a))
                 test = _clip(test, wall)
+                if not test or (len(test) == 1 and test[0] in shared):
+                    break
             if any(q not in shared for q in test):
                 raise ValueError(f"self-intersection at faces {i}, {j}")
 
@@ -155,23 +206,47 @@ def _mesh(cell):
 
 
 def _six_volume(polys):
-    v = F(0)
+    # Accumulate numerators by denominator before constructing Fractions.
+    terms = {}
     for poly in polys:
         a = poly[0]
         for b, c in zip(poly[1:], poly[2:]):
-            v += F(_dot(a[:3], _cross(b[:3], c[:3])), a[3] * b[3] * c[3])
-    return v
+            den = a[3] * b[3] * c[3]
+            terms[den] = terms.get(den, 0) + _dot(a[:3], _cross(b[:3], c[:3]))
+    return sum((F(num, den) for den, num in terms.items()), F(0))
 
 
 def _check(cell):
-    verts, faces = _mesh(cell)
-    if any(_plane(*poly[:3]) != p for p, poly in cell.items()):
-        raise _Unresolved("facet orientation")
-    if any(_dot(q, p) > 0 for p in cell for q in verts):
-        raise _Unresolved("non-supporting facet")
-    topo = SurfaceTopology(len(verts), faces)
-    comps = topo.diagnostics.components
-    if len(comps) != 1 or not comps[0].volume_applicable or _six_volume(cell.values()) <= 0:
+    # Internal cells have one strictly convex ring per supporting plane.
+    # Check closure directly on the rings before fan triangulation. Each
+    # directed edge occurs once and each vertex link must be one cycle.
+    links = {}
+    for plane, poly in cell.items():
+        if _plane(*poly[:3]) != plane:
+            raise _Unresolved("facet orientation")
+        for j, v in enumerate(poly):
+            link = links.setdefault(v, {})
+            a, b = poly[j - 1], poly[(j + 1) % len(poly)]
+            if a in link:
+                raise _Unresolved("duplicate hull edge")
+            link[a] = b
+    for vertex, link in links.items():
+        if len(link) < 3 or any(_dot(vertex, p) > 0 for p in cell):
+            raise _Unresolved("non-supporting facet or incomplete vertex")
+        seed = next(iter(link))
+        q = seed
+        for i in range(len(link)):
+            q = link.get(q)
+            if q is None or (q == seed) != (i == len(link) - 1):
+                raise _Unresolved("invalid vertex link")
+    seen = set()
+    todo = [next(iter(links))]
+    while todo:
+        v = todo.pop()
+        if v not in seen:
+            seen.add(v)
+            todo.extend(links[v])
+    if len(seen) != len(links) or _six_volume(cell.values()) <= 0:
         raise _Unresolved("invalid hull topology or orientation")
 
 
@@ -192,14 +267,17 @@ def _hull(points):
     planes = set()
     for row in facets:
         p = _plane(*(verts[i] for i in row))
-        if any(_dot(p, v) > 0 for v in verts):
+        planes.add(_key(p))
+    cell = {}
+    for p in planes:
+        signs = [_dot(p, v) for v in verts]
+        if max(signs) > 0:
+            if min(signs) < 0:
+                raise _Unresolved("ambiguous hull plane")
             p = _neg(p)
-        if any(_dot(p, v) > 0 for v in verts):
-            raise _Unresolved("ambiguous hull plane")
-        planes.add(p)
-    cell = {p: _ring([q for q in verts if not _dot(q, p)], p) for p in sorted(planes)}
+        cell[p] = _ring([q for q, d in zip(verts, signs) if d == 0], p)
     _check(cell)
-    return cell
+    return dict(sorted(cell.items()))
 
 
 def _child(cell, p):
@@ -286,6 +364,32 @@ def _cost(plane, fragments, reflex):
         split += a and b
         coincident += not (a or b)
     return plane not in reflex, -coincident, sum(v != 0 for v in plane[:3]), split, max(left, right), plane
+
+
+def _choose(choices, fragments, reflex):
+    if len(choices) == 1:
+        return next(iter(choices))
+    if len(fragments) < 48:
+        return min(choices, key=lambda q: _cost(q, fragments, reflex))
+    # Each vertex is shared by several clipped source fragments. Evaluate
+    # its exact sign once per plane, then OR corner flags by fragment.
+    ids = {}
+    rows = []
+    offsets = []
+    for poly in fragments.values():
+        offsets.append(len(rows))
+        for q in poly:
+            rows.append(ids.setdefault(q, len(ids)))
+    offsets = np.asarray(offsets, dtype=np.intp)
+    rows = np.asarray(rows, dtype=np.intp)
+
+    def rank(p):
+        signs = np.fromiter((1 if (d := _dot(q, p)) < 0 else 2 if d else 0 for q in ids), np.uint8, count=len(ids))
+        masks = np.bitwise_or.reduceat(signs[rows], offsets)
+        same, left, right, both = np.bincount(masks, minlength=4)
+        return p not in reflex, -same, sum(x != 0 for x in p[:3]), both, max(left, right) + both, p
+
+    return min(choices, key=rank)
 
 
 def partition(
@@ -380,19 +484,35 @@ def partition(
                 # Invalidate the entire speculative subtree on disagreement.
                 node = -1
                 fallback += int(plan is not None)
-                p = min(choices) if strategy == "first" else min(choices, key=lambda q: _cost(q, fragments, reflex))
+                p = min(choices) if strategy == "first" else _choose(choices, fragments, reflex)
             leaves, full, voids = [], [], []
             total = F(0)
             material = F(0)
             merged = 0
-            for plane, sign in ((p, -1), (_neg(p), 1)):
+            halves = ({}, {})
+            # Classify each patch once, preserving the uncut tuple. Do
+            # rational intersection work only for strict straddlers.
+            heights = {}
+            get = heights.get
+            for i, poly in fragments.items():
+                neg = pos = False
+                for q in poly:
+                    h = get(q)
+                    if h is None:
+                        h = heights[q] = _dot(p, q)
+                    neg |= h < 0
+                    pos |= h > 0
+                if neg and pos:
+                    halves[0][i] = _clip(poly, p)
+                    halves[1][i] = _clip(poly, _neg(p))
+                else:
+                    if not pos:
+                        halves[0][i] = poly
+                    if not neg:
+                        halves[1][i] = poly
+            for plane, sign, clipped in ((p, -1, halves[0]), (_neg(p), 1, halves[1])):
                 part = _child(cell, plane)
                 total += _six_volume(part.values())
-                clipped = {}
-                for i, poly in fragments.items():
-                    patch = _clip(poly, plane)
-                    if len(patch) >= 3:
-                        clipped[i] = patch
                 children, inside, outside, v, count = visit(
                     part,
                     clipped,

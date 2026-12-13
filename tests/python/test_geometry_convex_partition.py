@@ -162,3 +162,57 @@ def test_precision_at_shared_section_and_partial_fill():
     probes = np.array([[0.010025, 0, 0], [0.035, 0, 0]])
     np.testing.assert_allclose(host_distance(exact.pieces, probes), [0.000025, 0.005], atol=1.0e-14)
     np.testing.assert_allclose(host_distance(result.pieces, probes), [0.0, 0.005], atol=1.0e-14)
+
+
+def test_broad_phase_inclusive_chunk_boundary():
+    from taichi_forge.geometry._acd import _pairs
+
+    # Exercise a dense active interval longer than a chunk and many tied ends.
+    rng = np.random.default_rng(77)
+    lo = rng.integers(0, 3, (401, 3)).astype(float)
+    hi = lo + 2
+    lo[::13] += 4
+    hi[::13] = lo[::13]
+    expected = np.all((lo[:, None] <= hi[None, :]) & (hi[:, None] >= lo[None, :]), axis=2)
+    seen = np.zeros_like(expected, dtype=int)
+    for a, b in _pairs(lo, hi):
+        np.add.at(seen, (a, b), 1)
+    np.fill_diagonal(expected, False)
+    np.testing.assert_array_equal(seen + seen.T, expected)
+
+
+def test_shared_features_do_not_hide_extra_intersections():
+    from taichi_forge.geometry import _acd as ac
+
+    def pair(x, t):
+        pts = list(map(ac._lift, x))
+        poly = [tuple(pts[i] for i in tri) for tri in t]
+        ac._embedded(x, np.array(t), poly, [ac._plane(*q) for q in poly])
+
+    # Shared edge, but an overlapping coplanar fold.
+    x = np.array([[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, 0], [1, -1, 0]], float)
+    with pytest.raises(ValueError, match="self-intersection"):
+        pair(x, [[0, 1, 2], [1, 0, 3]])
+    pair(x, [[0, 1, 2], [1, 0, 4]])
+    # A shared corner with a second, transverse contact.
+    x[3:] = [[1, 1, 1], [1, 1, -1]]
+    with pytest.raises(ValueError, match="self-intersection"):
+        pair(x, [[0, 1, 2], [0, 3, 4]])
+    x[4, 2] = np.nextafter(0.0, 1.0)
+    pair(x, [[0, 1, 2], [0, 3, 4]])
+
+
+def test_large_cost_ranking_against_scalar_oracle(monkeypatch):
+    from taichi_forge.geometry import _acd as ac
+
+    x, t = windows(6)
+    expected = cook(x, t, 9)
+    assert expected.status == "accepted"
+    monkeypatch.setattr(
+        ac, "_choose", lambda choices, patches, reflex: min(choices, key=lambda p: ac._cost(p, patches, reflex))
+    )
+    ref = cook(x, t, 9)
+    assert [p.cuts for p in expected.pieces] == [p.cuts for p in ref.pieces]
+    for a, b in zip(expected.pieces, ref.pieces):
+        np.testing.assert_array_equal(a.vertices, b.vertices)
+        assert a.source_faces == b.source_faces
