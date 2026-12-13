@@ -456,6 +456,10 @@ def partition(
     axis, or "prism-triangles" to keep the cap triangles separate. These modes
     require lossless output, use no search tree and return inconclusive on a
     mismatch. Retrying the general builder is an explicit caller decision.
+    Use strategy="sections" for short mesh-edge cycles separating varying
+    sections. max_nodes limits local hulls. Only exactly representable inputs
+    are supported. SectionPiece records neighbor cycles and a verified error
+    bound. A failed certificate returns no geometry.
     Optional CutSearch ranks cuts on the initialized backend. Only real
     intersecting boundary planes are eligible, regardless of score precision.
     This is not a surface, clearance, mass or contact guarantee. A node limit
@@ -466,7 +470,7 @@ def partition(
     if search is not None and strategy != "cost":
         raise ValueError("device planning requires the cost strategy")
     extrusion = strategy in ("prism", "prism-triangles")
-    if (not extrusion and strategy not in ("first", "cost")) or not isfinite(max_error) or max_error < 0:
+    if (not extrusion and strategy not in ("first", "cost", "sections")) or not isfinite(max_error) or max_error < 0:
         raise ValueError("invalid strategy or error budget")
     if any(type(n) is not int or n < 1 for n in (max_pieces, max_nodes)):
         raise ValueError("positive integer limits required")
@@ -509,6 +513,11 @@ def partition(
                     except _Unresolved as exc:
                         reason = str(exc)
             raise _Unresolved(reason)
+        if strategy == "sections":
+            from ._acd_sections import _partition
+
+            _embedded(x, t, polys, planes)
+            return _partition(x, t, points, volume, scale, max_pieces, max_nodes, max_error, output_dtype)
         direct = _strict_hull(x, t, planes, output_dtype)
         if direct is not None:
             return Partition("accepted", "partition", scale, (direct,), 1)
