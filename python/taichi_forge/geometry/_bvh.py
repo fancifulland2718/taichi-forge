@@ -25,17 +25,15 @@ def _morton_order(centers):
     return _np.argsort(keys, kind="stable").astype(_np.int32)
 
 
-@_ti.data_oriented
-class _BVH:
-    """Complete binary heap. Nodes [1,n) are branches, [n,2n) are leaves.
+class _Heap:
+    """Shared allocation and device Morton ordering for fixed-size trees.
 
-    There is one mutable set of bounds. Always submit refit(x) before
-    querying another binding or after a write to x, even at the same address.
+    Subclasses provide validation, leaf bounds and one center per storage row.
+    No traversal or query policy lives here.
     """
 
-    def __init__(self, surface, positions):
-        self.surface = surface
-        self._n = surface.count
+    def _allocate(self, count, positions):
+        self._n = count
         self.depth = (self._n - 1).bit_length()
         # Both the heap index and the pending-sibling mask fit signed i32.
         if self.depth > 30:
@@ -44,29 +42,6 @@ class _BVH:
         self._order = _ti.field(_ti.i32, shape=self._n)
         self._lo = _ti.Vector.field(3, _ti.f32, shape=2 * self._n)
         self._hi = _ti.Vector.field(3, _ti.f32, shape=2 * self._n)
-        self.rebuild(positions)
-
-    def _validate(self, positions):
-        if not isinstance(positions, (_ti.Field, _ti.Ndarray)):
-            raise TypeError("BVH requires device positions, e.g. mesh.positions")
-        _positions(positions, self.surface._vertex_count)
-
-    def rebuild(self, positions, *, method="host"):
-        """Reorder leaves in place using host sorting or a native device sort."""
-        self._validate(positions)
-        if method == "device":
-            self._rebuild_device(positions)
-            return
-        if method != "host":
-            raise ValueError("BVH rebuild method must be 'host' or 'device'")
-        ids = self.surface.vertices.to_numpy()
-        if self.surface._mapped:
-            ids = self.surface._map.to_numpy()[ids]
-        centers = positions.to_numpy()[ids].mean(axis=1, dtype=_np.float64)
-        order = _morton_order(centers)
-        # The deepest leaves occur first in a left-to-right traversal.
-        self._order.from_numpy(_np.roll(order, (1 << self.depth) - self._n))
-        self.refit(positions)
 
     def _rebuild_device(self, positions):
         methods = {
@@ -107,8 +82,7 @@ class _BVH:
     @_ti.func
     def _encode(self, positions: _ti.template()):
         for i in range(self._n):
-            ids = self.surface.indices(i)
-            center = (positions[ids[0]] + positions[ids[1]] + positions[ids[2]]) / 3.0
+            center = self._center(positions, i)
             span = (self._hi[1] - self._lo[1]).max()
             coords = (center - self._lo[1]) * (1023.0 / _ti.max(span, 1e-30))
             x = _ti.cast(_ti.min(1023.0, _ti.max(0.0, coords)), _ti.i32)
@@ -123,6 +97,47 @@ class _BVH:
     def _install_order(self):
         for i in range(self._n):
             self._order[(i + (1 << self.depth) - self._n) % self._n] = self._rows[i]
+
+
+@_ti.data_oriented
+class _BVH(_Heap):
+    """Complete binary heap. Nodes [1,n) are branches, [n,2n) are leaves.
+
+    There is one mutable set of bounds. Always submit refit(x) before
+    querying another binding or after a write to x, even at the same address.
+    """
+
+    def __init__(self, surface, positions):
+        self.surface = surface
+        self._allocate(surface.count, positions)
+        self.rebuild(positions)
+
+    def _validate(self, positions):
+        if not isinstance(positions, (_ti.Field, _ti.Ndarray)):
+            raise TypeError("BVH requires device positions, e.g. mesh.positions")
+        _positions(positions, self.surface._vertex_count)
+
+    def rebuild(self, positions, *, method="host"):
+        """Reorder leaves in place using host sorting or a native device sort."""
+        self._validate(positions)
+        if method == "device":
+            self._rebuild_device(positions)
+            return
+        if method != "host":
+            raise ValueError("BVH rebuild method must be 'host' or 'device'")
+        ids = self.surface.vertices.to_numpy()
+        if self.surface._mapped:
+            ids = self.surface._map.to_numpy()[ids]
+        centers = positions.to_numpy()[ids].mean(axis=1, dtype=_np.float64)
+        order = _morton_order(centers)
+        # The deepest leaves occur first in a left-to-right traversal.
+        self._order.from_numpy(_np.roll(order, (1 << self.depth) - self._n))
+        self.refit(positions)
+
+    @_ti.func
+    def _center(self, positions: _ti.template(), i):
+        ids = self.surface.indices(i)
+        return (positions[ids[0]] + positions[ids[1]] + positions[ids[2]]) / 3.0
 
     def append_refit(self, builder, positions):
         """Append refit after the last position writer and before any query.
