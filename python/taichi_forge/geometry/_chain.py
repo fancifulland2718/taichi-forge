@@ -6,6 +6,7 @@ import numpy as np
 
 import taichi_forge as ti
 
+from ._box_index import _BoxIndex
 from ._features import closest_point_segment
 from ._material_rows import gather, transpose_add
 from ._storage import _field, _vector_table
@@ -157,22 +158,49 @@ class Chains:
 
     @ti.func
     def sphere(self, w, c, center, radius):
-        best = ti.math.inf
-        winner, endpoint, ambiguous, shared = -1, -1, 0, 0
-        t = 0.0
-        point = ti.math.vec3(0.0)
+        return self._query(w, c, center, radius, None)
+
+    @ti.func
+    def _include(self, w, i, center, b):
+        ids = self.ids[i]
+        h = closest_point_segment(center, self.x[self.row(w, ids.x)], self.x[self.row(w, ids.y)])
+        node = ti.select(h.t == 0.0, ids.x, ti.select(h.t == 1.0, ids.y, -1))
+        if h.distance_squared < b.d2:
+            b.segment, b.t, b.point, b.d2, b.endpoint = i, h.t, h.point, h.distance_squared, node
+            b.ambiguous, b.shared = 0, 0
+        elif h.distance_squared == b.d2 and b.segment >= 0:
+            if node < 0 or node != b.endpoint or (b.point != h.point).any():
+                b.ambiguous = 1
+            b.shared = 1 - b.ambiguous
+            if i < b.segment:
+                b.segment, b.t, b.point, b.endpoint = i, h.t, h.point, node
+        return b
+
+    @ti.func
+    def _query(self, w, c, center, radius, tree: ti.template()):
+        b = ti.Struct(segment=-1, t=0.0, point=ti.math.vec3(0.0), d2=ti.math.inf, endpoint=-1, ambiguous=0, shared=0)
         if self.active(w, c) and 0.0 <= radius < ti.math.inf and (ti.abs(center) < ti.math.inf).all():
-            for i in range(self.start[c], self.start[c + 1]):
-                ids = self.ids[i]
-                h = closest_point_segment(center, self.x[self.row(w, ids.x)], self.x[self.row(w, ids.y)])
-                node = ti.select(h.t == 0.0, ids.x, ti.select(h.t == 1.0, ids.y, -1))
-                if h.distance_squared < best:
-                    winner, t, point, best, endpoint = i, h.t, h.point, h.distance_squared, node
-                    ambiguous, shared = 0, 0
-                elif h.distance_squared == best and winner >= 0:
-                    if node < 0 or node != endpoint or (point != h.point).any():
-                        ambiguous = 1
-                    shared = 1 - ambiguous
+            if ti.static(tree is None):
+                for i in range(self.start[c], self.start[c + 1]):
+                    b = self._include(w, i, center, b)
+            else:
+                if tree.epoch[None] == self.version[w]:
+                    # A few coarse samples give an upper bound only. Include
+                    # every potential tie once, in arbitrary leaf order.
+                    bound = ti.math.inf
+                    for j in range(tree.seeds):
+                        i = tree.first + j * tree.stride
+                        p = self.x[self.row(w, self.ids[i].x)]
+                        bound = ti.min(bound, (p - center).norm_sqr())
+                    cursor = 1
+                    while cursor:
+                        reach = ti.sqrt(ti.min(bound, b.d2))
+                        pad = 1.0e-6 * (1.0 + ti.abs(center) + reach)
+                        leaf = tree.index.next_overlap(cursor, center - reach - pad, center + reach + pad)
+                        cursor = leaf.cursor
+                        if leaf.source >= 0:
+                            b = self._include(w, leaf.source, center, b)
+        winner, t, point, best, ambiguous, shared = b.segment, b.t, b.point, b.d2, b.ambiguous, b.shared
         a = self.sample(w, c, winner, t)
         dist = ti.sqrt(best)
         n, first, second = ti.math.vec3(0.0), ti.math.vec3(0.0), ti.math.vec3(0.0)
@@ -203,3 +231,42 @@ class Chains:
                 transpose_add(self, a.world, a.ids, a.weights, J)
                 written = 1
         return written
+
+
+@ti.data_oriented
+class ChainIndex:
+    """Optional fixed chain/world box index. Refit after each publication."""
+
+    def __init__(self, path, world, chain):
+        self.path = path
+        self.w, self.c = index(world), index(chain)
+        if not 0 <= self.w < path.worlds or not 0 <= self.c < path.count:
+            raise ValueError("invalid chain or world")
+        self.first, last = map(int, path.offsets[self.c : self.c + 2])
+        self.n = last - self.first
+        self.stride = max(1, int(np.sqrt(self.n)))
+        self.seeds = (self.n + self.stride - 1) // self.stride
+        self.boxes = ti.Vector.field(3, ti.f32, shape=2 * self.n)
+        self.epoch = ti.field(ti.i32, shape=())
+        self._bounds()
+        self.index = _BoxIndex(self.boxes, np.arange(self.first, last, dtype="i"))
+
+    @ti.kernel
+    def _bounds(self):
+        self.epoch[None] = self.path.version[self.w]
+        for j in range(self.n):
+            ids = self.path.ids[self.first + j]
+            a = self.path.x[self.path.row(self.w, ids.x)]
+            b = self.path.x[self.path.row(self.w, ids.y)]
+            # Inflate only culling bounds, never the measured gap.
+            slack = 1.0e-6 * (1.0 + ti.abs(a) + ti.abs(b))
+            self.boxes[2 * j] = ti.min(a, b) - slack
+            self.boxes[2 * j + 1] = ti.max(a, b) + slack
+
+    def refit(self):
+        self._bounds()
+        self.index.refit(self.boxes)
+
+    @ti.func
+    def sphere(self, center, radius):
+        return self.path._query(self.w, self.c, center, radius, self)

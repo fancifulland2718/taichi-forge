@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._chain import Chains, envelope
+from taichi_forge.geometry._chain import ChainIndex, Chains, envelope
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS
@@ -88,3 +88,42 @@ def test_variable_envelope():
     for t in np.linspace(0, 1, 51):
         r = 0.05 + 0.25 * t
         assert (lo <= np.array([t, 0, 0]) - r + 1e-15).all() and (hi >= np.array([t, 0, 0]) + r - 1e-15).all()
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_refit_folded_segments():
+    rng = np.random.default_rng(3401)
+    p = rng.normal(size=(40, 3)).astype("f")
+    e = np.column_stack((np.arange(39), np.arange(1, 40)))
+    a = make(p, e, [0, 2, 39], [0.2, 0.1], 2)
+    a.update_all()
+    tree = ChainIndex(a, 1, 1)
+    points = ti.Vector.field(3, ti.f32, shape=128)
+    centers = rng.normal(size=(128, 3)).astype("f")
+    centers[:6] = p[3:9]
+    points.from_numpy(centers)
+
+    @ti.kernel
+    def compare(stale: ti.i32) -> ti.i32:
+        errors = 0
+        for i in points:
+            b = tree.sphere(points[i], 0.1)
+            h = a.sphere(1, 1, points[i], 0.1)
+            if stale:
+                errors += b.sample.valid
+            elif (
+                b.sample.segment != h.sample.segment
+                or b.sample.t != h.sample.t
+                or b.gap != h.gap
+                or b.shared != h.shared
+                or b.ambiguous != h.ambiguous
+            ):
+                errors += 1
+        return errors
+
+    assert compare(0) == 0
+    a.x.from_numpy(np.concatenate((p, p[::-1])))
+    a.update_all()
+    assert compare(1) == 0
+    tree.refit()
+    assert compare(0) == 0
