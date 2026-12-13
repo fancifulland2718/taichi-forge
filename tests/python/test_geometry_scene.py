@@ -136,6 +136,17 @@ def test_whole_scene_prefix_and_retry():
     h = world.sweep(q, exact_budget=2)
     assert list(h.state) == [INITIAL, CONTACT] and list(h.upper) == [0.0, 1.0]
     assert h.safe32[0] == 0 and h.safe32[1] < 1
+    # A strict initial surface overlap is a certificate even if the
+    # membership ray through the starting center would be ambiguous.
+    q[0, :3] = [0.125, 0.25, -1.125]
+    raw = world.sweep(q[:1])
+    retry = world.sweep(q[:1], capacity=0, exact_budget=1)
+    assert raw.state[0] == INITIAL and raw.instance[0] == 17 and not raw.refined[0]
+    assert raw.face[0] == retry.face[0] and not raw.ambiguous[0]
+    np.testing.assert_allclose(raw.weights, retry.weights, atol=1.0e-13)
+    world.update([5], p[:1])
+    both = world.sweep(q[:1])
+    assert both.instance[0] == 5 and both.ambiguous[0]
 
 
 @test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)

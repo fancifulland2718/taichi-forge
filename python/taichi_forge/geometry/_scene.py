@@ -89,6 +89,7 @@ def _query(
         low, best, runner, pending = inf, inf, inf, inf
         weights = ti.Vector.zero(ti.f64, 3)
         source, face, front = -1, -1, 0
+        initial, blocked = 0, 0
         cursor, top, candidates, nodes, tests, doubts, overflow = 1, 0, 0, 0, 0, 0, 0
         while cursor:
             hit = index.next_overlap(cursor, ranges[2 * i], ranges[2 * i + 1])
@@ -119,6 +120,9 @@ def _query(
                     guard = pad * m
                     d = ti.Vector([ti.cast(1.0, ti.f64), ti.cast(0.375, ti.f64), ti.cast(0.21875, ti.f64)])
                     parity, inside_box, node = 0, 0, 1
+                    uncertain_start, nearest = 0, -1
+                    near_low, near_high, second = inf, inf, inf
+                    near_weights = ti.Vector.zero(ti.f64, 3)
                     while node:
                         nodes += 1
                         a0 = ti.cast(bounds[offset + 2 * node], ti.f64)
@@ -164,22 +168,28 @@ def _query(
                                     if count:
                                         crossing = _crossing(p, a, b, c, d, guard, m)
                                         if crossing < 0:
-                                            pending = ti.cast(0.0, ti.f64)
-                                            doubts += 1
+                                            uncertain_start = 1
                                         else:
                                             parity = parity ^ crossing
                                     if test:
-                                        # Do not claim an outside-to-inside bracket
-                                        # before proving initial separation. Retry
-                                        # possible initial occupancy as a whole row.
+                                        # Every possible initial witness passes the
+                                        # expanded box at t=0. Keep the closest
+                                        # feasible one, even after finding a hit.
+                                        possible = False
                                         if left == 0.0:
-                                            start_low, start_high, start_weights = _distance(p, a, b, c, guard)
-                                            if start_low <= radius * radius + guard:
-                                                pending = ti.cast(0.0, ti.f64)
-                                                doubts += 1
-                                        state, l, h, w, attempts, features = _leaf(
-                                            p, v, a, b, c, left, right, radius * radius, guard, steps
-                                        )
+                                            l0, h0, w0 = _distance(p, a, b, c, guard)
+                                            possible = l0 <= radius * radius + guard
+                                            if possible:
+                                                if h0 < near_high or (h0 == near_high and j < nearest):
+                                                    second = near_low
+                                                    nearest, near_high, near_weights = j, h0, w0
+                                                else:
+                                                    second = ti.min(second, l0)
+                                                near_low = ti.min(near_low, l0)
+                                        if not possible:
+                                            state, l, h, w, attempts, features = _leaf(
+                                                p, v, a, b, c, left, right, radius * radius, guard, steps
+                                            )
                                 if state < 0:
                                     doubts += 1
                                     pending = ti.min(pending, l)
@@ -195,9 +205,20 @@ def _query(
                                 node >>= 1
                             if node:
                                 node += 1
-                    if parity:
-                        pending = ti.cast(0.0, ti.f64)
-                        doubts += 1
+                    if ti.static(not ray):
+                        if near_high < radius * radius - guard:
+                            if initial == 0 or hit.source < source:
+                                source, face, weights = hit.source, nearest, near_weights
+                            if initial or second <= near_high:
+                                runner = ti.cast(0.0, ti.f64)
+                            initial = 1
+                            low, best = ti.cast(0.0, ti.f64), ti.cast(0.0, ti.f64)
+                        elif nearest >= 0 or parity or uncertain_start:
+                            # Deep interior needs a nearest witness, a grazing
+                            # start needs a sign. Neither can be skipped globally.
+                            blocked = 1
+                            pending = ti.cast(0.0, ti.f64)
+                            doubts += 1
         state = 0
         if face >= 0:
             state = 1
@@ -205,6 +226,9 @@ def _query(
         uncertain = pending < inf and pending <= best
         if ti.static(ray):
             uncertain = doubts > 0
+        elif initial:
+            state = 2
+            uncertain = blocked != 0
         if overflow or uncertain:
             state, source, face, front = -1, -1, -1, 0
             low = ti.min(low, pending)
@@ -213,7 +237,7 @@ def _query(
         if ti.static(not ray):
             low, best = ti.min(low, 1.0), ti.min(best, 1.0)
         out[i, 0], out[i, 1], out[i, 2] = state, low, best
-        out[i, 3], out[i, 4], out[i, 5], out[i, 6] = source, face, runner <= best and state == 1, front
+        out[i, 3], out[i, 4], out[i, 5], out[i, 6] = source, face, runner <= best and state > 0, front
         for k in ti.static(range(3)):
             out[i, k + 7] = weights[k]
         out[i, 10], out[i, 11], out[i, 12], out[i, 13], out[i, 14], out[i, 15] = (
