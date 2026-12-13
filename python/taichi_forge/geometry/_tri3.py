@@ -9,15 +9,23 @@ _Metric = ti.types.struct(area=ti.f32, normal=ti.math.vec3, tangent=ti.math.vec3
 
 
 @ti.func
+def _area_normal(e, f):
+    raw = e.cross(f)
+    twice = raw.norm()
+    normal = ti.math.vec3(0.0)
+    if 0.0 < twice < ti.math.inf:
+        normal = raw / twice
+    return twice, normal
+
+
+@ti.func
 def _metric(e, f):
     # First edge defines the material x axis. No Gram determinant subtraction.
     zero = ti.math.vec3(0.0)
     m = _Metric(area=0.0, normal=zero, tangent=zero, g1=zero, g2=zero)
-    cross = e.cross(f)
+    twice, n = _area_normal(e, f)
     length = e.norm()
-    twice = cross.norm()
     if 0.0 < length < ti.math.inf and 0.0 < twice < ti.math.inf:
-        n = cross / twice
         g1, g2 = f.cross(n) / twice, n.cross(e) / twice
         if (ti.abs(g1) < ti.math.inf).all() and (ti.abs(g2) < ti.math.inf).all():
             m = _Metric(area=twice * 0.5, normal=n, tangent=e / length, g1=g1, g2=g2)
