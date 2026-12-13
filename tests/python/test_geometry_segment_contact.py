@@ -1,10 +1,12 @@
+import array
 from itertools import product
 
 import numpy as np
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.examples.features.segment_contact import closest
+from taichi_forge.examples.features.segment_contact import closest, query
+from taichi_forge.examples.features.linear_contact import CLEAR, CONTACT, BAND, UNRESOLVED, INITIAL, INVALID
 from taichi_forge.geometry._queries import _double_rays
 from tests import test_utils
 
@@ -74,3 +76,123 @@ def test_limits():
         u, v, d = row[:3]
         np.testing.assert_allclose(np.linalg.norm((1 - u) * p + u * q - (1 - v) * r - v * s), d, atol=1.0e-14)
     assert static_results([[z, a, z, [np.nan, 0, 0]]])[0, 3] == 0
+
+
+def trajectory(z):
+    start = np.array([[-1, -2, 1], [3, 6, 1], [-3, 3, 0], [1, -1, 0]], "f")
+    end = start.copy()
+    end[:2, 2] = z
+    return np.vstack((start, end))
+
+
+def results(rows, h):
+    if not _double_rays():
+        pytest.skip("the segment example requires f64 arithmetic")
+    y = np.empty((len(rows), 14), "d")
+    query(np.array(rows, "f"), np.broadcast_to(h, len(rows)).astype("f"), y)
+    assert (y[:, 4] <= 32).all()
+    return y
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_sweep_bracket_and_velocity():
+    rows = []
+    expected = []
+    for power, swap, fa, fb in product((-32, -12, 0, 12), range(2), range(2), range(2)):
+        ids = [fa, 1 - fa, 2 + fb, 3 - fb]
+        if swap:
+            ids = ids[2:] + ids[:2]
+        x = trajectory(-0.75).reshape(2, 4, 3)[:, ids].copy()
+        x[1] += [8.0, -1.0, 0.125]
+        scale = 2.0**power
+        rows.append(x.reshape(8, 3) * scale)
+        uv = [0.75 if fa else 0.25, 0.25 if fb else 0.75]
+        expected.append([*(uv[::-1] if swap else uv), 0.125 * scale])
+    h = np.array(expected)[:, 2]
+    y = results(rows, h)
+    assert (y[:, 0] == CONTACT).all() and (y[:, 1] <= 0.5).all() and (y[:, 2] >= 0.5).all()
+    assert (y[:, 2] - y[:, 1] <= 1.0e-6).all()
+    np.testing.assert_allclose(y[:, 5:7], np.array(expected)[:, :2], rtol=1.0e-12)
+    for row, radius, out in zip(rows, h, y):
+        a, b = row.astype(float).reshape(2, 4, 3)
+        u, v = out[5:7]
+        w = np.array([1 - u, u, v - 1, -v])
+        np.testing.assert_allclose(w @ (b - a), out[11:], atol=radius * 1.0e-12)
+        gap = w @ (a + out[1] * (b - a))
+        np.testing.assert_allclose(gap, out[3] * out[8:11], atol=radius * 1.0e-12)
+        assert out[3] <= radius + 1.0e-8
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_zero_thickness_and_non_success():
+    late = 2.0**-23
+    y = results([trajectory(-late), trajectory(late), trajectory(0)], 0)
+    np.testing.assert_array_equal(y[:, 0], [CONTACT, CLEAR, BAND])
+    assert y[0, 1] <= 1 / (1 + late) <= y[0, 2]
+    point = trajectory(-1.0)
+    point[:2] = [0, 0, 1]
+    point[4:6] = [0, 0, -1]
+    line = point.copy()
+    point[[2, 3, 6, 7]] = 0
+    assert (results([point, line], 0.125)[:, 0] == CONTACT).all()
+    assert results([point], 0.0)[0, 0] in (BAND, UNRESOLVED)
+    graze = point.copy()
+    graze[[0, 1, 4, 5], 0] = 0.125
+    assert results([graze], 0.125)[0, 0] in (BAND, UNRESOLVED)
+    assert results([trajectory(-1)], 2.0)[0, 0] == INITIAL
+    assert results([trajectory(-1)], -1.0)[0, 0] == INVALID
+    bad = point.copy()
+    bad[1, 0] = np.inf
+    assert results([bad], 0.0)[0, 0] == INVALID
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_sweep_graph_and_archive(tmp_path):
+    if not _double_rays():
+        pytest.skip("the sweep example requires device f64 arithmetic")
+    a, b = [trajectory(z)[None] for z in (-0.75, 0.25)]
+    x, y = [ti.ndarray(ti.f32, a.shape) for _ in range(2)]
+    x.from_numpy(a)
+    y.from_numpy(b)
+    h = ti.ndarray(ti.f32, 1)
+    h.fill(0.125)
+    out = ti.ndarray(ti.f64, (1, 14))
+
+    def arg(name, dtype, n):
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, dtype, ndim=n)
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(query, arg("x", ti.f32, 3), arg("h", ti.f32, 1), arg("out", ti.f64, 2))
+    graph = builder.compile()
+    for replay in (False, True):
+        x.from_numpy(a)
+        for buf, expected in [(x, CONTACT), (y, CLEAR), (x, CONTACT), (x, CLEAR)]:
+            if buf is x and expected == CLEAR:
+                x.from_numpy(b)
+            if replay:
+                graph.run(dict(x=buf, h=h, out=out))
+            else:
+                query(buf, h, out)
+            assert out.to_numpy()[0, 0] == expected
+    arch = ti.cfg.arch
+    if arch == ti.vulkan and not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_int64"):
+        pytest.skip("the Vulkan archive also requires 64-bit integer operations")
+    module = (
+        ti.aot.Module(caps=["spirv_has_float64", "spirv_has_int64"])
+        if arch == ti.vulkan
+        else ti.aot.Module(artifact_format="ptx" if arch == ti.cuda else "bc")
+    )
+    module.add_execution_plan("sweep", graph)
+    dst = tmp_path / "sweep.tcm"
+    module.archive(str(dst))
+    with ti.aot.borrow_runtime() as rt, rt.load_module(str(dst)) as loaded:
+        slots = dict(x=rt.ndarray("f32", a.shape), h=rt.ndarray("f32", 1), out=rt.ndarray("f64", (1, 14)))
+        slots["h"].write(array.array("f", [0.125]))
+        with loaded.prepare_execution("sweep", slots) as call:
+            for data, state in [(a, CONTACT), (b, CLEAR), (a, CONTACT)]:
+                slots["x"].write(array.array("f", data.ravel()))
+                call()
+                result = array.array("d", slots["out"].read())
+                assert result[0] == state
+                if state == CONTACT:
+                    assert result[1] <= 0.5 <= result[2]

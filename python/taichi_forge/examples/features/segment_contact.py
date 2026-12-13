@@ -1,7 +1,19 @@
-"""Closest witnesses on two closed segments, using device f64 on f32 input."""
+"""Closest and first-contact witnesses on two closed segments, using device f64 on f32 input."""
 
+import sys
+
+import numpy as np
 import taichi_forge as ti
-from taichi_forge.examples.features.linear_contact import _ordinary
+from taichi_forge.examples.features.linear_contact import (
+    BAND,
+    CLEAR,
+    CONTACT,
+    INITIAL,
+    INVALID,
+    UNRESOLVED,
+    _ordinary,
+    _opposite_signs,
+)
 from taichi_forge.geometry._queries import _segment
 
 
@@ -101,3 +113,152 @@ def closest(p, q, r, s):
         normal_valid=resolved and lower > guard,
         resolved=resolved,
     )
+
+
+@ti.func
+def _prefix(t, direction, a, b, c, d, x, y, z, w, h, error):
+    # A candidate direction can be inaccurate. Only the four affine
+    # corner projections, never the witness distance, authorize a step.
+    nxt = t
+    length = direction.norm()
+    if length > 0.0:
+        n = direction / length
+        limit = h + h * ti.f64(2.0**-42) + ti.abs(n).dot(error)
+        if _minimum_projection(a, b, c, d, n) > limit:
+            nxt = ti.f64(1.0)
+            for i in ti.static(range(4)):
+                end = [x, y, z, w][i].dot(n) - limit
+                if end <= 0.0:
+                    start = [a, b, c, d][i].dot(n) - limit
+                    nxt = ti.min(nxt, t + (1.0 - t) * (start / (start - end)) - ti.f64(2.0**-46))
+    return nxt
+
+
+@ti.func
+def _pierces(a, b, c, d, x, y, z, w, scale):
+    # At a coplanarity root require the projected difference parallelogram
+    # to contain zero strictly. Check all four oriented edges in cyclic order
+    # throughout the bracket using their three Bernstein coefficients.
+    eps = ti.f64(2.0**-42) * scale * scale
+    crossed = _opposite_signs(a.dot(b.cross(c)), x.dot(y.cross(z)), eps * scale)
+    positive = ti.Vector([True, True, True])
+    negative = positive
+    for i in ti.static(range(4)):
+        p, q = [a, b, d, c][i], [b, d, c, a][i]
+        r, s = [x, y, w, z][i], [y, w, z, x][i]
+        left, right = p.cross(q), r.cross(s)
+        mid = (p.cross(s) + r.cross(q)) * 0.5
+        positive = positive & (ti.min(left, mid, right) > eps)
+        negative = negative & (ti.max(left, mid, right) < -eps)
+    return crossed and (positive.any() or negative.any())
+
+
+@ti.func
+def sweep(p0, q0, r0, s0, p1, q1, r1, s1, thickness, distance_tolerance=1.0e-8):
+    """Sweep PQ against RS over [0,1]. Return a bracket or explicit status.
+
+    Use f32 endpoints and nonnegative f32 thickness and distance tolerance.
+    Distance and affine parameters refer to lower. Relative velocity is the
+    displacement per unit time at those fixed parameters, PQ minus RS.
+    """
+    tol = ti.cast(distance_tolerance, ti.f32)
+    valid = _ordinary(thickness) and thickness >= 0.0 and _ordinary(tol) and tol >= 0.0
+    for i in ti.static(range(8)):
+        for k in ti.static(range(3)):
+            valid = valid and _ordinary([p0, q0, r0, s0, p1, q1, r1, s1][i][k])
+    h = ti.cast(thickness, ti.f64)
+    a, b, c, d = _corners(p0, q0, r0, s0)
+    x, y, z, w = _corners(p1, q1, r1, s1)
+    da, db, dc, dd = x - a, y - b, z - c, w - d
+    speed = ti.max(da.norm(), db.norm(), dc.norm(), dd.norm())
+    scale = ti.max(h, _size(a, b, c, d), _size(x, y, z, w))
+    # Errors in the dot product depend on the coordinates along the
+    # direction. Large tangential extents should not consume the normal gap.
+    error = ti.max(ti.abs(a), ti.abs(b), ti.abs(c), ti.abs(d), ti.abs(x), ti.abs(y), ti.abs(z), ti.abs(w)) * ti.f64(
+        2.0**-42
+    )
+    guard = scale * ti.f64(2.0**-42)
+    lo, hi = ti.f64(0.0), ti.f64(1.0)
+    u, v, distance = ti.f64(0.0), ti.f64(0.0), ti.f64(0.0)
+    residual = ti.Vector.zero(ti.f64, 3)
+    state = ti.select(valid, UNRESOLVED, INVALID)
+    active, steps = valid, 0
+    while active and steps < 32:
+        steps += 1
+        e, f, g, k = a + lo * da, b + lo * db, c + lo * dc, d + lo * dd
+        u, v, distance, direction = _closest(e, f, g, k)
+        residual = _point(e, f, g, k, u, v)
+        witness_bound = (ti.abs(residual) + error).norm() + h * ti.f64(2.0**-42)
+        active = False
+        if lo == 1.0:
+            state = CLEAR
+        elif lo == 0.0 and witness_bound < h:
+            state, hi = INITIAL, lo
+        else:
+            nxt = _prefix(lo, direction, e, f, g, k, x, y, z, w, h, error)
+            near = witness_bound <= h + ti.cast(tol, ti.f64)
+            state = ti.select(near, BAND, UNRESOLVED)
+            if near and (lo > 0.0 or nxt > 0.0):
+                # Probe for existence only. A failed probe cannot advance lo.
+                dt = ti.f64(5.0e-7)
+                if h > 0.0 and speed > 0.0:
+                    dt = ti.min(dt, h / speed)
+                trial = ti.min(ti.f64(1.0), lo + dt)
+                i, j, m, n = a + trial * da, b + trial * db, c + trial * dc, d + trial * dd
+                confirmed = False
+                if h > 0.0:
+                    confirmed = (ti.abs(_point(i, j, m, n, u, v)) + error).norm() + h * ti.f64(2.0**-42) < h
+                else:
+                    left = ti.max(ti.f64(0.0), lo - dt)
+                    confirmed = _pierces(a + left * da, b + left * db, c + left * dc, d + left * dd, i, j, m, n, scale)
+                if confirmed:
+                    hi, state = trial, CONTACT
+            if state != CONTACT and nxt > lo and steps < 32:
+                lo, state, active = nxt, UNRESOLVED, True
+    normal = ti.Vector.zero(ti.f64, 3)
+    if distance > guard:
+        normal = residual / distance
+    return ti.Struct(
+        state=state,
+        lower=lo,
+        upper=hi,
+        distance=distance,
+        steps=steps,
+        u=u,
+        v=v,
+        relative_velocity=_point(da, db, dc, dd, u, v),
+        normal=normal,
+        normal_valid=distance > guard,
+    )
+
+
+@ti.kernel
+def query(x: ti.types.ndarray(ti.f32, 3), h: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f64, 2)):
+    """Input rows are PQRS at start then PQRS at end. Output is (N,14)."""
+    for i in range(x.shape[0]):
+        p = [ti.Vector([x[i, j, k] for k in ti.static(range(3))]) for j in ti.static(range(8))]
+        q = sweep(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], h[i])
+        out[i, 0], out[i, 1], out[i, 2] = ti.cast(q.state, ti.f64), q.lower, q.upper
+        out[i, 3], out[i, 4] = q.distance, ti.cast(q.steps, ti.f64)
+        out[i, 5], out[i, 6] = q.u, q.v
+        out[i, 7] = ti.cast(q.normal_valid, ti.f64)
+        for k in ti.static(range(3)):
+            out[i, 8 + k], out[i, 11 + k] = q.normal[k], q.relative_velocity[k]
+
+
+def demo():
+    start = np.array([[-1, -2, 1], [3, 6, 1], [-3, 3, 0], [1, -1, 0]], "f")
+    end = start.copy()
+    end[:2, 2] = -0.5
+    x = np.array([np.vstack((start, end)), np.vstack((start, start))], "f") * 2.0**-24
+    out = np.empty((2, 14), "d")
+    query(x, np.full(2, 2.0**-26, "f"), out)
+    np.testing.assert_array_equal(out[:, 0], [CONTACT, CLEAR])
+    assert out[0, 1] <= 0.5 <= out[0, 2]
+    print("state, lower, upper, distance, samples, u, v")
+    print(out[:, :7])
+
+
+if __name__ == "__main__":
+    ti.init(arch=getattr(ti, sys.argv[1] if len(sys.argv) > 1 else "cpu"), enable_fallback=False)
+    demo()
