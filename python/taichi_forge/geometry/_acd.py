@@ -436,6 +436,21 @@ def _strict_hull(x, triangles, planes, dtype):
     return Piece(packed, indices, tuple(range(len(triangles))), ())
 
 
+def _admit(topology, x, t):
+    comps = topology.diagnostics.components
+    if len(comps) != 1 or not comps[0].volume_applicable or len(topology.diagnostics.isolated):
+        raise ValueError("one consistently wound closed manifold required")
+    points = list(map(_lift, x))
+    if len(set(points)) != len(points):
+        raise ValueError("coincident vertices")
+    polys = [tuple(points[i] for i in row) for row in t]
+    planes = [_plane(*poly) for poly in polys]
+    volume = _six_volume(polys)
+    if volume <= 0:
+        raise ValueError("nonpositive oriented volume")
+    return points, polys, planes, volume
+
+
 def partition(
     topology,
     positions,
@@ -486,17 +501,7 @@ def partition(
         return Partition("inconclusive", "rescale coordinates", scale)
     budget = F(float(max_error)) / 2
     try:
-        comps = topology.diagnostics.components
-        if len(comps) != 1 or not comps[0].volume_applicable or len(topology.diagnostics.isolated):
-            raise ValueError("one consistently wound closed manifold required")
-        points = list(map(_lift, x))
-        if len(set(points)) != len(points):
-            raise ValueError("coincident vertices")
-        polys = [tuple(points[i] for i in row) for row in t]
-        planes = [_plane(*poly) for poly in polys]
-        volume = _six_volume(polys)
-        if volume <= 0:
-            raise ValueError("nonpositive oriented volume")
+        points, polys, planes, volume = _admit(topology, x, t)
         if extrusion:
             from ._acd_extrusion import _partition
 

@@ -10,9 +10,11 @@ import numpy as np
 from ._acd import (
     Partition,
     Piece,
+    _admit,
     _check,
     _distance2,
     _dot,
+    _embedded,
     _emit,
     _hull,
     _lift,
@@ -311,10 +313,120 @@ def _partition(x, t, points, volume, scale, limit, max_nodes, error, dtype):
 
 
 def _assemble(x, t, points, volume, scale, limit, max_nodes, error, dtype):
+    layout = _layout(x, t, points, volume, scale, dtype)
+    order = layout.order
+    groups = [part.tolist() for part in np.array_split(order, min(limit, len(order)))]
+    return _assemble_plan(layout, groups, x, max_nodes, error)
+
+
+@dataclass(frozen=True)
+class _Layout:
+    positions: np.ndarray
+    indices: np.ndarray
+    points: list
+    volume: Fraction
+    scale: float
+    dtype: type
+    triangles: list
+    patches: list
+    adjacency: list
+    order: tuple
+
+
+def _layout(x, t, points, volume, scale, dtype):
     triangles = [tuple(row) for row in t.tolist()]
     loops = _loops(x, triangles, scale)
     patches, adj, order = _patches(triangles, loops, x)
-    groups = [part.tolist() for part in np.array_split(order, min(limit, len(order)))]
+    return _Layout(x, t, points, volume, scale, dtype, triangles, patches, adj, tuple(order))
+
+
+class SectionBuilder:
+    """Internal host workspace for repeated plans on one immutable source.
+
+    Groups refer to the original patch IDs in order. Proposed coordinates
+    may affect only interfaces. Neither changes the shell used for proof.
+    Explicit lifetime bounds the memo to one scale, dtype and tolerance.
+    """
+
+    def __init__(self, topology, positions, *, max_error):
+        x = np.asarray(positions)
+        if x.dtype != np.float32 or x.shape != (topology.vertex_count, 3) or not np.isfinite(x).all():
+            raise ValueError("expected finite float32 triples")
+        if not np.isfinite(max_error) or max_error < 0:
+            raise ValueError("invalid error budget")
+        x = x.astype(float)
+        t = topology.triangles.copy()
+        points, polys, planes, volume = _admit(topology, x, t)
+        _embedded(x, t, polys, planes)
+        x.flags.writeable = t.flags.writeable = False
+        self._layout = _layout(x, t, points, volume, float(np.ptp(x, axis=0).max()), np.float32)
+        self._error = float(max_error)
+        self._memo = {}
+
+    @property
+    def order(self):
+        return self._layout.order
+
+    @property
+    def positions(self):
+        return self._layout.positions
+
+    @property
+    def triangles(self):
+        return self._layout.indices
+
+    @property
+    def error(self):
+        return self._error
+
+    @property
+    def cached_groups(self):
+        return len(self._memo)
+
+    def vertices(self, group):
+        patches = self._layout.patches
+        return sorted({int(k) for region in group for i in patches[region] for k in self.triangles[i]})
+
+    def interface(self, a, b):
+        return self._layout.adjacency[a].get(b, ())
+
+    def pack(self, groups, proposal, *, max_nodes):
+        scale = self._layout.scale
+        if type(max_nodes) is not int or max_nodes < 1:
+            raise ValueError("positive integer limit required")
+        proposal = np.asarray(proposal, dtype=float)
+        if proposal.shape != self.positions.shape or not np.isfinite(proposal).all():
+            raise ValueError("invalid proposal")
+        try:
+            with np.errstate(over="raise", divide="raise", invalid="raise"):
+                return _assemble_plan(self._layout, groups, proposal, max_nodes, self.error, self._memo)
+        except (_Unresolved, FloatingPointError, OverflowError, ValueError) as exc:
+            return Partition("inconclusive", str(exc), scale)
+
+
+def _pack_group(packed, original, local, shell, snapped, sources, walls, error, dtype):
+    cell, recovered = _local_hull(packed)
+    for _, ring in walls:
+        p = _plane(*(snapped[k] for k in ring[:3]))
+        wanted = tuple(snapped[k] for k in ring)
+        actual = cell.get(p, ())
+        if wanted[0] not in actual:
+            raise _Unresolved("missing packed interface")
+        first = actual.index(wanted[0])
+        if actual[first:] + actual[:first] != wanted:
+            raise _Unresolved("incomplete packed interface")
+    faces = [tuple(local[k] for k in tri) for tri in shell]
+    bound = _certify(cell, original, faces, packed, Fraction(float(error)))
+    item = _emit(cell, sources, (), Fraction(), dtype)
+    return cell, item, bound, recovered
+
+
+def _assemble_plan(layout, groups, proposal, max_nodes, error, cache=None):
+    points, volume, scale, dtype = layout.points, layout.volume, layout.scale, layout.dtype
+    triangles, patches, adj, order = layout.triangles, layout.patches, layout.adjacency, layout.order
+    groups = [list(row) for row in groups]
+    if not all(groups) or sorted(i for group in groups for i in group) != list(range(len(patches))):
+        raise _Unresolved("groups must partition source regions")
     if len(groups) > max_nodes:
         raise _Unresolved(f"local hull budget needs {len(groups)} nodes for this plan")
     labels = {j: i for i, group in enumerate(groups) for j in group}
@@ -325,7 +437,9 @@ def _assemble(x, t, points, volume, scale, limit, max_nodes, error, dtype):
             i, j = labels[a], labels[b]
             if i >= j:
                 continue
-            for k, q in zip(cycle, _planar(x, cycle, dtype)):
+            # Make and round each interface exactly once, then use that
+            # same ordered set of coordinates in both neighboring hulls.
+            for k, q in zip(cycle, _planar(proposal, cycle, dtype)):
                 snapped[k] = _lift(q)
             # Identical fan diagonal on both sides, even before snapping.
             interfaces[i].append((j, cycle))
@@ -350,30 +464,18 @@ def _assemble(x, t, points, volume, scale, limit, max_nodes, error, dtype):
         packed = [snapped[k] for k in ids]
         if len(set(packed)) != len(packed):
             raise _Unresolved("collapsed section")
-        cell, recovered = _local_hull(packed)
+        # The memo belongs to just this layout and error budget. The
+        # neighbors may be renumbered after a local split.
+        key = (tuple(sources), tuple(r for _, r in walls), tuple(packed))
+        if cache is None or key not in cache:
+            value = _pack_group(packed, original, local, shell, snapped, sources, walls, error, dtype)
+            if cache is not None:
+                cache[key] = value
+        else:
+            value = cache[key]
+        cell, item, bound, recovered = value
         fallback += recovered
-        for _, ring in walls:
-            p = _plane(*(snapped[k] for k in ring[:3]))
-            wanted = tuple(snapped[k] for k in ring)
-            actual = cell.get(p, ())
-            if wanted[0] not in actual:
-                raise _Unresolved("missing packed interface")
-            first = actual.index(wanted[0])
-            if actual[first:] + actual[:first] != wanted:
-                raise _Unresolved("incomplete packed interface")
-        faces = [tuple(local[k] for k in tri) for tri in shell]
-        bound = _certify(cell, original, faces, packed, Fraction(float(error)))
-        item = _emit(cell, sources, (), Fraction(), dtype)
-        pieces.append(
-            SectionPiece(
-                item.vertices,
-                item.triangles,
-                item.source_faces,
-                (),
-                tuple(walls),
-                bound,
-            )
-        )
+        pieces.append(SectionPiece(item.vertices, item.triangles, item.source_faces, (), tuple(walls), bound))
         cells.append(cell)
     if total != volume:
         raise _Unresolved("source closure")
