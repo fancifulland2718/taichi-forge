@@ -98,6 +98,50 @@ def host_distance(pieces, probes):
     return best
 
 
+def pin_sweep(kind, pieces, offset=(0.0, 0.0), radius=0.00075, margin=0.0):
+    """Flat 4 mm pin along z, against the extruded benchmark cells only.
+
+    For Cartesian products of a footprint with a height interval, squared
+    occupied-set separation is radial separation squared plus axial separation
+    squared. Use integer micrometres for travel samples and the closed end faces.
+    """
+    from scipy.spatial import ConvexHull
+
+    x, y = offset
+    shear = 0.375 if kind == "skew" else 0.0
+    ref = min((0.001 - abs(x - shear * y)) / np.hypot(1.0, shear), 0.001 + y if kind == "slot" else 0.001 - abs(y))
+    if ref <= 0:
+        raise ValueError("pin axis must lie inside the fixture opening")
+    p = np.array([x, y])
+    widths = []
+    for piece in pieces:
+        v = piece.vertices
+        lo, hi = [np.unique(v[v[:, 2] == z, :2], axis=0) for z in (-0.003, 0.003)]
+        if len(v) != len(lo) + len(hi) or not np.array_equal(lo, hi):
+            raise ValueError("expected the fixed-height prismatic fixture")
+        hull = ConvexHull(lo)
+        boundary = lo[hull.vertices]
+        edges = np.roll(boundary, -1, axis=0) - boundary
+        rel = p - boundary
+        step = np.clip((rel * edges).sum(1) / (edges * edges).sum(1), 0, 1)
+        dist = np.min(np.linalg.norm(rel - step[:, None] * edges, axis=1))
+        widths.append(0.0 if np.max(hull.equations[:, :2] @ p + hull.equations[:, 2]) <= 0 else dist)
+    z_um = np.arange(-9000, 9001, 25)
+
+    def mask(width):
+        radial = max(0.0, width - radius)
+        return np.hypot(radial * 1.0e6, np.maximum(abs(z_um) - 5000, 0)) <= margin * 1.0e6
+
+    measured, expected = mask(min(widths)), mask(ref)
+    return dict(
+        radial_m=min(widths) - radius,
+        expected_m=ref - radius,
+        first_um=int(z_um[measured][0]) if measured.any() else None,
+        false_hits=int(np.count_nonzero(measured & ~expected)),
+        misses=int(np.count_nonzero(~measured & expected)),
+    )
+
+
 def timing(fn, n, sync=False):
     from time import perf_counter
 
@@ -189,6 +233,8 @@ def profile(arch):
         tracemalloc.stop()
         if kind in ("windows", "transposed"):
             continue
+        for radius in (0.00075, 0.0011):
+            print(kind, "flat pin", radius, pin_sweep(kind, dev.pieces, radius=radius))
         trajectory = list(sweep(kind))
         q = np.vstack([row[0] for row in trajectory]).astype("f")
         oracle = np.hstack([row[1] for row in trajectory])

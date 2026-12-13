@@ -6,7 +6,7 @@ from tests import test_utils
 pytest.importorskip("scipy")
 from scipy.spatial import ConvexHull
 
-from benchmarks.geometry_convex_partition import fixture, host_distance, sweep, windows
+from benchmarks.geometry_convex_partition import fixture, host_distance, pin_sweep, sweep, windows
 from taichi_forge.geometry._acd import partition
 from taichi_forge.examples.features.surface_moments import integrate
 
@@ -44,6 +44,14 @@ def test_closed_channels(kind, n):
         result = cook(v, t, n, strategy=strategy, max_error=1e-10)
         check(v, t, result, n)
         assert not result.merged
+        for offset in [(0.0, 0.0), (0.32e-3, -0.16e-3)]:
+            for radius in (0.00075, 0.0011):
+                for margin in (0.0, 0.00005):
+                    pin = pin_sweep(kind, result.pieces, offset, radius, margin)
+                    assert pin["false_hits"] == pin["misses"] == 0
+                    assert pin["radial_m"] == pytest.approx(pin["expected_m"], abs=1.0e-16)
+                    if offset == (0.0, 0.0) and margin == 0.0:
+                        assert pin["first_um"] == (None if radius < 0.001 else -5000)
         for positions, expected in sweep(kind):
             distances = host_distance(result.pieces, positions)
             np.testing.assert_allclose(distances, expected, rtol=0, atol=2e-16)
@@ -72,6 +80,7 @@ def test_three_pieces_and_optimistic_global_budget():
     c = cook(v, t, 1, max_error=0.01)
     assert c.merged and len(c.pieces) == 1
     assert host_distance(c.pieces, np.zeros((1, 3)))[0] == 0
+    assert pin_sweep("hole", c.pieces)["false_hits"] == 401
     assert cook(v, t, max_nodes=1).status == "inconclusive"
 
 
@@ -134,3 +143,22 @@ def test_internal_cut_search_and_reuse():
     out = np.empty(len(q), "f")
     occupied_distances(v, ends, q, out)
     np.testing.assert_allclose(out, np.r_[ref, 0.0], atol=2e-8, rtol=0)
+
+
+def test_precision_at_shared_section_and_partial_fill():
+    v, t = fixture("skew")
+    p = cook(v.astype("f"), t, 4, max_error=1.0e-8, output_dtype=np.float32)
+    assert p.status == "accepted" and all(piece.vertices.dtype == np.float32 for piece in p.pieces)
+    # Both families of inner walls are now oblique. Independently rounded
+    # cap corners open a hairline slit reaching far into the part.
+    v[:, :2] = v[:, :2] @ np.array([[0.8, 0.6], [-0.6, 0.8]])
+    p = cook(v.astype("f"), t, 4, max_error=1.0e-8, output_dtype=np.float32)
+    assert p.status == "inconclusive" and "nonplanar f32 section" in p.reason and not p.pieces
+    v, t = windows(2)
+    v[v[:, 0] == 0.02, 0] = 0.01005
+    exact = cook(v, t, 5)
+    result = cook(v, t, 4, max_error=0.00011)
+    assert len(exact.pieces) == 5 and result.merged == 1 and len(result.pieces) == 4
+    probes = np.array([[0.010025, 0, 0], [0.035, 0, 0]])
+    np.testing.assert_allclose(host_distance(exact.pieces, probes), [0.000025, 0.005], atol=1.0e-14)
+    np.testing.assert_allclose(host_distance(result.pieces, probes), [0.0, 0.005], atol=1.0e-14)

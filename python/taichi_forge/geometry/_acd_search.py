@@ -49,7 +49,11 @@ def _level(
                     same += 1 - (low | high)
         # Reflex candidates first. Within a class remove coplanar patches,
         # avoid fragmentation and balance the children. Plane ID breaks ties.
-        rank = ti.select(c < nreflex, nt + 1, 0) + same
+        # Among equal support counts prefer cuts with fewer nonzero
+        # components. Coordinate-aligned caps survive f32 T junctions.
+        normal = planes[c].xyz
+        sparse = ti.cast(normal.x == 0, ti.i32) + ti.cast(normal.y == 0, ti.i32) + ti.cast(normal.z == 0, ti.i32)
+        rank = 3 * (ti.select(c < nreflex, nt + 1, 0) + same) + sparse
         scores[node, c] = ti.Vector([ti.select(same > 0 and lhs > 0 and rhs > 0, rank, 0), both, ti.max(lhs, rhs)])
     for node in range(first, end):
         best = ti.Vector([0, 0, 0])
