@@ -7,6 +7,7 @@ import numpy as np
 import taichi_forge as ti
 
 from ._features import triangle_sphere
+from ._material_rows import gather, transpose_add
 from ._queries import _double_rays, _finish_ray, _project64, _ray_dispatch, _ray_hit
 from ._storage import _field, _vector_table
 
@@ -262,8 +263,7 @@ class WorldSurface:
         v = ti.math.vec3(0)
         if self.current(h):
             ids = self.surface.indices(h.index)
-            for k in ti.static(range(3)):
-                v += h.weights[k] * self.v[self.row(h.world, ids[k])]
+            v = gather(self, h.world, ids, h.weights, self.v)
         return v
 
     @ti.func
@@ -271,8 +271,7 @@ class WorldSurface:
         ok = self.current(h)
         if ok:
             ids = self.surface.indices(h.index)
-            for k in ti.static(range(3)):
-                self.out[self.row(h.world, ids[k])] += h.weights[k] * impulse
+            transpose_add(self, h.world, ids, h.weights, impulse)
         return ok
 
     @ti.func
