@@ -159,6 +159,37 @@ def test_missing_support_extension_and_knots():
     assert r([0.33, 0.09, -1.0], [0.35, 0.16, 1.0], 0.0, 6.0)[0] == MISS
 
 
+def test_rational_reference_and_phase():
+    from benchmarks.geometry_grid_rays import example, reference
+
+    grid, rays = example()
+
+    def samples(x):
+        path = []
+        while x < 6:
+            path.append(x)
+            density = np.interp(x, np.arange(len(grid)), grid[:, 0, 0])
+            if density > 0.5:
+                break
+            x += 0.5 * (2.5 if density < 0.125 else (1.5 if density < 0.3 else 1.0))
+        return path
+
+    assert samples(0)[-1] == 5
+    assert samples(2) == [2, 3.25, 4.5, 5.25, 5.75]
+    for ray in rays:
+        roots = reference(grid, 0, 1, 0.5, ray[:3], ray[3:6], *ray[6:])
+        np.testing.assert_allclose(
+            sorted(ray[0] + a * float(ray[3]) for a, b in roots),
+            [44 / 9, 46 / 9],
+            atol=2e-14,
+            rtol=0,
+        )
+    x, y, z = np.indices((2, 2, 2))
+    double = ((x - 0.5) * (y - 0.5)).astype("f")
+    assert reference(double, 0, 1, 0, [0] * 3, [1] * 3, 0, 1) == [(0.5, 0.5)]
+    assert reference(double * 0, 0, 1, 0, [0] * 3, [1] * 3, 0, 1) == [(0.0, 1.0)]
+
+
 @test_utils.test(arch=ARCHS, fast_math=False)
 def test_oblique_exit_replay_and_translation():
     x = ti.field(ti.f32, (24,) * 3)
