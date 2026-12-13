@@ -13,6 +13,7 @@ from taichi_forge.geometry._sweep import sweep
 from taichi_forge.geometry._sweep_exact import resolve
 
 from benchmarks.geometry_acd_cross import shifted
+from benchmarks.geometry_convex_partition import extrude
 from benchmarks.geometry_ray_precision import identity
 
 
@@ -212,6 +213,82 @@ def workload(assets, n, count, dense, repeats, verify):
     hot(repeats, expand_one=rebuild, update=move, frame=frame, reuse4=reuse)
 
 
+def affine():
+    """Held-out forward transforms, mixed starts, zero radii and signed rays."""
+    x, t = extrude([(-1, -1), (1, -1), (1, 1), (-1, 1)], [(0, 1, 2, 3)], 1.0)
+    x = x.astype("f")
+    s = Solid(x, t, vertex_map=np.roll(np.arange(len(x)), 2), face_order=np.arange(len(t))[::-1])
+    rng = np.random.default_rng(230711)
+    p = np.zeros((5, 3, 4), "f")
+    for i in range(5):
+        R, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        p[i, :, :3] = R @ np.array([[0.5, 0.2, 0.125], [0, 1.4, 0.4], [0, 0, 0.25]])
+        p[i, :, 3] = rng.uniform(-1, 1, 3)
+    ids = np.array([2000000000, 8, 23, 6, 12])
+    world = Instances(Assets([s]), ids, [0] * len(ids), p)
+    n = 512
+    a = rng.uniform(-3, 3, (n, 3))
+    b = rng.uniform(-3, 3, (n, 3))
+    b[::10] = a[::10]
+    q = np.column_stack([a, b, rng.uniform(0, 0.5, n), rng.uniform(0, 0.02, n)]).astype("f")
+    q[::13, 6:] = 0
+    r = np.column_stack([a, b - a, np.full(n, -0.25), np.full(n, 0.875)]).astype("f")
+    h = world.sweep(q, exact_budget=n)
+    ray = world.pick(r, exact_budget=n)
+    world.reorder()
+    for fn, rows, old in ((world.sweep, q, h), (world.pick, r, ray)):
+        after = fn(rows, exact_budget=n)
+        for name in ("state", "lower", "upper", "instance", "face", "weights", "ambiguous"):
+            assert np.array_equal(getattr(after, name), getattr(old, name)), name
+    print("REORDER OK")
+    ex = np.empty((len(ids), n, 13))
+    for j, pose in enumerate(p):
+        resolve(SimpleNamespace(asset=s, pose=pose), q, np.arange(n), np.ones(n, int), ex[j])
+    winner = [min(range(len(ids)), key=lambda j: (ex[j, i, 0] == 0, ex[j, i, 2], ids[j])) for i in range(n)]
+    z = ex[winner, np.arange(n)]
+    print(
+        "SWEEP ref",
+        np.unique(z[:, 0], return_counts=True),
+        "pending",
+        h.refined.sum(),
+        "amb",
+        h.ambiguous.sum(),
+        "state wrong",
+        np.sum(h.state != z[:, 0]),
+        "early",
+        np.sum(h.upper < z[:, 1]),
+        "late",
+        np.sum(h.lower > z[:, 2]),
+    )
+    unique = (h.state > 0) & ~h.ambiguous
+    assert np.array_equal(h.state, z[:, 0]) and np.all(h.lower <= z[:, 2]) and np.all(h.upper >= z[:, 1])
+    weights = abs(h.weights[unique] - z[unique, 5:8]).max()
+    # Sweep weights locate a feasible upper endpoint, while exact weights are at entry.
+    # Reconstruct each reported witness and check feasibility in world coordinates.
+    slot = np.array([np.flatnonzero(ids == v)[0] for v in h.instance[unique]])
+    attr = world.interpolate(h, [x[t]])[unique]
+    xyz = np.einsum("ijk,ik->ij", p[slot, :, :3], attr) + p[slot, :, 3]
+    end = q[unique].astype(float)
+    center = end[:, :3] + h.upper[unique, None] * (end[:, 3:6] - end[:, :3])
+    gap = np.linalg.norm(center - xyz, axis=1) - end[:, 6:].sum(1)
+    # An interior start can be far from its nearest boundary.
+    gap = gap[h.state[unique] == 1]
+    print("unique", len(slot), "max bary", weights, "max outside at upper", gap.max())
+    assert gap.max() <= 2.0e-14
+    assert np.all(ids[winner][unique] == h.instance[unique]) and np.all(h.face[unique] == z[unique, 3])
+    ref = solve(x, t, p, ids, r)
+    wrong = 0
+    delta = []
+    for i, sol in enumerate(ref):
+        if sol is None:
+            wrong += int(ray.state[i] != 0)
+        else:
+            wrong += int(sol[:3] != (ray.upper[i], ray.instance[i], ray.face[i]))
+            delta.append(abs(sol[3] - ray.weights[i]).max())
+    print("RAY", len(delta), ray.refined.sum(), wrong, max(delta))
+    assert not wrong and max(delta) < 1.0e-9
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=("cpu", "cuda", "vulkan"))
@@ -219,11 +296,15 @@ def main():
     parser.add_argument("--instances", type=int, default=16)
     parser.add_argument("--rows", type=int, default=256)
     parser.add_argument("--verify", type=int, default=32)
+    parser.add_argument("--affine", action="store_true", help="run only the affine correctness audit")
     args = parser.parse_args()
     arch = getattr(ti, args.arch)
     ti.init(arch=arch, fast_math=False, offline_cache=False, enable_fallback=False)
     assert ti.cfg.arch == arch
     print(identity(arch))
+    if args.affine:
+        affine()
+        return
     start = perf_counter()
     solid = Solid(*shifted())
     ti.sync()
