@@ -452,6 +452,10 @@ def partition(
     On acceptance both directed distances are <= max_error in input units.
     Request the actual consumer dtype here. A later downcast invalidates
     both the displacement check and the float32 shared-section screen.
+    Use strategy="prism" for a constant section extruded along a coordinate
+    axis, or "prism-triangles" to keep the cap triangles separate. These modes
+    require lossless output, use no search tree and return inconclusive on a
+    mismatch. Retrying the general builder is an explicit caller decision.
     Optional CutSearch ranks cuts on the initialized backend. Only real
     intersecting boundary planes are eligible, regardless of score precision.
     This is not a surface, clearance, mass or contact guarantee. A node limit
@@ -461,7 +465,8 @@ def partition(
         raise ValueError("use float32 or float64 output")
     if search is not None and strategy != "cost":
         raise ValueError("device planning requires the cost strategy")
-    if strategy not in ("first", "cost") or not isfinite(max_error) or max_error < 0:
+    extrusion = strategy in ("prism", "prism-triangles")
+    if (not extrusion and strategy not in ("first", "cost")) or not isfinite(max_error) or max_error < 0:
         raise ValueError("invalid strategy or error budget")
     if any(type(n) is not int or n < 1 for n in (max_pieces, max_nodes)):
         raise ValueError("positive integer limits required")
@@ -488,6 +493,22 @@ def partition(
         volume = _six_volume(polys)
         if volume <= 0:
             raise ValueError("nonpositive oriented volume")
+        if extrusion:
+            from ._acd_extrusion import _partition
+
+            _embedded(x, t, polys, planes)
+            if np.max(np.abs(x)) > np.finfo(output_dtype).max or not np.array_equal(x, x.astype(output_dtype)):
+                raise _Unresolved("lossy prism packing")
+            reason = "expected two cap levels"
+            for axis in range(3):
+                if len(np.unique(x[:, axis])) == 2:
+                    try:
+                        return _partition(
+                            points, polys, planes, volume, axis, scale, max_pieces, output_dtype, strategy == "prism"
+                        )
+                    except _Unresolved as exc:
+                        reason = str(exc)
+            raise _Unresolved(reason)
         direct = _strict_hull(x, t, planes, output_dtype)
         if direct is not None:
             return Partition("accepted", "partition", scale, (direct,), 1)
