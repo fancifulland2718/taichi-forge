@@ -9,7 +9,7 @@ from ._compound_exact import _blocks, _ints, _sub, _units
 from ._sweep_exact import events
 
 
-def _rays(vertices, faces, modes, row, scale):
+def _rays(vertices, faces, modes, row, scale, *, ratio=False):
     o, d, start, stop = row[:3], row[3:6], row[6], row[7]
     if not any(d):
         return
@@ -26,7 +26,8 @@ def _rays(vertices, faces, modes, row, scale):
             continue
         e = (_dot(_cross(y, z), d), _dot(_cross(z, x), d), _dot(_cross(x, y), d))
         if all(v * den >= 0 for v in e):
-            t = float(np.float32(float(Fraction(h, den))))
+            depth = Fraction(h, den)
+            t = depth if ratio else float(np.float32(float(depth)))
             yield 1, t, t, j, False, den < 0, [v / den for v in e]
 
 
