@@ -138,3 +138,27 @@ def test_box_graph_and_archive(tmp_path):
                 inputs["p"].write(array.array("f", src.ravel()))
                 run()
                 check(array.array("f", inputs["dst"].read()), offset)
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_rebase_before_inverse():
+    # Two rays have distinct world origins but identical inverse f32 origins
+    # in a poorly placed local frame. A larger world box cannot separate them.
+    x = np.float32(1024)
+    delta = np.float32(2**-16)
+    assert x - delta == x + delta
+    data = ti.geometry.SurfaceData.box([0.125, 0.25, 0.125])
+    center = np.array([float(x) + 0.125, 0, 0])
+    source = data.positions.astype(float) + center
+    r, b = np.eye(3), np.array([-float(x), 0, 0])
+    local = source - center
+    pose = rigid_poses([np.column_stack((r, b + r @ center))])
+    asset = Copies(ti.geometry.SurfaceData(local, data.triangles, data.uv, data.uv_indices, data.normal_indices))
+    boxes = ti.ndarray(ti.f32, (1, 2, 3))
+    update_boxes(pose, asset.local, boxes, 0, 1)
+    rays = upload([[dx, 0.037, 1, 0, 0, -1, 0, 2, 1] for dx in (-delta, delta)])
+    ids, values = ti.ndarray(ti.i32, (2, 4)), ti.ndarray(ti.f32, (2, 12))
+    asset.trace(pose, boxes, rays, ids, values)
+    np.testing.assert_array_equal(ids.to_numpy()[:, 0], [-1, 0])
+    np.testing.assert_array_equal(ids.to_numpy()[:, 2], [0, 1])
+    np.testing.assert_allclose(values.to_numpy()[1, 9:12], [delta, 0.037, 0.125], atol=1e-7)
