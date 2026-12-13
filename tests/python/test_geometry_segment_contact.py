@@ -214,3 +214,19 @@ def test_turning_segments():
             t = 0.5 - radius / np.sqrt(0.25 - (rate * radius) ** 2)
             assert w[0] == CONTACT and w[1] <= t <= w[2]
             assert w[4] <= 32
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_input_precision_and_uncertain_bound():
+    # A shared origin can cost the input a representable gap.
+    small = trajectory(2.0**-19)
+    world = small.astype(float)
+    world[:, 2] += 256.0
+    y = results([small, world.astype("f"), (world - [0, 0, 256]).astype("f")], 0.0)
+    np.testing.assert_array_equal(y[:, 0], [CLEAR, BAND, CLEAR])
+
+    # A tiny transverse speed with a large tangential extent may not
+    # certify a strict interior witness even when the analytic root exists.
+    large = trajectory(-0.75)
+    large[:, :2] *= 2.0**45
+    assert results([large], 0.125)[0, 0] in (UNRESOLVED, BAND)
