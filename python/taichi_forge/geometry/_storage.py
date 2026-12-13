@@ -1,4 +1,5 @@
 import numpy as _np
+
 import taichi_forge as _ti
 
 
@@ -15,14 +16,20 @@ def _field(values):
     return result
 
 
+def _vector_table(values):
+    vector = isinstance(values, _ti.VectorNdarray) or (isinstance(values, _ti.MatrixField) and values.ndim == 1)
+    if not vector or values.n != 3 or values.dtype != _ti.f32:
+        raise TypeError("expected a Field or Ndarray of vec3f")
+    values._check_runtime()
+    if isinstance(values, _ti.Field) and any(values.snode.ptr.offset):
+        raise ValueError("position Fields must be zero-based")
+
+
 def _positions(values, count=None):
     if isinstance(values, (_ti.Field, _ti.Ndarray)):
-        vector = isinstance(values, _ti.VectorNdarray) or (isinstance(values, _ti.MatrixField) and values.ndim == 1)
-        if not vector or values.n != 3 or values.dtype != _ti.f32 or len(values.shape) != 1:
+        _vector_table(values)
+        if len(values.shape) != 1:
             raise TypeError("expected a rank-one Field or Ndarray of vec3f")
-        values._check_runtime()
-        if isinstance(values, _ti.Field) and any(values.snode.ptr.offset):
-            raise ValueError("position Fields must be zero-based")
         if values.shape[0] == 0 or (count is not None and values.shape[0] != count):
             raise ValueError("vertex count does not match topology")
         return values
