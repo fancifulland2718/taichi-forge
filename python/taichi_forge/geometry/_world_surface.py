@@ -146,11 +146,12 @@ class WorldSurface:
                             match += q.weights[j]
                     if match != h.weights[k]:
                         same = False
-                shared = h.shared | q.shared | ti.cast(same, ti.i32)
                 ambiguous = h.ambiguous | q.ambiguous | ti.cast(not same, ti.i32)
                 if q.face < h.face:
                     h = q
-                h.shared, h.ambiguous = shared, ambiguous
+                # Shared means all minimizers map to one weighted support.
+                # A mixed tie stays ambiguous under any partition of the scan.
+                h.shared, h.ambiguous = 1 - ambiguous, ambiguous
         return h
 
     @ti.func

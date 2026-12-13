@@ -161,3 +161,32 @@ def test_distinct_depths_round_to_same_f32_distance():
         return ti.Vector([a.face, a.ambiguous, b.face, b.normal_valid])
 
     np.testing.assert_array_equal(compare(), [0, 1, 1, 1])
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_mixed_ties_are_not_unambiguous_shared_features():
+    # A covers the query on its own. Two other equidistant triangles
+    # meet along a diagonal. A distant triangle separates the two blocks.
+    x = np.array(
+        [[0, 0, 0], [2, 0, 0], [0, 2, 0], [0, 0, 5], [2, 0, 5], [0, 2, 5], [0, 0, 2], [1, 0, 2], [0, 1, 2], [1, 1, 2]],
+        "f",
+    )
+    mesh = ti.Mesh(x, np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8], [7, 9, 8]]))
+    v, f = [ti.Vector.field(3, ti.f32, shape=len(x)) for _ in range(2)]
+    centers = ti.Vector.field(3, ti.f32, shape=(1, 1))
+    centers[0, 0] = [0.5, 0.5, 1.0]
+    for rows in ([0, 1, 2, 3], [2, 3, 0, 1], [2, 0, 3, 1]):
+        view = WorldSurface(mesh.faces, 1, mesh.positions, v, f, rows=rows)
+        blocks = SphereBlocks(view, centers, 0.5, block=2, capacity=2)
+        view.update_all()
+        blocks.prepare()
+
+        @ti.kernel
+        def flags() -> ti.math.ivec4:
+            a = view.sphere(0, centers[0, 0], 0.5)
+            b = blocks.sphere(0, 0)
+            return ti.Vector(
+                [a.face + b.face, a.shared + b.shared, a.ambiguous + b.ambiguous, a.normal_valid + b.normal_valid]
+            )
+
+        np.testing.assert_array_equal(flags(), [0, 0, 2, 0])
