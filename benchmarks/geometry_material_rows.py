@@ -133,13 +133,27 @@ def profile(worlds, layout, concentrated, reps, width=4, reuse=False):
         for i in range(-2, reps):
             flip[0] = i % 2
             for key in order:
-                samples[key].append(measured(tasks[key]))
+                elapsed = measured(tasks[key])
+                if i >= 0:
+                    samples[key].append(elapsed)
             order = order[1:] + order[:1]
         return {key: q(seq) for key, seq in samples.items()}
 
     fixed = compare({m: lambda m=m: frame(m) for m in methods})
     apply = compare({m: lambda m=m: rows.apply(method=m) for m in methods})
-    parts = compare({"clear": clear, "refresh": lambda: rows.refresh(other if flip[0] else weights, None)})
+
+    def readback():
+        read(summary)
+        summary.to_numpy()
+
+    parts = compare(
+        {
+            "clear": clear,
+            "refresh": lambda: rows.refresh(other if flip[0] else weights, None),
+            "readback": readback,
+            "idle_sync": ti.sync,
+        }
+    )
     changed = compare({m: lambda m=m: frame(m, refresh=True) for m in methods})
     full = compare({m: lambda m=m: frame(m, change=True) for m in methods})
     construction = {"support": [], "stable": [], "shared": []}
