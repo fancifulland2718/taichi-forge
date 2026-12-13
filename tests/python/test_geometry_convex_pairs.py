@@ -85,6 +85,7 @@ def test_square_stroke_not_endpoints_or_hull():
     q[:2, 2] = 0.012
     h = clearance(a, b, pairs, q, exact_budget=4)
     assert list(h.state) == [CLEAR, HIT, CLEAR, CLEAR]
+    assert b.overlaps(np.array([[0.0, 0.0, 0.0, 0.00075, 0.0]], "f")).state[0] == CLEAR
     assert h.intersect[1] and h.ambiguous[0] and 0 < h.fraction[1] < 1
     expected = float(np.float32(0.001)) - float(np.float32(0.00075))
     assert h.lower[0] <= expected <= h.upper[0]
@@ -100,6 +101,15 @@ def test_square_stroke_not_endpoints_or_hull():
     assert resolved.refined[1] and resolved.intersect[1]
     # A competing block cannot be discarded just because a witness exists.
     assert limited.work[1, 4] > 1
+    # The f32 representation of -4 mm is still outside the stored lip.
+    # A final dyadic displacement makes this an exact endpoint touch.
+    p[1, 2, 3] = -0.004
+    a.update(p)
+    lip = np.zeros((1, 4), "f")
+    assert clearance(a, b, pairs[1:2], lip).lower[0] > 0
+    lip[0, 2] = -float(p[1, 2, 3]) - float(np.float32(0.003)) - float(np.float32(0.001))
+    edge = clearance(a, b, pairs[1:2], lip, exact_budget=1)
+    assert edge.state[0] == HIT and edge.fraction[0] == 1.0
     p[0, 0, 3] = 0.0003
     a.update(p)
     assert clearance(a, b, pairs, q, exact_budget=4).state[0] == HIT
@@ -130,3 +140,24 @@ def test_interior_edges_and_thin_faces():
     q = np.array([[0, 0, 0, 2.0**-22]], "f")
     h = clearance(c, c, [[0, 1]], q, exact_budget=1)
     assert h.state[0] == HIT and h.lower[0] == h.upper[0] == 2.0**-22
+
+
+@test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)
+def test_pending_competitor_under_short_budget():
+    # Zero initial direction selects vertex zero in both pieces. The first
+    # certificate is tight, while the second block needs another iteration.
+    a = Compound([box()], 1)
+    first = box(center=(-2.5, 0, 0))
+    order = np.arange(8)
+    order[:2] = [1, 0]
+    b = Compound([Piece(first.vertices[order], order[first.triangles], (), ()), box(center=(2.25, 0, 0))], 1)
+    ix = np.zeros((2, 2), "i")
+    q = np.zeros((2, 4), "f")
+    q[:, 3] = [0.3, 0.55]
+    raw = clearance(a, b, ix, q, steps=1)
+    assert list(raw.state) == [UNKNOWN, HIT]
+    assert (raw.blocks[:, 1] == 0).all() and not raw.converged.any() and raw.ambiguous.all()
+    assert (raw.pending <= 0.25).all() and (raw.upper >= 0.5).all()
+    h = clearance(a, b, ix, q, steps=1, exact_budget=2)
+    assert (h.state == HIT).all() and h.converged.all()
+    assert (h.blocks[:, 1] == 1).all() and (h.upper == 0.25).all()
