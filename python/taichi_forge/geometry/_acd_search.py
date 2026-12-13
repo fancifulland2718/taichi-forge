@@ -1,0 +1,194 @@
+"""Bounded, reusable Taichi cut search. Only the proposed plane IDs cross back.
+
+The polygon soup here is a scratch representation for ranking. The exact
+builder replays eligible planes and constructs closed cells independently.
+"""
+
+import numpy as np
+import taichi_forge as ti
+
+
+@ti.func
+def _height(p, q):
+    d = p.xyz.dot(q) + p.w
+    # Normalized scoring coordinates only. This dead band cannot admit geometry.
+    return ti.select(ti.abs(d) < 1.0e-6, 0.0, d)
+
+
+@ti.kernel
+def _level(
+    poly: ti.types.ndarray(dtype=ti.math.vec3, ndim=3),
+    sizes: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    planes: ti.types.ndarray(dtype=ti.math.vec4, ndim=1),
+    scores: ti.types.ndarray(dtype=ti.math.ivec3, ndim=2),
+    winner: ti.types.ndarray(dtype=ti.i32, ndim=1),
+    first: ti.i32,
+    end: ti.i32,
+    nt: ti.i32,
+    nc: ti.i32,
+    nreflex: ti.i32,
+    expand: ti.i32,
+):
+    for pair in range((end - first) * nc):
+        node = first + pair // nc
+        c = pair % nc
+        lhs, rhs, both, same = 0, 0, 0, 0
+        if node == 0 or winner[ti.max(0, (node - 1) // 2)] >= 0:
+            p = planes[c]
+            for i in range(nt):
+                size = sizes[node, i]
+                if size >= 3:
+                    low, high = 0, 0
+                    for j in range(size):
+                        s = _height(p, poly[node, i, j])
+                        low = low | ti.cast(s < 0, ti.i32)
+                        high = high | ti.cast(s > 0, ti.i32)
+                    lhs += low
+                    rhs += high
+                    both += low & high
+                    same += 1 - (low | high)
+        # Reflex candidates first. Within a class remove coplanar patches,
+        # avoid fragmentation and balance the children. Plane ID breaks ties.
+        rank = ti.select(c < nreflex, nt + 1, 0) + same
+        scores[node, c] = ti.Vector([ti.select(same > 0 and lhs > 0 and rhs > 0, rank, 0), both, ti.max(lhs, rhs)])
+    for node in range(first, end):
+        best = ti.Vector([0, 0, 0])
+        selected = -1
+        for c in range(nc):
+            v = scores[node, c]
+            if v.x > best.x or (v.x == best.x and (v.y < best.y or (v.y == best.y and v.z < best.z))):
+                selected = c
+                best = v
+        winner[node] = selected
+    # Two independently owned output rows per input triangle. Each halfspace
+    # can add at most one vertex to an exact convex polygon. If rounding would
+    # exceed the reserved row, discard the prediction for this fragment.
+    for row in range((end - first) * nt * 2 * expand):
+        node = first + row // (2 * nt)
+        side = row % 2
+        index = (row // 2) % nt
+        child = 2 * node + side + 1
+        size = sizes[node, index]
+        write = 0
+        if winner[node] >= 0 and size >= 3:
+            p = planes[winner[node]] * ti.cast(1 - 2 * side, ti.f32)
+            a = poly[node, index, size - 1]
+            da = _height(p, a)
+            for j in range(size):
+                b = poly[node, index, j]
+                db = _height(p, b)
+                if da * db < 0:
+                    if write < poly.shape[2]:
+                        poly[child, index, write] = a + (da / (da - db)) * (b - a)
+                    write += 1
+                if db <= 0:
+                    if write < poly.shape[2]:
+                        poly[child, index, write] = b
+                    write += 1
+                a, da = b, db
+        sizes[child, index] = ti.select(write <= poly.shape[2], write, 0)
+
+
+@ti.kernel
+def _seed(
+    tri: ti.types.ndarray(dtype=ti.math.vec3, ndim=2),
+    poly: ti.types.ndarray(dtype=ti.math.vec3, ndim=3),
+    sizes: ti.types.ndarray(dtype=ti.i32, ndim=2),
+    nt: ti.i32,
+):
+    for i in range(nt):
+        sizes[0, i] = 3
+        for j in ti.static(range(3)):
+            poly[0, i, j] = tri[i, j]
+
+
+class CutSearch:
+    """One serial-use workspace per initialized runtime. No CUDA dependencies."""
+
+    def __init__(self, faces, candidates, depth=5):
+        if not 1 <= depth <= 12 or min(faces, candidates) < 1:
+            raise ValueError("invalid search capacity")
+        nodes = (1 << depth) - 1
+        width = depth + 2
+        self.depth = depth
+        self.capacity = (faces, candidates)
+        self.bytes = 4 * (nodes * (faces * (3 * width + 1) + 3 * candidates + 1) + faces * 9 + 4 * candidates)
+        if self.bytes > 256 * 1024**2:
+            raise ValueError("reduce the search depth or capacities")
+        self.tri = ti.Vector.ndarray(3, ti.f32, (faces, 3))
+        self.planes = ti.Vector.ndarray(4, ti.f32, candidates)
+        self.poly = ti.Vector.ndarray(3, ti.f32, (nodes, faces, width))
+        self.sizes = ti.ndarray(ti.i32, (nodes, faces))
+        self.scores = ti.Vector.ndarray(3, ti.i32, (nodes, candidates))
+        self.winner = ti.ndarray(ti.i32, nodes)
+
+    def upload(self, triangles, planes):
+        rows, cols = self.capacity
+        if len(triangles) > rows or len(planes) > cols:
+            raise ValueError("search capacity exceeded")
+        xyz = np.zeros((rows, 3, 3), np.float32)
+        eq = np.zeros((cols, 4), np.float32)
+        xyz[: len(triangles)] = triangles
+        eq[: len(planes)] = planes
+        self.tri.from_numpy(xyz)
+        self.planes.from_numpy(eq)
+
+    def dispatch(self, nt, nc, nreflex):
+        rows, cols = self.capacity
+        if not (0 < nt <= rows and 0 < nc <= cols and 0 <= nreflex <= nc):
+            raise ValueError("invalid active search shape")
+        _seed(self.tri, self.poly, self.sizes, nt)
+        for level in range(self.depth):
+            first = (1 << level) - 1
+            end = 2 * first + 1
+            _level(
+                self.poly,
+                self.sizes,
+                self.planes,
+                self.scores,
+                self.winner,
+                first,
+                end,
+                nt,
+                nc,
+                nreflex,
+                int(level + 1 < self.depth),
+            )
+
+    def plan(self, x, t, candidates, reflex, scale):
+        center = x.min(0)
+        # Convert homogeneous integer planes to local coordinates, preserving
+        # their canonical orientation. Divide before casting large integers.
+        eq = []
+        for p in candidates:
+            n = max(map(abs, p[:3]))
+            v = np.array([c / n for c in p[:3]])
+            eq.append((*v, (p[3] / n + v @ center) / scale))
+        if not np.isfinite(eq).all():
+            raise ValueError("rescale search coordinates")
+        self.upload(((x - center) / scale)[t], eq)
+        self.dispatch(len(t), len(eq), sum(p in reflex for p in candidates))
+        return self.winner.to_numpy()
+
+
+@ti.kernel
+def occupied_distances(
+    tris: ti.types.ndarray(ndim=2, dtype=ti.math.vec3),
+    ends: ti.types.ndarray(ndim=1, dtype=ti.i32),
+    probes: ti.types.ndarray(ndim=1, dtype=ti.math.vec3),
+    result: ti.types.ndarray(ndim=1, dtype=ti.f32),
+):
+    # Unsigned distance to occupied union. An interior triangulation seam
+    # may witness membership, but never contributes positive separation.
+    for i in range(probes.shape[0]):
+        q = probes[i]
+        best = ti.math.inf
+        for part in range(ends.shape[0] - 1):
+            outside = False
+            d2 = ti.math.inf
+            for j in range(ends[part], ends[part + 1]):
+                a, b, c = tris[j, 0], tris[j, 1], tris[j, 2]
+                outside = outside or (b - a).cross(c - a).dot(q - a) > 0
+                d2 = ti.min(d2, ti.geometry.closest_point_triangle(q, a, b, c).distance_squared)
+            best = ti.min(best, ti.select(outside, d2, 0.0))
+        result[i] = ti.sqrt(best)

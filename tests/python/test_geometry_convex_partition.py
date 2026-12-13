@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
+from tests import test_utils
 
 pytest.importorskip("scipy")
 from scipy.spatial import ConvexHull
@@ -103,3 +104,33 @@ def test_bad_input_and_ambiguous_support():
         check(x, t, ans, len(ans.pieces))
     else:
         assert ans.status == "inconclusive" and not ans.pieces
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_internal_cut_search_and_reuse():
+    from taichi_forge.geometry._acd_search import CutSearch
+
+    search = CutSearch(180, 12, depth=5)
+    for kind, n in [("hole", 4), ("slot", 3), ("skew", 4), ("hole", 4)]:
+        v, t = fixture(kind)
+        result = cook(v, t, n, max_error=1e-10, search=search)
+        check(v, t, result, n)
+        assert result.planned == n and result.fallback == 0
+        assert [p.cuts for p in result.pieces] == [p.cuts for p in cook(v, t, n, max_error=1e-10).pieces]
+    v, t = windows(4)
+    r = cook(v, t, 7, search=CutSearch(len(t), 12, depth=1))
+    check(v, t, r, 7)
+    assert r.planned > 0 and r.fallback > 0
+    v, t = fixture()
+    short = cook(v, t, 4, search=CutSearch(2, 1))
+    assert short.status == "inconclusive" and "capacity" in short.reason and not short.pieces
+    from taichi_forge.geometry._acd_search import occupied_distances
+
+    pieces = cook(v, t, 4, search=search).pieces
+    v = np.concatenate([p.vertices[p.triangles] for p in pieces]).astype("f")
+    ends = np.cumsum([0] + [len(p.triangles) for p in pieces]).astype("i")
+    q, ref = next(sweep("hole"))
+    q = np.vstack((q, [[0.03, 0.02, 0]])).astype("f")
+    out = np.empty(len(q), "f")
+    occupied_distances(v, ends, q, out)
+    np.testing.assert_allclose(out, np.r_[ref, 0.0], atol=2e-8, rtol=0)

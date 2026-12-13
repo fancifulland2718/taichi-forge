@@ -29,6 +29,8 @@ class Partition:
     nodes: int = 0
     voids: int = 0
     merged: int = 0
+    planned: int = 0
+    fallback: int = 0
 
 
 class _Unresolved(Exception):
@@ -257,13 +259,17 @@ def _cost(plane, fragments, reflex):
     return plane not in reflex, -coincident, split, max(left, right), plane
 
 
-def partition(topology, positions, *, max_pieces, max_error=0.0, max_nodes=127, strategy="cost"):
+def partition(topology, positions, *, max_pieces, max_error=0.0, max_nodes=127, strategy="cost", search=None):
     """Conservative occupied-set approximation of one outward closed shell.
 
     On acceptance both directed distances are <= max_error in input units.
+    Optional CutSearch ranks cuts on the initialized backend. Only real
+    intersecting boundary planes are eligible, regardless of score precision.
     This is not a surface, clearance, mass or contact guarantee. A node limit
     or a missed piece budget is inconclusive, never proof of infeasibility.
     """
+    if search is not None and strategy != "cost":
+        raise ValueError("device planning requires the cost strategy")
     if strategy not in ("first", "cost") or not isfinite(max_error) or max_error < 0:
         raise ValueError("invalid strategy or error budget")
     if any(type(n) is not int or n < 1 for n in (max_pieces, max_nodes)):
@@ -273,7 +279,7 @@ def partition(topology, positions, *, max_pieces, max_error=0.0, max_nodes=127, 
         raise ValueError("expected finite float32/64 vertex triples")
     x = x.astype(float)
     t = topology.triangles
-    nodes = 0
+    nodes = planned = fallback = 0
     with np.errstate(over="ignore"):
         scale = float(np.ptp(x, axis=0).max()) if len(x) else 0.0
     if not isfinite(scale):
@@ -299,9 +305,15 @@ def partition(topology, positions, *, max_pieces, max_error=0.0, max_nodes=127, 
                 if any(_dot(planes[i], q) > 0 for q in polys[j]):
                     reflex.add(_key(planes[i]))
         source = {_key(p): i for i, p in enumerate(planes)}
+        candidates = sorted(set(source) - {_key(p) for p in root}, key=lambda p: (p not in reflex, p))
+        plan = None
+        if search is not None and candidates:
+            if len(t) > search.capacity[0] or len(candidates) > search.capacity[1]:
+                raise _Unresolved("search capacity exceeded")
+            plan = search.plan(x, t, candidates, reflex, scale)
 
-        def visit(cell, fragments, path):
-            nonlocal nodes
+        def visit(cell, fragments, path, node):
+            nonlocal nodes, planned, fallback
             nodes += 1
             if nodes > max_nodes or len(path) > 96:
                 raise _Unresolved("search budget")
@@ -315,7 +327,17 @@ def partition(topology, positions, *, max_pieces, max_error=0.0, max_nodes=127, 
                 if signs.pop():
                     return [(cell, tuple(fragments), path)], [_vertices(cell)], [], _six_volume(cell.values()), 0
                 return [], [], [_vertices(cell)], F(0), 0
-            p = min(choices) if strategy == "first" else min(choices, key=lambda q: _cost(q, fragments, reflex))
+            proposal = None
+            if plan is not None and 0 <= node < len(plan) and plan[node] >= 0:
+                proposal = candidates[plan[node]]
+            if proposal in choices:
+                p = proposal
+                planned += 1
+            else:
+                # Invalidate the entire speculative subtree on disagreement.
+                node = -1
+                fallback += int(plan is not None)
+                p = min(choices) if strategy == "first" else min(choices, key=lambda q: _cost(q, fragments, reflex))
             leaves, full, voids = [], [], []
             total = F(0)
             material = F(0)
@@ -329,7 +351,10 @@ def partition(topology, positions, *, max_pieces, max_error=0.0, max_nodes=127, 
                     if len(patch) >= 3:
                         clipped[i] = patch
                 children, inside, outside, v, count = visit(
-                    part, clipped, path + ((source[p], sign if planes[source[p]] == p else -sign),)
+                    part,
+                    clipped,
+                    path + ((source[p], sign if planes[source[p]] == p else -sign),),
+                    2 * node + (1 if sign < 0 else 2) if node >= 0 else -1,
                 )
                 leaves.extend(children)
                 full.extend(inside)
@@ -343,16 +368,34 @@ def partition(topology, positions, *, max_pieces, max_error=0.0, max_nodes=127, 
                 merged = 1
             return leaves, full, voids, material, merged
 
-        pieces, _, holes, material, merged = visit(root, dict(enumerate(polys)), ())
+        pieces, _, holes, material, merged = visit(root, dict(enumerate(polys)), (), 0)
         if material != volume:
             raise _Unresolved("material volume mismatch")
         if len(pieces) > max_pieces:
-            return Partition("inconclusive", f"found {len(pieces)} pieces over budget", scale, (), nodes, len(holes))
+            return Partition(
+                "inconclusive",
+                f"found {len(pieces)} pieces over budget",
+                scale,
+                (),
+                nodes,
+                len(holes),
+                0,
+                planned,
+                fallback,
+            )
         result = tuple(_emit(*item, budget) for item in pieces)
         return Partition(
-            "accepted", "bounded fill" if merged else "partition", scale, result, nodes, len(holes), merged
+            "accepted",
+            "bounded fill" if merged else "partition",
+            scale,
+            result,
+            nodes,
+            len(holes),
+            merged,
+            planned,
+            fallback,
         )
     except _Unresolved as e:
-        return Partition("inconclusive", str(e), scale, (), nodes)
+        return Partition("inconclusive", str(e), scale, (), nodes, 0, 0, planned, fallback)
     except ValueError as e:
         return Partition("rejected", str(e), scale, (), nodes)

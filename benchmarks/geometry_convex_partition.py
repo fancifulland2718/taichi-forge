@@ -76,29 +76,6 @@ def sweep(kind):
         )
 
 
-@ti.kernel
-def distances(
-    tris: ti.types.ndarray(ndim=2, dtype=ti.math.vec3),
-    ends: ti.types.ndarray(ndim=1, dtype=ti.i32),
-    probes: ti.types.ndarray(ndim=1, dtype=ti.math.vec3),
-    result: ti.types.ndarray(ndim=1, dtype=ti.f32),
-):
-    # Unsigned distance to occupied union. An interior triangulation seam
-    # may witness membership, but never contributes positive separation.
-    for i in range(probes.shape[0]):
-        q = probes[i]
-        best = ti.math.inf
-        for part in range(ends.shape[0] - 1):
-            outside = False
-            d2 = ti.math.inf
-            for j in range(ends[part], ends[part + 1]):
-                a, b, c = tris[j, 0], tris[j, 1], tris[j, 2]
-                outside = outside or (b - a).cross(c - a).dot(q - a) > 0
-                d2 = ti.min(d2, ti.geometry.closest_point_triangle(q, a, b, c).distance_squared)
-            best = ti.min(best, ti.select(outside, d2, 0.0))
-        result[i] = ti.sqrt(best)
-
-
 def host_distance(pieces, probes):
     """Independent vectorized edge and face projection on the CPU."""
     best = np.full(len(probes), np.inf)
@@ -119,3 +96,150 @@ def host_distance(pieces, probes):
             best[inside] = np.minimum(best[inside], abs(d[inside]))
         best[~outside] = 0
     return best
+
+
+def timing(fn, n, sync=False):
+    from time import perf_counter
+
+    samples = []
+    for _ in range(n):
+        start = perf_counter()
+        fn()
+        if sync:
+            ti.sync()
+        samples.append(1000 * (perf_counter() - start))
+    return np.percentile(samples, [50, 99]).round(5).tolist()
+
+
+def profile(arch):
+    from benchmarks.geometry_ray_precision import identity
+    from taichi_forge.geometry._acd_search import CutSearch, occupied_distances
+    from time import perf_counter
+    import tracemalloc
+
+    ti.init(arch=arch, enable_fallback=False, offline_cache=False)
+    assert ti.cfg.arch == arch
+    print("device", identity(arch))
+
+    class MeasuredSearch(CutSearch):
+        def upload(self, *args):
+            self.inputs = args
+            super().upload(*args)
+
+        def dispatch(self, *args):
+            self.shape = args
+            super().dispatch(*args)
+
+    for kind in ("hole", "slot", "skew", "windows", "transposed"):
+        if kind in ("windows", "transposed"):
+            x, t = windows(8)
+            if kind == "transposed":
+                x = x[:, [1, 0, 2]]
+                t = t[:, ::-1]
+        else:
+            x, t = fixture(kind)
+
+        def make(mode, search=None):
+            return partition(
+                ti.geometry.SurfaceTopology(len(x), t),
+                x,
+                max_pieces=40,
+                max_error=1.0e-10,
+                strategy=mode,
+                search=search,
+            )
+
+        start = perf_counter()
+        cpu = make("cost")
+        print(kind, "host first ms", 1000 * (perf_counter() - start))
+        assert cpu.status == "accepted", cpu.reason
+        start = perf_counter()
+        ws = MeasuredSearch(len(t), 18 if kind in ("windows", "transposed") else 4, depth=6)
+        dev = make("cost", ws)
+        print(kind, "planned first ms", 1000 * (perf_counter() - start), "array bytes", ws.bytes)
+        assert dev.status == "accepted", dev.reason
+        simple = make("first")
+        assert simple.status == "accepted"
+        print(
+            kind,
+            "first/cost/planned count",
+            len(simple.pieces),
+            len(cpu.pieces),
+            len(dev.pieces),
+            "planned/fallback",
+            dev.planned,
+            dev.fallback,
+        )
+        for name, fn in [
+            ("first", lambda: make("first")),
+            ("cost", lambda: make("cost")),
+            ("planned", lambda: make("cost", ws)),
+        ]:
+            print(kind, name, "ms", timing(fn, 11))
+        print(
+            kind,
+            "plan ms upload/resident/read",
+            timing(lambda: ws.upload(*ws.inputs), 31, True),
+            timing(lambda: ws.dispatch(*ws.shape), 51, True),
+            timing(ws.winner.to_numpy, 31, True),
+        )
+        tracemalloc.start()
+        make("cost", ws)
+        print(kind, "peak traced host bytes", tracemalloc.get_traced_memory()[1])
+        tracemalloc.stop()
+        if kind in ("windows", "transposed"):
+            continue
+        trajectory = list(sweep(kind))
+        q = np.vstack([row[0] for row in trajectory]).astype("f")
+        oracle = np.hstack([row[1] for row in trajectory])
+        pieces = dev.pieces
+        hs = host_distance(pieces, q)
+        np.testing.assert_allclose(hs, oracle, rtol=0, atol=5e-10)
+        tri = np.vstack([p.vertices[p.triangles] for p in pieces]).astype("f")
+        ends = np.cumsum([0] + [len(p.triangles) for p in pieces]).astype("i")
+        triangles = ti.Vector.ndarray(3, ti.f32, tri.shape[:2])
+        offsets = ti.ndarray(ti.i32, ends.shape)
+        queries = ti.Vector.ndarray(3, ti.f32, len(q))
+        output = ti.ndarray(ti.f32, len(q))
+
+        def upload():
+            triangles.from_numpy(tri)
+            offsets.from_numpy(ends)
+            queries.from_numpy(q)
+
+        def query():
+            occupied_distances(triangles, offsets, queries, output)
+
+        upload()
+        print(kind, "first query ms", timing(query, 1, True)[0])
+        ds = output.to_numpy()
+        np.testing.assert_allclose(ds, oracle, rtol=0, atol=2e-8)
+        print(kind, "distance max m", abs(ds - oracle).max(), "queries", len(q))
+        for radius in [0.00075, 0.0011]:
+            for margin in [0.0, 0.00005]:
+                hit = ds <= radius + margin
+                np.testing.assert_array_equal(hit, oracle <= radius + margin)
+                print(
+                    kind,
+                    radius,
+                    margin,
+                    "first z m",
+                    [float(q[i, 2]) if any(row) else None for row in np.split(hit, 2) for i in [np.argmax(row)]],
+                )
+        print(
+            kind,
+            "ms numpy/upload/resident/read",
+            timing(lambda: host_distance(pieces, q), 7),
+            timing(upload, 31, True),
+            timing(query, 101, True),
+            timing(output.to_numpy, 31, True),
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=["cpu", "cuda", "vulkan"], default="cpu")
+    profile(getattr(ti, parser.parse_args().arch))
