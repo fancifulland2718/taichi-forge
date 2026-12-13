@@ -136,6 +136,9 @@ class Binding:
 
     def validate(self, mesh):
         """Synchronous check for a new configuration, without relocating."""
+        self._validated_positions(mesh)
+
+    def _validated_positions(self, mesh):
         if mesh._topology is not self._topology:
             raise ValueError("stale topology")
         x = _stored(mesh.positions.to_numpy())
@@ -145,6 +148,8 @@ class Binding:
             rows = ids if t.mapping is None else t.mapping[ids]
             if (_tet([points[k] for k in rows])[2] > 0) != positive:
                 raise ValueError("inverted cell")
+
+        return x
 
     def gather(self, values):
         v = np.asarray(values, dtype=float)
