@@ -163,3 +163,58 @@ def test_grid_rounded_nodes():
     np.testing.assert_array_equal(out[: len(p), 0], np.minimum(index, 22))
     np.testing.assert_array_equal(out[: len(p), 1], index == 23)
     assert np.all(out[: len(p), 2:] == 1) and np.all(out[len(p) :, 2:] == 0)
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_grid_local_residual_and_mask():
+    # An offset next to the central plane survives storage, but vanishes
+    # when the global quotient is rounded. Use the Y axis for this probe.
+    @ti.kernel
+    def sample(
+        v: ti.types.ndarray(ti.f32, 3),
+        m: ti.types.ndarray(ti.i32, 3),
+        first: ti.f32,
+        step: ti.f32,
+        points: ti.types.ndarray(ti.f32, 1),
+        out: ti.types.ndarray(ti.f32, 2),
+    ):
+        for i in range(points.shape[0]):
+            s = ti.geometry.grid_stencil(
+                ti.math.vec3(0, points[i], 0),
+                ti.math.vec3(0, first, 0),
+                ti.math.vec3(1, step, 1),
+                ti.math.ivec3(v.shape),
+            )
+            a = ti.geometry.sample_grid(v, s, m, gradient=True)
+            out[i, 0] = a.value
+            out[i, 1] = ti.cast(a.valid, ti.f32)
+            for k in ti.static(range(3)):
+                out[i, 2 + k] = ti.cast(a.gradient_valid[k], ti.f32)
+
+    for center, step in [(512, 2**-9), (16, 0.125), (83, 0.017)]:
+        h = np.float32(step)
+        first = -np.float32(center * h)
+        nodes = first + np.arange(2 * center + 1, dtype="f") * h
+        assert nodes[center] == 0
+        q = np.array([0, 2**-25, -(2**-24), -1e-12], np.float32)
+        v = np.zeros((2, len(nodes), 2), "f")
+        v[:, center + 1, :] = 1
+        m = np.ones_like(v, dtype=np.int32)
+        out = np.empty((len(q), 5), "f")
+        sample(v, m, first, h, q, out)
+        np.testing.assert_allclose(out[:3, 0], [0, float(q[1]) / nodes[center + 1], 0], rtol=1e-6)
+        assert out[:3, 1:].all()
+        # A non-node with a residual too small for 1-f32(frac)
+        # cannot safely use a zero coefficient.
+        assert not out[3, 1:].any()
+        for neighbour, expected in [((0, 1, 0), [0, 0, 0, 0]), ((1, 1, 0), [1, 0, 1, 1]), ((0, 1, 1), [1, 1, 1, 0])]:
+            m.fill(1)
+            dx, dy, dz = neighbour
+            m[dx, center + dy, dz] = 0
+            sample(v, m, first, h, q, out)
+            np.testing.assert_array_equal(out[1, 1:], expected)
+            np.testing.assert_array_equal(out[0, 1:], [1, 1, int(dx + dz != 0), 1])
+        m.fill(1)
+        m[0, center - 1, 0] = 0
+        sample(v, m, first, h, q, out)
+        assert not out[2, 1:].any() and out[0, 1:].all()

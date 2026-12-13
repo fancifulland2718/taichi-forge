@@ -15,6 +15,8 @@ def grid_stencil(p, first, spacing, shape):
     Pass vec3f positions and positive steps and an ivec3 shape. Each axis
     needs at least two distinct, representable samples. covered refers to
     the closed sample hull. valid also permits finite points outside it.
+    An interior fraction that rounds to a knot invalidates the stencil.
+    Physical derivatives use the declared axis steps.
     """
     base = ti.math.ivec3(0)
     fraction = ti.math.vec3(0)
@@ -49,9 +51,19 @@ def grid_stencil(p, first, spacing, shape):
                     knot = lo + ti.max(0.0, j * h)
                     cell = ti.cast(j, ti.i32) - ti.cast(x < knot, ti.i32)
                     base[a] = ti.math.clamp(cell, 0, n - 2)
-                    if x == knot:
-                        u = j
-                    fraction[a] = ti.math.clamp(u - ti.cast(base[a], ti.f32), 0.0, 1.0)
+                    # The global quotient can round to an integer even when
+                    # x differs from the node. Recover the local offset using
+                    # the stored endpoints, preserving true zero weights.
+                    left = lo + ti.max(0.0, ti.cast(base[a], ti.f32) * h)
+                    right = lo + ti.max(0.0, ti.cast(base[a] + 1, ti.f32) * h)
+                    ok = left <= x < right
+                    if ok and x > left:
+                        f = (x - left) / (right - left)
+                        if x - left > right - x:
+                            f = 1.0 - (right - x) / (right - left)
+                        ok = 0.0 < f < 1.0
+                        if ok:
+                            fraction[a] = f
                 else:
                     ok = False
         valid = valid and ok
