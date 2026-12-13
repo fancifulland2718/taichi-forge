@@ -154,6 +154,42 @@ def _pierces(a, b, c, d, x, y, z, w, scale):
 
 
 @ti.func
+def _turn(t, n, u, v, a, b, c, d, x, y, z, w, h, guard, nxt):
+    # For two interior points try the area-vector chord from the
+    # point/triangle example. A velocity estimate only chooses a horizon.
+    best = nxt
+    if 0.0 < u < 1.0 and 0.0 < v < 1.0 and n.norm() > 0.0 and nxt < 1.0:
+        normal = n / n.norm()
+        now = normal.dot(_point(a, b, c, d, u, v))
+        closing = now - normal.dot(_point(x, y, z, w, u, v))
+        if closing > 0.0 and now > h + guard:
+            dt = ti.min(1.0, 2.0 * (now - h - guard) / closing)
+            e, f, g, k = a + dt * (x - a), b + dt * (y - b), c + dt * (z - c), d + dt * (w - d)
+            first = (b - a).cross(c - a)
+            last = (f - e).cross(g - e)
+            scale = ti.max(first.norm(), last.norm())
+            if scale > 0.0:
+                if first.dot(normal) < 0.0:
+                    scale = -scale
+                m0, m1 = first / scale, last / scale
+                start_h = h * m0.norm() + guard
+                end_h = h * m1.norm() + guard
+                fraction = ti.f64(1.0)
+                # Each projection minus the length chord is quadratic.
+                # Take the lower of its secant and initial tangent.
+                for i in ti.static(range(4)):
+                    p, q = [a, b, c, d][i], [e, f, g, k][i]
+                    start = m0.dot(p) - start_h
+                    end = ti.min(m1.dot(q), m0.dot(q - p) + m1.dot(p)) - end_h
+                    if start <= 0.0:
+                        fraction = ti.f64(0.0)
+                    elif end <= 0.0:
+                        fraction = ti.min(fraction, start / (start - end))
+                best = ti.max(best, t + (1.0 - t) * dt * fraction - ti.f64(2.0**-46))
+    return best
+
+
+@ti.func
 def sweep(p0, q0, r0, s0, p1, q1, r1, s1, thickness, distance_tolerance=1.0e-8):
     """Sweep PQ against RS over [0,1]. Return a bracket or explicit status.
 
@@ -196,6 +232,7 @@ def sweep(p0, q0, r0, s0, p1, q1, r1, s1, thickness, distance_tolerance=1.0e-8):
             state, hi = INITIAL, lo
         else:
             nxt = _prefix(lo, direction, e, f, g, k, x, y, z, w, h, error)
+            nxt = _turn(lo, direction, u, v, e, f, g, k, x, y, z, w, h, guard, nxt)
             near = witness_bound <= h + ti.cast(tol, ti.f64)
             state = ti.select(near, BAND, UNRESOLVED)
             if near and (lo > 0.0 or nxt > 0.0):

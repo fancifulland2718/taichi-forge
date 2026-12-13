@@ -196,3 +196,21 @@ def test_sweep_graph_and_archive(tmp_path):
                 assert result[0] == state
                 if state == CONTACT:
                     assert result[1] <= 0.5 <= result[2]
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_turning_segments():
+    # Height above the y axis is (1/2 - t)/2, slope R*(t - 1/2).
+    # At the closest pair both parameters are interior throughout.
+    rows = []
+    rates = (8.0, 16.0, 32.0)
+    for r in rates:
+        a = np.array([[-2, 0, 0.25 + r], [2, 0, 0.25 - r], [0, -1, 0], [0, 1, 0]], "f")
+        rows.append(np.vstack((a, a * [1, 1, -1])))
+    h = 2.0**-7
+    for radius in (h, 0.0):
+        y = results(rows, radius)
+        for rate, w in zip(rates, y):
+            t = 0.5 - radius / np.sqrt(0.25 - (rate * radius) ** 2)
+            assert w[0] == CONTACT and w[1] <= t <= w[2]
+            assert w[4] <= 32
