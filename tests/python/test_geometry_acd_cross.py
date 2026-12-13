@@ -148,3 +148,41 @@ def test_unequal_boundaries(args):
     r = choose(b, spec, 36, policy="move")
     assert check(r.result.pieces, spec, guard=3.8e-6).passed
     audit(b, r.result)
+
+
+def test_four_point_face_interiors():
+    from benchmarks.geometry_acd_cross_projection import diagnostics, reference, sample
+
+    x, t, spec = seat()
+    result = build(x, t, spec, 36).result
+    coords, _, _ = sample()
+    assert any(set(map(tuple, coords)) <= set(map(tuple, p.vertices)) for p in result.pieces)
+    assert reference() < -1.0e-6
+    assert diagnostics() > 1.0e-6
+
+
+def test_pullback_after_changing_only_source_connectivity():
+    # Render the same affine data on two different source triangulations.
+    # A geometry-only cache would incorrectly reuse all 640 source IDs.
+    mappings = []
+    outputs = []
+    for pair in ((3, 2), (5, -3)):
+        x, t = shifted(*pair)
+        b = prepare(x, t)
+        r = choose(b, fit_case(), 32, policy="move").result
+        rows = [f for p in r.pieces for f in p.fragments]
+        b.verify(rows)
+        outputs.append(key(r.pieces))
+        mappings.append({(f.source, f.face) for f in rows})
+        attr = x.astype(float) @ np.array([3.0, -2.0, 7.0])
+        for f in rows:
+            w = np.mean([[u / sum(point) for u in point] for point in f.weights], axis=0)
+            src = t[f.source]
+            target = b.triangles[f.face]
+            xyz = b.positions[target]
+            p = w @ b.positions[src]
+            uv = np.linalg.lstsq((xyz[1:] - xyz[0]).T, p - xyz[0], rcond=None)[0]
+            v = np.r_[1.0 - sum(uv), uv]
+            assert min(v) >= -1.0e-12
+            assert abs(w @ attr[src] - v @ attr[target]) < 1.0e-14
+    assert outputs[0] == outputs[1] and mappings[0] != mappings[1]
