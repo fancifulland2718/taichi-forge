@@ -15,7 +15,7 @@ CLEAR, CONTACT, INITIAL, UNRESOLVED, BAND, INVALID = range(6)
 
 @ti.func
 def _ordinary(x):
-    # Reject non-finite and subnormal inputs before a backend can flush them.
+    # Check stored bits rather than relying on floating-point comparisons.
     bits = ti.bit_cast(x, ti.i32) & 0x7FFFFFFF
     return bits == 0 or (bits >= 0x00800000 and bits < 0x7F800000)
 
@@ -76,6 +76,46 @@ def _prefix(t, normal, u, v, r, x, y, z, limit):
 
 
 @ti.func
+def _rotating_prefix(t, normal, w, u, v, r, x, y, z, h, guard, best):
+    """Try a time-dependent separating direction for an interior projection."""
+    nxt = best
+    if w.min() > 0.0 and normal.norm() > 0.0 and best < 1.0:
+        n = normal / normal.norm()
+        # The closing speed proposes a horizon only. It cannot certify a step.
+        distance = w.dot(ti.Vector([n.dot(u), n.dot(v), n.dot(r)]))
+        closing = w.dot(ti.Vector([n.dot(u - x), n.dot(v - y), n.dot(r - z)]))
+        if distance > h + guard and closing > 0.0:
+            f = ti.min(ti.f64(1.0), 2.0 * (distance - h - guard) / closing)
+            a, b, c = u + f * (x - u), v + f * (y - v), r + f * (z - r)
+            first, last = (v - u).cross(r - u), (b - a).cross(c - a)
+            # Interpolate area vectors with a common scale. The interpolant
+            # need not be the actual normal. Its length is bounded by the
+            # chord between the two lengths, even if the winding changes.
+            scale = ti.max(first.norm(), last.norm())
+            if scale > 0.0:
+                if first.dot(n) < 0.0:
+                    scale = -scale
+                left, right = first / scale, last / scale
+                start_h = h * left.norm() + guard
+                end_h = h * right.norm() + guard
+                s = ti.f64(1.0)
+                for k in ti.static(range(3)):
+                    p, q = [u, v, r][k], [a, b, c][k]
+                    start = left.dot(p) - start_h
+                    # Each gap after subtracting the length chord is quadratic.
+                    # Its secant or its initial tangent is a lower bound.
+                    end = right.dot(q) - end_h
+                    tangent = left.dot(q - p) + right.dot(p) - end_h
+                    bound = ti.min(end, tangent)
+                    if start <= 0.0:
+                        s = ti.f64(0.0)
+                    elif bound <= 0.0:
+                        s = ti.min(s, start / (start - bound))
+                nxt = ti.max(nxt, t + (1.0 - t) * f * s - ti.f64(2.0**-46))
+    return nxt
+
+
+@ti.func
 def sweep(p0, a0, b0, c0, p1, a1, b1, c1, thickness):
     """Return a separation, first-contact bracket or explicit non-success.
 
@@ -92,7 +132,7 @@ def sweep(p0, a0, b0, c0, p1, a1, b1, c1, thickness):
     x, y, z = [ti.cast(p1, ti.f64) - ti.cast([a1, b1, c1][v], ti.f64) for v in ti.static(range(3))]
     speed = ti.max((x - a).norm(), (y - b).norm(), (z - c).norm())
     scale = ti.max(h, ti.max(ti.abs(a), ti.abs(b), ti.abs(c), ti.abs(x), ti.abs(y), ti.abs(z)).max())
-    # Use the size of the operands before cancellation. Guard support and
+    # Use the size of the relative operands before interpolation. Guard support and
     # convex witnesses in opposite directions. Never enlarge the thickness.
     guard = scale * ti.f64(2.0**-42)
     lower, upper, distance = ti.f64(0.0), ti.f64(1.0), ti.f64(0.0)
@@ -112,6 +152,7 @@ def sweep(p0, a0, b0, c0, p1, a1, b1, c1, thickness):
         else:
             near = distance + guard <= h + ti.f64(1.0e-8)
             nxt = _prefix(lower, normal, u, v, r, x, y, z, h + guard)
+            nxt = _rotating_prefix(lower, normal, w, u, v, r, x, y, z, h, guard, nxt)
             state = ti.select(near, BAND, UNRESOLVED)
             # For an ambiguous initial sample, require a strictly separated
             # start before reporting a later crossing.

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.examples.features.linear_contact import BAND, CLEAR, CONTACT, INITIAL, INVALID, query
+from taichi_forge.examples.features.linear_contact import BAND, CLEAR, CONTACT, INITIAL, INVALID, UNRESOLVED, query
 from taichi_forge.geometry._queries import _double_rays
 from tests import test_utils
 
@@ -76,6 +76,9 @@ def test_separation_witness_and_ambiguity():
     assert out[5, 1] <= 0.5 <= out[5, 2]
     assert out[6, 1] <= (0.375 - h) / 0.875 <= out[6, 2]
     assert run(rows[:1], -h)[0, 0] == INVALID
+    # Operand uncertainty exceeds the normal gap. A definite miss is unsafe.
+    large = inputs([0, 0, 0.5], [0, 0, -0.5], PLATE * 2.0**44)
+    assert run([large], h)[0, 0] == UNRESOLVED
     # Quantization erases this small positive gap before any query arithmetic.
     world = inputs([0, 0, h + 2.0**-24], [0, 0, h + 2.0**-24])
     world[:, 2] += 128.0
@@ -132,3 +135,21 @@ def test_sweep_graph_and_archive(tmp_path):
                 assert result[0] == state
                 if state == CONTACT:
                     assert result[1] <= 0.5 <= result[2]
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_turning_plane():
+    # The moving vertices lie on z = rate*(t-.5)*x. Until first contact
+    # the projection is interior and d = (.5-t)/2 / hypot(1,rate*(t-.5)).
+    rows = []
+    for rate in (8.0, 16.0, 32.0):
+        frame = np.array([[0, 0, 0.25], [-1, -1, rate / 2], [1, -1, -rate / 2], [0, 2, 0]], "f")
+        rows.append(np.vstack((frame, frame * [1, 1, -1])))
+    h = 2.0**-7
+    out = run(rows, h)
+    np.testing.assert_array_equal(out[:, 0], CONTACT)
+    for rate, row in zip((8.0, 16.0, 32.0), out):
+        root = 0.5 - h / np.sqrt(0.25 - (rate * h) ** 2)
+        assert row[1] <= root <= row[2]
+    zero = run(rows, 0.0)
+    assert np.all(zero[:, 0] == CONTACT) and np.all(zero[:, 1] <= 0.5) and np.all(zero[:, 2] >= 0.5)
