@@ -340,6 +340,20 @@ def _layout(x, t, points, volume, scale, dtype):
     return _Layout(x, t, points, volume, scale, dtype, triangles, patches, adj, tuple(order))
 
 
+def _section_source(topology, positions, max_error):
+    x = np.asarray(positions)
+    if x.dtype != np.float32 or x.shape != (topology.vertex_count, 3) or not np.isfinite(x).all():
+        raise ValueError("expected finite float32 triples")
+    if not np.isfinite(max_error) or max_error < 0:
+        raise ValueError("invalid error budget")
+    x = x.astype(float)
+    t = topology.triangles.copy()
+    points, polys, planes, volume = _admit(topology, x, t)
+    _embedded(x, t, polys, planes)
+    x.flags.writeable = t.flags.writeable = False
+    return x, t, points, planes, volume
+
+
 class SectionBuilder:
     """Internal host workspace for repeated plans on one immutable source.
 
@@ -349,16 +363,10 @@ class SectionBuilder:
     """
 
     def __init__(self, topology, positions, *, max_error):
-        x = np.asarray(positions)
-        if x.dtype != np.float32 or x.shape != (topology.vertex_count, 3) or not np.isfinite(x).all():
-            raise ValueError("expected finite float32 triples")
-        if not np.isfinite(max_error) or max_error < 0:
-            raise ValueError("invalid error budget")
-        x = x.astype(float)
-        t = topology.triangles.copy()
-        points, polys, planes, volume = _admit(topology, x, t)
-        _embedded(x, t, polys, planes)
-        x.flags.writeable = t.flags.writeable = False
+        x, t, points, _, volume = _section_source(topology, positions, max_error)
+        self._initialize(x, t, points, volume, max_error)
+
+    def _initialize(self, x, t, points, volume, max_error):
         self._layout = _layout(x, t, points, volume, float(np.ptp(x, axis=0).max()), np.float32)
         self._error = float(max_error)
         self._memo = {}
