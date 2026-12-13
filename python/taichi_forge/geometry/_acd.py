@@ -392,6 +392,50 @@ def _choose(choices, fragments, reflex):
     return min(choices, key=rank)
 
 
+def _strict_hull(x, triangles, planes, dtype):
+    """Certify an already indexed simplicial hull, or defer to exact admission.
+
+    Every triangle has to be an exposed facet with no other stored point on
+    its plane. A closed 2-manifold subset of these facets covers the whole
+    hull: every edge has both incident facets and the hull dual is connected.
+    This rules out crossings too. Never use the shortcut after lossy packing.
+    """
+    if len(set(planes)) != len(planes):
+        return None
+    magnitude = max(1.0, float(np.max(np.abs(x))))
+    if magnitude > np.finfo(dtype).max or magnitude > np.finfo(float).max / 16:
+        return None
+    packed = x.astype(dtype, copy=True)
+    if not np.array_equal(packed, x):
+        return None
+
+    # Exact integer normal divided by its largest component. For coordinates
+    # bounded by M >= 1 and normal components bounded by 1, errors in the
+    # rounded ratios, differences, products and two sums are respectively
+    # <= 6, 6, 6, 12 times eps*M to first order. Double that total and defer
+    # any ambiguous comparison, including underflow, to the general builder.
+    guard = 64 * np.finfo(float).eps * magnitude
+    step = max(1, 131072 // len(x))
+    for start in range(0, len(planes), step):
+        faces = triangles[start : start + step]
+        normals = []
+        for a, b, c, _ in planes[start : start + step]:
+            den = max(abs(a), abs(b), abs(c))
+            normals.append((a / den, b / den, c / den))
+        anchors = x[faces[:, 0]]
+        n = np.asarray(normals)
+        signed = (x[None, :, 0] - anchors[:, None, 0]) * n[:, None, 0]
+        for k in (1, 2):
+            signed += (x[None, :, k] - anchors[:, None, k]) * n[:, None, k]
+        signed[np.arange(len(faces))[:, None], faces] = -np.inf
+        if not np.all(signed < -guard):
+            return None
+    packed.setflags(write=False)
+    indices = triangles.copy()
+    indices.setflags(write=False)
+    return Piece(packed, indices, tuple(range(len(triangles))), ())
+
+
 def partition(
     topology,
     positions,
@@ -444,6 +488,9 @@ def partition(
         volume = _six_volume(polys)
         if volume <= 0:
             raise ValueError("nonpositive oriented volume")
+        direct = _strict_hull(x, t, planes, output_dtype)
+        if direct is not None:
+            return Partition("accepted", "partition", scale, (direct,), 1)
         _embedded(x, t, polys, planes)
         root = _hull(points)
         reflex = set()

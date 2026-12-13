@@ -227,3 +227,31 @@ def test_large_cost_ranking_against_scalar_oracle(monkeypatch):
     for a, b in zip(expected.pieces, ref.pieces):
         np.testing.assert_array_equal(a.vertices, b.vertices)
         assert a.source_faces == b.source_faces
+
+
+def test_already_convex_requires_strict_support(monkeypatch):
+    from taichi_forge.geometry import _acd as ac
+
+    k = np.arange(162)
+    z = 1.0 - 2.0 * (k + 0.5) / len(k)
+    phi = k * np.pi * (3.0 - np.sqrt(5.0))
+    r = np.sqrt(1.0 - z * z)
+    x = np.column_stack((r * np.cos(phi), r * np.sin(phi), z)).astype("f")
+    hull = ConvexHull(x)
+    faces = hull.simplices.copy()
+    a, b, c = x[faces].transpose(1, 0, 2)
+    reverse = np.sum(a * np.cross(b - a, c - a), axis=1) < 0
+    faces[reverse] = faces[reverse, ::-1]
+    with monkeypatch.context() as isolated:
+        isolated.setattr(ac, "_hull", lambda *_: pytest.fail("unexpected hull rebuild"))
+        result = cook(x, faces, 1, output_dtype=np.float32)
+    check(x, faces, result, 1)
+    np.testing.assert_array_equal(result.pieces[0].triangles, faces)
+    assert not np.shares_memory(result.pieces[0].vertices, x)
+    # Turn one vertex inward. Matching incidence and positive volume alone
+    # cannot establish support.
+    x[0] *= 0.1
+    assert cook(x, faces, 1, max_nodes=1).status != "accepted"
+    v = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0 + 2.0**-26]])
+    t = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+    assert cook(v, t, 1, output_dtype=np.float32, max_error=0).status == "inconclusive"
