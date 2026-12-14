@@ -56,3 +56,13 @@ synchronization measured the following p50 in microseconds (merge → rank 16).
 
 The CUDA 4096 p99 rose from 652 to 737 µs in this short sample.
 Keep ranking opt-in. No end-to-end solver or frame speedup is implied.
+
+## Indexed vector packing
+
+Call `ti.algorithms.pack_vector_rows(values, batch, rows, output, offset, stride)` at
+kernel scope. It gathers a batched vector field into caller-owned flat storage.
+Row `i` starts at `offset + i * stride`. For example, xyz and uv can share a
+five-element stride with offsets 0 and 3. Duplicate source indices are valid.
+Supply in-bounds rows, a stride at least as wide as the vector, enough space
+and disjoint output ranges. There is no implicit host readback. The caller
+retains the source and output until the last device consumer completes.

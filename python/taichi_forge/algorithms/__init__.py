@@ -8,3 +8,4 @@ from ._prepared_primitive import *
 from ._prepared_prefix_sort import *
 from ._prepared_compact import *
 from ._prepared_unique import *
+from ._vector_rows import pack_vector_rows as pack_vector_rows

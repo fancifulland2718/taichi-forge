@@ -449,6 +449,7 @@ user_api[ti.algorithms] = [
     "max_abs",
     "max_abs_delta",
     "nan_count",
+    "pack_vector_rows",
     "parallel_sort",
     "prepare_compact",
     "prepare_compact_columns",
