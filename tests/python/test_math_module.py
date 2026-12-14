@@ -181,3 +181,15 @@ def test_rotation3d():
     error += check_epsilon_equal(rotationEuler, rotationTest, 0.00001)
 
     assert error == 0
+
+
+@test_utils.test(require=ti.extension.data64, default_ip=ti.i64, debug=True)
+def test_literal_component_indices_keep_default_integer_width():
+    @ti.kernel
+    def probe() -> ti.i64:
+        v = ti.math.ivec3(2, 3, 5)
+        hi = 17179869184  # An ordinary literal still needs i64.
+        swapped = v.zy
+        tail = v[1:3]
+        return hi + v.x + v[1] + swapped.x + tail[1]
+    assert probe() == 2**34 + 15

@@ -1203,7 +1203,7 @@ class ASTTransformer(Builder):
                         .compiling_callable.ast_builder()
                         .expr_subscript(
                             node.value.ptr.ptr,
-                            make_expr_group(keygroup.index(node.attr)),
+                            impl._tensor_index_group(keygroup.index(node.attr)),
                             _ti_core.DebugInfo(impl.get_runtime().get_current_src_info()),
                         )
                     )
@@ -1211,7 +1211,7 @@ class ASTTransformer(Builder):
                     node.ptr = Expr(
                         _ti_core.subscript_with_multiple_indices(
                             node.value.ptr.ptr,
-                            [make_expr_group(keygroup.index(ch)) for ch in node.attr],
+                            [impl._tensor_index_group(keygroup.index(ch)) for ch in node.attr],
                             (attr_len,),
                             _ti_core.DebugInfo(impl.get_runtime().get_current_src_info()),
                         )
