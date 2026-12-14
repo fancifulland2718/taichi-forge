@@ -331,7 +331,13 @@ def test_graph_execution_domain_keeps_each_dispatch_launch_policy():
         for i in range(count):
             out[i] = i * 3 + 5
 
-    baseline = _OffloadExecutionPlan.from_task_manifests(fill.task_manifest(arrays[0]))
+    # Freeze the launch policy for the Graph's runtime-stride signature.
+    # A direct call on a contiguous array selects a different compiled kernel.
+    from taichi_forge.aot.utils import produce_injected_args_for_graph
+
+    symbol = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "out", ti.i32, ndim=1)
+    inputs = produce_injected_args_for_graph(fill._primal, (symbol,))
+    baseline = _OffloadExecutionPlan.from_task_manifests(fill.task_manifest(*inputs))
     (index,) = (
         task.task_index for task in baseline.tasks if task.task_kind == "range_for"
     )
