@@ -124,6 +124,7 @@ and requires explicit weights. See [grouped writes](cooperative.md).
 ## Experimental geometry inventory
 
 `from taichi_forge.geometry import experimental as g` has seven entries.
+See the [per-interface assessment and reproductions (Chinese)](geometry_experimental.zh.md).
 
 | Group | Exported names | Decision before stabilizing |
 | --- | --- | --- |

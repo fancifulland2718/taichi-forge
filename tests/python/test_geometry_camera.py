@@ -90,3 +90,24 @@ def test_perspective():
     np.testing.assert_allclose(a[:3], ref(0), atol=1e-7)
     np.testing.assert_allclose(a[3:6], (ref(1e-5) - ref(-1e-5)) / 2e-5, atol=2e-7)
     assert abs(a[6] - a[7]) < 2e-7 and a[8] == 0
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_inverse_residual_is_not_a_uniqueness_certificate():
+    # Along +x the normalized projection is x*(1-x**2)**2. Both branches
+    # have positive local determinant. The disc is deliberately non-injective.
+    @ti.kernel
+    def probe() -> ti.math.vec4:
+        f, c = ti.math.vec2(1.0), ti.math.vec2(0.0)
+        k = ti.Vector([-2.0, 1.0, 0.0, 0.0, 0.0])
+        p = geo.camera.project(ti.math.vec3(1.125, 0.0, 1.0), f, c, k, 1.25)
+        h = geo.camera.unproject(p.pixel, 1.0, f, c, k, 1.25, 1e-7, 8)
+        return ti.Vector([p.pixel.x, ti.cast(h.valid, ti.f32), h.point.x, h.error])
+
+    u, valid, x, err = probe()
+    assert u == 1.125 * (1 - 1.125**2) ** 2
+    # A future certified inverse may reject the disc. For the local
+    # Newton solver, verify the separate small root independently.
+    if valid:
+        assert 0 < x < 0.1 and err <= 1e-7
+        assert abs(float(x) * (1 - float(x) ** 2) ** 2 - u) < 2e-7

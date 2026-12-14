@@ -1,6 +1,6 @@
 # 固定拓扑的几何查询
 
-当前接口与数据所有权见[几何接口指南](geometry_integration.md)。局部投影通过 `precision="f64"` 显式选择双精度。盒遍历和网格事件使用 `ti.geometry.BoxIndex`、`ti.geometry.GridRays`。固定三角形采样先用 `ti.geometry.bind_triangles` 建立参考绑定，再用 `ti.geometry.MaterialRows.from_fields` 借用位置、速度与累加输出。原地更新后可直接调用 `apply()`。空间查询的 BVH 仍需显式 refit。
+当前接口与数据所有权见[几何接口指南](geometry_integration.md)，迁移对照和实验边界见[实验接口评估](geometry_experimental.zh.md)。局部投影通过 `precision="f64"` 显式选择双精度。盒遍历和网格事件使用 `ti.geometry.BoxIndex`、`ti.geometry.GridRays`。固定三角形采样先用 `ti.geometry.bind_triangles` 建立参考绑定，再用 `ti.geometry.MaterialRows.from_fields` 借用位置、速度与累加输出。原地更新后可直接调用 `apply()`。空间查询的 BVH 仍需显式 refit。
 
 第三轮的 [斜薄面补偿、Graph refit、设备排序与区间射线](geometry-dynamic.zh.md) 包含当前更新约定、双查询示例及实测。下文的数值与性能记录保留了前两轮对照。
 

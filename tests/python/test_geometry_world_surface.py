@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._material.world_surface import SphereBlocks, WorldSurface
+from taichi_forge.geometry.experimental import SphereBlocks, WorldSurface
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS
@@ -190,3 +190,24 @@ def test_mixed_ties_are_not_unambiguous_shared_features():
             )
 
         np.testing.assert_array_equal(flags(), [0, 0, 2, 0])
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_exhausted_epoch_retires_only_one_world():
+    x = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], "f")
+    mesh = ti.Mesh(x, [[0, 1, 2]])
+    fields = [ti.Vector.field(3, ti.f32, shape=6) for _ in range(3)]
+    fields[0].from_numpy(np.tile(x, (2, 1)))
+    view = WorldSurface(mesh.faces, 2, *fields)
+    view.version[0] = 2**31 - 2
+    view.update_all()
+
+    @ti.kernel
+    def probe() -> ti.math.ivec4:
+        h = view.pick_material(0, ti.math.vec3(0.25, 0.25, 1.0), ti.math.vec3(0.0, 0.0, -1.0), 0.0, 2.0)
+        before = view.current(h)
+        ok = view.update(0, 1)
+        return ti.Vector([before, ok, view.current(h), view.active(1)])
+
+    np.testing.assert_array_equal(probe(), [1, 0, 0, 1])
+    assert view.version[0] == 2**31 - 1
