@@ -192,7 +192,7 @@ class PreparedSortPlan(_PreparedNativePlan):
         self._workspace_effect = "forge-native-sort-workspace"
 
 
-def prepare_sort(keys, values=None, *, count=None, nan_policy="last", begin_bit=0, end_bit=None):
+def prepare_sort(keys, values=None, *, count=None, rank_width=1, nan_policy="last", begin_bit=0, end_bit=None):
     """Prepare a stable full-range or device-count prefix sort.
 
     With ``count``, use :class:`PreparedPrefixSortPlan`: preallocated scratch,
@@ -203,7 +203,9 @@ def prepare_sort(keys, values=None, *, count=None, nan_policy="last", begin_bit=
             raise ValueError("Device-count prefix sort requires the full key width")
         from ._prepared_prefix_sort import PreparedPrefixSortPlan
 
-        return PreparedPrefixSortPlan(keys, values, count=count, nan_policy=nan_policy)
+        return PreparedPrefixSortPlan(keys, values, count=count, nan_policy=nan_policy, rank_width=rank_width)
+    if rank_width != 1:
+        raise ValueError("rank_width requires a device count")
     return PreparedSortPlan(keys, values, nan_policy=nan_policy, begin_bit=begin_bit, end_bit=end_bit)
 
 

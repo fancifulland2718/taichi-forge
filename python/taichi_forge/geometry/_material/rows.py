@@ -265,7 +265,7 @@ class MaterialRows:
             if self._shared is None:
                 self.prepare_shared()
             # SegmentedLayout owns the immutable device offsets.
-            self._grouped(self._shared.permutation, self._shared.layout._offsets)
+            self._grouped(self._shared.permutation, self._shared.group_offsets)
         elif method == "stable":
             if self._binding is None:
                 self.prepare_stable()

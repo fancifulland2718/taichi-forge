@@ -400,6 +400,7 @@ user_api[ti.algorithms] = [
     "device_worklist_graph_args",
     "device_worklist_recycle_direct",
     "device_worklist_recycle_unique_direct",
+    "device_worklist_reserve",
     "experimental_bucket_builder",
     "experimental_compact",
     "experimental_gather",
@@ -441,6 +442,7 @@ user_api[ti.algorithms] = [
     "set_primitive_diagnostics_enabled",
     "sort",
     "sort_by_key",
+    "workgroup_exclusive_sum",
 ]
 user_api[ti.hardware] = [
     "ACTIVATION_MODES",
@@ -748,6 +750,10 @@ def test_api(src):
     # handled as normal names, which will fail this test.
     expected = user_api[src]
     actual = [s for s in dir(src) if not s.startswith("_")]
+    # Other tests import examples during collection. Python adds the subpackage
+    # to its parent even though the public package initializer never exports it.
+    if src is ti and "examples" in actual and ti.examples is sys.modules.get("taichi_forge.examples"):
+        actual.remove("examples")
     assert (
         sys.version_info < (3, 7) or actual == expected
     ), f"Failed for API={src}:\n  expected={expected}\n  actual={actual}"

@@ -64,6 +64,21 @@ def _initialize(count: ndarray(), status: ndarray(), order: ndarray(), capacity:
 
 
 @kernel
+def _rank_tiles(keys: ndarray(), order: ndarray(), status: ndarray(), width: i32):
+    # Rank by the original row within each tile. Payload IDs need not be ordered.
+    for i in range(status[0]):
+        begin = (i // width) * width
+        rank = 0
+        key = keys[i]
+        for j in range(begin, begin+ops.min(width,status[0]-begin)):
+            before = _less(keys[j],key,keys.get_type().element_type)
+            if j < i:
+                before = not _less(key,keys[j],keys.get_type().element_type)
+            rank += ops.cast(before,i32)
+        order[begin+rank] = i
+
+
+@kernel
 def _merge(
     keys: ndarray(), source: ndarray(), target: ndarray(), status: ndarray(), width: i32
 ):
@@ -134,7 +149,9 @@ class _PrefixExecutable(NativeGraphExecutable):
 
         dispatch(_initialize, ("count", "status", "order0"), capacity)
         source, target = "order0", "order1"
-        width = 1
+        width = report["rank_width"]
+        if width > 1:
+            dispatch(_rank_tiles, ("keys", source, "status"), width)
         while width < capacity:
             dispatch(_merge, ("keys", source, target, "status"), width)
             source, target = target, source
@@ -238,7 +255,9 @@ class PreparedPrefixSortPlan:
     Separate simultaneous executions require separate plans/workspace.
     """
 
-    def __init__(self, keys, values=None, *, count, nan_policy="last"):
+    def __init__(self, keys, values=None, *, count, nan_policy="last", rank_width=1):
+        if type(rank_width) is not int or rank_width not in (1, 8, 16, 32):
+            raise ValueError("rank_width must be 1, 8, 16 or 32")
         from ._prepared_primitive import PreparedSortPlan
 
         if nan_policy != "last":
@@ -302,7 +321,8 @@ class PreparedPrefixSortPlan:
                 "workspace_owner": "retained_plan_generation",
                 "count_host_readback": False,
                 "dispatch_geometry": "capacity_bounded",
-                "merge_passes": (capacity - 1).bit_length(),
+                "rank_width": rank_width,
+                "merge_passes": max(0, (capacity - 1).bit_length() - (rank_width - 1).bit_length()),
                 "workspace_bytes": sum(
                     int(describe_storage(value).properties["scalar_count"])
                     * int(describe_storage(value).properties["scalar_size"])

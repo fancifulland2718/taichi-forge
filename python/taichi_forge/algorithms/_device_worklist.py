@@ -172,6 +172,27 @@ def _require_dense_winner_table(value, key_capacity):
 
 
 @func
+def device_worklist_reserve(values: template(),extent_state: template(),generated: template(),overflow: template(),capacity: i32,amount: i32):
+    """Reserve a whole run or return -1 for direct processing.
+
+    Start all counters at zero. Use only this producer until the kernel
+    finishes. Total requested rows must fit signed i32. After the first
+    capacity rejection even smaller requests fall back. Consume extent[0]
+    after dispatch, never finalize by clamping the attempted count.
+    """
+    offset = -1
+    if capacity == values.shape[0] and amount > 0:
+        start = ops.atomic_add(generated[None],amount)
+        if start <= capacity - amount:
+            ops.atomic_max(extent_state[0],start+amount)
+            offset = start
+    if offset < 0:
+        ops.atomic_or(overflow[None],1)
+        ops.atomic_or(extent_state[1],1)
+    return offset
+
+
+@func
 def device_worklist_append(
     values: template(),
     extent_state: template(),
@@ -4090,6 +4111,7 @@ __all__ = [
     "device_dense_conflict_reset_slot",
     "device_dense_conflict_winner_source",
     "device_worklist_append",
+    "device_worklist_reserve",
     "device_worklist_append_direct",
     "device_worklist_append_unique_direct",
     "device_worklist_recycle_direct",

@@ -1,4 +1,5 @@
 from ._algorithms import *
+from ._group import workgroup_exclusive_sum as workgroup_exclusive_sum
 from ._deterministic_reduce import *
 from ._device_prefix import *
 from ._device_worklist import *
