@@ -8,4 +8,6 @@ from .mathimpl import *  # pylint: disable=W0622
 
 from . import rotation as rotation
 
+from . import stable as stable
+
 del mathimpl

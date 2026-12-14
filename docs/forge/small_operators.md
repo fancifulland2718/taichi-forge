@@ -1,0 +1,30 @@
+# Small dense operators and stable increments
+
+Use `ti.linalg.small` inside a kernel. For 3×3 matrices, `cofactor(A)`
+is the gradient of det in the Frobenius product. `cofactor_jvp(A,H)`
+and `det_jvp(A,H)` remain defined at rank loss. `signed_svd(A)` returns
+two proper frames and a diagonal matrix with reflection in the last
+entry. Repeated singular values do not define individual frame axes.
+`proper_rotation` returns the product of the left and transposed right
+frames. The existing SVD supplies the numerical decomposition.
+
+`factor(A, pivot_tol, cholesky)` uses the lower triangle. True selects
+scaled Cholesky. False selects symmetric LDLᵀ without pivoting. A negative
+pivot is allowed only in the second case. Inspect failure (−1 for success,
+otherwise the rejected index) and pivot (value in scaled coordinates).
+An indefinite matrix requiring a 2×2 pivot can fail even when invertible.
+Reuse the factor with `x, ok = solve(f, b)` for each vector right-hand
+side of the same matrix. No regularization or model parameters are inferred.
+For batch scheduling use the existing prepared linear algebra plans.
+
+`ti.math.stable.smooth_increment(x, h, epsilon)` computes the change
+of the augmented Euclidean norm, its linear term and its remainder.
+At the nonsmooth origin only the change is defined. Use a nonnegative
+epsilon. `positive_square_remainder` uses the active branch at x.
+`quadratic` takes coefficients of a t² + 2 b t + c with a > 0 and an
+explicit discriminant b² − ac. Analytic rays use a perpendicular-distance
+form of this discriminant. Tangencies and interval policy stay with the
+query. These routines assume finite representable intermediates.
+
+Tests cover f32 CUDA, Vulkan and CPU on 3×3 and 6×6 systems, including
+two right-hand sides, reflections, breakdown and orthogonal increments.

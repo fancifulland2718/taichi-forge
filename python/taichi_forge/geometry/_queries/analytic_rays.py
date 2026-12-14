@@ -68,13 +68,7 @@ def _roots(o, d, r):
     # perpendicular offset and recover the smaller magnitude root by product.
     a, b, c = d.dot(d), o.dot(d), o.dot(o) - r * r
     det = a * r * r - o.cross(d).norm_sqr()
-    x, y = _ti.math.inf, _ti.math.inf
-    if a > 0 and det >= 0:
-        q = -b - _ti.select(b >= 0, 1.0, -1.0) * _ti.sqrt(det)
-        x, y = q / a, q / a
-        if q != 0 and det > 0:
-            y = c / q
-    return _ti.min(x, y), _ti.max(x, y)
+    return _ti.math.stable.quadratic(a, b, c, det)
 
 
 @_ti.func

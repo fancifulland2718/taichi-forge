@@ -594,6 +594,7 @@ user_api[ti.math] = [
     "sin",
     "smoothstep",
     "sqrt",
+    "stable",
     "step",
     "tan",
     "tanh",
