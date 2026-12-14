@@ -9,14 +9,15 @@ def _finite(x):
 
 
 @ti.func
-def grid_stencil(p, first, spacing, shape):
+def grid_stencil(p, first, spacing, shape, side: ti.template() = None):
     """Locate a clamped XYZ stencil. first is the position of sample [0,0,0].
 
     Pass vec3f positions and positive steps and an ivec3 shape. Each axis
     needs at least two distinct, representable samples. covered refers to
     the closed sample hull. valid also permits finite points outside it.
     An interior fraction that rounds to a knot invalidates the stencil.
-    Physical derivatives use the declared axis steps.
+    Physical derivatives use the declared axis steps. At interior knots use
+    the preceding cell on axes where the optional side vector is negative.
     """
     base = ti.math.ivec3(0)
     fraction = ti.math.vec3(0)
@@ -67,6 +68,11 @@ def grid_stencil(p, first, spacing, shape):
                 else:
                     ok = False
         valid = valid and ok
+    if ti.static(side is not None):
+        for a in ti.static(range(3)):
+            if valid and side[a] < 0 and base[a] > 0 and fraction[a] == 0.0:
+                base[a] -= 1
+                fraction[a] = 1.0
     return ti.Struct(
         base=base,
         fraction=fraction,

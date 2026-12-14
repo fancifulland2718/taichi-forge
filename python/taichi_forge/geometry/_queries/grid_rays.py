@@ -1,4 +1,4 @@
-"""Private finite rays through a borrowed scalar f32 grid. Requires device f64."""
+"""Finite rays through a borrowed scalar f32 grid."""
 
 import numpy as np
 
@@ -17,10 +17,10 @@ def _value(c, u):
 
 
 @ti.func
-def _cuts(c):
+def _cuts(c, real: ti.template()):
     # Monotone intervals including a possible stationary contact.
     a, b, d = 3 * c[3], 2 * c[2], c[1]
-    lo, hi = ti.f64(1.0), ti.f64(1.0)
+    lo, hi = real(1.0), real(1.0)
     if a == 0.0:
         if b != 0.0:
             lo = -d / b
@@ -33,16 +33,16 @@ def _cuts(c):
             else:
                 lo = -b / (2 * a)
     if not (0.0 < lo < 1.0):
-        lo = ti.f64(1.0)
+        lo = real(1.0)
     if not (0.0 < hi < 1.0):
-        hi = ti.f64(1.0)
-    return ti.Vector([ti.f64(0.0), ti.min(lo, hi), ti.max(lo, hi), ti.f64(1.0)])
+        hi = real(1.0)
+    return ti.Vector([real(0.0), ti.min(lo, hi), ti.max(lo, hi), real(1.0)])
 
 
 @ti.func
-def _bisect(c, a, b, fa):
+def _bisect(c, a, b, fa, steps: ti.template()):
     left, right = a, b
-    for _ in range(42):
+    for _ in range(steps):
         m = (left + right) * 0.5
         f = _value(c, m)
         if f == 0.0:
@@ -83,8 +83,14 @@ class GridRays:
         upper=None,
         inside_high=True,
         mask=None,
+        precision="f64",
     ):
-        if not _double_rays():
+        if precision not in ("f32", "f64"):
+            raise ValueError("expected f32 or f64 grid ray precision")
+        self.real = ti.f32 if precision == "f32" else ti.f64
+        self.band = 2.0**-17 if precision == "f32" else 2.0**-40
+        self.steps = 24 if precision == "f32" else 42
+        if precision == "f64" and not _double_rays():
             raise RuntimeError("grid ray isolation requires native f64")
         shape = values.shape
         if (
@@ -120,7 +126,7 @@ class GridRays:
         left = self.first + ti.max(0.0, ti.cast(cell, ti.f32) * self.step)
         right = self.first + ti.max(0.0, ti.cast(cell + 1, ti.f32) * self.step)
         right = ti.select(cell == self.shape - 1, self.upper, right)
-        return ti.cast(left, ti.f64), ti.cast(right, ti.f64)
+        return ti.cast(left, self.real), ti.cast(right, self.real)
 
     @ti.func
     def _local(self, o, d, t, left, right):
@@ -128,9 +134,9 @@ class GridRays:
         for k in ti.static(range(3)):
             if d[k] != 0.0:
                 if t == (left[k] - o[k]) / d[k]:
-                    f[k] = ti.f64(0.0)
+                    f[k] = self.real(0.0)
                 if t == (right[k] - o[k]) / d[k]:
-                    f[k] = ti.f64(1.0)
+                    f[k] = self.real(1.0)
         return f
 
     @ti.func
@@ -143,8 +149,8 @@ class GridRays:
         return (
             ti.select(
                 ok,
-                (ti.cast(x, ti.f64) - ti.cast(self.level, ti.f64)) * self.sign,
-                ti.f64(0.0),
+                (ti.cast(x, self.real) - ti.cast(self.level, self.real)) * self.sign,
+                self.real(0.0),
             ),
             ok,
         )
@@ -154,22 +160,22 @@ class GridRays:
         # Restrict the eight basis products to u in [0,1].
         low, high = False, False
         bad = False
-        v = ti.Vector.zero(ti.f64, 8)
+        v = ti.Vector.zero(self.real, 8)
         for k in ti.static(range(8)):
             corner = ti.math.ivec3(k // 4, k // 2 % 2, k % 2)
             v[k], valid = self._read(cell + corner)
             if not valid:
                 # A missing corner off a parallel face cannot affect the
                 # restriction but may invalidate its transverse derivative.
-                bad = bad or not ((f == g) & (f == ti.cast(1 - corner, ti.f64))).any()
+                bad = bad or not ((f == g) & (f == ti.cast(1 - corner, self.real))).any()
             low = low or v[k] <= 0.0
             high = high or v[k] >= 0.0
         if bad:
             h.kind = INVALID
         elif low and high:
             h.tested += 1
-            c = ti.Vector.zero(ti.f64, 4)
-            last = ti.f64(0.0)
+            c = ti.Vector.zero(self.real, 4)
+            last = self.real(0.0)
             for k in ti.static(range(8)):
                 offset = ti.math.ivec3(k // 4, k // 2 % 2, k % 2)
                 x = ti.select(offset == 1, f, 1.0 - f)
@@ -183,12 +189,12 @@ class GridRays:
                 )
                 last += v[k] * y[0] * y[1] * y[2]
             # Screening band for ill-conditioned signs, not a root tolerance.
-            eps = ti.abs(v).max() * ti.f64(2.0**-40)
+            eps = ti.abs(v).max() * self.real(self.band)
             if ti.abs(c).max() == 0.0:
                 if not h.pending:
                     h.begin, h.owner, h.pending = start, cell, 1
             else:
-                cuts = _cuts(c)
+                cuts = _cuts(c, self.real)
                 for k in range(3):
                     u, w = cuts[k], cuts[k + 1]
                     if h.kind == MISS and w > u:
@@ -211,7 +217,7 @@ class GridRays:
                             elif h.pending:
                                 h.kind = UNCERTAIN
                             elif b != 0.0 and sa != sb:
-                                s = _bisect(c, u, w, a)
+                                s = _bisect(c, u, w, a, self.steps)
                                 t = start + s * (stop - start)
                                 h.before = sa
                                 h = _emit(h, t, t, cell, sb, ordinal)
@@ -234,13 +240,13 @@ class GridRays:
         Negative kind blocks later events. before/after use +1 for strict
         interior, -1 for exterior and 0 for a side outside the interval.
         """
-        o, d = ti.cast(origin, ti.f64), ti.cast(direction, ti.f64)
-        start, finish = ti.cast(t_min, ti.f64), ti.cast(t_max, ti.f64)
-        zero = ti.Vector.zero(ti.f64, 3)
+        o, d = ti.cast(origin, self.real), ti.cast(direction, self.real)
+        start, finish = ti.cast(t_min, self.real), ti.cast(t_max, self.real)
+        zero = ti.Vector.zero(self.real, 3)
         h = ti.Struct(
             kind=MISS,
-            t=ti.f64(ti.math.inf),
-            end=ti.f64(ti.math.inf),
+            t=self.real(ti.math.inf),
+            end=self.real(ti.math.inf),
             cell=ti.math.ivec3(-1),
             local=zero,
             gradient=zero,
@@ -251,7 +257,7 @@ class GridRays:
             tested=0,
             count=0,
             pending=0,
-            begin=ti.f64(0.0),
+            begin=self.real(0.0),
             owner=ti.math.ivec3(-1),
         )
         if not (
@@ -262,11 +268,11 @@ class GridRays:
             and ordinal >= 0
         ):
             h.kind = INVALID
-        entry = ti.Vector.zero(ti.f64, 3) - ti.f64(ti.math.inf)
-        leave = ti.Vector.zero(ti.f64, 3) + ti.f64(ti.math.inf)
+        entry = ti.Vector.zero(self.real, 3) - self.real(ti.math.inf)
+        leave = ti.Vector.zero(self.real, 3) + self.real(ti.math.inf)
         inside = True
         for k in ti.static(range(3)):
-            l, r = ti.cast(self.first[k], ti.f64), ti.cast(self.upper[k], ti.f64)
+            l, r = ti.cast(self.first[k], self.real), ti.cast(self.upper[k], self.real)
             if d[k] == 0.0:
                 inside = inside and l <= o[k] <= r
             else:
@@ -297,7 +303,7 @@ class GridRays:
             f = self._local(o, d, start, lower, upper)
             for k in ti.static(range(3)):
                 if entry[k] == start:
-                    f[k] = ti.cast(d[k] < 0.0, ti.f64)
+                    f[k] = ti.cast(d[k] < 0.0, self.real)
             done = False
             while not done and h.kind == MISS:
                 if h.visited >= budget:
@@ -305,7 +311,7 @@ class GridRays:
                     break
                 h.visited += 1
                 left, right = self._bounds(cell)
-                times = ti.Vector.zero(ti.f64, 3) + ti.f64(ti.math.inf)
+                times = ti.Vector.zero(self.real, 3) + self.real(ti.math.inf)
                 for k in ti.static(range(3)):
                     if d[k] != 0.0:
                         times[k] = (
@@ -321,7 +327,7 @@ class GridRays:
                 # a crossing from o+t*d can move a knot by several ulps.
                 for k in ti.static(range(3)):
                     if times[k] == stop:
-                        g[k] = ti.cast(d[k] > 0.0, ti.f64)
+                        g[k] = ti.cast(d[k] > 0.0, self.real)
                 if (
                     stop < start
                     or f.min() < 0.0
@@ -340,7 +346,7 @@ class GridRays:
                     f = g
                     for k in ti.static(range(3)):
                         if times[k] == stop:
-                            f[k] = ti.cast(d[k] < 0.0, ti.f64)
+                            f[k] = ti.cast(d[k] < 0.0, self.real)
                             cell[k] += ti.select(d[k] > 0.0, 1, -1)
                     start = stop
                     if h.kind == MISS and (
