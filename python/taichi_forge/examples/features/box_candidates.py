@@ -9,7 +9,7 @@ import numpy as np
 import taichi_forge as ti
 
 from taichi_forge.examples.features.mesh_instances import Copies, rigid_poses, transform, upload, world_bounds
-from taichi_forge.geometry._index.box_index import _BoxIndex
+from taichi_forge.geometry.experimental import BoxIndex
 
 
 @ti.kernel
@@ -107,7 +107,7 @@ def demo():
     poses = rigid_poses(a)
     boxes = ti.Vector.ndarray(3, ti.f32, 6)
     pose_boxes(poses, asset.local, boxes)
-    index = _BoxIndex(boxes, [8, 19, 3])
+    index = BoxIndex(boxes, [8, 19, 3])
     rays = upload([[x, y, 1, 0, 0, -1, 0, 3, 1.3] for x, y in ((0, 0.031), (0.31, 0.48))])
     ids, values = ti.ndarray(ti.i32, (2, 4)), ti.ndarray(ti.f32, (2, 12))
     trace(asset, index, poses, rays, ids, values)
@@ -124,7 +124,7 @@ def demo():
     vertices[3:, 2] = 0.125
     end.from_numpy(vertices)
     swept_faces(start, end, triangles, faces)
-    contact = _BoxIndex(faces, [17, 42])
+    contact = BoxIndex(faces, [17, 42])
     query = ti.Vector.ndarray(3, ti.f32, 2)
     query.from_numpy(np.array([[0.1, 0.1, 0], [0.2, 0.2, 0.125]], "f"))
     for capacity in (1, 2):

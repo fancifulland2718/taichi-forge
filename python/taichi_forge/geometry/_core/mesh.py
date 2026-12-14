@@ -4,6 +4,7 @@ from functools import cached_property as _cached_property
 import numpy as _np
 import taichi_forge as _ti
 
+from .support import interpolate as _interpolate, scatter_add as _scatter_add
 from .._queries.triangle import _double_rays
 from .._queries.triangle import _empty_hit
 from .._queries.triangle import _finish_hit
@@ -294,15 +295,13 @@ class _Surface:
     def interpolate(self, hit, values: _ti.template()):
         """Gather a scalar or vector vertex attribute using the hit's weights."""
         ids = self.indices(hit.index)
-        w = hit.weights
-        return w[0] * values[ids[0]] + w[1] * values[ids[1]] + w[2] * values[ids[2]]
+        return _interpolate(ids, hit.weights, values)
 
     @_ti.func
     def scatter_add(self, hit, value, output: _ti.template()):
         """Accumulate the transpose of interpolation into caller-owned storage."""
         ids = self.indices(hit.index)
-        for k in _ti.static(range(3)):
-            output[ids[k]] += hit.weights[k] * value
+        _scatter_add(ids, hit.weights, value, output)
 
 
 @_ti.kernel

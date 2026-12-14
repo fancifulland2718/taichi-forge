@@ -4,12 +4,13 @@ from functools import cached_property
 
 import taichi_forge as ti
 from .storage import _field, _positions
+from .support import interpolate
 
 
 @ti.func
 def interpolate_corners(ids, weights, values: ti.template()):
     """Gather from an independent three-slot row in the hit's winding order."""
-    return weights[0] * values[ids[0]] + weights[1] * values[ids[1]] + weights[2] * values[ids[2]]
+    return interpolate(ids, weights, values)
 
 
 @ti.func

@@ -6,19 +6,17 @@ import numpy as np
 
 import taichi_forge as ti
 
+from .._core.support import interpolate, scatter_add
+
 
 @ti.func
 def gather(view: ti.template(), w, ids, weights, values: ti.template()):
-    y = ti.math.vec3(0.0)
-    for k in ti.static(range(ids.n)):
-        y += weights[k] * values[view.row(w, ids[k])]
-    return y
+    return interpolate(ids, weights, values, view, w)
 
 
 @ti.func
 def transpose_add(view: ti.template(), w, ids, weights, value):
-    for k in ti.static(range(ids.n)):
-        view.out[view.row(w, ids[k])] += weights[k] * value
+    scatter_add(ids, weights, value, view.out, view, w)
 
 
 @ti.func

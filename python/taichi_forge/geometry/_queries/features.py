@@ -51,10 +51,18 @@ def closest_segments(a, b, c, d):
 
 @_ti.func
 def closest_segment_box(a, b, half_extents):
+    """Segment vs closed solid AABB centered at zero. Return the representative midpoint."""
+    h = segment_box_interval(a, b, half_extents)
+    return _ti.Struct(first=h.first, second=h.second, t=h.t, distance_squared=h.distance_squared)
+
+
+@_ti.func
+def segment_box_interval(a, b, half_extents):
     """Segment vs closed solid AABB centered at zero. A zero gap is not a penetration depth."""
     u = b - a
     left = 0.0
     best, t = _ti.math.inf, 0.0
+    lower, upper = 0.0, 0.0
     # At most six slab crossings. A while loop keeps this recurrence serial
     # even when the function is called at kernel root.
     while left < 1.0:
@@ -77,10 +85,13 @@ def closest_segment_box(a, b, half_extents):
         value = (q - _ti.math.clamp(q, -half_extents, half_extents)).norm_sqr()
         if value < best or (value == best and den == 0.0):
             best, t = value, trial
+            lower, upper = trial, trial
+            if den == 0.0:
+                lower, upper = left, right
         left = right
     first = a + t * u
     second = _ti.math.clamp(first, -half_extents, half_extents)
-    return _ti.Struct(first=first, second=second, t=t, distance_squared=(first - second).norm_sqr())
+    return _ti.Struct(first=first, second=second, t=t, lower=lower, upper=upper, distance_squared=(first - second).norm_sqr())
 
 
 @_ti.func

@@ -2,6 +2,8 @@
 
 import taichi_forge as ti
 
+from .._core.support import scatter_add
+
 from .._core.corners import interpolate_corners
 from .hinge import OK, face
 
@@ -178,7 +180,7 @@ def attribute_vjp(ids, w, seed, values: ti.template(), out: ti.template()):
     adj = ti.math.vec3(0.0)
     for i in ti.static(range(3)):
         adj[i] = values[ids[i]].dot(seed)
-        out[ids[i]] += w[i] * seed
+    scatter_add(ids, w, seed, out)
     return adj
 
 
