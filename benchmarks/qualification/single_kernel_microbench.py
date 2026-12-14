@@ -6771,6 +6771,7 @@ def _child_result(args: argparse.Namespace) -> dict[str, Any]:
     init_started = time.perf_counter_ns()
     ti.init(
         arch=requested_arch,
+        enable_fallback=False,
         offline_cache=False,
         kernel_profiler=False,
         random_seed=0,
@@ -6827,7 +6828,7 @@ def _child_result(args: argparse.Namespace) -> dict[str, Any]:
             result.update(status="rejected", rejection_reason="environment isolation failed")
             return result
         if not device_identity["binding_verified"]:
-            result.update(status="rejected", rejection_reason="physical GPU binding is unverified")
+            result.update(status="rejected", rejection_reason=f"physical GPU binding is unverified: {device_identity['verification']}")
             return result
         config = PRESETS[args.preset]
         if args.operation == "prefix_sum":
@@ -6975,7 +6976,7 @@ def _child_result(args: argparse.Namespace) -> dict[str, Any]:
                 measured_launch,
                 args.stability_replays,
                 args.stability_checkpoint,
-                args.backend != "cpu",
+                args.backend == "cuda",
                 args.runtime,
                 case.get("stability_observe"),
             )
@@ -7019,7 +7020,7 @@ def _child_result(args: argparse.Namespace) -> dict[str, Any]:
         except Exception as error:  # pragma: no cover - captured in artifact
             sync_error = repr(error)
         pre_reset_rss = working_set_bytes()
-        pre_reset_gpu = process_gpu_memory_mib(os.getpid()) if args.backend != "cpu" else None
+        pre_reset_gpu = process_gpu_memory_mib(os.getpid()) if args.backend == "cuda" else None
         enhanced_pre_reset = runtime_memory_observation(ti)
         try:
             ti.reset()
@@ -7033,7 +7034,7 @@ def _child_result(args: argparse.Namespace) -> dict[str, Any]:
             "pre_reset_rss_bytes": pre_reset_rss,
             "post_reset_rss_bytes": working_set_bytes(),
             "pre_reset_gpu_mib": pre_reset_gpu,
-            "post_reset_gpu_mib": (process_gpu_memory_mib(os.getpid()) if args.backend != "cpu" else None),
+            "post_reset_gpu_mib": (process_gpu_memory_mib(os.getpid()) if args.backend == "cuda" else None),
             "enhanced_pre_reset": enhanced_pre_reset,
             "enhanced_post_reset": enhanced_post_reset,
         }
@@ -7118,9 +7119,9 @@ def _noise_observation(
 ) -> dict[str, Any]:
     python_conflicts, python_process_telemetry = _python_processes(ignored_pids)
     cpu_util = _cpu_utilization_percent()
-    compute = gpu_compute_processes() if backend != "cpu" else []
-    gpu_conflicts = gpu_conflicting_processes(compute, ignored_pids) if backend != "cpu" else []
-    gpu = gpu_snapshot() if backend != "cpu" else []
+    compute = gpu_compute_processes() if backend == "cuda" else []
+    gpu_conflicts = gpu_conflicting_processes(compute, ignored_pids) if backend == "cuda" else []
+    gpu = gpu_snapshot() if backend == "cuda" else []
     gpu_util_values = []
     gpu_temp_values = []
     for row in gpu:
@@ -7138,7 +7139,7 @@ def _noise_observation(
         reasons.append("CPU utilization telemetry is unavailable")
     if cpu_util is not None and cpu_util > max_cpu_util:
         reasons.append(f"CPU utilization {cpu_util:.1f}% exceeds {max_cpu_util:.1f}%")
-    if backend != "cpu" and not gpu:
+    if backend == "cuda" and not gpu:
         reasons.append("GPU telemetry is unavailable")
     if gpu_conflicts:
         reasons.append("a competing GPU compute process is active")
@@ -7156,6 +7157,7 @@ def _noise_observation(
         "gpu_compute_processes": compute,
         "gpu_conflicts": gpu_conflicts,
         "gpu_snapshot": gpu,
+        "gpu_telemetry_unavailable": "no_portable_vulkan_counters" if backend == "vulkan" else None,
     }
 
 
@@ -7191,9 +7193,8 @@ def _child_environment(backend: str) -> dict[str, str]:
     environment["PYTHONNOUSERSITE"] = "1"
     environment["PYTHONHASHSEED"] = "0"
     environment["PYTHONUNBUFFERED"] = "1"
-    if backend != "cpu":
-        environment["TI_VISIBLE_DEVICE"] = "0"
     if backend == "cuda":
+        environment["TI_VISIBLE_DEVICE"] = "0"
         environment["CUDA_VISIBLE_DEVICES"] = "0"
     return environment
 
@@ -8251,9 +8252,13 @@ def _report_text(summary: dict[str, Any], language: str) -> str:
         or subject_route.get("dispatches_per_frame")
         or "n/a"
     )
-    gpu_rows = subject_evidence["device_identity"].get("nvidia_smi_devices", [])
+    identity = subject_evidence["device_identity"]
+    gpu_rows = identity.get("matching_devices") or identity.get("nvidia_smi_devices", [])
     gpu_name = "unknown" if not gpu_rows else gpu_rows[0].get("name", "unknown")
     gpu_uuid = "unknown" if not gpu_rows else gpu_rows[0].get("uuid", "unknown")
+    if identity.get("backend") == "vulkan":
+        gpu_name = identity.get("device_name") or "unknown"
+        gpu_uuid = identity.get("runtime_uuid") or "unknown"
     subject_stability = subject_evidence["stability"]
     baseline_stability = baseline_evidence["stability"]
     if language == "zh-CN":

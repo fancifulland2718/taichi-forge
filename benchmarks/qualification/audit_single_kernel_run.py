@@ -9,6 +9,11 @@ import random
 import statistics
 from typing import Any, Sequence
 
+if __package__:
+    from .runtime_common import verified_device_binding
+else:
+    from runtime_common import verified_device_binding
+
 
 SCHEMA = "taichi_forge.single_kernel_microbench.v1"
 
@@ -1273,7 +1278,7 @@ def _audit(run_dir: Path) -> dict[str, Any]:
         _check(child.get("environment_isolated") is True, "environment isolation", failures)
         if extended_contract:
             _check(
-                child.get("device_identity", {}).get("binding_verified") is True, "physical device binding", failures
+                verified_device_binding(child), "physical device binding", failures
             )
             _check(child.get("route", {}).get("passed") is True, "execution route", failures)
         _check(child["validation_before"]["passed"] is True, "correctness before", failures)
@@ -1719,7 +1724,7 @@ def _audit(run_dir: Path) -> dict[str, Any]:
             )
         _check(
             summary.get("method_checks", {}).get("physical_device_binding")
-            is all(child["device_identity"]["binding_verified"] for child in children),
+            is all(verified_device_binding(child) for child in children),
             "physical device method check",
             failures,
         )

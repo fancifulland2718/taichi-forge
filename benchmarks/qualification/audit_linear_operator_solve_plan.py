@@ -11,7 +11,7 @@ from typing import Any, Sequence
 try:
     from .linear_operator_solve_plan_qualification import (
         MODES, SCHEMA, expected_route)
-    from .runtime_common import summarize_samples, write_json
+    from .runtime_common import summarize_samples, verified_device_binding, write_json
     from .single_kernel_microbench import (
         QUALIFICATION_MAX_CPU_UTIL_PERCENT, QUALIFICATION_MAX_CV_PERCENT,
         QUALIFICATION_MAX_GPU_TEMPERATURE_C,
@@ -21,7 +21,7 @@ try:
 except ImportError:
     from linear_operator_solve_plan_qualification import (
         MODES, SCHEMA, expected_route)
-    from runtime_common import summarize_samples, write_json
+    from runtime_common import summarize_samples, verified_device_binding, write_json
     from single_kernel_microbench import (
         QUALIFICATION_MAX_CPU_UTIL_PERCENT, QUALIFICATION_MAX_CV_PERCENT,
         QUALIFICATION_MAX_GPU_TEMPERATURE_C,
@@ -136,7 +136,7 @@ def audit_artifact(run_dir: Path) -> dict[str, Any]:
             and result.get("environment", {}).get("venv_active")
             and result.get("environment", {}).get("package_inside_environment")
             and result.get("environment", {}).get("core_inside_environment")
-            and result.get("device_identity", {}).get("binding_verified")),
+            and verified_device_binding(result)),
         "public_qualifications": bool(
             public_operator.get("passed") and public_solve.get("passed")
             and operator_statuses.get("finite_forward") == "passed"

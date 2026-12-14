@@ -120,10 +120,10 @@ def _calibrate(ti: Any, launch: Callable[[], Any], target_ms: float,
 
 
 def _stability(ti: Any, launch: Callable[[], Any], replays: int,
-               checkpoint: int) -> dict[str, Any]:
+               checkpoint: int, *, sample_cuda: bool) -> dict[str, Any]:
     enhanced_before = runtime_memory_observation(ti)
     rss_before = working_set_bytes()
-    gpu_before = process_gpu_memory_mib(os.getpid())
+    gpu_before = process_gpu_memory_mib(os.getpid()) if sample_cuda else None
     windows = []
     completed = 0
     terminal = None
@@ -134,7 +134,7 @@ def _stability(ti: Any, launch: Callable[[], Any], replays: int,
         completed += count
     enhanced_after = runtime_memory_observation(ti)
     rss_after = working_set_bytes()
-    gpu_after = process_gpu_memory_mib(os.getpid())
+    gpu_after = process_gpu_memory_mib(os.getpid()) if sample_cuda else None
     enhanced = _enhanced_memory_plateau(enhanced_before, enhanced_after)
     rss_delta = None if rss_before is None or rss_after is None else (
         rss_after - rss_before)
@@ -205,11 +205,14 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     environment = _environment_provenance("forge", ti, core_path)
     init_started = time.perf_counter_ns()
     requested_arch = getattr(ti, args.backend)
-    ti.init(arch=requested_arch, offline_cache=False, kernel_profiler=False,
+    ti.init(arch=requested_arch, enable_fallback=False, offline_cache=False, kernel_profiler=False,
             random_seed=0, cpu_max_num_threads=args.cpu_threads)
     init_ms = (time.perf_counter_ns() - init_started) / 1.0e6
     actual_arch = ti.lang.impl.current_cfg().arch
     device = runtime_device_identity(ti, args.backend)
+    if args.backend == "vulkan" and not device["binding_verified"]:
+        if args.intent == "qualification" or os.environ.get("TI_VULKAN_EXPECTED_UUID") is not None:
+            raise RuntimeError(f"Vulkan binding failed: {device}")
     elements = PRESETS[args.preset]
     diagonal_host = np.linspace(1.0, 4.0, elements, dtype=np.float32)
     exact = np.sin(np.linspace(0.0, 8.0, elements, dtype=np.float32))
@@ -337,7 +340,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     }
     stability = {name: _stability(
         ti, launches[name], args.stability_replays,
-        args.stability_checkpoint) for name in MODES}
+        args.stability_checkpoint, sample_cuda=args.backend == "cuda") for name in MODES}
     eager_terminal = eager_plan.solve(rhs, out=eager_output)
     graph_terminal = graph_launch()
     ti.sync()

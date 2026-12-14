@@ -169,6 +169,7 @@ def compare_graph(args, parser):
     directory.mkdir(parents=True, exist_ok=False)
     evidence = {}
     identity = None
+    targets_verified = True
     for label, (entry, mode) in GRAPH_CASES.items():
         command = [sys.executable, str(Path(__file__).resolve()), args.arch, mode, "--workload", "graph",
                    "--graph-entry", entry, "--calls", str(args.calls), "--rounds", str(args.rounds)]
@@ -181,6 +182,7 @@ def compare_graph(args, parser):
             current[k] != identity[k] for k in ("device", "adapter_tag", "runtime_file", "extension_file")
         ):
             raise RuntimeError("Adapter, driver or build changed between cases")
+        targets_verified = targets_verified and current.get("binding_verified", False)
         identity = current
         evidence[label] = dict(graph_evidence(result), source_file=f"{label}.json")
 
@@ -195,6 +197,8 @@ def compare_graph(args, parser):
         )
     comparison = {
         "identity": identity,
+        "same_adapter_verified": bool(identity["adapter_tag"]),
+        "target_verified": targets_verified if args.arch == "vulkan" else None,
         "capability_source": "E_full",
         "cases": evidence,
         "replay_comparison": pairs,
@@ -248,6 +252,20 @@ def main():
         cpu_max_num_threads=4,
     )
     initialized = perf_counter_ns()
+    binding = None
+    if args.arch == "vulkan" and args.workload == "graph":
+        if __package__:
+            from .qualification.runtime_common import vulkan_device_identity
+        else:
+            from qualification.runtime_common import vulkan_device_identity
+        if "TI_VULKAN_EXPECTED_UUID" in os.environ:
+            binding = vulkan_device_identity(ti)
+            if not binding["binding_verified"]:
+                raise RuntimeError(
+                    f"Vulkan target verification failed ({binding['verification']}), "
+                    f"device {binding['selected_device_index']} via {binding['selection_reason']}, "
+                    f"observed adapter tag {binding['adapter_tag']}"
+                )
     values = ti.ndarray(ti.i32, shape=4096)
     values.from_numpy(np.zeros(4096, np.int32))
 
@@ -382,9 +400,8 @@ def main():
     if args.workload == "graph":
         try:
             if args.arch == "vulkan":
-                uuid = ti.tools.vulkan_runtime_diagnostics()["device"].get("device_uuid")
-                if uuid:
-                    adapter_tag = hashlib.sha256(str(uuid).encode()).hexdigest()
+                binding = binding or vulkan_device_identity(ti)
+                adapter_tag = binding["adapter_tag"]
             elif args.arch == "cuda":
                 from taichi_forge.interop import current_cuda_device_uuid
 
@@ -402,8 +419,12 @@ def main():
         "timestamp_valid_bits": config.get("timestamp_valid_bits") if args.arch == "vulkan" else None,
         "timestamp_period_ns": config.get("timestamp_period_ns") if args.arch == "vulkan" else None,
     }
+    if binding is not None:
+        metadata.update({key: binding[key] for key in (
+            "device_identified", "binding_verified", "verification", "selection_reason", "selected_device_index"
+        )})
     if adapter_tag is None:
-        metadata["adapter_tag_unavailable"] = "no_device_uuid"
+        metadata["adapter_tag_unavailable"] = binding["verification"] if binding else "no_device_uuid"
     if "driver_version" not in device:
         metadata["driver_unavailable"] = "not_in_runtime_report"
     if metadata["timestamp_valid_bits"] is None:

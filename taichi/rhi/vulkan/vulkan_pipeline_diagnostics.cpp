@@ -61,6 +61,11 @@ std::string vulkan_device_identity_json(const VulkanDevice &device) {
   JsonObject result;
   auto &r = result.inner;
   r["device_name"] = JsonValue(props.deviceName);
+  r["selected_device_index"] =
+      JsonValue(device.vk_caps().selected_device_index);
+  r["selection_reason"] = JsonValue(device.vk_caps().selection_reason);
+  r["ambiguous_device_uuid"] =
+      JsonValue(device.vk_caps().ambiguous_device_uuid);
   r["device_uuid"] = JsonValue(hex_bytes(ids.deviceUUID, VK_UUID_SIZE));
   r["driver_uuid"] = JsonValue(hex_bytes(ids.driverUUID, VK_UUID_SIZE));
   r["pipeline_cache_uuid"] =

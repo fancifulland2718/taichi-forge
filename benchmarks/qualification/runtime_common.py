@@ -119,7 +119,7 @@ def normalize_gpu_uuid(value: str | bytes | None) -> str | None:
     if value is None:
         return None
     if isinstance(value, bytes):
-        return value.hex().lower()
+        return value.hex() if len(value) == 16 and any(value) else None
     normalized = str(value).strip().lower()
     if normalized.startswith("gpu-"):
         normalized = normalized[4:]
@@ -127,17 +127,76 @@ def normalize_gpu_uuid(value: str | bytes | None) -> str | None:
     if len(normalized) != 32 or any(
             character not in "0123456789abcdef" for character in normalized):
         return None
-    return normalized
+    return normalized if normalized != "0" * 32 else None
+
+
+def vulkan_binding(device: dict[str, Any], expected: str | None) -> dict[str, Any]:
+    """Keep current device identity separate from independent target evidence."""
+    actual = normalize_gpu_uuid(device.get("device_uuid"))
+    target = normalize_gpu_uuid(expected)
+    identified = bool(actual and not device.get("ambiguous_device_uuid"))
+    if not actual:
+        reason = "missing_or_invalid_runtime_uuid"
+    elif not identified:
+        reason = "ambiguous_runtime_uuid"
+    elif expected is None:
+        reason = "no_expected_uuid"
+    elif not target:
+        reason = "invalid_expected_uuid"
+    elif actual != target:
+        reason = "target_uuid_mismatch"
+    else:
+        reason = "target_uuid_match"
+    return {
+        "adapter_tag": hashlib.sha256(actual.encode()).hexdigest() if identified else None,
+        "device_identified": identified,
+        "binding_verified": reason == "target_uuid_match",
+        "verification": reason,
+        "selected_device_index": device.get("selected_device_index"),
+        "selection_reason": device.get("selection_reason", "unavailable"),
+    }
+
+
+def vulkan_device_identity(ti: Any) -> dict[str, Any]:
+    expected = os.environ.get("TI_VULKAN_EXPECTED_UUID")
+    error = None
+    try:
+        device = ti.tools.vulkan_runtime_diagnostics()["device"]
+    except (AttributeError, KeyError, RuntimeError, OSError, ValueError) as exc:
+        device = {}
+        error = repr(exc)
+    return {
+        "backend": "vulkan",
+        "required": True,
+        "runtime_uuid": normalize_gpu_uuid(device.get("device_uuid")),
+        "runtime_uuid_error": error,
+        "expected_uuid": normalize_gpu_uuid(expected),
+        "device_name": device.get("device_name"),
+        "driver_version": device.get("driver_version"),
+        "visible_device_environment": {"TI_VISIBLE_DEVICE": os.environ.get("TI_VISIBLE_DEVICE")},
+        "nvidia_smi_devices": [],
+        "matching_devices": [],
+        **vulkan_binding(device, expected),
+    }
+
+
+def verified_device_binding(result: dict[str, Any]) -> bool:
+    """Reject legacy Vulkan results inferred from an unrelated device inventory."""
+    identity = result.get("device_identity", {})
+    if identity.get("binding_verified") is not True:
+        return False
+    if result.get("backend") != "vulkan":
+        return True
+    target = normalize_gpu_uuid(identity.get("expected_uuid"))
+    return (identity.get("device_identified") is True
+            and identity.get("verification") == "target_uuid_match"
+            and target is not None and target == normalize_gpu_uuid(identity.get("runtime_uuid")))
 
 
 def runtime_device_identity(ti: Any, backend: str) -> dict[str, Any]:
-    """Records and, where possible, proves the physical GPU used by Taichi.
-
-    A single enumerated GPU plus explicit device-zero environment binding is a
-    sufficient local proof for runtimes that expose no current-device UUID.
-    Forge's CUDA runtime provides a stronger UUID that is matched against
-    nvidia-smi. Multi-GPU runs fail closed unless that stronger proof exists.
-    """
+    """Verify Vulkan against an independent target, and CUDA against its inventory."""
+    if backend == "vulkan":
+        return vulkan_device_identity(ti)
     if backend == "cpu":
         return {
             "backend": backend,

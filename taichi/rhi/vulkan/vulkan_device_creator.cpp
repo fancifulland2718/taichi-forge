@@ -651,9 +651,23 @@ void VulkanDeviceCreator::pick_physical_device(
   devices.resize(device_count);
   physical_device_ = VK_NULL_HANDLE;
 
-  for (int i = 0; i < device_count; i++) {
-    VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(devices[i], &properties);
+  auto &caps = ti_device_->vk_caps();
+  caps.selection_reason = "default_preference";
+  const bool query_ids = caps.physical_device_features2 &&
+                         (instance_api_version_ >= VK_API_VERSION_1_1 ||
+                          params_.preferred_device_uuid);
+  std::vector<VkPhysicalDeviceIDProperties> ids(device_count);
+  for (uint32_t i = 0; i < device_count; i++) {
+    VkPhysicalDeviceProperties2 query{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    auto &properties = query.properties;
+    if (query_ids) {
+      ids[i].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+      query.pNext = &ids[i];
+      query_physical_device_properties2(&query, devices[i]);
+    } else {
+      vkGetPhysicalDeviceProperties(devices[i], &properties);
+    }
 
     char msg_buf[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
     RHI_DEBUG_SNPRINTF(msg_buf, sizeof(msg_buf), "Found Vulkan Device %d (%s)",
@@ -674,6 +688,7 @@ void VulkanDeviceCreator::pick_physical_device(
                       "the required queues",
                       *device_index));
     physical_device_ = devices[*device_index];
+    caps.selection_reason = "device_index";
   } else if (!device_id.empty()) {
     int id = std::stoi(device_id);
     if (id < 0 || id >= device_count) {
@@ -682,30 +697,28 @@ void VulkanDeviceCreator::pick_physical_device(
                "TI_VISIBLE_DEVICE=%d is not valid, found %d devices available",
                id, device_count);
       RHI_LOG_ERROR(msg_buf);
+      caps.selection_reason = "visible_index_out_of_range_default";
     } else if (supports_required_queues(devices[id], test_surface)) {
       physical_device_ = devices[id];
+      caps.selection_reason = "visible_device";
+    } else {
+      caps.selection_reason = "visible_device_missing_queues_default";
     }
   }
 
   if (physical_device_ == VK_NULL_HANDLE) {
     std::optional<decltype(device_preference(VK_NULL_HANDLE))> best;
-    for (const auto &device : devices) {
+    for (uint32_t i = 0; i < device_count; ++i) {
+      const auto device = devices[i];
       if (!supports_required_queues(device, test_surface)) {
         continue;
       }
-      if (params_.preferred_device_uuid &&
-          ti_device_->vk_caps().physical_device_features2) {
-        VkPhysicalDeviceIDProperties id{
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-        VkPhysicalDeviceProperties2 properties{
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-        properties.pNext = &id;
-        query_physical_device_properties2(&properties, device);
-        if (std::memcmp(id.deviceUUID, params_.preferred_device_uuid->data(),
-                        VK_UUID_SIZE) == 0) {
-          physical_device_ = device;
-          break;
-        }
+      if (params_.preferred_device_uuid && query_ids &&
+          std::memcmp(ids[i].deviceUUID, params_.preferred_device_uuid->data(),
+                      VK_UUID_SIZE) == 0) {
+        physical_device_ = device;
+        caps.selection_reason = "preferred_device_uuid";
+        break;
       }
       const auto score = device_preference(device);
       if (!best || score > *best) {
@@ -719,6 +732,15 @@ void VulkanDeviceCreator::pick_physical_device(
         "No Vulkan physical device satisfies the requested queue and "
         "presentation requirements");
 
+  caps.selected_device_index =
+      std::find(devices.begin(), devices.end(), physical_device_) -
+      devices.begin();
+  const auto &selected = ids[caps.selected_device_index];
+  caps.ambiguous_device_uuid =
+      query_ids && std::count_if(ids.begin(), ids.end(), [&](const auto &id) {
+                     return std::memcmp(selected.deviceUUID, id.deviceUUID,
+                                        VK_UUID_SIZE) == 0;
+                   }) > 1;
   queue_family_indices_ = find_queue_families(physical_device_, test_surface);
 }
 
