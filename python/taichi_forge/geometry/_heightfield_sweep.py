@@ -33,6 +33,18 @@ class Entry:
     half: int
     contraction: F
     interval: tuple
+    # A zero non-anchor weight identifies a true constant-u or constant-v
+    # patch edge. The diagonal opposite the anchor is never sufficient.
+    zero_weight: int = -1
+
+
+@dataclass(frozen=True)
+class Point:
+    """Dyadic graph coordinates feasible at the reported upper time."""
+
+    cell: tuple
+    uv: tuple
+    time: float
 
 
 @dataclass(frozen=True)
@@ -40,7 +52,7 @@ class Sweep:
     state: int
     lower: float
     upper: float
-    proof: Entry | None
+    proof: Entry | Point | None
     normal: tuple
     safe32: np.float32
     position32: tuple
@@ -61,7 +73,7 @@ def _eligible(field, p, q, linear):
     return "below" if p[2] < h else ""
 
 
-def _search(field, row, radius, linear, tol, limit):
+def _search(field, row, radius, linear, tol, limit, *, edges=False):
     unit = max(field.unit, _units(row), radius.denominator)
     p, q = _ints(row[:6].reshape(2, 3), unit)
     velocity = _sub(q, p)
@@ -115,6 +127,15 @@ def _search(field, row, radius, linear, tol, limit):
                 continue
             first = min(x[0] for x in outer)
             low = first if low is None else min(low, first)
+            if edges and err:
+                # The feature domain is closed. A nonnegative affine weight
+                # zero at its bracket midpoint vanishes at the isolated root.
+                for span, weights in _features(start, v, 4 * k * r, tri):
+                    if best is None or span[1] < best.interval[1]:
+                        for index in (1, 2):
+                            if weights[index] == 0:
+                                best = Entry((i, j), path, half, F(0), span, index)
+                                break
             if err > 4 * k * r:
                 continue
             inner = (
@@ -161,7 +182,7 @@ def _search(field, row, radius, linear, tol, limit):
     return CLEAR, 1.0, 1.0, None, work
 
 
-def _one(field, row, offset, linear, time_tol, space_tol, budget, flat):
+def _one(field, row, offset, linear, time_tol, space_tol, budget, flat, *, edges=False):
     p = tuple(map(F, map(float, row[:3])))
     q = tuple(map(F, map(float, row[3:6])))
     radius = F(float(row[6])) + offset
@@ -174,7 +195,9 @@ def _one(field, row, offset, linear, time_tol, space_tol, budget, flat):
         return Sweep(UNKNOWN, 0.0, np.inf, None, (), zero, start, 0, 0, reason)
     speed = sum(map(abs, _sub(q, p)))
     tol = min(time_tol, space_tol / speed) if speed else time_tol
-    state, lo, hi, proof, work = _search(field, row, radius, linear, tol, budget)
+    state, lo, hi, proof, work = _search(
+        field, row, radius, linear, tol, budget, edges=edges
+    )
     normal = (
         (0.0, 0.0, 1.0)
         if flat and proof and radius > 0 and p[2] > F(float(field.heights[0, 0]))
