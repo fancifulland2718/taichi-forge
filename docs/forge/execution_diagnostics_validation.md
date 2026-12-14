@@ -20,9 +20,58 @@ Source changes start at `7f3002315`. The candidate code through `f12fb533b` ran 
 | Runtime DLL | `f3e24f6e5009dc866c13a5cbcb56a8b363c0b7b9b9d2c819a8e4767d08d58ae3` | `f16823e065700edf123681a8ef6ea5b7117c74618b459ac8551076bf36c9feb4` |
 | Python extension | `8f0c62111d05fa0ef0fa66ece57efb6422e25fbaea496fd8b581f2bfb13bf1e5` | `b2dab2ddcaf91ffef46a9bcb99546031fbf7069bd0b7294823992edcffa8dfab` |
 
+## Cross-adapter Vulkan checks
+
+Use a fresh process for each adapter and each implementation setting. Get the
+target UUID independently, for example from the device section of
+`vulkaninfo --summary` under the intended loader configuration. Supply that
+UUID to the benchmark. The selector is a hint to the loader or Forge, and the
+UUID is the check. Adapter order may change between processes.
+
+```powershell
+$env:TI_VISIBLE_DEVICE = "0"
+$env:TI_VULKAN_EXPECTED_UUID = "<deviceUUID from the target's inventory row>"
+python -m tests.python.vulkan_primitive_probe
+python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --calls 128 --rounds 7
+python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --calls 8 --rounds 7 --compare-dir vk-first
+$env:TI_VULKAN_SCAN_ENABLE_SUBGROUP = "1"
+python -m tests.python.vulkan_primitive_probe --profile
+$env:TI_VULKAN_SCAN_SMALL_SUBGROUP_MAX_N = "0"
+$env:TI_VULKAN_SCAN_SUBGROUP_BLOCK_MIN_N = "256"
+python -m tests.python.vulkan_primitive_probe --operation scan --profile
+```
+
+Run from the checkout with matching frontend and native builds. Choose a new
+comparison directory each time. For a compute-only sort control, set
+`TI_VULKAN_SORT_ENABLE_RADIX8=0`, then separately add
+`TI_VULKAN_SORT_ENABLE_SUBGROUP_RANK=0`. Run the probe with
+`--operation sort --profile` each time. Set `TI_VULKAN_DIAGNOSTICS_DIR` to a
+fresh directory for the actual pipeline manifests and SPIR-V. Profiling can
+change command replay. Use the unprofiled invocation for ordinary execution.
+
+* `device_identified` indicates a usable runtime UUID. The Graph comparison
+  reports `same_adapter_verified` for agreement among child processes and
+  `target_verified` for an independent match. An absent target leaves the
+  latter unverified. Qualification requires the target. Benchmarks read
+  `TI_VULKAN_EXPECTED_UUID` and do not use it to select the device.
+* `ti.tools.vulkan_runtime_diagnostics()` includes the selected index, selection
+  reason and UUID in `device`. Its `primitive_policy` (also available as
+  `vulkan_primitive_policy` in the runtime report) describes a new native
+  cache under current settings. Existing caches retain their original choices.
+  Enabling a subgroup optimization allows it where eligible. Inspect the
+  profiled task names for actual JIT dispatches and the manifests for pipeline
+  creation. A creation event alone does not prove execution.
+* The probe checks prepared and Graph sorts with guard elements, verifies the
+  standalone runtime's own physical UUID through the Vulkan interop handle,
+  and tests stable ordering and scan results on repeated inputs. For the
+  floating-point prefix check only the end of the second subgroup changes.
+  The preceding outputs must stay at one. At width 16 the radix histogram
+  would need 4096 words for its 2048-word allocation, so this adapter needs
+  a different device path. Never force a capability in order to test it.
+
 ## Small-kernel overhead
 
-Run [the benchmark](../../benchmarks/execution_diagnostics_bench.py) once per process. Select a Vulkan driver through the loader and confirm the device independently with `ti.runtime.diagnostic_report()`. These Windows driver manifest filters worked on this machine. Adjust them for other installations.
+Run [the benchmark](../../benchmarks/execution_diagnostics_bench.py) once per process. Select a Vulkan driver through the loader and confirm the device using the independent UUID check above. These Windows driver manifest filters worked on this machine. Adjust them for other installations.
 
 ```powershell
 $env:VK_LOADER_DRIVERS_SELECT = '*amd*'

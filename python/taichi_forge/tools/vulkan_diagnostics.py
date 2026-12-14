@@ -2,12 +2,49 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl
+
+
+def _primitive_policy(device):
+    """Predict a fresh native cache from current settings, without submitting work."""
+    def option(variable, default):
+        try:
+            return int(os.environ.get(variable, default))
+        except ValueError:
+            return None
+
+    def choice(flag, default, capability):
+        value = option(flag, default)
+        if value is None:
+            return "invalid_setting"
+        return device.get(capability, "unknown") if value else "disabled"
+
+    radix = choice("TI_VULKAN_SORT_ENABLE_RADIX8", 1, "radix8_eligibility")
+    rank = choice("TI_VULKAN_SORT_ENABLE_SUBGROUP_RANK", 1, "subgroup_rank_eligibility")
+    scan = choice("TI_VULKAN_SCAN_ENABLE_SUBGROUP", 0, "subgroup_scan_eligibility")
+    if device.get("radix8_eligibility") == "requires_256_workgroup_invocations":
+        sort = "unsupported"
+    elif radix == "eligible":
+        sort = "radix8"
+    elif radix in ("unknown", "invalid_setting") or rank in ("unknown", "invalid_setting"):
+        sort = "unknown"
+    else:
+        sort = "radix4_subgroup_rank" if rank == "eligible" else "radix4_workgroup_rank"
+    return {
+        "scope": "new_cache_policy",
+        "sort": sort,
+        "radix8": radix,
+        "subgroup_rank": rank,
+        "subgroup_scan": scan,
+        "small_scan_max_n": option("TI_VULKAN_SCAN_SMALL_SUBGROUP_MAX_N", 4096),
+        "block_scan_min_n": option("TI_VULKAN_SCAN_SUBGROUP_BLOCK_MIN_N", 1048576),
+    }
 
 
 def vulkan_runtime_diagnostics():
@@ -21,8 +58,10 @@ def vulkan_runtime_diagnostics():
         raise RuntimeError("Vulkan diagnostics require ti.init(arch=ti.vulkan)")
     runtime.materialize()
     raw = runtime.prog._vulkan_runtime_diagnostics()
+    device = json.loads(raw["device_json"])
     return {
-        "device": json.loads(raw["device_json"]),
+        "device": device,
+        "primitive_policy": _primitive_policy(device),
         "pipeline_cache": dict(raw["pipeline_cache"]),
         "forge_version": _ti_core.get_version_string(),
         "forge_commit": _ti_core.get_commit_hash(),

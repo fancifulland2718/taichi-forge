@@ -166,3 +166,19 @@ def test_export_bound_kernel_and_retain_validation_failure(tmp_path, monkeypatch
         tmp_path / "bound" / "shader-0.spv"
     ).read_bytes()
     np.testing.assert_array_equal(owner.values.to_numpy(), np.zeros(17, dtype=np.int32))
+
+def test_primitive_policy_distinguishes_capacity_from_disabled(monkeypatch):
+    from taichi_forge.tools.vulkan_diagnostics import _primitive_policy
+
+    monkeypatch.setenv("TI_VULKAN_SORT_ENABLE_RADIX8", "1")
+    monkeypatch.setenv("TI_VULKAN_SORT_ENABLE_SUBGROUP_RANK", "1")
+    device = dict(radix8_eligibility="radix8_histogram_exceeds_8_groups",
+                  subgroup_rank_eligibility="eligible")
+    plan = _primitive_policy(device)
+    assert plan["sort"] == "radix4_subgroup_rank"
+    assert plan["radix8"] == "radix8_histogram_exceeds_8_groups"
+    monkeypatch.setenv("TI_VULKAN_SORT_ENABLE_RADIX8", "0")
+    monkeypatch.setenv("TI_VULKAN_SORT_ENABLE_SUBGROUP_RANK", "0")
+    plan = _primitive_policy(device)
+    assert plan["sort"] == "radix4_workgroup_rank"
+    assert plan["radix8"] == "disabled"
