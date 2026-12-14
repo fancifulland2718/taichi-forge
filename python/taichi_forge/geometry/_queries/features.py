@@ -2,22 +2,25 @@
 
 import taichi_forge as _ti
 
+from .._core.capabilities import use_f64_projection
 from .triangle import _segment, closest_point_triangle
 
 
 @_ti.func
-def closest_point_segment(p, a, b):
-    """Closest point and endpoint parameter t. A collapsed segment selects t=0."""
-    point, _u, t = _segment(p, a, b, _ti.f32)
-    return _ti.Struct(point=point, t=t, distance_squared=(p - point).norm_sqr())
+def closest_point_segment(p, a, b, precision: _ti.template() = "f32"):
+    """Project onto closed AB in f32 or native f64. A collapsed segment selects t=0."""
+    if _ti.static(use_f64_projection(precision)):
+        return _segment_projection(p, a, b, _ti.f64)
+    else:
+        return _segment_projection(p, a, b, _ti.f32)
 
 
 @_ti.func
-def closest_point_segment_f64(p, a, b):
-    """Native f64 projection of p onto the closed segment. A collapsed segment selects t=0."""
-    q = _ti.cast(p, _ti.f64)
-    point, _, t = _segment(q, _ti.cast(a, _ti.f64), _ti.cast(b, _ti.f64), _ti.f64)
-    return _ti.Struct(point=point, t=t, distance_squared=(q - point).norm_sqr())
+def _segment_projection(p, a, b, real: _ti.template()):
+    q = _ti.cast(p, real)
+    point, _, t = _segment(q, _ti.cast(a, real), _ti.cast(b, real), real)
+    delta = q - point
+    return _ti.Struct(point=point, t=t, delta=delta, distance_squared=delta.norm_sqr())
 
 
 @_ti.func

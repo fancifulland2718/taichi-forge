@@ -15,7 +15,7 @@ def test_numerics_and_geometry_exports():
         geo.grid_rays: "ENDPOINT ENTER EXHAUSTED EXIT GridRays INVALID LEVEL MISS TOUCH UNCERTAIN",
         geo: (
             "BoxIndex GridRays MaterialRows SphereBlocks Tri3 TriangleBinding WorldSurface "
-            "bind_triangles camera closest_point_segment_f64 closest_point_triangle_f64 cylinder_path "
+            "bind_triangles camera cylinder_path "
             "gather grid_rays "
             "sample_hit shell sliding transpose_add"
         ),
@@ -52,9 +52,9 @@ def test_explicit_double_projections():
         c = ti.Vector([ti.f64(0.0), ti.f64(1.0), ti.f64(0.0)])
         p = b * (ti.f64(0.5) + ti.f64(2.0**-30)) + c * 0.25
         p[2] = ti.f64(0.125)
-        h = geo.closest_point_triangle_f64(p, a, b, c)
-        s = geo.closest_point_segment_f64(p, a, b)
-        d = geo.closest_point_segment_f64(p, b, b)
+        h = ti.geometry.closest_point_triangle(p, a, b, c, precision="f64")
+        s = ti.geometry.closest_point_segment(p, a, b, precision="f64")
+        d = ti.geometry.closest_point_segment(p, b, b, precision="f64")
         return ti.Vector(
             [
                 h.point.x,
@@ -72,3 +72,32 @@ def test_explicit_double_projections():
     np.testing.assert_array_equal(
         run().to_numpy(), [x, x, 0.125, 0.015625, x, x, 0.078125, 0]
     )
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_projection_precision_and_far_witness():
+    @ti.kernel
+    def project() -> ti.types.vector(6, ti.f64):
+        a = ti.Vector([0.0, 0.0, 1.0])
+        b, c = a + ti.math.vec3(1, 0, 0), a + ti.math.vec3(0, 1, 0)
+        p = ti.Vector([ti.f64(0.25), ti.f64(0.25), ti.f64(2.0**60)])
+        h = ti.geometry.closest_point_triangle(p, a, b, c, precision="f64")
+        s = ti.geometry.closest_point_segment(p, a, b, precision="f64")
+        d = ti.geometry.closest_point_triangle(p, a, b, b, precision="f64")
+        f = ti.geometry.closest_point_segment(a, b, b)
+        return ti.Vector([h.point.z, h.delta.z, s.delta.y, s.t, d.point.z, f.delta.x])
+
+    np.testing.assert_array_equal(project(), [1, 2**60, 0.25, 0.25, 1, -1])
+
+
+@test_utils.test(arch=ti.cpu)
+def test_projection_rejects_invalid_precision():
+    import pytest
+
+    @ti.kernel
+    def invalid():
+        p = ti.math.vec3(0)
+        ti.geometry.closest_point_segment(p, p, p, precision="fast")
+
+    with pytest.raises(ti.TaichiCompilationError, match="projection precision"):
+        invalid()

@@ -1,6 +1,6 @@
 import taichi_forge as _ti
 
-from .._core.capabilities import has_f64, has_i64
+from .._core.capabilities import has_f64, has_i64, use_f64_projection
 
 
 @_ti.func
@@ -70,16 +70,25 @@ def _cross_parts(a, da, b, db):
 
 
 @_ti.func
-def closest_point_triangle(p, a, b, c):
-    """Closest point, weights in input order and squared distance (vec3f).
+def closest_point_triangle(p, a, b, c, precision: _ti.template() = "f32"):
+    """Point, input-order weights, residual delta and squared distance.
+
+    Select f32 (default) or native f64 at compile time. The f64 interior
+    residual is computed directly along the normal. In the f32 path:
 
     Rotate the origin opposite a longest edge to minimize the product
     of incident edge lengths in the cross product. Project directly in
     the interior so tangential reconstruction error cannot inflate a gap.
     Zero computed area falls back to AB, BC, CA (first wins exact ties).
     """
-    q, _risk = _project_triangle(p, a, b, c, False)
-    return q
+    if _ti.static(use_f64_projection(precision)):
+        return _project64(p, a, b, c, with_point=True)
+    else:
+        x = _ti.cast(p, _ti.f32)
+        q, _risk = _project_triangle(
+            x, _ti.cast(a, _ti.f32), _ti.cast(b, _ti.f32), _ti.cast(c, _ti.f32), False
+        )
+        return _ti.Struct(point=q.point, weights=q.weights, delta=x - q.point, distance_squared=q.distance_squared)
 
 
 @_ti.func
@@ -149,30 +158,30 @@ def _project_triangle(p, a, b, c, filtered: _ti.template()):
 
 
 @_ti.func
-def _project64(p, a, b, c):
+def _project64(p, a, b, c, with_point: _ti.template() = False):
     q, x, y, z = _ti.cast(p, _ti.f64), _ti.cast(a, _ti.f64), _ti.cast(b, _ti.f64), _ti.cast(c, _ti.f64)
     e, f, r = y - x, z - x, q - x
     n = e.cross(f)
     area = n.dot(n)
     gap, weights = _ti.Vector.zero(_ti.f64, 3), _ti.Vector.zero(_ti.f64, 3)
+    point = _ti.Vector.zero(_ti.f64, 3)
     inside = False
     if area > 0.0:
         v, w = r.cross(f).dot(n) / area, e.cross(r).dot(n) / area
         if v >= 0.0 and w >= 0.0 and v + w <= 1.0:
             weights = _ti.Vector([1.0 - v - w, v, w])
             gap = n * (n.dot(r) / area)
+            if _ti.static(with_point):
+                # Avoid cancellation in q - gap when q is far from the plane.
+                point = x + v * e + w * f
             inside = True
     if not inside:
         point, weights = _edges(q, x, y, z, _ti.f64)
         gap = q - point
-    return weights, gap, gap.dot(gap)
-
-
-@_ti.func
-def closest_point_triangle_f64(p, a, b, c):
-    """Native f64 projection. delta is p minus the closest point, before reconstruction."""
-    weights, delta, d2 = _project64(p, a, b, c)
-    return _ti.Struct(point=_ti.cast(p, _ti.f64) - delta, delta=delta, weights=weights, distance_squared=d2)
+    if _ti.static(with_point):
+        return _ti.Struct(point=point, delta=gap, weights=weights, distance_squared=gap.dot(gap))
+    else:
+        return weights, gap, gap.dot(gap)
 
 
 @_ti.func

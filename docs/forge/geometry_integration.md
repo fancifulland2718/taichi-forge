@@ -56,15 +56,29 @@ weights. Invalid records yield zero differentials.
 `t`, points `first` and `second`, and `distance_squared`. A collapsed
 segment has interval [0, 1]. Zero distance does not give penetration depth.
 
+### Projection precision
+
+Use `ti.geometry.closest_point_triangle(p, a, b, c, precision="f64")` or
+`ti.geometry.closest_point_segment(p, a, b, precision="f64")` inside a kernel.
+Both default to `"f32"`. The compile-time setting selects the arithmetic
+and output precision, including points and squared distances. An explicit
+f64 request requires device support. It cannot recover discarded input bits.
+
+Both return `point`, `delta` (query minus projection) and `distance_squared`.
+Triangles add input-order `weights`, segments add `t`. For f64 interior
+triangles the normal residual and local witness are evaluated independently.
+Use the residual for a small gap. Reconstructing the witness by subtracting
+a large gap from the query can erase its coordinates. See the linear_contact
+and segment_contact examples.
+
 ## Experimental geometry inventory
 
-`from taichi_forge.geometry import experimental as g` has 18 experimental
-entries (seven classes, seven functions and four namespaces). `g.grid_rays.GridRays` and `g.GridRays`
+`from taichi_forge.geometry import experimental as g` has 16 experimental
+entries (seven classes, five functions and four namespaces). `g.grid_rays.GridRays` and `g.GridRays`
 refer to the same class.
 
 | Group | Exported names | Decision before stabilizing |
 | --- | --- | --- |
-| Local queries | `closest_point_segment_f64`, `closest_point_triangle_f64` | Decide how callers select precision and consume the residual on devices with native f64. |
 | Material mapping | `TriangleBinding`, `bind_triangles`, `MaterialRows`, `gather`, `transpose_add`, `sample_hit` | Separate reference binding from refreshed weights. Decide whether the view-specific wrappers merit separate public names. |
 | World views | `WorldSurface`, `SphereBlocks` | Pin down snapshot publication and stale-hit rejection independently of the f32 block reduction and its capacity. |
 | Spatial queries | `BoxIndex`, `GridRays`, `grid_rays` | Define continuation, invalidation and uncertainty independently of traversal order. The namespace also exports event and status constants. |
@@ -133,13 +147,6 @@ or captured graph use the inline pair above. See [grouped writes](cooperative.md
 
 ## Other opt-in functions
 
-* On native f64 devices use `g.closest_point_triangle_f64(p,a,b,c)`
-  or `g.closest_point_segment_f64(p,a,b)` for explicit double precision.
-  The former includes the point-to-surface residual `delta = p - point`
-  computed before reconstructing the point, weights and squared distance.
-  The latter returns point, t and squared distance. Neither enables a
-  runtime fallback or changes the ordinary f32 entry points. See the
-  linear_contact and segment_contact examples.
 * `g.camera` uses a positive optical Z, focal lengths in pixels and a
   normalized calibrated disc. Pass finite f32 inputs. Distortion parameters
   are k1,k2,p1,p2,k3. Project returns d(pixel)/d(XYZ). Unproject uses
