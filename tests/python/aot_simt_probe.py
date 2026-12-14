@@ -16,16 +16,18 @@ def read(value, code="f"):
 def check_exchange(output, delta, scale):
     values = read(output, "i")
     checked = 0
-    for i in range(137):
-        lane, width, *actual = values[i * 6 : i * 6 + 6]
+    rows = [values[i * 7 : i * 7 + 7] for i in range(137)]
+    members = {(row[-1], row[0]): i for i, row in enumerate(rows)}
+    assert len(members) == len(rows)
+    for i, (lane, width, *actual, group) in enumerate(rows):
         assert 0 <= lane < width, (i, lane, width)
         for value, source in zip(
             actual, (lane ^ delta, lane - delta, lane + delta, lane ^ delta)
         ):
-            origin = i - lane + source
+            origin = members.get((group, source))
             # CUDA out-of-range returns and Vulkan undefined sources differ.
             # Compare only the defined, active source lanes on both backends.
-            if 0 <= source < width and 0 <= origin < 137:
+            if origin is not None:
                 assert value == (origin * 3 - 17) * scale, (i, source, value)
                 checked += 1
     assert checked > 400
@@ -52,7 +54,7 @@ def main(arch, mode, artifact):
         modules = [runtime.load_module(artifact) for _ in range(2)]
         frames = [
             dict(
-                out=runtime.ndarray("i32", (137, 6)),
+                out=runtime.ndarray("i32", (137, 7)),
                 values=runtime.ndarray("f32", 128),
                 gradient=runtime.ndarray("f32", 128),
                 loss=runtime.ndarray("f32", 1),

@@ -590,4 +590,4 @@ def test_subgroup_reduction_max_f32():
 
 @test_utils.test(arch=ti.vulkan)
 def test_subgroup_reduction_min_f32():
-    _test_subgroup_reduce(ti.atomic_max, subgroup.reduce_max, np.max, 2677, 0, ti.f32)
+    _test_subgroup_reduce(ti.atomic_min, subgroup.reduce_min, np.min, 2677, 1, ti.f32)

@@ -24,8 +24,11 @@ def test_aot_simt_exchange_shared_storage_and_downstream_gradient(tmp_path):
             for name in ("shuffle", "shuffle_up", "shuffle_down", "shuffle_xor")
         ):
             pytest.skip("Vulkan device lacks subgroup shuffle instructions")
+        if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_subgroup_arithmetic"):
+            pytest.skip("active-lane reference requires subgroup min")
         caps = [
             "spirv_has_subgroup_basic",
+            "spirv_has_subgroup_arithmetic",
             "spirv_has_subgroup_shuffle",
             "spirv_has_subgroup_shuffle_relative",
         ]
@@ -39,6 +42,7 @@ def test_aot_simt_exchange_shared_storage_and_downstream_gradient(tmp_path):
                 lane = i % 32
                 out[i, 0] = lane
                 out[i, 1] = 32
+                out[i, 6] = i - lane
                 mask = ti.simt.warp.active_mask()
                 shift = ti.cast(delta, ti.i32)
                 out[i, 2] = ti.simt.warp.shfl_sync_i32(mask, value, lane ^ shift)
@@ -49,6 +53,7 @@ def test_aot_simt_exchange_shared_storage_and_downstream_gradient(tmp_path):
                 lane = ti.simt.subgroup.invocation_id()
                 out[i, 0] = lane
                 out[i, 1] = ti.simt.subgroup.group_size()
+                out[i, 6] = ti.simt.subgroup.reduce_min(i)
                 out[i, 2] = ti.simt.subgroup.shuffle(value, ti.u32(lane) ^ delta)
                 out[i, 3] = ti.simt.subgroup.shuffle_up(value, delta)
                 out[i, 4] = ti.simt.subgroup.shuffle_down(value, delta)

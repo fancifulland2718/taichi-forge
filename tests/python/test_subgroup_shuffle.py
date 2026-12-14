@@ -63,13 +63,15 @@ def test_shuffle_rejects_invalid_python_indices(index):
 def test_shuffle_values_and_spirv(dtype, block_dim, divergent, tmp_path):
     if not all(subgroup.is_shuffle_supported(op) for op in OPERATIONS):
         pytest.skip("device lacks a required shuffle capability")
+    if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_subgroup_arithmetic"):
+        pytest.skip("active-lane reference requires subgroup min")
     validator = shutil.which("spirv-val")
     if validator is None:
         pytest.skip("spirv-val is required before shader execution")
     # A partial final workgroup and subgroup, in addition to divergent lanes.
     count = 137
     values = ti.field(dtype, shape=(count, 4))
-    metadata = ti.field(ti.i32, shape=(count, 2))
+    metadata = ti.field(ti.i32, shape=(count, 3))
 
     @ti.kernel
     def exchange(delta: ti.u32):
@@ -79,6 +81,9 @@ def test_shuffle_values_and_spirv(dtype, block_dim, divergent, tmp_path):
             width = subgroup.group_size()
             metadata[i, 0] = lane
             metadata[i, 1] = width
+            # A subgroup can be wider than the workgroup. Identify its members
+            # without mapping inactive lanes into the next workgroup.
+            metadata[i, 2] = subgroup.reduce_min(i)
             if ti.static(not divergent) or lane % 2 == 0:
                 value = ti.cast(i * 3 + 17, dtype)
                 if ti.static(dtype == ti.u32):
@@ -97,6 +102,7 @@ def test_shuffle_values_and_spirv(dtype, block_dim, divergent, tmp_path):
         ti.vulkan,
         caps=[
             "spirv_has_subgroup_basic",
+            "spirv_has_subgroup_arithmetic",
             "spirv_has_subgroup_shuffle",
             "spirv_has_subgroup_shuffle_relative",
         ],
@@ -120,7 +126,9 @@ def test_shuffle_values_and_spirv(dtype, block_dim, divergent, tmp_path):
         actual = values.to_numpy()
         info = metadata.to_numpy()
         checked = 0
-        for i, (lane, width) in enumerate(info):
+        members = {(int(group), int(lane)): i for i, (lane, _, group) in enumerate(info)}
+        assert len(members) == count
+        for i, (lane, width, group) in enumerate(info):
             assert 0 <= lane < width
             if divergent and lane % 2:
                 continue
@@ -131,12 +139,14 @@ def test_shuffle_values_and_spirv(dtype, block_dim, divergent, tmp_path):
                 int(lane) ^ delta,
             )
             for operation, source in enumerate(sources):
-                origin = i - int(lane) + source
-                if 0 <= source < width and 0 <= origin < count:
-                    if not divergent or source % 2 == 0:
-                        adjustment = 0x80000000 if dtype == ti.u32 else (-1000 if dtype == ti.i32 else -1000.25)
-                        assert actual[i, operation] == origin * 3 + 17 + adjustment
-                        checked += 1
+                origin = members.get((int(group), source))
+                if origin is None or (divergent and source % 2):
+                    continue
+                adjustment = 0x80000000 if dtype == ti.u32 else (-1000 if dtype == ti.i32 else -1000.25)
+                assert actual[i, operation] == origin * 3 + 17 + adjustment, (
+                    OPERATIONS[operation], i, lane, width, group, source, origin, delta
+                )
+                checked += 1
         if delta in (0, 2):
             assert checked > 0
 
