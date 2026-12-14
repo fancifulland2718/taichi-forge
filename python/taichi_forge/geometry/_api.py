@@ -16,6 +16,7 @@ from ._material.triangle_binding import bind_triangles as bind_triangles
 from ._mesh.parametric import SurfaceData as SurfaceData
 from ._core.topology import SurfaceTopology as SurfaceTopology
 from ._queries.analytic_rays import ray_aabb_interval as ray_aabb_interval
+from ._queries.analytic_rays import ray_aabb_interval_inv as ray_aabb_interval_inv
 from ._queries.analytic_rays import ray_box as ray_box
 from ._queries.analytic_rays import ray_capsule as ray_capsule
 from ._queries.analytic_rays import ray_cylinder as ray_cylinder

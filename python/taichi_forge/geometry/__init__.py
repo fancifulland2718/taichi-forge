@@ -60,6 +60,7 @@ __all__ = [
     "perspective_jvp",
     "perspective_vjp",
     "ray_aabb_interval",
+    "ray_aabb_interval_inv",
     "ray_box",
     "ray_capsule",
     "ray_cylinder",

@@ -49,3 +49,32 @@ def test_analytic_roots():
     np.testing.assert_allclose(y[[2, 3], 1], 1.0)
     ray(v(0), v(1, 2, 0), 0, 1, y)
     np.testing.assert_allclose(y[4, 2:], [2 / np.sqrt(5), 1 / np.sqrt(5), 0], atol=1e-6)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
+def test_prepared_slabs():
+    @ti.kernel
+    def interval(o: ti.math.vec3, d: ti.math.vec3, hi: ti.math.vec3,
+                 t0: ti.f32, t1: ti.f32) -> ti.math.vec3:
+        parallel = ti.abs(d) < 1e-8
+        inv = 1.0 / ti.select(parallel, 1.0, d)
+        hit = ti.geometry.ray_aabb_interval_inv(o, inv, parallel, ti.math.vec3(-1.), hi, t0, t1)
+        return ti.Vector([ti.cast(hit.valid, ti.f32), hit.t_min, hit.t_max])
+
+    v = ti.math.vec3
+    for x, dx, y, t0, t1, near, far in [
+        (-3., 2., 1., 0., 9., 1., 2.),
+        (3., -2., -1., 0., 1.5, 1., 1.5),
+        (0., 1., 0., -3., 3., -1., 1.),
+        (-3., 2., 0., 0., 1., 1., 1.),
+        (1., 0., -1., -3., 3., -3., 3.),
+    ]:
+        a = interval(v(x, y, 0.), v(dx, -0., 1e-9), v(1.), t0, t1)
+        np.testing.assert_array_equal(a, [1., near, far])
+    for o, hi, t0, t1 in [
+        (v(-3., 2., 0.), v(1.), 0., 10.),
+        (v(0.), v(1., -2., 1.), 0., 10.),
+        (v(0.), v(1.), 1., 0.),
+        (v(-3., 0., 0.), v(1.), 0., .99999994),
+    ]:
+        assert interval(o, v(2., 0., 0.), hi, t0, t1)[0] == 0
