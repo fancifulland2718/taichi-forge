@@ -3,18 +3,7 @@ import pytest
 import taichi_forge as ti
 from taichi_forge.geometry._collision.mixed_pick import TRIANGLE, MixedPick
 from taichi_forge.geometry._collision.scene import Assets, Instances, Solid
-from taichi_forge.geometry._queries.grid_rays import (
-    ENDPOINT,
-    ENTER,
-    EXHAUSTED,
-    EXIT,
-    INVALID,
-    LEVEL,
-    MISS,
-    TOUCH,
-    UNCERTAIN,
-    GridRays,
-)
+from taichi_forge.geometry import GridRays
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS
@@ -54,7 +43,7 @@ def test_rounded_zero_changes_winner():
             for h, ref in zip(picker.first(rays), picker.first(rays, bounded=False)):
                 assert h.group == ref.group and h.group
                 if s < 0:
-                    assert h.group[0].kind == (EXIT if high else ENTER)
+                    assert h.group[0].kind == (GridRays.EXIT if high else GridRays.ENTER)
                     assert h.group[0].t == 0.5 - 2**-30
                     tri = picker.next(h)
                     assert tri.group[0].kind == TRIANGLE and tri.group[0].t == 0.5
@@ -62,10 +51,10 @@ def test_rounded_zero_changes_winner():
                     assert (
                         last.group[0].t == 0.5 + 2**-30 and last.group[0].normal_valid
                     )
-                    assert picker.next(last).state == MISS
+                    assert picker.next(last).state == GridRays.MISS
                 else:
                     assert [v.kind for v in h.group] == (
-                        [TRIANGLE, TOUCH] if s == 0 else [TRIANGLE]
+                        [TRIANGLE, GridRays.TOUCH] if s == 0 else [TRIANGLE]
                     )
                     assert h.group[0].normal_valid
                     if not s:
@@ -84,19 +73,19 @@ def test_shared_edge_exact_ties_and_stale_records():
     q = np.array([[0, 0, 0, 2, 2, 2, 0, 0.5]], "f")
     h = picker.first(q)[0]
     assert [v.object_id for v in h.group] == [5, 5, 17, 17, 99]
-    assert h.group[-1].kind == ENTER and h.travel == pytest.approx(0.25 * np.sqrt(3))
-    assert picker.first(q, capacity=4)[0].state == EXHAUSTED
-    assert picker.first(q, exact_budget=0)[0].state == UNCERTAIN
+    assert h.group[-1].kind == GridRays.ENTER and h.travel == pytest.approx(0.25 * np.sqrt(3))
+    assert picker.first(q, capacity=4)[0].state == GridRays.EXHAUSTED
+    assert picker.first(q, exact_budget=0)[0].state == GridRays.UNCERTAIN
     exit_hit = picker.next(h)
-    assert exit_hit.group[0].kind == EXIT
+    assert exit_hit.group[0].kind == GridRays.EXIT
     assert picker.next(exit_hit).group[0].t == 0.375
     assert (
         picker.first(np.array([[0, 0, 0, 1, 1, 1, 0.3, 1]], "f"))[0].group[0].kind
-        == EXIT
+        == GridRays.EXIT
     )
     assert (
         picker.first(np.array([[0, 0, 0, 1, 1, 1, 0, 0.25]], "f"))[0].group[-1].kind
-        == ENDPOINT
+        == GridRays.ENDPOINT
     )
     pose[:, 0, 3] = [0.5, 0.125]
     world.update([17, 5], pose)
@@ -139,23 +128,23 @@ def test_knot_plateau_and_unverified_prefix():
     h = picker.first(q)[0]
     a = h.group[-1]
     assert (a.kind, a.source, a.t, a.end, a.before, a.after) == (
-        LEVEL,
+        GridRays.LEVEL,
         (0, 0, 0),
         1,
         3,
         -1,
         1,
     )
-    assert picker.first(q, cells=2)[0].state == EXHAUSTED
+    assert picker.first(q, cells=2)[0].state == GridRays.EXHAUSTED
     mask[2, 0, 0] = 0
     picker.refresh(grid)
-    assert picker.first(q)[0].state == INVALID
+    assert picker.first(q)[0].state == GridRays.INVALID
     pose[0, 0, 3] = 0.5
     world.update([17], pose)
     early = picker.first(q, cells=1)[0]
     assert early.group[0].t == 0.5 and early.visited == 1
-    assert picker.next(early).state == INVALID
-    assert picker.first(np.array([[0] * 8], "f"))[0].state == INVALID
+    assert picker.next(early).state == GridRays.INVALID
+    assert picker.first(np.array([[0] * 8], "f"))[0].state == GridRays.INVALID
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)
@@ -173,11 +162,11 @@ def test_mesh_inside_root_bracket():
         first = picker.first(q)[0]
         assert first.group == picker.first(q, bounded=False)[0].group
         if s == 0:
-            assert [h.kind for h in first.group] == [TRIANGLE, ENTER]
-            assert picker.next(first).state == MISS
+            assert [h.kind for h in first.group] == [TRIANGLE, GridRays.ENTER]
+            assert picker.next(first).state == GridRays.MISS
         else:
             a, b = first.group[0], picker.next(first).group[0]
             assert (a.kind, b.kind) == (
-                (ENTER, TRIANGLE) if s > 0 else (TRIANGLE, ENTER)
+                (GridRays.ENTER, TRIANGLE) if s > 0 else (TRIANGLE, GridRays.ENTER)
             )
             assert a.t == b.t

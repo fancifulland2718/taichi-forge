@@ -10,7 +10,7 @@ import taichi_forge as ti
 from taichi_forge.geometry._collision.layers import Rays
 from taichi_forge.geometry._collision.mixed_pick import MixedPick
 from taichi_forge.geometry._collision.scene import Assets, Instances, Solid
-from taichi_forge.geometry._queries.grid_rays import GridRays
+from taichi_forge.geometry import GridRays
 
 from benchmarks.geometry_grid_rays import batch
 from benchmarks.geometry_ray_precision import identity

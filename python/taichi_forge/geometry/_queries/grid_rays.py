@@ -4,21 +4,10 @@ import numpy as np
 
 import taichi_forge as ti
 
+from taichi_forge.lang.field import ScalarField
+
 from .._core.capabilities import has_f64
 from .grid import _finite, grid_stencil
-
-__all__ = [
-    "ENDPOINT",
-    "ENTER",
-    "EXHAUSTED",
-    "EXIT",
-    "GridRays",
-    "INVALID",
-    "LEVEL",
-    "MISS",
-    "TOUCH",
-    "UNCERTAIN",
-]
 
 MISS, ENTER, EXIT, TOUCH, LEVEL, ENDPOINT = range(6)
 UNCERTAIN, INVALID, EXHAUSTED = -1, -2, -3
@@ -84,7 +73,14 @@ def _emit(h, t, end, cell, after, ordinal):
 
 @ti.data_oriented
 class GridRays:
-    """Borrow an XYZ field. upper extends the last sample independently per axis."""
+    """Ordered events on a borrowed, zero-based scalar f32 Field.
+
+    Extend the final sample per axis with upper. Repeat the same closed
+    interval with increasing ordinal. Negative kinds block continuation.
+    """
+
+    MISS, ENTER, EXIT, TOUCH, LEVEL, ENDPOINT = MISS, ENTER, EXIT, TOUCH, LEVEL, ENDPOINT
+    UNCERTAIN, INVALID, EXHAUSTED = UNCERTAIN, INVALID, EXHAUSTED
 
     def __init__(
         self,
@@ -105,6 +101,12 @@ class GridRays:
         self.steps = 24 if precision == "f32" else 42
         if precision == "f64" and not has_f64():
             raise RuntimeError("grid ray isolation requires native f64")
+        for field in (values, mask) if mask is not None else (values,):
+            if not isinstance(field, ScalarField):
+                raise TypeError("expected a scalar Field")
+            field._check_runtime()
+            if any(field.snode.ptr.offset):
+                raise ValueError("grid and mask must be zero-based")
         shape = values.shape
         if (
             len(shape) != 3
@@ -381,4 +383,9 @@ class GridRays:
                     h.gradient[i] += weight * (2 * offset[i] - 1) * v * self.sign
             h.gradient /= right - left
             h.gradient_valid = ti.cast(good and h.gradient.norm_sqr() > 0.0, ti.i32)
-        return h
+        # Keep DDA and pending-event state private to the traversal.
+        return ti.Struct(
+            kind=h.kind, t=h.t, end=h.end, cell=h.cell, local=h.local,
+            gradient=h.gradient, gradient_valid=h.gradient_valid,
+            before=h.before, after=h.after, visited=h.visited, tested=h.tested, count=h.count,
+        )

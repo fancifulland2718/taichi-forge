@@ -10,7 +10,7 @@ from .._core.homogeneous import _clip, _cross, _dot, _ring, _Unresolved
 from .._core.host import _budget
 from .._core.integer import _ints, _sub, _units
 from .._core.storage import _bounded_f32, _buffer, _positions
-from .._index.box_index import _BoxIndex
+from .._index.box_index import BoxIndex
 from .._index.bvh import _morton_order
 
 _VEC = ti.types.ndarray(ti.math.vec3, 1)
@@ -222,7 +222,7 @@ class TetIndex:
         lo, hi = cloud.min(1), cloud.max(1)
         self._boxes.from_numpy(np.stack([lo, hi], axis=1).reshape(-1, 3))
         if self.tree is None:
-            self.tree = _BoxIndex(self._boxes, np.arange(len(lo)), order=_morton_order((lo + hi) * 0.5))
+            self.tree = BoxIndex(self._boxes, np.arange(len(lo)), order=_morton_order((lo + hi) * 0.5))
         else:
             self.tree.refit(self._boxes)
         self.sign, self.x = sign, x

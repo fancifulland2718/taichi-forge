@@ -14,7 +14,7 @@ import taichi_forge as ti
 from .._core.homogeneous import _cross, _dot, _lift
 from .._core.host import _budget, _freeze
 from .._core.storage import _bounded_f32, _buffer
-from .._index.box_index import _BoxIndex
+from .._index.box_index import BoxIndex
 from .common import _I3
 from .solid import Solid, _crossing, _distance
 from .sweep import CLEAR, UNKNOWN, _clip, _leaf
@@ -371,7 +371,7 @@ class Instances:
         self._spans = _buffer(_PAIR, assets._spans[self._slots])
         self._maps = _buffer(_MAP, self._poses)
         self._boxes = _buffer(_V, self._limits)
-        self._index = _BoxIndex(self._boxes, ids)
+        self._index = BoxIndex(self._boxes, ids)
         self._generation = object()
         self.payload_bytes = len(ids) * (8 + 48 + 24 + 48 + 8)
 

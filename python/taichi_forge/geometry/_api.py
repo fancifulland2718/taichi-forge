@@ -6,6 +6,8 @@ from ._core.support import scatter_add as scatter_add
 from ._differential.perspective import perspective as perspective
 from ._differential.perspective import perspective_jvp as perspective_jvp
 from ._differential.perspective import perspective_vjp as perspective_vjp
+from ._index.box_index import BoxIndex as BoxIndex
+from ._queries.grid_rays import GridRays as GridRays
 from ._mesh.parametric import SurfaceData as SurfaceData
 from ._core.topology import SurfaceTopology as SurfaceTopology
 from ._queries.analytic_rays import ray_aabb_interval as ray_aabb_interval

@@ -6,7 +6,7 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._index.box_index import _BoxIndex
+from .._index.box_index import BoxIndex
 from .._queries.features import closest_point_segment
 from .._material.rows import gather, transpose_add
 from .._core.storage import _field, _vector_table
@@ -249,7 +249,7 @@ class ChainIndex:
         self.boxes = ti.Vector.field(3, ti.f32, shape=2 * self.n)
         self.epoch = ti.field(ti.i32, shape=())
         self._bounds()
-        self.index = _BoxIndex(self.boxes, np.arange(self.first, last, dtype="i"))
+        self.index = BoxIndex(self.boxes, np.arange(self.first, last, dtype="i"))
 
     @ti.kernel
     def _bounds(self):

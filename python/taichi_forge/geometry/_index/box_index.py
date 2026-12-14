@@ -1,4 +1,4 @@
-"""Experimental index over caller-owned boxes. No mesh or scene ownership."""
+"""Spatial index over caller-owned boxes. No mesh or scene ownership."""
 
 import numpy as np
 import taichi_forge as ti
@@ -20,18 +20,25 @@ def _active(lo, hi):
 
 
 @ti.data_oriented
-class _BoxIndex(_Heap):
+class BoxIndex(_Heap):
     """One leaf per compact row. Input is a rank-one vec3f array of alternating low/high.
 
     A reversed axis or nonfinite corner disables a row. Zero extents are valid.
-    Source IDs belong to fixed storage rows. Refit after any change of binding or
+    Source IDs default to storage rows and stay fixed across reorders. Refit after any change of binding or
     contents. Reorder explicitly outside the graph. A refit overwrites the snapshot.
 
     Start each cursor at 1. Consume each nonnegative row including the last one,
     then continue at the returned cursor until zero. Traversal order is unspecified.
     """
 
-    def __init__(self, boxes, sources, *, order=None):
+    def __init__(self, boxes, sources=None, *, order=None):
+        if sources is None:
+            if not isinstance(boxes, (ti.Field, ti.Ndarray)):
+                raise TypeError("expected device boxes")
+            _positions(boxes)
+            if boxes.shape[0] % 2:
+                raise ValueError("expected low/high pairs")
+            sources = np.arange(boxes.shape[0] // 2, dtype=np.int32)
         ids = np.asarray(sources)
         if ids.ndim != 1 or not len(ids) or ids.dtype.kind not in "iu":
             raise ValueError("expected a nonempty integer ID vector")
@@ -113,6 +120,8 @@ class _BoxIndex(_Heap):
     @ti.func
     def _next(self, cursor, a, b, start, stop, ray: ti.template()):
         node, row, source, visited = cursor, -1, -1, 0
+        if node < 0 or node >= 2 * self._n:
+            node = 0
         near = start
         while node > 0 and row < 0:
             visited += 1

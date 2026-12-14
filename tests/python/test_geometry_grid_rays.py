@@ -1,6 +1,6 @@
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._queries.grid_rays import ENDPOINT, ENTER, EXHAUSTED, EXIT, INVALID, LEVEL, MISS, TOUCH, UNCERTAIN, GridRays
+from taichi_forge.geometry import GridRays
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS
@@ -51,28 +51,28 @@ def test_monotone_partition_and_continuation():
         d = [direction] * 3
         for k, expected in enumerate((0.25, 0.5, 0.75)):
             h = cast(o, d, k=k)
-            assert h[0] == (ENTER if (-1) ** k * direction > 0 else EXIT)
+            assert h[0] == (GridRays.ENTER if (-1) ** k * direction > 0 else GridRays.EXIT)
             np.testing.assert_allclose(h[1:3], expected, atol=1e-12, rtol=0)
             assert h[10] == 1 and h[11] == 1
-        assert cast(o, d, k=3)[0] == MISS
+        assert cast(o, d, k=3)[0] == GridRays.MISS
     # The endpoints have equal signs but enclose two roots or a tangency.
     for shift in (0.0, 2.0**-22):
         x.from_numpy(((xyz[0] - 0.5) * (xyz[1] - 0.5) - shift).astype("f"))
         a = cast([0] * 3, [1] * 3)
         if shift:
             b = cast([0] * 3, [1] * 3, k=1)
-            assert (a[0], b[0]) == (EXIT, ENTER)
+            assert (a[0], b[0]) == (GridRays.EXIT, GridRays.ENTER)
             np.testing.assert_allclose(
                 [a[1], b[1]], [0.5 - 2**-11, 0.5 + 2**-11], atol=1e-12, rtol=0
             )
         else:
-            assert a[0] == TOUCH and a[1] == 0.5 and a[10] == 0
-            assert cast([0] * 3, [1] * 3, k=1)[0] == MISS
+            assert a[0] == GridRays.TOUCH and a[1] == 0.5 and a[10] == 0
+            assert cast([0] * 3, [1] * 3, k=1)[0] == GridRays.MISS
     # A tiny nonzero extremum next to a saddle must not be accepted as a root.
     g = ((xyz[0] - 0.5) * (xyz[1] - 0.5)).astype("f")
     g[:, :, 1] = 2.0**-43
     x.from_numpy(g)
-    assert cast([0.0, 0.0, 0.5], [1.0, 1.0, 0.0])[0] == UNCERTAIN
+    assert cast([0.0, 0.0, 0.5], [1.0, 1.0, 0.0])[0] == GridRays.UNCERTAIN
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)
@@ -86,30 +86,30 @@ def test_phase_and_closed_bounds():
         for speed in (0.25, 1.0, 2.0):
             for k, t in enumerate((44 / 9, 46 / 9)):
                 h = cast([start, 0.5, 1.0], [speed, 0.0, 0.0], 0.0, 40.0, k)
-                assert h[0] == (ENTER if k == 0 else EXIT)
+                assert h[0] == (GridRays.ENTER if k == 0 else GridRays.EXIT)
                 np.testing.assert_allclose(
                     start + speed * h[1], t, rtol=0, atol=2.0e-12
                 )
-    assert cast([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], 2.0, 9.0, budget=2)[0] == EXHAUSTED
-    assert cast([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], 2.0, 4.0)[0] == MISS
-    assert cast([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], 5.0, 9.0)[0] == EXIT
-    assert cast([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])[0] == INVALID
+    assert cast([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], 2.0, 9.0, budget=2)[0] == GridRays.EXHAUSTED
+    assert cast([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], 2.0, 4.0)[0] == GridRays.MISS
+    assert cast([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], 5.0, 9.0)[0] == GridRays.EXIT
+    assert cast([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])[0] == GridRays.INVALID
     data[5] = 1.0
     x.from_numpy(data)
     for lo, hi in ((0.0, 4.5), (4.5, 4.5), (4.5, 5.0)):
         h = cast([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], lo, hi)
-        assert h[0] == ENDPOINT and h[1] == 4.5
-    assert cast([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], -1.0, 0.0)[0] == ENTER
+        assert h[0] == GridRays.ENDPOINT and h[1] == 4.5
+    assert cast([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], -1.0, 0.0)[0] == GridRays.ENTER
     data[5] = 0.5
     x.from_numpy(data)
     h = cast([0.0] * 3, [1.0, 0.0, 0.0], 0.0, 9.0)
-    assert h[0] == TOUCH and h[1] == 5 and h[5] == 4 and h[7] == 0.5
-    assert cast([0.0] * 3, [1.0, 0.0, 0.0], 0.0, 9.0, k=1)[0] == MISS
+    assert h[0] == GridRays.TOUCH and h[1] == 5 and h[5] == 4 and h[7] == 0.5
+    assert cast([0.0] * 3, [1.0, 0.0, 0.0], 0.0, 9.0, k=1)[0] == GridRays.MISS
     data[4:7] = 0.5
     x.from_numpy(data)
     h = cast([0.0] * 3, [1.0, 0.0, 0.0], 0.0, 9.0)
-    np.testing.assert_array_equal(h[:5], [LEVEL, 4, 6, -1, -1])
-    assert cast([0.0] * 3, [1.0, 0.0, 0.0], 0.0, 9.0, k=1)[0] == MISS
+    np.testing.assert_array_equal(h[:5], [GridRays.LEVEL, 4, 6, -1, -1])
+    assert cast([0.0] * 3, [1.0, 0.0, 0.0], 0.0, 9.0, k=1)[0] == GridRays.MISS
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)
@@ -130,22 +130,22 @@ def test_missing_support_extension_and_knots():
     )
     o, d = [-2.0, 0.0, 0.0], [2.0, 1.0, 1.0]
     h = r(o, d, 0.0, 4.0)
-    assert h[0] == ENTER and h[1] == 1 and h[5] == 0 and h[7] == -0.5
-    assert r(o, d, 0.0, 4.0, k=1)[0] == MISS
+    assert h[0] == GridRays.ENTER and h[1] == 1 and h[5] == 0 and h[7] == -0.5
+    assert r(o, d, 0.0, 4.0, k=1)[0] == GridRays.MISS
     mask[0, 1, 1] = 0
-    assert r(o, d, 0.0, 4.0)[0] == INVALID
+    assert r(o, d, 0.0, 4.0)[0] == GridRays.INVALID
     h = r(o, [2.0, 0.0, 0.0], 0.0, 4.0)
-    assert h[0] == ENTER
+    assert h[0] == GridRays.ENTER
     mask[1, 1, 0] = 0
     h = r(o, [2.0, 0.0, 0.0], 0.0, 4.0)
-    assert h[0] == ENTER and h[10] == 0
+    assert h[0] == GridRays.ENTER and h[10] == 0
     mask.fill(1)
     h = r([-2.0, 3.5, 1.0], [1.0, 0.0, 0.0], 0.0, 9.0)
-    assert h[0] == ENTER and h[1] == 2 and h[8] == 0.0
-    assert r([-2.0, 4.5, 1.0], [1.0, 0.0, 0.0], 0.0, 9.0)[0] == MISS
+    assert h[0] == GridRays.ENTER and h[1] == 2 and h[8] == 0.0
+    assert r([-2.0, 4.5, 1.0], [1.0, 0.0, 0.0], 0.0, 9.0)[0] == GridRays.MISS
     # Oblique slab entry and exit must use the same times as the DDA.
     a.fill(1.0)
-    assert r([0.33, 0.09, -1.0], [0.35, 0.16, 1.0], 0.0, 6.0)[0] == MISS
+    assert r([0.33, 0.09, -1.0], [0.35, 0.16, 1.0], 0.0, 6.0)[0] == GridRays.MISS
 
 
 def test_rational_reference_and_phase():
@@ -187,12 +187,24 @@ def test_oblique_exit_replay_and_translation():
     for d in ([0.35, 0.16, 1.0], [-0.41, 0.293, 1.0]):
         v = np.array(d) / np.linalg.norm(d)
         h = r(0.5 - v, v, 0.0, 3.0)
-        assert h[0] == MISS and h[11] > 24
+        assert h[0] == GridRays.MISS and h[11] > 24
     # Translate the slab and origin, retaining a non-unit direction.
     a = np.zeros(x.shape, "f")
     a[5] = 9 / 16
     x.from_numpy(a)
     q = probe(GridRays(x, [-16.0, 3.0, 1.0], 1.0, 0.5))
     h = q([-14.0, 4.0, 1.0], [2.0, 0.0, 0.0], 0.25, 6.0)
-    assert h[0] == ENTER
+    assert h[0] == GridRays.ENTER
     np.testing.assert_allclose(h[1], 13 / 9, rtol=0, atol=1e-13)
+
+
+@test_utils.test(arch=ARCHS)
+def test_grid_storage_contract():
+    import pytest
+
+    grid = ti.field(ti.f32, (2, 2, 2))
+    offset = ti.field(ti.i32, (2, 2, 2), offset=(1, 0, 0))
+    with pytest.raises(ValueError, match="zero-based"):
+        GridRays(grid, 0, 1, mask=offset, precision="f32")
+    with pytest.raises(TypeError, match="scalar Field"):
+        GridRays(ti.Vector.field(3, ti.f32, (2, 2, 2)), 0, 1, precision="f32")

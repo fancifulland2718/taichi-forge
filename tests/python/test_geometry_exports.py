@@ -12,11 +12,10 @@ def test_numerics_and_geometry_exports():
         geo.camera: "distort project unproject",
         geo.shell: "BOUNDARY COLLAPSED HingeTable NONMANIFOLD OK SINGULAR WINDING cross_vjp face face_jvp face_vjp hinge hinge_jvp hinge_vjp scatter_hinge",
         geo.sliding: "CLIPPED GRAZING OK STALE THIN TRANSITION UNCERTAIN ZERO_DISTANCE attribute_jvp attribute_vjp contact_frame contact_jvp contact_vjp ray_frame ray_jvp ray_vjp scatter_positions",
-        geo.grid_rays: "ENDPOINT ENTER EXHAUSTED EXIT GridRays INVALID LEVEL MISS TOUCH UNCERTAIN",
         geo: (
-            "BoxIndex GridRays MaterialRows SphereBlocks Tri3 TriangleBinding WorldSurface "
+            "MaterialRows SphereBlocks Tri3 TriangleBinding WorldSurface "
             "bind_triangles camera cylinder_path "
-            "gather grid_rays "
+            "gather "
             "sample_hit shell sliding transpose_add"
         ),
     }
@@ -25,13 +24,16 @@ def test_numerics_and_geometry_exports():
         for name in module.__all__:
             assert getattr(module, name) is not None
     for name in (
-        "interpolate", "scatter_add", "perspective", "perspective_jvp",
+        "BoxIndex", "GridRays", "interpolate", "scatter_add", "perspective", "perspective_jvp",
         "perspective_vjp", "segment_box_interval",
     ):
         assert name in ti.geometry.__all__
         assert not hasattr(geo, name)
     assert ti.Mesh is ti.geometry.Mesh
-    assert geo.GridRays is geo.grid_rays.GridRays
+    assert not hasattr(geo, "grid_rays")
+    ray = ti.geometry.GridRays
+    assert (ray.MISS, ray.ENTER, ray.EXIT, ray.TOUCH, ray.LEVEL, ray.ENDPOINT) == tuple(range(6))
+    assert (ray.UNCERTAIN, ray.INVALID, ray.EXHAUSTED) == (-1, -2, -3)
     assert sorted(ti.geometry.__all__) == sorted(
         name for name in dir(ti.geometry) if not name.startswith("_")
     )

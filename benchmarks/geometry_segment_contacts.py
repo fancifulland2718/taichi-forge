@@ -16,7 +16,7 @@ from taichi_forge.examples.features.segment_contacts import (
     segment_contacts,
 )
 from taichi_forge.geometry._core.capabilities import has_i64
-from taichi_forge.geometry._index.box_index import _BoxIndex
+from taichi_forge.geometry import BoxIndex
 
 
 def _shifts(x):
@@ -128,7 +128,7 @@ def _build(v, t, s, q):
     # returned by next_overlap still indexes the logical triangle table.
     ids = np.arange(len(t), dtype="i")[::-1].copy()
     boxes = np.stack((lo, hi), axis=1)[ids].reshape(-1, 3)
-    index = _BoxIndex(_upload(boxes), ids, order=np.roll(ids, 3))
+    index = BoxIndex(_upload(boxes), ids, order=np.roll(ids, 3))
     return (
         index,
         _upload(v),

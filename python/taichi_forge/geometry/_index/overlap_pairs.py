@@ -6,7 +6,7 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .box_index import _active, _BoxIndex
+from .box_index import _active, BoxIndex
 from .._core.storage import _field, _vector_table
 
 
@@ -63,7 +63,7 @@ class OverlapPairs:
             raise ValueError("invalid capacity, worlds or worst-case prefix")
         self.indexed = bool(indexed)
         if indexed:
-            self.tree = _BoxIndex(self.right.boxes, np.arange(self.right.size), order=order)
+            self.tree = BoxIndex(self.right.boxes, np.arange(self.right.size), order=order)
         self.stamp = ti.Vector.field(2, ti.i32, shape=left.worlds)
         self.offset = ti.field(ti.i32, shape=left.size + 1)
         self.scan = ti.algorithms.PrefixSumExecutor(left.size + 1)

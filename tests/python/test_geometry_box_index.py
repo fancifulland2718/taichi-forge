@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.geometry._index.box_index import _BoxIndex
+from taichi_forge.geometry import BoxIndex
 from tests import test_utils
 
 ARCHS = [ti.cpu, ti.cuda, ti.vulkan]
@@ -65,7 +65,7 @@ def test_all_matches():
             x[4, 0, 1] = 3
         sources = (rng.permutation(n) * 31 + 23).astype("i")
         boxes = storage(x)
-        tree = _BoxIndex(boxes, sources, order=rng.permutation(n))
+        tree = BoxIndex(boxes, sources, order=rng.permutation(n))
         expected = []
         for i in range(-4, 5):
             for a, b in (([i, 0, 0], [i + 0.5, 1, 1]), ([i, 0, 0], [i, 0, 1])):
@@ -87,9 +87,9 @@ def test_all_matches():
             assert small[4, 0, 0] == z[4, 0, 0]
     for ids in ([], [1, 1], [-1], [2**32]):
         with pytest.raises(ValueError):
-            _BoxIndex(boxes, ids)
+            BoxIndex(boxes, ids)
     with pytest.raises(ValueError):
-        _BoxIndex(boxes, sources, order=[0] * n)
+        BoxIndex(boxes, sources, order=[0] * n)
 
 
 @test_utils.test(arch=ARCHS, offline_cache=False)
@@ -98,7 +98,7 @@ def test_box_snapshot(tmp_path):
     a[:, :, 0] = np.arange(3)[:, None]
     b = a[::-1].copy()
     x, y = storage(a), storage(b)
-    tree = _BoxIndex(x, [19, 13, 8])
+    tree = BoxIndex(x, [19, 13, 8])
     z = ti.ndarray(ti.i32, 1)
 
     @ti.kernel
@@ -164,7 +164,7 @@ def test_random_segments_and_inactive_tree():
     rays[0, 3:] = 0
     a = storage(x)
     sources = rng.permutation(n).astype("i") + 900
-    index = _BoxIndex(a, sources, order=rng.permutation(n))
+    index = BoxIndex(a, sources, order=rng.permutation(n))
     out = np.empty((len(rays), n + 1), "i")
 
     @ti.kernel
@@ -200,3 +200,20 @@ def test_random_segments_and_inactive_tree():
     a.from_numpy(x.reshape(-1, 3))
     index.refit(a)
     hierarchy(index, x)
+
+
+@test_utils.test(arch=ARCHS)
+def test_box_identity_and_finished_cursor():
+    x = storage(np.array([[[0, 0, 0], [1, 1, 1]]], "f"))
+    tree = BoxIndex(x)
+
+    @ti.kernel
+    def query(cursor: ti.i32) -> ti.math.ivec3:
+        h = tree.next_overlap(cursor, ti.math.vec3(0), ti.math.vec3(0))
+        return ti.math.ivec3(h.cursor, h.row, h.source)
+
+    assert list(query(1)) == [0, 0, 0]
+    for cursor in (0, -1, 2):
+        assert list(query(cursor)) == [0, -1, -1]
+    with pytest.raises(ValueError, match="low/high"):
+        BoxIndex(ti.Vector.ndarray(3, ti.f32, 3))

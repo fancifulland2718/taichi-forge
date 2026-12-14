@@ -9,7 +9,7 @@ from math import lcm
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._queries.grid_rays import ENTER, EXIT, MISS, GridRays
+from taichi_forge.geometry import GridRays
 
 from benchmarks.geometry_chain import once, timed
 from benchmarks.geometry_ray_precision import identity
@@ -207,13 +207,13 @@ def main():
     for k in range(3):
         batch(query, rays, k, out)
         if k < 2:
-            assert (out[:, 0] == (ENTER if k == 0 else EXIT)).all()
+            assert (out[:, 0] == (GridRays.ENTER if k == 0 else GridRays.EXIT)).all()
             np.testing.assert_allclose(
                 out[:, 1], [t[k][0] for t in expected], atol=1e-12, rtol=0
             )
             print(k, rays[:, 0] + out[:, 1] * rays[:, 3])
         else:
-            assert (out[:, 0] == MISS).all()
+            assert (out[:, 0] == GridRays.MISS).all()
     # Repeated oblique rays, uniform negative-inside field. The measured
     # update is the upload of a new array snapshot of the same shape.
     n = 32
@@ -244,7 +244,7 @@ def main():
     _, first = once(lambda: frame(1))
     for j in range(0, len(r), 19):
         hit = reference(data, 0.0, 1.0 / n, 0.0, r[j, :3], r[j, 3:6], *r[j, 6:])
-        assert results[j, 0] == (ENTER if hit else MISS)
+        assert results[j, 0] == (GridRays.ENTER if hit else GridRays.MISS)
         if hit:
             np.testing.assert_allclose(results[j, 1], hit[0][0], atol=1.0e-10, rtol=0)
     print(

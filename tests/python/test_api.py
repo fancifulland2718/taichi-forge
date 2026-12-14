@@ -282,6 +282,8 @@ user_api[ti] = [
     "zero",
 ]
 user_api[ti.geometry] = [
+    "BoxIndex",
+    "GridRays",
     "Mesh",
     "MeshBuilder",
     "MeshInstance",

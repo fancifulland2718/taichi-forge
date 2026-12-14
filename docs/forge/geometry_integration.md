@@ -71,17 +71,32 @@ Use the residual for a small gap. Reconstructing the witness by subtracting
 a large gap from the query can erase its coordinates. See the linear_contact
 and segment_contact examples.
 
+### Spatial traversal
+
+`ti.geometry.BoxIndex(boxes, sources=None, *, order=None)` snapshots pairs
+of low/high vec3f rows. Omitting sources uses storage row IDs. Start at
+cursor 1 and consume a match even if its next cursor is zero. Use the same
+query and snapshot until traversal ends. Refit after changing boxes.
+
+`ti.geometry.GridRays(values, first, spacing, ...)` reads a borrowed
+zero-based XYZ scalar f32 Field and optional i32 mask. Values are live.
+Call `event(origin, direction, t_min, t_max, ordinal=0, budget=4096)` with
+the same data and closed interval for each successive ordinal. Check
+`kind` against class constants ENTER, EXIT, TOUCH, LEVEL, ENDPOINT and
+MISS. Stop on negative INVALID, EXHAUSTED or UNCERTAIN. Only use a
+gradient when gradient_valid is set. The default precision is native f64.
+Explicit f32 uses fewer bisections and a wider uncertainty screen. Thin
+layers near cancellation or a multiple root may be unresolved or lost.
+
 ## Experimental geometry inventory
 
-`from taichi_forge.geometry import experimental as g` has 16 experimental
-entries (seven classes, five functions and four namespaces). `g.grid_rays.GridRays` and `g.GridRays`
-refer to the same class.
+`from taichi_forge.geometry import experimental as g` has 13 experimental
+entries (five classes, five functions and three namespaces).
 
 | Group | Exported names | Decision before stabilizing |
 | --- | --- | --- |
 | Material mapping | `TriangleBinding`, `bind_triangles`, `MaterialRows`, `gather`, `transpose_add`, `sample_hit` | Separate reference binding from refreshed weights. Decide whether the view-specific wrappers merit separate public names. |
 | World views | `WorldSurface`, `SphereBlocks` | Pin down snapshot publication and stale-hit rejection independently of the f32 block reduction and its capacity. |
-| Spatial queries | `BoxIndex`, `GridRays`, `grid_rays` | Define continuation, invalidation and uncertainty independently of traversal order. The namespace also exports event and status constants. |
 | Camera | `camera` | Specify lens calibration, pixel conventions and when an inverse may fail. |
 | Surface derivatives | `sliding`, `shell`, `Tri3` | Keep invalidity, orientation, reference changes and branch switches visible. Derivatives apply to the selected smooth branch. |
 | Guided paths | `cylinder_path` | The caller selects the winding side and handles switching. The current guide is infinite and aligned with local +Z. |
@@ -107,10 +122,6 @@ algorithm choice.
    in a Graph via append_refit. For a rigid instance transform the query
    into mesh coordinates, preserving its interval parameter. A static
    mesh needs no recurring refit. Rebuild when connectivity changes.
-   BoxIndex borrows alternating low/high rows. Reversed or nonfinite
-   boxes are inactive, a zero span is allowed. Refit after reordering or
-   rebinding. Start traversal at cursor 1 and consume the last row even
-   if the returned cursor is zero.
 
 ## Known support
 
@@ -168,13 +179,7 @@ or captured graph use the inline pair above. See [grouped writes](cooperative.md
   incident faces use opposite edge directions. `g.Tri3` holds reference
   and current triangle metrics. Rebase only for reference changes.
 * `grid_stencil(..., side=ivec3(...))` uses the left cell at an interior
-  knot on negative axes. `g.GridRays` restricts trilinear data to a cubic
-  per cell and partitions by stationary points. Use event ordinal on the
-  same interval to continue. Handle negative status before consuming
-  subsequent events. The default requires f64. Explicit precision="f32"
-  uses fewer bisections and a wider uncertainty screen. Thin layers near
-  cancellation or a multiple root can be unresolved or lost to rounding.
-  Neither floating-point route is an exact root certificate.
+  knot on negative axes.
 
 ## Reproduce locally
 

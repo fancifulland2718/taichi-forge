@@ -1,6 +1,6 @@
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry.experimental import GridRays, grid_rays
+from taichi_forge.geometry import GridRays
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS
@@ -46,6 +46,6 @@ def test_thin_layer():
         h = grid.event(ti.math.vec3(0.0), ti.math.vec3(1.0), 0.0, 1.0, k)
         return ti.math.vec2(ti.cast(h.kind, ti.f32), h.t)
 
-    np.testing.assert_allclose(np.array(event(0)), [grid_rays.EXIT, 0.25], atol=2e-7)
-    np.testing.assert_allclose(np.array(event(1)), [grid_rays.ENTER, 0.75], atol=2e-7)
-    assert event(2)[0] == grid_rays.MISS
+    np.testing.assert_allclose(np.array(event(0)), [GridRays.EXIT, 0.25], atol=2e-7)
+    np.testing.assert_allclose(np.array(event(1)), [GridRays.ENTER, 0.75], atol=2e-7)
+    assert event(2)[0] == GridRays.MISS

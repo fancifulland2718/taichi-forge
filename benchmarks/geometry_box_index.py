@@ -9,7 +9,7 @@ import numpy as np
 import taichi_forge as ti
 from taichi_forge.examples.features.box_candidates import pose_boxes, trace
 from taichi_forge.examples.features.mesh_instances import Copies, rigid_poses, update_boxes, upload
-from taichi_forge.geometry._index.box_index import _BoxIndex
+from taichi_forge.geometry import BoxIndex
 
 from benchmarks.geometry_ray_precision import identity
 
@@ -87,7 +87,7 @@ def measure(asset, n, count, kind):
     probes = ti.ndarray(ti.i32, (count, 2))
     cold_write = ms(lambda: pose_boxes(original, asset.local, flat))
     start = perf_counter()
-    tree = _BoxIndex(flat, np.arange(n))
+    tree = BoxIndex(flat, np.arange(n))
     ti.sync()
     build_ms = (perf_counter() - start) * 1e3
     first_sort = ms(lambda: tree.reorder(flat))

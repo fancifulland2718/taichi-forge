@@ -34,6 +34,8 @@ def __dir__():
 
 __all__ = [
     "experimental",
+    "BoxIndex",
+    "GridRays",
     "Mesh",
     "MeshBuilder",
     "MeshInstance",
