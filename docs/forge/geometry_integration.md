@@ -23,6 +23,35 @@ their supported names via `__all__`. For example, use
 `from taichi_forge.geometry.experimental import camera`. No caller needs
 to import the module that implements camera projections.
 
+## Experimental geometry inventory
+
+`from taichi_forge.geometry import experimental as g` exposes 24 names:
+seven classes, thirteen functions and four namespaces. This is the export
+surface checked by `tests/python/test_geometry_exports.py`. For example,
+`g.grid_rays.GridRays` and `g.GridRays` refer to the same class.
+The table groups names by what a caller needs to decide. It does not
+promote any API to stable.
+
+| Group | Exported names | Decision before stabilizing |
+| --- | --- | --- |
+| Local queries | `closest_point_segment_f64`, `closest_point_triangle_f64`, `segment_box_interval` | Preserve explicit precision requirements, the residual convention and the full interval for a flat minimum. |
+| Fixed support | `interpolate`, `scatter_add` | Keep the physical-ID convention and additive transpose. Test virtual work with repeated IDs and independently reordered storage. |
+| Material mapping | `TriangleBinding`, `bind_triangles`, `MaterialRows`, `gather`, `transpose_add`, `sample_hit` | Separate reference binding from refreshed weights. Decide whether the view-specific wrappers merit separate public names. |
+| World views | `WorldSurface`, `SphereBlocks` | Pin down snapshot publication and stale-hit rejection independently of the f32 block reduction and its capacity. |
+| Spatial queries | `BoxIndex`, `GridRays`, `grid_rays` | Define continuation, invalidation and uncertainty independently of traversal order. The namespace also exports event and status constants. |
+| Projection | `camera`, `perspective`, `perspective_jvp`, `perspective_vjp` | Keep normalized distortion, pixel units and clipping explicit. Screen weights require correction, ray weights already live in 3D. |
+| Surface derivatives | `sliding`, `shell`, `Tri3` | Keep invalidity, orientation, reference changes and branch switches visible. Derivatives apply to the selected smooth branch. |
+| Guided paths | `cylinder_path` | The caller selects the winding side and handles switching. The current guide is infinite and aligned with local +Z. |
+
+Review the fixed-support pair and the perspective trio first. They have
+small, explicit inputs and independent transpose checks. In contrast,
+`g.gather` already delegates to `g.interpolate`, and `g.transpose_add`
+targets `view.out` through `g.scatter_add`. Keep these conveniences
+experimental while evaluating the view contract. The private surface
+specializations `_with_ray_precision` and `_with_contact_precision` are not
+exports. The ranking option on the prefix sort plan is a separate
+algorithm choice.
+
 ## Pick a lifetime
 
 1. Inline a local operation such as `closest_segments`, `ray_sphere` or
