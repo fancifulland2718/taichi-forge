@@ -113,6 +113,38 @@ class TriangleBinding:
                 raise ValueError("reference layout changed, rebind")
         return self
 
+    def reordered(self, vertex_order, *, face_order=None, corners=None):
+        """Return a new layout without a proximity query. Orders are new -> old.
+
+        corners[new_face, new_corner] selects an old corner within that face.
+        Physical IDs, sample order, reference geometry and source IDs persist.
+        """
+        def permutation(order, n):
+            result = _ids(order, n)
+            if not np.array_equal(np.sort(result), np.arange(n)):
+                raise ValueError("expected a complete permutation")
+            return result
+
+        v = permutation(vertex_order, len(self.rest))
+        n = len(self.source)
+        f = np.arange(n) if face_order is None else permutation(face_order, n)
+        c = np.broadcast_to(np.arange(3), (n, 3)) if corners is None else np.asarray(corners)
+        if c.shape != (n, 3) or c.dtype.kind not in "iu" or not (np.sort(c,axis=1)==np.arange(3)).all():
+            raise ValueError("expected one corner permutation per face")
+        inverse = np.argsort(v).astype(np.int32)
+        t = inverse[np.take_along_axis(self.triangles[f], c, axis=1)]
+        ids, source = self.vertex_index[v], self.source[f]
+        rows, indices, weights = self.rows.copy(), self.indices.copy(), self.weights.copy()
+        valid = self.covered
+        order = np.argsort(source)
+        selected = order[np.searchsorted(source[order], self.face[valid])]
+        rows[valid] = t[selected]
+        indices[valid] = ids[t[selected]]
+        weights[valid] = np.take_along_axis(self.weights[valid], c[selected], axis=1)
+        return TriangleBinding(_freeze(self.rest[v]), _freeze(t), _freeze(ids), self.points,
+            _freeze(source), self.status, self.face, _freeze(rows), _freeze(indices),
+            _freeze(weights), self.residual, self.candidates, _freeze(inverse[self.aliases]))
+
     def gather(self, values, **layout):
         """Interpolate sample rows. Unbound observations have no value."""
         self.check(**layout)

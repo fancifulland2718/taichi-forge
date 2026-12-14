@@ -34,7 +34,7 @@ class WorldSurface:
     from an address. Output is additive, distinct from both input fields.
     """
 
-    def __init__(self, surface, worlds, positions, velocities, output, *, layout="flat", rows=None, precise=False):
+    def __init__(self, surface, worlds, positions, velocities, output, *, layout="flat", rows=None, precise=False, physical_to_row=None):
         if precise and not _double_rays():
             raise RuntimeError("precise scans require device f64")
         if surface._policy & 2:
@@ -45,6 +45,13 @@ class WorldSurface:
         self.n = surface._vertex_count
         if self.worlds <= 0 or self.worlds * self.n >= 2**31 or layout not in ("flat", "columns"):
             raise ValueError("invalid world count or layout")
+        self.mapped = physical_to_row is not None
+        if self.mapped:
+            lookup = np.asarray(physical_to_row)
+            if (lookup.shape != (self.worlds, self.n) or lookup.dtype.kind not in "iu"
+                    or not (np.sort(lookup, axis=1) == np.arange(self.n)).all()):
+                raise ValueError("expected a physical-to-row permutation per world")
+            self._lookup = _field(lookup.ravel())
         self.flat = layout == "flat"
         shape = (self.worlds * self.n,) if self.flat else (self.n, self.worlds)
         for field in (positions, velocities, output):
@@ -80,6 +87,9 @@ class WorldSurface:
 
     @ti.func
     def row(self, w, i):
+        # i is already a physical ID, including the mesh's vertex_map.
+        if ti.static(self.mapped):
+            i = self._lookup[w * self.n + i]
         if ti.static(self.flat):
             return w * self.n + i
         else:
@@ -249,6 +259,30 @@ class WorldSurface:
         if h.valid and h.token == self.token and self.active(h.world):
             ok = ti.cast(h.epoch == self.version[h.world], ti.i32)
         return ok
+
+    @ti.func
+    def pick_material(self, w, o, d, lower, upper):
+        """Pick and stamp immediately, before the next update of this world."""
+        h = self.pick(w, o, d, lower, upper)
+        epoch = 0
+        if self.active(w):
+            epoch = self.version[w]
+        return ti.Struct(world=w, token=self.token, epoch=epoch, valid=ti.cast(h.index >= 0, ti.i32),
+                         index=h.index, face=h.face, weights=h.weights, t=h.t, front_facing=h.front_facing)
+
+    @ti.func
+    def track(self, h, previous: ti.template(), previous_epoch):
+        """Evaluate a live sphere/pick_material support in both published poses."""
+        ti.static_assert(self.surface is previous.surface and self.worlds == previous.worlds)
+        now, old = ti.math.vec3(0), ti.math.vec3(0)
+        ok = 0
+        if self.current(h) and previous.active(h.world):
+            if previous.version[h.world] == previous_epoch:
+                ids = self.surface.indices(h.index)
+                now = gather(self, h.world, ids, h.weights, self.x)
+                old = gather(previous, h.world, ids, h.weights, previous.x)
+                ok = 1
+        return ti.Struct(valid=ok, position=now, previous=old)
 
     @ti.func
     def material_point(self, h, reference: ti.template()):
