@@ -6,6 +6,8 @@ from ._core.support import scatter_add as scatter_add
 from ._differential.perspective import perspective as perspective
 from ._differential.perspective import perspective_jvp as perspective_jvp
 from ._differential.perspective import perspective_vjp as perspective_vjp
+from ._index.morton import morton30 as morton30
+from ._index.morton import morton30_numpy as morton30_numpy
 from ._index.box_index import BoxIndex as BoxIndex
 from ._queries.grid_rays import GridRays as GridRays
 from ._material.rows import MaterialRows as MaterialRows

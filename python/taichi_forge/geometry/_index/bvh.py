@@ -8,6 +8,7 @@ from .._queries.triangle import _finish_hit
 from .._queries.triangle import _finish_ray
 from .._queries.triangle import _ray_hit
 from .._core.storage import _positions
+from .morton import morton30, morton30_numpy
 
 
 def _morton_order(centers):
@@ -17,11 +18,7 @@ def _morton_order(centers):
     # the cube tears apart neighbours on a shallow, wrinkled surface.
     span = (centers.max(axis=0) - low).max()
     coords = ((centers - low) * (1023 / (span or 1))).astype(_np.uint32)
-    x = (coords | (coords << 16)) & 0x030000FF
-    x = (x | (x << 8)) & 0x0300F00F
-    x = (x | (x << 4)) & 0x030C30C3
-    x = (x | (x << 2)) & 0x09249249
-    keys = x[:, 0] | (x[:, 1] << 1) | (x[:, 2] << 2)
+    keys = morton30_numpy(coords)
     return _np.argsort(keys, kind="stable").astype(_np.int32)
 
 
@@ -86,11 +83,7 @@ class _Heap:
             span = (self._hi[1] - self._lo[1]).max()
             coords = (center - self._lo[1]) * (1023.0 / _ti.max(span, 1e-30))
             x = _ti.cast(_ti.min(1023.0, _ti.max(0.0, coords)), _ti.i32)
-            x = (x | (x << 16)) & 0x030000FF
-            x = (x | (x << 8)) & 0x0300F00F
-            x = (x | (x << 4)) & 0x030C30C3
-            x = (x | (x << 2)) & 0x09249249
-            self._keys[i] = _ti.cast(x[0] | (x[1] << 1) | (x[2] << 2), _ti.u32)
+            self._keys[i] = morton30(x)
             self._rows[i] = i
 
     @_ti.kernel
