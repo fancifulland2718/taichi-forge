@@ -97,6 +97,72 @@ def scan(ti, width):
         print("scan inclusive, reverse and strided", n, "OK")
 
 
+def compact_chain(ti):
+    """Alternate device-produced masks, then observe several frames in reverse."""
+    from benchmarks.execution_diagnostics_bench import counter_delta
+
+    n = 4097
+    vector = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.kernel
+    def produce(values: vector, flags: vector, packed: vector, mode: ti.i32):
+        for i in range(n):
+            values[i] = i * 13 + mode * 17
+            flags[i] = (mode == 1) or (mode >= 2 and (i + mode) % 3 == 0)
+            packed[i] = -41
+
+    @ti.kernel
+    def consume(packed: vector, count: vector, out: vector):
+        for i in range(n):
+            out[i] = -73
+            if i < count[0]:
+                out[i] = packed[i] * 2
+
+    @ti.kernel
+    def finish(out: vector, count: vector):
+        for i in range(n):
+            if i < count[0]:
+                out[i] += i
+
+    for generation in range(2):
+        values, flags, packed, out = [ti.ndarray(ti.i32, n) for _ in range(4)]
+        count = ti.ndarray(ti.i32, 1)
+        bindings = dict(values=values, flags=flags, packed=packed, out=out, count=count)
+        args = {key: ti.graph.Arg(ti.graph.ArgKind.NDARRAY, key, ti.i32, ndim=1) for key in bindings}
+        with ti.algorithms.prepare_compact(values, flags, packed, count) as plan:
+            graph = ti.graph.GraphBuilder()
+            graph.dispatch(produce, args["values"], args["flags"], args["packed"],
+                           ti.graph.Arg(ti.graph.ArgKind.SCALAR, "mode", ti.i32))
+            graph.append_native(plan.record())
+            graph.dispatch(consume, args["packed"], args["count"], args["out"])
+            graph.dispatch(finish, args["out"], args["count"])
+            compiled = graph.compile()
+            try:
+                pending = []
+                before = ti.runtime.stats()
+                for mode in (1, 2 + generation, 0, 4 + generation):
+                    compiled.run(dict(bindings, mode=mode))
+                    pending.append((mode, ti.interop.readback_batch([count, packed, out])))
+                counters = counter_delta(before, ti.runtime.stats())
+                print("compact chain submissions before ticket waits", generation, json.dumps(counters))
+                for mode, ticket in reversed(pending):
+                    length, data, result = ticket.wait()
+                    indices = np.arange(n, dtype=np.int32)
+                    if mode != 1:
+                        indices = indices[(indices + mode) % 3 == 0] if mode else indices[:0]
+                    expected = indices * 13 + mode * 17
+                    k = len(expected)
+                    context = f"allocation={generation}, mode={mode}"
+                    np.testing.assert_array_equal(length, [k], err_msg=context)
+                    np.testing.assert_array_equal(data[:k], expected, err_msg=context)
+                    np.testing.assert_array_equal(data[k:], -41, err_msg=context)
+                    np.testing.assert_array_equal(result[:k], expected * 2 + np.arange(k), err_msg=context)
+                    np.testing.assert_array_equal(result[k:], -73, err_msg=context)
+            finally:
+                compiled.close()
+    print("compact chain with asynchronous readback OK")
+
+
 def standalone_uuid(runtime):
     from tests.python.aot_external_memory_probe import VkDeviceId, VkProperties, VkRuntimeInfo
 
@@ -169,7 +235,7 @@ def aot(ti, target, width):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", action="store_true")
-    parser.add_argument("--operation", choices=("scan", "sort", "aot", "all"), default="all")
+    parser.add_argument("--operation", choices=("scan", "sort", "chain", "aot", "all"), default="all")
     args = parser.parse_args()
     import taichi_forge as ti
 
@@ -185,13 +251,15 @@ def main():
         prepared_sort(ti)
     if args.operation in ("scan", "all"):
         scan(ti, diagnostics["device"]["subgroup_size"])
+    if args.operation in ("chain", "all"):
+        compact_chain(ti)
     if args.profile:
         ti.sync()
         prog = ti.lang.impl.get_runtime().prog
         prog.sync_kernel_profiler()
         prog.update_kernel_profiler()
         names = sorted({record.name for record in prog.get_kernel_profiler_records()})
-        print("profiled tasks", [n for n in names if "sort" in n or "scan" in n])
+        print("profiled tasks", [n for n in names if any(op in n for op in ("sort", "scan", "compact"))])
     if args.operation in ("aot", "all"):
         aot(ti, target, diagnostics["device"]["subgroup_size"])
 

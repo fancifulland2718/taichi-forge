@@ -32,6 +32,8 @@ UUID is the check. Adapter order may change between processes.
 $env:TI_VISIBLE_DEVICE = "0"
 $env:TI_VULKAN_EXPECTED_UUID = "<deviceUUID from the target's inventory row>"
 python -m tests.python.vulkan_primitive_probe
+python -m tests.python.vulkan_primitive_probe --operation chain
+python -m tests.python.vulkan_primitive_probe --operation chain --profile
 python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --calls 128 --rounds 7
 python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --calls 8 --rounds 7 --compare-dir vk-first
 $env:TI_VULKAN_SCAN_ENABLE_SUBGROUP = "1"
@@ -65,6 +67,26 @@ change command replay. Use the unprofiled invocation for ordinary execution.
   standalone runtime's own physical UUID through the Vulkan interop handle,
   and tests stable ordering and scan results on repeated inputs. For the
   floating-point prefix check only the end of the second subgroup changes.
+* The chain uses 4,097 entries and two sets of allocations. Each set runs
+  four masks (full, partial, empty, different partial) through a native
+  compact and two dependent kernels. The kernels read the count on device.
+  Tickets for count, packed data and output are checked in reverse order.
+  Counters cover enqueue through the last snapshot request, before waits.
+  A mixed Graph can count ordinary submissions and native replays in one
+  frame. Compare those counters before using profiled shader names to
+  explain an unprofiled run.
+* Compare `ti.tools.vulkan_runtime_diagnostics()["compute_capabilities"]`
+  with the enabled levels in `ti.runtime.diagnostic_report()["device_capabilities"]`
+  and `runtime.device_capabilities()` on the same adapter. Missing Runtime
+  keys mean level zero. Buffer and workgroup atomics have independent
+  requirements. In particular, FP64 availability alone does not establish
+  shared FP64 add, min/max or the shared int64 compare-exchange fallback.
+  These flags describe enabled features. A specific driver and shader
+  combination still needs its own numerical check.
+* If the device is lost, stop GPU retries. Preserve the first backend
+  operation and code, current input, shader and driver version. The first
+  observation may occur during a diagnostic readback after earlier work.
+  The compute probe above does not run the shared FP64 atomic stress case.
   The preceding outputs must stay at one. At width 16 the radix histogram
   would need 4096 words for its 2048-word allocation, so this adapter needs
   a different device path. Never force a capability in order to test it.
