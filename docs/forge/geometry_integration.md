@@ -5,6 +5,23 @@ The legacy MeshTaichi builder, metadata loader, reordering proxies and mesh-for
 still live in lang.mesh. No geometry-specific compiler extension is needed
 for ordinary query kernels.
 
+## Choosing an entry point
+
+| Entry | Contract |
+| --- | --- |
+| `ti.math.rotation` | Scalar-first active rotations and rigid poses, in Python or a kernel |
+| `ti.math.stable` | In-kernel norm increments, positive-square remainder and quadratic roots |
+| `ti.linalg.small` | Fixed-size factorization and solve, cofactors and signed SVD in kernels |
+| `ti.algorithms` | Workgroup scan, bounded reservation, device-count sort and grouped reduction plans |
+| `ti.geometry` | Mesh, surface data, local features, analytic rays and grid sampling |
+| `ti.geometry.experimental` | Opt-in camera, shell, binding, index and query APIs |
+
+The experimental namespace loads on first access. Import it in Python
+scope before capturing a kernel that uses it. Its nested modules expose
+their supported names via `__all__`. For example, use
+`from taichi_forge.geometry.experimental import camera`. No caller needs
+to import the module that implements camera projections.
+
 ## Pick a lifetime
 
 1. Inline a local operation such as `closest_segments`, `ray_sphere` or
@@ -59,6 +76,13 @@ or captured graph use the inline pair above. See [grouped writes](cooperative.md
 
 ## Other opt-in functions
 
+* On native f64 devices use `g.closest_point_triangle_f64(p,a,b,c)`
+  or `g.closest_point_segment_f64(p,a,b)` for explicit double precision.
+  The former includes the point-to-surface residual `delta = p - point`
+  computed before reconstructing the point, weights and squared distance.
+  The latter returns point, t and squared distance. Neither enables a
+  runtime fallback or changes the ordinary f32 entry points. See the
+  linear_contact and segment_contact examples.
 * `g.camera` uses a positive optical Z, focal lengths in pixels and a
   normalized calibrated disc. Pass finite f32 inputs. Distortion parameters
   are k1,k2,p1,p2,k3. Project returns d(pixel)/d(XYZ). Unproject uses
@@ -119,15 +143,22 @@ data and do not advance a downstream simulation.
 
 | Area | Owns |
 | --- | --- |
-| _core | Storage checks, numbering, snapshots, budgets, mesh views, corner streams, exact arithmetic and shell admission |
+| _core | Storage checks, numbering, snapshots, budgets, device capabilities, corner streams, exact arithmetic and shell admission |
 | _index | BVH, external boxes, radius indices and overlap work |
-| _queries | Analytic shapes and rays, triangle predicates, grids and ordered intersections |
+| _queries | Analytic shapes and rays, triangle predicates and grid events |
 | _material | Bindings, world views, support tables, embedding and load transfer |
 | _differential | Camera, perspective, sliding contact, shell metrics and derivatives |
 | _paths | Chains, tubes and cylindrical guides |
 | _processing | Surface extraction, simplification, partition and fitting |
 | _terrain | Height snapshots, sweeps and display mapping |
-| _collision | Solid and compound decisions, witnesses, patches and scene queries |
+| _collision | Solid and compound decisions, witnesses, patches, layered scene rays and mixed picks |
+
+The mesh adapter in `_mesh.py` connects the legacy class to storage,
+queries and BVH traversal. Foundation modules never import this adapter.
+Triangle and grid operations have no dependency on a scene or renderer.
+Bindings and shell differentials use the same register-level transpose
+without importing collision or solver objects. The scene-specific solid
+screen still uses the section builder to construct its actual proxy.
 
 Compared with 374f2ddc16, the number of Geometry modules importing
 solid / acd / compound_exact directly dropped from 25 / 20 / 18 to
@@ -167,3 +198,21 @@ development environment. The following are separate, overlapping checks.
 
 This validates Forge-side contracts. It does not measure full simulation
 steps, sensor frames or hardware lacking native double precision.
+
+## Follow-up API and layer audit
+
+On the same machine, at f13d047ec, the CPU sweep above also included
+test_worklist_runs, the bound marker, export and architecture tests.
+416 passed and five GPU-only cases skipped. A separate run of test_api,
+test_geometry_architecture and test_geometry_imports passed all 27,
+including first import in a fresh interpreter. The architecture test checks
+static internal imports in the nine subpackages. Dynamic imports and
+application policy still need code review.
+
+A targeted GPU sweep ran test_geometry, its precision, grid_sides, layers,
+mixed_pick, bound_marker, tri3 and material_history suites, test_mesh and
+both AOT Mesh suites. CUDA passed 47 and skipped three Vulkan graphics
+cases. Vulkan passed 34 and skipped 16 backend-specific cases. A separate
+20-case run on each of CPU, CUDA and Vulkan passed exports, linear and
+segment contact, poses, small operators and projection tests. These groups
+overlap. The earlier GPU count above covers a different file list.
