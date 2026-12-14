@@ -138,3 +138,31 @@ def test_increments():
         )
 
     np.testing.assert_allclose(run(1e-4).to_numpy(), [5e-9, 5e-9, 1e-8, 3.0], rtol=2e-6)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], fast_math=False)
+def test_gram_residual():
+    @ti.kernel
+    def run(a: ti.math.mat3) -> ti.math.mat3:
+        return small.gram_residual(a)
+
+    for a in [np.eye(3), np.diag([1, -2, 0]), [[1, 0, 0], [2**-14, 1, 0], [0, 0, 1]]]:
+        x = np.asarray(a, dtype=np.float32).astype(np.float64)
+        np.testing.assert_array_equal(run(x).to_numpy(), x.T @ x - np.eye(3))
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_radial_increment():
+    @ti.kernel
+    def run(x: ti.f32, h: ti.f32, e: ti.f32) -> ti.math.vec4:
+        norm, inc = ti.math.stable.smooth_increment_with_norm(
+            ti.math.vec2(x, 0), ti.math.vec2(h, 0), e
+        )
+        return ti.math.vec4(norm, inc.delta, inc.remainder, ti.cast(inc.differentiable != 0, ti.i32))
+
+    np.testing.assert_array_equal(run(0, 0, 0).to_numpy(), [0, 0, 0, 0])
+    np.testing.assert_array_equal(run(0, 2, 0).to_numpy(), [0, 2, 0, 0])
+    np.testing.assert_allclose(run(1, -3, 0).to_numpy(), [1, 1, 4, 1], rtol=2e-6)
+    e = 2.0**-15
+    # For collinear 1 -> 2, the remainder is e^2/4 + O(e^4).
+    np.testing.assert_allclose(run(1, 1, e).to_numpy(), [1, 1, e**2 / 4, 1], rtol=2e-6)

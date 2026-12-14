@@ -21,10 +21,18 @@ otherwise the rejected index) and pivot (value in scaled coordinates).
 An indefinite matrix requiring a 2×2 pivot can fail even when invertible.
 Reuse the factor with `x, ok = solve(f, b)` for each vector right-hand
 side of the same matrix. No regularization or model parameters are inferred.
+`gram_residual(A)` evaluates the six independent entries of AᵀA − I
+for a 3×3 matrix in local f64 arithmetic, then returns a symmetric f32
+matrix. Use it on data64 targets when small deviations from orthogonality
+matter. The caller chooses the scale and admissible inputs.
+
 For batch scheduling use the existing prepared linear algebra plans.
 
 `ti.math.stable.smooth_increment(x, h, epsilon)` computes the change
 of the augmented Euclidean norm, its linear term and its remainder.
+Use `norm, change = ti.math.stable.smooth_increment_with_norm(x, h, epsilon)`
+when the original norm is needed too. Both forms use the same scaled
+evaluation and the same increment fields.
 At the nonsmooth origin only the change is defined. Use a nonnegative
 epsilon. `positive_square_remainder` uses the active branch at x.
 `quadratic` takes coefficients of a t² + 2 b t + c with a > 0 and an

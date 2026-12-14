@@ -10,6 +10,7 @@ __all__ = [
     "det_increment",
     "det_jvp",
     "factor",
+    "gram_residual",
     "proper_rotation",
     "signed_svd",
     "solve",
@@ -48,6 +49,27 @@ def det_increment(a, h):
     """
     remainder = det_jvp(h, a) + h.determinant()
     return ti.Struct(delta=det_jvp(a, h) + remainder, remainder=remainder)
+
+
+@ti.func
+def gram_residual(a):
+    """Return A.T @ A - I in f32 for a 3x3 matrix. Requires data64.
+
+    Accumulate only the upper triangle and subtract before rounding. A
+    separately rounded Gram matrix can erase a near-unit column residual.
+    """
+    ti.static_assert(a.n == 3 and a.m == 3)
+    x = ti.cast(a, ti.f64)
+    result = ti.Matrix.zero(ti.f32, 3, 3)
+    for i, j in ti.static(ti.ndrange(3, 3)):
+        if ti.static(i <= j):
+            v = x[0, i] * x[0, j] + x[1, i] * x[1, j] + x[2, i] * x[2, j]
+            if ti.static(i == j):
+                v -= 1.0
+            result[i, j] = ti.cast(v, ti.f32)
+            if ti.static(i != j):
+                result[j, i] = result[i, j]
+    return result
 
 
 @ti.func

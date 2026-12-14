@@ -6,6 +6,7 @@ __all__ = [
     "positive_square_remainder",
     "quadratic",
     "smooth_increment",
+    "smooth_increment_with_norm",
 ]
 
 
@@ -16,7 +17,15 @@ def smooth_increment(x, step, epsilon):
     The difference also exists at the nonsmooth origin. Test differentiable
     before using linear or remainder. epsilon must be nonnegative.
     """
+    _, change = smooth_increment_with_norm(x, step, epsilon)
+    return change
+
+
+@ti.func
+def smooth_increment_with_norm(x, step, epsilon):
+    """Return the original augmented norm and its increment in one evaluation."""
     scale = ti.max(abs(x).max(), abs(step).max(), abs(epsilon))
+    r = 0.0
     diff, linear, remainder = 0.0, 0.0, 0.0
     smooth = False
     if scale > 0:
@@ -38,7 +47,7 @@ def smooth_increment(x, step, epsilon):
                 remainder = (u.dot(u) + z * z) / (s + t)
             else:
                 remainder = s - t
-    return ti.Struct(
+    return scale * r, ti.Struct(
         delta=scale * diff,
         linear=scale * linear,
         remainder=scale * remainder,
