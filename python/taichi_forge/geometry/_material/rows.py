@@ -1,4 +1,4 @@
-"""Internal three- and four-node material rows on a WorldSurface pose."""
+"""Material samples on live fields or versioned world poses."""
 
 from operator import index
 
@@ -6,17 +6,9 @@ import numpy as np
 
 import taichi_forge as ti
 
+from .._core.storage import _positions
 from .._core.support import interpolate, scatter_add
-
-
-@ti.func
-def gather(view: ti.template(), w, ids, weights, values: ti.template()):
-    return interpolate(ids, weights, values, view, w)
-
-
-@ti.func
-def transpose_add(view: ti.template(), w, ids, weights, value):
-    scatter_add(ids, weights, value, view.out, view, w)
+from .triangle_binding import TriangleBinding
 
 
 @ti.func
@@ -31,34 +23,34 @@ def _merge_weights(ids, weights):
     return merged
 
 
-@ti.func
-def sample_hit(view: ti.template(), h, request):
-    """Dynamic three-node path. The caller supplies one independent request ID."""
-    x, v = ti.math.vec3(0.0), ti.math.vec3(0.0)
-    valid = view.current(h)
-    if valid:
-        ids = view.surface.indices(h.index)
-        x = gather(view, h.world, ids, h.weights, view.x)
-        v = gather(view, h.world, ids, h.weights, view.v)
-    return ti.Struct(
-        valid=valid,
-        world=h.world,
-        epoch=h.epoch,
-        token=h.token,
-        request=request,
-        face=h.face,
-        cell=h.cell,
-        position=x,
-        velocity=v,
-    )
+@ti.data_oriented
+class _PhysicalFields:
+    """Live single-pose storage. The caller owns ordering and zeroing."""
+
+    def __init__(self, positions, velocities, output):
+        n = None
+        for field in (positions, velocities, output):
+            if not isinstance(field, ti.Field):
+                raise TypeError("expected vec3f Fields")
+            _positions(field, n)
+            n = field.shape[0]
+        if output is positions or output is velocities:
+            raise ValueError("aliased scatter destination")
+        self.worlds, self.n = 1, positions.shape[0]
+        self.x, self.v, self.out = positions, velocities, output
+
+    @ti.func
+    def row(self, world, i):
+        return i
 
 
 @ti.data_oriented
 class MaterialRows:
     """Shared physical support, world-specific f32 weights and XYZ impulses.
 
-    Request IDs are stable local slots. Refresh after moving a world. A stale
-    selected world rejects the entire call before either output is touched.
+    Use from_fields for a single pose. Apply reads live values and adds to
+    output in physical order. For a versioned world view, refresh after
+    moving a world. Stale selections reject the call before any writes.
     All launches and changes to borrowed fields must be ordered by the caller.
     """
 
@@ -67,6 +59,7 @@ class MaterialRows:
         if ids.ndim != 2 or ids.shape[1] not in (3, 4) or not len(ids):
             raise ValueError("expected nonempty triangle or Tet4 rows")
         self.view = view
+        self._versioned = not isinstance(view, _PhysicalFields)
         self.worlds = view.worlds
         self.count, self.width = ids.shape
         self.entries = self.worlds * self.count * self.width
@@ -80,15 +73,36 @@ class MaterialRows:
         self.impulse = ti.Vector.field(3, ti.f32, shape=shape)
         self.position = ti.Vector.field(3, ti.f32, shape=shape)
         self.velocity = ti.Vector.field(3, ti.f32, shape=shape)
-        self.epoch = ti.field(ti.i32, shape=self.worlds)
+        self.epoch = ti.field(ti.i32, shape=self.worlds) if self._versioned else None
         self.selected = ti.field(ti.i32, shape=self.worlds)
-        self.error = ti.field(ti.i32, shape=())
+        self.error = ti.field(ti.i32, shape=()) if self._versioned else None
         self.replace(indices, faces, cells)
 
     @classmethod
+    def from_fields(cls, binding, positions, velocities, output, *, capacity=None):
+        """Borrow live vec3f Fields in physical order for one fixed triangle binding."""
+        if not isinstance(binding, TriangleBinding) or not binding.covered.all():
+            raise ValueError("expected a fully covered triangle binding")
+        view = _PhysicalFields(positions, velocities, output)
+        if binding.vertex_index.max() >= view.n:
+            raise ValueError("physical ID outside borrowed fields")
+        count = len(binding.face)
+        result = cls(view, binding.indices, binding.face, np.full(count, -1, "i"),
+                     capacity=count if capacity is None else capacity)
+        result._reference_weights = binding.weights.astype("f")
+        return result
+
+    @classmethod
     def from_binding(cls, view, binding, *, capacity):
-        """Bind the original cell rows of an embedding, including split corners."""
-        if not binding.triangles or binding._topology.boundary is not view.surface:
+        """Validate a triangle or split tetrahedral embedding against a world view."""
+        if isinstance(binding, TriangleBinding):
+            cells = binding._source_cells(view.surface)
+            result = cls(view, binding.indices, binding.face, cells, capacity=capacity)
+            result._reference_weights = binding.weights.astype("f")
+            return result
+        from .tet_embedding import Binding as TetBinding
+
+        if not isinstance(binding, TetBinding) or not binding.triangles or binding._topology.boundary is not view.surface:
             raise ValueError("expected the binding's original boundary view")
         return cls(view, binding.indices, binding.source, binding.cells, capacity=capacity)
 
@@ -106,6 +120,7 @@ class MaterialRows:
             if a.dtype.kind not in "iu" or a.shape != (self.count,) or a.min() < -1 or a.max() >= 2**31:
                 raise ValueError("invalid provenance")
         self._ready = False
+        self._reference_weights = None
         self._binding = None
         self._shared = None
         self._indices = ids.astype("i", copy=True)
@@ -114,8 +129,13 @@ class MaterialRows:
         self.face.from_numpy(np.asarray(faces, "i"))
         self.cell.from_numpy(np.asarray(cells, "i"))
 
-    def refresh(self, weights, impulses, *, worlds=None):
-        """Replace the selected batch in supplied world order. Never normalize."""
+    def refresh(self, impulses, *, weights=None, worlds=None):
+        """Upload f32 impulses (worlds, requests, 3) and optional weights.
+
+        Single-pose fields also accept (requests, components). Omitted weights
+        use the original triangle binding. None reuses the last impulses for
+        the same selection. Coefficients are never normalized.
+        """
         w = np.arange(self.worlds, dtype="i") if worlds is None else np.asarray(worlds)
         if (
             w.dtype.kind not in "iu"
@@ -126,7 +146,13 @@ class MaterialRows:
             or len(np.unique(w)) != len(w)
         ):
             raise ValueError("expected valid, unique world IDs")
+        if weights is None:
+            if self._reference_weights is None:
+                raise ValueError("supply weights for this support")
+            weights = np.broadcast_to(self._reference_weights, (len(w), self.count, self.width))
         a = np.asarray(weights)
+        if not self._versioned and a.ndim == 2:
+            a = a[None]
         if a.shape != (len(w), self.count, self.width) or a.dtype != np.float32 or not np.isfinite(a).all():
             raise ValueError("expected finite f32 inputs")
         if impulses is None:
@@ -135,6 +161,8 @@ class MaterialRows:
             b = np.empty((1, 1, 3), "f")
         else:
             b = np.asarray(impulses)
+            if not self._versioned and b.ndim == 2:
+                b = b[None]
             if b.shape != (len(w), self.count, 3) or b.dtype != np.float32 or not np.isfinite(b).all():
                 raise ValueError("expected finite f32 inputs")
         # Signed load coefficients may cancel after coalescing a repeated
@@ -171,7 +199,8 @@ class MaterialRows:
             w = worlds[lane]
             if q == 0:
                 self.selected[w] = 1
-                self.epoch[w] = self.view.version[w]
+                if ti.static(self._versioned):
+                    self.epoch[w] = self.view.version[w]
             a = ti.Vector([weights[lane, q, k] for k in ti.static(range(self.width))])
             self.weights[w, q] = _merge_weights(self.ids[q], a)
             if ti.static(write_loads):
@@ -187,6 +216,8 @@ class MaterialRows:
     def check(self):
         if not self._ready:
             raise ValueError("refresh required after support change")
+        if not self._versioned:
+            return
         self._validate()
         if self.error[None]:
             raise ValueError("stale or disabled world")
@@ -195,15 +226,15 @@ class MaterialRows:
     def _sample(self, w, q):
         ids = self.ids[q]
         weights = self.weights[w, q]
-        self.position[w, q] = gather(self.view, w, ids, weights, self.view.x)
-        self.velocity[w, q] = gather(self.view, w, ids, weights, self.view.v)
+        self.position[w, q] = interpolate(ids, weights, self.view.x, self.view, w)
+        self.velocity[w, q] = interpolate(ids, weights, self.view.v, self.view, w)
 
     @ti.kernel
     def _atomic(self):
         for w, q in self.weights:
             if self.selected[w]:
                 self._sample(w, q)
-                transpose_add(self.view, w, self.ids[q], self.weights[w, q], self.impulse[w, q])
+                scatter_add(self.ids[q], self.weights[w, q], self.impulse[w, q], self.view.out, self.view, w)
 
     def prepare_stable(self):
         """Optional ordered route. The native plan binds flat ordinal buffers."""

@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._material.rows import MaterialRows, sample_hit
+from taichi_forge.geometry import MaterialRows
 from taichi_forge.geometry._material.tet_embedding import TetIndex
-from taichi_forge.geometry._material.world_surface import WorldSurface
+from taichi_forge.geometry.experimental import WorldSurface
 
 from benchmarks.geometry_tet_embedding import example
 from tests import test_utils
@@ -70,7 +70,7 @@ def test_split_corners_and_repeated_support():
     for layout in ("flat", "columns"):
         view = view_for(mesh, x, v, layout)
         rows = MaterialRows.from_binding(view, binding, capacity=18)
-        rows.refresh(weights, J, worlds=worlds)
+        rows.refresh(J, weights=weights, worlds=worlds)
         oracle(view, rows, x, v, worlds, binding.indices, weights, J)
         np.testing.assert_array_equal(rows.face.to_numpy(), binding.source)
         np.testing.assert_array_equal(rows.cell.to_numpy(), binding.cells)
@@ -82,7 +82,7 @@ def test_split_corners_and_repeated_support():
         a = np.full((2, 2, 4), 0.25, "f")
         a[1, 1] = [0.5, 0, 0.125, 0.375]
         load = np.array([[[0, 0, 1], [0.5, 0, -0.25]], [[0, 1, 0], [0, 1, 0]]], "f")
-        r.refresh(a, load, worlds=worlds)
+        r.refresh(load, weights=a, worlds=worlds)
         A = oracle(view, r, x, v, worlds, ids, a, load)
         merged = r.weights.to_numpy()[2, 0]
         assert a[0, 0] @ a[0, 0] == 0.25 and merged @ merged == 0.375
@@ -95,17 +95,17 @@ def test_split_corners_and_repeated_support():
         cancel = a.copy()
         cancel[-1, -1] = [0, 0, -1.0, 1.0]
         with pytest.raises(ValueError, match="empty"):
-            r.refresh(cancel, load, worlds=worlds)
+            r.refresh(load, weights=cancel, worlds=worlds)
         plan = r.prepare_shared()
         a[:] = [0.5, 0.25, 0, 0.25]
-        r.refresh(a, None, worlds=worlds)
+        r.refresh(None, weights=a, worlds=worlds)
         oracle(view, r, x, v, worlds, ids, a, load)
         assert r.prepare_shared() == plan
         new = (ids + 1) % len(p)
         r.replace(new, [2, 2], [1, 1])
         with pytest.raises(ValueError, match="refresh"):
             r.apply(method="shared")
-        r.refresh(a, load, worlds=worlds)
+        r.refresh(load, weights=a, worlds=worlds)
         oracle(view, r, x, v, worlds, new, a, load)
 
 
@@ -123,21 +123,21 @@ def test_triangle_couple_and_rejected_packets():
     r = MaterialRows(view, ids, [0, 0], [1, 1], capacity=4)
     weights = np.tile(np.array([[0.75, 0.125, 0.125], [0.738, 0.137, 0.125]], "f"), (2, 1, 1))
     forces = np.array([[[0, -1, 0], [0, 1, 0]], [[0, 1, 0], [0, -1, 0]]], "f")
-    r.refresh(weights, forces)
+    r.refresh(forces, weights=weights)
     oracle(view, r, x, v, [0, 1], ids, weights, forces)
     np.testing.assert_allclose(np.cross(x, unpack(view)).sum(1)[:, 2], [0.012, -0.012], atol=1.0e-8)
     view.out.fill(7)
     nan = forces.copy()
     nan[-1, -1, 0] = np.nan
     with pytest.raises(ValueError, match="finite"):
-        r.refresh(weights, nan)
+        r.refresh(nan, weights=weights)
     bad = weights.copy()
     bad[-1, -1] = 0
     with pytest.raises(ValueError, match="empty"):
-        r.refresh(bad, forces)
+        r.refresh(forces, weights=bad)
     for worlds in ([0, 0], [0, -1], [0, 2]):
         with pytest.raises(ValueError, match="world"):
-            r.refresh(weights, forces, worlds=worlds)
+            r.refresh(forces, weights=weights, worlds=worlds)
     with pytest.raises(ValueError, match="support"):
         r.replace([[0, 4, 1], [0, 4, 5]], [0, 0], [1, 1])
 
@@ -152,7 +152,7 @@ def test_triangle_couple_and_rejected_packets():
                 r.apply(method=method)
             np.testing.assert_array_equal(unpack(view), 7)
     # Arbitrary load coefficients retain their scale.
-    r.refresh(2 * weights, forces)
+    r.refresh(forces, weights=2 * weights)
     view.out.fill(0)
     r.apply(method="shared")
     np.testing.assert_allclose(np.cross(x, unpack(view)).sum(1)[:, 2], [0.024, -0.024], atol=2.0e-8)
@@ -168,8 +168,20 @@ def test_live_request_tracks_winner():
     @ti.kernel
     def probe(x0: ti.f32) -> ti.math.vec4:
         h = view.sphere(1, ti.Vector([x0, 0.125, -0.25]), 0.1)
-        r = sample_hit(view, h, 7)
+        r = view.sample_hit(h, 7)
         return ti.Vector([r.position.x, r.velocity.x, ti.cast(r.cell, ti.f32), ti.cast(r.request, ti.f32)])
 
     for side in (-0.25, 0.25, -0.25):
         np.testing.assert_allclose(probe(side), [side, side, int(side > 0), 7], atol=1.0e-7)
+
+    @ti.kernel
+    def ray(x0: ti.f32) -> ti.math.ivec4:
+        h = view.pick_material(1, ti.Vector([x0, 0.125, -0.25]), ti.Vector([0.0, 0.0, 1.0]), 0.0, 1.0)
+        r = view.sample_hit(h, 9)
+        view.update(1, 1)
+        retired = view.sample_hit(h, 9)
+        return ti.Vector([r.valid, r.cell, retired.valid, retired.cell])
+
+    np.testing.assert_array_equal(ray(-0.25), [1, 0, 0, -1])
+    np.testing.assert_array_equal(ray(0.25), [1, 1, 0, -1])
+    np.testing.assert_array_equal(ray(2.0), [0, -1, 0, -1])

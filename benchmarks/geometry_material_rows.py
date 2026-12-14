@@ -7,7 +7,7 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._material.rows import MaterialRows
+from taichi_forge.geometry import MaterialRows
 from taichi_forge.geometry._material.world_surface import WorldSurface
 
 from benchmarks.geometry_ray_precision import identity
@@ -51,7 +51,7 @@ def profile(worlds, layout, concentrated, reps, width=4, reuse=False):
     J = rng.uniform(-1, 1, (worlds, count, 3)).astype("f")
     start = perf_counter()
     rows = MaterialRows(view, indices, faces, cells, capacity=worlds * count)
-    rows.refresh(weights, J)
+    rows.refresh(J, weights=weights)
     ti.sync()
     cold = (perf_counter() - start) * 1.0e3
     summary = ti.Vector.ndarray(3, ti.f32, shape=1)
@@ -65,14 +65,14 @@ def profile(worlds, layout, concentrated, reps, width=4, reuse=False):
 
     def reset():
         rows.replace(indices, faces, cells)
-        rows.refresh(weights, J)
+        rows.refresh(J, weights=weights)
 
     def frame(method, refresh=False, change=False, repeat=1):
         if change:
             rows.replace(alt if flip[0] else indices, faces, cells)
-            rows.refresh(other if flip[0] else weights, J)
+            rows.refresh(J, weights=other if flip[0] else weights)
         elif refresh:
-            rows.refresh(other if flip[0] else weights, None)
+            rows.refresh(None, weights=other if flip[0] else weights)
         clear()
         for _ in range(repeat):
             rows.apply(method=method)
@@ -149,7 +149,7 @@ def profile(worlds, layout, concentrated, reps, width=4, reuse=False):
     parts = compare(
         {
             "clear": clear,
-            "refresh": lambda: rows.refresh(other if flip[0] else weights, None),
+            "refresh": lambda: rows.refresh(None, weights=other if flip[0] else weights),
             "readback": readback,
             "idle_sync": ti.sync,
         }

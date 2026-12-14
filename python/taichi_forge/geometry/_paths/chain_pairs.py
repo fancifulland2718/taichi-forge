@@ -9,7 +9,7 @@ import taichi_forge as ti
 from .._core.capabilities import has_f64
 from .._core.storage import _vector_table
 from .._index.overlap_pairs import BoxRows, OverlapPairs
-from .._material.rows import gather, transpose_add
+from .._core.support import interpolate, scatter_add
 from .._queries.features import closest_point_segment, closest_segments
 from .._queries.triangle import _segment
 
@@ -236,8 +236,8 @@ class ChainPairs:
             u = self.speed[w * self.m + i]
         else:
             left = self.path.ids[i]
-            u = gather(self.path, w, left, wa, self.path.v)
-        v = gather(self.path, w, right, wb, self.path.v)
+            u = interpolate(left, wa, self.path.v, self.path, w)
+        v = interpolate(right, wb, self.path.v, self.path, w)
         return ti.Struct(
             key=key,
             left=left,
@@ -263,8 +263,8 @@ class ChainPairs:
                 if ti.static(self.ball):
                     self.out[w * self.m + h.key[2]] -= impulse
                 else:
-                    transpose_add(self.path, w, h.left, h.wa, -impulse)
-                transpose_add(self.path, w, h.right, h.wb, impulse)
+                    scatter_add(h.left, h.wa, -impulse, self.path.out, self.path, w)
+                scatter_add(h.right, h.wb, impulse, self.path.out, self.path, w)
 
     def apply(self, magnitude):
         """Add opposite test impulses only where a usable direction exists."""

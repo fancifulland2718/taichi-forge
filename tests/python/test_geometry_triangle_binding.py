@@ -1,9 +1,8 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._material.rows import MaterialRows
-from taichi_forge.geometry._material.triangle_binding import bind
-from taichi_forge.geometry._material.world_surface import WorldSurface
+from taichi_forge.geometry import MaterialRows, bind_triangles
+from taichi_forge.geometry.experimental import WorldSurface
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS
@@ -23,7 +22,7 @@ def layers():
 
 def test_fixed_layer_and_layout():
     a = layers()
-    b = bind(**a)
+    b = bind_triangles(**a)
     x = a["rest"]
     np.testing.assert_array_equal(b.face, [71, 12])
     np.testing.assert_array_equal(b.indices, a["vertex_index"][a["triangles"]])
@@ -48,7 +47,7 @@ def test_fixed_layer_and_layout():
         triangles=np.argsort(perm)[a["triangles"][::-1, ::-1]],
         source=a["source"][::-1],
     )
-    c = bind(**changed)
+    c = bind_triangles(**changed)
     np.testing.assert_array_equal(c.face, b.face)
     np.testing.assert_allclose(c.gather(u[perm], **changed), b.gather(u, **a))
     x[0] = 1
@@ -66,9 +65,9 @@ def test_physical_equivalence_and_seam():
         points=np.array([[0.25, 0.75, 0], [1.0, 0, 0], [0.25, 0.25, 0]]),
         source=[17, 2],
     )
-    assert bind(**a).status.tolist() == ["ambiguous", "ambiguous", "attached"]
+    assert bind_triangles(**a).status.tolist() == ["ambiguous", "ambiguous", "attached"]
     a["vertex_index"] = [0, 1, 2, 3, 1, 2]
-    b = bind(**a)
+    b = bind_triangles(**a)
     np.testing.assert_array_equal(b.face, [2, 2, 17])
     np.testing.assert_allclose(b.gather(x, **a), a["points"])
     np.testing.assert_allclose(
@@ -77,18 +76,18 @@ def test_physical_equivalence_and_seam():
     with pytest.raises(ValueError, match="inconsistent"):
         b.gather(np.arange(18.0).reshape(6, 3), **a)
     a["triangles"] = [[0, 1, 2], [3, 2, 1]]
-    np.testing.assert_array_equal(bind(**a).face, b.face)
-    assert bind(**a, budget=1).status[0] == "exhausted"
+    np.testing.assert_array_equal(bind_triangles(**a).face, b.face)
+    assert bind_triangles(**a, budget=1).status[0] == "exhausted"
 
 
 def test_projection_not_boundary_clamping_or_rotation():
     a = layers()
     a["points"] = np.array([[1.0, 1, 0.125], [1, 1, 0.5], [2.01, 2, 0], [6, 1, 0]])
-    assert bind(**a).status.tolist() == ["outside"] * 4
-    b = bind(**a, project=0.5)
+    assert bind_triangles(**a).status.tolist() == ["outside"] * 4
+    b = bind_triangles(**a, project=0.5)
     assert b.status.tolist() == ["projected", "ambiguous", "outside", "outside"]
-    assert bind(**a, tolerance=0.125).status[0] == "attached"
-    assert bind(**a, project=np.nextafter(0.125, 0)).status[0] == "outside"
+    assert bind_triangles(**a, tolerance=0.125).status[0] == "attached"
+    assert bind_triangles(**a, project=np.nextafter(0.125, 0)).status[0] == "outside"
     np.testing.assert_allclose(b.residual[0], [0, 0, 0.125])
     rotation = np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]])
     y = a["rest"] @ rotation.T
@@ -97,7 +96,7 @@ def test_projection_not_boundary_clamping_or_rotation():
     assert np.isnan(b.gather(y, **a)[1:]).all()
     with pytest.raises(ValueError):
         b.transpose(np.ones((4, 3)), 7, **a)
-    assert bind(**a, allowed=[12], project=0.5).face[1] == 12
+    assert bind_triangles(**a, allowed=[12], project=0.5).face[1] == 12
 
 
 def test_precision_and_degeneracy():
@@ -105,22 +104,21 @@ def test_precision_and_degeneracy():
     x = a["rest"]
     x[3:] = x[:3]
     a["points"] = a["points"][:1]
-    assert bind(**a).status[0] == "ambiguous"
+    assert bind_triangles(**a).status[0] == "ambiguous"
     x[3:, 2] = 2**-18
-    assert bind(**a).face[0] == 71
-    assert bind(**a, tolerance=2**-18).status[0] == "ambiguous"
+    assert bind_triangles(**a).face[0] == 71
+    assert bind_triangles(**a, tolerance=2**-18).status[0] == "ambiguous"
     for key in ("rest", "points"):
         a[key][:, 2] += 2**20
-    assert bind(**a).face[0] == 71
+    assert bind_triangles(**a).face[0] == 71
     for key in ("rest", "points"):
         a[key] = a[key].astype("f")
-    assert bind(**a).status[0] == "ambiguous"
-    assert bind(**a, allowed=[71]).face[0] == 71
+    assert bind_triangles(**a).status[0] == "ambiguous"
+    assert bind_triangles(**a, allowed=[71]).face[0] == 71
     for h in (0.0, 2**-46):
-        b = bind(
+        b = bind_triangles(
             np.array([[0.0, 0, 0], [1, 0, 0], [2, h, 0]]),
             [[0, 1, 2]],
-            np.arange(3),
             np.array([[0.5, 0, 0], [3, 0, 0]]),
         )
         assert b.status.tolist() == ["ill", "outside"]
@@ -130,7 +128,7 @@ def test_precision_and_degeneracy():
 def test_affine_gather_and_physical_transpose():
     a = layers()
     a["points"] = np.array([[1.0, 1, 0], [1.0, 1, 1], [0.5, 1, 0], [1.0, 0.5, 1]])
-    b = bind(**a)
+    b = bind_triangles(**a)
     ids = a["vertex_index"]
     x = np.zeros((7, 3))
     x[ids] = a["rest"]
@@ -157,7 +155,7 @@ def test_affine_gather_and_physical_transpose():
     view = WorldSurface(mesh.faces, 1, mesh.positions, vel, out)
     view.update_all()
     rows = MaterialRows(view, b.indices, b.face, np.full(4, -1), capacity=4)
-    rows.refresh(b.weights[None].astype("f"), j[None])
+    rows.refresh(j[None], weights=b.weights[None].astype("f"))
     out.fill(0)
     rows.apply()
     f = out.to_numpy().astype(float)
@@ -182,7 +180,7 @@ def test_hole_and_disconnected_patches():
     j = (i + 1) % 4
     t = np.stack((i, j, i + 4, j, j + 4, i + 4), axis=1).reshape(-1, 3)
     points = np.array([[0.99, 0, 0], [1, 0, 0], [1.01, 0, 0.01]])
-    b = bind(x, t, np.arange(8), points, project=0.05)
+    b = bind_triangles(x, t, points, project=0.05)
     assert b.status.tolist() == ["outside", "attached", "projected"]
 
 
@@ -199,5 +197,5 @@ def test_spatial_winner_does_not_identify_material():
         return h.face
 
     assert winner() == 0
-    assert bind(**a).status[0] == "ambiguous"
-    assert bind(**a, allowed=[12]).face[0] == 12
+    assert bind_triangles(**a).status[0] == "ambiguous"
+    assert bind_triangles(**a, allowed=[12]).face[0] == 12

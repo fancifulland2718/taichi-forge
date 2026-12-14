@@ -3,7 +3,7 @@
 from time import perf_counter
 
 import numpy as np
-from taichi_forge.geometry._material.triangle_binding import bind
+from taichi_forge.geometry import bind_triangles
 
 
 def enumerate_feet(rest, triangles, points):
@@ -53,7 +53,7 @@ def main():
     t = layout["triangles"]
     face, w, d = enumerate_feet(x, t, p)
     start = perf_counter()
-    table = bind(**layout, tolerance=1e-13, project=0.05)
+    table = bind_triangles(**layout, tolerance=1e-13, project=0.05)
     cold = perf_counter() - start
     np.testing.assert_array_equal(table.face, face)
     np.testing.assert_array_equal(

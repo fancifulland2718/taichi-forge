@@ -15,7 +15,7 @@ table and regression notes](legacy_geometry_api.md).
 | `ti.linalg.small` | Fixed-size factorization and solve, cofactors and signed SVD in kernels |
 | `ti.algorithms` | Workgroup scan, bounded reservation, device-count sort and grouped reduction plans |
 | `ti.geometry` | Mesh, surface data, queries, grid sampling, fixed supports and perspective correction |
-| `ti.geometry.experimental` | Opt-in camera, shell, binding, index and query APIs |
+| `ti.geometry.experimental` | Opt-in camera, shell, guided path and world APIs |
 
 The experimental namespace loads on first access. Import it in Python
 scope before capturing a kernel that uses it. Its nested modules expose
@@ -88,25 +88,55 @@ gradient when gradient_valid is set. The default precision is native f64.
 Explicit f32 uses fewer bisections and a wider uncertainty screen. Thin
 layers near cancellation or a multiple root may be unresolved or lost.
 
+### Fixed triangle samples
+
+Bind observations once on the host. The default physical vertex IDs and
+source face IDs are row numbers. Use `vertex_index` for split or reordered
+rest vertices and `source` for persistent face IDs.
+
+```python
+binding = ti.geometry.bind_triangles(rest, triangles, points)
+if not binding.covered.all():
+    raise ValueError(binding.status[~binding.covered])
+rows = ti.geometry.MaterialRows.from_fields(binding, x, v, out)
+rows.refresh(loads)
+rows.apply(method="stable")
+```
+
+`TriangleBinding` snapshots the reference data. Its `rows` index rest
+storage and `indices` index physical vertices. Host `gather`, `transport`
+and `transpose` require the reference layout as keywords so that a silent
+permutation fails the check. Use `reordered` for new-to-old vertex,
+face and corner permutations. Rebind for a different tessellation.
+A projected rest offset in `transport` is fixed in world axes.
+
+`from_fields` borrows live, zero-based rank-one vec3f Fields in physical
+order. Keep the output separate and clear it when needed. Upload f32
+loads of shape (requests, 3) on change. The default weights come from
+the binding. Explicit weights replace them for that refresh only.
+After in-place pose edits, `apply` reads current positions and velocities
+without a host version check. It writes `position[0, q]` and
+`velocity[0, q]` and adds the transposed loads to out. The default is
+atomic addition. The ordered alternatives `stable` and `shared` prepare
+permutations on first use. Replacing support invalidates both plans
+and requires explicit weights. See [grouped writes](cooperative.md).
+
 ## Experimental geometry inventory
 
-`from taichi_forge.geometry import experimental as g` has 13 experimental
-entries (five classes, five functions and three namespaces).
+`from taichi_forge.geometry import experimental as g` has seven entries.
 
 | Group | Exported names | Decision before stabilizing |
 | --- | --- | --- |
-| Material mapping | `TriangleBinding`, `bind_triangles`, `MaterialRows`, `gather`, `transpose_add`, `sample_hit` | Separate reference binding from refreshed weights. Decide whether the view-specific wrappers merit separate public names. |
-| World views | `WorldSurface`, `SphereBlocks` | Pin down snapshot publication and stale-hit rejection independently of the f32 block reduction and its capacity. |
-| Camera | `camera` | Specify lens calibration, pixel conventions and when an inverse may fail. |
+| World views | `WorldSurface`, `SphereBlocks` | Separate snapshot publication and stale-hit rejection from the f32 block reduction and its capacity. |
+| Camera | `camera` | Separate forward projection from certification of a unique inverse. |
 | Surface derivatives | `sliding`, `shell`, `Tri3` | Keep invalidity, orientation, reference changes and branch switches visible. Derivatives apply to the selected smooth branch. |
 | Guided paths | `cylinder_path` | The caller selects the winding side and handles switching. The current guide is infinite and aligned with local +Z. |
 
-`g.gather` delegates to `ti.geometry.interpolate`, and `g.transpose_add`
-targets `view.out` through `ti.geometry.scatter_add`. Keep these conveniences
-experimental while evaluating the view contract. The private surface
-specializations `_with_ray_precision` and `_with_contact_precision` are not
-exports. The ranking option on the prefix sort plan is a separate
-algorithm choice.
+Development snapshots have no compatibility aliases. Use the stable
+projection precision keyword in place of separate f64 names, read grid
+status constants on `GridRays`, and use `interpolate` and `scatter_add`
+for inline gather and transpose. Use `view.sample_hit(hit, request)`
+for a versioned sphere or material ray hit.
 
 ## Pick a lifetime
 
@@ -117,7 +147,7 @@ algorithm choice.
    index is a compact row and face is a source ID. Use the former with
    `surface.indices`. That already applies the mesh map. UVs can have
    their own corner indexing. Never remap a MeshTaichi proxy twice.
-3. For repeated queries prepare a BVH or a MaterialRows table. After
+3. For repeated spatial queries prepare a BVH. After
    changing positions explicitly refit once before querying, including
    in a Graph via append_refit. For a rigid instance transform the query
    into mesh coordinates, preserving its interval parameter. A static
@@ -146,15 +176,15 @@ Use pick_material or sphere, then track(hit, previous, previous_epoch).
 Keep the expected epoch at publication. The tracked point can be hidden,
 so test occlusion separately. Camera history and instance identity belong
 to the caller. A replacement topology needs new views and witnesses.
-Use bind_triangles once on rest geometry. TriangleBinding.reordered
-accepts new-to-old row, face and corner permutations without another
-search. For a different tessellation rebind or explicitly transfer.
-Use binding.material_rows(view, capacity=...) to match every source triangle
-against the destination surface once at setup. This reads the device
-connectivity on the host. Pass the binding's weights in f32, repeated for
-each selected world, to refresh. MaterialRows supports 3 or 4 physical nodes.
-Its checked apply observes a device error flag on the host. For a kernel
-or captured graph use the inline pair above. See [grouped writes](cooperative.md).
+
+The optional world adapter `ti.geometry.MaterialRows.from_binding(view,
+binding, capacity=...)` checks triangle provenance against the surface
+once, reading device connectivity on the host. A split tetrahedral binding
+requires its original boundary and explicit weights. Use
+`refresh(loads, weights=..., worlds=...)` in selected world order with
+an extra leading batch dimension. Refresh after publishing a new pose.
+The checked world path reads a device error flag before writing anything.
+For a captured graph use the inline pair above.
 
 ## Other opt-in functions
 

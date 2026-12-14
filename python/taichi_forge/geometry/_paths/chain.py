@@ -8,7 +8,7 @@ import taichi_forge as ti
 
 from .._index.box_index import BoxIndex
 from .._queries.features import closest_point_segment
-from .._material.rows import gather, transpose_add
+from .._core.support import interpolate, scatter_add
 from .._core.storage import _field, _vector_table
 
 
@@ -133,8 +133,8 @@ class Chains:
         if self.active(w, c) and 0.0 <= t <= 1.0:
             if self.start[c] <= i < self.start[c + 1]:
                 ids = self.ids[i]
-                x = gather(self, w, ids, a, self.x)
-                v = gather(self, w, ids, a, self.v)
+                x = interpolate(ids, a, self.x, self, w)
+                v = interpolate(ids, a, self.v, self, w)
                 s = self.reference[i].x + t * self.reference[i].y
                 current = self.arc[w, i].x + t * self.arc[w, i].y
                 radius = self.radius[c]
@@ -228,7 +228,7 @@ class Chains:
         written = 0
         if a.valid and a.token == self.token and self.active(a.world, a.chain):
             if a.epoch == self.version[a.world]:
-                transpose_add(self, a.world, a.ids, a.weights, J)
+                scatter_add(a.ids, a.weights, J, self.out, self, a.world)
                 written = 1
         return written
 

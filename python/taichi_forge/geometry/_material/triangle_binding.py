@@ -1,4 +1,4 @@
-"""Private, immutable reference-triangle supports for moving material samples."""
+"""Immutable reference-triangle supports for moving material samples."""
 
 from dataclasses import dataclass
 from fractions import Fraction
@@ -69,6 +69,8 @@ def _signature(ids, w, den):
 
 @dataclass(frozen=True, eq=False)
 class TriangleBinding:
+    """Frozen support from bind_triangles. rows index storage, indices are physical IDs."""
+
     rest: np.ndarray
     triangles: np.ndarray
     vertex_index: np.ndarray
@@ -87,8 +89,10 @@ class TriangleBinding:
     def covered(self):
         return self.face >= 0
 
-    def check(self, rest, triangles, vertex_index, points, *, source=None):
+    def check(self, rest, triangles, points, *, vertex_index=None, source=None):
         """Check identity, including same-size permutations, before reuse."""
+        if vertex_index is None:
+            vertex_index = np.arange(len(self.rest))
         if source is None:
             source = np.arange(len(self.triangles))
         for old, new in (
@@ -127,18 +131,10 @@ class TriangleBinding:
             _freeze(source), self.status, self.face, _freeze(rows), _freeze(indices),
             _freeze(weights), self.residual, self.candidates, _freeze(inverse[self.aliases]))
 
-    def material_rows(self, view, *, capacity):
-        """Prepare checked physical rows for WorldSurface. One host setup read.
-
-        Match every source triangle, independent of row and winding. Unbound
-        points have no force recipient. Call refresh with self.weights in
-        this binding's order, broadcast over selected worlds.
-        """
-        from .rows import MaterialRows
-
+    def _source_cells(self, surface):
+        """Validate the borrowed surface once, independent of row and winding."""
         if not self.covered.all():
             raise ValueError("unbound observations cannot receive loads")
-        surface = view.surface
         if surface.count != len(self.source):
             raise ValueError("different source topology")
         faces = surface.source_face.to_numpy()
@@ -150,8 +146,7 @@ class TriangleBinding:
             np.sort(tri[a], axis=1), np.sort(self.vertex_index[self.triangles[b]], axis=1)
         ):
             raise ValueError("different source topology")
-        cells = surface.source_cell.to_numpy()[a[np.searchsorted(faces[a], self.face)]]
-        return MaterialRows(view, self.indices, self.face, cells, capacity=capacity)
+        return surface.source_cell.to_numpy()[a[np.searchsorted(faces[a], self.face)]]
 
     def gather(self, values, **layout):
         """Interpolate sample rows. Unbound observations have no value."""
@@ -185,12 +180,12 @@ class TriangleBinding:
         return out
 
 
-def bind(
+def bind_triangles(
     rest,
     triangles,
-    vertex_index,
     points,
     *,
+    vertex_index=None,
     source=None,
     allowed=None,
     tolerance=0.0,
@@ -199,13 +194,14 @@ def bind(
 ):
     """Build once on host. Distances are in caller units, inclusive.
 
+    vertex_index maps rest rows to physical IDs and defaults to the identity.
     All contained feet within tolerance must agree as physical rows. Only
     if there are none may project select a nearest foot up to its limit.
     budget bounds exact face tests per point after the box screen.
     """
     x, q = _xyz(rest), _xyz(points)
     t = SurfaceTopology(len(x), triangles).triangles
-    ids = _ids(vertex_index, len(x))
+    ids = np.arange(len(x), dtype="i") if vertex_index is None else _ids(vertex_index, len(x))
     faces = np.arange(len(t), dtype="i") if source is None else _ids(source, len(t))
     if len(np.unique(faces)) != len(t):
         raise ValueError("duplicate source face")

@@ -8,6 +8,9 @@ from ._differential.perspective import perspective_jvp as perspective_jvp
 from ._differential.perspective import perspective_vjp as perspective_vjp
 from ._index.box_index import BoxIndex as BoxIndex
 from ._queries.grid_rays import GridRays as GridRays
+from ._material.rows import MaterialRows as MaterialRows
+from ._material.triangle_binding import TriangleBinding as TriangleBinding
+from ._material.triangle_binding import bind_triangles as bind_triangles
 from ._mesh.parametric import SurfaceData as SurfaceData
 from ._core.topology import SurfaceTopology as SurfaceTopology
 from ._queries.analytic_rays import ray_aabb_interval as ray_aabb_interval

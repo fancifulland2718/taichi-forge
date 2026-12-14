@@ -11,7 +11,7 @@ import taichi_forge as ti
 from .._core.capabilities import has_f64
 from .._core.host import _freeze
 from .._core.storage import _field, _vector_table
-from .rows import gather, transpose_add
+from .._core.support import interpolate, scatter_add
 
 
 def _vec(x):
@@ -290,7 +290,7 @@ class AreaWindow:
             for k in range(self._offset[cell], self._offset[cell + 1]):
                 ids = self._ids[k]
                 value += self._scale[k] * ti.cast(
-                    gather(self.view, w, ids, self._weight[k], self.view.v), ti.f64
+                    interpolate(ids, self._weight[k], self.view.v, self.view, w), ti.f64
                 )
                 d = ti.Vector.zero(ti.f64, 3)
                 for a in ti.static(range(3)):
@@ -343,7 +343,7 @@ class AreaWindow:
                 force = ti.cast(
                     self._scale[k] * ti.cast(pressure[w, i, j], ti.f64), ti.f32
                 )
-                transpose_add(self.view, w, self._ids[k], self._weight[k], force)
+                scatter_add(self._ids[k], self._weight[k], force, self.view.out, self.view, w)
 
     def transpose_add(self, pressure):
         """Add W^T times a piecewise constant vector density to physical rows."""

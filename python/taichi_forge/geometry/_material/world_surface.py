@@ -11,7 +11,7 @@ from .._core.numbering import permutation
 from .._core.storage import _field, _vector_table
 from .._queries.features import triangle_sphere
 from .._queries.triangle import _finish_ray, _project64, _ray_dispatch, _ray_hit
-from .rows import gather, transpose_add
+from .._core.support import interpolate, scatter_add
 
 # Only the data needed to reduce a set of triangles. Keep the source row
 # through both passes, including ties on a shared feature.
@@ -279,8 +279,8 @@ class WorldSurface:
         if self.current(h) and previous.active(h.world):
             if previous.version[h.world] == previous_epoch:
                 ids = self.surface.indices(h.index)
-                now = gather(self, h.world, ids, h.weights, self.x)
-                old = gather(previous, h.world, ids, h.weights, previous.x)
+                now = interpolate(ids, h.weights, self.x, self, h.world)
+                old = interpolate(ids, h.weights, previous.x, previous, h.world)
                 ok = 1
         return ti.Struct(valid=ok, position=now, previous=old)
 
@@ -293,11 +293,34 @@ class WorldSurface:
         return point
 
     @ti.func
+    def sample_hit(self, h, request):
+        """Sample a current sphere or pick_material hit with a caller-owned request ID."""
+        x, v = ti.math.vec3(0.0), ti.math.vec3(0.0)
+        valid = self.current(h)
+        cell = -1
+        if valid:
+            ids = self.surface.indices(h.index)
+            cell = self.surface.source_cell[h.index]
+            x = interpolate(ids, h.weights, self.x, self, h.world)
+            v = interpolate(ids, h.weights, self.v, self, h.world)
+        return ti.Struct(
+            valid=valid,
+            world=h.world,
+            epoch=h.epoch,
+            token=h.token,
+            request=request,
+            face=h.face,
+            cell=cell,
+            position=x,
+            velocity=v,
+        )
+
+    @ti.func
     def velocity(self, h):
         v = ti.math.vec3(0)
         if self.current(h):
             ids = self.surface.indices(h.index)
-            v = gather(self, h.world, ids, h.weights, self.v)
+            v = interpolate(ids, h.weights, self.v, self, h.world)
         return v
 
     @ti.func
@@ -305,7 +328,7 @@ class WorldSurface:
         ok = self.current(h)
         if ok:
             ids = self.surface.indices(h.index)
-            transpose_add(self, h.world, ids, h.weights, impulse)
+            scatter_add(ids, h.weights, impulse, self.out, self, h.world)
         return ok
 
     @ti.func

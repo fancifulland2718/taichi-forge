@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from taichi_forge.examples.features.material_history import replay
-from taichi_forge.geometry import experimental as geo
+from taichi_forge import geometry as geo
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS
@@ -16,7 +16,7 @@ def test_repacked_reference_and_composed_virtual_work():
     x = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], float)
     t = [[0, 1, 2], [1, 3, 2]]
     points = np.array([[0.25, 0.25, 0], [0.75, 0.75, 0], [0.0, 0, 0]])
-    binding = geo.bind_triangles(x, t, np.arange(4), points, source=[41, 7])
+    binding = geo.bind_triangles(x, t, points, source=[41, 7])
     perm = [2, 0, 3, 1]
     new = binding.reordered(perm, face_order=[1, 0], corners=[[2, 1, 0], [1, 2, 0]])
     layout = dict(
