@@ -76,9 +76,11 @@ entries were stale with a sentinel of 77 (one expected value was 77).
 Reusing the store pointer for the load gave the same result. Marking
 the storage buffer coherent reduced mismatches to zero.
 
-SPIR-V generation now decorates each typed descriptor for a storage buffer
-that the task both reads and writes. No dispatch split or workgroup barrier
-is inserted. This preserves single-invocation dependencies. It provides
+SPIR-V generation marks typed descriptors of read/write storage buffers
+coherent. A dense root can omit this decoration when direct scalar reads
+and writes target disjoint fields. The [Vulkan comparison](../../benchmarks/vulkan_field_coherence.md)
+describes the exclusions and measurements. No dispatch split or workgroup
+barrier is inserted. This preserves single-invocation dependencies. It provides
 no synchronization for races between threads. Regenerate affected AOT
 artifacts. The compiled-cache revision invalidates old JIT shaders.
 `test_field_read_after_write.py` uses nonzero initial values, offset fields,
