@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from .numbering import permutation
+
 from .topology import SurfaceTopology, _inverse, _unique_rows, _face_weights, _sum_unit
 
 
@@ -204,16 +206,12 @@ class SurfaceData:
 
         t = self.triangles
         if face_order is not None:
-            order = np.asarray(face_order)
-            if order.dtype.kind not in "iu" or not np.array_equal(np.sort(order), np.arange(len(t))):
-                raise ValueError("invalid face permutation")
+            order = permutation(face_order, len(t), message="invalid face permutation")
             t = t[order]
         if positions is None:
             positions = self.positions
             if vertex_map is not None:
-                mapping = np.asarray(vertex_map)
-                if mapping.dtype.kind not in "iu" or not np.array_equal(np.sort(mapping), np.arange(len(positions))):
-                    raise ValueError("invalid vertex permutation")
+                mapping = permutation(vertex_map, len(positions), message="invalid vertex permutation")
                 positions = positions[np.argsort(mapping)]
         if not np.shape(positions) or np.shape(positions)[0] != len(self.positions):
             raise ValueError("invalid position count")

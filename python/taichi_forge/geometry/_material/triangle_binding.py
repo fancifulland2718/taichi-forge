@@ -10,6 +10,7 @@ from .._core.homogeneous import _cross, _dot
 from .._core.integer import _ints, _sub, _triangle, _units
 from .._core.host import _budget, _freeze
 from .._core.topology import SurfaceTopology
+from .._core.numbering import ids as _ids, permutation
 
 
 def _xyz(values, n=None):
@@ -23,18 +24,6 @@ def _xyz(values, n=None):
     ):
         raise ValueError("expected finite f32/f64 XYZ rows")
     return a
-
-
-def _ids(values, n):
-    a = np.asarray(values)
-    if (
-        a.shape != (n,)
-        or a.dtype.kind not in "iu"
-        or (a < 0).any()
-        or (a >= 2**31).any()
-    ):
-        raise ValueError("expected nonnegative i32 IDs")
-    return a.astype(np.int32, copy=False)
 
 
 def _collapsed(q, a, b, c, radius):
@@ -119,18 +108,11 @@ class TriangleBinding:
         corners[new_face, new_corner] selects an old corner within that face.
         Physical IDs, sample order, reference geometry and source IDs persist.
         """
-        def permutation(order, n):
-            result = _ids(order, n)
-            if not np.array_equal(np.sort(result), np.arange(n)):
-                raise ValueError("expected a complete permutation")
-            return result
-
         v = permutation(vertex_order, len(self.rest))
         n = len(self.source)
         f = np.arange(n) if face_order is None else permutation(face_order, n)
         c = np.broadcast_to(np.arange(3), (n, 3)) if corners is None else np.asarray(corners)
-        if c.shape != (n, 3) or c.dtype.kind not in "iu" or not (np.sort(c,axis=1)==np.arange(3)).all():
-            raise ValueError("expected one corner permutation per face")
+        c = permutation(c, 3, batch=(n,), message="expected one corner permutation per face")
         inverse = np.argsort(v).astype(np.int32)
         t = inverse[np.take_along_axis(self.triangles[f], c, axis=1)]
         ids, source = self.vertex_index[v], self.source[f]

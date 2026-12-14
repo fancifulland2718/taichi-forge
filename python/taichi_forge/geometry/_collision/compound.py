@@ -11,7 +11,7 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._processing.acd import _admit, _embedded
+from .._core.closed_surface import _admit, _embedded
 from .._core.homogeneous import _cross, _dot, _lift
 from .._queries.triangle import _double_rays, _project64
 from .._core.topology import SurfaceTopology

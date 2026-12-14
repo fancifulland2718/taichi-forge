@@ -16,6 +16,7 @@ from .._queries.triangle import _ray_hit
 from .._queries.triangle import _ray_policy
 from .._queries.triangle import closest_point_triangle
 from .storage import _field
+from .numbering import permutation as _permutation
 from .._index.bvh import _BVH
 
 
@@ -32,9 +33,7 @@ class _Topology:
         if vertex_map is None:
             self.mapping = None
         else:
-            mapping = _np.asarray(vertex_map)
-            if mapping.dtype.kind not in "iu" or not _np.array_equal(_np.sort(mapping), _np.arange(count)):
-                raise ValueError("vertex_map must be a permutation of [0, n)")
+            mapping = _permutation(vertex_map, count, message="vertex_map must be a permutation of [0, n)")
             self.mapping = _np.array(mapping, dtype=_np.int32, copy=True)
 
         # Primary connectivity is immediately usable as mesh.cells[i] in a

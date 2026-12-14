@@ -11,7 +11,8 @@ from fractions import Fraction
 from math import gcd
 
 
-from .acd import Partition, Piece, _emit, _six_volume
+from .._core.closed_surface import _six_volume
+from .acd import Partition, Piece, _emit
 from .._core.homogeneous import _Unresolved, _clip, _lift, _plane
 
 

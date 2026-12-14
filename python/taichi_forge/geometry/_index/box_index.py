@@ -5,6 +5,7 @@ import taichi_forge as ti
 
 from .._queries.analytic_rays import ray_aabb_interval
 from .bvh import _Heap
+from .._core.numbering import permutation
 from .._core.storage import _field, _positions
 
 
@@ -37,9 +38,7 @@ class _BoxIndex(_Heap):
         n = len(ids)
         if ids.min() < 0 or ids.max() > np.iinfo(np.int32).max or len(np.unique(ids)) != n:
             raise ValueError("expected distinct nonnegative i32 source IDs")
-        order = np.arange(n) if order is None else np.asarray(order)
-        if order.dtype.kind not in "iu" or not np.array_equal(np.sort(order), np.arange(n)):
-            raise ValueError("expected a permutation of storage rows")
+        order = np.arange(n) if order is None else permutation(order, n, message="expected a permutation of storage rows")
         self._allocate(n, boxes)
         self._ids = _field(ids)
         self._order.from_numpy(np.roll(order.astype(np.int32), (1 << self.depth) - n))

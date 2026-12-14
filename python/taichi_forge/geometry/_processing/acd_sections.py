@@ -7,7 +7,8 @@ from itertools import combinations
 
 import numpy as np
 
-from .acd import Partition, Piece, _admit, _check, _distance2, _embedded, _emit, _hull, _pairs, _six_volume, _vertices
+from .._core.closed_surface import _admit, _embedded, _pairs, _six_volume
+from .acd import Partition, Piece, _check, _distance2, _emit, _hull, _vertices
 from .._core.homogeneous import _dot, _lift, _neg, _plane, _ring, _Unresolved, _xyz
 
 

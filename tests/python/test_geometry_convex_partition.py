@@ -177,7 +177,7 @@ def test_precision_at_shared_section_and_partial_fill():
 
 
 def test_broad_phase_inclusive_chunk_boundary():
-    from taichi_forge.geometry._processing.acd import _pairs
+    from taichi_forge.geometry._core.closed_surface import _pairs
 
     # Exercise a dense active interval longer than a chunk and many tied ends.
     rng = np.random.default_rng(77)

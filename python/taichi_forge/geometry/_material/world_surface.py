@@ -9,6 +9,7 @@ import taichi_forge as ti
 from .._queries.features import triangle_sphere
 from .rows import gather, transpose_add
 from .._queries.triangle import _double_rays, _finish_ray, _project64, _ray_dispatch, _ray_hit
+from .._core.numbering import permutation
 from .._core.storage import _field, _vector_table
 
 # Only the data needed to reduce a set of triangles. Keep the source row
@@ -47,10 +48,8 @@ class WorldSurface:
             raise ValueError("invalid world count or layout")
         self.mapped = physical_to_row is not None
         if self.mapped:
-            lookup = np.asarray(physical_to_row)
-            if (lookup.shape != (self.worlds, self.n) or lookup.dtype.kind not in "iu"
-                    or not (np.sort(lookup, axis=1) == np.arange(self.n)).all()):
-                raise ValueError("expected a physical-to-row permutation per world")
+            lookup = permutation(physical_to_row, self.n, batch=(self.worlds,),
+                                 message="expected a physical-to-row permutation per world")
             self._lookup = _field(lookup.ravel())
         self.flat = layout == "flat"
         shape = (self.worlds * self.n,) if self.flat else (self.n, self.worlds)
