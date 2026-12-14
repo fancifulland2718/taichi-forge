@@ -589,6 +589,7 @@ user_api[ti.math] = [
     "popcnt",
     "pow",
     "radians",
+    "randn",
     "reflect",
     "refract",
     "rot_by_axis",

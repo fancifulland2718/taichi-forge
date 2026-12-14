@@ -594,7 +594,7 @@ class ScalarField(Field):
 
             fill_field(self, val)
         else:
-            from taichi_forge._funcs import field_fill_taichi_scope  # pylint: disable=C0415
+            from taichi_forge.lang._field_fill import field_fill_taichi_scope  # pylint: disable=C0415
 
             field_fill_taichi_scope(self, val)
 

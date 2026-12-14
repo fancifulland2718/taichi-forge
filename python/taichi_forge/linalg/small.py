@@ -2,6 +2,8 @@
 
 import taichi_forge as ti
 
+from ._decomposition import svd as _svd
+
 __all__ = [
     "cofactor",
     "cofactor_jvp",
@@ -39,7 +41,7 @@ def det_jvp(a, h):
 @ti.func
 def signed_svd(a, dt: ti.template() = ti.f32):
     """A = U S V^T with proper U,V. Reflection is assigned to S[2,2]."""
-    u, s, v = ti.svd(a, dt)
+    u, s, v = _svd(a, dt)
     if u.determinant() < 0:
         for i in ti.static(range(3)):
             u[i, 2] = -u[i, 2]

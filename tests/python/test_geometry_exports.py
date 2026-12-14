@@ -6,7 +6,7 @@ from taichi_forge.geometry import experimental as geo
 
 def test_numerics_and_geometry_exports():
     expected = {
-        ti.math.rotation: "angle canonical compose conjugate exp from_matrix inverse inverse_pose log matrix mul normalize point rotate slerp",
+        ti.math.rotation: "angle canonical compose conjugate exp from_matrix inverse inverse_pose log matrix mul normalize point rotate rot_by_axis rot_yaw_pitch_roll rotation2d rotation3d slerp",
         ti.math.stable: "positive_square_remainder quadratic smooth_increment",
         ti.linalg.small: "cofactor cofactor_jvp det_jvp factor proper_rotation signed_svd solve",
         geo.camera: "distort project unproject",

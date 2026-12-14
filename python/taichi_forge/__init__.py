@@ -1,4 +1,4 @@
-from taichi_forge._funcs import *
+from taichi_forge import lang as lang
 from taichi_forge._lib import core as _ti_core
 from taichi_forge._lib.utils import startup_profile_mark, warn_restricted_version
 startup_profile_mark("python_import.frontend_core_ready")
@@ -31,6 +31,10 @@ from taichi_forge import (
     tools,
     types,
 )
+# Original spellings share the exact callables exported by the numerical modules.
+from taichi_forge.linalg import eig, polar_decompose, solve, svd, sym_eig
+from taichi_forge.math import randn
+from taichi_forge import _funcs as _funcs
 from taichi_forge.tools.compile_profile import compile_profile, CompileProfile  # P-Compile-7
 from taichi_forge.ui import GUI, hex_to_rgb, rgb_to_hex, ui
 startup_profile_mark("python_import.public_modules_ready")
