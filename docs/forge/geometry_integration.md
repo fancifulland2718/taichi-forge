@@ -14,7 +14,7 @@ table and regression notes](legacy_geometry_api.md).
 | `ti.math.stable` | In-kernel norm increments, positive-square remainder and quadratic roots |
 | `ti.linalg.small` | Fixed-size factorization and solve, cofactors and signed SVD in kernels |
 | `ti.algorithms` | Workgroup scan, bounded reservation, device-count sort and grouped reduction plans |
-| `ti.geometry` | Mesh, surface data, local features, analytic rays and grid sampling |
+| `ti.geometry` | Mesh, surface data, queries, grid sampling, fixed supports and perspective correction |
 | `ti.geometry.experimental` | Opt-in camera, shell, binding, index and query APIs |
 
 The experimental namespace loads on first access. Import it in Python
@@ -23,30 +23,60 @@ their supported names via `__all__`. For example, use
 `from taichi_forge.geometry.experimental import camera`. No caller needs
 to import the module that implements camera projections.
 
+## Stable device functions
+
+Use these six functions directly under `ti.geometry`. Their earlier
+`ti.geometry.experimental` names remain aliases of the same function
+objects, including for wildcard imports. No additional kernel or data
+copy is involved.
+
+| Group | Stable names | Contract |
+| --- | --- | --- |
+| Fixed support | `interpolate`, `scatter_add` | Apply a nonempty row of weights or add its transpose to existing storage. Repeated indices contribute once per occurrence. |
+| Perspective correction | `perspective`, `perspective_jvp`, `perspective_vjp` | Convert a clipped triangle's screen barycentrics using positive clip w. Differentiate both inputs on the same triangle. |
+| Segment and box | `segment_box_interval` | For a closed segment and an origin-centered solid box with nonnegative half extents, return the minimizing parameter interval and midpoint witnesses. |
+
+For example, in a kernel with a known triangle and three physical rows
+`ids`, interpolate a velocity and distribute its conjugate load.
+
+```python
+h = ti.geometry.perspective(screen_weights, clip_w)
+if h.valid:
+    velocity = ti.geometry.interpolate(ids, h.weights, velocities)
+    ti.geometry.scatter_add(ids, h.weights, load, forces)
+```
+
+For a 3D ray hit, use its weights directly. For screen weights `b` and
+clip coordinates `depth`, the corrected weights are proportional to
+`b / depth`. Pass the result record to `perspective_jvp(h, db, dz)`
+or `perspective_vjp(h, seed)`. The former returns a weight tangent and
+the latter returns the two input adjoints. Check `h.valid` before using
+weights. Invalid records yield zero differentials.
+
+`segment_box_interval(a, b, half_extents)` parameterizes the segment as
+`a + t * (b - a)`. The result includes `lower`, `upper`, their midpoint
+`t`, points `first` and `second`, and `distance_squared`. A collapsed
+segment has interval [0, 1]. Zero distance does not give penetration depth.
+
 ## Experimental geometry inventory
 
-`from taichi_forge.geometry import experimental as g` exposes 24 names:
-seven classes, thirteen functions and four namespaces. This is the export
-surface checked by `tests/python/test_geometry_exports.py`. For example,
-`g.grid_rays.GridRays` and `g.GridRays` refer to the same class.
-The table groups names by what a caller needs to decide. It does not
-promote any API to stable.
+`from taichi_forge.geometry import experimental as g` has 18 experimental
+entries (seven classes, seven functions and four namespaces), plus the
+six compatibility aliases above. `g.grid_rays.GridRays` and `g.GridRays`
+refer to the same class.
 
 | Group | Exported names | Decision before stabilizing |
 | --- | --- | --- |
-| Local queries | `closest_point_segment_f64`, `closest_point_triangle_f64`, `segment_box_interval` | Preserve explicit precision requirements, the residual convention and the full interval for a flat minimum. |
-| Fixed support | `interpolate`, `scatter_add` | Keep the physical-ID convention and additive transpose. Test virtual work with repeated IDs and independently reordered storage. |
+| Local queries | `closest_point_segment_f64`, `closest_point_triangle_f64` | Decide how callers select precision and consume the residual on devices with native f64. |
 | Material mapping | `TriangleBinding`, `bind_triangles`, `MaterialRows`, `gather`, `transpose_add`, `sample_hit` | Separate reference binding from refreshed weights. Decide whether the view-specific wrappers merit separate public names. |
 | World views | `WorldSurface`, `SphereBlocks` | Pin down snapshot publication and stale-hit rejection independently of the f32 block reduction and its capacity. |
 | Spatial queries | `BoxIndex`, `GridRays`, `grid_rays` | Define continuation, invalidation and uncertainty independently of traversal order. The namespace also exports event and status constants. |
-| Projection | `camera`, `perspective`, `perspective_jvp`, `perspective_vjp` | Keep normalized distortion, pixel units and clipping explicit. Screen weights require correction, ray weights already live in 3D. |
+| Camera | `camera` | Specify lens calibration, pixel conventions and when an inverse may fail. |
 | Surface derivatives | `sliding`, `shell`, `Tri3` | Keep invalidity, orientation, reference changes and branch switches visible. Derivatives apply to the selected smooth branch. |
 | Guided paths | `cylinder_path` | The caller selects the winding side and handles switching. The current guide is infinite and aligned with local +Z. |
 
-Review the fixed-support pair and the perspective trio first. They have
-small, explicit inputs and independent transpose checks. In contrast,
-`g.gather` already delegates to `g.interpolate`, and `g.transpose_add`
-targets `view.out` through `g.scatter_add`. Keep these conveniences
+`g.gather` delegates to `ti.geometry.interpolate`, and `g.transpose_add`
+targets `view.out` through `ti.geometry.scatter_add`. Keep these conveniences
 experimental while evaluating the view contract. The private surface
 specializations `_with_ray_precision` and `_with_contact_precision` are not
 exports. The ranking option on the prefix sort plan is a separate
@@ -73,10 +103,10 @@ algorithm choice.
 
 ## Known support
 
-Use `from taichi_forge.geometry import experimental as g`. These names
-may evolve. The old underscore modules have moved, with no private aliases.
-The common in-kernel pair is `g.interpolate(ids,w,values)` and
-`g.scatter_add(ids,w,j,out)`, optionally passing a view and world.
+The common in-kernel pair is `ti.geometry.interpolate(ids, weights, values)`
+and `ti.geometry.scatter_add(ids, weights, value, output)`. Both accept
+optional `view` and `world` arguments. Without a view the IDs index storage
+directly. With a view each ID is mapped once by `view.row(world, id)`.
 These are linear actions with weights held fixed. The transpose adds
 to existing storage. Keep physical IDs and attribute IDs distinct.
 For visual vertices y=Bx, evaluate wB in registers or apply the two
@@ -120,9 +150,7 @@ or captured graph use the inline pair above. See [grouped writes](cooperative.md
   optical depth fixed. Use depth one for a non-unit ray. Certify injectivity
   separately. Reject nonpositive depths, invalid iterates and out-of-domain
   points. The inverse can fail even for an in-domain point.
-* `g.perspective` takes screen barycentrics and positive clip w after
-  clipping. Its JVP/VJP cover both inputs. Ray hits already carry 3D
-  weights. Use `g.sliding` for a selected smooth contact or ray branch
+* Use `g.sliding` for a selected smooth contact or ray branch
   and attribute rates (including changes of weights). At a seam choose
   the relevant corner stream. Visibility switches have no implied derivative.
 * `g.cylinder_path` works on an infinite guide about local +Z with
@@ -135,10 +163,6 @@ or captured graph use the inline pair above. See [grouped writes](cooperative.md
   and transpose actions. The oriented edge runs from a to b and the two
   incident faces use opposite edge directions. `g.Tri3` holds reference
   and current triangle metrics. Rebase only for reference changes.
-* `g.segment_box_interval` additionally reports the minimizing parameter
-  interval. In a flat contact use its midpoint for a symmetric single
-  witness or consume both endpoints. A zero distance in the solid is
-  insufficient to infer penetration.
 * `grid_stencil(..., side=ivec3(...))` uses the left cell at an interior
   knot on negative axes. `g.GridRays` restricts trilinear data to a cubic
   per cell and partitions by stationary points. Use event ordinal on the

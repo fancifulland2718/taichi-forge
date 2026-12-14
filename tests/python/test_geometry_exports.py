@@ -24,6 +24,12 @@ def test_numerics_and_geometry_exports():
         assert sorted(module.__all__) == sorted(names.split()), module.__name__
         for name in module.__all__:
             assert getattr(module, name) is not None
+    for name in (
+        "interpolate", "scatter_add", "perspective", "perspective_jvp",
+        "perspective_vjp", "segment_box_interval",
+    ):
+        assert name in ti.geometry.__all__
+        assert getattr(ti.geometry, name) is getattr(geo, name)
     assert ti.Mesh is ti.geometry.Mesh
     assert geo.GridRays is geo.grid_rays.GridRays
     assert sorted(ti.geometry.__all__) == sorted(

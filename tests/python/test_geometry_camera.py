@@ -63,9 +63,9 @@ def test_perspective():
         b, z = ti.math.vec3(0.2, 0.3, 0.5), ti.math.vec3(1.0, 3.0, 4.0)
         db, dz = ti.math.vec3(-0.2, 0.1, 0.1), ti.math.vec3(0.1, 0.2, -0.3)
         s = ti.math.vec3(-0.3, 0.2, 2.0)
-        h = geo.perspective(b, z)
-        v = geo.perspective_jvp(h, db, dz)
-        x, y = geo.perspective_vjp(h, s)
+        h = ti.geometry.perspective(b, z)
+        v = ti.geometry.perspective_jvp(h, db, dz)
+        x, y = ti.geometry.perspective_vjp(h, s)
         return ti.Vector(
             [
                 h.weights.x,
@@ -76,7 +76,7 @@ def test_perspective():
                 v.z,
                 db.dot(x) + dz.dot(y),
                 s.dot(v),
-                ti.cast(geo.perspective(b, -z).valid, ti.f32),
+                ti.cast(ti.geometry.perspective(b, -z).valid, ti.f32),
             ]
         )
 

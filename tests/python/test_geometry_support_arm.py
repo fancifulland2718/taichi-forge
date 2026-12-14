@@ -1,6 +1,6 @@
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry.experimental import segment_box_interval
+from taichi_forge.geometry import segment_box_interval
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

@@ -21,6 +21,7 @@ def perspective(b, depth):
 
 @ti.func
 def perspective_jvp(h, db, dz):
+    """Derivative of the weights for screen and clip-w tangents. Invalid hits give zero."""
     dw = ti.math.vec3(0)
     if h.valid:
         u = h.scale * db - h.weights * (dz / h.depth)
@@ -30,6 +31,7 @@ def perspective_jvp(h, db, dz):
 
 @ti.func
 def perspective_vjp(h, seed):
+    """Return screen and clip-w adjoints of a weight seed. Invalid hits give zeros."""
     db, dz = ti.math.vec3(0), ti.math.vec3(0)
     if h.valid:
         c = seed - h.weights.dot(seed)

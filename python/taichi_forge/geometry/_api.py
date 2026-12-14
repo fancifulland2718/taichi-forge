@@ -1,6 +1,11 @@
 """Device-facing exports loaded once the language frontend is ready."""
 
 from ._core.corners import interpolate_corners as interpolate_corners
+from ._core.support import interpolate as interpolate
+from ._core.support import scatter_add as scatter_add
+from ._differential.perspective import perspective as perspective
+from ._differential.perspective import perspective_jvp as perspective_jvp
+from ._differential.perspective import perspective_vjp as perspective_vjp
 from ._mesh.parametric import SurfaceData as SurfaceData
 from ._core.topology import SurfaceTopology as SurfaceTopology
 from ._queries.analytic_rays import ray_aabb_interval as ray_aabb_interval
@@ -12,6 +17,7 @@ from ._queries.analytic_rays import ray_sphere as ray_sphere
 from ._queries.features import closest_point_segment as closest_point_segment
 from ._queries.features import closest_segment_box as closest_segment_box
 from ._queries.features import closest_segments as closest_segments
+from ._queries.features import segment_box_interval as segment_box_interval
 from ._queries.features import triangle_box as triangle_box
 from ._queries.features import triangle_sphere as triangle_sphere
 from ._queries.grid import grid_stencil as grid_stencil

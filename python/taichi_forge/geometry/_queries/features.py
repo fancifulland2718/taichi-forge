@@ -67,7 +67,11 @@ def closest_segment_box(a, b, half_extents):
 
 @_ti.func
 def segment_box_interval(a, b, half_extents):
-    """Segment vs closed solid AABB centered at zero. A zero gap is not a penetration depth."""
+    """Return the minimizing [lower, upper] on AB and its midpoint witnesses.
+
+    The solid box is centered at zero with nonnegative half extents.
+    A zero gap does not measure penetration depth.
+    """
     u = b - a
     left = 0.0
     best, t = _ti.math.inf, 0.0

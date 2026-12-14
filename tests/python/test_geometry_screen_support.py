@@ -1,6 +1,6 @@
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry import experimental as geo
+from taichi_forge import geometry as geo
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS
