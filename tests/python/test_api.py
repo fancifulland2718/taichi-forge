@@ -585,6 +585,7 @@ user_api[ti.math] = [
     "refract",
     "rot_by_axis",
     "rot_yaw_pitch_roll",
+    "rotation",
     "rotation2d",
     "rotation3d",
     "round",

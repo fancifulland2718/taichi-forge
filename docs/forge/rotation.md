@@ -1,0 +1,27 @@
+# Rotation and pose conventions
+
+Use `ti.math.rotation` in kernels or in Python with Taichi vectors and matrices.
+A unit quaternion is (w,x,y,z). Its active matrix maps local column vectors
+to the parent frame. `rotate(q,v)` changes a direction and `point(q,t,x)`
+also adds translation. `compose(q,t,r,s)` applies (r,s) first. Use
+`inverse_pose` for the reverse map. For body-frame angular increments
+postmultiply by `exp(dt * omega)`. Premultiply for world increments.
+
+`normalize(q, threshold)` returns (value, valid). A finite norm must
+exceed the supplied nonnegative threshold. Check validity before using
+an identity fallback. Use `inverse` for a general nonzero quaternion and
+`conjugate` for the unit case. `matrix`, `log`, `angle` and `slerp`
+assume normalized inputs. `from_matrix` requires a proper rotation.
+The principal logarithm uses atan2 and a small-angle series. Opposite signs
+represent the same rotation. At exactly pi the first nonzero axis component
+is positive. The old homogeneous `rot_by_axis` retains the transposed
+rotation block for compatibility.
+
+```python
+import taichi_forge as ti
+
+r = ti.math.rotation
+q = r.exp(ti.Vector([0., 0., 1e-4]))
+p = r.point(q, ti.Vector([1., 0., 0.]), ti.Vector([1., 0., 0.]))
+print(p, r.log(q))
+```
