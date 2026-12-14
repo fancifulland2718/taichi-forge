@@ -16,7 +16,8 @@ def test_geometry_layers():
         "_differential": {"_core"},
         "_processing": {"_core", "_queries"},
         "_paths": {"_core", "_queries", "_index", "_material"},
-        "_collision": {"_core", "_queries", "_index", "_processing"},
+        "_mesh": {"_core", "_queries", "_index"},
+        "_collision": {"_core", "_queries", "_index", "_processing", "_mesh"},
         "_terrain": {"_core", "_queries", "_collision"},
     }
     bad = []

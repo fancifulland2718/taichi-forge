@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._mesh import _Surface as _geo_Surface
+from taichi_forge.geometry._mesh.operations import _Surface as _geo_Surface
 
 from tests import test_utils
 

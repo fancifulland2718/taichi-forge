@@ -14,7 +14,8 @@ from contextlib import nullcontext
 
 import numpy as np
 from taichi_forge._lib import core as _ti_core
-from taichi_forge.lang import _ndarray, any_array, expr, impl, kernel_arguments, matrix, mesh
+from taichi_forge.lang import _ndarray, any_array, expr, impl, kernel_arguments, matrix
+from taichi_forge.geometry._mesh import native as mesh
 from taichi_forge.lang import ops as ti_ops
 from taichi_forge.lang._ndrange import _Ndrange, ndrange
 from taichi_forge.lang._local_tensor import LocalTensor, field_iteration_scope, is_model_value, iteration_scope
@@ -1782,7 +1783,7 @@ class ASTTransformer(Builder):
         with ctx.variable_scope_guard():
             var = expr.Expr(ctx.ast_builder.make_id_expr(""))
             ctx.mesh = node.iter.ptr.mesh
-            assert isinstance(ctx.mesh, impl.MeshInstance)
+            assert isinstance(ctx.mesh, mesh.MeshInstance)
             mesh_idx = mesh.MeshElementFieldProxy(ctx.mesh, node.iter.ptr._type, var.ptr)
             ctx.create_variable(target, mesh_idx)
             ctx.ast_builder.begin_frontend_mesh_for(
@@ -1806,7 +1807,7 @@ class ASTTransformer(Builder):
 
         with ctx.variable_scope_guard():
             ctx.mesh = node.iter.ptr.mesh
-            assert isinstance(ctx.mesh, impl.MeshInstance)
+            assert isinstance(ctx.mesh, mesh.MeshInstance)
             loop_name = node.target.id + "_index__"
             loop_var = expr.Expr(ctx.ast_builder.make_id_expr(""))
             ctx.create_variable(loop_name, loop_var)
@@ -1814,14 +1815,8 @@ class ASTTransformer(Builder):
             end = ti_ops.cast(node.iter.ptr.size, primitive_types.i32)
             for_di = _ti_core.DebugInfo(ctx.get_pos_info(node))
             ctx.ast_builder.begin_frontend_range_for(loop_var.ptr, begin.ptr, end.ptr, for_di)
-            entry_expr = _ti_core.get_relation_access(
-                ctx.mesh.mesh_ptr,
-                node.iter.ptr.from_index.ptr,
-                node.iter.ptr.to_element_type,
-                loop_var.ptr,
-            )
-            entry_expr.type_check(impl.get_runtime().prog.config())
-            mesh_idx = mesh.MeshElementFieldProxy(ctx.mesh, node.iter.ptr.to_element_type, entry_expr)
+            # Use the same typed relation access and debug information as neighbors[i].
+            mesh_idx = node.iter.ptr.subscript(loop_var)
             ctx.create_variable(target, mesh_idx)
             build_stmts(ctx, node.body)
             ctx.ast_builder.end_frontend_range_for()

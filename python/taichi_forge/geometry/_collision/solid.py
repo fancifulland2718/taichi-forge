@@ -10,7 +10,7 @@ from .._core.capabilities import has_f64
 from .._core.closed_surface import _checked_shell
 from .._core.homogeneous import _cross, _dot, _lift
 from .._core.host import _budget, _freeze
-from .._core.parametric import SurfaceData
+from .._mesh.parametric import SurfaceData
 from .._core.storage import _bounded_f32, _buffer
 from .._core.topology import SurfaceTopology
 from .._queries.triangle import _project64

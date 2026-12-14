@@ -39,7 +39,7 @@ from taichi_forge.lang.matrix import (
     VectorNdarray,
     make_matrix,
 )
-from taichi_forge.lang.mesh import (
+from taichi_forge.geometry._mesh.native import (
     ConvType,
     MeshElementFieldProxy,
     MeshInstance,

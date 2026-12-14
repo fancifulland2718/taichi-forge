@@ -7,13 +7,13 @@ import numpy as _np
 
 import taichi_forge as _ti
 
-from ._core.capabilities import has_f64
-from ._core.numbering import permutation as _permutation
-from ._core.storage import _field
-from ._core.support import interpolate as _interpolate
-from ._core.support import scatter_add as _scatter_add
-from ._index.bvh import _BVH
-from ._queries.triangle import (
+from .._core.capabilities import has_f64
+from .._core.numbering import permutation as _permutation
+from .._core.storage import _field
+from .._core.support import interpolate as _interpolate
+from .._core.support import scatter_add as _scatter_add
+from .._index.bvh import _BVH
+from .._queries.triangle import (
     _empty_hit,
     _finish_hit,
     _finish_ray,

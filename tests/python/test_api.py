@@ -283,6 +283,9 @@ user_api[ti] = [
 ]
 user_api[ti.geometry] = [
     "Mesh",
+    "MeshBuilder",
+    "MeshInstance",
+    "MeshMetadata",
     "SurfaceData",
     "SurfaceTopology",
     "closest_point_segment",
@@ -292,6 +295,8 @@ user_api[ti.geometry] = [
     "experimental",
     "grid_stencil",
     "interpolate_corners",
+    "mesh_local",
+    "mesh_patch_idx",
     "ray_aabb_interval",
     "ray_box",
     "ray_capsule",

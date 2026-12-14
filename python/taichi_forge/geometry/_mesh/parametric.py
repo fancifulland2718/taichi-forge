@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from .numbering import permutation
+from .._core.numbering import permutation
 
-from .topology import SurfaceTopology, _inverse, _unique_rows, _face_weights, _sum_unit
+from .._core.topology import SurfaceTopology, _inverse, _unique_rows, _face_weights, _sum_unit
 
 
 def _positive(value, size=()):
@@ -202,7 +202,7 @@ class SurfaceData:
 
     def mesh(self, positions=None, *, vertex_map=None, face_order=None):
         """Create a triangle Mesh. Supplied storage is physical, face_order[compact] is source."""
-        from taichi_forge.lang.mesh import Mesh
+        from . import Mesh
 
         t = self.triangles
         if face_order is not None:
@@ -223,7 +223,7 @@ class SurfaceData:
 
     def corners(self, mesh, *, features=False, expanded=False):
         """Allocate device attributes once. Call refresh for each configuration."""
-        from .corners import _Corners
+        from .._core.corners import _Corners
 
         if getattr(mesh._topology, "_samples", None) is not self:
             raise ValueError("expected a mesh from these samples")
