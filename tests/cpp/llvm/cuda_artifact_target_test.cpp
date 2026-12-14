@@ -70,7 +70,9 @@ TEST(CUDAArtifactTarget, KernelLoweringTargetSurvivesBitcodeAndSpecializesOnlyIt
   llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", helper));
   builder.CreateRet(builder.getInt32(120));
   auto module = llvm::CloneModule(*producer);
-  CUDALoweringTarget{60, 60}.write(*module);
+  const auto resolved = cuda::detail::resolve_compute_capability_target(60);
+  CUDALoweringTarget{resolved.codegen_compute_capability, resolved.ptx_version}
+      .write(*module);
   auto value = [](llvm::Module &source) {
     auto *ret = llvm::cast<llvm::ReturnInst>(source.getFunction("cuda_compute_capability")->front().getTerminator());
     return llvm::cast<llvm::ConstantInt>(ret->getReturnValue())->getSExtValue();
@@ -87,6 +89,7 @@ TEST(CUDAArtifactTarget, KernelLoweringTargetSurvivesBitcodeAndSpecializesOnlyIt
   const auto target = CUDALoweringTarget::read(**decoded);
   ASSERT_TRUE(target);
   EXPECT_EQ(target->compute_capability, 60);
+  EXPECT_EQ(target->ptx_version, resolved.ptx_version);
   EXPECT_EQ(value(**decoded), 60);
   EXPECT_ANY_THROW(target->require_finalization_target("sm_50", "+ptx60"));
   EXPECT_ANY_THROW(target->require_finalization_target("sm_60", "+ptx50"));
@@ -107,7 +110,7 @@ TEST(CUDAArtifactTarget, RejectsUnknownTargetsAndFeatures) {
   }
 }
 
-TEST(CUDAArtifactTarget, PascalTargetCanEmitActiveMaskAndSynchronizedShuffle) {
+static void check_warp_instructions(int sm) {
   llvm::LLVMContext context;
   auto module = make_cuda_artifact_fixture(context);
   auto *entry = module->getFunction("target_entry");
@@ -124,17 +127,31 @@ TEST(CUDAArtifactTarget, PascalTargetCanEmitActiveMaskAndSynchronizedShuffle) {
       *module, builder.getInt32Ty(), false, llvm::GlobalValue::ExternalLinkage,
       nullptr, "output", nullptr, llvm::GlobalValue::NotThreadLocal, 1);
   builder.CreateStore(value, output);
-  const auto resolved = cuda::detail::resolve_compute_capability_target(60);
-  EXPECT_EQ(resolved.ptx_version, 62);
-  const CUDACodegenTarget target{"sm_60", "+ptx62"};
+  const auto resolved = cuda::detail::resolve_compute_capability_target(sm);
+  ASSERT_EQ(resolved.codegen_compute_capability, sm);
+  ASSERT_FALSE(resolved.uses_fallback);
+  ASSERT_GE(resolved.ptx_version, 62);
+  const CUDACodegenTarget target{
+      fmt::format("sm_{}", resolved.codegen_compute_capability),
+      fmt::format("+ptx{}", resolved.ptx_version)};
   CompileConfig config;
   auto artifact = compile_cuda_kernel_artifact(module, config, target, 0,
                                                JITModuleRole::user_kernel);
   const std::string ptx(artifact.payload.data(), artifact.code_size());
-  EXPECT_NE(ptx.find(".target sm_60"), std::string::npos);
-  EXPECT_NE(ptx.find(".version 6.2"), std::string::npos);
+  EXPECT_NE(ptx.find(".target " + target.mcpu), std::string::npos);
+  const auto version = fmt::format(".version {}.{}", resolved.ptx_version / 10,
+                                   resolved.ptx_version % 10);
+  EXPECT_NE(ptx.find(version), std::string::npos);
   EXPECT_NE(ptx.find("activemask.b32"), std::string::npos);
   EXPECT_NE(ptx.find("shfl.sync"), std::string::npos);
+}
+
+TEST(CUDAArtifactTarget, KeplerSm37CanEmitActiveMaskAndSynchronizedShuffle) {
+  check_warp_instructions(37);
+}
+
+TEST(CUDAArtifactTarget, PascalTargetCanEmitActiveMaskAndSynchronizedShuffle) {
+  check_warp_instructions(60);
 }
 
 TEST(CUDAArtifactTarget, RelocatableConstantSurvivesOptimizationAndBinds) {
@@ -175,6 +192,7 @@ TEST(CUDAArtifactTarget, RelocatableConstantSurvivesOptimizationAndBinds) {
   EXPECT_EQ(std::string(artifact.payload.data()).find("__ti_aot_tree_id_9"),
             std::string::npos);
   loaded->bind_aot_tree_ids({{7, 29}});
+  auto context_guard = CUDAContext::get_instance().get_guard();
   auto &driver = CUDADriver::get_instance();
   void *device_data = nullptr;
   driver.malloc(&device_data, sizeof(int32_t));
@@ -221,6 +239,7 @@ TEST(CUDAArtifactTarget, DriverLoaderHonorsRegisterLimit) {
   JITSessionCUDA session(nullptr, config, llvm::DataLayout(""));
   auto *module = session.add_artifact(artifact);
   auto *function = module->lookup_function("register_probe");
+  auto context_guard = CUDAContext::get_instance().get_guard();
   int registers = 0;
   auto &driver = CUDADriver::get_instance();
   driver.kernel_get_attribute(&registers, CU_FUNC_ATTRIBUTE_NUM_REGS, function);

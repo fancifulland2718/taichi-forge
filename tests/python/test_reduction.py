@@ -162,6 +162,57 @@ def test_mixed_scalar_tensor_reduction_tls_layout():
     assert tuple(result) == (64, 128)
 
 
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_local_fp32_reductions():
+    n = 4096
+    x = ti.field(ti.f32, shape=n)
+    x.from_numpy(np.arange(n, dtype=np.float32) - 2048)
+
+    @ti.kernel
+    def parallel_sum() -> ti.f32:
+        total = 0.0
+        for i in range(n):
+            total += x[i]
+        return total
+
+    @ti.kernel
+    def parallel_min() -> ti.f32:
+        low = 1e10
+        for i in range(n):
+            ti.atomic_min(low, x[i])
+        return low
+
+    @ti.kernel
+    def statistics() -> ti.types.vector(3, ti.f32):
+        total, high, low = 0.0, -1e10, 1e10
+        for i in range(n):
+            total += x[i]
+            ti.atomic_max(high, x[i])
+            ti.atomic_min(low, x[i])
+        return ti.Vector([total, high, low])
+
+    @ti.kernel
+    def wide_sum() -> ti.f64:
+        total = ti.f64(0.0)
+        for i in range(n):
+            total += ti.f64(x[i])
+        return total
+
+    @ti.kernel
+    def serial_sum() -> ti.f32:
+        total = 0.0
+        ti.loop_config(serialize=True)
+        for i in range(n):
+            total += x[i]
+        return total
+
+    assert wide_sum() == -2048
+    assert serial_sum() == -2048
+    assert parallel_sum() == -2048
+    assert parallel_min() == -2048
+    np.testing.assert_array_equal(statistics().to_numpy(), [-2048, 2047, -2048])
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], saturating_grid_dim=7)
 def test_dynamic_range_reduction_empty_blocks_and_partial_tail():
     bounds = ti.field(ti.i32, shape=2)
