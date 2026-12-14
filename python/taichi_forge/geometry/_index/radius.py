@@ -6,7 +6,7 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._queries.triangle import _double_rays, _integer_rays
+from .._core.capabilities import has_f64, has_i64
 
 
 @ti.data_oriented
@@ -26,7 +26,7 @@ class RadiusIndex:
             raise ValueError("invalid CSR capacity or worst-case i32 prefix overflow")
         if not 2.0**-30 <= radius <= 2.0**30:
             raise ValueError("radius outside supported range")
-        if not (_double_rays() and _integer_rays()):
+        if not (has_f64() and has_i64()):
             raise RuntimeError("radius comparison requires device f64 and i64 arithmetic")
         self.method = {ti.cpu: "cpu_native", ti.cuda: "cuda_device", ti.vulkan: "vulkan_native_radix_u32"}[ti.cfg.arch]
         self.n, self.dim, self.capacity = n, dim, capacity

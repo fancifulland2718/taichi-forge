@@ -6,11 +6,12 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._queries.features import triangle_sphere
-from .rows import gather, transpose_add
-from .._queries.triangle import _double_rays, _finish_ray, _project64, _ray_dispatch, _ray_hit
+from .._core.capabilities import has_f64
 from .._core.numbering import permutation
 from .._core.storage import _field, _vector_table
+from .._queries.features import triangle_sphere
+from .._queries.triangle import _finish_ray, _project64, _ray_dispatch, _ray_hit
+from .rows import gather, transpose_add
 
 # Only the data needed to reduce a set of triangles. Keep the source row
 # through both passes, including ties on a shared feature.
@@ -36,7 +37,7 @@ class WorldSurface:
     """
 
     def __init__(self, surface, worlds, positions, velocities, output, *, layout="flat", rows=None, precise=False, physical_to_row=None):
-        if precise and not _double_rays():
+        if precise and not has_f64():
             raise RuntimeError("precise scans require device f64")
         if surface._policy & 2:
             raise ValueError("expected the ordinary surface ray policy")

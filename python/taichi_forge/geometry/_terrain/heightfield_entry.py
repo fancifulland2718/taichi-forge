@@ -7,12 +7,12 @@ import numpy as np
 
 import taichi_forge as ti
 
+from .._collision.sweep import CLEAR, CONTACT, INITIAL, UNKNOWN
+from .._core.capabilities import has_f64
+from .._core.host import _budget, _freeze
 from .heightfield import Batch, _rows
 from .heightfield_screen import DECIDED, _corners, _eval, _range, _side, _tiny
 from .heightfield_sweep import Point, Sweep, _one
-from .._queries.triangle import _double_rays
-from .._core.host import _budget, _freeze
-from .._collision.sweep import CLEAR, CONTACT, INITIAL, UNKNOWN
 
 
 @ti.func
@@ -263,7 +263,7 @@ def entries(
 
     usable = (
         patch_budget
-        and _double_rays()
+        and has_f64()
         and not ti.cfg.fast_math
         and field.rows * field.cols < 2**31
         and not _unsupported(m)

@@ -7,12 +7,11 @@ import numpy as np
 import taichi_forge as ti
 
 from .._core.homogeneous import _clip, _cross, _dot, _ring, _Unresolved
+from .._core.host import _budget
+from .._core.integer import _ints, _sub, _units
+from .._core.storage import _bounded_f32, _buffer, _positions
 from .._index.box_index import _BoxIndex
 from .._index.bvh import _morton_order
-from .._collision.compound import _buffer, _stored
-from .._core.integer import _ints, _sub, _units
-from .._core.host import _budget
-from .._core.storage import _positions
 
 _VEC = ti.types.ndarray(ti.math.vec3, 1)
 _IDS = ti.types.ndarray(ti.math.ivec4, 1)
@@ -141,7 +140,7 @@ class Binding:
     def _validated_positions(self, mesh):
         if mesh._topology is not self._topology:
             raise ValueError("stale topology")
-        x = _stored(mesh.positions.to_numpy())
+        x = _bounded_f32(mesh.positions.to_numpy())
         points = _ints(x, _units(x))
         t = self._topology
         for ids, positive in zip(t.elements, self._sign):
@@ -214,7 +213,7 @@ class TetIndex:
     def refit(self, mesh):
         if mesh._topology is not self.topology:
             raise ValueError("stale topology")
-        x = _stored(mesh.positions.to_numpy())
+        x = _bounded_f32(mesh.positions.to_numpy())
         points = _ints(x, _units(x))
         sign = np.array([_tet([points[k] for k in row])[2] > 0 for row in self.physical])
         if self.tree is not None and np.any(sign != self.sign):
@@ -247,7 +246,7 @@ class TetIndex:
             yield _ints(queries[i], scale), candidates
 
     def locate(self, points, *, capacity=128):
-        x = _stored(points)
+        x = _bounded_f32(points)
         if x.ndim != 2 or x.shape[1] != 3 or not len(x):
             raise ValueError("expected nonempty XYZ points")
         records = []
@@ -270,7 +269,7 @@ class TetIndex:
         return Binding(self, records, visits, False)
 
     def split(self, triangles, *, capacity=128, max_pieces=65536):
-        x = _stored(triangles)
+        x = _bounded_f32(triangles)
         if x.ndim != 3 or x.shape[1:] != (3, 3) or not len(x):
             raise ValueError("expected nonempty triangle corners (n,3,3)")
         limit = _budget(max_pieces)

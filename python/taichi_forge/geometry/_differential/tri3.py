@@ -2,8 +2,8 @@
 
 import taichi_forge as ti
 
-from .._material.rows import transpose_add
 from .._core.storage import _vector_table
+from .._core.support import scatter_add
 
 _Metric = ti.types.struct(area=ti.f32, normal=ti.math.vec3, tangent=ti.math.vec3, g1=ti.math.vec3, g2=ti.math.vec3)
 
@@ -158,10 +158,6 @@ class Tri3:
             dst[ids.y] += b
             dst[ids.z] += c
 
-    @ti.func
-    def row(self, w, i):
-        return i
-
     @ti.kernel
     def _project(self, values: ti.template(), mask: ti.template(), mode: ti.i32):
         for i in range(self.n):
@@ -172,7 +168,7 @@ class Tri3:
                 ids = self.surface.indices(i)
                 c = self.current[i]
                 # Geometric normals are independent of result-field validity.
-                transpose_add(self, 0, ids, ti.math.vec3(c.area), c.normal)
+                scatter_add(ids, ti.math.vec3(c.area), c.normal, self.out)
                 if mask[i]:
                     weight = 1.0
                     if mode == 1:

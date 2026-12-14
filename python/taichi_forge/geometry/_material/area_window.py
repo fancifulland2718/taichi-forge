@@ -8,10 +8,10 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .rows import gather, transpose_add
-from .._queries.triangle import _double_rays
+from .._core.capabilities import has_f64
 from .._core.host import _freeze
 from .._core.storage import _field, _vector_table
+from .rows import gather, transpose_add
 
 
 def _vec(x):
@@ -163,7 +163,7 @@ class AreaWindow:
         stitch=None,
         budget=1000000,
     ):
-        if not _double_rays() or ti.cfg.fast_math:
+        if not has_f64() or ti.cfg.fast_math:
             raise RuntimeError("requires native f64 with fast_math=False")
         h, w = map(index, shape)
         budget = index(budget)

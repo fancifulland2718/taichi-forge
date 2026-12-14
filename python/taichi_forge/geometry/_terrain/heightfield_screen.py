@@ -7,9 +7,9 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._collision.compound import CLEAR, HIT, UNKNOWN
-from .heightfield import Batch
+from .._collision.common import CLEAR, HIT, UNKNOWN
 from .._core.host import _budget, _freeze
+from .heightfield import Batch
 
 DECIDED, OUTSIDE, BELOW, SIDE, DEPTH, WORK, INPUT, RANGE = range(8)
 SKIPPED, RESOLVED, STRADDLE, EXHAUSTED, INELIGIBLE = range(5)

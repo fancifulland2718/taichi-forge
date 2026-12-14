@@ -4,9 +4,14 @@ import numpy as np
 import pytest
 import taichi_forge as ti
 from taichi_forge.geometry._collision.compound import UNKNOWN
-from taichi_forge.geometry._queries.triangle import _double_rays
 from taichi_forge.geometry._collision.solid import Solid
-from taichi_forge.geometry._collision.solid_screen import CertifiedSections, Screen, _amplification, _screen
+from taichi_forge.geometry._collision.solid_screen import (
+    CertifiedSections,
+    Screen,
+    _amplification,
+    _screen,
+)
+from taichi_forge.geometry._core.capabilities import has_f64
 
 from benchmarks.geometry_acd_cross import shifted
 from benchmarks.geometry_acd_fit import choose, fit_case
@@ -28,7 +33,7 @@ def test_units_and_directions():
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_two_sided_and_stale():
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("solid certificates require native f64")
     x, t = shifted()
     b = CertifiedSections(ti.geometry.SurfaceTopology(len(x), t), x, max_error=35.0e-6)
@@ -79,7 +84,7 @@ def test_two_sided_and_stale():
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_original_center_or_proxy_point():
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("solid certificates require native f64")
     from taichi_forge.geometry._collision.compound import Compound
 

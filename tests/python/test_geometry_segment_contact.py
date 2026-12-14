@@ -3,11 +3,18 @@ from itertools import product
 
 import numpy as np
 import pytest
-
 import taichi_forge as ti
+from taichi_forge.examples.features.linear_contact import (
+    BAND,
+    CLEAR,
+    CONTACT,
+    INITIAL,
+    INVALID,
+    UNRESOLVED,
+)
 from taichi_forge.examples.features.segment_contact import closest, query
-from taichi_forge.examples.features.linear_contact import CLEAR, CONTACT, BAND, UNRESOLVED, INITIAL, INVALID
-from taichi_forge.geometry._queries.triangle import _double_rays
+from taichi_forge.geometry._core.capabilities import has_f64
+
 from tests import test_utils
 
 ARCHS = [ti.cpu, ti.cuda, ti.vulkan]
@@ -25,7 +32,7 @@ def static_batch(x: ti.types.ndarray(ti.f32, 3), y: ti.types.ndarray(ti.f64, 2))
 
 
 def static_results(x):
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("the segment example requires f64 arithmetic")
     x = np.array(x, "f")
     y = np.empty((len(x), 14), "d")
@@ -86,7 +93,7 @@ def trajectory(z):
 
 
 def results(rows, h):
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("the segment example requires f64 arithmetic")
     y = np.empty((len(rows), 14), "d")
     query(np.array(rows, "f"), np.broadcast_to(h, len(rows)).astype("f"), y)
@@ -148,7 +155,7 @@ def test_zero_thickness_and_non_success():
 
 @test_utils.test(arch=ARCHS, offline_cache=False)
 def test_sweep_graph_and_archive(tmp_path):
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("the sweep example requires device f64 arithmetic")
     a, b = [trajectory(z)[None] for z in (-0.75, 0.25)]
     x, y = [ti.ndarray(ti.f32, a.shape) for _ in range(2)]

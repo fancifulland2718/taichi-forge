@@ -6,9 +6,10 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .compound import _D3, _I3, _feasible, _stored
-from .._queries.triangle import _project64
 from .._core.host import _budget
+from .._core.storage import _bounded_f32
+from .._queries.triangle import _project64
+from .common import _D3, _I3, _feasible
 
 UNKNOWN, CLEAR, CONTACT, INITIAL = -1, 0, 1, 2
 
@@ -241,7 +242,7 @@ def sweep(instance, rows, *, steps=26, exact_budget=0, end_pose=None):
     """
     if end_pose is not None and not np.array_equal(end_pose, instance.pose):
         raise NotImplementedError("supply relative endpoints against one fixed placement")
-    q = _stored(rows)
+    q = _bounded_f32(rows)
     if q.ndim != 2 or q.shape[1] != 8 or not 0 < len(q) < 2**27 or np.any(q[:, 6:] < 0):
         raise ValueError("expected nonempty (n,8) and nonnegative radius and margin")
     steps, exact_budget = _budget(steps), _budget(exact_budget)

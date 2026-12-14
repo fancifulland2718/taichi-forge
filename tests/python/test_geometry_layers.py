@@ -1,10 +1,10 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._queries.layers import HIT, MISS, UNKNOWN, Rays
-from taichi_forge.geometry._queries.triangle import _double_rays
+from taichi_forge.geometry._collision.layers import HIT, MISS, UNKNOWN, Rays
 from taichi_forge.geometry._collision.scene import Assets, Instances
 from taichi_forge.geometry._collision.solid import Solid
+from taichi_forge.geometry._core.capabilities import has_f64
 
 from benchmarks.geometry_convex_partition import extrude
 from tests import test_utils
@@ -13,7 +13,7 @@ ARCHS = [ti.cpu, ti.cuda, ti.vulkan]
 
 
 def fixture():
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("finite pages require f64")
     x, t = extrude([(-1, -1), (1, -1), (1, 1), (-1, 1)], [(0, 1, 2, 3)], 1.0)
     x = x.astype("f")

@@ -5,10 +5,16 @@ from itertools import permutations
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._processing.acd import Piece
-from taichi_forge.geometry._collision.compound import CLEAR, HIT, UNKNOWN, Compound, _pack
+from taichi_forge.geometry._collision.compound import (
+    CLEAR,
+    HIT,
+    UNKNOWN,
+    Compound,
+    _pack,
+)
 from taichi_forge.geometry._collision.compound_exact import source_witness
-from taichi_forge.geometry._queries.triangle import _double_rays
+from taichi_forge.geometry._core.capabilities import has_f64
+from taichi_forge.geometry._processing.acd import Piece
 
 from benchmarks.geometry_acd_cross_projection import sample
 from benchmarks.geometry_convex_partition import extrude
@@ -35,7 +41,7 @@ def test_admission():
 
 
 def native():
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("compound certification requires native f64")
 
 

@@ -5,7 +5,10 @@ builder replays eligible planes and constructs closed cells independently.
 """
 
 import numpy as np
+
 import taichi_forge as ti
+
+from .._queries.triangle import closest_point_triangle
 
 
 @ti.func
@@ -208,6 +211,6 @@ def occupied_distances(
             for j in range(ends[part], ends[part + 1]):
                 a, b, c = tris[j, 0], tris[j, 1], tris[j, 2]
                 outside = outside or (b - a).cross(c - a).dot(q - a) > 0
-                d2 = ti.min(d2, ti.geometry.closest_point_triangle(q, a, b, c).distance_squared)
+                d2 = ti.min(d2, closest_point_triangle(q, a, b, c).distance_squared)
             best = ti.min(best, ti.select(outside, d2, 0.0))
         result[i] = ti.sqrt(best)

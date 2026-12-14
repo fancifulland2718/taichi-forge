@@ -1,11 +1,17 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._queries.triangle import _double_rays
 from taichi_forge.geometry._collision.scene import Assets, Instances
 from taichi_forge.geometry._collision.solid import Solid
-from taichi_forge.geometry._collision.sweep import CLEAR, CONTACT, INITIAL, UNKNOWN, sweep
+from taichi_forge.geometry._collision.sweep import (
+    CLEAR,
+    CONTACT,
+    INITIAL,
+    UNKNOWN,
+    sweep,
+)
 from taichi_forge.geometry._collision.sweep_exact import resolve
+from taichi_forge.geometry._core.capabilities import has_f64
 
 from benchmarks.geometry_acd_cross import shifted
 from benchmarks.geometry_convex_partition import extrude
@@ -16,7 +22,7 @@ ARCHS = [ti.cpu, ti.cuda, ti.vulkan]
 
 
 def box(scale=(1, 1, 1)):
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("requires native f64")
     x, t = extrude([(-1, -1), (1, -1), (1, 1), (-1, 1)], [(0, 1, 2, 3)], 1.0)
     return Solid(

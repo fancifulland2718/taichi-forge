@@ -42,3 +42,21 @@ def _positions(values, count=None):
     result = _ti.Vector.field(3, _ti.f32, shape=len(array))
     result.from_numpy(_np.ascontiguousarray(array))
     return result
+
+
+def _bounded_f32(x):
+    """Validate stored coordinates for algorithms restricted to zero or 2^-80 through 2^40."""
+    a = _np.asarray(x)
+    if a.dtype != _np.float32:
+        raise TypeError("store the inputs explicitly as float32")
+    # Bit tests remain valid on hosts that flush denormals to zero.
+    b = a.view(_np.uint32) & 0x7FFFFFFF
+    if not _np.all((b == 0) | ((b >= ((127 - 80) << 23)) & (b <= ((127 + 40) << 23)))):
+        raise ValueError("outside supported coordinate range")
+    return a
+
+
+def _buffer(dtype, a):
+    b = _ti.ndarray(dtype, shape=len(a))
+    b.from_numpy(_np.ascontiguousarray(a))
+    return b

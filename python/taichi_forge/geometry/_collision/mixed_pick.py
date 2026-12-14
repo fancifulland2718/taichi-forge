@@ -7,11 +7,20 @@ from itertools import product
 
 import numpy as np
 
-from .._core.polynomial import _partition, _restrict, _roots, _side, _sign, _value
-
-from .grid_rays import ENDPOINT, ENTER, EXHAUSTED, EXIT, INVALID, LEVEL, MISS, TOUCH, UNCERTAIN
-from .layers import HIT, Rays, _exact
 from .._core.host import _budget
+from .._core.polynomial import _partition, _restrict, _roots, _side, _sign, _value
+from .._queries.grid_rays import (
+    ENDPOINT,
+    ENTER,
+    EXHAUSTED,
+    EXIT,
+    INVALID,
+    LEVEL,
+    MISS,
+    TOUCH,
+    UNCERTAIN,
+)
+from .layers import HIT, Rays, _exact
 
 TRIANGLE = 6
 _CORNERS = tuple(product(range(2), repeat=3))

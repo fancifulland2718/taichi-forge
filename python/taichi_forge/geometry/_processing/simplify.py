@@ -6,10 +6,10 @@ from operator import index
 
 import numpy as np
 
+from .._core.closed_surface import _checked_shell
 from .._core.homogeneous import _cross, _dot, _plane, _primitive
-from .acd_sections import _section_source
-from .._core.integer import _ints, _triangle, _units
 from .._core.host import _budget, _freeze
+from .._core.integer import _ints, _triangle, _units
 from .._core.topology import SurfaceTopology
 
 
@@ -25,7 +25,7 @@ def _labels(values, n):
 class _Shell:
     def __init__(self, x, t, materials):
         self.top = SurfaceTopology(len(x), t)
-        _, _, self.points, self.planes, self.volume = _section_source(self.top, x, 0.0)
+        _, _, self.points, self.planes, self.volume = _checked_shell(self.top, x, 0.0)
         self.x = _freeze(np.asarray(x))
         self.t = self.top.triangles
         self.materials = _labels(materials, len(t))

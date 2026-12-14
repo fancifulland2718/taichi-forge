@@ -6,12 +6,12 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._collision.compound import CLEAR, HIT, UNKNOWN
+from .._collision.common import CLEAR, HIT, UNKNOWN
+from .._core.host import _budget, _freeze
 from .heightfield import Batch, _rows
 from .heightfield_screen import _PAD, DECIDED, _corners, _eval, _range, _side, _tiny
 from .heightfield_segment import segments
 from .heightfield_witness import _clamp, _project
-from .._core.host import _budget, _freeze
 
 
 @dataclass(frozen=True)

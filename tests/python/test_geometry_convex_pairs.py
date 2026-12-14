@@ -1,10 +1,10 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._processing.acd import Piece
 from taichi_forge.geometry._collision.compound import CLEAR, HIT, UNKNOWN, Compound
 from taichi_forge.geometry._collision.convex_pairs import clearance
-from taichi_forge.geometry._queries.triangle import _double_rays
+from taichi_forge.geometry._core.capabilities import has_f64
+from taichi_forge.geometry._processing.acd import Piece
 
 from benchmarks.geometry_convex_partition import build, extrude
 from tests import test_utils
@@ -13,7 +13,7 @@ ARCHS = [ti.cpu, ti.cuda, ti.vulkan]
 
 
 def box(sides=(1, 1, 1), center=(0, 0, 0)):
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("requires native f64")
     x, t = extrude([(-1, -1), (1, -1), (1, 1), (-1, 1)], [(0, 1, 2, 3)], 1.0)
     return Piece((x * sides + center).astype("f"), t, (), ())

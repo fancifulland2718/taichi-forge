@@ -9,11 +9,11 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._collision.compound import HIT
+from .._collision.common import HIT
+from .._core.host import _budget, _freeze
 from .._core.integer import _triangle
 from .heightfield import Batch, _sphere, _weights
 from .heightfield_screen import _PAD, _corners, _eval, _range
-from .._core.host import _budget, _freeze
 
 UNTRIED, WORK, COMPETING, PRECISION, REPRESENTATIVE, MULTIPLE, ZERO, CLUSTER, UNIQUE = (
     range(9)

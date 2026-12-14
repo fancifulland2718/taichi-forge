@@ -11,10 +11,11 @@ import numpy as np
 
 import taichi_forge as ti
 
+from .._core.capabilities import has_f64
+from .._core.host import _freeze
 from .._core.integer import _ints, _triangle, _units
 from .._core.polynomial import _partition, _roots
-from .._queries.triangle import _double_rays, _empty_hit, _ray_hit
-from .._core.host import _freeze
+from .._queries.triangle import _empty_hit, _ray_hit
 
 
 def _rows(q, n):
@@ -361,7 +362,7 @@ class Heightfield:
     """Rows increase with y. Mesh and patches share the stored f32 knots."""
 
     def __init__(self, heights, x_range, y_range, *, base=0.0):
-        if not _double_rays() or ti.cfg.fast_math:
+        if not has_f64() or ti.cfg.fast_math:
             raise RuntimeError("requires native f64 with fast_math=False")
         h = np.asarray(heights)
         if h.ndim != 2 or min(h.shape) < 2 or h.dtype != np.float32 or h.size >= 2**29:

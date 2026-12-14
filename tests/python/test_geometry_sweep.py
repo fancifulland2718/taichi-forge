@@ -1,10 +1,16 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._queries.triangle import _double_rays
 from taichi_forge.geometry._collision.solid import Solid
-from taichi_forge.geometry._collision.sweep import CLEAR, CONTACT, INITIAL, UNKNOWN, sweep
+from taichi_forge.geometry._collision.sweep import (
+    CLEAR,
+    CONTACT,
+    INITIAL,
+    UNKNOWN,
+    sweep,
+)
 from taichi_forge.geometry._collision.sweep_exact import _enter
+from taichi_forge.geometry._core.capabilities import has_f64
 
 from benchmarks.geometry_acd_cross import shifted
 from benchmarks.geometry_convex_partition import extrude
@@ -14,7 +20,7 @@ ARCHS = [ti.cpu, ti.cuda, ti.vulkan]
 
 
 def body(slot=False, thickness=1.0):
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("sweep verification needs f64")
     if slot:
         v = [(-3, -3), (3, -3), (3, 3), (2, 3), (2, -2), (-2, -2), (-2, 3), (-3, 3)]
@@ -115,7 +121,7 @@ def test_thin_wall_and_placement():
 
 @test_utils.test(arch=ARCHS, offline_cache=False, fast_math=False)
 def test_two_bore_paths():
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("requires native f64")
     x, t = shifted()
     u = Solid(x, t).place()

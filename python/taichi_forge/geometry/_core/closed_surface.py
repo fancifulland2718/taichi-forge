@@ -107,3 +107,17 @@ def _admit(topology, x, t):
     if volume <= 0:
         raise ValueError("nonpositive oriented volume")
     return points, polys, planes, volume
+
+
+def _checked_shell(topology, positions, max_error):
+    x = np.asarray(positions)
+    if x.dtype != np.float32 or x.shape != (topology.vertex_count, 3) or not np.isfinite(x).all():
+        raise ValueError("expected finite float32 triples")
+    if not np.isfinite(max_error) or max_error < 0:
+        raise ValueError("invalid error budget")
+    x = x.astype(float)
+    t = topology.triangles.copy()
+    points, polys, planes, volume = _admit(topology, x, t)
+    _embedded(x, t, polys, planes)
+    x.flags.writeable = t.flags.writeable = False
+    return x, t, points, planes, volume

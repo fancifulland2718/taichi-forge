@@ -12,12 +12,23 @@ from math import sqrt
 
 import numpy as np
 
-from .._core.homogeneous import _clip, _cross, _delta, _dot, _key, _neg, _plane, _primitive, _ring, _xyz
-from .compound import _stored
+from .._core.homogeneous import (
+    _clip,
+    _cross,
+    _delta,
+    _dot,
+    _key,
+    _neg,
+    _plane,
+    _primitive,
+    _ring,
+    _xyz,
+)
+from .._core.host import _budget
 from .._core.integer import _units
+from .._core.storage import _bounded_f32
 from .convex_pairs import clearance
 from .convex_pairs_exact import _bounds, _cloud
-from .._core.host import _budget
 
 
 @dataclass(frozen=True)
@@ -219,7 +230,7 @@ def contact_regions(a, b, instances, *, patch_budget, distance_budget=0, max_poi
         raise ValueError("expected (n,2) instance pairs")
     q = np.zeros((len(pairs), 4), "f")
     if margins is not None:
-        margins = _stored(margins)
+        margins = _bounded_f32(margins)
         if margins.shape != (len(q),):
             raise ValueError("one margin per pair")
         q[:, 3] = margins

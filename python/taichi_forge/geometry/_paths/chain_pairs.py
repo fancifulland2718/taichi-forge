@@ -6,11 +6,12 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._queries.features import closest_point_segment, closest_segments
-from .._material.rows import gather, transpose_add
-from .._index.overlap_pairs import BoxRows, OverlapPairs
-from .._queries.triangle import _double_rays, _segment
+from .._core.capabilities import has_f64
 from .._core.storage import _vector_table
+from .._index.overlap_pairs import BoxRows, OverlapPairs
+from .._material.rows import gather, transpose_add
+from .._queries.features import closest_point_segment, closest_segments
+from .._queries.triangle import _segment
 
 KEEP, SHARED, ONE_RING, TOO_FAR, UNRESOLVED = 0, 1, 2, 3, 4
 
@@ -72,7 +73,7 @@ class ChainPairs:
         self.shared = bool(reject_shared)
         self.ring = bool(reject_ring)
         self.ball = balls is not None
-        self.wide = _double_rays()
+        self.wide = has_f64()
         labels = np.column_stack((np.repeat(np.arange(path.count), np.diff(path.offsets)), np.arange(self.n)))
         self.segments = BoxRows(ti.Vector.field(3, ti.f32, shape=2 * path.worlds * self.n), labels, path.version)
         left, right = self.segments, None

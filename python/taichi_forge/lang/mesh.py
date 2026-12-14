@@ -1,6 +1,8 @@
 import json
 
 import numpy as np
+
+from taichi_forge import lang
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl
 from taichi_forge.lang.enums import Layout
@@ -11,8 +13,6 @@ from taichi_forge.lang.struct import StructField
 from taichi_forge.lang.util import python_scope
 from taichi_forge.types import u16, u32
 from taichi_forge.types.compound_types import CompoundType
-
-from taichi_forge import lang
 
 MeshTopology = _ti_core.MeshTopology
 MeshElementType = _ti_core.MeshElementType
@@ -526,8 +526,7 @@ class Mesh:
         if vertices is None and elements is None and vertex_map is None:
             return  # Legacy namespace construction, e.g. Mesh().load_meta(...).
         from taichi_forge.geometry._core.storage import _positions
-
-        from taichi_forge.geometry._core.mesh import _Topology
+        from taichi_forge.geometry._mesh import _Topology
 
         self._positions = _positions(vertices)
         self._topology = _Topology(self._positions.shape[0], elements, vertex_map)
@@ -599,7 +598,7 @@ class Mesh:
             raise ValueError("MeshInstance requires a cell or face to vertex relation")
         count = len(instance.cells if order == 3 else instance.faces)
         indices = np.empty((count, order + 1), dtype=np.int32)
-        from taichi_forge.geometry._core.mesh import _copy_connectivity
+        from taichi_forge.geometry._mesh import _copy_connectivity
 
         _copy_connectivity(instance, order, indices)
         if positions is None:

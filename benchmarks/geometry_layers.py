@@ -6,7 +6,7 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._queries.layers import UNKNOWN, Rays
+from taichi_forge.geometry._collision.layers import UNKNOWN, Rays
 from taichi_forge.geometry._collision.scene import Assets, Instances
 from taichi_forge.geometry._collision.solid import Solid
 

@@ -11,23 +11,16 @@ import numpy as np
 
 import taichi_forge as ti
 
+from .._core.capabilities import has_f64
 from .._core.closed_surface import _admit, _embedded
 from .._core.homogeneous import _cross, _dot, _lift
-from .._queries.triangle import _double_rays, _project64
+from .._core.storage import _bounded_f32, _buffer
 from .._core.topology import SurfaceTopology
-
-UNKNOWN, CLEAR, HIT = -1, 0, 1
-_D3 = ti.types.vector(3, ti.f64)
-_I3 = ti.types.vector(3, ti.i32)
-
-
-@ti.func
-def _feasible(w):
-    # All three components and their sum are exactly representable.
-    scale = ti.cast(2.0**44, ti.f64)
-    i = ti.floor(ti.max(0.0, ti.min(1.0, w[1])) * scale)
-    j = ti.min(scale - i, ti.floor(ti.max(0.0, ti.min(1.0, w[2])) * scale))
-    return ti.Vector([scale - i - j, i, j]) / scale
+from .._queries.triangle import _project64
+from .common import _D3, _I3, _feasible
+from .common import CLEAR as CLEAR
+from .common import HIT as HIT
+from .common import UNKNOWN as UNKNOWN
 
 
 @ti.func
@@ -212,22 +205,11 @@ class Nearest(Decisions):
         return np.where(self.upper2 == 0, HIT, np.where(self.lower2 > 0, CLEAR, UNKNOWN))
 
 
-def _stored(x):
-    a = np.asarray(x)
-    if a.dtype != np.float32:
-        raise TypeError("store the inputs explicitly as float32")
-    # Bit tests remain valid on hosts that flush denormals to zero.
-    b = a.view(np.uint32) & 0x7FFFFFFF
-    if not np.all((b == 0) | ((b >= ((127 - 80) << 23)) & (b <= ((127 + 40) << 23)))):
-        raise ValueError("outside supported coordinate range")
-    return a
-
-
 def _pack(parts):
     vx, tri, bounds = [], [], []
     nv = nt = 0
     for part in parts:
-        x, t = _stored(part.vertices), np.asarray(part.triangles)
+        x, t = _bounded_f32(part.vertices), np.asarray(part.triangles)
         if x.ndim != 2 or x.shape[1] != 3:
             raise ValueError("expected XYZ vertices")
         topology = SurfaceTopology(len(x), t)
@@ -245,12 +227,6 @@ def _pack(parts):
     return np.vstack(vx), np.vstack(tri), np.array(bounds, np.int32)
 
 
-def _buffer(dtype, a):
-    b = ti.ndarray(dtype, shape=len(a))
-    b.from_numpy(np.ascontiguousarray(a))
-    return b
-
-
 class Compound:
     """One fixed asset, a fixed number of forward instances and reusable scratch.
 
@@ -260,7 +236,7 @@ class Compound:
     """
 
     def __init__(self, parts, capacity, poses=None, *, workers=1):
-        if ti.cfg.fast_math or not _double_rays():
+        if ti.cfg.fast_math or not has_f64():
             raise RuntimeError("requires native f64 and fast_math=False")
         self.capacity = index(capacity)
         if self.capacity <= 0:
@@ -309,7 +285,7 @@ class Compound:
         )
 
     def update(self, poses):
-        p = _stored(poses)
+        p = _bounded_f32(poses)
         if p.shape != (self._count, 3, 4) or np.max(np.abs(p[:, :, :3])) > 2:
             raise ValueError("expected the same number of 3x4 maps with bounded linear part")
         for rows in p[:, :, :3]:
@@ -327,7 +303,7 @@ class Compound:
         self._boxes.from_numpy(boxes.reshape(-1, 2, 3))
 
     def _run(self, queries, scan, any_hit, exact_budget):
-        q = _stored(queries)
+        q = _bounded_f32(queries)
         if q.ndim != 2 or q.shape[1] != 5 or not 0 < len(q) <= self.capacity or np.any(q[:, 3:] < 0):
             raise ValueError("expected 1..capacity rows of (x,y,z,radius,margin)")
         budget = index(exact_budget)

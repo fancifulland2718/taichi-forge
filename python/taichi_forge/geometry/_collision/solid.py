@@ -4,15 +4,17 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .._core.host import _budget, _freeze
-
 import taichi_forge as ti
 
+from .._core.capabilities import has_f64
+from .._core.closed_surface import _checked_shell
 from .._core.homogeneous import _cross, _dot, _lift
-from .._processing.acd_sections import _section_source
-from .compound import _D3, _I3, CLEAR, HIT, UNKNOWN, _buffer, _feasible, _stored
-from .._queries.triangle import _double_rays, _project64
+from .._core.host import _budget, _freeze
+from .._core.parametric import SurfaceData
+from .._core.storage import _bounded_f32, _buffer
 from .._core.topology import SurfaceTopology
+from .._queries.triangle import _project64
+from .common import _D3, _I3, CLEAR, HIT, UNKNOWN, _feasible
 
 
 @ti.func
@@ -177,7 +179,7 @@ class Boundary(Decision):
 
 
 def _validate(rows):
-    q = _stored(rows)
+    q = _bounded_f32(rows)
     if q.ndim != 2 or q.shape[1] != 5 or not 0 < len(q) < 2**27 or (q[:, 3:] < 0).any():
         raise ValueError("expected (x,y,z,radius,margin) with nonnegative lengths")
     return np.ascontiguousarray(q)
@@ -187,14 +189,14 @@ class Solid:
     """Immutable source snapshot. Share its mesh BVH order across placements."""
 
     def __init__(self, x, t, *, face_order=None, vertex_map=None):
-        if ti.cfg.fast_math or not _double_rays():
+        if ti.cfg.fast_math or not has_f64():
             raise RuntimeError("requires native f64 and fast_math=False")
-        x = _stored(x)
+        x = _bounded_f32(x)
         top = SurfaceTopology(len(x), t)
-        _section_source(top, x, 0.0)
+        _checked_shell(top, x, 0.0)
         self._x, self._t = _freeze(x), _freeze(top.triangles)
         slots = np.arange(self.t.size, dtype=np.int32).reshape(-1, 3)
-        data = ti.geometry.SurfaceData(self.x, self.t, np.zeros((slots.size, 2)), slots, slots)
+        data = SurfaceData(self.x, self.t, np.zeros((slots.size, 2)), slots, slots)
         mesh = data.mesh(face_order=face_order, vertex_map=vertex_map)
         tree = mesh.faces.build_bvh(mesh.positions)
         # Snapshot original source IDs, never the remeshed patch numbers.
@@ -223,7 +225,7 @@ class Placement:
     """Forward map on stored bits. Translation is kept outside the BVH."""
 
     def __init__(self, asset, pose):
-        p = _stored(pose)
+        p = _bounded_f32(pose)
         if p.shape != (3, 4) or np.max(np.abs(p[:, :3])) > 2:
             raise ValueError("expected a bounded forward 3x4 map")
         a, b, c = [v[:3] for v in map(_lift, p[:, :3])]

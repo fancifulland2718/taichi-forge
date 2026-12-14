@@ -1,10 +1,10 @@
 import numpy as np
-
 import taichi_forge as ti
-from taichi_forge.geometry._queries.triangle import _double_rays as _geo_double_rays
+from taichi_forge.geometry._core.capabilities import has_f64 as _geo_has_f64
+
+from benchmarks.geometry_ray_boundary import adjacent, endpoint_families, exact
 from benchmarks.geometry_ray_filter import compare
 from tests import test_utils
-from benchmarks.geometry_ray_boundary import adjacent, endpoint_families, exact
 
 
 def test_stored_endpoints():
@@ -36,9 +36,9 @@ def test_mixed_paths():
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_precision_boundaries():
+    from benchmarks.geometry_consumers import check, evaluate
     from benchmarks.geometry_contact_precision import compare as contact
     from benchmarks.geometry_mixed_replay import example
-    from benchmarks.geometry_consumers import check, evaluate
 
     rows = contact(16)
     assert rows["world_wide"]["first_distance"] == 0.0
@@ -55,7 +55,7 @@ def test_precision_boundaries():
 def test_closed_payload():
     from benchmarks.geometry_ray_payload import compare as check_depth
 
-    if not _geo_double_rays():
+    if not _geo_has_f64():
         return
     rows = check_depth()
     for name, row in rows.items():
@@ -73,7 +73,7 @@ def test_contact_selection():
     surface = ti.Mesh(x, [[0, 1, 2]]).faces
     assert not surface._with_contact_precision(f64=False)._contact64
     assert not surface._contact64
-    if not _geo_double_rays():
+    if not _geo_has_f64():
         return
     for name, row in project(32).items():
         assert row["winner"] == row["region"] == 0, (name, row)

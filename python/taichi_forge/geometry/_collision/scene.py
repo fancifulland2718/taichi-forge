@@ -12,10 +12,11 @@ import numpy as np
 import taichi_forge as ti
 
 from .._core.homogeneous import _cross, _dot, _lift
-from .._index.box_index import _BoxIndex
-from .compound import _I3, _buffer, _stored
-from .solid import Solid, _crossing, _distance
 from .._core.host import _budget, _freeze
+from .._core.storage import _bounded_f32, _buffer
+from .._index.box_index import _BoxIndex
+from .common import _I3
+from .solid import Solid, _crossing, _distance
 from .sweep import CLEAR, UNKNOWN, _clip, _leaf
 
 _V = ti.math.vec3
@@ -376,7 +377,7 @@ class Instances:
 
     def _prepare(self, n, slots, poses):
         slots = _indices(slots, len(self.assets.solids))
-        p = _stored(poses)
+        p = _bounded_f32(poses)
         if len(slots) != n or p.shape != (n, 3, 4) or np.max(abs(p[:, :, :3])) > 2:
             raise ValueError("expected one bounded forward map per placement")
         for r in p[:, :, :3]:
@@ -438,7 +439,7 @@ class Instances:
     def _run(self, rows, ray, steps, capacity, budget):
         if self._generation is None:
             raise RuntimeError("incomplete update, reconstruct the binding")
-        q = np.ascontiguousarray(_stored(rows))
+        q = np.ascontiguousarray(_bounded_f32(rows))
         steps, budget = _budget(steps), _budget(budget)
         limit = len(self.ids) if capacity is None else min(len(self.ids), _budget(capacity))
         if steps > 64 or q.ndim != 2 or q.shape[1] != 8 or not 0 < len(q) < 2**24:

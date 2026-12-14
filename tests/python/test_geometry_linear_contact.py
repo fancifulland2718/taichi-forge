@@ -3,10 +3,18 @@ from itertools import permutations
 
 import numpy as np
 import pytest
-
 import taichi_forge as ti
-from taichi_forge.examples.features.linear_contact import BAND, CLEAR, CONTACT, INITIAL, INVALID, UNRESOLVED, query
-from taichi_forge.geometry._queries.triangle import _double_rays
+from taichi_forge.examples.features.linear_contact import (
+    BAND,
+    CLEAR,
+    CONTACT,
+    INITIAL,
+    INVALID,
+    UNRESOLVED,
+    query,
+)
+from taichi_forge.geometry._core.capabilities import has_f64
+
 from tests import test_utils
 
 ARCHS = [ti.cpu, ti.cuda, ti.vulkan]
@@ -18,7 +26,7 @@ def inputs(start, end, face=PLATE, shift=(0.0, 0.0, 0.0)):
 
 
 def run(rows, h):
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("the sweep example requires device f64 arithmetic")
     out = np.empty((len(rows), 8), "d")
     query(np.array(rows, "f"), np.broadcast_to(h, len(rows)).astype("f"), out)
@@ -87,7 +95,7 @@ def test_separation_witness_and_ambiguity():
 
 @test_utils.test(arch=ARCHS, offline_cache=False)
 def test_sweep_graph_and_archive(tmp_path):
-    if not _double_rays():
+    if not has_f64():
         pytest.skip("the sweep example requires device f64 arithmetic")
     a, b = [inputs([0, 0, 0.5], [0, 0, z])[None] for z in (-0.375, 0.125)]
     x, y = [ti.ndarray(ti.f32, a.shape) for _ in range(2)]

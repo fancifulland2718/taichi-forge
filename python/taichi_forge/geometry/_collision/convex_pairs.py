@@ -10,9 +10,10 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .compound import _D3, UNKNOWN, _feasible, _stored
-from .._queries.triangle import _project64
 from .._core.host import _budget
+from .._core.storage import _bounded_f32
+from .._queries.triangle import _project64
+from .common import _D3, UNKNOWN, _feasible
 
 _I4 = ti.types.vector(4, ti.i32)
 
@@ -285,7 +286,7 @@ def clearance(a, b, instances, motions, *, decision=False, scan=False, steps=32,
     and rejection. A row budget enables integer support-plane rechecks on CPU.
     """
     pairs = np.asarray(instances)
-    q = np.ascontiguousarray(_stored(motions))
+    q = np.ascontiguousarray(_bounded_f32(motions))
     n = len(q) if q.ndim else 0
     if (
         not 0 < n < 2**25

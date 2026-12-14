@@ -3,11 +3,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 import taichi_forge as ti
-from taichi_forge.geometry._core.mesh import _Surface as _geo_Surface
-from tests import test_utils
+from taichi_forge.geometry._mesh import _Surface as _geo_Surface
 
+from tests import test_utils
 
 ELL = Path(__file__).with_name("ell.json")
 ARCHS = [ti.cpu, ti.cuda, ti.vulkan]

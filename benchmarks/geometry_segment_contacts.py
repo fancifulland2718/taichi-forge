@@ -2,20 +2,21 @@
 
 import argparse
 from math import prod
+
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._index.box_index import _BoxIndex
-from taichi_forge.geometry._queries.triangle import _integer_rays
+from taichi_forge.examples.features.reference_visibility import visibility
 from taichi_forge.examples.features.segment_contacts import (
+    BLOCKED,
+    CLEAR,
+    RECHECK,
+    TOUCH,
     _prepare,
     _resolve,
     segment_contacts,
-    CLEAR,
-    TOUCH,
-    BLOCKED,
-    RECHECK,
 )
-from taichi_forge.examples.features.reference_visibility import visibility
+from taichi_forge.geometry._core.capabilities import has_i64
+from taichi_forge.geometry._index.box_index import _BoxIndex
 
 
 def _shifts(x):
@@ -118,7 +119,7 @@ def _upload(a):
 def _build(v, t, s, q):
     v, t, s, q, lo, hi = _prepare(v, t, s, q)
     grid = _lattice(v, q)
-    if grid is None or not _integer_rays():
+    if grid is None or not has_i64():
         return None
     if max(len(v), len(t), len(s)) > np.iinfo(np.int32).max:
         raise ValueError("device indices require i32")

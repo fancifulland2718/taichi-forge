@@ -8,9 +8,11 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._processing.acd_cross import CrossSections
-from .compound import _D3, _I3, CLEAR, HIT, UNKNOWN, Compound, _buffer
 from .._core.host import _budget, _freeze
+from .._core.storage import _buffer
+from .._processing.acd_cross import CrossSections
+from .common import _D3, _I3, CLEAR, HIT, UNKNOWN
+from .compound import Compound
 from .solid import _distance, _validate
 
 

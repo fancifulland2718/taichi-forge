@@ -1,5 +1,7 @@
 import taichi_forge as _ti
 
+from .._core.capabilities import has_f64, has_i64
+
 
 @_ti.func
 def _segment(p, a, b, dtype: _ti.template()):
@@ -304,25 +306,13 @@ def _lattice_ray(o, d, a, b, c, lo, hi):
     return fits, ok, t, weights, front
 
 
-def _integer_rays():
-    if _ti.cfg.arch == _ti.vulkan:
-        return bool(_ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_int64"))
-    return _ti.lang.misc.is_extension_supported(_ti.cfg.arch, _ti.extension.data64)
-
-
-def _double_rays():
-    if _ti.cfg.arch == _ti.vulkan:
-        return bool(_ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"))
-    return _ti.lang.misc.is_extension_supported(_ti.cfg.arch, _ti.extension.data64)
-
-
 def _ray_policy(mode="r4", *, i64=True, f64=True):
     """Resolve once at specialization. Masks can only disable native arithmetic."""
     if mode not in ("r4", "mixed", "full"):
         raise ValueError("unknown ray precision")
-    fp = mode != "r4" and f64 and _double_rays()
+    fp = mode != "r4" and f64 and has_f64()
     force = fp and mode == "full"
-    return int(i64 and not force and _integer_rays()) | (2 if fp else 0) | (4 if force else 0)
+    return int(i64 and not force and has_i64()) | (2 if fp else 0) | (4 if force else 0)
 
 
 @_ti.func

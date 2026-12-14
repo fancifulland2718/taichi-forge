@@ -1,23 +1,29 @@
+"""Assemble device topology, query kernels and optional indexes for lang.Mesh."""
+
 from copy import copy as _copy
 from functools import cached_property as _cached_property
 
 import numpy as _np
+
 import taichi_forge as _ti
 
-from .support import interpolate as _interpolate, scatter_add as _scatter_add
-from .._queries.triangle import _double_rays
-from .._queries.triangle import _empty_hit
-from .._queries.triangle import _finish_hit
-from .._queries.triangle import _finish_ray
-from .._queries.triangle import _project64
-from .._queries.triangle import _project_triangle
-from .._queries.triangle import _ray_dispatch
-from .._queries.triangle import _ray_hit
-from .._queries.triangle import _ray_policy
-from .._queries.triangle import closest_point_triangle
-from .storage import _field
-from .numbering import permutation as _permutation
-from .._index.bvh import _BVH
+from ._core.capabilities import has_f64
+from ._core.numbering import permutation as _permutation
+from ._core.storage import _field
+from ._core.support import interpolate as _interpolate
+from ._core.support import scatter_add as _scatter_add
+from ._index.bvh import _BVH
+from ._queries.triangle import (
+    _empty_hit,
+    _finish_hit,
+    _finish_ray,
+    _project64,
+    _project_triangle,
+    _ray_dispatch,
+    _ray_hit,
+    _ray_policy,
+    closest_point_triangle,
+)
 
 
 @_ti.data_oriented
@@ -133,7 +139,7 @@ class _Surface:
     def _with_contact_precision(self, *, f64=True):
         """Opt in to filtered closest-point decisions without changing the result type."""
         view = _copy(self)
-        view._contact64 = bool(f64 and _double_rays())
+        view._contact64 = bool(f64 and has_f64())
         return view
 
     def build_bvh(self, positions):

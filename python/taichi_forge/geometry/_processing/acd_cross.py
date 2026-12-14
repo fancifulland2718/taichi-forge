@@ -6,9 +6,10 @@ from math import gcd
 
 import numpy as np
 
+from .._core.closed_surface import _checked_shell
 from .._core.homogeneous import _clip, _cross, _dot, _plane, _primitive, _Unresolved
 from .acd_extrusion import _boundary
-from .acd_sections import SectionBuilder, SectionPiece, _edges, _section_source
+from .acd_sections import SectionBuilder, SectionPiece, _edges
 
 
 @dataclass(frozen=True)
@@ -258,7 +259,7 @@ class CrossSections(SectionBuilder):
     """Opt-in virtual edges on exactly coplanar regions of one admitted shell."""
 
     def __init__(self, topology, positions, *, max_error, limits=Limits()):
-        x, source, points, planes, volume = _section_source(topology, positions, max_error)
+        x, source, points, planes, volume = _checked_shell(topology, positions, max_error)
         target, fragments, pairs, domains = _remesh(x, source, points, planes, limits)
         t = np.asarray(target, np.int32)
         t.flags.writeable = False

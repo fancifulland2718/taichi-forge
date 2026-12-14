@@ -8,14 +8,14 @@ import numpy as np
 
 import taichi_forge as ti
 
+from .._collision.common import CLEAR, HIT, UNKNOWN
 from .._core.homogeneous import _dot
-from .._collision.compound import CLEAR, HIT, UNKNOWN
+from .._core.host import _budget, _freeze
 from .._core.integer import _ints, _units
 from .heightfield import Batch, _split, _weights
 from .heightfield_screen import _PAD, _corners, _eval, _range
 from .heightfield_segment import _nearest, _projection, _scale, _side
 from .heightfield_segment_screen import screen
-from .._core.host import _budget, _freeze
 
 DECIDED, INELIGIBLE, LIMIT, UNCERTAIN, DEFERRED = range(5)
 

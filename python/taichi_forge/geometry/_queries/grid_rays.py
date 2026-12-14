@@ -4,8 +4,8 @@ import numpy as np
 
 import taichi_forge as ti
 
+from .._core.capabilities import has_f64
 from .grid import _finite, grid_stencil
-from .triangle import _double_rays
 
 MISS, ENTER, EXIT, TOUCH, LEVEL, ENDPOINT = range(6)
 UNCERTAIN, INVALID, EXHAUSTED = -1, -2, -3
@@ -90,7 +90,7 @@ class GridRays:
         self.real = ti.f32 if precision == "f32" else ti.f64
         self.band = 2.0**-17 if precision == "f32" else 2.0**-40
         self.steps = 24 if precision == "f32" else 42
-        if precision == "f64" and not _double_rays():
+        if precision == "f64" and not has_f64():
             raise RuntimeError("grid ray isolation requires native f64")
         shape = values.shape
         if (

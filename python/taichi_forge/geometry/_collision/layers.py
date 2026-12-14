@@ -8,12 +8,13 @@ import numpy as np
 
 import taichi_forge as ti
 
-from .._collision.compound import _I3, _stored
-from .._core.integer import _blocks, _ints, _units
-from .._collision.scene import _MAP, _PAIR, _V, _outward, _pick
-from .._collision.scene_exact import _rays
 from .._core.host import _budget, _freeze
-from .._collision.sweep import _clip
+from .._core.integer import _blocks, _ints, _units
+from .._core.storage import _bounded_f32
+from .common import _I3
+from .scene import _MAP, _PAIR, _V, _outward, _pick
+from .scene_exact import _rays
+from .sweep import _clip
 
 UNKNOWN, MISS, HIT = -1, 0, 1
 
@@ -238,7 +239,7 @@ class Rays:
     """
 
     def __init__(self, world, rows, *, modes=None, closed=(True, True)):
-        q = _stored(rows)
+        q = _bounded_f32(rows)
         if q.ndim != 2 or q.shape[1] != 8 or not 0 < len(q) < 2**24 or np.any(q[:, 6] > q[:, 7]):
             raise ValueError("expected nonempty finite (n,8) rays and ordered intervals")
         flags = np.ones(len(world.ids), "i") if modes is None else np.asarray(modes)

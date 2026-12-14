@@ -7,9 +7,9 @@ from itertools import combinations
 
 import numpy as np
 
-from .._core.closed_surface import _admit, _embedded, _pairs, _six_volume
-from .acd import Partition, Piece, _check, _distance2, _emit, _hull, _vertices
+from .._core.closed_surface import _checked_shell, _pairs, _six_volume
 from .._core.homogeneous import _dot, _lift, _neg, _plane, _ring, _Unresolved, _xyz
+from .acd import Partition, Piece, _check, _distance2, _emit, _hull, _vertices
 
 
 @dataclass(frozen=True)
@@ -323,20 +323,6 @@ def _layout(x, t, points, volume, scale, dtype):
     return _Layout(x, t, points, volume, scale, dtype, triangles, patches, adj, tuple(order))
 
 
-def _section_source(topology, positions, max_error):
-    x = np.asarray(positions)
-    if x.dtype != np.float32 or x.shape != (topology.vertex_count, 3) or not np.isfinite(x).all():
-        raise ValueError("expected finite float32 triples")
-    if not np.isfinite(max_error) or max_error < 0:
-        raise ValueError("invalid error budget")
-    x = x.astype(float)
-    t = topology.triangles.copy()
-    points, polys, planes, volume = _admit(topology, x, t)
-    _embedded(x, t, polys, planes)
-    x.flags.writeable = t.flags.writeable = False
-    return x, t, points, planes, volume
-
-
 class SectionBuilder:
     """Internal host workspace for repeated plans on one immutable source.
 
@@ -346,7 +332,7 @@ class SectionBuilder:
     """
 
     def __init__(self, topology, positions, *, max_error):
-        x, t, points, _, volume = _section_source(topology, positions, max_error)
+        x, t, points, _, volume = _checked_shell(topology, positions, max_error)
         self._initialize(x, t, points, volume, max_error)
 
     def _initialize(self, x, t, points, volume, max_error):
