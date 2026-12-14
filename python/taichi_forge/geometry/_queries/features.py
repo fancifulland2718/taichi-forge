@@ -1,6 +1,7 @@
 """Local-space closest features. Both segment parameters use closed endpoints."""
 
 import taichi_forge as _ti
+
 from .triangle import _segment, closest_point_triangle
 
 
@@ -9,6 +10,14 @@ def closest_point_segment(p, a, b):
     """Closest point and endpoint parameter t. A collapsed segment selects t=0."""
     point, _u, t = _segment(p, a, b, _ti.f32)
     return _ti.Struct(point=point, t=t, distance_squared=(p - point).norm_sqr())
+
+
+@_ti.func
+def closest_point_segment_f64(p, a, b):
+    """Native f64 projection of p onto the closed segment. A collapsed segment selects t=0."""
+    q = _ti.cast(p, _ti.f64)
+    point, _, t = _segment(q, _ti.cast(a, _ti.f64), _ti.cast(b, _ti.f64), _ti.f64)
+    return _ti.Struct(point=point, t=t, distance_squared=(q - point).norm_sqr())
 
 
 @_ti.func

@@ -2,6 +2,12 @@
 
 import taichi_forge as ti
 
+__all__ = [
+    "positive_square_remainder",
+    "quadratic",
+    "smooth_increment",
+]
+
 
 @ti.func
 def smooth_increment(x, step, epsilon):

@@ -12,10 +12,13 @@ from ._material.triangle_binding import bind as bind_triangles
 from ._material.world_surface import SphereBlocks, WorldSurface
 from ._paths.cylinder import cylinder_path
 from ._queries import grid_rays
-from ._queries.features import segment_box_interval
+from ._queries.features import closest_point_segment_f64, segment_box_interval
 from ._queries.grid_rays import GridRays
+from ._queries.triangle import closest_point_triangle_f64
 
 __all__ = [
+    "closest_point_segment_f64",
+    "closest_point_triangle_f64",
     "interpolate",
     "scatter_add",
     "BoxIndex",

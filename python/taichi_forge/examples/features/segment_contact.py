@@ -11,10 +11,10 @@ from taichi_forge.examples.features.linear_contact import (
     INITIAL,
     INVALID,
     UNRESOLVED,
-    _ordinary,
     _opposite_signs,
+    _ordinary,
 )
-from taichi_forge.geometry._queries.triangle import _segment
+from taichi_forge.geometry.experimental import closest_point_segment_f64
 
 
 @ti.func
@@ -48,7 +48,8 @@ def _closest(a, b, c, d):
     best = a.dot(a)
     for i in ti.static(range(4)):
         x, y = [a, b, a, c][i], [c, d, b, d][i]
-        point, _, w = _segment(zero, x, y, ti.f64)
+        projection = closest_point_segment_f64(zero, x, y)
+        point, w = projection.point, projection.t
         if point.dot(point) < best:
             best = point.dot(point)
             if ti.static(i < 2):

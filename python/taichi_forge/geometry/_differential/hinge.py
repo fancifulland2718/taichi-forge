@@ -8,6 +8,24 @@ from .._core.storage import _field
 from .._core.topology import SurfaceTopology
 from .tri3 import _area_normal
 
+__all__ = [
+    "BOUNDARY",
+    "COLLAPSED",
+    "HingeTable",
+    "NONMANIFOLD",
+    "OK",
+    "SINGULAR",
+    "WINDING",
+    "cross_vjp",
+    "face",
+    "face_jvp",
+    "face_vjp",
+    "hinge",
+    "hinge_jvp",
+    "hinge_vjp",
+    "scatter_hinge",
+]
+
 OK, BOUNDARY, WINDING, NONMANIFOLD, COLLAPSED, SINGULAR = range(6)
 
 

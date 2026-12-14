@@ -2,6 +2,16 @@
 
 import taichi_forge as ti
 
+__all__ = [
+    "cofactor",
+    "cofactor_jvp",
+    "det_jvp",
+    "factor",
+    "proper_rotation",
+    "signed_svd",
+    "solve",
+]
+
 
 @ti.func
 def cofactor(a):

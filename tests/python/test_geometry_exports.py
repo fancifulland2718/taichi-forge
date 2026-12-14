@@ -1,0 +1,68 @@
+"""User-visible namespaces, including device functions hidden by top-level API tests."""
+
+import taichi_forge as ti
+from taichi_forge.geometry import experimental as geo
+
+
+def test_numerics_and_geometry_exports():
+    expected = {
+        ti.math.rotation: "angle canonical compose conjugate exp from_matrix inverse inverse_pose log matrix mul normalize point rotate slerp",
+        ti.math.stable: "positive_square_remainder quadratic smooth_increment",
+        ti.linalg.small: "cofactor cofactor_jvp det_jvp factor proper_rotation signed_svd solve",
+        geo.camera: "distort project unproject",
+        geo.shell: "BOUNDARY COLLAPSED HingeTable NONMANIFOLD OK SINGULAR WINDING cross_vjp face face_jvp face_vjp hinge hinge_jvp hinge_vjp scatter_hinge",
+        geo.sliding: "CLIPPED GRAZING OK STALE THIN TRANSITION UNCERTAIN ZERO_DISTANCE attribute_jvp attribute_vjp contact_frame contact_jvp contact_vjp ray_frame ray_jvp ray_vjp scatter_positions",
+        geo.grid_rays: "ENDPOINT ENTER EXHAUSTED EXIT GridRays INVALID LEVEL MISS TOUCH UNCERTAIN",
+        geo: (
+            "BoxIndex GridRays MaterialRows SphereBlocks Tri3 TriangleBinding WorldSurface "
+            "bind_triangles camera closest_point_segment_f64 closest_point_triangle_f64 cylinder_path "
+            "gather grid_rays interpolate perspective perspective_jvp perspective_vjp "
+            "sample_hit scatter_add segment_box_interval shell sliding transpose_add"
+        ),
+    }
+    for module, names in expected.items():
+        assert sorted(module.__all__) == sorted(names.split()), module.__name__
+        for name in module.__all__:
+            assert getattr(module, name) is not None
+    assert ti.Mesh is ti.geometry.Mesh
+    assert geo.GridRays is geo.grid_rays.GridRays
+    assert sorted(ti.geometry.__all__) == sorted(
+        name for name in dir(ti.geometry) if not name.startswith("_")
+    )
+
+
+import numpy as np
+
+from tests import test_utils
+from tests.python.test_geometry import ARCHS
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_explicit_double_projections():
+    @ti.kernel
+    def run() -> ti.types.vector(8, ti.f64):
+        a = ti.Vector.zero(ti.f64, 3)
+        b = ti.Vector([ti.f64(1.0), ti.f64(0.0), ti.f64(0.0)])
+        c = ti.Vector([ti.f64(0.0), ti.f64(1.0), ti.f64(0.0)])
+        p = b * (ti.f64(0.5) + ti.f64(2.0**-30)) + c * 0.25
+        p[2] = ti.f64(0.125)
+        h = geo.closest_point_triangle_f64(p, a, b, c)
+        s = geo.closest_point_segment_f64(p, a, b)
+        d = geo.closest_point_segment_f64(p, b, b)
+        return ti.Vector(
+            [
+                h.point.x,
+                h.weights.y,
+                h.delta.z,
+                h.distance_squared,
+                s.point.x,
+                s.t,
+                s.distance_squared,
+                d.t,
+            ]
+        )
+
+    x = 0.5 + 2**-30
+    np.testing.assert_array_equal(
+        run().to_numpy(), [x, x, 0.125, 0.015625, x, x, 0.078125, 0]
+    )

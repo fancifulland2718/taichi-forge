@@ -3,6 +3,24 @@
 import taichi_forge as ti
 from taichi_forge.lang.kernel_impl import pyfunc
 
+__all__ = [
+    "angle",
+    "canonical",
+    "compose",
+    "conjugate",
+    "exp",
+    "from_matrix",
+    "inverse",
+    "inverse_pose",
+    "log",
+    "matrix",
+    "mul",
+    "normalize",
+    "point",
+    "rotate",
+    "slerp",
+]
+
 
 @pyfunc
 def normalize(q, threshold=0.0):

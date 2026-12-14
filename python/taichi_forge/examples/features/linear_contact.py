@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._queries.triangle import _project64
+from taichi_forge.geometry.experimental import closest_point_triangle_f64
 
 CLEAR, CONTACT, INITIAL, UNRESOLVED, BAND, INVALID = range(6)
 
@@ -25,7 +25,8 @@ def _sample(a, b, c):
     # Work in point-relative coordinates, retaining the mesh projection and
     # its fallback to the three closed segments for zero computed area.
     zero = ti.Vector.zero(ti.f64, 3)
-    w, gap, _ = _project64(zero, a, b, c)
+    projection = closest_point_triangle_f64(zero, a, b, c)
+    w, gap = projection.weights, projection.delta
     w = ti.max(w, 0.0)
     w = w / w.sum()
     offset = w.x * a + w.y * b + w.z * c

@@ -169,6 +169,13 @@ def _project64(p, a, b, c):
 
 
 @_ti.func
+def closest_point_triangle_f64(p, a, b, c):
+    """Native f64 projection. delta is p minus the closest point, before reconstruction."""
+    weights, delta, d2 = _project64(p, a, b, c)
+    return _ti.Struct(point=_ti.cast(p, _ti.f64) - delta, delta=delta, weights=weights, distance_squared=d2)
+
+
+@_ti.func
 def _empty_hit(radius, mixed: _ti.template() = False):
     if _ti.static(mixed):
         bound = _ti.cast(_ti.math.inf, _ti.f64)

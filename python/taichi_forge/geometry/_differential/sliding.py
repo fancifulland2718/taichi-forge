@@ -2,10 +2,29 @@
 
 import taichi_forge as ti
 
-from .._core.support import scatter_add
-
 from .._core.corners import interpolate_corners
+from .._core.support import scatter_add
 from .hinge import OK, face
+
+__all__ = [
+    "CLIPPED",
+    "GRAZING",
+    "OK",
+    "STALE",
+    "THIN",
+    "TRANSITION",
+    "UNCERTAIN",
+    "ZERO_DISTANCE",
+    "attribute_jvp",
+    "attribute_vjp",
+    "contact_frame",
+    "contact_jvp",
+    "contact_vjp",
+    "ray_frame",
+    "ray_jvp",
+    "ray_vjp",
+    "scatter_positions",
+]
 
 # Exclusion bands for differentiation only. Never modify a value query.
 UNCERTAIN, THIN, TRANSITION, ZERO_DISTANCE, GRAZING, CLIPPED, STALE = range(1, 8)

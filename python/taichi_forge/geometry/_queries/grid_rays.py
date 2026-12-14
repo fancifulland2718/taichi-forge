@@ -7,6 +7,19 @@ import taichi_forge as ti
 from .._core.capabilities import has_f64
 from .grid import _finite, grid_stencil
 
+__all__ = [
+    "ENDPOINT",
+    "ENTER",
+    "EXHAUSTED",
+    "EXIT",
+    "GridRays",
+    "INVALID",
+    "LEVEL",
+    "MISS",
+    "TOUCH",
+    "UNCERTAIN",
+]
+
 MISS, ENTER, EXIT, TOUCH, LEVEL, ENDPOINT = range(6)
 UNCERTAIN, INVALID, EXHAUSTED = -1, -2, -3
 
