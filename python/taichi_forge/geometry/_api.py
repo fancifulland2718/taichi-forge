@@ -28,6 +28,7 @@ from ._queries.features import closest_segments as closest_segments
 from ._queries.features import segment_box_interval as segment_box_interval
 from ._queries.features import triangle_box as triangle_box
 from ._queries.features import triangle_sphere as triangle_sphere
+from ._queries.grid import grid_corner as grid_corner
 from ._queries.grid import grid_stencil as grid_stencil
 from ._queries.grid import sample_grid as sample_grid
 from ._queries.shapes import sdf_box as sdf_box

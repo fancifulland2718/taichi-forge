@@ -51,6 +51,7 @@ __all__ = [
     "closest_point_triangle",
     "closest_segment_box",
     "closest_segments",
+    "grid_corner",
     "grid_stencil",
     "morton30",
     "morton30_numpy",

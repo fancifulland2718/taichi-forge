@@ -218,3 +218,19 @@ def test_grid_local_residual_and_mask():
         m[0, center - 1, 0] = 0
         sample(v, m, first, h, q, out)
         assert not out[2, 1:].any() and out[0, 1:].all()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
+def test_grid_corner_clamped_support():
+    @ti.kernel
+    def sample(base: ti.math.ivec3, f: ti.math.vec3) -> ti.math.vec4:
+        s = ti.math.vec4(0.)
+        for i, j, k in ti.static(ti.ndrange(2, 2, 2)):
+            idx, w = ti.geometry.grid_corner(base, f, ti.math.ivec3(4, 3, 1), ti.math.ivec3(i, j, k))
+            s += w * ti.Vector([ti.cast(idx[0], ti.f32), ti.cast(idx[1], ti.f32), ti.cast(idx[2], ti.f32), 1.])
+        return s
+
+    for base, f in [([0, 0, 0], [.5, .75, .25]), ([3, 2, 0], [.5, .75, 1.]),
+                    ([1, 1, 0], [0., 1., 0.]), ([0, 0, 0], [1.e-9, 0., 0.])]:
+        want = np.minimum(np.add(base, f), [3., 2., 0.])
+        np.testing.assert_allclose(sample(base, f), np.append(want, 1.), rtol=1.e-6, atol=0.)
