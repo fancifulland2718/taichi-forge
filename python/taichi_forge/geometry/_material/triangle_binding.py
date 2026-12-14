@@ -127,6 +127,32 @@ class TriangleBinding:
             _freeze(source), self.status, self.face, _freeze(rows), _freeze(indices),
             _freeze(weights), self.residual, self.candidates, _freeze(inverse[self.aliases]))
 
+    def material_rows(self, view, *, capacity):
+        """Prepare checked physical rows for WorldSurface. One host setup read.
+
+        Match every source triangle, independent of row and winding. Unbound
+        points have no force recipient. Call refresh with self.weights in
+        this binding's order, broadcast over selected worlds.
+        """
+        from .rows import MaterialRows
+
+        if not self.covered.all():
+            raise ValueError("unbound observations cannot receive loads")
+        surface = view.surface
+        if surface.count != len(self.source):
+            raise ValueError("different source topology")
+        faces = surface.source_face.to_numpy()
+        tri = surface.vertices.to_numpy()
+        if surface._mapped:
+            tri = surface._map.to_numpy()[tri]
+        a, b = np.argsort(faces), np.argsort(self.source)
+        if not np.array_equal(faces[a], self.source[b]) or not np.array_equal(
+            np.sort(tri[a], axis=1), np.sort(self.vertex_index[self.triangles[b]], axis=1)
+        ):
+            raise ValueError("different source topology")
+        cells = surface.source_cell.to_numpy()[a[np.searchsorted(faces[a], self.face)]]
+        return MaterialRows(view, self.indices, self.face, cells, capacity=capacity)
+
     def gather(self, values, **layout):
         """Interpolate sample rows. Unbound observations have no value."""
         self.check(**layout)
