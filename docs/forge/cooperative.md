@@ -13,6 +13,10 @@
   the attempted cursor prevents subsequent jobs from jumping the queue.
   After the dispatch use only the accepted prefix state[0], even on overflow.
   Do not mix producers or run a finalize step based on attempted. No i64 CAS.
+  For DeviceWorklist use telemetry=False and transition_mode="direct".
+  Between prepare_next and commit_next, unpack append_arguments into
+  values, state, overflow, capacity and pass a separate zeroed scalar
+  i32 cursor for attempted. See tests/python/test_worklist_runs.py.
 * `prepare_sort(keys, ids, count=count, rank_width=16)` ranks independent
   runs of 16 by key then original position before merging. It preserves
   inactive bytes and the existing float and invalid-count policies. Use
