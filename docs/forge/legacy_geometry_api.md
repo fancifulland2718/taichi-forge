@@ -63,24 +63,42 @@ tests/python. The nested mesh test invokes the kernel and rejects all-zero
 outputs. The default-i64 test keeps a wide literal while addressing vector
 components with i32 offsets.
 
-### Reproducers on the RTX 4060 Laptop
+Rebuild the native runtime when updating from a checkout that predates
+these fixes. Python-only changes cannot update emitted SPIR-V or IR.
 
-* `python benchmarks/legacy_component_probe.py vulkan field` reproduces a
-  failure before invoking any scan or sort. Separate producer and copy loops
-  agree on 512 entries. Writing x[i] and immediately using x[i] to populate
-  y[i] within one loop leaves all 512 y entries zero here. The original
-  test_scan, test_scan_with_offset and test_sort checks remain enabled.
-  This produced 23 Vulkan failures. The base checkout at 74393c6c0 also
-  failed test_scan and test_sort with the same native runtime. The independent
-  test_scan_compatibility suite checks all 21 scan size/offset combinations
-  against NumPy and checks separately permuted sort payloads at sizes 1,
-  256 and 100001. Those checks passed on Vulkan and CUDA. They do not
-  establish correctness of the failing cross-field program.
-* `python benchmarks/legacy_component_probe.py cpu temporary` isolates
-  direct chained indexing of a swizzle or slice in debug mode. The lowering
-  assertion also occurs with default i32. Assign the intermediate vector
-  to a local variable before indexing it. This is separate from typing
-  literal component offsets under default_ip=i64.
+### Same-invocation dependencies on Vulkan
 
-The probes deliberately fail on affected runtimes. No backend fallback
-or skip has been introduced for either failure.
+Run `python benchmarks/legacy_component_probe.py vulkan field`. Both loops
+must now copy all 512 entries. The previous runtime read the old x value
+when the producer and consumer shared a loop. In a standalone Vulkan
+replay of the JIT shader on an RTX 4060 Laptop (621.47), 127 of 128
+entries were stale with a sentinel of 77 (one expected value was 77).
+Reusing the store pointer for the load gave the same result. Marking
+the storage buffer coherent reduced mismatches to zero.
+
+SPIR-V generation now decorates each typed descriptor for a storage buffer
+that the task both reads and writes. No dispatch split or workgroup barrier
+is inserted. This preserves single-invocation dependencies. It provides
+no synchronization for races between threads. Regenerate affected AOT
+artifacts. The compiled-cache revision invalidates old JIT shaders.
+`test_field_read_after_write.py` uses nonzero initial values, offset fields,
+repeated launches and in-place updates. The original scan and sort tests
+remain unchanged.
+
+### Indexing a temporary slice or swizzle
+
+Run `python benchmarks/legacy_component_probe.py cpu temporary`. The frontend
+resolves nested indices before the list of component pointers disappears.
+A constant selects an existing lvalue. A runtime index selects its source
+offset and per-axis metadata, so the same path works for writes. Selection
+cost is linear in the number of components of the temporary view. A checked
+access tests the view dimensions before remapping. A clamped ndarray access
+clamps the view index first and retains the source-axis clamp.
+`test_tensor_view_index.py` covers these cases, including pairs of invalid
+indices whose flattened offsets would look valid.
+
+When a configured type such as `ti.math.ivec3` spans a change to
+`default_ip`, its scalar type can change in place. Kernel argument and
+return signatures now resolve the tensor type using the current scalar
+type. Explicitly typed vectors and matrices keep their chosen width.
+See `test_math_alias_width.py` for a round trip above the i32 range.

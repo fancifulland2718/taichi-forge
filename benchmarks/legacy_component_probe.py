@@ -2,7 +2,7 @@
 
 Run with python benchmarks/legacy_component_probe.py vulkan field
 or python benchmarks/legacy_component_probe.py cpu temporary.
-Each negative control stops on the original failed assertion.
+Both probes must pass on a rebuilt runtime. Older runtimes may fail either check.
 """
 
 import argparse
