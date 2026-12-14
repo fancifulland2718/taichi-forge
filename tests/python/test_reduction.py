@@ -213,6 +213,33 @@ def test_cuda_local_fp32_reductions():
     np.testing.assert_array_equal(statistics().to_numpy(), [-2048, 2047, -2048])
 
 
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_stable_numerics():
+    from taichi_forge.examples.algorithm import stable_numerics as example
+
+    x = np.array([4097], dtype=np.float32)
+    assert example.widen_after_square(x[0]) == 16785408
+    assert example.residual_sum_squares(x) == 16785409
+    # The sum also needs more than 24 significant bits.
+    pair = np.array([4096, 1], dtype=np.float32)
+    assert example.residual_sum_squares(pair) == 16777217
+    cases = [
+        ((0, 0, 0), 0, (0, 0, 0), 0),
+        ((3, 4, 0), 5, (0.6, 0.8, 0), 1),
+        ((2.6e-21, 0, 0), 2.6e-21, (1, 0, 0), 1),
+    ]
+    for n, ref_length, ref_direction, ref_valid in cases:
+        length, direction, valid = example.normalize(ti.Vector(n, dt=ti.f32))
+        assert valid == ref_valid
+        assert length == approx(ref_length, rel=2e-6, abs=0.0)
+        np.testing.assert_allclose(
+            direction.to_numpy(), ref_direction, rtol=2e-6, atol=0.0
+        )
+    diff = example.coordinate_differences(2**30 + 1, 2**30)
+    np.testing.assert_array_equal(diff.to_numpy(), [0, 1])
+    assert example.coordinate_differences(2**31 - 1, -(2**31))[1] == 2**32
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], saturating_grid_dim=7)
 def test_dynamic_range_reduction_empty_blocks_and_partial_tail():
     bounds = ti.field(ti.i32, shape=2)
