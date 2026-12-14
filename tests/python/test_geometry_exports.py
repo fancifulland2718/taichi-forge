@@ -25,7 +25,7 @@ def test_numerics_and_geometry_exports():
     for name in (
         "BoxIndex", "GridRays", "MaterialRows", "TriangleBinding", "bind_triangles",
         "interpolate", "scatter_add", "perspective", "perspective_jvp",
-        "perspective_vjp", "segment_box_interval",
+        "perspective_vjp", "segment_box_interval", "triangle_plane_coordinates",
     ):
         assert name in ti.geometry.__all__
         assert not hasattr(geo, name)
@@ -99,3 +99,22 @@ def test_projection_rejects_invalid_precision():
 
     with pytest.raises(ti.TaichiCompilationError, match="projection precision"):
         invalid()
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_signed_triangle_plane_coordinates():
+    @ti.kernel
+    def project(p: ti.math.vec3, flip: ti.i32, height: ti.f32) -> ti.types.vector(8, ti.f32):
+        a = ti.math.vec3(2, -1, 3)
+        b = a + ti.math.vec3(2, 0, 0)
+        c = a + ti.math.vec3(0, height, 0)
+        if flip:
+            b, c = c, b
+        q = ti.geometry.triangle_plane_coordinates(p, a, b, c)
+        return ti.Vector([ti.cast(q.valid, ti.f32), q.weights.x, q.weights.y, q.weights.z,
+                          q.residual.x, q.residual.y, q.residual.z, q.normal.z])
+
+    np.testing.assert_allclose(project([2.5, 0, 5], 0, 4), [1, .5, .25, .25, 0, 0, 2, 8])
+    np.testing.assert_allclose(project([1, 0, 2], 1, 4), [1, 1.25, .25, -.5, 0, 0, -1, -8])
+    assert project([2, 0, 1], 0, 0)[0] == 0
+    assert project([np.nan, 0, 1], 0, 1)[0] == 0

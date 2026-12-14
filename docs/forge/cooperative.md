@@ -17,6 +17,14 @@
   Between prepare_next and commit_next, unpack append_arguments into
   values, state, overflow, capacity and pass a separate zeroed scalar
   i32 cursor for attempted. See tests/python/test_worklist_runs.py.
+* `device_worklist_reserve_prefix(generated, capacity, amount)` returns
+  `(start, count)` for separate caller-owned payload arrays. Pass a zeroed
+  scalar i32 or i64 field and i32 capacity and amount. Total demand must fit
+  the counter type. Fill **every** granted row, even for a partial run.
+  After dispatch consume `min(generated, capacity)` rows. A smaller grant
+  signals overflow. For example, with 2 slots left a request for 5 grants
+  2 and advances demand by 5. The producer handles the remainder and owns
+  overflow reporting. Whole-job fallback is safe only for idempotent writes.
 * The legacy PrefixSumExecutor performs an inclusive device scan. Its
   layout and backend handling are distinct from the workgroup helper.
   See [compatibility and known Vulkan failures](legacy_geometry_api.md).

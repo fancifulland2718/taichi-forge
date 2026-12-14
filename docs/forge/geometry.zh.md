@@ -40,7 +40,23 @@ print(distance())  # 0.5
 
 `hit.index` 是被查询面表的紧凑行号。`hit.face == surface.source_face[hit.index]` 是全部面 ID，`surface.source_cell[hit.index]` 是源单元 ID。导入四面体时，全部面编号独立于 patcher 的面编号。结果只与产生它的面表配用。`hit.weights` 对应有向三角形的三个角，速度、颜色与力分配可共用。每个点顺序穷举，外层可并行遍历查询点。计算所得平方距离相等时取最小全部面 ID。
 
+`ti.geometry.triangle_plane_coordinates(p, a, b, c)` 将常规尺度的 f32 三维点正交投影到三角形所在的无限平面。返回按输入角顺序排列的有符号 `weights`、原点位与投影位置之差 `residual`、未归一化的 `normal` 和 `valid`。保留面外负权重，便于用同一组权重跟随运动的材料点。计算面积为零或结果非有限时仅检查 `valid`。调用方按自身尺度决定是否接收瘦长三角形及面外点。
+
 `ti.geometry.closest_point_triangle(p, a, b, c)` 可独立在 DSL 中调用，返回 `point`、`weights`、`distance_squared`。循环选择最长边对顶点为起点，先求较长基向量的系数，在残差上求较短向量的系数，然后还原输入角序。面内沿法向直接投影，结果限制在顶点包围盒内。距离由这个点计算，插值使用权重。两种点在有限精度下可能有偏差。投影在面外或计算出的法向模平方为零时比较 AB、BC、CA 三条闭线段，平局取先者，零长边取起点。当前验证范围为常规尺度的有限 f32 数据，极端尺度仍可能溢出或下溢。
+
+## 排序、射线区间与网格角点
+
+- `ti.geometry.morton30(coords)` 将整数三分量向量各自的低 10 位交错为 u32。
+  第一个分量占第 0、3、6 等位。主机版 `morton30_numpy` 接收末维为 3 的整数数组。
+  输入由调用方量化。交换分量可改变轴序，键相等时的顺序由排序策略决定。
+- `ti.geometry.ray_aabb_interval_inv(o, inverse, parallel, lower, upper, t_min, t_max)`
+  接收预计算的有限倒数和逐轴平行掩码。平行轴用有限占位值。
+  返回闭区间的 `valid`、`t_min`、`t_max`，不做外扩，全部轴平行时按点包含处理。
+  需要保守宽阶段查询时用 `ray_aabb_interval`。
+- `ti.geometry.grid_corner(base, fraction, shape, offset)` 返回三线性角点下标和标量权重，
+  可在一次循环里采样多个属性。要求基点已在网格内，局部坐标分量位于 [0, 1]，
+  三轴节点数为正，偏移分量为 0 或 1。上界处夹紧到最后一个节点。
+  需要世界坐标定位、掩码、梯度时用 `grid_stencil` 和 `sample_grid`。
 
 ## MeshTaichi 与后续接口
 

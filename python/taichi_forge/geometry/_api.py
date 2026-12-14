@@ -6,6 +6,8 @@ from ._core.support import scatter_add as scatter_add
 from ._differential.perspective import perspective as perspective
 from ._differential.perspective import perspective_jvp as perspective_jvp
 from ._differential.perspective import perspective_vjp as perspective_vjp
+from ._index.morton import morton30 as morton30
+from ._index.morton import morton30_numpy as morton30_numpy
 from ._index.box_index import BoxIndex as BoxIndex
 from ._queries.grid_rays import GridRays as GridRays
 from ._material.rows import MaterialRows as MaterialRows
@@ -14,6 +16,7 @@ from ._material.triangle_binding import bind_triangles as bind_triangles
 from ._mesh.parametric import SurfaceData as SurfaceData
 from ._core.topology import SurfaceTopology as SurfaceTopology
 from ._queries.analytic_rays import ray_aabb_interval as ray_aabb_interval
+from ._queries.analytic_rays import ray_aabb_interval_inv as ray_aabb_interval_inv
 from ._queries.analytic_rays import ray_box as ray_box
 from ._queries.analytic_rays import ray_capsule as ray_capsule
 from ._queries.analytic_rays import ray_cylinder as ray_cylinder
@@ -25,6 +28,7 @@ from ._queries.features import closest_segments as closest_segments
 from ._queries.features import segment_box_interval as segment_box_interval
 from ._queries.features import triangle_box as triangle_box
 from ._queries.features import triangle_sphere as triangle_sphere
+from ._queries.grid import grid_corner as grid_corner
 from ._queries.grid import grid_stencil as grid_stencil
 from ._queries.grid import sample_grid as sample_grid
 from ._queries.shapes import sdf_box as sdf_box
@@ -36,3 +40,4 @@ from ._queries.shapes import surface_capsule as surface_capsule
 from ._queries.shapes import surface_cylinder as surface_cylinder
 from ._queries.shapes import surface_sphere as surface_sphere
 from ._queries.triangle import closest_point_triangle as closest_point_triangle
+from ._queries.triangle import triangle_plane_coordinates as triangle_plane_coordinates

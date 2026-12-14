@@ -85,6 +85,24 @@ def grid_stencil(p, first, spacing, shape, side: ti.template() = None):
 
 
 @ti.func
+def _corner_factors(fraction, offset):
+    return ti.select(offset == 0, 1.0 - fraction, fraction)
+
+
+@ti.func
+def grid_corner(base, fraction, shape, offset):
+    """Return (index, weight) for one XYZ trilinear corner of a clamped grid.
+
+    Supply an in-bounds integer base, local fractions in [0, 1], positive
+    node counts and a binary offset. The final node extends constantly.
+    Callers control outer support and may weight several attributes or
+    filter discrete owners in the same traversal. No field reads.
+    """
+    factors = _corner_factors(fraction, offset)
+    return ti.min(base + offset, shape - 1), factors[0] * factors[1] * factors[2]
+
+
+@ti.func
 def sample_grid(
     values: ti.template(),
     stencil,
@@ -114,7 +132,7 @@ def sample_grid(
         for i, j, k in ti.static(ti.ndrange(2, 2, 2)):
             offset = ti.math.ivec3(i, j, k)
             idx = stencil.base + offset
-            factors = ti.select(offset == 0, 1.0 - stencil.fraction, stencil.fraction)
+            factors = _corner_factors(stencil.fraction, offset)
             v = values[idx]
             known = _finite(v)
             if ti.static(mask is not None):

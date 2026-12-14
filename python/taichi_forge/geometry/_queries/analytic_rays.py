@@ -42,6 +42,25 @@ def ray_aabb_interval(o, d, lower, upper, t_min, t_max):
 
 
 @_ti.func
+def ray_aabb_interval_inv(o, inverse, parallel, lower, upper, t_min, t_max):
+    """Closed, unpadded slab interval for many boxes along one prepared ray.
+
+    Supply finite reciprocal directions, using any finite placeholder on
+    axes marked parallel by the caller. An all-parallel query is a point
+    containment test. Inverted boxes and inverted query windows are empty.
+    The returned interval is meaningful only on a hit. Use ray_aabb_interval
+    when conservative broad-phase padding is required.
+    """
+    u = (lower - o) * inverse
+    v = (upper - o) * inverse
+    a = _ti.max(t_min, _ti.select(parallel, t_min, _ti.min(u, v)).max())
+    b = _ti.min(t_max, _ti.select(parallel, t_max, _ti.max(u, v)).min())
+    outside = (o < lower) | (o > upper)
+    ok = (lower <= upper).all() and a <= b and not ((parallel != 0) & outside).any()
+    return _ti.Struct(valid=ok, t_min=a, t_max=b)
+
+
+@_ti.func
 def _hit(valid, t, n):
     return _ti.Struct(valid=valid, t=_ti.select(valid, t, _ti.math.inf), normal=_ti.select(valid, n, 0.0))
 
