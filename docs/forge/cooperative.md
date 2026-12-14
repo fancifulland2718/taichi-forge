@@ -17,6 +17,9 @@
   Between prepare_next and commit_next, unpack append_arguments into
   values, state, overflow, capacity and pass a separate zeroed scalar
   i32 cursor for attempted. See tests/python/test_worklist_runs.py.
+* The legacy PrefixSumExecutor performs an inclusive device scan. Its
+  layout and backend handling are distinct from the workgroup helper.
+  See [compatibility and known Vulkan failures](legacy_geometry_api.md).
 * `prepare_sort(keys, ids, count=count, rank_width=16)` ranks independent
   runs of 16 by key then original position before merging. It preserves
   inactive bytes and the existing float and invalid-count policies. Use

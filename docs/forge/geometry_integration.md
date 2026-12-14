@@ -1,9 +1,10 @@
 # Geometry integration and migration
 
 Stable entry points remain under `ti.geometry`. `ti.Mesh is ti.geometry.Mesh`.
-The legacy MeshTaichi builder, metadata loader, reordering proxies and mesh-for
-still live in lang.mesh. No geometry-specific compiler extension is needed
-for ordinary query kernels.
+Geometry owns the MeshTaichi builder, metadata loader and reordering
+proxies. The old lang.mesh path only re-exports these objects. Ordinary
+query kernels need no mesh extension. See the [1.7.4 compatibility
+table and regression notes](legacy_geometry_api.md).
 
 ## Choosing an entry point
 
@@ -144,6 +145,7 @@ data and do not advance a downstream simulation.
 | Area | Owns |
 | --- | --- |
 | _core | Storage checks, numbering, snapshots, budgets, device capabilities, corner streams, exact arithmetic and shell admission |
+| _mesh | Public Mesh, native metadata and proxies, surface construction, device query adapters |
 | _index | BVH, external boxes, radius indices and overlap work |
 | _queries | Analytic shapes and rays, triangle predicates and grid events |
 | _material | Bindings, world views, support tables, embedding and load transfer |
@@ -153,8 +155,9 @@ data and do not advance a downstream simulation.
 | _terrain | Height snapshots, sweeps and display mapping |
 | _collision | Solid and compound decisions, witnesses, patches, layered scene rays and mixed picks |
 
-The mesh adapter in `_mesh.py` connects the legacy class to storage,
-queries and BVH traversal. Foundation modules never import this adapter.
+The Mesh class in `_mesh/__init__.py` connects to device operations in
+`_mesh/operations.py` and native MeshTaichi in `_mesh/native.py`.
+Device query exports load after the frontend has initialized its decorators. Foundation modules never import this adapter.
 Triangle and grid operations have no dependency on a scene or renderer.
 Bindings and shell differentials use the same register-level transpose
 without importing collision or solver objects. The scene-specific solid
@@ -206,7 +209,7 @@ test_worklist_runs, the bound marker, export and architecture tests.
 416 passed and five GPU-only cases skipped. A separate run of test_api,
 test_geometry_architecture and test_geometry_imports passed all 27,
 including first import in a fresh interpreter. The architecture test checks
-static internal imports in the nine subpackages. Dynamic imports and
+static internal imports across the Geometry subpackages. Dynamic imports and
 application policy still need code review.
 
 A targeted GPU sweep ran test_geometry, its precision, grid_sides, layers,

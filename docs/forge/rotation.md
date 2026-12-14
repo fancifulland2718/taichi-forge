@@ -15,7 +15,9 @@ assume normalized inputs. `from_matrix` requires a proper rotation.
 The principal logarithm uses atan2 and a small-angle series. Opposite signs
 represent the same rotation. At exactly pi the first nonzero axis component
 is positive. The old homogeneous `rot_by_axis` retains the transposed
-rotation block for compatibility.
+rotation block for compatibility. The four matrix helpers rot_by_axis,
+rot_yaw_pitch_roll, rotation2d and rotation3d are kernel functions. They
+share their definitions with the corresponding ti.math entry points.
 
 ```python
 import taichi_forge as ti
