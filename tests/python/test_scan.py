@@ -525,6 +525,27 @@ def test_scan_dense_field_vulkan_native():
     assert impl.get_runtime().prog.vulkan_scan_workspace_bytes() > 0
 
 
+@pytest.mark.parametrize("block", [False, True])
+@test_utils.test(arch=[ti.vulkan])
+def test_subgroup_scan_prefix_is_independent_of_later_inputs(monkeypatch, block):
+    monkeypatch.setenv("TI_VULKAN_SCAN_ENABLE_SUBGROUP", "1")
+    if block:
+        monkeypatch.setenv("TI_VULKAN_SCAN_SMALL_SUBGROUP_MAX_N", "0")
+        monkeypatch.setenv("TI_VULKAN_SCAN_SUBGROUP_BLOCK_MIN_N", "256")
+    device = ti.tools.vulkan_runtime_diagnostics()["device"]
+    if device["subgroup_scan_eligibility"] != "eligible":
+        pytest.skip(device["subgroup_scan_eligibility"])
+    width = device["subgroup_size"]
+    values = ti.ndarray(ti.f32, 256)
+    executor = ti.algorithms.PrefixSumExecutor(256)
+    for tail in (0, 2**25, 0):
+        x = np.zeros(256, np.float32)
+        x[0], x[2 * width - 1] = 1, tail
+        values.from_numpy(x)
+        executor.run(values)
+        np.testing.assert_array_equal(values.to_numpy(), np.cumsum(x, dtype=np.float32))
+
+
 @test_utils.test(arch=[ti.vulkan])
 def test_scan_vulkan_native_struct_member_view():
     N = 8192

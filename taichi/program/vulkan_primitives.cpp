@@ -2816,14 +2816,11 @@ struct VulkanScanCache {
       clear_allocs();
       reset_pipelines();
     }
-    device = dev;
-    const bool subgroup_arithmetic_supported =
-        dev->get_caps().get(DeviceCapability::spirv_has_subgroup_arithmetic) !=
-        0;
-    const bool subgroup_scan_allowed =
-        get_environ_config("TI_VULKAN_SCAN_ENABLE_SUBGROUP", 0) != 0;
+    const auto caps = check_primitive_workgroup(dev, "scan");
     subgroup_scan_enabled =
-        subgroup_arithmetic_supported && subgroup_scan_allowed;
+        get_environ_config("TI_VULKAN_SCAN_ENABLE_SUBGROUP", 0) != 0 &&
+        !caps.scan_error();
+    device = dev;
   }
 
   void ensure_scan_add_pipeline(Device *dev, int value_type) {
@@ -2881,8 +2878,8 @@ struct VulkanScanCache {
         if (subgroup) {
           if (!scan_i32_block_subgroup) {
             scan_i32_block_subgroup =
-                create_pipeline(dev, kScanI32BlockSubgroupSpv,
-                                "vulkan_scan_i32_block_subgroup");
+                create_subgroup_pipeline(dev, kScanI32BlockSubgroupSpv,
+                                         "vulkan_scan_i32_block_subgroup");
           }
         } else if (!scan_i32_block) {
           scan_i32_block =
@@ -2894,8 +2891,8 @@ struct VulkanScanCache {
         if (subgroup) {
           if (!scan_f32_block_subgroup) {
             scan_f32_block_subgroup =
-                create_pipeline(dev, kScanF32BlockSubgroupSpv,
-                                "vulkan_scan_f32_block_subgroup");
+                create_subgroup_pipeline(dev, kScanF32BlockSubgroupSpv,
+                                         "vulkan_scan_f32_block_subgroup");
           }
         } else if (!scan_f32_block) {
           scan_f32_block =
@@ -2907,8 +2904,8 @@ struct VulkanScanCache {
         if (subgroup) {
           if (!scan_u32_block_subgroup) {
             scan_u32_block_subgroup =
-                create_pipeline(dev, kScanU32BlockSubgroupSpv,
-                                "vulkan_scan_u32_block_subgroup");
+                create_subgroup_pipeline(dev, kScanU32BlockSubgroupSpv,
+                                         "vulkan_scan_u32_block_subgroup");
           }
         } else if (!scan_u32_block) {
           scan_u32_block =
@@ -2952,23 +2949,20 @@ struct VulkanScanCache {
     switch (value_type) {
       case 0:
         if (!scan_i32_small_subgroup) {
-          scan_i32_small_subgroup =
-              create_pipeline(dev, kScanI32SmallSubgroupSpv,
-                              "vulkan_scan_i32_small_subgroup");
+          scan_i32_small_subgroup = create_subgroup_pipeline(
+              dev, kScanI32SmallSubgroupSpv, "vulkan_scan_i32_small_subgroup");
         }
         return;
       case 1:
         if (!scan_f32_small_subgroup) {
-          scan_f32_small_subgroup =
-              create_pipeline(dev, kScanF32SmallSubgroupSpv,
-                              "vulkan_scan_f32_small_subgroup");
+          scan_f32_small_subgroup = create_subgroup_pipeline(
+              dev, kScanF32SmallSubgroupSpv, "vulkan_scan_f32_small_subgroup");
         }
         return;
       case 2:
         if (!scan_u32_small_subgroup) {
-          scan_u32_small_subgroup =
-              create_pipeline(dev, kScanU32SmallSubgroupSpv,
-                              "vulkan_scan_u32_small_subgroup");
+          scan_u32_small_subgroup = create_subgroup_pipeline(
+              dev, kScanU32SmallSubgroupSpv, "vulkan_scan_u32_small_subgroup");
         }
         return;
       default:
@@ -3060,7 +3054,7 @@ struct VulkanScanCache {
     const auto &spv = vulkan_scan_strided_spv_set(value_type);
     TI_ERROR_IF(!spv.small_spv,
                 "Missing Vulkan strided small subgroup scan shader.");
-    scan_small_strided[value_type] = create_pipeline_from_spv(
+    scan_small_strided[value_type] = create_subgroup_pipeline(
         dev, spv.small_spv, spv.small_bytes,
         fmt::format("vulkan_scan_{}_small_subgroup_strided", spv.dtype_name));
   }
@@ -3110,7 +3104,7 @@ struct VulkanScanCache {
     const size_t shader_bytes =
         strided ? spv.small_strided_bytes : spv.small_bytes;
     TI_ERROR_IF(!shader, "Missing Vulkan reverse small subgroup scan shader.");
-    pipeline = create_pipeline_from_spv(
+    pipeline = create_subgroup_pipeline(
         dev, shader, shader_bytes,
         fmt::format("vulkan_scan_{}_small_subgroup{}_reverse", spv.dtype_name,
                     strided ? "_strided" : ""));
@@ -3123,10 +3117,9 @@ struct VulkanScanCache {
       const auto &spv = vulkan_scan_strided_spv_set(value_type);
       TI_ERROR_IF(!spv.small_spv,
                   "Missing Vulkan strided small subgroup scan shader.");
-      scan_small_strided[value_type] = create_pipeline_from_spv(
+      scan_small_strided[value_type] = create_subgroup_pipeline(
           dev, spv.small_spv, spv.small_bytes,
-          fmt::format("vulkan_scan_{}_small_subgroup_strided",
-                      spv.dtype_name));
+          fmt::format("vulkan_scan_{}_small_subgroup_strided", spv.dtype_name));
     }
     ensure_params();
   }
@@ -8222,11 +8215,11 @@ bool Program::vulkan_radix_sort_available() const {
 }
 
 bool Program::vulkan_scan_available() const {
-  return compile_config().arch == Arch::vulkan;
+  return supports_vulkan_primitive_workgroup(*this);
 }
 
 bool Program::vulkan_scan_value_type_available(int value_type) const {
-  if (compile_config().arch != Arch::vulkan) {
+  if (!vulkan_scan_available()) {
     return false;
   }
   if (value_type >= 0 && value_type <= 2) {

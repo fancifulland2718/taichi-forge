@@ -73,7 +73,8 @@ void store_value(uint logical_index, VALUE_T value) {
 }
 
 void main() {
-  uint lid = gl_LocalInvocationID.x;
+  // The pipeline requires full subgroups. LocalInvocationID has no lane order.
+  uint lid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
   uint n = value_count();
 
   if (lid == 0u) {
@@ -98,14 +99,15 @@ void main() {
       if (subgroup == 0u) {
         VALUE_T subgroup_sum =
             lane < gl_NumSubgroups ? scratch[lane] : ZERO_VALUE;
-        VALUE_T subgroup_prefix =
-            subgroupInclusiveAdd(subgroup_sum) - subgroup_sum;
+        VALUE_T subgroup_prefix = subgroupInclusiveAdd(subgroup_sum);
         if (lane < gl_NumSubgroups) {
           scratch[lane] = subgroup_prefix;
         }
       }
       barrier();
-      value = inclusive + scratch[subgroup];
+      // Read through the preceding subgroup only. Direct FP exclusive
+      // scan also lost small prefixes on a tested implementation.
+      value = inclusive + (subgroup == 0u ? ZERO_VALUE : scratch[subgroup - 1u]);
     } else {
       scratch[lid] = value;
       barrier();

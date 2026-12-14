@@ -113,7 +113,7 @@ void main() {
   if (idx < n) {
     store_value(idx, scan[lid]);
   }
-  if (blocks > 1u && (lid == 255u || idx + 1u == n)) {
+  if (blocks > 1u && lid == 255u) {
     block_sums.data[block] = scan[lid];
   }
 }
