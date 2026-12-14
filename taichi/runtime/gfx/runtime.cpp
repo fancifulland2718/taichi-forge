@@ -1911,10 +1911,11 @@ void GfxRuntime::check_hash_overflow_counters() {
   }
   int first_overflow = -1;
   if (!ptrs.empty()) {
-    auto status = device_->readback_data(ptrs.data(), host_ptrs.data(),
-                                         sizes.data(), int(ptrs.size()));
-    TI_ERROR_IF(status != RhiResult::success,
-                "Failed to read Hash SNode overflow counters.");
+    // This can be the first host observation of a failed asynchronous submit.
+    // A failed transfer does not establish that a sparse table overflowed.
+    readback_data(*device_, ptrs.data(), host_ptrs.data(), sizes.data(),
+                  int(ptrs.size()))
+        .check("Reading GFX sparse diagnostics at synchronization");
 
     for (int i = 0; i < static_cast<int>(live_watches.size()); ++i) {
       if (values[i] != 0) {
@@ -1944,12 +1945,13 @@ void GfxRuntime::check_hash_overflow_counters() {
         diag_host_ptrs.push_back(&tombstone_count);
         diag_sizes.push_back(sizeof(uint32_t));
       }
-      auto diag_status = device_->readback_data(
-          diag_ptrs.data(), diag_host_ptrs.data(), diag_sizes.data(),
-          int(diag_ptrs.size()));
-      if (diag_status != RhiResult::success) {
-        active_count = 0;
-        tombstone_count = 0;
+      auto counts = readback_data(*device_, diag_ptrs.data(), diag_host_ptrs.data(),
+                                  diag_sizes.data(), int(diag_ptrs.size()));
+      if (counts.status != RhiResult::success) {
+        hash_overflow_error_reported_ = true;
+        counts.check(fmt::format("Hash SNode table overflow on root {} SNode {}. "
+                                 "Reading active and tombstone counts",
+                                 watch.root_id, watch.snode_id).c_str());
       }
     }
     hash_overflow_error_reported_ = true;

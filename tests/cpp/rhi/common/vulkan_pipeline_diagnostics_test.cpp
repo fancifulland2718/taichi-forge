@@ -413,6 +413,17 @@ TEST(VulkanPipelineDiagnostics, PackedReadbackPreservesRecordingFailure) {
       ~Restore() { vk.vkBeginCommandBuffer = begin; }
     } restore{vk, vk.vkBeginCommandBuffer};
     vk.vkBeginCommandBuffer = fail_begin;
+    for (auto transfer : {readback_data(*device, &src, &out, &size),
+                          upload_data(*device, &src, &input, &size)}) {
+      EXPECT_EQ(transfer.status, RhiResult::out_of_memory);
+      try {
+        transfer.check("Vulkan transfer");
+        FAIL() << "Expected the original recording failure";
+      } catch (const BackendRuntimeError &error) {
+        EXPECT_EQ(error.operation(), "vkBeginCommandBuffer");
+        EXPECT_EQ(error.backend_code(), VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+    }
     EXPECT_EQ(device->readback_data_packed(&src, &out, &size, 1, dst, 16),
               RhiResult::out_of_memory);
     try {
@@ -426,6 +437,22 @@ TEST(VulkanPipelineDiagnostics, PackedReadbackPreservesRecordingFailure) {
   ASSERT_EQ(readback_packed(*device, &src, &out, &size, 1, dst, 16),
             RhiResult::success);
   EXPECT_EQ(observed, value);
+  // Inject a submit failure without submitting work or losing the device.
+  auto submit = vk.vkQueueSubmit;
+  vk.vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo *, VkFence) {
+    return VK_ERROR_DEVICE_LOST;
+  };
+  auto result = readback_data(*device, &src, &out, &size);
+  vk.vkQueueSubmit = submit;
+  try {
+    result.check("Reading GFX sparse diagnostics at synchronization");
+    FAIL() << "Expected the original Vulkan submit error";
+  } catch (const BackendRuntimeError &error) {
+    EXPECT_EQ(error.operation(), "vkQueueSubmit");
+    EXPECT_EQ(error.backend_code(), VK_ERROR_DEVICE_LOST);
+    EXPECT_NE(std::string(error.what()).find("Reading GFX sparse diagnostics"),
+              std::string::npos);
+  }
 }
 
 TEST(VulkanPipelineDiagnostics, DeviceSelectionFailureCanBeRetried) {

@@ -3619,10 +3619,7 @@ RhiResult VulkanDevice::upload_data(DevicePtr *device_ptr,
   }
 
   Stream *stream = get_compute_stream();
-  auto [cmdlist, res] = stream->new_command_list_unique();
-  if (res != RhiResult::success) {
-    return res;
-  }
+  auto cmdlist = create_command_list_checked(*stream, "Recording Vulkan upload");
   for (int i = 0; i < num_alloc; i++) {
     cmdlist->buffer_copy(device_ptr[i], stagings[i]->get_ptr(0), size[i]);
   }
@@ -3664,10 +3661,7 @@ RhiResult VulkanDevice::readback_data(
   }
 
   Stream *stream = get_compute_stream();
-  auto [cmdlist, res] = stream->new_command_list_unique();
-  if (res != RhiResult::success) {
-    return res;
-  }
+  auto cmdlist = create_command_list_checked(*stream, "Recording Vulkan readback");
 
   std::vector<DeviceAllocationUnique> stagings;
   stagings.reserve(num_alloc);
@@ -3689,7 +3683,7 @@ RhiResult VulkanDevice::readback_data(
 
   for (int i = 0; i < num_alloc; i++) {
     void *mapped{nullptr};
-    res = map(*stagings[i], &mapped, error);
+    auto res = map(*stagings[i], &mapped, error);
     if (res != RhiResult::success) {
       return res;
     }
