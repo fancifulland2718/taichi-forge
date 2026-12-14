@@ -1,13 +1,13 @@
 # Ordered events on a trilinear field
 
-The private GridRays helper borrows a scalar f32 grid. The first two
+`ti.geometry.GridRays` borrows a scalar f32 grid. The first two
 events on a camera ray need not be the only ones. Here a single cell
 has three crossings even though its tetrahedral interpolant has one.
 
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._queries.grid_rays import GridRays, ENTER, EXIT, MISS
+from taichi_forge.geometry import GridRays
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 values = ti.field(ti.f32, shape=(2, 2, 2))
@@ -23,8 +23,8 @@ def read(k: ti.i32) -> ti.types.vector(2, ti.f64):
 
 
 np.testing.assert_allclose([np.array(read(i)) for i in range(3)],
-                           [[ENTER, .25], [EXIT, .5], [ENTER, .75]])
-assert read(3)[0] == MISS
+                           [[GridRays.ENTER, .25], [GridRays.EXIT, .5], [GridRays.ENTER, .75]])
+assert read(3)[0] == GridRays.MISS
 ```
 
 ## Contract

@@ -1,6 +1,6 @@
 # External box candidates
 
-`_BoxIndex` is an internal experiment. Use it when the caller already has stable spatial groups and many sparse queries per update. A few boxes or many overlapping boxes can favor a scan. Reordering pays only if the changed grouping saves enough work in later batches.
+Use `ti.geometry.BoxIndex` when the caller already has stable spatial groups and many sparse queries per update. A few boxes or many overlapping boxes can favor a scan. Reordering pays only if the changed grouping saves enough work in later batches.
 
 ```sh
 python -m taichi_forge.examples.features.box_candidates cpu
@@ -12,7 +12,7 @@ The example and benchmark also accept `vulkan` and `cpu`. They disable backend f
 
 ## Contract
 
-- Supply a zero-based rank-one vec3f Field or Ndarray, two consecutive corners per storage row. The source table has distinct nonnegative i32 IDs. Construction takes at least one row and an optional permutation of the rows in traversal order. Reversed or nonfinite corners disable that row. Zero extents remain active. All rows can be inactive. Validate invalid geometry separately when missing data must stop the caller.
+- Supply a zero-based rank-one vec3f Field or Ndarray, two consecutive corners per storage row. Source IDs default to row numbers. An explicit source table must have distinct nonnegative i32 IDs. Construction takes at least one row and an optional permutation of the rows in traversal order. Reversed or nonfinite corners disable that row. Zero extents remain active. All rows can be inactive. Validate invalid geometry separately when missing data must stop the caller.
 - Construction snapshots the inputs. After moving a box or rebinding the array, call `refit` or capture `append_refit` after the last writer. Query against poses or vertices from that generation. Use distinct snapshots for concurrent generations. Replacing the source table or changing capacity requires a new index and graph. Reordering in place outside a graph preserves captured field bindings.
 - Start with cursor 1. Call `next_overlap` for closed AABBs or `next_ray` for finite segments. Consume any nonnegative row and its source ID, **including the result with cursor zero**, and stop at zero. One query thread can stream all candidates without allocating a result list. When materializing a list, count every match, check capacity and retry before consuming an incomplete row. Enumeration order can change. In the example, instance ID times face count plus face ID must fit i32.
 - For rays, use finite, normally scaled inputs and preserve the supplied parameterization. The conservative slab entry only gates traversal. Each local mesh receives the original closed interval. Do not select an instance by box entry. Apply material rules and final ties in the consumer. Box tests cannot repair precision lost during inverse transformation.

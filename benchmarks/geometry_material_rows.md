@@ -1,8 +1,8 @@
 # Material points and nodal impulses in coincident worlds
 
-Use the private [world surface view](geometry_world_surface.md) to borrow the
+Use the experimental [world surface view](geometry_world_surface.md) to borrow the
 position, velocity and output Fields. For a moving triangle contact, call
-`sample_hit(view, hit, request_id)` inside the kernel. It returns the
+`view.sample_hit(hit, request_id)` inside the kernel. It returns the
 interpolated position and velocity, validity, original face, cell, world,
 request, view token and pose epoch. Pass the same hit to
 `view.scatter_add(hit, impulse)`. Check validity before consuming results.
@@ -15,9 +15,9 @@ distributed surface load through the split Tet4 binding.
 import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_tet_embedding import example
-from taichi_forge.geometry._material.rows import MaterialRows
+from taichi_forge.geometry import MaterialRows
 from taichi_forge.geometry._material.tet_embedding import TetIndex
-from taichi_forge.geometry._material.world_surface import WorldSurface
+from taichi_forge.geometry.experimental import WorldSurface
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 x, t, q = example()
@@ -33,7 +33,7 @@ view.update_all()
 rows = MaterialRows.from_binding(view, b, capacity=2 * len(b.cells))
 w = np.stack([b.weights, b.weights]).astype("f")
 j = b.reference_load([[0., 0., 1.]]).astype("f")
-rows.refresh(w, np.stack([j, j]), worlds=[1, 0])
+rows.refresh(np.stack([j, j]), weights=w, worlds=[1, 0])
 f.fill(0)
 rows.apply()
 print((v.to_numpy() * f.to_numpy()).sum(axis=(0, 2)))  # [1/6, -1/6]

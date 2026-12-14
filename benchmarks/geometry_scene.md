@@ -15,7 +15,7 @@ python benchmarks/geometry_scene.py cuda --affine
 
 `_scene.Assets([solid, ...])` packs the local vertices, original face rows, Mesh BVH leaf order
 and node bounds of each distinct `_solid.Solid` once. The original snapshots stay alive.
-`Instances(assets, stable_ids, asset_slots, poses)` owns a separate top-level `_BoxIndex`
+`Instances(assets, stable_ids, asset_slots, poses)` owns a separate top-level `ti.geometry.BoxIndex`
 and generation per world. A pose is a stored f32 forward 3×4 transform with positive
 determinant and linear entries of magnitude at most two. Use native f64 and disable fast math.
 A mirror or singular transform is rejected. Rounded rotations, shear and anisotropic scales use

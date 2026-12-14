@@ -1,12 +1,12 @@
 # Material samples on a triangle reference surface
 
-Private host experiment. Each sample is located once. Subsequent frame
+Locate each sample once on the host. Subsequent frame
 values may change freely, including when independent layers cross. Neither
 the mesh nor the device query defaults change.
 
 ```python
 import numpy as np
-from taichi_forge.geometry._material.triangle_binding import bind
+from taichi_forge.geometry import bind_triangles
 
 layout = dict(
     rest=np.array([[0., 0, 0], [2, 0, 0], [0, 2, 0]]),
@@ -15,7 +15,7 @@ layout = dict(
     points=np.array([[.5, .5, 0], [.5, .5, .125]]),
     source=[90],
 )
-table = bind(**layout, project=.125)
+table = bind_triangles(**layout, project=.125)
 assert table.status.tolist() == ["attached", "projected"]
 u = np.array([[0., 0, 0], [0, 0, 1], [0, 0, 1]])
 moved = table.transport(u, **layout)
@@ -27,7 +27,7 @@ force = table.transpose(np.ones((2, 3)), 5, **layout)
 ## What the reference means
 
 Triangle indices address rows of the reference samples. Each sample maps to
-a physical node through `vertex_index`. Source face IDs default to input
+a physical node through `vertex_index`, which defaults to the identity. Source face IDs default to input
 face order. Supply stable IDs for a subset or a reordered table. `allowed`
 restricts the candidate set at binding time. Keep the layout as shown for
 checked operations. They compare the point sequence, reference coordinates,
@@ -77,12 +77,12 @@ offset rotation model. The transpose conserves virtual work and transfers
 the moment about the interpolated support. A load applied at an offset
 would require its own couple.
 
-For an existing physical WorldSurface, check the reference layout, compact
-covered observations and pass `indices`, `face` and cell IDs of −1 to
-MaterialRows. Keep the compaction map. Use f32 weights in `refresh` after
-each pose update. That path gathers fields and adds impulses into the
-caller's output. Its quantization and atomic reduction order differ from
-the NumPy path. No device location or per-frame BVH rebuild is needed.
+For fully covered observations use `ti.geometry.MaterialRows.from_fields(table, x, v, out)`
+with physical fields, or `MaterialRows.from_binding(view, table, capacity=...)`
+for an experimental WorldSurface. Upload f32 impulses with `refresh(loads)`.
+The world path needs another refresh after each pose publication. Both paths
+reuse the bound weights in f32. Quantization and atomic reduction order can
+differ from the NumPy path. No per-frame BVH rebuild is needed.
 
 Run `python -m benchmarks.geometry_triangle_binding` for a tilted two-layer
 comparison with independent exhaustive QR projections and a force, torque

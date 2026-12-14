@@ -10,7 +10,7 @@ adversarial cases.
 
 `_mixed_pick.MixedPick(world, grid, object_id)` is a private host query
 for occasional pointers. It binds one `_scene.Instances` world and takes
-a host snapshot of a `_grid_rays.GridRays` field and optional mask.
+a host snapshot of a `ti.geometry.GridRays` field and optional mask.
 Use a distinct grid ID. Call `picker.refresh(grid)` after every grid edit
 or relocation. This reads all nodes again, even for the same field address.
 A pose update or refresh invalidates old picks. Call `pick.check()` before

@@ -1,6 +1,6 @@
 # One surface table, many deforming worlds
 
-This private view borrows three zero-based vec3f Fields. It uses one
+This experimental view borrows three zero-based vec3f Fields. It uses one
 `Mesh.boundary` (or `Mesh.faces`) and retains its logical vertex map,
 compact rows, original face IDs and source cells. No world-by-world
 position transpose or host readback is required.
@@ -8,7 +8,7 @@ position transpose or host readback is required.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._material.world_surface import WorldSurface
+from taichi_forge.geometry.experimental import WorldSurface
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 x = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], "f")
