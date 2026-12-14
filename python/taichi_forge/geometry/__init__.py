@@ -29,7 +29,10 @@ from ._core.corners import interpolate_corners as interpolate_corners
 from ._queries.grid import grid_stencil as grid_stencil
 from ._queries.grid import sample_grid as sample_grid
 
+from . import experimental as experimental
+
 __all__ = [
+    "experimental",
     "Mesh",
     "SurfaceData",
     "SurfaceTopology",

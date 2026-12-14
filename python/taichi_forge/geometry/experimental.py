@@ -1,0 +1,32 @@
+"""Opt-in composable geometry APIs. Their signatures may evolve."""
+
+from ._differential import camera, sliding
+from ._differential import hinge as shell
+from ._differential.perspective import perspective, perspective_jvp, perspective_vjp
+from ._differential.tri3 import Tri3
+from ._material.rows import MaterialRows, gather, sample_hit, transpose_add
+from ._material.triangle_binding import TriangleBinding
+from ._material.triangle_binding import bind as bind_triangles
+from ._material.world_surface import SphereBlocks, WorldSurface
+from ._queries import grid_rays
+from ._queries.grid_rays import GridRays
+
+__all__ = [
+    "shell",
+    "sliding",
+    "camera",
+    "Tri3",
+    "perspective",
+    "perspective_jvp",
+    "perspective_vjp",
+    "MaterialRows",
+    "gather",
+    "sample_hit",
+    "transpose_add",
+    "TriangleBinding",
+    "bind_triangles",
+    "WorldSurface",
+    "SphereBlocks",
+    "grid_rays",
+    "GridRays",
+]

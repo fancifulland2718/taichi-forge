@@ -289,6 +289,7 @@ user_api[ti.geometry] = [
     "closest_point_triangle",
     "closest_segment_box",
     "closest_segments",
+    "experimental",
     "grid_stencil",
     "interpolate_corners",
     "ray_aabb_interval",

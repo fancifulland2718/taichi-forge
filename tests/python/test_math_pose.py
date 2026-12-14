@@ -19,6 +19,9 @@ def test_pose():
     def run(angle: ti.f32, out: ti.types.ndarray(ti.f32, 2)):
         axis = ti.math.vec3(0, 0, 1)
         q = rot.exp(angle * axis)
+        legacy = ti.math.rot_by_axis(axis, angle)
+        for i, j in ti.static(ti.ndrange(3, 3)):
+            out[6 + i, j] = legacy[i, j] - rot.matrix(q)[j, i]
         r = rot.from_matrix(rot.matrix(q))
         p = ti.math.vec3(0.5, 0.1, 0.7)
         t = ti.math.vec3(2, 1, 3)
@@ -39,7 +42,7 @@ def test_pose():
         out[5, 0] = rot.mul(inv, 3 * q)[0]
         out[5, 1] = rot.angle(y, q)
 
-    out = np.zeros((6, 3), "f")
+    out = np.zeros((9, 3), "f")
     for angle in (0.0, 1e-7, 1e-4, 0.75, np.pi - 1e-4):
         run(angle, out)
 
@@ -59,6 +62,7 @@ def test_pose():
                 [0, 0, angle],
                 [0, angle, 1],
                 [1, 0, 0],
+                *([[0, 0, 0]] * 3),
             ],
             atol=1e-6,
         )
