@@ -6,7 +6,7 @@ the mesh nor the device query defaults change.
 
 ```python
 import numpy as np
-from taichi_forge.geometry._triangle_binding import bind
+from taichi_forge.geometry._material.triangle_binding import bind
 
 layout = dict(
     rest=np.array([[0., 0, 0], [2, 0, 0], [0, 2, 0]]),

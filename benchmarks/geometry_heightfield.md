@@ -5,7 +5,7 @@ Run `python -m benchmarks.geometry_heightfield cpu` from a Forge checkout with i
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield import Heightfield
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 h = Heightfield(np.array([[0, 0], [0, 1]], "f"), (0, 1), (0, 1))

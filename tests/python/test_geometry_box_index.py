@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.geometry._box_index import _BoxIndex
+from taichi_forge.geometry._index.box_index import _BoxIndex
 from tests import test_utils
 
 ARCHS = [ti.cpu, ti.cuda, ti.vulkan]

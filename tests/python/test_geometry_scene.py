@@ -1,11 +1,11 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._queries import _double_rays
-from taichi_forge.geometry._scene import Assets, Instances
-from taichi_forge.geometry._solid import Solid
-from taichi_forge.geometry._sweep import CLEAR, CONTACT, INITIAL, UNKNOWN, sweep
-from taichi_forge.geometry._sweep_exact import resolve
+from taichi_forge.geometry._queries.triangle import _double_rays
+from taichi_forge.geometry._collision.scene import Assets, Instances
+from taichi_forge.geometry._collision.solid import Solid
+from taichi_forge.geometry._collision.sweep import CLEAR, CONTACT, INITIAL, UNKNOWN, sweep
+from taichi_forge.geometry._collision.sweep_exact import resolve
 
 from benchmarks.geometry_acd_cross import shifted
 from benchmarks.geometry_convex_partition import extrude

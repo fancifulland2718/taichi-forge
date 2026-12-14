@@ -5,13 +5,7 @@ import json
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._chain_pairs import (
-    KEEP,
-    ONE_RING,
-    SHARED,
-    TOO_FAR,
-    ChainPairs,
-)
+from taichi_forge.geometry._paths.chain_pairs import KEEP, ONE_RING, SHARED, TOO_FAR, ChainPairs
 
 from benchmarks.geometry_chain import create, once, timed
 from benchmarks.geometry_ray_precision import identity

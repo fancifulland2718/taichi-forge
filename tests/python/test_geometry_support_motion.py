@@ -3,15 +3,8 @@ from fractions import Fraction
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._support_motion import (
-    Packet,
-    SupportMotion,
-    linearize,
-    packet,
-    support_jvp,
-    support_vjp,
-)
-from taichi_forge.geometry._world_surface import WorldSurface
+from taichi_forge.geometry._differential.support_motion import Packet, SupportMotion, linearize, packet, support_jvp, support_vjp
+from taichi_forge.geometry._material.world_surface import WorldSurface
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

@@ -12,11 +12,11 @@ import numpy as np
 import taichi_forge as ti
 from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
-from taichi_forge.geometry._acd import Piece
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._compound_exact import source_witness
-from taichi_forge.geometry._contact_patch import contact_regions
-from taichi_forge.geometry._convex_pairs import clearance
+from taichi_forge.geometry._processing.acd import Piece
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.compound_exact import source_witness
+from taichi_forge.geometry._collision.contact_patch import contact_regions
+from taichi_forge.geometry._collision.convex_pairs import clearance
 
 from benchmarks.geometry_compound import guide
 from benchmarks.geometry_convex_pairs import (

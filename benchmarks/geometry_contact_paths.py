@@ -2,6 +2,7 @@
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _empty_hit as _geo_empty_hit
 
 from benchmarks.geometry_contact_precision import reference, samples
 from benchmarks.geometry_ray_precision import sweep
@@ -25,7 +26,7 @@ def compare(n=128):
         for j in ti.static(range(2)):
             for k in range(6):
                 forces[j][k] = ti.math.vec3(0)
-            hit = ti.geometry._empty_hit(r)
+            hit = _geo_empty_hit(r)
             if ti.static(j == 0):
                 hit = s.closest_point(p, x, r)
             else:

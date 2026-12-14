@@ -5,8 +5,8 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_screen import UNKNOWN, Screen, _screen
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_screen import UNKNOWN, Screen, _screen
 
 from benchmarks.geometry_ray_precision import identity
 

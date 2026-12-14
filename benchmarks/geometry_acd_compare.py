@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry import _acd
-from taichi_forge.geometry._acd_search import CutSearch
+from taichi_forge.geometry._processing import acd as _acd
+from taichi_forge.geometry._processing.acd_search import CutSearch
 
 from benchmarks.geometry_convex_partition import fixture, host_distance, windows
 from benchmarks.geometry_ray_precision import identity

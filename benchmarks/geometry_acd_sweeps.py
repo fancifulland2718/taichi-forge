@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import gcd
 
 import numpy as np
-from taichi_forge.geometry._acd import _cross, _dot
+from taichi_forge.geometry._core.homogeneous import _cross, _dot
 
 
 def _sub(a, b):

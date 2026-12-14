@@ -9,7 +9,7 @@ import numpy as np
 import taichi_forge as ti
 
 from taichi_forge.examples.features.mesh_instances import Copies, rigid_poses, transform, upload, world_bounds
-from taichi_forge.geometry._box_index import _BoxIndex
+from taichi_forge.geometry._index.box_index import _BoxIndex
 
 
 @ti.kernel

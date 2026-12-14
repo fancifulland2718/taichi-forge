@@ -1,13 +1,7 @@
 import numpy as np
 import pytest
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_rays import (
-    CROSS,
-    LIMIT,
-    RANGE,
-    UNCERTAIN,
-    first,
-)
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_rays import CROSS, LIMIT, RANGE, UNCERTAIN, first
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

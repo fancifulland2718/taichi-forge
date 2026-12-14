@@ -5,12 +5,12 @@ from fractions import Fraction as F
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._compound_exact import _ints, _sub, _units
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_display import display
-from taichi_forge.geometry._heightfield_entry_witness import contacts
-from taichi_forge.geometry._heightfield_witness import FINE
-from taichi_forge.geometry._sweep_exact import _features
+from taichi_forge.geometry._core.integer import _ints, _sub, _units
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_display import display
+from taichi_forge.geometry._terrain.heightfield_entry_witness import contacts
+from taichi_forge.geometry._terrain.heightfield_witness import FINE
+from taichi_forge.geometry._collision.sweep_exact import _features
 
 from benchmarks.geometry_heightfield_threshold import examples
 

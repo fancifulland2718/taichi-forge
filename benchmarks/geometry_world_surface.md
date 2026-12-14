@@ -8,7 +8,7 @@ position transpose or host readback is required.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._world_surface import WorldSurface
+from taichi_forge.geometry._material.world_surface import WorldSurface
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 x = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], "f")

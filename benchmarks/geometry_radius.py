@@ -6,7 +6,7 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._radius import RadiusIndex
+from taichi_forge.geometry._index.radius import RadiusIndex
 
 from benchmarks.geometry_ray_precision import identity
 

@@ -10,7 +10,7 @@ from itertools import combinations
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._acd import _cross, _dot
+from taichi_forge.geometry._core.homogeneous import _cross, _dot
 
 
 def sample():

@@ -7,6 +7,8 @@ import time
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _ray_dispatch as _geo_ray_dispatch
+from taichi_forge.geometry._queries.triangle import _ray_policy as _geo_ray_policy
 
 from benchmarks.geometry_ray_boundary import arrays, endpoint_families
 from benchmarks.geometry_ray_precision import identity
@@ -15,7 +17,7 @@ from benchmarks.geometry_ray_precision import identity
 def measure(save, n=65536):
     assert n % 4096 == 0
     modes = ("r4", "mixed", "full")
-    policies = {m: ti.geometry._ray_policy(m) for m in modes}
+    policies = {m: _geo_ray_policy(m) for m in modes}
     mask = ti.ndarray(ti.i32, shape=n)
     output = ti.Vector.ndarray(4, ti.f32, shape=n)
     vec = ti.types.ndarray(ti.math.vec3, 1)
@@ -32,7 +34,7 @@ def measure(save, n=65536):
     ):
         for i in range(p.shape[0]):
             h = ti.select(flags[i] != 0, 1.0, 2.0)
-            ok, t, w, front, risk, integer = ti.geometry._ray_dispatch(
+            ok, t, w, front, risk, integer = _geo_ray_dispatch(
                 p[i], d[i], tri[i, 0], tri[i, 1], tri[i, 2], 0.0, h, policy
             )
             if ti.static(diagnostics):

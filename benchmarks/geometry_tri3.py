@@ -5,7 +5,7 @@ import json
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._tri3 import Tri3, _stretch
+from taichi_forge.geometry._differential.tri3 import Tri3, _stretch
 
 from benchmarks.geometry_chain import once, timed
 from benchmarks.geometry_ray_precision import identity

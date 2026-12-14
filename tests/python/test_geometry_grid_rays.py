@@ -1,17 +1,6 @@
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._grid_rays import (
-    ENDPOINT,
-    ENTER,
-    EXHAUSTED,
-    EXIT,
-    INVALID,
-    LEVEL,
-    MISS,
-    TOUCH,
-    UNCERTAIN,
-    GridRays,
-)
+from taichi_forge.geometry._queries.grid_rays import ENDPOINT, ENTER, EXHAUSTED, EXIT, INVALID, LEVEL, MISS, TOUCH, UNCERTAIN, GridRays
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

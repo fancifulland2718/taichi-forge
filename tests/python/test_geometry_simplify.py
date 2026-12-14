@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from taichi_forge.geometry._simplify import Simplifier, audit
+from taichi_forge.geometry._processing.simplify import Simplifier, audit
 
 from benchmarks.geometry_simplify import check_pin, flange, plate, properties
 from tests import test_utils

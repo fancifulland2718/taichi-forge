@@ -2,6 +2,8 @@
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _ray_dispatch as _geo_ray_dispatch
+from taichi_forge.geometry._queries.triangle import _ray_policy as _geo_ray_policy
 
 from benchmarks.geometry_ray_boundary import INTERVALS, adjacent, arrays, endpoint_families, exact, ORDERS
 from benchmarks.geometry_ray_precision import sweep
@@ -23,7 +25,7 @@ def compare(n, modes=("mixed", "full"), orders=ORDERS, families=None):
         dst: ti.types.ndarray(ti.f32, 2),
     ):
         for i in range(o.shape[0]):
-            ok, t, w, front, risk, integer = ti.geometry._ray_dispatch(
+            ok, t, w, front, risk, integer = _geo_ray_dispatch(
                 o[i], d[i], x[i, 0], x[i, 1], x[i, 2], lo, hi, policy
             )
             dst[i, 0] = ti.cast(ok, ti.f32)
@@ -48,7 +50,7 @@ def compare(n, modes=("mixed", "full"), orders=ORDERS, families=None):
                     front = (np.cross(b - a, c - a) * d).sum(1) < 0
                     fast = None
                     for mode in modes:
-                        evaluate(x, origins, dirs, lo, hi, ti.geometry._ray_policy(mode), out)
+                        evaluate(x, origins, dirs, lo, hi, _geo_ray_policy(mode), out)
                         y = out.to_numpy()
                         hit = y[:, 0] > 0
                         bad = hit != truth

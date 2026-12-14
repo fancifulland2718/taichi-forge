@@ -10,9 +10,9 @@ import numpy as np
 import taichi_forge as ti
 from scipy.optimize import linprog
 from scipy.spatial import ConvexHull
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._directional import directional
-from taichi_forge.geometry._normal_load import normal_map
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.directional import directional
+from taichi_forge.geometry._differential.normal_load import normal_map
 
 from benchmarks.geometry_directional import pad, ramp
 from benchmarks.geometry_ray_precision import identity

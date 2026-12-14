@@ -5,7 +5,7 @@ Run this example from the repository root with Forge on the Python path.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._isosurface import extract
+from taichi_forge.geometry._processing.isosurface import extract
 from benchmarks.geometry_isosurface import integrals, pick
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)

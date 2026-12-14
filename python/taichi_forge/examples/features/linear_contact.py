@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._queries import _project64
+from taichi_forge.geometry._queries.triangle import _project64
 
 CLEAR, CONTACT, INITIAL, UNRESOLVED, BAND, INVALID = range(6)
 

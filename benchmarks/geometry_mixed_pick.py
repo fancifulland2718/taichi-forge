@@ -7,10 +7,10 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._grid_rays import GridRays
-from taichi_forge.geometry._layers import Rays
-from taichi_forge.geometry._mixed_pick import MixedPick
-from taichi_forge.geometry._scene import Assets, Instances, Solid
+from taichi_forge.geometry._queries.grid_rays import GridRays
+from taichi_forge.geometry._queries.layers import Rays
+from taichi_forge.geometry._queries.mixed_pick import MixedPick
+from taichi_forge.geometry._collision.scene import Assets, Instances, Solid
 
 from benchmarks.geometry_grid_rays import batch
 from benchmarks.geometry_ray_precision import identity

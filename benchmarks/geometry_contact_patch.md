@@ -9,8 +9,8 @@ register an API or add a runtime dependency.
 import taichi_forge as ti
 from benchmarks.geometry_contact_patch import box
 from benchmarks.geometry_convex_pairs import identity_maps
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._contact_patch import contact_regions
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.contact_patch import contact_regions
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 p = identity_maps(1)

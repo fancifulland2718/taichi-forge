@@ -7,8 +7,8 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._directional import directional
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.directional import directional
 
 from benchmarks.geometry_convex_pairs import identity_maps, prism
 from benchmarks.geometry_ray_precision import identity

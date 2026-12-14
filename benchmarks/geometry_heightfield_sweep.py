@@ -8,10 +8,10 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_sweep import sweep
-from taichi_forge.geometry._heightfield_threshold import threshold
-from taichi_forge.geometry._sweep import CONTACT, INITIAL
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_sweep import sweep
+from taichi_forge.geometry._terrain.heightfield_threshold import threshold
+from taichi_forge.geometry._collision.sweep import CONTACT, INITIAL
 
 from benchmarks.geometry_heightfield_threshold import examples
 from benchmarks.geometry_ray_precision import identity

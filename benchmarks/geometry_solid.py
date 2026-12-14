@@ -5,10 +5,10 @@ from time import perf_counter as now
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._compound import UNKNOWN
-from taichi_forge.geometry._solid import Solid, _walk
-from taichi_forge.geometry._solid_exact import refine
-from taichi_forge.geometry._solid_screen import CertifiedSections
+from taichi_forge.geometry._collision.compound import UNKNOWN
+from taichi_forge.geometry._collision.solid import Solid, _walk
+from taichi_forge.geometry._collision.solid_exact import refine
+from taichi_forge.geometry._collision.solid_screen import CertifiedSections
 
 from benchmarks.geometry_acd_cross import seat
 from benchmarks.geometry_acd_fit import choose, fit_case

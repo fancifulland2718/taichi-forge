@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_segment import segments
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_segment import segments
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

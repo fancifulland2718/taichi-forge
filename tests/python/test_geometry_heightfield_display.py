@@ -2,8 +2,8 @@ from fractions import Fraction as F
 
 import numpy as np
 import pytest
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_display import display
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_display import display
 
 from benchmarks.geometry_heightfield_display_reference import audit, diagonal
 from tests import test_utils

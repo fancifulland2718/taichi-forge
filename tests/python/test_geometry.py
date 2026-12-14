@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.geometry._core.mesh import _Surface as _geo_Surface
 from tests import test_utils
 
 
@@ -236,7 +237,7 @@ def test_reordered_vertices_and_query_order(cycle):
     np.testing.assert_allclose(centers.to_numpy(), expected, atol=1e-6)
     s = mesh.boundary
     # Deliberately reverse the compact table, keeping the logical IDs.
-    reverse = ti.geometry._Surface(
+    reverse = _geo_Surface(
         mesh._topology, s.vertices.to_numpy()[::-1], s.source_face.to_numpy()[::-1], s.source_cell.to_numpy()[::-1]
     )
     attribute = mesh.vertex_field(ti.f32)

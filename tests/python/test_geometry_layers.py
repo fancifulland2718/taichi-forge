@@ -1,10 +1,10 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._layers import HIT, MISS, UNKNOWN, Rays
-from taichi_forge.geometry._queries import _double_rays
-from taichi_forge.geometry._scene import Assets, Instances
-from taichi_forge.geometry._solid import Solid
+from taichi_forge.geometry._queries.layers import HIT, MISS, UNKNOWN, Rays
+from taichi_forge.geometry._queries.triangle import _double_rays
+from taichi_forge.geometry._collision.scene import Assets, Instances
+from taichi_forge.geometry._collision.solid import Solid
 
 from benchmarks.geometry_convex_partition import extrude
 from tests import test_utils

@@ -9,7 +9,7 @@ independent reference, failure cases and transpose checks.
 ```python
 import taichi_forge as ti
 from benchmarks.geometry_area_window import bind, square
-from taichi_forge.geometry._area_window import AreaWindow
+from taichi_forge.geometry._material.area_window import AreaWindow
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 x, t = square(1)

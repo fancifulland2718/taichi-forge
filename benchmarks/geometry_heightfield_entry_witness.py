@@ -6,12 +6,12 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_entry import entries
-from taichi_forge.geometry._heightfield_entry_witness import contacts
-from taichi_forge.geometry._heightfield_screen import Screen
-from taichi_forge.geometry._heightfield_witness import FINE, STANDARD
-from taichi_forge.geometry._heightfield_witness import contacts as static
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_entry import entries
+from taichi_forge.geometry._terrain.heightfield_entry_witness import contacts
+from taichi_forge.geometry._terrain.heightfield_screen import Screen
+from taichi_forge.geometry._terrain.heightfield_witness import FINE, STANDARD
+from taichi_forge.geometry._terrain.heightfield_witness import contacts as static
 
 from benchmarks.geometry_heightfield_threshold import examples
 from benchmarks.geometry_ray_precision import identity

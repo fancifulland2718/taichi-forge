@@ -5,9 +5,9 @@ An internal **static** query. The parameter t runs from end A to end B at one po
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_segment import segments
-from taichi_forge.geometry._heightfield_segment_screen import screen
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_segment import segments
+from taichi_forge.geometry._terrain.heightfield_segment_screen import screen
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 x = np.linspace(-1, 1, 17, dtype="f")

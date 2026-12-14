@@ -2,7 +2,7 @@
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._acd import partition
+from taichi_forge.geometry._processing.acd import partition
 
 
 def sleeve(n=64, flip=False):
@@ -123,7 +123,7 @@ def validate_device(arch, x, t, pieces, repeat):
     from dataclasses import replace
     from time import perf_counter
 
-    from taichi_forge.geometry._acd_search import occupied_distances
+    from taichi_forge.geometry._processing.acd_search import occupied_distances
 
     from benchmarks.geometry_convex_partition import host_distance
     from benchmarks.geometry_ray_precision import identity

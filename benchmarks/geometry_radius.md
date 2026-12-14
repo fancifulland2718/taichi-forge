@@ -8,7 +8,7 @@ no physical wrapping, minimum image, material classification or visibility test.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._radius import RadiusIndex
+from taichi_forge.geometry._index.radius import RadiusIndex
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 m = RadiusIndex(4, 2, 0.5, capacity=12)

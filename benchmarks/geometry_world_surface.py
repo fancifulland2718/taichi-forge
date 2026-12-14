@@ -5,7 +5,7 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._world_surface import SphereBlocks, WorldSurface
+from taichi_forge.geometry._material.world_surface import SphereBlocks, WorldSurface
 
 from benchmarks.geometry_ray_precision import identity
 

@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._parametric import SurfaceData
-from taichi_forge.geometry._tri3 import Tri3
+from taichi_forge.geometry._core.parametric import SurfaceData
+from taichi_forge.geometry._differential.tri3 import Tri3
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

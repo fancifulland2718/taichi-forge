@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from numpy.polynomial import Polynomial as P
-from taichi_forge.geometry._heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield import Heightfield
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

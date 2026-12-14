@@ -8,7 +8,7 @@ and uses the existing static closed-triangle projection at rational times.
 from fractions import Fraction as F
 
 import numpy as np
-from taichi_forge.geometry._compound_exact import _triangle
+from taichi_forge.geometry._core.integer import _triangle
 
 
 def _units(x):

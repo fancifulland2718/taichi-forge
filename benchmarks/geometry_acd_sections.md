@@ -10,7 +10,7 @@ of poses before using a proxy. Use source triangles for rendering and mass.
 import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_acd_sections import sleeve
-from taichi_forge.geometry._acd import partition
+from taichi_forge.geometry._processing.acd import partition
 
 x, t = sleeve()
 top = ti.geometry.SurfaceTopology(len(x), t)

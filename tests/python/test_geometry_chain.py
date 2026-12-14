@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._chain import ChainIndex, Chains, envelope
+from taichi_forge.geometry._paths.chain import ChainIndex, Chains, envelope
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

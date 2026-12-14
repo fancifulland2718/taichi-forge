@@ -9,7 +9,7 @@ Keep the original triangles for rendering and mass.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._acd import partition
+from taichi_forge.geometry._processing.acd import partition
 from benchmarks.geometry_acd_extrusion import rotated
 
 x, faces = rotated(35)

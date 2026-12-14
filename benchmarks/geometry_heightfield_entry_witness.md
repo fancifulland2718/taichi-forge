@@ -7,8 +7,8 @@ available without any witness work.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_entry_witness import contacts
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_entry_witness import contacts
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 f = Heightfield(np.array([[.75, 0, .75]] * 2, "f"), (-1, 1), (-1, 1))

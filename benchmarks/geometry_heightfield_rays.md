@@ -14,8 +14,8 @@ python -m pytest -q tests/python/test_geometry_heightfield_rays.py
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_rays import first
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_rays import first
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 f = Heightfield(np.array([[2, -4], [-1, 2]], "f"), (0, 1), (0, 1))

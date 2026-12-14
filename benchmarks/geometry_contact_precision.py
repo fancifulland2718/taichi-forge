@@ -4,6 +4,7 @@ from fractions import Fraction
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _project64 as _geo_project64
 
 from benchmarks.geometry_ray_boundary import arrays
 from benchmarks.geometry_ray_precision import sweep
@@ -78,7 +79,7 @@ def compare(n):
                 d2 = ti.cast(0.0, ti.f64)
                 w, norm = ti.math.vec3(0.0), ti.math.vec3(0.0)
                 if ti.static(wide):
-                    weights, gap, dist = ti.geometry._project64(p[i], a, b, c)
+                    weights, gap, dist = _geo_project64(p[i], a, b, c)
                     d2 = dist
                     w = ti.cast(weights, ti.f32)
                     if dist > 0.0:

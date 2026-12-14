@@ -7,9 +7,9 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_entry import entries
-from taichi_forge.geometry._heightfield_sweep import Point, sweep
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_entry import entries
+from taichi_forge.geometry._terrain.heightfield_sweep import Point, sweep
 
 from benchmarks.geometry_heightfield_prefix import reached, verify
 from benchmarks.geometry_heightfield_threshold import examples

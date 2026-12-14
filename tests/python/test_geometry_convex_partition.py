@@ -1,4 +1,5 @@
 import numpy as np
+from taichi_forge.geometry._core import homogeneous as exact
 import pytest
 import taichi_forge as ti
 from tests import test_utils
@@ -7,7 +8,7 @@ pytest.importorskip("scipy")
 from scipy.spatial import ConvexHull
 
 from benchmarks.geometry_convex_partition import fixture, host_distance, pin_sweep, sweep, windows
-from taichi_forge.geometry._acd import partition
+from taichi_forge.geometry._processing.acd import partition
 from taichi_forge.examples.features.surface_moments import integrate
 
 
@@ -117,7 +118,7 @@ def test_bad_input_and_ambiguous_support():
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_internal_cut_search_and_reuse():
-    from taichi_forge.geometry._acd_search import CutSearch
+    from taichi_forge.geometry._processing.acd_search import CutSearch
 
     search = CutSearch(180, 12, depth=5)
     for kind, n in [("hole", 4), ("slot", 3), ("skew", 4), ("hole", 4)]:
@@ -144,7 +145,7 @@ def test_internal_cut_search_and_reuse():
     v, t = fixture()
     short = cook(v, t, 4, search=CutSearch(2, 1))
     assert short.status == "inconclusive" and "capacity" in short.reason and not short.pieces
-    from taichi_forge.geometry._acd_search import occupied_distances
+    from taichi_forge.geometry._processing.acd_search import occupied_distances
 
     pieces = cook(v, t, 4, search=search).pieces
     v = np.concatenate([p.vertices[p.triangles] for p in pieces]).astype("f")
@@ -176,7 +177,7 @@ def test_precision_at_shared_section_and_partial_fill():
 
 
 def test_broad_phase_inclusive_chunk_boundary():
-    from taichi_forge.geometry._acd import _pairs
+    from taichi_forge.geometry._processing.acd import _pairs
 
     # Exercise a dense active interval longer than a chunk and many tied ends.
     rng = np.random.default_rng(77)
@@ -193,12 +194,12 @@ def test_broad_phase_inclusive_chunk_boundary():
 
 
 def test_shared_features_do_not_hide_extra_intersections():
-    from taichi_forge.geometry import _acd as ac
+    from taichi_forge.geometry._processing import acd as ac
 
     def pair(x, t):
-        pts = list(map(ac._lift, x))
+        pts = list(map(exact._lift, x))
         poly = [tuple(pts[i] for i in tri) for tri in t]
-        ac._embedded(x, np.array(t), poly, [ac._plane(*q) for q in poly])
+        ac._embedded(x, np.array(t), poly, [exact._plane(*q) for q in poly])
 
     # Shared edge, but an overlapping coplanar fold.
     x = np.array([[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, 0], [1, -1, 0]], float)
@@ -214,7 +215,7 @@ def test_shared_features_do_not_hide_extra_intersections():
 
 
 def test_large_cost_ranking_against_scalar_oracle(monkeypatch):
-    from taichi_forge.geometry import _acd as ac
+    from taichi_forge.geometry._processing import acd as ac
 
     x, t = windows(6)
     expected = cook(x, t, 9)
@@ -230,7 +231,7 @@ def test_large_cost_ranking_against_scalar_oracle(monkeypatch):
 
 
 def test_already_convex_requires_strict_support(monkeypatch):
-    from taichi_forge.geometry import _acd as ac
+    from taichi_forge.geometry._processing import acd as ac
 
     k = np.arange(162)
     z = 1.0 - 2.0 * (k + 0.5) / len(k)

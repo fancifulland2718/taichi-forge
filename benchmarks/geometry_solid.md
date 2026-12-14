@@ -9,8 +9,8 @@ import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_acd_cross import shifted
 from benchmarks.geometry_acd_fit import choose, fit_case
-from taichi_forge.geometry._solid import Solid, UNKNOWN
-from taichi_forge.geometry._solid_screen import CertifiedSections
+from taichi_forge.geometry._collision.solid import Solid, UNKNOWN
+from taichi_forge.geometry._collision.solid_screen import CertifiedSections
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 x, t = shifted()

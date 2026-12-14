@@ -10,9 +10,9 @@ import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_directional import pad, ramp
 from benchmarks.geometry_normal_load import solve
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._directional import directional
-from taichi_forge.geometry._normal_load import normal_map
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.directional import directional
+from taichi_forge.geometry._differential.normal_load import normal_map
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 a = Compound([pad(-900, -128), pad(128, 900)], 1)

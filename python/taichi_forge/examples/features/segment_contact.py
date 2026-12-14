@@ -14,7 +14,7 @@ from taichi_forge.examples.features.linear_contact import (
     _ordinary,
     _opposite_signs,
 )
-from taichi_forge.geometry._queries import _segment
+from taichi_forge.geometry._queries.triangle import _segment
 
 
 @ti.func

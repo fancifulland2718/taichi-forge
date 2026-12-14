@@ -2,6 +2,8 @@
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _finish_ray as _geo_finish_ray
+from taichi_forge.geometry._queries.triangle import _ray_hit as _geo_ray_hit
 
 from benchmarks.geometry_ray_boundary import ORDERS, arrays, exact
 from benchmarks.geometry_ray_precision import sweep
@@ -54,7 +56,7 @@ def compare(n=6):
         for i in range(o.shape[0]):
             lo, hi = bounds[i][0], bounds[i][1]
             for j in ti.static(range(2)):
-                h = ti.geometry._finish_ray(ti.geometry._ray_hit(hi))
+                h = _geo_finish_ray(_geo_ray_hit(hi))
                 if ti.static(j == 0):
                     h = s.ray_cast(o[i], d[i], x, lo, hi)
                 else:

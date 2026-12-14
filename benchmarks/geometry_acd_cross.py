@@ -2,8 +2,8 @@
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._acd import _Unresolved
-from taichi_forge.geometry._acd_cross import CrossSections, Limits
+from taichi_forge.geometry._core.homogeneous import _Unresolved
+from taichi_forge.geometry._processing.acd_cross import CrossSections, Limits
 
 from benchmarks.geometry_acd_fit import (
     Choice,

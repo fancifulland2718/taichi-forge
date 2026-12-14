@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._contact_patch import contact_regions
-from taichi_forge.geometry._directional import directional
-from taichi_forge.geometry._solid import Solid
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.contact_patch import contact_regions
+from taichi_forge.geometry._collision.directional import directional
+from taichi_forge.geometry._collision.solid import Solid
 
 from benchmarks.geometry_convex_pairs import identity_maps, prism
 from tests import test_utils

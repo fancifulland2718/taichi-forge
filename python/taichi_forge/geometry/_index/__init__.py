@@ -1,0 +1,1 @@
+"""Geometry index internals."""

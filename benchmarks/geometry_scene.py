@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._scene import Assets, Instances
-from taichi_forge.geometry._solid import Solid
-from taichi_forge.geometry._sweep import sweep
-from taichi_forge.geometry._sweep_exact import resolve
+from taichi_forge.geometry._collision.scene import Assets, Instances
+from taichi_forge.geometry._collision.solid import Solid
+from taichi_forge.geometry._collision.sweep import sweep
+from taichi_forge.geometry._collision.sweep_exact import resolve
 
 from benchmarks.geometry_acd_cross import shifted
 from benchmarks.geometry_convex_partition import extrude

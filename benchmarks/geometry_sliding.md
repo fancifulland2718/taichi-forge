@@ -8,7 +8,7 @@ a Python file to see the two weight derivatives for the scalar attribute
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._sliding import OK, contact_frame, contact_jvp, ray_frame, ray_jvp
+from taichi_forge.geometry._differential.sliding import OK, contact_frame, contact_jvp, ray_frame, ray_jvp
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 mesh = ti.Mesh(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], "f"), np.array([[0, 1, 2]]))

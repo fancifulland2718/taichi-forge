@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._tet_embedding import TetIndex
-from taichi_forge.geometry._tet_witness import WitnessFrame, distinct
+from taichi_forge.geometry._material.tet_embedding import TetIndex
+from taichi_forge.geometry._material.tet_witness import WitnessFrame, distinct
 
 from benchmarks.geometry_tet_embedding import example, irregular
 from benchmarks.geometry_tet_witness import candidates, nearest, sphere

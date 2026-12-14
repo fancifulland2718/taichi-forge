@@ -1,10 +1,10 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._acd import Piece
-from taichi_forge.geometry._compound import CLEAR, HIT, UNKNOWN, Compound
-from taichi_forge.geometry._convex_pairs import clearance
-from taichi_forge.geometry._queries import _double_rays
+from taichi_forge.geometry._processing.acd import Piece
+from taichi_forge.geometry._collision.compound import CLEAR, HIT, UNKNOWN, Compound
+from taichi_forge.geometry._collision.convex_pairs import clearance
+from taichi_forge.geometry._queries.triangle import _double_rays
 
 from benchmarks.geometry_convex_partition import build, extrude
 from tests import test_utils

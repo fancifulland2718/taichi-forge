@@ -1,22 +1,8 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._hinge import (
-    BOUNDARY,
-    COLLAPSED,
-    NONMANIFOLD,
-    OK,
-    SINGULAR,
-    WINDING,
-    HingeTable,
-    face,
-    face_jvp,
-    face_vjp,
-    hinge,
-    hinge_jvp,
-    scatter_hinge,
-)
-from taichi_forge.geometry._parametric import SurfaceData
+from taichi_forge.geometry._differential.hinge import BOUNDARY, COLLAPSED, NONMANIFOLD, OK, SINGULAR, WINDING, HingeTable, face, face_jvp, face_vjp, hinge, hinge_jvp, scatter_hinge
+from taichi_forge.geometry._core.parametric import SurfaceData
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

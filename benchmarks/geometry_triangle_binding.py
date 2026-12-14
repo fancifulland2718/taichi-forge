@@ -3,7 +3,7 @@
 from time import perf_counter
 
 import numpy as np
-from taichi_forge.geometry._triangle_binding import bind
+from taichi_forge.geometry._material.triangle_binding import bind
 
 
 def enumerate_feet(rest, triangles, points):

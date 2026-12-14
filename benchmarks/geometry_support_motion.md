@@ -6,7 +6,7 @@ evaluation uses the existing device f32 operators. No default changes.
 
 ```python
 import numpy as np
-from taichi_forge.geometry._support_motion import SupportMotion
+from taichi_forge.geometry._differential.support_motion import SupportMotion
 
 x = np.array([[0,0,0], [1,0,0], [0,1,-1], [0,-1,-1]], "f")
 p = np.array([.5, .25, 1.], "f")

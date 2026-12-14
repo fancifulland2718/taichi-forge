@@ -6,8 +6,8 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._chain import ChainIndex, Chains
-from taichi_forge.geometry._tube import Tube
+from taichi_forge.geometry._paths.chain import ChainIndex, Chains
+from taichi_forge.geometry._paths.tube import Tube
 
 from benchmarks.geometry_ray_precision import identity
 

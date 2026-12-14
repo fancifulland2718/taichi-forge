@@ -7,9 +7,9 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._acd import Piece
-from taichi_forge.geometry._compound import UNKNOWN, Compound, _pack
-from taichi_forge.geometry._compound_exact import refine, source_witness
+from taichi_forge.geometry._processing.acd import Piece
+from taichi_forge.geometry._collision.compound import UNKNOWN, Compound, _pack
+from taichi_forge.geometry._collision.compound_exact import refine, source_witness
 
 from benchmarks.geometry_acd_cross import build, seat, shifted
 from benchmarks.geometry_acd_cross_projection import sample

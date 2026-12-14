@@ -7,7 +7,7 @@ depends on which measure the face scalar represents.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._tri3 import Tri3
+from taichi_forge.geometry._differential.tri3 import Tri3
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 rest = np.array([[0, 0, 0], [2, 0, 0], [0, 1, 0], [0, -9, 0]], "f")

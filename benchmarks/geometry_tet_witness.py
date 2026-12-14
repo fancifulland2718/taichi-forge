@@ -6,9 +6,9 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._queries import closest_point_triangle
-from taichi_forge.geometry._tet_embedding import TetIndex
-from taichi_forge.geometry._tet_witness import WitnessFrame, distinct
+from taichi_forge.geometry._queries.triangle import closest_point_triangle
+from taichi_forge.geometry._material.tet_embedding import TetIndex
+from taichi_forge.geometry._material.tet_witness import WitnessFrame, distinct
 
 from benchmarks.geometry_ray_precision import identity
 from benchmarks.geometry_tet_embedding import example, irregular

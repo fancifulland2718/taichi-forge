@@ -8,7 +8,7 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._tet_embedding import TetIndex
+from taichi_forge.geometry._material.tet_embedding import TetIndex
 
 from benchmarks.geometry_ray_precision import identity
 

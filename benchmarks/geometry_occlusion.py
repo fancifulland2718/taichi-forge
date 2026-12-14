@@ -7,6 +7,7 @@ import time
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _ray_hit as _geo_ray_hit
 
 
 def measure(n=128, count=4096, frames=51):
@@ -27,7 +28,7 @@ def measure(n=128, count=4096, frames=51):
 
     @ti.kernel
     def visits(any_hit: ti.template(), hi: ti.f32) -> ti.math.ivec2:
-        _, nodes, leaves = tree._walk(o, x, ti.geometry._ray_hit(hi), True, d, 0.0, any_hit, True)
+        _, nodes, leaves = tree._walk(o, x, _geo_ray_hit(hi), True, d, 0.0, any_hit, True)
         return ti.math.ivec2(nodes, leaves)
 
     rows = {}

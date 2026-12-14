@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._tet_embedding import TetIndex
+from taichi_forge.geometry._material.tet_embedding import TetIndex
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

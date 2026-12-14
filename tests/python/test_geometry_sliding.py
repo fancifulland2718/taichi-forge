@@ -1,25 +1,7 @@
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._features import triangle_sphere
-from taichi_forge.geometry._sliding import (
-    CLIPPED,
-    GRAZING,
-    OK,
-    STALE,
-    THIN,
-    TRANSITION,
-    UNCERTAIN,
-    ZERO_DISTANCE,
-    attribute_jvp,
-    attribute_vjp,
-    contact_frame,
-    contact_jvp,
-    contact_vjp,
-    ray_frame,
-    ray_jvp,
-    ray_vjp,
-    scatter_positions,
-)
+from taichi_forge.geometry._queries.features import triangle_sphere
+from taichi_forge.geometry._differential.sliding import CLIPPED, GRAZING, OK, STALE, THIN, TRANSITION, UNCERTAIN, ZERO_DISTANCE, attribute_jvp, attribute_vjp, contact_frame, contact_jvp, contact_vjp, ray_frame, ray_jvp, ray_vjp, scatter_positions
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

@@ -5,8 +5,9 @@ from dataclasses import dataclass
 import numpy as np
 import taichi_forge as ti
 from scipy.spatial import QhullError
-from taichi_forge.geometry._acd import Partition, _Unresolved
-from taichi_forge.geometry._acd_sections import SectionBuilder
+from taichi_forge.geometry._processing.acd import Partition
+from taichi_forge.geometry._core.homogeneous import _Unresolved
+from taichi_forge.geometry._processing.acd_sections import SectionBuilder
 
 from benchmarks.geometry_acd_sections import sleeve, witnesses
 from benchmarks.geometry_acd_sweeps import check, lower_bound

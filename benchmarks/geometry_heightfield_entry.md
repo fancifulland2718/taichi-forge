@@ -9,8 +9,8 @@ calling the integer host query directly.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_entry import entries
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_entry import entries
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 f = Heightfield(np.array([[0, 0], [0, 1]], "f"), (0, 1), (0, 1))

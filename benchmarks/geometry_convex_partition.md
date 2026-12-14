@@ -12,8 +12,8 @@ hull proposal. From the checkout, run the example below or the benchmark.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._acd import partition
-from taichi_forge.geometry._acd_search import CutSearch
+from taichi_forge.geometry._processing.acd import partition
+from taichi_forge.geometry._processing.acd_search import CutSearch
 from benchmarks.geometry_convex_partition import fixture, pin_sweep
 
 ti.init(arch=ti.cpu, enable_fallback=False)

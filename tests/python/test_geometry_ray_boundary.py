@@ -3,6 +3,7 @@
 import numpy as np
 
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _ray_triangle as _geo_ray_triangle
 from benchmarks.geometry_ray_boundary import arrays, exact, measure
 from tests import test_utils
 
@@ -35,7 +36,7 @@ def test_held_out_planes():
         dst: ti.types.ndarray(ti.f32, 2),
     ):
         for i in range(o.shape[0]):
-            ok, t, _, front = ti.geometry._ray_triangle(o[i], v[i], x[i, 0], x[i, 1], x[i, 2], -1.0, 0.5)
+            ok, t, _, front = _geo_ray_triangle(o[i], v[i], x[i, 0], x[i, 1], x[i, 2], -1.0, 0.5)
             dst[i, 0] = ti.cast(ok, ti.f32)
             dst[i, 1] = t
             dst[i, 2] = ti.cast(front, ti.f32)

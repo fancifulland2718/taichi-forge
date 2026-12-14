@@ -9,7 +9,7 @@ coordinate-based welding is performed.
 
 ```python
 from benchmarks.geometry_simplify import plate
-from taichi_forge.geometry._simplify import Simplifier
+from taichi_forge.geometry._processing.simplify import Simplifier
 
 x, t = plate()
 builder = Simplifier(x, t, protected=[0, 1])

@@ -4,10 +4,10 @@ from fractions import Fraction as F
 
 import numpy as np
 import pytest
-from taichi_forge.geometry._heightfield import Heightfield, _split
-from taichi_forge.geometry._heightfield_sweep import sweep
-from taichi_forge.geometry._sweep import CLEAR, CONTACT, INITIAL, UNKNOWN
-from taichi_forge.geometry._sweep_exact import _features
+from taichi_forge.geometry._terrain.heightfield import Heightfield, _split
+from taichi_forge.geometry._terrain.heightfield_sweep import sweep
+from taichi_forge.geometry._collision.sweep import CLEAR, CONTACT, INITIAL, UNKNOWN
+from taichi_forge.geometry._collision.sweep_exact import _features
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

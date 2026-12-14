@@ -6,9 +6,9 @@ from decimal import localcontext
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_entry_witness import contacts
-from taichi_forge.geometry._heightfield_witness import FINE, STANDARD
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_entry_witness import contacts
+from taichi_forge.geometry._terrain.heightfield_witness import FINE, STANDARD
 
 from benchmarks.geometry_heightfield_prefix import verify
 from benchmarks.geometry_heightfield_threshold import examples

@@ -6,7 +6,7 @@ import pytest
 
 import taichi_forge as ti
 from taichi_forge.examples.features.linear_contact import BAND, CLEAR, CONTACT, INITIAL, INVALID, UNRESOLVED, query
-from taichi_forge.geometry._queries import _double_rays
+from taichi_forge.geometry._queries.triangle import _double_rays
 from tests import test_utils
 
 ARCHS = [ti.cpu, ti.cuda, ti.vulkan]

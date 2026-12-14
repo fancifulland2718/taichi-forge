@@ -8,9 +8,9 @@ from time import perf_counter
 import numpy as np
 import taichi_forge as ti
 from taichi_forge.examples.features.surface_moments import inertia, integrate
-from taichi_forge.geometry._simplify import Simplifier, audit
-from taichi_forge.geometry._solid import Solid
-from taichi_forge.geometry._sweep import sweep
+from taichi_forge.geometry._processing.simplify import Simplifier, audit
+from taichi_forge.geometry._collision.solid import Solid
+from taichi_forge.geometry._collision.sweep import sweep
 
 from benchmarks.geometry_ray_precision import identity
 

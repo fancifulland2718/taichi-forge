@@ -6,9 +6,9 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._layers import UNKNOWN, Rays
-from taichi_forge.geometry._scene import Assets, Instances
-from taichi_forge.geometry._solid import Solid
+from taichi_forge.geometry._queries.layers import UNKNOWN, Rays
+from taichi_forge.geometry._collision.scene import Assets, Instances
+from taichi_forge.geometry._collision.solid import Solid
 
 from benchmarks.geometry_acd_cross import shifted
 from benchmarks.geometry_convex_partition import extrude

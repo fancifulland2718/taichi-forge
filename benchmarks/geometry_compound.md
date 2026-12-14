@@ -7,8 +7,8 @@ nearby feature. Keep a manifold generator for simultaneous constraints.
 import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_compound import guide
-from taichi_forge.geometry._compound import Compound, UNKNOWN
-from taichi_forge.geometry._compound_exact import source_witness
+from taichi_forge.geometry._collision.compound import Compound, UNKNOWN
+from taichi_forge.geometry._collision.compound_exact import source_witness
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 parts, rows, x, t = guide("seat")

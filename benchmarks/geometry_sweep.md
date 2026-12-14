@@ -9,8 +9,8 @@ owns response, simultaneous constraints and any subsequent path.
 import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_acd_cross import shifted
-from taichi_forge.geometry._solid import Solid
-from taichi_forge.geometry._sweep import sweep, UNKNOWN
+from taichi_forge.geometry._collision.solid import Solid
+from taichi_forge.geometry._collision.sweep import sweep, UNKNOWN
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 x, triangles = shifted()

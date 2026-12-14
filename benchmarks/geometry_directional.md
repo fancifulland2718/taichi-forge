@@ -8,8 +8,8 @@ first support after a minimum translation.
 ```python
 import taichi_forge as ti
 from benchmarks.geometry_directional import pad, ramp
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._directional import directional
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.directional import directional
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 a = Compound([pad(-900, -128), pad(128, 900)], 1)

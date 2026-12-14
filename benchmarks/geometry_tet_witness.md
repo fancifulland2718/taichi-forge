@@ -8,8 +8,8 @@ on a current piece and pull its barycentrics back through that binding.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._tet_embedding import TetIndex
-from taichi_forge.geometry._tet_witness import WitnessFrame
+from taichi_forge.geometry._material.tet_embedding import TetIndex
+from taichi_forge.geometry._material.tet_witness import WitnessFrame
 from benchmarks.geometry_tet_embedding import example
 from benchmarks.geometry_tet_witness import sphere
 

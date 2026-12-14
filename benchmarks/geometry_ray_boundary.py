@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _ray_dispatch as _geo_ray_dispatch
 
 TRI = np.array([[0, 0, 0], [1, 0, 1], [0, 1, 2]], np.float32)
 INTERVALS = ((0, 2), (0, 1), (1, 2), (1, 1))
@@ -116,7 +117,7 @@ def measure(full=True, mode="r4"):
     @ti.kernel
     def evaluate(o: vec, d: vec, out: dst, lo: ti.f32, hi: ti.f32):
         for i in range(o.shape[0]):
-            valid, t, _, _, uncertain, refined = ti.geometry._ray_dispatch(
+            valid, t, _, _, uncertain, refined = _geo_ray_dispatch(
                 o[i], d[i], x[0], x[1], x[2], lo, hi, ti.static(s._policy)
             )
             scan = s.ray_cast(o[i], d[i], x, lo, hi)
@@ -132,7 +133,7 @@ def measure(full=True, mode="r4"):
     @ti.kernel
     def primitives(tri: ti.types.ndarray(ti.math.vec3, 2), o: vec, d: vec, out: dst):
         for i in range(o.shape[0]):
-            ok, t, _, _, _, _ = ti.geometry._ray_dispatch(
+            ok, t, _, _, _, _ = _geo_ray_dispatch(
                 o[i], d[i], tri[i, 0], tri[i, 1], tri[i, 2], 0.0, 2.0, ti.static(s._policy)
             )
             out[i, 0] = ti.cast(ok, ti.f32)

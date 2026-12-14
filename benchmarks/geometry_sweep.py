@@ -8,9 +8,9 @@ from time import perf_counter as now
 import numpy as np
 import taichi_forge as ti
 from taichi_forge.examples.features import linear_contact as old
-from taichi_forge.geometry._solid import Solid
-from taichi_forge.geometry._sweep import CLEAR, CONTACT, INITIAL, UNKNOWN, sweep
-from taichi_forge.geometry._sweep_exact import resolve
+from taichi_forge.geometry._collision.solid import Solid
+from taichi_forge.geometry._collision.sweep import CLEAR, CONTACT, INITIAL, UNKNOWN, sweep
+from taichi_forge.geometry._collision.sweep_exact import resolve
 
 from benchmarks.geometry_acd_cross import seat
 from benchmarks.geometry_compound import guide

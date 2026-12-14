@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._isosurface import CellScan, extract, face_segments
+from taichi_forge.geometry._processing.isosurface import CellScan, extract, face_segments
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

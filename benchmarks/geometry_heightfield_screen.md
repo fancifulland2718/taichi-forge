@@ -5,8 +5,8 @@ Run `python -m benchmarks.geometry_heightfield_screen cuda` from a Forge checkou
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_screen import Screen
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_screen import Screen
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 terrain = Heightfield(np.array([[1, -1], [-1, 1]], "f"), (0, 1), (0, 1))

@@ -2,7 +2,7 @@
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._acd import partition
+from taichi_forge.geometry._processing.acd import partition
 
 
 def windows(n=2):
@@ -157,7 +157,7 @@ def timing(fn, n, sync=False):
 
 def profile(arch):
     from benchmarks.geometry_ray_precision import identity
-    from taichi_forge.geometry._acd_search import CutSearch, occupied_distances
+    from taichi_forge.geometry._processing.acd_search import CutSearch, occupied_distances
     from time import perf_counter
     import tracemalloc
 

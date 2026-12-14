@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._material_rows import MaterialRows, sample_hit
-from taichi_forge.geometry._tet_embedding import TetIndex
-from taichi_forge.geometry._world_surface import WorldSurface
+from taichi_forge.geometry._material.rows import MaterialRows, sample_hit
+from taichi_forge.geometry._material.tet_embedding import TetIndex
+from taichi_forge.geometry._material.world_surface import WorldSurface
 
 from benchmarks.geometry_tet_embedding import example
 from tests import test_utils

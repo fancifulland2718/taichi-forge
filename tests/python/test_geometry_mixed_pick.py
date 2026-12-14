@@ -1,20 +1,9 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._grid_rays import (
-    ENDPOINT,
-    ENTER,
-    EXHAUSTED,
-    EXIT,
-    INVALID,
-    LEVEL,
-    MISS,
-    TOUCH,
-    UNCERTAIN,
-    GridRays,
-)
-from taichi_forge.geometry._mixed_pick import TRIANGLE, MixedPick
-from taichi_forge.geometry._scene import Assets, Instances, Solid
+from taichi_forge.geometry._queries.grid_rays import ENDPOINT, ENTER, EXHAUSTED, EXIT, INVALID, LEVEL, MISS, TOUCH, UNCERTAIN, GridRays
+from taichi_forge.geometry._queries.mixed_pick import TRIANGLE, MixedPick
+from taichi_forge.geometry._collision.scene import Assets, Instances, Solid
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

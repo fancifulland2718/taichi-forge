@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._sweep_exact import resolve
+from taichi_forge.geometry._collision.sweep_exact import resolve
 
 from benchmarks.geometry_acd_cross import shifted
 from benchmarks.geometry_sweep import bore
@@ -38,7 +38,7 @@ def run():
         delta = z.astype(float) - q[:, 2] - out[:, 2] * (q[:, 5].astype(float) - q[:, 2])
         xyz = q[26, :3].copy()
         xyz[2] = z[26]
-        from taichi_forge.geometry._compound_exact import source_witness
+        from taichi_forge.geometry._collision.compound_exact import source_witness
 
         gap = np.sqrt(source_witness(x, t, xyz)[3]) - float(q[26, 6])
         print(name, (hit & (delta > 0)).sum(), "max nm", delta[hit].max() * 1e9, "gap 26 nm", gap * 1e9)

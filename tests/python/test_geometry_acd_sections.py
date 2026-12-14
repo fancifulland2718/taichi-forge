@@ -4,8 +4,10 @@ from collections import Counter
 from itertools import combinations
 
 import numpy as np
+from taichi_forge.geometry._core import homogeneous as exact
 import pytest
-from taichi_forge.geometry import _acd, _acd_sections
+from taichi_forge.geometry._processing import acd as _acd
+from taichi_forge.geometry._processing import acd_sections as _acd_sections
 
 from benchmarks.geometry_acd_sections import (
     build,
@@ -96,9 +98,9 @@ def test_abstention_and_exact_recovery():
     assert build(x, t[:-1]).status == "rejected"
     assert build(x, t[:, ::-1]).status == "rejected"
     # A locally valid stored hull is not a certificate for the compound.
-    pts = [_acd._lift(x[i * 64 + j]) for i in range(5) for j in (16, 17, 18)]
+    pts = [exact._lift(x[i * 64 + j]) for i in range(5) for j in (16, 17, 18)]
     cell, _ = _acd_sections._local_hull(pts)
-    assert all(_acd._dot(q, p) <= 0 for p in cell for q in pts)
+    assert all(exact._dot(q, p) <= 0 for p in cell for q in pts)
     assert _acd._six_volume(cell.values()) > 0
 
 

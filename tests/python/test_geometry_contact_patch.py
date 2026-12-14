@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
-from taichi_forge.geometry._acd import Piece
-from taichi_forge.geometry._compound import CLEAR, HIT, Compound
-from taichi_forge.geometry._contact_patch import contact_regions
+from taichi_forge.geometry._processing.acd import Piece
+from taichi_forge.geometry._collision.compound import CLEAR, HIT, Compound
+from taichi_forge.geometry._collision.contact_patch import contact_regions
 
 from benchmarks.geometry_convex_pairs import axial, identity_maps, prism
 from tests import test_utils

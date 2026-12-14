@@ -1,14 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._chain_pairs import (
-    KEEP,
-    ONE_RING,
-    SHARED,
-    TOO_FAR,
-    UNRESOLVED,
-    ChainPairs,
-)
+from taichi_forge.geometry._paths.chain_pairs import KEEP, ONE_RING, SHARED, TOO_FAR, UNRESOLVED, ChainPairs
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

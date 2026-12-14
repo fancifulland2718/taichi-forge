@@ -1,16 +1,8 @@
 import numpy as np
 import pytest
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_screen import Screen
-from taichi_forge.geometry._heightfield_witness import (
-    CLUSTER,
-    FINE,
-    MULTIPLE,
-    UNIQUE,
-    WORK,
-    ZERO,
-    contacts,
-)
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_screen import Screen
+from taichi_forge.geometry._terrain.heightfield_witness import CLUSTER, FINE, MULTIPLE, UNIQUE, WORK, ZERO, contacts
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

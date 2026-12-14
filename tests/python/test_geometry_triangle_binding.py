@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._material_rows import MaterialRows
-from taichi_forge.geometry._triangle_binding import bind
-from taichi_forge.geometry._world_surface import WorldSurface
+from taichi_forge.geometry._material.rows import MaterialRows
+from taichi_forge.geometry._material.triangle_binding import bind
+from taichi_forge.geometry._material.world_surface import WorldSurface
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

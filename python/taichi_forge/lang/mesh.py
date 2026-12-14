@@ -525,10 +525,12 @@ class Mesh:
     def __init__(self, vertices=None, elements=None, *, vertex_map=None):
         if vertices is None and elements is None and vertex_map is None:
             return  # Legacy namespace construction, e.g. Mesh().load_meta(...).
-        from taichi_forge import geometry
+        from taichi_forge.geometry._core.storage import _positions
 
-        self._positions = geometry._positions(vertices)
-        self._topology = geometry._Topology(self._positions.shape[0], elements, vertex_map)
+        from taichi_forge.geometry._core.mesh import _Topology
+
+        self._positions = _positions(vertices)
+        self._topology = _Topology(self._positions.shape[0], elements, vertex_map)
 
     @property
     def positions(self):
@@ -566,11 +568,11 @@ class Mesh:
 
     def with_positions(self, vertices):
         """Bind another configuration without changing a captured kernel."""
-        from taichi_forge import geometry
+        from taichi_forge.geometry._core.storage import _positions
 
         other = type(self).__new__(type(self))
         other._topology = self._topology
-        other._positions = geometry._positions(vertices, self._topology.count)
+        other._positions = _positions(vertices, self._topology.count)
         return other
 
     def vertex_field(self, dtype):
@@ -586,7 +588,7 @@ class Mesh:
         A MeshTaichi attribute proxy already maps global vertex IDs. Do not
         apply its g2r map again. Without an attribute, use the file positions.
         """
-        from taichi_forge import geometry
+        from taichi_forge.geometry._core.storage import _positions
 
         if not isinstance(instance, MeshInstance):
             raise TypeError("expected a MeshInstance")
@@ -597,10 +599,12 @@ class Mesh:
             raise ValueError("MeshInstance requires a cell or face to vertex relation")
         count = len(instance.cells if order == 3 else instance.faces)
         indices = np.empty((count, order + 1), dtype=np.int32)
-        geometry._copy_connectivity(instance, order, indices)
+        from taichi_forge.geometry._core.mesh import _copy_connectivity
+
+        _copy_connectivity(instance, order, indices)
         if positions is None:
             positions = instance.get_position_as_numpy()
-        return cls(geometry._positions(positions, len(instance.verts)), indices)
+        return cls(_positions(positions, len(instance.verts)), indices)
 
     @staticmethod
     def _create_instance(metadata: MeshMetadata) -> MeshInstance:

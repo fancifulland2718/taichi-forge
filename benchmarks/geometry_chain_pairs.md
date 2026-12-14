@@ -7,8 +7,8 @@ right, the nearest query alone would lose the left contact.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._chain import Chains
-from taichi_forge.geometry._chain_pairs import ChainPairs
+from taichi_forge.geometry._paths.chain import Chains
+from taichi_forge.geometry._paths.chain_pairs import ChainPairs
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 p = np.array([[-80, -150, 0], [-80, 150, 0], [80, 150, 0], [80, -150, 0]], "f")

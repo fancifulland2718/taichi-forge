@@ -5,8 +5,8 @@ import json
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._hinge import HingeTable, _from_faces, face, hinge, hinge_jvp
-from taichi_forge.geometry._storage import _field
+from taichi_forge.geometry._differential.hinge import HingeTable, _from_faces, face, hinge, hinge_jvp
+from taichi_forge.geometry._core.storage import _field
 
 from benchmarks.geometry_chain import once, timed
 from benchmarks.geometry_ray_precision import identity

@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.geometry._index.bvh import _BVH as _geo_BVH
 from tests import test_utils
 from tests.python.test_geometry import ARCHS, _ell, _reference
 
@@ -169,4 +170,4 @@ def test_depth_guard():
         count = (1 << 30) + 1
 
     with pytest.raises(ValueError, match="30-level"):
-        ti.geometry._BVH(TooLarge(), None)
+        _geo_BVH(TooLarge(), None)

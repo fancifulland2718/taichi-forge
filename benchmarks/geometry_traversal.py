@@ -6,6 +6,9 @@ from pathlib import Path
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._index.bvh import _BVH as _geo_BVH
+from taichi_forge.geometry._queries.triangle import _empty_hit as _geo_empty_hit
+from taichi_forge.geometry._queries.triangle import _ray_dispatch as _geo_ray_dispatch
 
 from benchmarks.geometry_frame import once, sheet
 from benchmarks.geometry_ray_precision import identity
@@ -14,7 +17,7 @@ from benchmarks.geometry_ray_precision import identity
 @ti.data_oriented
 class CountRay:
     # Reuse real traversal (including pending siblings and early termination).
-    _walk = ti.geometry._BVH._walk
+    _walk = _geo_BVH._walk
 
     def __init__(self, tree):
         self.tree = tree
@@ -29,7 +32,7 @@ class CountRay:
     @ti.func
     def _ray_candidate(self, o, d, pos: ti.template(), i, lo, hi, hit):
         ids = self.tree.surface.indices(i)
-        _ok, _depth, _weights, _front, risk, integer = ti.geometry._ray_dispatch(
+        _ok, _depth, _weights, _front, risk, integer = _geo_ray_dispatch(
             o,
             d,
             pos[ids[0]],
@@ -107,7 +110,7 @@ def inspect_order(nx=256, n=4096, candidate=False):
                 if ti.static(candidate):
                     out[0, i] = probe.contacts(p, x)
                 else:
-                    _, nodes, leaves = tree._walk(p, x, ti.geometry._empty_hit(-1.0), False, p, 0.0, False, True)
+                    _, nodes, leaves = tree._walk(p, x, _geo_empty_hit(-1.0), False, p, 0.0, False, True)
                     out[0, i] = ti.math.ivec4(nodes, leaves, 0, 0)
             elif ti.static(kind == 1):
                 out[1, i] = probe.visits(ti.math.vec3(p.x, p.y, 1.0), ti.math.vec3(0.0, 0.0, -2.0), x, False)

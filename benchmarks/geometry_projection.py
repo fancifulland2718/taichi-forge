@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _edges as _geo_edges
 
 ORDERS = list(itertools.permutations(range(3)))
 MODES = ("original", "rotate", "project", "both", "public")
@@ -56,7 +57,7 @@ def variant(p, a, b, c, mode: ti.template()):
     if ti.static(mode >= 2):
         point = p - n * (ap.dot(n) / d)
     if weights.min() < 0:
-        point, weights = ti.geometry._edges(p, a, b, c)
+        point, weights = _geo_edges(p, a, b, c)
     if pivot == 1:
         weights = weights.zxy
     elif pivot == 2:

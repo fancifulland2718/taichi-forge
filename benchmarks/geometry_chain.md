@@ -8,8 +8,8 @@ pick on an open display tube.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._chain import Chains
-from taichi_forge.geometry._tube import Tube
+from taichi_forge.geometry._paths.chain import Chains
+from taichi_forge.geometry._paths.tube import Tube
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 p = np.array([[0, 0, 0], [.2, 0, 0]], 'f')

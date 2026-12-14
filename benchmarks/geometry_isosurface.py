@@ -6,7 +6,7 @@ import tracemalloc
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._isosurface import CellScan, extract
+from taichi_forge.geometry._processing.isosurface import CellScan, extract
 
 from benchmarks.geometry_chain import once, timed
 from benchmarks.geometry_ray_precision import identity

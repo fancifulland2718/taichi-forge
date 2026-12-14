@@ -6,16 +6,9 @@ import tracemalloc
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._sliding import OK, contact_frame, contact_jvp, contact_vjp
-from taichi_forge.geometry._support_motion import (
-    Packet,
-    SupportMotion,
-    linearize,
-    packet,
-    support_jvp,
-    support_vjp,
-)
-from taichi_forge.geometry._world_surface import WorldSurface
+from taichi_forge.geometry._differential.sliding import OK, contact_frame, contact_jvp, contact_vjp
+from taichi_forge.geometry._differential.support_motion import Packet, SupportMotion, linearize, packet, support_jvp, support_vjp
+from taichi_forge.geometry._material.world_surface import WorldSurface
 
 from benchmarks.geometry_chain import once, timed
 from benchmarks.geometry_ray_precision import identity

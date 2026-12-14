@@ -5,8 +5,8 @@ This private experiment keeps the original [screen and bounded minimum](geometry
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_threshold import threshold
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_threshold import threshold
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 grid = Heightfield(np.array([[0, 0], [0, 1]], "f"), (0, 1), (0, 1))

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _edges as _geo_edges
 
 ORDERS = list(itertools.permutations(range(3)))
 NAMES = ("round2", "residual", "split", "public")
@@ -114,7 +115,7 @@ def variant(p, a, b, c, mode: ti.template()):
             point = p - n * (residual.dot(n) / area2)
             inside = True
     if not inside:
-        point, weights = ti.geometry._edges(p, a, b, c)
+        point, weights = _geo_edges(p, a, b, c)
     # Keep the rounded point inside its exact vertex bounds, including
     # projections on a coordinate plane and rounded segment endpoints.
     lo, hi = ti.min(a, b, c), ti.max(a, b, c)

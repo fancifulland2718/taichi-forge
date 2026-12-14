@@ -3,10 +3,10 @@ from fractions import Fraction as F
 
 import numpy as np
 import pytest
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_entry import entries
-from taichi_forge.geometry._heightfield_sweep import Point
-from taichi_forge.geometry._sweep import CLEAR, CONTACT, INITIAL, UNKNOWN
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_entry import entries
+from taichi_forge.geometry._terrain.heightfield_sweep import Point
+from taichi_forge.geometry._collision.sweep import CLEAR, CONTACT, INITIAL, UNKNOWN
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

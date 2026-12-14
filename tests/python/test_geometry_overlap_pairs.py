@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._overlap_pairs import BoxRows, OverlapPairs
+from taichi_forge.geometry._index.overlap_pairs import BoxRows, OverlapPairs
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

@@ -4,8 +4,8 @@ import argparse
 from math import prod
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._box_index import _BoxIndex
-from taichi_forge.geometry._queries import _integer_rays
+from taichi_forge.geometry._index.box_index import _BoxIndex
+from taichi_forge.geometry._queries.triangle import _integer_rays
 from taichi_forge.examples.features.segment_contacts import (
     _prepare,
     _resolve,

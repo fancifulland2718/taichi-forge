@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._world_surface import SphereBlocks, WorldSurface
+from taichi_forge.geometry._material.world_surface import SphereBlocks, WorldSurface
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS

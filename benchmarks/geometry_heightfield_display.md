@@ -7,8 +7,8 @@ queries of the source snapshot alone.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_display import display
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_display import display
 
 ti.init(arch=ti.cpu, enable_fallback=False)
 h = np.zeros((4, 5), "f")

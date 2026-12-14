@@ -3,7 +3,7 @@
 import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_convex_partition import fixture, windows, extrude, host_distance
-from taichi_forge.geometry import _acd as ac
+from taichi_forge.geometry._processing import acd as ac
 from time import perf_counter
 import tracemalloc
 from functools import lru_cache

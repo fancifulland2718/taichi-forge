@@ -1,0 +1,1 @@
+"""Geometry collision internals."""

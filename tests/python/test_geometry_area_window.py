@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._area_window import AreaWindow
+from taichi_forge.geometry._material.area_window import AreaWindow
 
 from benchmarks.geometry_area_window import bind, reference, square
 from tests import test_utils

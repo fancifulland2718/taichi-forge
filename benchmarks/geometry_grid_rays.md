@@ -7,7 +7,7 @@ has three crossings even though its tetrahedral interpolant has one.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._grid_rays import GridRays, ENTER, EXIT, MISS
+from taichi_forge.geometry._queries.grid_rays import GridRays, ENTER, EXIT, MISS
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 values = ti.field(ti.f32, shape=(2, 2, 2))

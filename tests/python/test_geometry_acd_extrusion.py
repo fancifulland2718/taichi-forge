@@ -4,12 +4,13 @@ from collections import Counter
 from itertools import combinations
 
 import numpy as np
+from taichi_forge.geometry._core import homogeneous as exact
 import pytest
 import taichi_forge as ti
 
 from benchmarks.geometry_acd_extrusion import ANGLES, alternate_cap, build, candidates, irregular, rotated, rotation
 from benchmarks.geometry_convex_partition import fixture, host_distance, sweep, windows
-from taichi_forge.geometry import _acd, _acd_extrusion as ex
+from taichi_forge.geometry._processing import acd_extrusion as ex
 
 
 def turn(a, b, c):
@@ -145,7 +146,7 @@ def test_t_junction_and_equal_area_corruption():
     boundary = set(edges(((0, 0), (2, 0), (2, 2), (0, 2))))
     adj = ex._interfaces([a, b, c], boundary)
     assert len(adj[0]) == 2
-    with pytest.raises(_acd._Unresolved):
+    with pytest.raises(exact._Unresolved):
         ex._interfaces([a, b, b], boundary)
 
 

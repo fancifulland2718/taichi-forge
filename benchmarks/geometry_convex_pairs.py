@@ -6,11 +6,11 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._acd import Piece
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._compound_exact import source_witness
-from taichi_forge.geometry._convex_pairs import clearance
-from taichi_forge.geometry._convex_pairs_exact import retry
+from taichi_forge.geometry._processing.acd import Piece
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.compound_exact import source_witness
+from taichi_forge.geometry._collision.convex_pairs import clearance
+from taichi_forge.geometry._collision.convex_pairs_exact import retry
 
 from benchmarks.geometry_compound import guide
 from benchmarks.geometry_convex_partition import build

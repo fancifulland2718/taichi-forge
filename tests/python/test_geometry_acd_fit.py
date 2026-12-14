@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from taichi_forge.geometry._acd import Piece
+from taichi_forge.geometry._processing.acd import Piece
 
 from benchmarks.geometry_acd_fit import (
     Requirements,

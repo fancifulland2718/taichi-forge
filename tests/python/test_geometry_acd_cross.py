@@ -6,8 +6,8 @@ from fractions import Fraction
 
 import numpy as np
 import pytest
-from taichi_forge.geometry._acd import _Unresolved
-from taichi_forge.geometry._acd_cross import Limits, _verify
+from taichi_forge.geometry._core.homogeneous import _Unresolved
+from taichi_forge.geometry._processing.acd_cross import Limits, _verify
 
 from benchmarks.geometry_acd_cross import (
     SHIFTS,

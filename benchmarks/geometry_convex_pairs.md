@@ -16,8 +16,8 @@ python benchmarks/geometry_convex_pairs.py vulkan --audit-all
 import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_convex_pairs import axial, batch, plate, square
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._convex_pairs import clearance
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.convex_pairs import clearance
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 pins = Compound([square()], 1, axial([0., 45.], 0.))

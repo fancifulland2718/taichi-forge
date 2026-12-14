@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
-from taichi_forge.geometry._compound import Compound
-from taichi_forge.geometry._directional import directional
-from taichi_forge.geometry._normal_load import normal_map
+from taichi_forge.geometry._collision.compound import Compound
+from taichi_forge.geometry._collision.directional import directional
+from taichi_forge.geometry._differential.normal_load import normal_map
 
 from benchmarks.geometry_convex_pairs import identity_maps
 from benchmarks.geometry_directional import pad, ramp

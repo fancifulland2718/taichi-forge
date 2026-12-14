@@ -35,7 +35,7 @@ collision policy.
 For example, after inspecting a page, continue only the rays the consumer still needs.
 
 ```python
-from taichi_forge.geometry._layers import Rays, UNKNOWN
+from taichi_forge.geometry._queries.layers import Rays, UNKNOWN
 
 query = Rays(world, rows, closed=(False, False))
 page = query.page(4, exact_budget=16)

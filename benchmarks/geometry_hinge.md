@@ -1,13 +1,13 @@
 # Differentiating a fold
 
-The private functions in `geometry._hinge` take position vectors directly.
+The private functions in `geometry._differential.hinge` take position vectors directly.
 Here the reference is fixed at 0.25 radians. The shared edge has two
 oppositely oriented faces. The last seed pulls back the wrapped difference.
 
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._hinge import HingeTable, hinge, scatter_hinge
+from taichi_forge.geometry._differential.hinge import HingeTable, hinge, scatter_hinge
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 p = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, -1]], "f")
@@ -61,7 +61,7 @@ np.testing.assert_allclose(out.to_numpy().sum(0), 0., atol=1e-6)
 
 ## Display observation
 
-`geometry._surface_observation.NormalObservation(surface)` sums raw
+`geometry._differential.surface_observation.NormalObservation(surface)` sums raw
 oriented face crosses and normalizes once per physical node. Supply
 optional integer slots and nonnegative weights in compact face-corner
 order to split creases or mask corners. A slot belongs to just one

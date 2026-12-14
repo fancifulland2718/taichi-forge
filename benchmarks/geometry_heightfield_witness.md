@@ -5,9 +5,9 @@ Run `python -m benchmarks.geometry_heightfield_witness cpu` in a Forge checkout.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_screen import Screen
-from taichi_forge.geometry._heightfield_witness import FINE, contacts
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_screen import Screen
+from taichi_forge.geometry._terrain.heightfield_witness import FINE, contacts
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 grid = Heightfield(np.array([[.75, 0, .75]] * 2, "f"), (-1, 1), (-1, 1))

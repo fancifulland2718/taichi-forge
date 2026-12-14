@@ -5,15 +5,7 @@ import json
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._sliding import (
-    OK,
-    contact_frame,
-    contact_jvp,
-    contact_vjp,
-    ray_frame,
-    ray_jvp,
-    ray_vjp,
-)
+from taichi_forge.geometry._differential.sliding import OK, contact_frame, contact_jvp, contact_vjp, ray_frame, ray_jvp, ray_vjp
 
 from benchmarks.geometry_chain import once, timed
 from benchmarks.geometry_ray_precision import identity

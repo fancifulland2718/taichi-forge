@@ -5,12 +5,14 @@ import json
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _ray_dispatch as _geo_ray_dispatch
+from taichi_forge.geometry._queries.triangle import _ray_policy as _geo_ray_policy
 from benchmarks.geometry_ray_boundary import endpoint_families
 from benchmarks.geometry_ray_precision import identity
 
 
 def probe(mode):
-    policy = ti.geometry._ray_policy("mixed", f64=mode in ("both", "fp"), i64=mode in ("both", "int"))
+    policy = _geo_ray_policy("mixed", f64=mode in ("both", "fp"), i64=mode in ("both", "int"))
     tri, o, d = dict(endpoint_families(32))["shift13"]
     x = np.concatenate((tri, o[:, None], d[:, None]), axis=1).astype(np.float32)
     output = np.zeros((32, 4), np.float32)
@@ -18,7 +20,7 @@ def probe(mode):
     @ti.kernel
     def arithmetic_probe(source: ti.types.ndarray(ti.math.vec3, 2), result: ti.types.ndarray(ti.f32, 2)):
         for i in range(source.shape[0]):
-            hit, t, w, front, _, _ = ti.geometry._ray_dispatch(
+            hit, t, w, front, _, _ = _geo_ray_dispatch(
                 source[i, 3], source[i, 4], source[i, 0], source[i, 1], source[i, 2], 0.0, 1.0, policy
             )
             result[i, 0] = ti.cast(hit, ti.f32)

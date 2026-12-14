@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _ray_test as _geo_ray_test
 
 from benchmarks.geometry_ray_boundary import INTERVALS, adjacent, arrays, endpoint_families, exact
 
@@ -46,7 +47,7 @@ def baseline(n):
         for i in range(origin.shape[0]):
             a, b, c = x[i, 0], x[i, 1], x[i, 2]
             o, d = origin[i], direction[i]
-            hit, depth, weights, front, risk, refined = ti.geometry._ray_test(o, d, a, b, c, lo, hi)
+            hit, depth, weights, front, risk, refined = _geo_ray_test(o, d, a, b, c, lo, hi)
             e, f, r = b - a, c - a, a - o
             normal = e.cross(f)
             division = ti.cast(normal.dot(r), ti.f64) / ti.cast(normal.dot(d), ti.f64)

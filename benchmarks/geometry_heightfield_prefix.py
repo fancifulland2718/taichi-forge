@@ -112,8 +112,8 @@ def verify(field, rows, offset, results):
 
 if __name__ == "__main__":
     import taichi_forge as ti
-    from taichi_forge.geometry._heightfield import Heightfield
-    from taichi_forge.geometry._heightfield_sweep import sweep
+    from taichi_forge.geometry._terrain.heightfield import Heightfield
+    from taichi_forge.geometry._terrain.heightfield_sweep import sweep
 
     from benchmarks.geometry_heightfield_threshold import examples
 

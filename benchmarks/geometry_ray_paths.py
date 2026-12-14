@@ -2,6 +2,8 @@
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle import _ray_dispatch as _geo_ray_dispatch
+from taichi_forge.geometry._queries.triangle import _ray_policy as _geo_ray_policy
 
 from benchmarks.geometry_ray_boundary import ORDERS, INTERVALS, adjacent, arrays, endpoint_families, exact
 from benchmarks.geometry_ray_precision import sweep
@@ -23,12 +25,12 @@ def affine_probe(n):
     p = a / 4 + b / 4 + c / 2
     vec = ti.types.ndarray(ti.math.vec3, 1)
     result = ti.ndarray(ti.f32, shape=(n, 6))
-    policy = ti.geometry._ray_policy("mixed")
+    policy = _geo_ray_policy("mixed")
 
     @ti.kernel
     def cast(x: ti.types.ndarray(ti.math.vec3, 2), o: vec, v: vec, t: ti.f32, out: ti.types.ndarray(ti.f32, 2)):
         for i in range(o.shape[0]):
-            h, z, w, front, risk, _ = ti.geometry._ray_dispatch(o[i], v[i], x[i, 0], x[i, 1], x[i, 2], t, t, policy)
+            h, z, w, front, risk, _ = _geo_ray_dispatch(o[i], v[i], x[i, 0], x[i, 1], x[i, 2], t, t, policy)
             out[i, 0] = ti.cast(h, ti.f32)
             out[i, 1] = z
             out[i, 2] = ti.cast(front, ti.f32)
@@ -69,7 +71,7 @@ def public(n, mode="mixed", sample=12):
             y[i, 1] = ti.cast(g.face, ti.f32)
             y[i, 2] = ti.cast(s.occluded(p, v, x, lo, hi), ti.f32)
             y[i, 3] = ti.cast(tree.occluded(p, v, x, lo, hi), ti.f32)
-            ok, t, w, front, _, _ = ti.geometry._ray_dispatch(p, v, x[0], x[1], x[2], lo, hi, ti.static(s._policy))
+            ok, t, w, front, _, _ = _geo_ray_dispatch(p, v, x[0], x[1], x[2], lo, hi, ti.static(s._policy))
             y[i, 4] = ti.cast(ok, ti.f32)
             y[i, 5] = t
             y[i, 6] = ti.cast(tree._bound(1, p, v, lo, True) <= hi, ti.f32)

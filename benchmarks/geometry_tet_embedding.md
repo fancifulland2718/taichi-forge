@@ -9,7 +9,7 @@ the continuous piecewise-linear volume field.
 import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_tet_embedding import example
-from taichi_forge.geometry._tet_embedding import TetIndex
+from taichi_forge.geometry._material.tet_embedding import TetIndex
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 x, t, corners = example()

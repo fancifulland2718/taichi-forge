@@ -8,8 +8,8 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._area_window import AreaWindow
-from taichi_forge.geometry._world_surface import WorldSurface
+from taichi_forge.geometry._material.area_window import AreaWindow
+from taichi_forge.geometry._material.world_surface import WorldSurface
 
 from benchmarks.geometry_ray_precision import identity
 

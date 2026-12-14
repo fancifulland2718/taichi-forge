@@ -8,18 +8,12 @@ from time import perf_counter
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._acd import _cross, _dot
-from taichi_forge.geometry._compound_exact import _ints, _sub, _units
-from taichi_forge.geometry._heightfield import Heightfield
-from taichi_forge.geometry._heightfield_segment import _nearest, _scale, segments
-from taichi_forge.geometry._heightfield_segment_screen import (
-    _PAD,
-    _corners,
-    _proposal,
-    _range,
-    screen,
-)
-from taichi_forge.geometry._heightfield_threshold import threshold
+from taichi_forge.geometry._core.homogeneous import _cross, _dot
+from taichi_forge.geometry._core.integer import _ints, _sub, _units
+from taichi_forge.geometry._terrain.heightfield import Heightfield
+from taichi_forge.geometry._terrain.heightfield_segment import _nearest, _scale, segments
+from taichi_forge.geometry._terrain.heightfield_segment_screen import _PAD, _corners, _proposal, _range, screen
+from taichi_forge.geometry._terrain.heightfield_threshold import threshold
 
 from benchmarks.geometry_ray_precision import identity
 

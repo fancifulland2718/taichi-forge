@@ -3,15 +3,10 @@ from dataclasses import replace
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._compound import UNKNOWN
-from taichi_forge.geometry._queries import _double_rays
-from taichi_forge.geometry._solid import Solid
-from taichi_forge.geometry._solid_screen import (
-    CertifiedSections,
-    Screen,
-    _amplification,
-    _screen,
-)
+from taichi_forge.geometry._collision.compound import UNKNOWN
+from taichi_forge.geometry._queries.triangle import _double_rays
+from taichi_forge.geometry._collision.solid import Solid
+from taichi_forge.geometry._collision.solid_screen import CertifiedSections, Screen, _amplification, _screen
 
 from benchmarks.geometry_acd_cross import shifted
 from benchmarks.geometry_acd_fit import choose, fit_case
@@ -86,7 +81,7 @@ def test_two_sided_and_stale():
 def test_original_center_or_proxy_point():
     if not _double_rays():
         pytest.skip("solid certificates require native f64")
-    from taichi_forge.geometry._compound import Compound
+    from taichi_forge.geometry._collision.compound import Compound
 
     from benchmarks.geometry_acd_cross_projection import sample
     from benchmarks.geometry_compound import guide

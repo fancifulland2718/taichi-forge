@@ -15,9 +15,9 @@ distributed surface load through the split Tet4 binding.
 import numpy as np
 import taichi_forge as ti
 from benchmarks.geometry_tet_embedding import example
-from taichi_forge.geometry._material_rows import MaterialRows
-from taichi_forge.geometry._tet_embedding import TetIndex
-from taichi_forge.geometry._world_surface import WorldSurface
+from taichi_forge.geometry._material.rows import MaterialRows
+from taichi_forge.geometry._material.tet_embedding import TetIndex
+from taichi_forge.geometry._material.world_surface import WorldSurface
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 x, t, q = example()
