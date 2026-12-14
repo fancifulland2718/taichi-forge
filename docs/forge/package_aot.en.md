@@ -212,6 +212,13 @@ ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 
 ## Model inputs and resources
 
+When an owner constructs device storage and a view of that storage, declare both children.
+For example, assign `scope.buffer = Storage(n)` followed by `scope.view = View(self.buffer)`.
+The view can declare `scope.owner_reference("source", source)`. Export retains the types and
+reference paths required by managed parents so the standalone runtime can validate child
+identity and roll back failed construction. Independent host compositions remain eligible
+for projection when they have no such dependencies.
+
 An owner can declare how two resource options depend on each other. After
 `scope.static("adaptive", choices=(False, True))`, use
 `scope.static("history", choices=(True,) if self.adaptive else (False, True))`

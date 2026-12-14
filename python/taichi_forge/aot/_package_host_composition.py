@@ -105,6 +105,18 @@ def mark_host_compositions(sources, function_inputs, factory_calls):
                    for context in families.get(key, (key,)) for item in schemas[context].values()):
                 candidates.remove(key)
                 changed = True
+        # A managed parent still validates every child after construction.
+        # A resource-free sibling (e.g. a view borrowing the first child)
+        # must retain its declared package tag too. Removing that sibling
+        # may in turn make other compositions ineligible.
+        projected = {context for key in candidates for context in families.get(key, (key,))}
+        managed_children = {child for key, schema in schemas.items() if key not in projected
+                            for child in references(schema)}
+        for key in tuple(candidates):
+            if key in managed_children or any(context in managed_children
+                                              for context in families.get(key, ())):
+                candidates.remove(key)
+                changed = True
     for module, _, _, _, tree, *_ in sources:
         tree._package_host_compositions = {key[len(module) + 1:] for key in candidates
                                           if key.rpartition(".")[0] == module}

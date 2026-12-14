@@ -8612,6 +8612,37 @@ def test_package_binding_guard_short_circuits_inactive_inputs():
     assert not guard.matches(owner)
 
 
+@test_utils.test(arch=[ti.cpu], offline_cache=False)
+def test_managed_parent_preserves_resource_free_sibling_reference(tmp_path, monkeypatch):
+    source = TYPED_OWNER_INPUT_SOURCE.split('@ti.data_oriented\nclass VectorStorage:')[0]
+    source += """
+    @ti.kernel
+    def fill(self, value: ti.f32):
+        for i in self.values:
+            self.values[i] = value + i
+
+class View:
+    def __init__(self, source):
+        scope = ti.experimental.ResourceScope(self)
+        scope.owner_reference('source', source)
+    def write(self, value):
+        self.source.fill(value)
+
+class Group:
+    def __init__(self, n):
+        scope = ti.experimental.ResourceScope(self)
+        scope.buffer = ScalarStorage(n)
+        scope.view = View(self.buffer)
+"""
+    package = _source_package(tmp_path, monkeypatch, source, initializer='from .model import Group\n')
+    manifest = ti.aot.export_package(package, tmp_path / 'sdk')
+    with Runtime(manifest['target']) as runtime, load_package(runtime, tmp_path / 'sdk') as code:
+        group = code.host.Group(5)
+        assert group.view.source is group.buffer
+        group.view.write(2.0)
+        np.testing.assert_array_equal(group.buffer.values.to_numpy(), np.arange(5) + 2)
+
+
 @pytest.mark.parametrize('template_output', [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_host_composition_keeps_independent_owner_families(tmp_path, monkeypatch, template_output):

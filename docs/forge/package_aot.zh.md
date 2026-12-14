@@ -168,6 +168,12 @@ ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 
 ## 模型输入与资源
 
+父对象构造设备存储和引用该存储的只读视图时，要同时保留两个子对象的声明。
+例如先用 `scope.buffer = Storage(n)` 分配，再用 `scope.view = View(self.buffer)` 组合。
+视图可以通过 `scope.owner_reference("source", source)` 表达借用关系。
+导出器保留受管理父对象依赖的子对象类型和引用路径，以便独立运行时检查身份和回滚。
+独立的纯主机组合仍可在没有这些依赖时简化。
+
 两个资源选项有依赖关系时，可以在构造处直接声明。例如，自适应模式一定分配历史缓冲区，其他模式可以自行选择。先声明
 `scope.static("adaptive", choices=(False, True))`，再声明
 `scope.static("history", choices=(True,) if self.adaptive else (False, True))`。
