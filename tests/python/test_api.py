@@ -465,6 +465,7 @@ user_api[ti.algorithms] = [
     "set_primitive_diagnostics_enabled",
     "sort",
     "sort_by_key",
+    "warp_sum",
     "workgroup_exclusive_sum",
 ]
 user_api[ti.hardware] = [

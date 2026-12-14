@@ -7,6 +7,30 @@ from taichi_forge.types import template
 
 
 @func
+def warp_sum(value, dtype: template() = ti.f32, broadcast: template() = True):
+    """Sum 32 CUDA lanes in a fixed tree. All lanes must participate.
+
+    Supply explicit zeros for padding. With broadcast=False only lane 0
+    has the sum. Integer intermediates must fit i32.
+    """
+    ti.static_assert(impl.current_cfg().arch == ti.cuda)
+    ti.static_assert(dtype == ti.f32 or dtype == ti.i32)
+    result = ti.cast(value, dtype)
+    mask = ti.u32(0xFFFFFFFF)
+    for offset in ti.static((16, 8, 4, 2, 1)):
+        if ti.static(dtype == ti.f32):
+            result += ti.simt.warp.shfl_down_f32(mask, result, offset)
+        else:
+            result += ti.simt.warp.shfl_down_i32(mask, result, offset)
+    if ti.static(broadcast):
+        if ti.static(dtype == ti.f32):
+            result = ti.simt.warp.shfl_sync_f32(mask, result, 0)
+        else:
+            result = ti.simt.warp.shfl_sync_i32(mask, result, 0)
+    return result
+
+
+@func
 def workgroup_exclusive_sum(value, width: template()):
     """Return (exclusive prefix, total) in local lane order for i32 inputs.
 

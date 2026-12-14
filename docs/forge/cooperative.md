@@ -1,5 +1,9 @@
 # Cooperative device algorithms
 
+* `ti.algorithms.warp_sum(x, dtype=ti.f32, broadcast=True)` uses a fixed
+  16, 8, 4, 2, 1 shuffle tree on a full CUDA warp. Choose f32 or i32 and
+  pad tails with zeros. Every lane must participate. Set broadcast to
+  false for a result used only in lane zero. Avoid i32 overflow.
 * `ti.algorithms.workgroup_exclusive_sum(x, width)` uses a warp shuffle scan and
   four shared totals for 128-lane CUDA blocks. Other widths, portable
   capture and Vulkan use the shared-memory scan with uniform barriers. Use one i32 per lane, a matching power-of-two

@@ -157,3 +157,42 @@ def test_ranked_graph():
             order[:n] = np.argsort(x[:n], kind="stable")
         np.testing.assert_array_equal(values.to_numpy(), ids[order])
         np.testing.assert_array_equal(keys.to_numpy(), x[order])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_warp_sum():
+    values = ti.Vector.field(3, ti.f32, shape=128)
+
+    @ti.kernel
+    def run():
+        ti.loop_config(block_dim=64)
+        for i in range(128):
+            x = ti.select(i < 107, i - 48, 0)
+            s = ti.algorithms.warp_sum(x, ti.i32)
+            p = ti.algorithms.warp_sum(x * 0.25)
+            q = ti.algorithms.warp_sum(x * 0.25, ti.f32, False)
+            values[i] = ti.Vector([ti.cast(s, ti.f32), p, q])
+
+    run()
+    actual = values.to_numpy()
+    expected = np.pad(np.arange(107) - 48, (0, 21)).reshape(-1, 32).sum(axis=1)
+    np.testing.assert_array_equal(actual[:, 0], np.repeat(expected, 32))
+    np.testing.assert_array_equal(actual[:, 1], np.repeat(expected * 0.25, 32))
+    np.testing.assert_array_equal(actual[::32, 2], expected * 0.25)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_hierarchical_sum():
+    # Directly exercise both production graph stages without a recipe search.
+    from taichi_forge.graph._reduction import _generated_reduction_kernels
+
+    for dtype, host in [(ti.i32, np.int32), (ti.f32, np.float32)]:
+        partial, finish = _generated_reduction_kernels(dtype, 128, 4)
+        x = (np.arange(1249) % 37 - 15).astype(host)
+        values = ti.ndarray(dtype, shape=len(x))
+        values.from_numpy(x)
+        scratch = ti.ndarray(dtype, shape=3)
+        output = ti.ndarray(dtype, shape=1)
+        partial(values, scratch, len(x), 128 * 3)
+        finish(scratch, output, 3)
+        np.testing.assert_array_equal(output.to_numpy(), [x.sum()])

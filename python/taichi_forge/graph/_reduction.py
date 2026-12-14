@@ -68,9 +68,6 @@ def _generated_reduction_kernels(dtype, block_dim, items_per_thread):
         return cached
     zero = 0.0 if dtype == ti.f32 else 0
     warp_count = block_dim // 32
-    shuffle_down = (
-        ti.simt.warp.shfl_down_f32 if dtype == ti.f32 else ti.simt.warp.shfl_down_i32
-    )
 
     @ti.kernel
     def partial_kernel(
@@ -94,8 +91,7 @@ def _generated_reduction_kernels(dtype, block_dim, items_per_thread):
                 )
                 if index < count:
                     value += values[index]
-            for offset in ti.static((16, 8, 4, 2, 1)):
-                value += shuffle_down(ti.u32(0xFFFFFFFF), value, offset)
+            value = ti.algorithms.warp_sum(value, dtype, False)
             if warp_lane == 0:
                 warp_sums[warp_id] = value
             ti.simt.block.sync()
@@ -103,8 +99,7 @@ def _generated_reduction_kernels(dtype, block_dim, items_per_thread):
                 value = zero
                 if warp_lane < warp_count:
                     value = warp_sums[warp_lane]
-                for offset in ti.static((16, 8, 4, 2, 1)):
-                    value += shuffle_down(ti.u32(0xFFFFFFFF), value, offset)
+                value = ti.algorithms.warp_sum(value, dtype, False)
                 if warp_lane == 0:
                     partial[worker // block_dim] = value
             # A physical block can execute several logical worker groups via
@@ -128,8 +123,7 @@ def _generated_reduction_kernels(dtype, block_dim, items_per_thread):
             while index < partial_count:
                 value += partial[index]
                 index += block_dim
-            for offset in ti.static((16, 8, 4, 2, 1)):
-                value += shuffle_down(ti.u32(0xFFFFFFFF), value, offset)
+            value = ti.algorithms.warp_sum(value, dtype, False)
             if warp_lane == 0:
                 warp_sums[warp_id] = value
             ti.simt.block.sync()
@@ -137,8 +131,7 @@ def _generated_reduction_kernels(dtype, block_dim, items_per_thread):
                 value = zero
                 if warp_lane < warp_count:
                     value = warp_sums[warp_lane]
-                for offset in ti.static((16, 8, 4, 2, 1)):
-                    value += shuffle_down(ti.u32(0xFFFFFFFF), value, offset)
+                value = ti.algorithms.warp_sum(value, dtype, False)
                 if warp_lane == 0:
                     output[0] = value
 
