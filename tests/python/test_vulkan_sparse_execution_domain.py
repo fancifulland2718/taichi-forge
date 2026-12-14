@@ -1,5 +1,7 @@
 """Public sparse preparation uses one loan for all phases and selected code."""
 
+import gc
+
 import numpy as np
 import pytest
 import taichi_forge as ti
@@ -65,6 +67,10 @@ def test_aot_vulkan_sparse_domain_control_and_retirement(tmp_path, pool):
 def test_jit_sparse_domain_selected_code_gradient_and_tree_retirement():
     weight = ti.field(ti.f32, shape=())
     weight[None] = 2
+    program = ti.lang.impl.get_runtime().prog
+    program._set_kernel_executable_lifecycle_telemetry_enabled(True)
+    stats = program._debug_kernel_executable_lifecycle_stats
+    baseline = stats()
     values = ti.field(ti.f32, needs_grad=True)
     fields = ti.FieldsBuilder()
     blocks = fields.pointer(ti.i, 4)
@@ -108,12 +114,17 @@ def test_jit_sparse_domain_selected_code_gradient_and_tree_retirement():
     energy.grad(loss)
     gather(gradient)
     ti.sync()
-    program = ti.lang.impl.get_runtime().prog
-    registered = program._debug_kernel_lifecycle_stats()["registered_executables"]
+    # Direct calls warm the canonical ndarray specialization. The Graph
+    # already owns runtime-stride code, but its first loan can register it.
+    # This fixture uses every compiled handle (weight writer and both paths).
+    direct = stats()
     with ti.aot.borrow_runtime() as runtime:
         domain = runtime.execution_domain(capacity=2, instance_capacity=1)
         call = graph.prepare(arguments, execution_domain=domain)
-        assert program._debug_kernel_lifecycle_stats()["registered_executables"] == registered
+        selected = stats()
+        assert selected["compiler_invocations"] == direct["compiler_invocations"]
+        assert selected["live_handles"] == direct["live_handles"]
+        assert selected["registered_executables"] == direct["live_handles"]
         with pytest.raises((ValueError, RuntimeError), match="loan|conflict"):
             seed(3, loss)
         call.initialize()
@@ -129,7 +140,13 @@ def test_jit_sparse_domain_selected_code_gradient_and_tree_retirement():
         ti.sync()
         np.testing.assert_array_equal(gradient.to_numpy(), [18])
         call = graph.prepare(dict(arguments, scale=-3), execution_domain=domain)
+        rebound = stats()
+        for counter in ("compiler_invocations", "live_handles", "registered_executables"):
+            assert rebound[counter] == selected[counter], counter
         call.initialize()
+        call.submit().wait()
+        np.testing.assert_array_equal(loss.to_numpy(), [45])
+        np.testing.assert_array_equal(gradient.to_numpy(), [-18])
         pending = call.submit()
         tree.destroy()
         assert domain.info["closed"]
@@ -138,3 +155,12 @@ def test_jit_sparse_domain_selected_code_gradient_and_tree_retirement():
             call.submit()
         call.close()
         domain.close()
+
+    retired = stats()
+    for counter in ("registered_executables", "live_handles"):
+        assert retired[counter] == baseline[counter], counter
+    # The expired Graph can still own retired handles. Drop the clients
+    # before checking that the Program holds no remaining strong reference.
+    del call, pending, graph, builder, domain, runtime
+    gc.collect()
+    assert stats()["retired_handles"] == baseline["retired_handles"]

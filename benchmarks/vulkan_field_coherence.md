@@ -62,7 +62,22 @@ TI_WANTED_ARCHS=vulkan python -m pytest -q tests/python/test_field_read_after_wr
   tests/python/test_sort.py tests/python/test_scan_compatibility.py tests/python/test_vulkan_quantized_stores.py
 ```
 
-The separate sparse graph lifecycle test
-`test_vulkan_sparse_execution_domain.py::test_jit_sparse_domain_selected_code_gradient_and_tree_retirement`
-failed at the registration count (9 vs 5) with the intermediate pre-fix,
-blanket and selective runtimes. Its later assertions were not reached.
+### Follow-up on sparse Graph registration
+
+The same sparse execution-domain regression failed on CUDA and Vulkan.
+It compared registrations after warming direct calls to registrations
+after borrowing the Graph for the first time. Direct contiguous ndarrays
+and symbolic runtime-stride arrays select different specializations.
+The fixture had already compiled all eight handles for four dispatches.
+First preparation registered the four selected Graph handles without
+compiling anything new. This did not establish a leak.
+
+In the two backend traces, registrations went from 1 (weight writer)
+to 5 after direct calls and 9 after preparation. Across 32 additional prepare, submit and close
+cycles alternating the sign of the input, registrations stayed at 9 and
+the gradient alternated between 18 and −18. Destroying the sparse tree returned to 1.
+Four retired handles remained referenced until dropping the clients and
+collecting garbage, then zero remained. The regression now checks these
+lifetimes relative to its own baseline, including a pending submission
+and rejection of submissions after retirement. The runtime still uses
+separate specializations and retains their memory while both are live.
