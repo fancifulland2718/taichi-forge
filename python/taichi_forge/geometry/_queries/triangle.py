@@ -70,6 +70,30 @@ def _cross_parts(a, da, b, db):
 
 
 @_ti.func
+def triangle_plane_coordinates(p, a, b, c):
+    """Orthogonal projection onto the unbounded plane of an ordered f32 triangle.
+
+    Return signed barycentric weights, residual p-projection and the unnormalized
+    normal. The caller owns containment, conditioning and distance tolerances.
+    For zero computed area or nonfinite arithmetic, valid is false. Ignore the
+    other fields in that case. No closest-edge fallback or clamping.
+    """
+    ab, ac, r = b - a, c - a, p - a
+    normal = ab.cross(ac)
+    area2 = normal.norm_sqr()
+    weights = _ti.math.vec3(0.0)
+    residual = _ti.math.vec3(0.0)
+    valid = 0.0 < area2 < _ti.math.inf
+    if valid:
+        u = r.cross(ac).dot(normal) / area2
+        v = ab.cross(r).dot(normal) / area2
+        weights = _ti.math.vec3(1.0 - u - v, u, v)
+        residual = r - u * ab - v * ac
+        valid = (abs(weights) < _ti.math.inf).all() and (abs(residual) < _ti.math.inf).all()
+    return _ti.Struct(valid=valid, weights=weights, residual=residual, normal=normal)
+
+
+@_ti.func
 def closest_point_triangle(p, a, b, c, precision: _ti.template() = "f32"):
     """Point, input-order weights, residual delta and squared distance.
 

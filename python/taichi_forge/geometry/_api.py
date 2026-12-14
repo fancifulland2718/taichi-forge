@@ -36,3 +36,4 @@ from ._queries.shapes import surface_capsule as surface_capsule
 from ._queries.shapes import surface_cylinder as surface_cylinder
 from ._queries.shapes import surface_sphere as surface_sphere
 from ._queries.triangle import closest_point_triangle as closest_point_triangle
+from ._queries.triangle import triangle_plane_coordinates as triangle_plane_coordinates

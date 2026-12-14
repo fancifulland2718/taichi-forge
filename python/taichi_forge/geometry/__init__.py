@@ -75,5 +75,6 @@ __all__ = [
     "surface_cylinder",
     "surface_sphere",
     "triangle_box",
+    "triangle_plane_coordinates",
     "triangle_sphere",
 ]

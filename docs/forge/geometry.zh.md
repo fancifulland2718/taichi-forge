@@ -40,6 +40,8 @@ print(distance())  # 0.5
 
 `hit.index` 是被查询面表的紧凑行号。`hit.face == surface.source_face[hit.index]` 是全部面 ID，`surface.source_cell[hit.index]` 是源单元 ID。导入四面体时，全部面编号独立于 patcher 的面编号。结果只与产生它的面表配用。`hit.weights` 对应有向三角形的三个角，速度、颜色与力分配可共用。每个点顺序穷举，外层可并行遍历查询点。计算所得平方距离相等时取最小全部面 ID。
 
+`ti.geometry.triangle_plane_coordinates(p, a, b, c)` 将常规尺度的 f32 三维点正交投影到三角形所在的无限平面。返回按输入角顺序排列的有符号 `weights`、原点位与投影位置之差 `residual`、未归一化的 `normal` 和 `valid`。保留面外负权重，便于用同一组权重跟随运动的材料点。计算面积为零或结果非有限时仅检查 `valid`。调用方按自身尺度决定是否接收瘦长三角形及面外点。
+
 `ti.geometry.closest_point_triangle(p, a, b, c)` 可独立在 DSL 中调用，返回 `point`、`weights`、`distance_squared`。循环选择最长边对顶点为起点，先求较长基向量的系数，在残差上求较短向量的系数，然后还原输入角序。面内沿法向直接投影，结果限制在顶点包围盒内。距离由这个点计算，插值使用权重。两种点在有限精度下可能有偏差。投影在面外或计算出的法向模平方为零时比较 AB、BC、CA 三条闭线段，平局取先者，零长边取起点。当前验证范围为常规尺度的有限 f32 数据，极端尺度仍可能溢出或下溢。
 
 ## MeshTaichi 与后续接口
