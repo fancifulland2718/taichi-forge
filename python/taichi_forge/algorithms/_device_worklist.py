@@ -172,6 +172,28 @@ def _require_dense_winner_table(value, key_capacity):
 
 
 @func
+def device_worklist_reserve_prefix(generated: template(), capacity: i32, amount: i32):
+    """Return (start, count) for the writable prefix of a run in caller-owned storage.
+
+    Supply a zero-initialized scalar signed i32 or i64 counter. Total demand
+    must fit its type. Capacity is the common row limit of all payloads.
+    Producers must write every granted row, including partial runs. After
+    dispatch the initialized extent is min(generated, capacity). Handle any
+    remainder separately. Zero requests return (0, 0), invalid arguments
+    (-1, 0), without advancing the counter. No DeviceExtent is published.
+    """
+    start, count = 0, 0
+    if capacity < 0 or amount < 0:
+        start = -1
+    elif amount > 0:
+        offset = ops.atomic_add(generated[None], ops.cast(amount, generated.dtype))
+        # Narrow only the bounded result, never the unbounded demand.
+        start = ops.cast(ops.min(offset, capacity), i32)
+        count = ops.min(amount, capacity - start)
+    return start, count
+
+
+@func
 def device_worklist_reserve(values: template(),extent_state: template(),generated: template(),overflow: template(),capacity: i32,amount: i32):
     """Reserve a whole run or return -1 for direct processing.
 
@@ -4112,6 +4134,7 @@ __all__ = [
     "device_dense_conflict_winner_source",
     "device_worklist_append",
     "device_worklist_reserve",
+    "device_worklist_reserve_prefix",
     "device_worklist_append_direct",
     "device_worklist_append_unique_direct",
     "device_worklist_recycle_direct",
