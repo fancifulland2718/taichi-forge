@@ -64,6 +64,8 @@ CAPABILITY_NAMES = dict(
             "spirv_has_shared_atomic_float_minmax",
             "spirv_has_shared_atomic_float64_add",
             "spirv_has_shared_atomic_float64_minmax",
+            "spirv_has_subgroup_shuffle",
+            "spirv_has_subgroup_shuffle_relative",
         )
     )
 )

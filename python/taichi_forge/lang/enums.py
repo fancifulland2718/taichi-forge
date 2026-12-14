@@ -47,6 +47,8 @@ class DeviceCapability:
     spirv_has_subgroup_vote = "spirv_has_subgroup_vote"
     spirv_has_subgroup_arithmetic = "spirv_has_subgroup_arithmetic"
     spirv_has_subgroup_ballot = "spirv_has_subgroup_ballot"
+    spirv_has_subgroup_shuffle = "spirv_has_subgroup_shuffle"
+    spirv_has_subgroup_shuffle_relative = "spirv_has_subgroup_shuffle_relative"
     spirv_has_non_semantic_info = "spirv_has_non_semantic_info"
     spirv_has_no_integer_wrap_decoration = "spirv_has_no_integer_wrap_decoration"
 

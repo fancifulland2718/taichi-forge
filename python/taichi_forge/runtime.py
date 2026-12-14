@@ -403,18 +403,17 @@ def diagnostic_report(*, tasks=(), ticket=None, error=None, collect_profiler=Fal
             import json
 
             data = json.loads(prog._vulkan_runtime_diagnostics()["device_json"])
-            from taichi_forge.tools.vulkan_diagnostics import _primitive_policy
+            from taichi_forge.tools.vulkan_diagnostics import _compute_capabilities, _primitive_policy
 
             keys = (
                 "device_name", "vendor_id", "device_id", "api_version", "driver_version",
                 "subgroup_size", "compute_full_subgroups", "max_shared_memory_bytes",
+                "max_workgroup_invocations", "max_workgroup_size_x",
                 "selected_device_index", "selection_reason",
             )
             result["vulkan_primitive_policy"] = _primitive_policy(data)
             result["device_capabilities"] = {key: data.get(key) for key in keys}
-            caps = prog.get_device_caps()
-            for key in ("spirv_version", "spirv_has_float64", "spirv_has_int64"):
-                result["device_capabilities"][key] = caps.get(key)
+            result["device_capabilities"].update(_compute_capabilities(prog))
         elif backend == "cuda":
             result["device_capabilities"] = prog._cuda_device_identity()
     except (AttributeError, RuntimeError, ValueError, KeyError, OSError, TypeError) as exc:

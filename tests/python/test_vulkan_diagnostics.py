@@ -167,6 +167,30 @@ def test_export_bound_kernel_and_retain_validation_failure(tmp_path, monkeypatch
     ).read_bytes()
     np.testing.assert_array_equal(owner.values.to_numpy(), np.zeros(17, dtype=np.int32))
 
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_compute_capabilities_match_borrowed_runtime():
+    with ti.aot.borrow_runtime() as runtime:
+        before = ti.runtime.stats()
+        enabled = ti.tools.vulkan_runtime_diagnostics()["compute_capabilities"]
+        reported = ti.runtime.diagnostic_report()["device_capabilities"]
+        borrowed = runtime.device_capabilities()
+        after = ti.runtime.stats()
+    assert before.submission == after.submission
+    assert before.transfer == after.transfer
+    assert before.synchronization.program_syncs == after.synchronization.program_syncs
+    for key in (
+        "spirv_has_subgroup_shuffle", "spirv_has_subgroup_shuffle_relative",
+        "spirv_has_atomic_int64", "spirv_has_shared_atomic_int64",
+        "spirv_has_atomic_float_add", "spirv_has_shared_atomic_float_add",
+        "spirv_has_atomic_float64_add", "spirv_has_shared_atomic_float64_add",
+        "spirv_has_shared_atomic_float64_minmax",
+    ):
+        assert enabled[key] == reported[key] == borrowed.get(key, 0), key
+    assert enabled["spirv_has_subgroup_shuffle"] == ti.simt.subgroup.is_shuffle_supported()
+    assert enabled["spirv_has_subgroup_shuffle_relative"] == ti.simt.subgroup.is_shuffle_supported("shuffle_up")
+
+
 def test_primitive_policy_distinguishes_capacity_from_disabled(monkeypatch):
     from taichi_forge.tools.vulkan_diagnostics import _primitive_policy
 

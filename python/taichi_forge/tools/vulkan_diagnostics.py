@@ -11,6 +11,20 @@ from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl
 
 
+def _compute_capabilities(prog):
+    """Enabled compiler features, not a claim that a given shader used them."""
+    from taichi_forge.lang.enums import DeviceCapability
+
+    caps = prog.get_device_caps()
+    # Keep storage-class and operation-specific atomic bits separate. A device
+    # can support buffer FAdd while shared updates still need integer CAS.
+    return {
+        key: caps.get(key)
+        for key in ("spirv_version", *vars(DeviceCapability))
+        if key == "spirv_version" or key.startswith("spirv_has_")
+    }
+
+
 def _primitive_policy(device):
     """Predict a fresh native cache from current settings, without submitting work."""
     def option(variable, default):
@@ -61,6 +75,7 @@ def vulkan_runtime_diagnostics():
     device = json.loads(raw["device_json"])
     return {
         "device": device,
+        "compute_capabilities": _compute_capabilities(runtime.prog),
         "primitive_policy": _primitive_policy(device),
         "pipeline_cache": dict(raw["pipeline_cache"]),
         "forge_version": _ti_core.get_version_string(),
