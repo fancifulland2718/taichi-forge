@@ -424,7 +424,15 @@ void *JITSessionCUDA::load_artifact(const CUDAKernelArtifact &artifact) {
           "host_wall_ms={}, driver_wall_ms={}, info='{}', error='{}'",
           cuda_artifact_kind_name(artifact.kind), artifact.provider_identity,
           artifact.target_identity, host_wall_ms, driver_wall_time_ms, info,
-          error);
+          error.empty() ? "CUDA driver returned no error log" : error);
+    } else if (get_environ_config("TI_CUDA_JIT_DIAGNOSTICS", 0) != 0) {
+      TI_WARN("CUDA artifact load failed: kind={}, target={}. "
+              "JIT diagnostics unavailable on this driver.",
+              cuda_artifact_kind_name(artifact.kind), artifact.target_identity);
+    } else {
+      TI_WARN("CUDA artifact load failed: kind={}, target={}. "
+              "Set TI_CUDA_JIT_DIAGNOSTICS=1 before retrying for the driver log.",
+              cuda_artifact_kind_name(artifact.kind), artifact.target_identity);
     }
     throw;
   }
