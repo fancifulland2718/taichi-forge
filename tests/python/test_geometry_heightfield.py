@@ -133,3 +133,32 @@ def test_neighbor_ties_and_scan():
     )
     with pytest.raises(ValueError):
         terrain.first(np.zeros((1, 8), "f"))
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_stored_extent_before_normalization():
+    for left, right in ((-1, 0), (0, 1)):
+        f = Heightfield(np.zeros((2, 2), "f"), (left, right), (left, right))
+        a, b = np.float32(left), np.float32(right)
+        values = np.array(
+            [
+                np.nextafter(a, a - np.float32(1)),
+                a,
+                np.nextafter(a, b),
+                np.nextafter(b, a),
+                b,
+                np.nextafter(b, b + np.float32(1)),
+                2.0**-60,
+                -(2.0**-60),
+            ],
+            "f",
+        )
+        inside = (values >= a) & (values <= b)
+        for xy in (
+            np.column_stack((values, values * 0)),
+            np.column_stack((values * 0, values)),
+        ):
+            for clamp in (False, True):
+                sample = f.sample(xy, clamp=clamp).check()
+                np.testing.assert_equal(sample["covered"], inside)
+                np.testing.assert_equal(np.isfinite(sample["height"]), inside | clamp)

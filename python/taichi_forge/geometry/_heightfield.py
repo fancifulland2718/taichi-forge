@@ -333,6 +333,15 @@ def _cast(field, row, linear, budget):
     return Ray("miss", visited=visited, start_side=side)
 
 
+@ti.func
+def _ordered(x):
+    # Compare the stored f32 values, including neighbors of zero on FTZ devices.
+    bits = ti.bit_cast(x, ti.i32)
+    if bits < 0:
+        bits = -1 - (bits + 2147483647)
+    return bits
+
+
 @ti.data_oriented
 class Heightfield:
     """Rows increase with y. Mesh and patches share the stored f32 knots."""
@@ -428,14 +437,20 @@ class Heightfield:
         lo, hi = 0, n - 1
         while hi - lo > 1:
             k = (lo + hi) // 2
-            if self.mesh.positions[k * stride][axis] <= x:
+            if _ordered(self.mesh.positions[k * stride][axis]) <= _ordered(x):
                 lo = k
             else:
                 hi = k
         a = ti.cast(self.mesh.positions[lo * stride][axis], ti.f64)
         b = ti.cast(self.mesh.positions[hi * stride][axis], ti.f64)
         u = (ti.cast(x, ti.f64) - a) / (b - a)
-        return lo, ti.math.clamp(u, 0.0, 1.0), b - a, u >= 0.0 and u <= 1.0
+        return (
+            lo,
+            ti.math.clamp(u, 0.0, 1.0),
+            b - a,
+            _ordered(self.mesh.positions[lo * stride][axis]) <= _ordered(x)
+            and _ordered(x) <= _ordered(self.mesh.positions[hi * stride][axis]),
+        )
 
     @ti.kernel
     def _sample(
