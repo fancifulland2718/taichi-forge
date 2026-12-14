@@ -206,3 +206,16 @@ def test_parallel_midpoint_cannot_reject_contact():
         assert masked.pairs.require() == 1 and masked.reason[0] == UNRESOLVED
         masked.apply(1.0)
         np.testing.assert_array_equal(a.out.to_numpy(), 0)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_chain_recheck_retains_cross_product():
+    from taichi_forge.geometry._paths.chain_pairs import _recheck
+
+    @ti.kernel
+    def crossing(u: ti.math.vec3, v: ti.math.vec3) -> ti.types.vector(3, ti.f64):
+        st, distance = _recheck(-u, u, -v, v)
+        return ti.Vector([st.x, st.y, distance])
+
+    # The two integer products differ by one but round to the same f32.
+    np.testing.assert_array_equal(crossing([8193, 8192, 0], [8192, 8191, 0]), [0.5, 0.5, 0])

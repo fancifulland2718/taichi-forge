@@ -17,9 +17,11 @@ KEEP, SHARED, ONE_RING, TOO_FAR, UNRESOLVED = 0, 1, 2, 3, 4
 
 
 @ti.func
-def _recheck(a, b, c, d):
+def _recheck(a32, b32, c32, d32):
     # An overlap midpoint is not a separation certificate for skew lines.
-    a, b, c, d = ti.cast(a, ti.f64), ti.cast(b, ti.f64), ti.cast(c, ti.f64), ti.cast(d, ti.f64)
+    # Reassignment to the f32 arguments would narrow before the cross product.
+    a, b = ti.cast(a32, ti.f64), ti.cast(b32, ti.f64)
+    c, d = ti.cast(c32, ti.f64), ti.cast(d32, ti.f64)
     u, v, r = b - a, d - c, c - a
     best = ti.cast(ti.math.inf, ti.f64)
     st = ti.Vector.zero(ti.f64, 2)
