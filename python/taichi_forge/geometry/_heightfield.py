@@ -138,7 +138,7 @@ def _interval(ticks, unit, radius):
     return float(F(ticks, unit) - F(radius))
 
 
-def _sphere(field, row, linear, tol, budget):
+def _sphere(field, row, linear, tol, budget, *, certificate=None):
     # Integer ticks exactly represent both input and terrain. The radius
     # never limits the search. A real corner supplies the first upper bound.
     unit = max(field.unit, _units(row))
@@ -226,6 +226,20 @@ def _sphere(field, row, linear, tol, budget):
                 visit(i, j, child, 4 * factor)
     except OverflowError:
         return Gap("unknown", -radius, np.inf, side, (), (), False, visited, work)
+    # Optional exact state for bounding locations, including every surviving patch.
+    if certificate is not None:
+        certificate.update(
+            center=p,
+            unit=unit,
+            upper=upper,
+            best=best,
+            regions=[
+                (points, factor)
+                for lower, _, _, _, points, factor in queue
+                if lower <= upper
+            ],
+            tied_points={k[-1] for k in witnesses},
+        )
     low = queue[0][0]
     sites = tuple(witnesses[k] for k in sorted(witnesses))
     # Multiple incident faces at the same point share a separation axis.
