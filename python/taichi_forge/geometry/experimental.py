@@ -8,10 +8,12 @@ from ._material.rows import MaterialRows, gather, sample_hit, transpose_add
 from ._material.triangle_binding import TriangleBinding
 from ._material.triangle_binding import bind as bind_triangles
 from ._material.world_surface import SphereBlocks, WorldSurface
+from ._paths.cylinder import cylinder_path
 from ._queries import grid_rays
 from ._queries.grid_rays import GridRays
 
 __all__ = [
+    "cylinder_path",
     "shell",
     "sliding",
     "camera",
