@@ -858,13 +858,13 @@ void VulkanPipeline::create_shader_stages(const Params &params) {
     VkPipelineShaderStageCreateInfo &shader_stage_info =
         shader_stages_.emplace_back();
 
-    if (spirv_declares_capability(code_view.data, code_view.size / 4,
+    if (params.require_full_subgroups ||
+        spirv_declares_capability(code_view.data, code_view.size / 4,
                                   spv::CapabilityCooperativeMatrixKHR)) {
       RHI_THROW_UNLESS(
           code_view.stage == VK_SHADER_STAGE_COMPUTE_BIT &&
               ti_device_.vk_caps().compute_full_subgroups,
-          std::invalid_argument(
-              "Cooperative matrix shaders require full compute subgroups"));
+          std::invalid_argument("This shader requires full compute subgroups"));
       shader_stage_info.flags |=
           VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
@@ -3111,7 +3111,8 @@ RhiResult VulkanDevice::create_pipeline_cache(
 UPipeline VulkanDevice::create_compute_pipeline_checked(
     const PipelineSourceDesc &src,
     std::string name,
-    PipelineCache *cache) {
+    PipelineCache *cache,
+    bool require_full_subgroups) {
   if (src.type != PipelineSourceType::spirv_binary ||
       src.stage != PipelineStageType::compute) {
     throw std::invalid_argument("Expected a SPIR-V compute pipeline");
@@ -3128,6 +3129,7 @@ UPipeline VulkanDevice::create_compute_pipeline_checked(
 
   VulkanPipeline::Params params;
   params.code = {code};
+  params.require_full_subgroups = require_full_subgroups;
   params.device = this;
   params.name = std::move(name);
   params.cache =

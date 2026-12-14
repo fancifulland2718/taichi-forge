@@ -24,10 +24,11 @@ layout(set = 0, binding = 2, std430) writeonly buffer Histogram {
 shared uint subgroup_counts[64 * 16];
 
 void main() {
-  uint lid = gl_LocalInvocationID.x;
+  // The pipeline requires full subgroups. LocalInvocationID has no lane order.
+  uint lid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
   uint subgroup_id = gl_SubgroupID;
   uint block = gl_WorkGroupID.x;
-  uint gid = gl_GlobalInvocationID.x;
+  uint gid = block * 256u + lid;
   uint n = keys_in.data.length();
 
   for (uint i = lid; i < 64u * 16u; i += 256u) {

@@ -1041,8 +1041,7 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
     } else if (cooperative_matrix_extension_available &&
                name == VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) {
       enabled_extensions.push_back(ext.extensionName);
-    } else if (cooperative_matrix_extension_available &&
-               subgroup_control_available &&
+    } else if (subgroup_control_available &&
                vk_api_version < VK_API_VERSION_1_3 &&
                name == VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) {
       enabled_extensions.push_back(ext.extensionName);
@@ -1491,23 +1490,25 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       }
     }
 
+    // Native scans and stable radix passes also require full subgroups.
+    if (subgroup_control_available) {
+      features2.pNext = &subgroup_control_feature;
+      query_physical_device_features2(&features2);
+      // Current shaders use the device's fixed subgroup width, not an
+      // independently requested or varying subgroup size.
+      subgroup_control_feature.subgroupSizeControl = VK_FALSE;
+      if (subgroup_control_feature.computeFullSubgroups) {
+        *pNextEnd = &subgroup_control_feature;
+        pNextEnd = &subgroup_control_feature.pNext;
+        ti_device_->vk_caps().compute_full_subgroups = true;
+      }
+    }
+
     // Cooperative-matrix shapes and component types are device properties,
     // not a CUDA-like fixed tile contract. Enable the feature only when the
     // compute stage is supported and retain the exact admission tuples for
     // later typed lowering.
     if (cooperative_matrix_extension_available) {
-      if (subgroup_control_available) {
-        features2.pNext = &subgroup_control_feature;
-        query_physical_device_features2(&features2);
-        // Current shaders use the device's fixed subgroup width, not an
-        // independently requested or varying subgroup size.
-        subgroup_control_feature.subgroupSizeControl = VK_FALSE;
-        if (subgroup_control_feature.computeFullSubgroups) {
-          *pNextEnd = &subgroup_control_feature;
-          pNextEnd = &subgroup_control_feature.pNext;
-          ti_device_->vk_caps().compute_full_subgroups = true;
-        }
-      }
       features2.pNext = &cooperative_matrix_feature;
       query_physical_device_features2(&features2);
 

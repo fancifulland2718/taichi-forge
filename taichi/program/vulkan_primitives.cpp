@@ -31,6 +31,7 @@
 #if defined(TI_WITH_VULKAN)
 #include "taichi/program/vulkan_command_replay.h"
 #include "taichi/rhi/vulkan/vulkan_device.h"
+#include "taichi/rhi/vulkan/vulkan_primitive_policy.h"
 
 namespace taichi::lang {
 namespace {
@@ -1632,6 +1633,37 @@ std::unique_ptr<Pipeline> create_pipeline(Device *device,
   return create_pipeline_from_spv(device, spv, sizeof(spv), name);
 }
 
+vulkan::PrimitiveSubgroups check_primitive_workgroup(Device *device,
+                                                     const char *operation) {
+  const auto caps =
+      vulkan::primitive_subgroups(*static_cast<vulkan::VulkanDevice *>(device));
+  TI_ERROR_IF(!caps.supports_workgroup(),
+              "Vulkan {} needs 256 invocations along X, device limit is {}",
+              operation, caps.max_threads);
+  return caps;
+}
+
+UPipeline create_subgroup_pipeline(Device *device,
+                                   const uint32_t *spv,
+                                   size_t bytes,
+                                   const std::string &name) {
+  // SPIR-V 1.6 permits varying subgroup widths even without a stage flag.
+  TI_ERROR_IF(spv[1] >= 0x00010600, "{} requires fixed-width subgroup SPIR-V",
+              name);
+  PipelineSourceDesc desc{PipelineSourceType::spirv_binary, spv, bytes,
+                          PipelineStageType::compute};
+  return static_cast<vulkan::VulkanDevice *>(device)
+      ->create_compute_pipeline_checked(desc, name, nullptr,
+                                        /*require_full_subgroups=*/true);
+}
+
+template <size_t N>
+UPipeline create_subgroup_pipeline(Device *device,
+                                   const uint32_t (&spv)[N],
+                                   const std::string &name) {
+  return create_subgroup_pipeline(device, spv, sizeof(spv), name);
+}
+
 struct VulkanScanStridedSpvSet {
   const uint32_t *block_spv;
   size_t block_bytes;
@@ -1938,98 +1970,22 @@ struct VulkanRadixSortCache {
       clear_allocs();
       reset_pipelines();
     }
-    device = dev;
-    const bool subgroup_rank_supported =
-        dev->get_caps().get(DeviceCapability::spirv_has_subgroup_ballot) != 0;
-    const bool subgroup_arithmetic_supported =
-        dev->get_caps().get(DeviceCapability::spirv_has_subgroup_arithmetic) !=
-        0;
-    const bool subgroup_rank_allowed =
-        get_environ_config("TI_VULKAN_SORT_ENABLE_SUBGROUP_RANK", 1) != 0;
-    const bool radix8_requested =
-        get_environ_config("TI_VULKAN_SORT_ENABLE_RADIX8", 1) != 0;
+    const auto caps = check_primitive_workgroup(dev, "sort");
     subgroup_rank_enabled =
-        subgroup_rank_supported && subgroup_rank_allowed;
+        get_environ_config("TI_VULKAN_SORT_ENABLE_SUBGROUP_RANK", 1) != 0 &&
+        !caps.rank_error();
     radix8_enabled =
-        radix8_requested && subgroup_rank_supported &&
-        subgroup_arithmetic_supported;
+        get_environ_config("TI_VULKAN_SORT_ENABLE_RADIX8", 1) != 0 &&
+        !caps.radix8_error();
     inline_chunk_prefix_allowed =
         get_environ_config("TI_VULKAN_SORT_ENABLE_INLINE_CHUNK_PREFIX", 1) != 0;
+    device = dev;
   }
 
   void ensure_pipelines(Device *dev) {
-    if (device == dev && init_i32) {
+    ensure_device_only(dev);
+    if (init_i32)
       return;
-    }
-    if (device && device != dev) {
-      clear_allocs();
-      init_i32.reset();
-      copy_i32.reset();
-      sort_init_u32_index.reset();
-      sort_init_i32_index.reset();
-      sort_init_f32_index.reset();
-      sort_init_u64_index.reset();
-      sort_init_i64_index.reset();
-      sort_init_f64_index.reset();
-      gather_u32_by_u32.reset();
-      prefix_block.reset();
-      prefix_chunks.reset();
-      prefix_single_chunk.reset();
-      for (auto &pipeline : rank_hist) {
-        pipeline.reset();
-      }
-      for (auto &pipeline : rank_hist_subgroup) {
-        pipeline.reset();
-      }
-      for (auto &pipeline : scatter_keys) {
-        pipeline.reset();
-      }
-      for (auto &pipeline : scatter_keys_inline_chunks) {
-        pipeline.reset();
-      }
-      for (auto &pipeline : scatter_pairs) {
-        pipeline.reset();
-      }
-      for (auto &pipeline : scatter_pairs_raw64) {
-        pipeline.reset();
-      }
-      for (auto &pipeline : scatter_pairs_inline_chunks) {
-        pipeline.reset();
-      }
-      for (auto &pipeline : scatter_pairs_inline_chunks_raw64) {
-        pipeline.reset();
-      }
-      radix8_upsweep.reset();
-      radix8_spine.reset();
-      radix8_downsweep_keys.reset();
-      radix8_downsweep_pairs.reset();
-      radix8_downsweep_pairs_raw64.reset();
-      clear_resource_sets();
-    }
-    device = dev;
-    const bool subgroup_rank_supported =
-        dev->get_caps().get(DeviceCapability::spirv_has_subgroup_ballot) != 0;
-    const bool subgroup_arithmetic_supported =
-        dev->get_caps().get(DeviceCapability::spirv_has_subgroup_arithmetic) !=
-        0;
-    const bool subgroup_rank_allowed =
-        get_environ_config("TI_VULKAN_SORT_ENABLE_SUBGROUP_RANK", 1) != 0;
-    const bool subgroup_rank_requested =
-        subgroup_rank_supported && subgroup_rank_allowed;
-    const bool radix8_requested =
-        get_environ_config("TI_VULKAN_SORT_ENABLE_RADIX8", 1) != 0;
-    const bool radix8_supported =
-        subgroup_rank_supported && subgroup_arithmetic_supported;
-    inline_chunk_prefix_allowed =
-        get_environ_config("TI_VULKAN_SORT_ENABLE_INLINE_CHUNK_PREFIX", 1) != 0;
-    if (init_i32) {
-      subgroup_rank_enabled =
-          subgroup_rank_requested && rank_hist_subgroup[0] != nullptr;
-      radix8_enabled = radix8_requested && radix8_spine != nullptr;
-      return;
-    }
-    subgroup_rank_enabled = subgroup_rank_requested;
-    radix8_enabled = radix8_requested && radix8_supported;
     init_i32 = create_pipeline(dev, kInitI32Spv, "vulkan_sort_init_i32");
     copy_i32 = create_pipeline(dev, kCopyI32Spv, "vulkan_sort_copy_i32");
     sort_init_u32_index = create_pipeline(
@@ -2174,13 +2130,8 @@ struct VulkanRadixSortCache {
             *dev, rank_desc, fmt::format("vulkan_sort_rank_hist_{}", pass));
 
         if (subgroup_rank_enabled) {
-          PipelineSourceDesc rank_subgroup_desc{
-              PipelineSourceType::spirv_binary,
-              rank_subgroup_data[pass],
-              rank_subgroup_sizes[pass],
-              PipelineStageType::compute};
-          rank_hist_subgroup[pass] = create_compute_pipeline_checked(
-              *dev, rank_subgroup_desc,
+          rank_hist_subgroup[pass] = create_subgroup_pipeline(
+              dev, rank_subgroup_data[pass], rank_subgroup_sizes[pass],
               fmt::format("vulkan_sort_rank_hist_subgroup_{}", pass));
         }
 
@@ -2241,20 +2192,18 @@ struct VulkanRadixSortCache {
     }
 
     if (radix8_enabled) {
-      radix8_spine =
-          create_pipeline(dev, kRadix8SpineSpv, "vulkan_sort_radix8_spine");
+      radix8_spine = create_subgroup_pipeline(dev, kRadix8SpineSpv,
+                                              "vulkan_sort_radix8_spine");
       radix8_upsweep =
           create_pipeline(dev, kRadix8UpsweepSpv,
                           "vulkan_sort_radix8_upsweep");
-      radix8_downsweep_keys =
-          create_pipeline(dev, kRadix8DownsweepKeysSpv,
-                          "vulkan_sort_radix8_downsweep_keys");
-      radix8_downsweep_pairs =
-          create_pipeline(dev, kRadix8DownsweepPairsSpv,
-                          "vulkan_sort_radix8_downsweep_pairs");
+      radix8_downsweep_keys = create_subgroup_pipeline(
+          dev, kRadix8DownsweepKeysSpv, "vulkan_sort_radix8_downsweep_keys");
+      radix8_downsweep_pairs = create_subgroup_pipeline(
+          dev, kRadix8DownsweepPairsSpv, "vulkan_sort_radix8_downsweep_pairs");
       radix8_downsweep_pairs_raw64 =
-          create_pipeline(dev, kRadix8DownsweepPairsRaw64Spv,
-                          "vulkan_sort_radix8_downsweep_pairs_raw64");
+          create_subgroup_pipeline(dev, kRadix8DownsweepPairsRaw64Spv,
+                                   "vulkan_sort_radix8_downsweep_pairs_raw64");
     }
   }
 
@@ -2476,12 +2425,8 @@ struct VulkanRadixSortCache {
     for (int pass = 0; pass < 8; ++pass) {
       if (subgroup_rank_enabled) {
         if (!rank_hist_subgroup[pass]) {
-          PipelineSourceDesc desc{PipelineSourceType::spirv_binary,
-                                  rank_subgroup_data[pass],
-                                  rank_subgroup_sizes[pass],
-                                  PipelineStageType::compute};
-          rank_hist_subgroup[pass] = create_compute_pipeline_checked(
-              *dev, desc,
+          rank_hist_subgroup[pass] = create_subgroup_pipeline(
+              dev, rank_subgroup_data[pass], rank_subgroup_sizes[pass],
               fmt::format("vulkan_sort_rank_hist_subgroup_{}", pass));
         }
       } else if (!rank_hist[pass]) {
@@ -2566,8 +2511,8 @@ struct VulkanRadixSortCache {
                 "Vulkan radix8 sort pipelines requested on an unsupported "
                 "device.");
     if (!radix8_spine) {
-      radix8_spine =
-          create_pipeline(dev, kRadix8SpineSpv, "vulkan_sort_radix8_spine");
+      radix8_spine = create_subgroup_pipeline(dev, kRadix8SpineSpv,
+                                              "vulkan_sort_radix8_spine");
     }
     if (!radix8_upsweep) {
       radix8_upsweep =
@@ -2576,20 +2521,18 @@ struct VulkanRadixSortCache {
     }
     if (!use_payload) {
       if (!radix8_downsweep_keys) {
-        radix8_downsweep_keys =
-            create_pipeline(dev, kRadix8DownsweepKeysSpv,
-                            "vulkan_sort_radix8_downsweep_keys");
+        radix8_downsweep_keys = create_subgroup_pipeline(
+            dev, kRadix8DownsweepKeysSpv, "vulkan_sort_radix8_downsweep_keys");
       }
     } else if (raw64_values) {
       if (!radix8_downsweep_pairs_raw64) {
-        radix8_downsweep_pairs_raw64 =
-            create_pipeline(dev, kRadix8DownsweepPairsRaw64Spv,
-                            "vulkan_sort_radix8_downsweep_pairs_raw64");
+        radix8_downsweep_pairs_raw64 = create_subgroup_pipeline(
+            dev, kRadix8DownsweepPairsRaw64Spv,
+            "vulkan_sort_radix8_downsweep_pairs_raw64");
       }
     } else if (!radix8_downsweep_pairs) {
-      radix8_downsweep_pairs =
-          create_pipeline(dev, kRadix8DownsweepPairsSpv,
-                          "vulkan_sort_radix8_downsweep_pairs");
+      radix8_downsweep_pairs = create_subgroup_pipeline(
+          dev, kRadix8DownsweepPairsSpv, "vulkan_sort_radix8_downsweep_pairs");
     }
   }
 
@@ -8264,8 +8207,18 @@ std::shared_ptr<NativeOperation> prepare_vulkan_compact_operation(
 }
 }  // namespace gfx
 
+namespace {
+bool supports_vulkan_primitive_workgroup(const Program &program) {
+  if (program.compile_config().arch != Arch::vulkan)
+    return false;
+  auto *device = static_cast<vulkan::VulkanDevice *>(
+      const_cast<Program &>(program).get_compute_device());
+  return device && vulkan::primitive_subgroups(*device).supports_workgroup();
+}
+}  // namespace
+
 bool Program::vulkan_radix_sort_available() const {
-  return compile_config().arch == Arch::vulkan;
+  return supports_vulkan_primitive_workgroup(*this);
 }
 
 bool Program::vulkan_scan_available() const {

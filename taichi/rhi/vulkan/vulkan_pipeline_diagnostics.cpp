@@ -7,6 +7,7 @@
 #include "taichi/common/filesystem.hpp"
 #include "taichi/common/json_serde.h"
 #include "taichi/system/profiler.h"
+#include "taichi/rhi/vulkan/vulkan_primitive_policy.h"
 #include "spirv-tools/libspirv.hpp"
 #include "spirv_reflect.h"
 
@@ -66,6 +67,8 @@ std::string vulkan_device_identity_json(const VulkanDevice &device) {
   r["selection_reason"] = JsonValue(device.vk_caps().selection_reason);
   r["ambiguous_device_uuid"] =
       JsonValue(device.vk_caps().ambiguous_device_uuid);
+  r["compute_full_subgroups"] =
+      JsonValue(device.vk_caps().compute_full_subgroups);
   r["device_uuid"] = JsonValue(hex_bytes(ids.deviceUUID, VK_UUID_SIZE));
   r["driver_uuid"] = JsonValue(hex_bytes(ids.driverUUID, VK_UUID_SIZE));
   r["pipeline_cache_uuid"] =
@@ -76,6 +79,13 @@ std::string vulkan_device_identity_json(const VulkanDevice &device) {
   r["driver_version"] = JsonValue(props.driverVersion);
   r["subgroup_size"] = JsonValue(subgroup.subgroupSize);
   r["sampler_filter_minmax"] = JsonValue(device.vk_caps().sampler_filter_minmax);
+  const auto policy = primitive_subgroups(device);
+  auto eligibility = [](const char *error) {
+    return JsonValue(error ? error : "eligible");
+  };
+  r["radix8_eligibility"] = eligibility(policy.radix8_error());
+  r["subgroup_rank_eligibility"] = eligibility(policy.rank_error());
+  r["subgroup_scan_eligibility"] = eligibility(policy.scan_error());
   r["subgroup_operations"] = JsonValue(subgroup.supportedOperations);
   r["subgroup_stages"] = JsonValue(subgroup.supportedStages);
   r["max_workgroup_invocations"] =
@@ -116,6 +126,8 @@ VulkanPipelineDiagnostics::VulkanPipelineDiagnostics(
   JsonObject manifest;
   manifest.inner["schema_version"] = JsonValue(1);
   manifest.inner["name"] = JsonValue(params.name);
+  manifest.inner["require_full_subgroups"] =
+      JsonValue(params.require_full_subgroups);
   manifest.inner["device"] =
       liong::json::parse(vulkan_device_identity_json(*params.device));
   manifest.inner["pipeline_cache_attached"] = JsonValue(bool(params.cache));

@@ -445,6 +445,7 @@ class VulkanPipeline : public Pipeline {
     std::vector<SpirvCodeView> code;
     std::string name{"Pipeline"};
     vkapi::IVkPipelineCache cache{nullptr};
+    bool require_full_subgroups{false};
   };
 
   explicit VulkanPipeline(const Params &params);
@@ -1168,7 +1169,8 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
 
   UPipeline create_compute_pipeline_checked(const PipelineSourceDesc &src,
                                             std::string name,
-                                            PipelineCache *cache);
+                                            PipelineCache *cache,
+                                            bool require_full_subgroups = false);
 
   RhiResult create_pipeline(Pipeline **out_pipeline,
                             const PipelineSourceDesc &src,

@@ -7,6 +7,7 @@
 #include "taichi/rhi/vulkan/vulkan_device.h"
 #include "taichi/rhi/vulkan/vulkan_device_creator.h"
 #include "taichi/rhi/vulkan/vulkan_loader.h"
+#include "taichi/rhi/vulkan/vulkan_primitive_policy.h"
 
 namespace taichi::lang::vulkan {
 namespace {
@@ -18,6 +19,49 @@ const uint32_t kShader[] = {
     0x00000001, 0x00000001, 0x00000001, 0x00020013, 0x00000002, 0x00030021,
     0x00000003, 0x00000002, 0x00050036, 0x00000002, 0x00000001, 0x00000000,
     0x00000003, 0x000200f8, 0x00000004, 0x000100fd, 0x00010038};
+
+TEST(VulkanPipelineDiagnostics, PrimitiveSubgroupAdmission) {
+  PrimitiveSubgroups caps{32, true, true, true, true, 32768, 128};
+  EXPECT_FALSE(caps.supports_workgroup());
+  EXPECT_NE(caps.radix8_error(), nullptr);
+  caps.max_threads = 256;
+  for (auto width : {32u, 64u, 128u}) {
+    caps.width = width;
+    EXPECT_EQ(caps.radix8_error(), nullptr);
+    EXPECT_EQ(caps.scan_error(), nullptr);
+  }
+  caps.width = 16;
+  EXPECT_STREQ(caps.radix8_error(), "radix8_histogram_exceeds_8_groups");
+  EXPECT_EQ(caps.rank_error(), nullptr);
+  EXPECT_EQ(caps.scan_error(), nullptr);
+  caps.width = 8;
+  EXPECT_NE(caps.scan_error(), nullptr);
+  EXPECT_NE(caps.radix8_error(), nullptr);
+  EXPECT_EQ(caps.rank_error(), nullptr);
+  for (auto width : {0u, 2u, 48u}) {
+    caps.width = width;
+    EXPECT_NE(caps.radix8_error(), nullptr);
+    EXPECT_NE(caps.rank_error(), nullptr);
+    EXPECT_NE(caps.scan_error(), nullptr);
+  }
+  caps.width = 32;
+  caps.full = false;
+  EXPECT_NE(caps.radix8_error(), nullptr);
+  EXPECT_NE(caps.rank_error(), nullptr);
+  EXPECT_NE(caps.scan_error(), nullptr);
+  caps.full = true;
+  caps.shared_bytes = 16384;
+  EXPECT_NE(caps.radix8_error(), nullptr);
+  caps.shared_bytes = 32768;
+  caps.arithmetic = false;
+  EXPECT_NE(caps.radix8_error(), nullptr);
+  EXPECT_EQ(caps.rank_error(), nullptr);
+  caps.arithmetic = true;
+  caps.ballot = false;
+  EXPECT_NE(caps.radix8_error(), nullptr);
+  EXPECT_NE(caps.rank_error(), nullptr);
+  EXPECT_EQ(caps.scan_error(), nullptr);
+}
 
 TEST(VulkanProfiler, TimestampDeltaUsesOnlyValidBits) {
   EXPECT_EQ(timestamp_delta(0xfeedfffe, 0xdead0003, 16), 5u);

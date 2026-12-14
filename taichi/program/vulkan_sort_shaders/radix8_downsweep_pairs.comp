@@ -69,7 +69,8 @@ uvec4 same_digit_mask(uint digit) {
 }
 
 void main() {
-  uint lid = gl_LocalInvocationID.x;
+  // The pipeline requires full subgroups. LocalInvocationID has no lane order.
+  uint lid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
   uint lane = gl_SubgroupInvocationID;
   uint subgroup_id = gl_SubgroupID;
   uint subgroup_size = gl_SubgroupSize;
