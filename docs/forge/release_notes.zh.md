@@ -30,6 +30,8 @@
 
 ## 0.7.3（本地候选）
 
+此分支使用私有 ABI **226**，持久执行计划为 **29**，编译缓存 schema 为 **108**（CPU 为 **111**），GFX metadata 为 **24**。若 Vulkan AOT 内核在一次调用的同一线程内先写后读字段，请重新导出。
+
 - 固定拓扑 BSR 支持 2 至 12 的所有方块阶数。原生 SpMV 和 SPD Cholesky 块 Jacobi 沿用各后端的数据类型约束。CUDA 构造固定 BSR 矩阵仍要求 cuSPARSE 12.6.3 或更新版本并提供 `cusparseCreateBsr`。
 - `SmallBlockInverseBuilder` 支持 1 至 12 阶 f32 块，提供部分主元、对角正则化和设备端逐块状态。一般非对称可逆块可以通过 `inverse_block_diagonal(..., assume_nonsingular=True)` 构造固定右预条件。新增五组分有限体积示例，展示如何更新矩阵和预条件数值并复用 GMRES。[求解器使用指南](physics_sparse_solver_selection.zh.md)
 - 如需指定 cuBLAS 或 cuSPARSE，可在启动 Python 前把 `TI_CUBLAS_LIBRARY_PATH` 或 `TI_CUSPARSE_LIBRARY_PATH` 设为具体库文件。显式加载失败时会给出相应文件名。CUDA 对同步 warp 指令的最低 PTX 版本已覆盖 `activemask`。

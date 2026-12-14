@@ -203,6 +203,12 @@ class DeterministicScatterReducePlan:
         return self._num_groups
 
     @property
+    def group_offsets(self):
+        """Borrow the device CSR offsets for custom grouped readers. Treat as read-only."""
+        self._validate_current()
+        return self._layout._offsets
+
+    @property
     def permutation(self):
         self._validate_current()
         return self._permutation
@@ -322,7 +328,7 @@ class DeterministicScatterReduceBinding:
             _deterministic_indexed_reduce_ndarray(
                 self._values_view,
                 self.plan._permutation,
-                self.plan._layout._offsets,
+                self.plan.group_offsets,
                 self._output_view,
                 self.plan._num_groups,
             )
@@ -384,7 +390,7 @@ class _DeterministicScatterReduceGraphExecutable(NativeGraphExecutable):
                 binding.plan.permutation.arr, self
             ),
             offsets_arg.name: ProviderOwnedNdarrayBinding(
-                binding.plan.layout._offsets.arr, self
+                binding.plan.group_offsets.arr, self
             ),
             output_arg.name: _fixed_graph_storage(binding.output, self),
             group_count_arg.name: binding.plan.num_groups,
@@ -418,7 +424,7 @@ class _DeterministicScatterReduceGraphExecutable(NativeGraphExecutable):
                     GraphAccess.READ,
                 ),
                 (
-                    _storage_effect_name(binding.plan.layout._offsets),
+                    _storage_effect_name(binding.plan.group_offsets),
                     GraphAccess.READ,
                 ),
                 (_storage_effect_name(binding.output), GraphAccess.WRITE),

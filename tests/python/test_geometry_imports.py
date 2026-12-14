@@ -1,0 +1,56 @@
+import ast
+import subprocess
+import sys
+from pathlib import Path
+
+import taichi_forge as ti
+
+
+def test_experimental_import_is_lazy():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import taichi_forge as ti
+
+assert ti.geometry.Mesh is ti.Mesh
+assert 'experimental' in dir(ti.geometry)
+assert 'taichi_forge.geometry.experimental' not in sys.modules
+assert 'taichi_forge.geometry._collision.compound' not in sys.modules
+namespace = ti.geometry.experimental
+from taichi_forge.geometry import experimental
+assert namespace is experimental
+assert 'taichi_forge.geometry._collision.compound' not in sys.modules
+""",
+        ],
+        check=True,
+    )
+
+
+def test_examples_use_geometry_entry_points():
+    examples = Path(ti.__file__).parent / "examples"
+    violations = []
+    for name in (
+        "linear_contact",
+        "segment_contact",
+        "material_history",
+        "box_candidates",
+    ):
+        path = examples / "features" / f"{name}.py"
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf8"))):
+            if isinstance(node, ast.ImportFrom):
+                targets = [f"{node.module}.{n.name}" for n in node.names]
+            elif isinstance(node, ast.Import):
+                targets = [n.name for n in node.names]
+            else:
+                continue
+            for name in targets:
+                if name.startswith("taichi_forge.geometry.") and any(
+                    part.startswith("_") for part in name.split(".")[2:]
+                ):
+                    violations.append(
+                        (str(path.relative_to(examples)), node.lineno, name)
+                    )
+    assert not violations

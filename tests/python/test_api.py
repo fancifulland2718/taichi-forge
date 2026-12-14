@@ -72,6 +72,9 @@ user_api[ti] = [
     "Format",
     "GUI",
     "GraphTaskManifest",
+    "HostRangeBound",
+    "HostRangeBounds",
+    "HostRangeInstruction",
     "INFO",
     "Layout",
     "Matrix",
@@ -81,6 +84,8 @@ user_api[ti] = [
     "MeshInstance",
     "Ndarray",
     "OffloadedTaskManifest",
+    "RangeBound",
+    "RangeForBounds",
     "SNode",
     "ScalarField",
     "ScalarNdarray",
@@ -102,6 +107,7 @@ user_api[ti] = [
     "TaskLaunchReport",
     "TaskLaunchResourceReport",
     "Texture",
+    "TextureCollection",
     "Vector",
     "VectorNdarray",
     "WARN",
@@ -163,6 +169,7 @@ user_api[ti] = [
     "floor",
     "frexp",
     "func",
+    "geometry",
     "get_addr",
     "get_last_spv_stats",
     "gles",
@@ -274,6 +281,54 @@ user_api[ti] = [
     "x86_64",
     "zero",
 ]
+user_api[ti.geometry] = [
+    "Mesh",
+    "MeshBuilder",
+    "MeshInstance",
+    "MeshMetadata",
+    "SurfaceData",
+    "SurfaceTopology",
+    "closest_point_segment",
+    "closest_point_triangle",
+    "closest_segment_box",
+    "closest_segments",
+    "experimental",
+    "grid_stencil",
+    "interpolate_corners",
+    "mesh_local",
+    "mesh_patch_idx",
+    "ray_aabb_interval",
+    "ray_box",
+    "ray_capsule",
+    "ray_cylinder",
+    "ray_ellipsoid",
+    "ray_sphere",
+    "sample_grid",
+    "sdf_box",
+    "sdf_capsule",
+    "sdf_cylinder",
+    "sdf_sphere",
+    "surface_box",
+    "surface_capsule",
+    "surface_cylinder",
+    "surface_sphere",
+    "triangle_box",
+    "triangle_sphere",
+]
+user_api[ti.Mesh] = [
+    "boundary",
+    "cell_indices",
+    "cells",
+    "faces",
+    "from_mesh_instance",
+    "generate_meta",
+    "load_meta",
+    "positions",
+    "vertex_cells",
+    "vertex_field",
+    "vertex_map",
+    "with_positions",
+]
 user_api[ti.ad] = [
     "FwdMode",
     "Tape",
@@ -312,7 +367,12 @@ user_api[ti.algorithms] = [
     "PRIMITIVE_CAPABILITY_SCHEMA_VERSION",
     "PRIMITIVE_DEPENDENCY_CLASSES",
     "PrefixSumExecutor",
+    "PreparedCompactPlan",
+    "PreparedPrefixSortPlan",
+    "PreparedSortPlan",
+    "PreparedUniquePlan",
     "PrimitiveADCapability",
+    "PrimitiveAOTRoute",
     "PrimitiveCapability",
     "PrimitiveMethodCapability",
     "PrimitiveOperandCapability",
@@ -346,6 +406,7 @@ user_api[ti.algorithms] = [
     "device_worklist_graph_args",
     "device_worklist_recycle_direct",
     "device_worklist_recycle_unique_direct",
+    "device_worklist_reserve",
     "experimental_bucket_builder",
     "experimental_compact",
     "experimental_gather",
@@ -372,6 +433,11 @@ user_api[ti.algorithms] = [
     "max_abs_delta",
     "nan_count",
     "parallel_sort",
+    "prepare_compact",
+    "prepare_compact_columns",
+    "prepare_sort",
+    "prepare_unique",
+    "prepare_unique_by_key",
     "primitive_capabilities",
     "primitive_capability",
     "primitive_sequence",
@@ -382,6 +448,7 @@ user_api[ti.algorithms] = [
     "set_primitive_diagnostics_enabled",
     "sort",
     "sort_by_key",
+    "workgroup_exclusive_sum",
 ]
 user_api[ti.hardware] = [
     "ACTIVATION_MODES",
@@ -422,8 +489,10 @@ user_api[ti.hardware] = [
     "UPDATE_POLICIES",
     "WORKSPACE_OWNERSHIP",
     "capability",
+    "capture_trial_environment",
     "execution_report",
     "fft",
+    "gpu_environment",
     "graphics",
     "image",
     "linalg",
@@ -437,8 +506,10 @@ user_api[ti.hardware] = [
     "ray",
     "report",
     "sampling",
+    "sort",
     "status",
     "telemetry",
+    "tensor",
 ]
 user_api[ti.Field] = [
     "copy_from",
@@ -448,11 +519,13 @@ user_api[ti.Field] = [
     "from_paddle",
     "from_torch",
     "parent",
+    "read_at",
     "shape",
     "snode",
     "to_numpy",
     "to_paddle",
     "to_torch",
+    "write_at",
 ]
 user_api[ti.FieldsBuilder] = [
     "bitmasked",
@@ -516,10 +589,12 @@ user_api[ti.math] = [
     "popcnt",
     "pow",
     "radians",
+    "randn",
     "reflect",
     "refract",
     "rot_by_axis",
     "rot_yaw_pitch_roll",
+    "rotation",
     "rotation2d",
     "rotation3d",
     "round",
@@ -528,6 +603,7 @@ user_api[ti.math] = [
     "sin",
     "smoothstep",
     "sqrt",
+    "stable",
     "step",
     "tan",
     "tanh",
@@ -550,11 +626,13 @@ user_api[ti.MatrixField] = [
     "from_torch",
     "get_scalar_field",
     "parent",
+    "read_at",
     "shape",
     "snode",
     "to_numpy",
     "to_paddle",
     "to_torch",
+    "write_at",
 ]
 user_api[ti.MatrixNdarray] = [
     "copy_from",
@@ -565,7 +643,14 @@ user_api[ti.MatrixNdarray] = [
     "to_numpy",
 ]
 user_api[ti.Ndarray] = ["copy_from", "element_shape", "fill", "get_type"]
-user_api[ti.Texture] = ["from_field", "from_image", "from_ndarray", "to_image"]
+user_api[ti.Texture] = [
+    "from_field",
+    "from_image",
+    "from_ndarray",
+    "mip_levels",
+    "mip_shape",
+    "to_image",
+]
 user_api[ti.DeviceExtent] = [
     "binding",
     "capacity",
@@ -606,6 +691,7 @@ user_api[ti.SNode] = [
     "parent",
     "place",
     "pointer",
+    "ptr",
     "quant_array",
     "shape",
 ]
@@ -617,11 +703,13 @@ user_api[ti.ScalarField] = [
     "from_paddle",
     "from_torch",
     "parent",
+    "read_at",
     "shape",
     "snode",
     "to_numpy",
     "to_paddle",
     "to_torch",
+    "write_at",
 ]
 user_api[ti.ScalarNdarray] = [
     "copy_from",
@@ -643,11 +731,13 @@ user_api[ti.StructField] = [
     "get_member_field",
     "keys",
     "parent",
+    "read_at",
     "shape",
     "snode",
     "to_numpy",
     "to_paddle",
     "to_torch",
+    "write_at",
 ]
 user_api[ti.VectorNdarray] = [
     "copy_from",
@@ -667,6 +757,10 @@ def test_api(src):
     # handled as normal names, which will fail this test.
     expected = user_api[src]
     actual = [s for s in dir(src) if not s.startswith("_")]
+    # Other tests import examples during collection. Python adds the subpackage
+    # to its parent even though the public package initializer never exports it.
+    if src is ti and "examples" in actual and ti.examples is sys.modules.get("taichi_forge.examples"):
+        actual.remove("examples")
     assert (
         sys.version_info < (3, 7) or actual == expected
     ), f"Failed for API={src}:\n  expected={expected}\n  actual={actual}"

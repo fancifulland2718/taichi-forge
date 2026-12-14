@@ -19,6 +19,7 @@ from taichi_forge._kernels import (
     device_prefix_stage_flags_ndarray,
 )
 from taichi_forge.algorithms import _algorithms as _alg
+from taichi_forge.algorithms._scan_executor import PrefixSumExecutor
 from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang import impl
 from taichi_forge.lang.device_extent import DeviceDispatchState, DeviceExtent
@@ -165,7 +166,7 @@ class DevicePrefixWorkspace:
         self._check_capacity(capacity)
         scanner = self._scan_executors.get(capacity)
         if scanner is None:
-            scanner = _alg.PrefixSumExecutor(capacity)
+            scanner = PrefixSumExecutor(capacity)
             self._scan_executors[capacity] = scanner
         return scanner
 
@@ -355,7 +356,7 @@ class DevicePrefix:
             )
         if executor is None:
             executor = self.workspace._scanner(self.capacity)
-        elif not isinstance(executor, _alg.PrefixSumExecutor):
+        elif not isinstance(executor, PrefixSumExecutor):
             raise TypeError("DevicePrefix.scan() executor must be PrefixSumExecutor")
         if executor.sorting_length != self.capacity:
             raise ValueError("DevicePrefix scan executor length must equal capacity")

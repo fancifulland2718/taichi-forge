@@ -1240,7 +1240,7 @@ class MatrixField(Field):
 
             field_fill_python_scope(self, val)
         else:
-            from taichi_forge._funcs import field_fill_taichi_scope  # pylint: disable=C0415
+            from taichi_forge.lang._field_fill import field_fill_taichi_scope  # pylint: disable=C0415
 
             field_fill_taichi_scope(self, val)
 
@@ -1685,13 +1685,17 @@ class MatrixType(CompoundType):
         self.ndim = ndim
         # FIXME(haidong): dtypes should not be left empty for ndarray.
         #                 Remove the None dtype when we are ready to break legacy code.
-        if dtype is not None:
-            self.dtype = cook_dtype(dtype)
-            shape = (n, m) if ndim == 2 else (n,)
-            self.tensor_type = _type_factory.get_tensor_type(shape, self.dtype)
-        else:
-            self.dtype = None
-            self.tensor_type = None
+        self.dtype = cook_dtype(dtype) if dtype is not None else None
+
+    @property
+    def tensor_type(self):
+        # The math aliases hold references to the configured scalar types.
+        # A later ti.init can change their width in place. Resolve the interned
+        # tensor at signature construction so it matches the expression dtype.
+        if self.dtype is None:
+            return None
+        shape = (self.n, self.m) if self.ndim == 2 else (self.n,)
+        return _type_factory.get_tensor_type(shape, self.dtype)
 
     def __call__(self, *args):
         """Return a matrix matching the shape and dtype.

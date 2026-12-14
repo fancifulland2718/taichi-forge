@@ -31,6 +31,7 @@ vendor 库及 Vulkan shader 编译 addon 另有显式依赖。
 
 | 任务 | 文档 |
 | --- | --- |
+| 共享四面体拓扑并查询边界最近点 | [几何原型](geometry.zh.md) |
 | 执行 kernel 并复用 Graph | [快速开始](quickstart.zh.md) |
 | 理解分支变量合并规则 | [语言语义](language_semantics.zh.md) |
 | 迁移 Python ndarray 注解与 NumPy 输入 | [数组兼容性](python_array_migration.zh.md) |

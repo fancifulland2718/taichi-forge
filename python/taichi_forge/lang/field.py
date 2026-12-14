@@ -594,7 +594,7 @@ class ScalarField(Field):
 
             fill_field(self, val)
         else:
-            from taichi_forge._funcs import field_fill_taichi_scope  # pylint: disable=C0415
+            from taichi_forge.lang._field_fill import field_fill_taichi_scope  # pylint: disable=C0415
 
             field_fill_taichi_scope(self, val)
 
@@ -777,7 +777,8 @@ class ScalarField(Field):
         return True
 
     def _native_dense_copy_plan_from(self, other):
-        if not isinstance(other, ScalarField):
+        # As for MatrixField, a subclass may remap indices (MeshTaichi g2r).
+        if type(self) is not type(other):
             return None
         if self.dtype != other.dtype:
             return None

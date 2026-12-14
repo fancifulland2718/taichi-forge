@@ -267,9 +267,11 @@ def test_nested_mesh_for():
             for v in f.verts:
                 f.b += v.id
 
+    foo()
     a = model.faces.a.to_numpy()
     b = model.faces.b.to_numpy()
-    assert (a == b).all() == 1
+    assert np.any(a)
+    np.testing.assert_array_equal(a, b)
 
 
 @test_utils.test(require=ti.extension.mesh)

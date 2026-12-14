@@ -1,0 +1,175 @@
+import numpy as np
+import pytest
+import taichi_forge as ti
+from taichi_forge.geometry._material.rows import MaterialRows, sample_hit
+from taichi_forge.geometry._material.tet_embedding import TetIndex
+from taichi_forge.geometry._material.world_surface import WorldSurface
+
+from benchmarks.geometry_tet_embedding import example
+from tests import test_utils
+from tests.python.test_geometry import ARCHS
+
+
+def view_for(mesh, x, v, layout):
+    W, N, _ = x.shape
+    fields = [ti.Vector.field(3, ti.f32, shape=(W * N,) if layout == "flat" else (N, W)) for _ in range(3)]
+    for field, values in zip(fields, (x, v)):
+        field.from_numpy(values.reshape(-1, 3) if layout == "flat" else values.transpose(1, 0, 2).copy())
+    view = WorldSurface(mesh.boundary, W, *fields, layout=layout)
+    view.update_all()
+    return view
+
+
+def unpack(view):
+    f = view.out.to_numpy()
+    return f.reshape(view.worlds, view.n, 3) if view.flat else f.transpose(1, 0, 2)
+
+
+def oracle(view, rows, x, v, worlds, ids, weights, J):
+    # Merge contributions independently into a small dense f64 operator.
+    W, R, K = weights.shape
+    A = np.zeros((W, R, view.n))
+    for r in range(R):
+        for k in range(K):
+            A[:, r, ids[r, k]] += weights[:, r, k]
+    expected = A.transpose(0, 2, 1) @ J
+    point = A @ x[worlds]
+    velocity = A @ v[worlds]
+    O = np.array([0.31, -0.17, 0.11])
+    for method in ("atomic", "stable", "shared"):
+        view.out.fill(0)
+        rows.apply(method=method)
+        force = unpack(view).astype(float)
+        np.testing.assert_allclose(force[worlds], expected, atol=2.0e-7)
+        np.testing.assert_allclose(rows.position.to_numpy()[worlds], point, atol=2.0e-7)
+        np.testing.assert_allclose(rows.velocity.to_numpy()[worlds], velocity, atol=2.0e-7)
+        np.testing.assert_allclose(force[worlds].sum(1), J.sum(1), atol=3.0e-7)
+        np.testing.assert_allclose(
+            np.cross(x[worlds] - O, force[worlds]).sum(1), np.cross(point - O, J).sum(1), atol=4.0e-7
+        )
+        np.testing.assert_allclose((v[worlds] * force[worlds]).sum((1, 2)), (velocity * J).sum((1, 2)), atol=5.0e-7)
+        np.testing.assert_array_equal(force[list(set(range(view.worlds)) - set(worlds))], 0)
+    return A
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_split_corners_and_repeated_support():
+    p, t, q = example()
+    permutation = np.array([2, 4, 1, 0, 3])
+    px = np.empty_like(p)
+    px[permutation] = p
+    mesh = ti.Mesh(px, t, vertex_map=permutation)
+    binding = TetIndex(mesh).split(q)
+    x = np.tile(px, (3, 1, 1))
+    v = np.zeros_like(x)
+    v[:, :, 2] = abs(px[:, 0]) * np.array([[1], [-1], [2]])
+    x += v / 8
+    worlds = [2, 0]
+    J = np.stack([binding.reference_load([[0, 0, 1.0]]), binding.reference_load([[0, 0, -1.0]])]).astype("f")
+    weights = np.tile(binding.weights.astype("f"), (2, 1, 1))
+    for layout in ("flat", "columns"):
+        view = view_for(mesh, x, v, layout)
+        rows = MaterialRows.from_binding(view, binding, capacity=18)
+        rows.refresh(weights, J, worlds=worlds)
+        oracle(view, rows, x, v, worlds, binding.indices, weights, J)
+        np.testing.assert_array_equal(rows.face.to_numpy(), binding.source)
+        np.testing.assert_array_equal(rows.cell.to_numpy(), binding.cells)
+        work = (unpack(view) * v).sum((1, 2))
+        np.testing.assert_allclose(work, [-1 / 6, 0, 1 / 3], atol=1.0e-7)
+        # Two requests use the same nodes, including one repeated lane.
+        ids = np.array([[0, 1, 2, 2]] * 2, "i")
+        r = MaterialRows(view, ids, [3, 3], [0, 0], capacity=6)
+        a = np.full((2, 2, 4), 0.25, "f")
+        a[1, 1] = [0.5, 0, 0.125, 0.375]
+        load = np.array([[[0, 0, 1], [0.5, 0, -0.25]], [[0, 1, 0], [0, 1, 0]]], "f")
+        r.refresh(a, load, worlds=worlds)
+        A = oracle(view, r, x, v, worlds, ids, a, load)
+        merged = r.weights.to_numpy()[2, 0]
+        assert a[0, 0] @ a[0, 0] == 0.25 and merged @ merged == 0.375
+        # Only nodes 0 and 2 are free. Node 1 carries a separate reaction.
+        inv_mass = np.array([1.0, 0.0, 0.5, 0.0, 0.0])
+        response = (A[0] * inv_mass) @ A[0].T
+        assert response[0, 0] == 0.1875
+        np.testing.assert_allclose(A[0] @ (unpack(view)[2] * inv_mass[:, None]), response @ load[0])
+        np.testing.assert_allclose(unpack(view)[2, 1], 0.25 * load[0].sum(0))
+        cancel = a.copy()
+        cancel[-1, -1] = [0, 0, -1.0, 1.0]
+        with pytest.raises(ValueError, match="empty"):
+            r.refresh(cancel, load, worlds=worlds)
+        plan = r.prepare_shared()
+        a[:] = [0.5, 0.25, 0, 0.25]
+        r.refresh(a, None, worlds=worlds)
+        oracle(view, r, x, v, worlds, ids, a, load)
+        assert r.prepare_shared() == plan
+        new = (ids + 1) % len(p)
+        r.replace(new, [2, 2], [1, 1])
+        with pytest.raises(ValueError, match="refresh"):
+            r.apply(method="shared")
+        r.refresh(a, load, worlds=worlds)
+        oracle(view, r, x, v, worlds, new, a, load)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_triangle_couple_and_rejected_packets():
+    p, t, _ = example()
+    mesh = ti.Mesh(p, t)
+    x = np.tile(p, (2, 1, 1))
+    v = x.copy()
+    v[1] *= -1
+    view = view_for(mesh, x, v, "columns")
+    ids = np.array([[0, 4, 1], [0, 4, 1]], "i")
+    with pytest.raises(ValueError, match="capacity"):
+        MaterialRows(view, ids, [0, 0], [1, 1], capacity=3)
+    r = MaterialRows(view, ids, [0, 0], [1, 1], capacity=4)
+    weights = np.tile(np.array([[0.75, 0.125, 0.125], [0.738, 0.137, 0.125]], "f"), (2, 1, 1))
+    forces = np.array([[[0, -1, 0], [0, 1, 0]], [[0, 1, 0], [0, -1, 0]]], "f")
+    r.refresh(weights, forces)
+    oracle(view, r, x, v, [0, 1], ids, weights, forces)
+    np.testing.assert_allclose(np.cross(x, unpack(view)).sum(1)[:, 2], [0.012, -0.012], atol=1.0e-8)
+    view.out.fill(7)
+    nan = forces.copy()
+    nan[-1, -1, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        r.refresh(weights, nan)
+    bad = weights.copy()
+    bad[-1, -1] = 0
+    with pytest.raises(ValueError, match="empty"):
+        r.refresh(bad, forces)
+    for worlds in ([0, 0], [0, -1], [0, 2]):
+        with pytest.raises(ValueError, match="world"):
+            r.refresh(weights, forces, worlds=worlds)
+    with pytest.raises(ValueError, match="support"):
+        r.replace([[0, 4, 1], [0, 4, 5]], [0, 0], [1, 1])
+
+    @ti.kernel
+    def publish(enabled: ti.i32):
+        view.update(1, enabled)
+
+    for enabled in (0, 1):
+        publish(enabled)
+        for method in ("atomic", "stable", "shared"):
+            with pytest.raises(ValueError, match="stale"):
+                r.apply(method=method)
+            np.testing.assert_array_equal(unpack(view), 7)
+    # Arbitrary load coefficients retain their scale.
+    r.refresh(2 * weights, forces)
+    view.out.fill(0)
+    r.apply(method="shared")
+    np.testing.assert_allclose(np.cross(x, unpack(view)).sum(1)[:, 2], [0.024, -0.024], atol=2.0e-8)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_live_request_tracks_winner():
+    p, t, _ = example()
+    mesh = ti.Mesh(p, t)
+    x = np.tile(p, (2, 1, 1))
+    view = view_for(mesh, x, x, "flat")
+
+    @ti.kernel
+    def probe(x0: ti.f32) -> ti.math.vec4:
+        h = view.sphere(1, ti.Vector([x0, 0.125, -0.25]), 0.1)
+        r = sample_hit(view, h, 7)
+        return ti.Vector([r.position.x, r.velocity.x, ti.cast(r.cell, ti.f32), ti.cast(r.request, ti.f32)])
+
+    for side in (-0.25, 0.25, -0.25):
+        np.testing.assert_allclose(probe(side), [side, side, int(side > 0), 7], atol=1.0e-7)

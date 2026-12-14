@@ -8,7 +8,8 @@ from taichi_forge.lang.field import *
 from taichi_forge.lang.impl import *
 from taichi_forge.lang.kernel_impl import *
 from taichi_forge.lang.matrix import *
-from taichi_forge.lang.mesh import *
+from taichi_forge.geometry import Mesh, MeshInstance
+from taichi_forge.lang import mesh as mesh
 from taichi_forge.lang.misc import *  # pylint: disable=W0622
 from taichi_forge.lang.ops import *  # pylint: disable=W0622
 from taichi_forge.lang.runtime_ops import *

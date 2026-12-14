@@ -1,0 +1,96 @@
+# Radius queries on moving point sets
+
+This internal prototype indexes **rows of one snapshot**. It supports coincident
+environments with separate signed i32 group IDs. A source ID must be unique
+within its group. Reordering rows does not change these identities. There is
+no physical wrapping, minimum image, material classification or visibility test.
+
+```python
+import numpy as np
+import taichi_forge as ti
+from taichi_forge.geometry._index.radius import RadiusIndex
+
+ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
+m = RadiusIndex(4, 2, 0.5, capacity=12)
+x = np.array([[0, 0], [0, 0], [.5, 0], [0, 0]], "f")
+m.rebuild(x, np.array([1, 1, 1, 2], "i"), np.array([7, 8, 9, 7], "i"))
+counts = ti.field(ti.i32, shape=4)
+
+@ti.kernel
+def query():
+    for i in range(m.n):
+        n = 0
+        for k in range(m.stencil):
+            b = m.bucket(i, k)
+            for z in range(b.begin, b.end):
+                j = m.order[z]
+                if m.accepts(i, j, b.cell):
+                    n += 1  # consume m.x[j] or m.source[j] here
+        counts[i] = n
+
+query()
+m.check()
+print(counts.to_numpy())  # [2 2 2 0]
+print(m.cache())          # 6 directed neighbors
+```
+
+## Semantics and ownership
+
+* Use positive fixed N, dimension 2 or 3 and f32 radius in [2⁻³⁰, 2³⁰].
+  Default queries include the radius endpoint and exclude the center row.
+  Set closed=False for strict exclusion at equality, include_self=True to
+  include the center. Distinct coincident rows remain separate.
+* Rebuild copies host f32 positions and i32 IDs. After moving points on
+  device call `m.move(position_field)` with a same-order vector Field.
+  It copies the device values, reads a scalar status and rebuilds ranges.
+  Rebuild explicitly to change IDs or grouping. External changes cannot
+  update a snapshot implicitly. Do not mutate index fields during use.
+* Keys are masked u32 hashes, sorted by the existing native sort.
+  Storage scales with N and bucket count, independent of spatial span.
+  The default directory is a power of two at least 2N. Every bucket
+  visit checks the full integer cell and group. Cell width is the smallest
+  power of two at least the radius. A 3×3 or 3×3×3 stencil covers all hits.
+  Normal finite coordinates and zero are supported with |cell| < 2²⁹.
+  Truncating negative coordinates towards zero would break this contract.
+* Require f64 and i64 arithmetic. Compare squared distances in f64.
+  Within a relative 1e−13 band about r², compare integer squares on
+  the cell-width / 2²⁹ lattice. The f32 radius lies on this lattice.
+  In this band each scaled difference is at most 2²⁹ plus one, so the sum
+  fits signed i64. Differing endpoint coordinates off the lattice mark
+  the batch unresolved. The band never expands the accepted radius.
+* Call `check()` before using a batch. Discard its output on failure.
+  For optional CSR set a positive directed-edge capacity, N ≤ 46340,
+  and call `cache()` after updating. Count, inclusive scan and check the
+  total before filling. In kernels use `lo, hi = m.neighbors(i)` then
+  `j = m.ids[z]` for z in [lo, hi). Call `check(cached=True)` afterwards.
+  Rebuilding or moving invalidates these ranges, including for captured
+  consumers. A stale read returns empty ranges and records an error.
+  Refresh the snapshot after an error. Graphs replay consumers only.
+
+## Checks and decision boundary
+
+Run `python -m pytest -q tests/python/test_geometry_radius.py` and
+`python -m benchmarks.geometry_radius cuda` (or cpu, vulkan).
+The benchmark compares all pairs, direct bucket traversal and cached
+neighbors. It computes the weighted mean and covariance of offsets divided
+by radius, with weight 1/(1+‖offset/r‖²). Empty rows return zero count
+and zero moments. These statistics describe local geometry only.
+
+On 2,048 points in two overlapping groups, 113,274 bucket visits yielded
+86,296 full cell matches and 14,788 directed neighbors. The table gives
+median synchronized ms including movement, optional cache build and K
+consumptions, 24 paired samples alternating execution order. Each entry
+lists direct traversal / CSR on x64 or RTX 4060 Laptop.
+
+| K | CPU | CUDA | Vulkan |
+| --- | --- | --- | --- |
+| 1 | 2.51 / 4.55 | 0.90 / 1.35 | 1.90 / 3.65 |
+| 8 | 14.00 / 5.81 | 1.55 / 1.62 | 3.08 / 3.99 |
+| 32 | 16.48 / 5.23 | 3.85 / 2.51 | 6.54 / 4.68 |
+
+Use all pairs for tiny isolated batches. With a reusable index, prefer
+direct traversal for a few consumers. At 32 uses CSR won 24, 24 and 23
+of 24 pairs respectively. CPU timings varied considerably between blocks.
+Remeasure with the intended occupancy and per-neighbor work. For this
+3D run, index fields use 114,696 bytes, plus 270,340 bytes for optional
+CSR at 65,536 edges, excluding sort, scan, caller and driver buffers.

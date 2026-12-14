@@ -1,0 +1,68 @@
+"""Portable device queries and mesh geometry."""
+
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+
+from ._mesh import Mesh as Mesh
+from ._mesh.native import MeshBuilder as MeshBuilder
+from ._mesh.native import MeshInstance as MeshInstance
+from ._mesh.native import MeshMetadata as MeshMetadata
+from ._mesh.native import mesh_local as mesh_local
+from ._mesh.native import mesh_patch_idx as mesh_patch_idx
+
+if _TYPE_CHECKING:
+    from . import experimental as experimental
+    from ._api import *
+
+
+def __getattr__(name):
+    # lang.impl needs the mesh proxies before ti.func and ti.kernel exist.
+    # Keep the native types importable without evaluating device decorators.
+    from importlib import import_module
+
+    if name == "experimental":
+        return import_module(".experimental", __name__)
+    if name in __all__:
+        value = getattr(import_module("._api", __name__), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
+
+
+__all__ = [
+    "experimental",
+    "Mesh",
+    "MeshBuilder",
+    "MeshInstance",
+    "MeshMetadata",
+    "mesh_local",
+    "mesh_patch_idx",
+    "SurfaceData",
+    "SurfaceTopology",
+    "closest_point_segment",
+    "closest_point_triangle",
+    "closest_segment_box",
+    "closest_segments",
+    "grid_stencil",
+    "interpolate_corners",
+    "ray_aabb_interval",
+    "ray_box",
+    "ray_capsule",
+    "ray_cylinder",
+    "ray_ellipsoid",
+    "ray_sphere",
+    "sample_grid",
+    "sdf_box",
+    "sdf_capsule",
+    "sdf_cylinder",
+    "sdf_sphere",
+    "surface_box",
+    "surface_capsule",
+    "surface_cylinder",
+    "surface_sphere",
+    "triangle_box",
+    "triangle_sphere",
+]

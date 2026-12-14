@@ -1,0 +1,45 @@
+# Cooperative device algorithms
+
+* `ti.algorithms.workgroup_exclusive_sum(x, width)` uses shared memory and
+  uniform block barriers. Use one i32 per lane, a matching power-of-two
+  block dimension and a padded range. Contribute zero in inactive lanes.
+  The result is a lane prefix and the complete block sum. The call can
+  repeat without a caller barrier. CUDA and Vulkan tested at 128 lanes.
+  Subgroup operations and a whole-device prefix plan have different scopes.
+* `device_worklist_reserve(values, state, attempted, overflow, capacity, n)`
+  takes an i32 extent pair and two scalar i32 fields, initially zero.
+  Request positive counts with a total below 2^31. A negative return sends
+  the **whole** job to direct evaluation. Once a request crosses capacity,
+  the attempted cursor prevents subsequent jobs from jumping the queue.
+  After the dispatch use only the accepted prefix state[0], even on overflow.
+  Do not mix producers or run a finalize step based on attempted. No i64 CAS.
+  For DeviceWorklist use telemetry=False and transition_mode="direct".
+  Between prepare_next and commit_next, unpack append_arguments into
+  values, state, overflow, capacity and pass a separate zeroed scalar
+  i32 cursor for attempted. See tests/python/test_worklist_runs.py.
+* The legacy PrefixSumExecutor performs an inclusive device scan. Its
+  layout and backend handling are distinct from the workgroup helper.
+  See [compatibility and known Vulkan failures](legacy_geometry_api.md).
+* `prepare_sort(keys, ids, count=count, rank_width=16)` ranks independent
+  runs of 16 by key then original position before merging. It preserves
+  inactive bytes and the existing float and invalid-count policies. Use
+  1 (default) for pure merge, or 8, 16 or 32 for local ranking. Each
+  wider tile trades O(width) comparisons per active key for fewer dispatches.
+* `DeterministicScatterReducePlan` exposes borrowed permutation and
+  group_offsets for fused single-writer reductions in the same input order.
+  Leave both arrays untouched. MaterialRows.apply adds to the destination
+  via atomic (unordered), stable (expanded terms) or shared (one grouping
+  across worlds). Refresh weights independently of the physical ID plan.
+
+Run `python benchmarks/geometry_prefix_graph.py cuda` or substitute vulkan.
+One 100-pair laptop run including device reset, stable key/payload sort and
+synchronization measured the following p50 in microseconds (merge → rank 16).
+
+| active | CUDA | Vulkan |
+|---:|---:|---:|
+|128|116 → 101|314 → 279|
+|4096|153 → 138|393 → 337|
+|65536|267 → 247|508 → 477|
+
+The CUDA 4096 p99 rose from 652 to 737 µs in this short sample.
+Keep ranking opt-in. No end-to-end solver or frame speedup is implied.

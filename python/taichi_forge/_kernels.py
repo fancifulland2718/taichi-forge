@@ -1,4 +1,4 @@
-from taichi_forge._funcs import field_fill_taichi_scope
+from taichi_forge.lang._field_fill import field_fill_taichi_scope
 from taichi_forge._lib.utils import get_os_name
 from taichi_forge.lang import ops
 from taichi_forge.lang._ndrange import ndrange

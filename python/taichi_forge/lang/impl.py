@@ -39,7 +39,7 @@ from taichi_forge.lang.matrix import (
     VectorNdarray,
     make_matrix,
 )
-from taichi_forge.lang.mesh import (
+from taichi_forge.geometry._mesh.native import (
     ConvType,
     MeshElementFieldProxy,
     MeshInstance,
@@ -249,13 +249,20 @@ def _make_strided_tensor_member_scalar_expr(value, indices_expr_group, dtype, by
     )
 
 
+def _tensor_index_group(*indices):
+    # Tensor component offsets have an i32 IR contract even under default_ip=i64.
+    # Only type literal components here. Field coordinates and dynamic indices
+    # must retain the types supplied by the caller.
+    return make_expr_group(*(Expr(i, dtype=i32) if type(i) is int else i for i in indices))
+
+
 def _subscript_tensor_expr(expr, *indices):
     return Expr(
         get_runtime()
         .compiling_callable.ast_builder()
         .expr_subscript(
             expr.ptr,
-            make_expr_group(*indices),
+            _tensor_index_group(*indices),
             _ti_core.DebugInfo(get_runtime().get_current_src_info()),
         )
     )
@@ -411,6 +418,8 @@ def subscript(ast_builder, value, *_indices, skip_reordered=False):
     if has_slice:
         if not (isinstance(value, Expr) and value.is_tensor()):
             raise TaichiSyntaxError(f"The type {type(value)} do not support index of slice type")
+    elif isinstance(value, Expr) and value.is_tensor():
+        indices_expr_group = _tensor_index_group(*indices)
     else:
         indices_expr_group = make_expr_group(*indices)
 
@@ -483,18 +492,18 @@ def subscript(ast_builder, value, *_indices, skip_reordered=False):
         ]
         if dim == 1:
             assert isinstance(indices[0], list)
-            multiple_indices = [make_expr_group(i) for i in indices[0]]
+            multiple_indices = [_tensor_index_group(i) for i in indices[0]]
             return_shape = (len(indices[0]),)
         else:
             assert dim == 2
             if isinstance(indices[0], list) and isinstance(indices[1], list):
-                multiple_indices = [make_expr_group(i, j) for i in indices[0] for j in indices[1]]
+                multiple_indices = [_tensor_index_group(i, j) for i in indices[0] for j in indices[1]]
                 return_shape = (len(indices[0]), len(indices[1]))
             elif isinstance(indices[0], list):  # indices[1] is not list
-                multiple_indices = [make_expr_group(i, indices[1]) for i in indices[0]]
+                multiple_indices = [_tensor_index_group(i, indices[1]) for i in indices[0]]
                 return_shape = (len(indices[0]),)
             else:  # indices[0] is not list while indices[1] is list
-                multiple_indices = [make_expr_group(indices[0], j) for j in indices[1]]
+                multiple_indices = [_tensor_index_group(indices[0], j) for j in indices[1]]
                 return_shape = (len(indices[1]),)
         return Expr(
             _ti_core.subscript_with_multiple_indices(

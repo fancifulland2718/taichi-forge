@@ -31,6 +31,8 @@ Use the documentation at your release tag for version-specific API details.
 
 ## 0.7.3 (local candidate)
 
+The private ABI is **226**. This branch uses execution-plan version **29**, compiled-cache schema **108** (CPU **111**) and GFX metadata **24**. Rebuild Vulkan AOT kernels that read fields after writing them in one invocation.
+
 - Fixed-pattern BSR supports every square block size from 2 through 12. Native SpMV and SPD Cholesky block-Jacobi retain their dtype and backend contracts. CUDA fixed BSR matrix construction still requires cuSPARSE 12.6.3 or later with `cusparseCreateBsr`.
 - `SmallBlockInverseBuilder` builds f32 inverses from size 1 through 12, with partial pivoting, diagonal regularization and a per-block device status. For nonsymmetric invertible blocks, `inverse_block_diagonal(..., assume_nonsingular=True)` supplies a fixed right preconditioner without asserting SPD. A five-species finite-volume example updates matrix and preconditioner values while reusing GMRES. [Solver guide](physics_sparse_solver_selection.en.md)
 - Set `TI_CUBLAS_LIBRARY_PATH` or `TI_CUSPARSE_LIBRARY_PATH` to a specific library file before starting Python to override discovery. An explicit load failure identifies the requested library. The CUDA PTX target floor for synchronized warp code now accounts for `activemask`.

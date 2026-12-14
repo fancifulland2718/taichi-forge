@@ -791,6 +791,80 @@ Stmt *make_ndarray_access(Expression::FlattenContext *ctx,
   return ctx->push_back(std::move(external_ptr_stmt));
 }
 
+// A slice/swizzle is a list of lvalues, not contiguous tensor storage.
+// Resolve it while the original pointers and the view's axis bounds are
+// both available. Selecting offsets (not loaded values) preserves writes.
+Stmt *index_tensor_view(Expression::FlattenContext *ctx,
+                        MatrixOfMatrixPtrStmt *view,
+                        const ExprGroup &indices,
+                        const std::vector<int> &shape,
+                        const DebugInfo &dbg_info,
+                        bool checked,
+                        bool dynamic) {
+  TI_ASSERT(!view->stmts.empty());
+  auto *first = view->stmts.front()->as<MatrixPtrStmt>();
+  auto *external = first->origin->cast<ExternalPtrStmt>();
+  const bool clamp = external && external->boundary == BoundaryMode::kClamp;
+  if (!dynamic) {
+    int offset = 0;
+    for (int axis = 0; axis < shape.size(); ++axis) {
+      auto index = indices[axis].cast<ConstExpression>()->val.val_int();
+      if (clamp) {
+        index = std::clamp<decltype(index)>(index, 0, shape[axis] - 1);
+      }
+      TI_ERROR_IF(index < 0 || index >= shape[axis],
+                  "Tensor view index {} out of bounds on axis {} of size {}",
+                  index, axis, shape[axis]);
+      offset = offset * shape[axis] + index;
+    }
+    return view->stmts.at(offset);
+  }
+
+  auto constant = [&](int i) {
+    return ctx->push_back<ConstStmt>(TypedConstant(i));
+  };
+  Stmt *offset = constant(0);
+  for (int axis = 0; axis < shape.size(); ++axis) {
+    Stmt *index = flatten_rvalue(indices[axis], ctx);
+    if (clamp) {
+      index = ctx->push_back<BinaryOpStmt>(BinaryOpType::max, index, constant(0));
+      index = ctx->push_back<BinaryOpStmt>(BinaryOpType::min, index,
+                                          constant(shape[axis] - 1));
+    } else if (checked) {
+      auto *lo = ctx->push_back<BinaryOpStmt>(BinaryOpType::cmp_ge, index,
+                                             constant(0));
+      auto *hi = ctx->push_back<BinaryOpStmt>(BinaryOpType::cmp_lt, index,
+                                             constant(shape[axis]));
+      auto *valid = ctx->push_back<BinaryOpStmt>(BinaryOpType::bit_and, lo, hi);
+      ctx->push_back<AssertStmt>(
+          valid, fmt::format("Tensor view index out of bounds on axis {} of size {}",
+                             axis, shape[axis]),
+          std::vector<Stmt *>{}, dbg_info);
+    }
+    auto *base = ctx->push_back<BinaryOpStmt>(BinaryOpType::mul, offset,
+                                             constant(shape[axis]));
+    offset = ctx->push_back<BinaryOpStmt>(BinaryOpType::add, base, index);
+  }
+
+  auto *mapped = first->offset;
+  auto axes = first->component_indices;
+  for (int i = 1; i < view->stmts.size(); ++i) {
+    auto *ptr = view->stmts[i]->as<MatrixPtrStmt>();
+    TI_ASSERT(ptr->origin == first->origin);
+    auto *match = ctx->push_back<BinaryOpStmt>(BinaryOpType::cmp_eq, offset,
+                                              constant(i));
+    mapped = ctx->push_back<TernaryOpStmt>(TernaryOpType::select, match,
+                                          ptr->offset, mapped);
+    // The external boundary pass recomputes the offset from source axes.
+    for (int j = 0; j < axes.size(); ++j) {
+      axes[j] = ctx->push_back<TernaryOpStmt>(
+          TernaryOpType::select, match, ptr->component_indices.at(j), axes[j]);
+    }
+  }
+  return ctx->push_back<MatrixPtrStmt>(first->origin, mapped, dbg_info,
+                                      std::move(axes));
+}
+
 Stmt *make_tensor_access_single_element(Expression::FlattenContext *ctx,
                                         Stmt *var_stmt,
                                         const ExprGroup &indices,
@@ -802,6 +876,10 @@ Stmt *make_tensor_access_single_element(Expression::FlattenContext *ctx,
     if (!indices[i].is<ConstExpression>()) {
       needs_dynamic_index = true;
     }
+  }
+  if (auto *view = var_stmt->cast<MatrixOfMatrixPtrStmt>()) {
+    return index_tensor_view(ctx, view, indices, shape, dbg_info,
+                             preserve_component_indices, needs_dynamic_index);
   }
   Stmt *offset_stmt = nullptr;
   std::vector<Stmt *> component_indices;

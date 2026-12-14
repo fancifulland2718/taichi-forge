@@ -30,6 +30,8 @@ from taichi_forge.lang.ops import (
 from taichi_forge.types import matrix, template, vector
 from taichi_forge.types.primitive_types import f64, u32, u64
 
+from .rotation import rot_by_axis, rot_yaw_pitch_roll, rotation2d, rotation3d
+
 cfg = impl.default_cfg
 
 e: Final[float] = math.e
@@ -566,117 +568,6 @@ def scale(sx, sy, sz):
             [0.0, 0.0, 0.0, 1.0],
         ]
     )
-
-
-@func
-def rot_by_axis(axis, ang):
-    """Returns the 4x4 matrix representation of a 3d rotation with given axis `axis` and angle `ang`.
-
-    Args:
-        axis (vec3): rotation axis
-        ang (float): angle in radians unit
-
-    Returns:
-        :class:`~taichi_forge.math.mat4`: rotation matrix
-    """
-    c = ops.cos(ang)
-    s = ops.sin(ang)
-
-    axis = normalize(axis)
-    temp = (1 - c) * axis
-    return mat4(
-        [
-            [
-                c + temp[0] * axis[0],
-                temp[0] * axis[1] + s * axis[2],
-                temp[0] * axis[2] - s * axis[1],
-                0.0,
-            ],
-            [
-                temp[1] * axis[0] - s * axis[2],
-                c + temp[1] * axis[1],
-                temp[1] * axis[2] + s * axis[0],
-                0.0,
-            ],
-            [
-                temp[2] * axis[0] + s * axis[1],
-                temp[2] * axis[1] - s * axis[0],
-                c + temp[2] * axis[2],
-                0.0,
-            ],
-            [0.0, 0.0, 0.0, 1.0],
-        ]
-    )
-
-
-@func
-def rot_yaw_pitch_roll(yaw, pitch, roll):
-    """Returns a 4x4 homogeneous rotation matrix representing the 3d rotation with Euler angles (rotate with Y axis first, X axis second, Z axis third).
-
-    Args:
-        yaw   (float): yaw angle in radians unit
-        pitch (float): pitch angle in radians unit
-        roll  (float): roll angle in radians unit
-
-    Returns:
-        :class:`~taichi_forge.math.mat4`: rotation matrix
-    """
-    ch = ops.cos(yaw)
-    sh = ops.sin(yaw)
-    cp = ops.cos(pitch)
-    sp = ops.sin(pitch)
-    cb = ops.cos(roll)
-    sb = ops.sin(roll)
-
-    return mat4(
-        [
-            [ch * cb + sh * sp * sb, sb * cp, -sh * cb + ch * sp * sb, 0.0],
-            [-ch * sb + sh * sp * cb, cb * cp, sb * sh + ch * sp * cb, 0.0],
-            [sh * cp, -sp, ch * cp, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ]
-    )
-
-
-@func
-def rotation2d(ang):
-    """Returns the matrix representation of a 2d counter-clockwise rotation,
-    given the angle of rotation.
-
-    Args:
-        ang (float): Angle of rotation in radians.
-
-    Returns:
-        :class:`~taichi_forge.math.mat2`: 2x2 rotation matrix.
-
-    Example::
-
-        >>>ti.math.rotation2d(ti.math.radians(30))
-        [[0.866025, -0.500000], [0.500000, 0.866025]]
-    """
-    ca, sa = ops.cos(ang), ops.sin(ang)
-    return mat2([[ca, -sa], [sa, ca]])
-
-
-@func
-def rotation3d(ang_x, ang_y, ang_z):
-    """Returns a 4x4 homogeneous rotation matrix representing the 3d rotation with Euler angles (rotate with Y axis first, X axis second, Z axis third).
-
-    Args:
-        ang_x (float): angle in radians unit around X axis
-        ang_y (float): angle in radians unit around Y axis
-        ang_z (float): angle in radians unit around Z axis
-    Returns:
-        :class:`~taichi_forge.math.mat4`: rotation matrix
-    Example:
-
-        >>> ti.math.rotation3d(0.52, -0.785, 1.046)
-        [[ 0.05048351 -0.61339645 -0.78816002  0.        ]
-        [ 0.65833154  0.61388511 -0.4355969   0.        ]
-        [ 0.75103329 -0.49688014  0.4348093   0.        ]
-        [ 0.          0.          0.          1.        ]]
-    """
-    return rot_yaw_pitch_roll(ang_z, ang_x, ang_y)
 
 
 @func
