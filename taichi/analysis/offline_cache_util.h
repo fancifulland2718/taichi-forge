@@ -224,7 +224,8 @@ class Function;
 // 105 - Respect packed tensor alignment in cross-task storage and LLVM accesses.
 // 106 - Retain complete memory effects across kernel returns and assertions.
 // 107 - Preserve aliases between external array descriptors on every target.
-constexpr std::uint32_t kOfflineCacheSchemaVersion = 107;
+// 108 - Qualify read/write storage buffers in SPIR-V tasks as coherent.
+constexpr std::uint32_t kOfflineCacheSchemaVersion = 108;
 
 // CPU array lowering also understands the Fortran-contiguous layout mode.
 // Keep GPU keys and metadata shards unchanged by this CPU-only contract.

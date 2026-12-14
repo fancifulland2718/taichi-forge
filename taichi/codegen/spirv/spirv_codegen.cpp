@@ -5849,11 +5849,19 @@ class TaskCodegen : public IRVisitor {
   }
 
   void emit_headers() {
-    /*
-    for (int root = 0; root < compiled_structs_.size(); ++root) {
-      get_buffer_value({BufferType::Root, root});
+    // A store followed by a load in the same invocation can otherwise
+    // observe the previous dispatch's value on Vulkan. Decorate every typed
+    // binding of a read/write storage buffer, including aliased field views.
+    // This adds no control barrier and leaves read-only inputs untouched.
+    for (const auto &[key, value] : buffer_value_map_) {
+      const auto &buffer = key.first;
+      const auto access = buffer_access_map_.find(buffer);
+      if (buffer.type != BufferType::Args && buffer.type != BufferType::ArgPack &&
+          buffer.type != BufferType::Rets && access != buffer_access_map_.end() &&
+          access->second == BufferBind::kAccessReadWrite) {
+        ir_->decorate(spv::OpDecorate, value, spv::DecorationCoherent);
+      }
     }
-    */
     std::array<int, 3> group_size = {
         task_attribs_.advisory_num_threads_per_group, 1, 1};
     ir_->set_work_group_size(group_size, model_block_x_);
