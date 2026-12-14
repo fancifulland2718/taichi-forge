@@ -58,7 +58,6 @@ from taichi_forge.algorithms._primitive_definitions import (
 from taichi_forge._kernels import (
     add_ndarray_to_ndarray,
     add_scalar_field_to_dense_field,
-    blit_from_field_to_field,
     bucket_copy_offsets_to_cursor_field,
     bucket_copy_offsets_to_cursor_ndarray,
     bucket_count_i32_field,
@@ -98,8 +97,6 @@ from taichi_forge._kernels import (
     rle_mark_boundaries_ndarray,
     rle_reset_count_field,
     rle_reset_count_ndarray,
-    scan_add_inclusive,
-    scan_add_inclusive_cuda,
     scan_add_inclusive_ndarray,
     segmented_layout_finalize_device_counts,
     segmented_layout_prepare_device_counts,
@@ -111,7 +108,6 @@ from taichi_forge._kernels import (
     segmented_scan_gather_bases_ndarray,
     segmented_scan_sum_serial_field,
     segmented_scan_sum_serial_ndarray,
-    sort_stage,
     sort_copy_key_buffer_to_field_u32,
     sort_copy_key_buffer_to_ndarray_u32,
     sort_copy_value_buffer_to_field,
@@ -140,10 +136,7 @@ from taichi_forge._kernels import (
     transform_affine_f32_ndarray,
     transform_affine_i32_field,
     transform_affine_i32_ndarray,
-    uniform_add,
-    uniform_add_cuda,
     uniform_add_ndarray,
-    warp_shfl_up_i32,
 )
 from taichi_forge.lang.impl import (
     current_cfg,
@@ -161,11 +154,11 @@ from taichi_forge.lang._ndarray import (
 from taichi_forge.lang.field import ScalarField, _dense_native_field_layout_supported
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.lang._storage_view import describe_storage
-from taichi_forge.lang.kernel_impl import data_oriented
+from taichi_forge.algorithms._scan_executor import PrefixSumExecutor, _scan_layout
+from taichi_forge.algorithms._sort_network import _parallel_sort_legacy
 from taichi_forge.lang.matrix import Matrix, MatrixField, MatrixNdarray, VectorNdarray
 from taichi_forge.lang.misc import arm64, cuda, vulkan, x64
 from taichi_forge.lang.runtime_ops import sync
-from taichi_forge.lang.simt import subgroup
 from taichi_forge.graph._native import NativeGraphExecutable, NativeGraphNode
 from taichi_forge.types.primitive_types import f32, f64, i32, i64, u32, u64
 
@@ -8323,48 +8316,8 @@ def _is_contiguous_dense_field_view(view):
     )
 
 
-def _scan_layout(length):
-    block_sz = 64
-    ele_nums = [length]
-    ele_nums_pos = [0]
-    ele_num = length
-    start_pos = 0
-    while ele_num > 1:
-        ele_num = int((ele_num + block_sz - 1) / block_sz)
-        ele_nums.append(ele_num)
-        start_pos += block_sz * ele_num
-        ele_nums_pos.append(start_pos)
-    return ele_nums, ele_nums_pos, max(start_pos, length)
-
-
 def _scan_workspace_size(length):
     return _scan_layout(length)[2]
-
-
-def _parallel_sort_legacy(keys, values=None):
-    """Odd-even merge sort implementation used as compatibility fallback.
-
-    References:
-        https://developer.nvidia.com/gpugems/gpugems2/part-vi-simulation-and-numerical-algorithms/chapter-46-improved-gpu-sorting
-        https://en.wikipedia.org/wiki/Batcher_odd%E2%80%93even_mergesort
-    """
-    N = keys.shape[0]
-
-    p = 1
-    while p < N:
-        k = p
-        while k >= 1:
-            invocations = int((N - k - k % p) / (2 * k)) + 1
-            if values is None:
-                sort_stage(keys, 0, keys, N, p, k, invocations)
-            else:
-                sort_stage(keys, 1, values, N, p, k, invocations)
-            k = int(k / 2)
-        p = int(p * 2)
-    # Consecutive dispatches already execute in order. Preserve completion at
-    # the public call boundary without waiting between compare-exchange stages.
-    if N > 1:
-        sync()
 
 
 def _check_sort_request(
@@ -16930,368 +16883,6 @@ def parallel_sort(keys, values=None):
     """Compatibility wrapper for the legacy public sorting API."""
 
     sort(keys, values, stable=True, method="legacy", precision="exact")
-
-
-@data_oriented
-class PrefixSumExecutor:
-    """Parallel Prefix Sum (Scan) Helper
-
-    Use this helper to perform an inclusive in-place's parallel prefix sum.
-
-    References:
-        https://developer.download.nvidia.com/compute/cuda/1.1-Beta/x86_website/projects/scan/doc/scan.pdf
-        https://github.com/NVIDIA/cuda-samples/blob/master/Samples/2_Concepts_and_Techniques/shfl_scan/shfl_scan.cu
-    """
-
-    def __init__(self, length):
-        self.sorting_length = length
-
-        BLOCK_SZ = 256 if current_cfg().arch == cuda and length >= 65536 else 64
-        self.block_sz = BLOCK_SZ
-        GRID_SZ = int((length + BLOCK_SZ - 1) / BLOCK_SZ)
-
-        # Buffer position and length
-        # This is a single buffer implementation for ease of aot usage
-        ele_num = length
-        self.ele_nums = [ele_num]
-        start_pos = 0
-        self.ele_nums_pos = [start_pos]
-
-        while ele_num > 1:
-            ele_num = int((ele_num + BLOCK_SZ - 1) / BLOCK_SZ)
-            self.ele_nums.append(ele_num)
-            start_pos += BLOCK_SZ * ele_num
-            self.ele_nums_pos.append(start_pos)
-
-        self.workspace_length = start_pos
-        self.large_arr = None
-        self._native_scan_plan = None
-        self._native_scan_plans = {}
-        self._native_scan_plan_group = None
-        self._native_scan_plan_groups = {}
-
-    def _ensure_large_arr(self):
-        if self.large_arr is None:
-            self.large_arr = field(i32, shape=self.workspace_length)
-        return self.large_arr
-
-    def _native_scan_backend_for_arch(self):
-        arch = current_cfg().arch
-        if arch == cuda:
-            return "cuda_device"
-        if arch == vulkan:
-            return "vulkan_native"
-        if arch in [x64, arm64]:
-            return "cpu_native"
-        return None
-
-    def _try_native_scan_plan(self, input_arr):
-        backend = self._native_scan_backend_for_arch()
-        return _try_native_plan_from_cache(
-            self._native_scan_plan,
-            self._native_scan_plans,
-            backend,
-            (input_arr,),
-            lambda plan, _temp_bytes: setattr(self, "_native_scan_plan", plan),
-            (self.sorting_length,),
-        )
-
-    def _try_native_scan_plan_group(self, input_arr):
-        backend = self._native_scan_backend_for_arch()
-        return _try_native_component_plan_group(
-            self._native_scan_plan_groups,
-            backend,
-            (input_arr,),
-            (self.sorting_length,),
-            self._activate_native_scan_plan_group,
-            current_group=self._native_scan_plan_group,
-        )
-
-    def _activate_native_scan_plan_group(self, group, _temp_bytes):
-        self._native_scan_plan_group = group
-        if group.plans:
-            self._native_scan_plan = group.plans[-1]
-
-    def _record_native_scan_plan_raw(
-        self, backend, method_name, input_arr, value_type, n, call_args, prog, definition=None
-    ):
-        plan = _record_native_primitive_plan(
-            self._native_scan_plans,
-            backend,
-            method_name,
-            (input_arr,),
-            (self.sorting_length,),
-            call_args,
-            prog,
-            value_type,
-            n,
-            definition=definition,
-        )
-        self._native_scan_plan = plan
-
-    def _record_native_scan_plan_group(self, input_arr, plans):
-        backend = self._native_scan_backend_for_arch()
-        self._native_scan_plan_group = _record_native_component_plan_group(
-            self._native_scan_plan_groups,
-            backend,
-            (input_arr,),
-            (self.sorting_length,),
-            plans,
-        )
-
-    def _try_native_dense_matrix_field_scan(self, input_arr):
-        if not _is_matrix_field(input_arr) or not _is_1d(input_arr):
-            return False
-        plan_fn = getattr(input_arr, "_native_dense_packed_plan", None)
-        if plan_fn is None:
-            return False
-        plan = plan_fn()
-        if plan is None:
-            return False
-        first_component, value_type, n, lane_count = plan
-        if n != self.sorting_length:
-            return False
-
-        from taichi_forge.lang import impl  # pylint: disable=import-outside-toplevel
-
-        impl.get_runtime().materialize()
-        prog = impl.get_runtime().prog
-        arch = current_cfg().arch
-        if arch == cuda:
-            backend = "cuda_device"
-            if not _prog_available(prog, "cuda_device_scan_available"):
-                return False
-            method_name = "cuda_device_inclusive_scan_dense_field_packed"
-        elif arch == vulkan:
-            backend = "vulkan_native"
-            if not _prog_available(prog, "vulkan_scan_available"):
-                return False
-            if not _prog_value_available(
-                prog, "vulkan_scan_value_type_available", value_type
-            ):
-                return False
-            method_name = "vulkan_inclusive_scan_dense_field_packed"
-        elif arch in (x64, arm64):
-            backend = "cpu_native"
-            if not _prog_available(prog, "cpu_scan_available"):
-                return False
-            method_name = "cpu_inclusive_scan_dense_field_packed"
-        else:
-            return False
-        method = _prog_method(prog, method_name)
-        if method is None:
-            return False
-        call_args = (first_component.snode.ptr, value_type, n, lane_count)
-        method(*call_args)
-        self._record_native_scan_plan_raw(
-            backend, method_name, input_arr, value_type, n, call_args, prog
-        )
-        return True
-
-    def _try_native_scalar_scan(self, input_arr, backend, prefix):
-        view = _primitive_view(input_arr)
-        if view is None or not (view.is_native_numeric_dense or view.is_dense_field):
-            return False
-        from taichi_forge.lang import impl  # pylint: disable=import-outside-toplevel
-
-        if view.is_dense_field:
-            impl.get_runtime().materialize()
-        prog = impl.get_runtime().prog
-        if not _prog_available(prog, prefix + "_scan_available"):
-            return False
-        definition = ScanDefinition(view.num_elements, view.dtype)
-        if backend == "vulkan_native" and not _prog_value_available(
-            prog, "vulkan_scan_value_type_available", definition.value_type
-        ):
-            return False
-        if view.is_dense_field:
-            suffix = "dense_field"
-            call_args = (view.snode, definition.value_type, definition.size)
-        elif view.is_struct_scalar_member:
-            suffix = "member_ndarray"
-            call_args = (view.payload_arr, definition.value_type, view.offset, view.stride)
-        else:
-            suffix = "ndarray"
-            call_args = (view.payload_arr, definition.value_type)
-        method_name = prefix + "_inclusive_scan_" + suffix
-        method = _prog_method(prog, method_name)
-        if method is None:
-            return False
-        method(*call_args)
-        self._record_native_scan_plan_raw(
-            backend, method_name, input_arr, definition.value_type, definition.size,
-            call_args, prog, definition=definition,
-        )
-        return True
-
-    def _try_cuda_device_scan(self, input_arr):
-        return current_cfg().arch == cuda and self._try_native_scalar_scan(input_arr, "cuda_device", "cuda_device")
-
-    def _try_vulkan_native_scan(self, input_arr):
-        return current_cfg().arch == vulkan and self._try_native_scalar_scan(input_arr, "vulkan_native", "vulkan")
-
-    def _try_cpu_native_scan(self, input_arr):
-        return current_cfg().arch in (x64, arm64) and self._try_native_scalar_scan(input_arr, "cpu_native", "cpu")
-
-    def _run_field_workspace(self, large_arr):
-        ele_nums = self.ele_nums
-        ele_nums_pos = self.ele_nums_pos
-        if current_cfg().arch == cuda:
-            inclusive_add = warp_shfl_up_i32
-            use_cuda_large_scan = self.block_sz == 256
-            scan_kernel = scan_add_inclusive_cuda if use_cuda_large_scan else scan_add_inclusive
-            uniform_kernel = uniform_add_cuda if use_cuda_large_scan else uniform_add
-        elif current_cfg().arch == vulkan:
-            inclusive_add = subgroup.inclusive_add
-            use_cuda_large_scan = False
-            scan_kernel = scan_add_inclusive
-            uniform_kernel = uniform_add
-        else:
-            raise RuntimeError(f"{str(current_cfg().arch)} is not supported for prefix sum.")
-
-        for i in range(len(ele_nums) - 1):
-            single_block = i == len(ele_nums) - 2
-            if use_cuda_large_scan:
-                scan_kernel(large_arr, ele_nums_pos[i], ele_nums_pos[i + 1], single_block)
-            else:
-                scan_kernel(
-                    large_arr,
-                    ele_nums_pos[i],
-                    ele_nums_pos[i + 1],
-                    single_block,
-                    inclusive_add,
-                )
-
-        for i in range(len(ele_nums) - 3, -1, -1):
-            uniform_kernel(large_arr, ele_nums_pos[i], ele_nums_pos[i + 1])
-
-    def run(self, input_arr):
-        if is_fwd_mode_active():
-            raise RuntimeError(
-                "PrefixSumExecutor.run() does not support ti.ad.FwdMode(); "
-                "run scan outside forward automatic differentiation"
-            )
-        length = self.sorting_length
-        record_scan_ad = _ensure_native_scan_ad_supported(input_arr)
-
-        if _is_matrix_field(input_arr):
-            if self._try_native_scan_plan(input_arr):
-                if record_scan_ad:
-                    _record_native_scan_ad(input_arr)
-                return
-            if self._try_native_dense_matrix_field_scan(input_arr):
-                if record_scan_ad:
-                    _record_native_scan_ad(input_arr)
-                return
-            if self._try_native_scan_plan_group(input_arr):
-                if record_scan_ad:
-                    _record_native_scan_ad(input_arr)
-                return
-            if input_arr.dtype not in _SCAN_VALUE_DTYPES:
-                raise RuntimeError(
-                    "PrefixSumExecutor vector/matrix field input supports "
-                    "only ti.i32/ti.u32/ti.f32/ti.i64/ti.u64/ti.f64."
-                )
-            backend = self._native_scan_backend_for_arch()
-            component_plans = []
-            components = tuple(_matrix_field_components(input_arr))
-            for component in components:
-                self.run(component)
-                plan = self._native_scan_plan
-                if (
-                    backend is not None
-                    and plan is not None
-                    and _native_plan_request_matches(
-                        plan, backend, (component,), (self.sorting_length,)
-                    )
-                ):
-                    component_plans.append(plan)
-            if len(component_plans) == len(components):
-                self._record_native_scan_plan_group(input_arr, component_plans)
-            return
-
-        if self._try_native_scan_plan(input_arr):
-            if record_scan_ad:
-                _record_native_scan_ad(input_arr)
-            return
-
-        view = _primitive_view(input_arr)
-
-        if view is not None and view.is_struct_tensor_member:
-            if view.dtype not in _SCAN_VALUE_DTYPES:
-                raise RuntimeError(
-                    "PrefixSumExecutor ndarray input supports only "
-                    "ti.i32/ti.u32/ti.f32/ti.i64/ti.u64/ti.f64."
-                )
-            if self._try_native_scan_plan_group(input_arr):
-                return
-            backend = self._native_scan_backend_for_arch()
-            component_plans = []
-            components = tuple(_struct_tensor_member_components(input_arr))
-            for component in components:
-                self.run(component)
-                plan = self._native_scan_plan
-                if (
-                    backend is not None
-                    and plan is not None
-                    and _native_plan_request_matches(
-                        plan, backend, (component,), (self.sorting_length,)
-                    )
-                ):
-                    component_plans.append(plan)
-            if len(component_plans) == len(components):
-                self._record_native_scan_plan_group(input_arr, component_plans)
-            return
-
-        if view is not None:
-            if view.storage == "struct_ndarray":
-                _reject_struct_numeric_primitive("PrefixSumExecutor.run()")
-            if (
-                view.is_native_numeric_dense or view.is_dense_field
-            ) and view.dtype not in _SCAN_VALUE_DTYPES:
-                raise RuntimeError(
-                    "PrefixSumExecutor ndarray input supports only "
-                    "ti.i32/ti.u32/ti.f32/ti.i64/ti.u64/ti.f64."
-                )
-        elif input_arr.dtype != i32:
-            raise RuntimeError(
-                "PrefixSumExecutor field input currently supports only ti.i32."
-            )
-        if self._try_cuda_device_scan(input_arr):
-            if record_scan_ad:
-                _record_native_scan_ad(input_arr)
-            return
-        if self._try_vulkan_native_scan(input_arr):
-            if record_scan_ad:
-                _record_native_scan_ad(input_arr)
-            return
-        if self._try_cpu_native_scan(input_arr):
-            if record_scan_ad:
-                _record_native_scan_ad(input_arr)
-            return
-        if view is not None and view.is_dense_field:
-            if current_cfg().arch in (cuda, vulkan) and view.dtype == i32:
-                pass
-            else:
-                raise RuntimeError(
-                    "PrefixSumExecutor dense field input with this dtype "
-                    "requires an available native CPU/CUDA/Vulkan scan fast "
-                    "path."
-                )
-        elif view is not None and view.is_native_numeric_dense:
-            raise RuntimeError(
-                "PrefixSumExecutor native input is currently supported only by "
-                "available CPU/CUDA/Vulkan scan fast paths. Ensure the backend "
-                "runtime primitive is available, or use an i32 field fallback."
-            )
-
-        _record_legacy_helper_fallback(
-            "PrefixSumExecutor.run()", "auto", "i32 field fallback"
-        )
-        large_arr = self._ensure_large_arr()
-        blit_from_field_to_field(large_arr, input_arr, 0, length)
-        self._run_field_workspace(large_arr)
-        blit_from_field_to_field(input_arr, large_arr, 0, length)
 
 
 __all__ = [
