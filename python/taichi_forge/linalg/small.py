@@ -7,6 +7,7 @@ from ._decomposition import svd as _svd
 __all__ = [
     "cofactor",
     "cofactor_jvp",
+    "det_increment",
     "det_jvp",
     "factor",
     "proper_rotation",
@@ -36,6 +37,17 @@ def cofactor_jvp(a, h):
 @ti.func
 def det_jvp(a, h):
     return (cofactor(a) * h).sum()
+
+
+@ti.func
+def det_increment(a, h):
+    """3x3 det(a+h)-det(a) and its remainder after the first variation.
+
+    Both terms are polynomial even at rank loss. Form the higher orders
+    directly so an increment below one ulp of det(a) remains observable.
+    """
+    remainder = det_jvp(h, a) + h.determinant()
+    return ti.Struct(delta=det_jvp(a, h) + remainder, remainder=remainder)
 
 
 @ti.func

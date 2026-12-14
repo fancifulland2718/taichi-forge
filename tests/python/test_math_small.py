@@ -7,6 +7,24 @@ from tests.python.test_geometry import ARCHS
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)
+def test_determinant_increment():
+    @ti.kernel
+    def run(a: ti.types.matrix(3, 3, ti.f32), h: ti.types.matrix(3, 3, ti.f32)) -> ti.types.vector(2, ti.f32):
+        inc = small.det_increment(a, h)
+        return ti.Vector([inc.delta, inc.remainder])
+
+    eps = 2.0**-14
+    tiny = np.diag([eps, -eps, 0.0])
+    np.testing.assert_array_equal(run(np.eye(3), tiny), [-eps**2, -eps**2])
+    rng = np.random.default_rng(311)
+    for a in (np.zeros((3, 3)), np.diag([1, 2, 0]), np.diag([-1, 2, 3]), rng.normal(size=(3, 3))):
+        h = rng.normal(size=(3, 3))
+        delta = np.linalg.det(a + h) - np.linalg.det(a)
+        linear = sum(np.linalg.det(np.stack([h[j] if i == j else a[j] for j in range(3)])) for i in range(3))
+        np.testing.assert_allclose(run(a, h), [delta, delta - linear], rtol=2e-6, atol=2e-6)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
 def test_spectral_and_directional():
     @ti.kernel
     def run(

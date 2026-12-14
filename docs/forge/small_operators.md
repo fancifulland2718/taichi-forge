@@ -8,6 +8,12 @@ entry. Repeated singular values do not define individual frame axes.
 `proper_rotation` returns the product of the left and transposed right
 frames. The existing SVD supplies the numerical decomposition.
 
+For a finite 3×3 step use `inc = ti.linalg.small.det_increment(A, H)`.
+`inc.delta` gives det(A + H) − det(A). `inc.remainder` gives the part
+beyond the first variation, computed as cof(H) : A + det(H). This avoids
+subtracting two rounded determinants and requires no inverse. For example,
+at identity a diagonal step (2⁻¹⁴, −2⁻¹⁴, 0) returns −2⁻²⁸ for both fields.
+
 `factor(A, pivot_tol, cholesky)` uses the lower triangle. True selects
 scaled Cholesky. False selects symmetric LDLᵀ without pivoting. A negative
 pivot is allowed only in the second case. Inspect failure (−1 for success,
