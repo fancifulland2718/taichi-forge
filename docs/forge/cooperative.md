@@ -1,7 +1,8 @@
 # Cooperative device algorithms
 
-* `ti.algorithms.workgroup_exclusive_sum(x, width)` uses shared memory and
-  uniform block barriers. Use one i32 per lane, a matching power-of-two
+* `ti.algorithms.workgroup_exclusive_sum(x, width)` uses a warp shuffle scan and
+  four shared totals for 128-lane CUDA blocks. Other widths, portable
+  capture and Vulkan use the shared-memory scan with uniform barriers. Use one i32 per lane, a matching power-of-two
   block dimension and a padded range. Contribute zero in inactive lanes.
   The result is a lane prefix and the complete block sum. The call can
   repeat without a caller barrier. CUDA and Vulkan tested at 128 lanes.

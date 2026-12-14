@@ -37,6 +37,65 @@ def test_cooperative_scan():
         )
 
 
+@test_utils.test(arch=[ti.cuda, ti.vulkan])
+def test_reused_integer_prefix():
+    # Each block reuses the same workgroup allocation for successive tiles.
+    data = np.random.default_rng(7).integers(-9, 10, size=(5, 256), dtype=np.int32)
+    data[2, :] = 0
+    data[-1, 141:] = 0
+    values = ti.field(ti.i32, shape=data.shape)
+    values.from_numpy(data)
+    result = ti.Vector.field(2, ti.i32, shape=data.shape)
+
+    @ti.kernel
+    def scan(width: ti.template()):
+        ti.loop_config(block_dim=width)
+        for i in range(256):
+            for tile in range(5):
+                p, n = ti.algorithms.workgroup_exclusive_sum(values[tile, i], width)
+                result[tile, i] = ti.Vector([p, n])
+
+    for width in (128, 32):
+        scan(width)
+        x = data.reshape(-1, width)
+        expected = np.stack((x.cumsum(1) - x, x.sum(1, keepdims=True).repeat(width, 1)), axis=-1)
+        np.testing.assert_array_equal(result.to_numpy().reshape(-1, width, 2), expected)
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_workgroup_prefix_archive(tmp_path):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def scan(raw: ti.types.ndarray(dtype=ti.i32, ndim=1), out: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+        ti.loop_config(block_dim=128)
+        for i in range(256):
+            for tile in range(3):
+                j = tile * 256 + i
+                p, n = ti.algorithms.workgroup_exclusive_sum(raw[j], 128)
+                out[2 * j], out[2 * j + 1] = p, n
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(scan, *[ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=1) for name in ("raw", "out")])
+    module = ti.aot.Module()
+    module.add_graph("scan", builder.compile())
+    path = tmp_path / "scan.tcm"
+    module.archive(str(path))
+    arch = "cuda" if ti.cfg.arch == ti.cuda else "vulkan"
+    with Runtime(arch) as runtime, runtime.load_module(str(path)) as loaded:
+        with closing(runtime.ndarray("i32", 768)) as x, closing(runtime.ndarray("i32", 1536)) as out:
+            with loaded.graph("scan").prepare(dict(raw=x, out=out)) as call:
+                for seed in (3, 0, 7):
+                    a = np.random.default_rng(seed).integers(-seed, seed + 1, (6, 128), dtype=np.int32)
+                    a[-1, 31:] = 0
+                    x.write(a.tobytes())
+                    call.run()
+                    y = np.frombuffer(out.read(), np.int32).reshape(6, 128, 2)
+                    np.testing.assert_array_equal(y[:, :, 0], a.cumsum(1) - a)
+                    np.testing.assert_array_equal(y[:, :, 1], a.sum(1, keepdims=True).repeat(128, 1))
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
 def test_reserve_runs():
     values = ti.field(ti.i32, shape=91)

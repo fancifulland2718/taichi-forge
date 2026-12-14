@@ -1,6 +1,7 @@
 """Cooperative primitives for full, uniform GPU workgroups."""
 
 import taichi_forge as ti
+from taichi_forge.lang import impl
 from taichi_forge.lang.kernel_impl import func
 from taichi_forge.types import template
 
@@ -14,6 +15,32 @@ def workgroup_exclusive_sum(value, width: template()):
     """
     ti.static_assert(width > 0 and (width & (width - 1)) == 0)
     lane = ti.simt.block.thread_idx()
+    if ti.static(width == 128 and impl.current_cfg().arch == ti.cuda and not impl.inside_portable_capture()):
+        # Four full warps. Only their totals cross a warp boundary.
+        totals = ti.simt.block.SharedArray((4,), ti.i32)
+        local = lane % 32
+        prefix = ti.cast(value, ti.i32)
+        for k in ti.static(range(5)):
+            previous = ti.simt.warp.shfl_up_i32(ti.u32(0xFFFFFFFF), prefix, 1 << k)
+            if local >= (1 << k):
+                prefix += previous
+        if local == 31:
+            totals[lane // 32] = prefix
+        ti.simt.block.sync()
+        total = 0
+        for part in ti.static(range(4)):
+            total += totals[part]
+            if part < lane // 32:
+                prefix += totals[part]
+        # A later tile must not reuse this storage until all lanes are done.
+        ti.simt.block.sync()
+        return prefix - value, total
+    else:
+        return _shared_exclusive_sum(value, lane, width)
+
+
+@func
+def _shared_exclusive_sum(value, lane, width: template()):
     scratch = ti.simt.block.SharedArray((width,), ti.i32)
     scratch[lane] = value
     ti.simt.block.sync()
