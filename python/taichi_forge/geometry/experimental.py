@@ -1,14 +1,5 @@
-"""Opt-in geometry APIs and compatibility exports for promoted functions."""
+"""Geometry APIs whose contracts may still change."""
 
-# Keep explicit and wildcard imports working with the original function objects.
-from ._api import (
-    interpolate,
-    perspective,
-    perspective_jvp,
-    perspective_vjp,
-    scatter_add,
-    segment_box_interval,
-)
 from ._differential import camera, sliding
 from ._differential import hinge as shell
 from ._differential.tri3 import Tri3
@@ -26,18 +17,12 @@ from ._queries.triangle import closest_point_triangle_f64
 __all__ = [
     "closest_point_segment_f64",
     "closest_point_triangle_f64",
-    "interpolate",
-    "scatter_add",
     "BoxIndex",
-    "segment_box_interval",
     "cylinder_path",
     "shell",
     "sliding",
     "camera",
     "Tri3",
-    "perspective",
-    "perspective_jvp",
-    "perspective_vjp",
     "MaterialRows",
     "gather",
     "sample_hit",

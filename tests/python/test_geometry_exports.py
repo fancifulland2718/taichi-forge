@@ -16,8 +16,8 @@ def test_numerics_and_geometry_exports():
         geo: (
             "BoxIndex GridRays MaterialRows SphereBlocks Tri3 TriangleBinding WorldSurface "
             "bind_triangles camera closest_point_segment_f64 closest_point_triangle_f64 cylinder_path "
-            "gather grid_rays interpolate perspective perspective_jvp perspective_vjp "
-            "sample_hit scatter_add segment_box_interval shell sliding transpose_add"
+            "gather grid_rays "
+            "sample_hit shell sliding transpose_add"
         ),
     }
     for module, names in expected.items():
@@ -29,7 +29,7 @@ def test_numerics_and_geometry_exports():
         "perspective_vjp", "segment_box_interval",
     ):
         assert name in ti.geometry.__all__
-        assert getattr(ti.geometry, name) is getattr(geo, name)
+        assert not hasattr(geo, name)
     assert ti.Mesh is ti.geometry.Mesh
     assert geo.GridRays is geo.grid_rays.GridRays
     assert sorted(ti.geometry.__all__) == sorted(

@@ -25,10 +25,8 @@ to import the module that implements camera projections.
 
 ## Stable device functions
 
-Use these six functions directly under `ti.geometry`. Their earlier
-`ti.geometry.experimental` names remain aliases of the same function
-objects, including for wildcard imports. No additional kernel or data
-copy is involved.
+Use these functions directly under `ti.geometry`. Code from development
+snapshots should replace the old experimental imports.
 
 | Group | Stable names | Contract |
 | --- | --- | --- |
@@ -61,8 +59,7 @@ segment has interval [0, 1]. Zero distance does not give penetration depth.
 ## Experimental geometry inventory
 
 `from taichi_forge.geometry import experimental as g` has 18 experimental
-entries (seven classes, seven functions and four namespaces), plus the
-six compatibility aliases above. `g.grid_rays.GridRays` and `g.GridRays`
+entries (seven classes, seven functions and four namespaces). `g.grid_rays.GridRays` and `g.GridRays`
 refer to the same class.
 
 | Group | Exported names | Decision before stabilizing |
