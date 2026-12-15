@@ -882,6 +882,10 @@ class _InputRecordReference(_RecordReference):
     pass
 
 
+class _AbsentOwnerReference(_RecordReference):
+    """A statically absent owner forwarded to an inline helper for a presence test."""
+
+
 @dataclass(frozen=True)
 class _FieldReference:
     """A declared member selected for static type inspection or later access."""
@@ -2822,6 +2826,10 @@ class _Capture:
                     and isinstance(declaration, (_ConditionalDenseField, _ConditionalModelTensorField,
                                                  _ConditionalRecord, _ChoiceRecord, _LayoutArray))
                 ):
+                    if isinstance(declaration, (_ConditionalOwnerRecord, _ChoiceRecord)):
+                        # Forwarding an owner does not read its data. Keep the
+                        # declaration path until a test or a real member access.
+                        return _AbsentOwnerReference(path)
                     self.missing_resource = name
                     raise TaichiCompilationError(f"Numerical entry requires resource or owner self.{'.'.join(path)}")
                 return None
@@ -2934,6 +2942,10 @@ class _Capture:
     def optional_comparison(self, ctx, left, right, operation):
         from taichi_forge.lang import ops
 
+        if ((isinstance(left, _AbsentOwnerReference) and right is None)
+                or (isinstance(right, _AbsentOwnerReference) and left is None)):
+            if operation in ("Is", "IsNot", "Eq", "NotEq"):
+                return operation in ("Is", "Eq")
         references = (_OptionalArrayReference, _InputRecordReference)
         reference = left if isinstance(left, references) else right
         if not isinstance(reference, references):
@@ -3187,6 +3199,9 @@ class _Capture:
         owner, name = args[:2]
         from taichi_forge.lang.any_array import AnyArray, ModelTensorArray
 
+        if isinstance(owner, _AbsentOwnerReference):
+            self.missing_resource = _capture_id(owner.path)
+            raise TaichiCompilationError(f"Numerical entry requires owner self.{'.'.join(owner.path)}")
         if isinstance(owner, _FieldReference) or (
             isinstance(owner, _OptionalArrayReference)
             and isinstance(self.declarations[_capture_id(owner.path)], DenseField)

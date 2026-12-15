@@ -345,7 +345,14 @@ class _Literal:
         return isinstance(other, _Literal) and static_key(self.value) == static_key(other.value)
 
 
+@dataclass(frozen=True)
+class _TemplateNone:
+    """A declared template domain, never evidence for pruning Host control flow."""
+
+
 def _literal_key(value):
+    if isinstance(value, _TemplateNone):
+        return static_key(None)
     if isinstance(value, _Literal):
         return static_key(value.value)
     if type(value) is tuple:
@@ -967,6 +974,16 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
         if not isinstance(owner, _Owner):
             return None
         item = owners[owner.identity].get(name, {})
+        # Only an explicit, unconditional None declaration supplies this
+        # template key. A Python initializer alone is not a domain. Keep the
+        # fact separate from _Literal so analysis cannot remove a Host branch
+        # after a later binding. Dispatch still checks the actual argument.
+        if (resource_inventory is None and not item.get("conditions")
+                and (item.get("kind") == "constant" and item.get("value") == static_key(None)
+                     or item.get("kind") == "static" and item.get("kernel_only")
+                     and item.get("choices") == [static_key(None)] and not item.get("excluded_static_pairs"))):
+            return _TemplateNone()
+
         def owner_fact(kinds):
             root, path = owner.root or owner.identity, (*owner.path, name)
             choices = tuple(_Owner(kind, root, path) for kind in kinds)
@@ -1667,7 +1684,12 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                         return _Literal(issubclass(classes[item.identity], cls))
                                     if isinstance(item, _Record):
                                         return _Literal(issubclass(item.cls, cls))
-                                    if isinstance(item, (_Kernel, _Host)) and _plain_record(cls):
+                                    # A template argument mapped through a frozen
+                                    # record adapter in a dict comprehension
+                                    # retains the None key. Outside this projection
+                                    # leave ordinary Host type tests unresolved.
+                                    if ((isinstance(item, (_Kernel, _Host))
+                                         or bindings and isinstance(item, _TemplateNone)) and _plain_record(cls)):
                                         return _Literal(False)
                                     if isinstance(item, _Resource):
                                         # Allocation-proven Fields cannot be arbitrary Host

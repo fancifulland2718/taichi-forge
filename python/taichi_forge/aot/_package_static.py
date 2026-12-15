@@ -613,6 +613,11 @@ class StaticPreparation:
                 root = value.func
                 while isinstance(root, ast.Attribute):
                     root = root.value
+                if (kind(value.func) == 'Vector' and len(value.args) == 1
+                        and isinstance(value.args[0], (ast.Tuple, ast.List)) and value.args[0].elts
+                        and not any(isinstance(item, ast.Starred) for item in value.args[0].elts)
+                        and isinstance(root, ast.Name) and root.id not in parameters | stores.keys()):
+                    numeric = True
                 if (shape_count is not None and len(value.args) == shape_count + 1
                         and isinstance(root, ast.Name) and root.id not in parameters | stores.keys()
                         and kind(value.args[0]) in ('i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64',
@@ -708,6 +713,19 @@ class StaticPreparation:
                     and all(numeric.get(target.id, assignment.lineno) < assignment.lineno
                             or all(id(read) in branch_nodes for read in reads.get(target.id, ()))
                             for target in assignment.targets))
+                if (not local_value and isinstance(assignment, ast.Assign) and isinstance(branch, ast.If)
+                        and id(function) in self._local_values):
+                    # A fresh loop-local vector cannot escape its lexical scope.
+                    # A later sibling loop may independently reuse the same name.
+                    parent = parents.get(id(assignment))
+                    if isinstance(parent, (ast.For, ast.While)) and id(parent) in branch_nodes:
+                        stores = self._local_values[id(function)][1]
+                        parameters = {arg.arg for arg in (*function.args.posonlyargs, *function.args.args,
+                                                          *function.args.kwonlyargs)}
+                        local_value = all(isinstance(target, ast.Name) and target.id not in parameters
+                                          and all(store is target or store.lineno > assignment.lineno
+                                                  for store in stores[target.id])
+                                          for target in assignment.targets)
                 literal = len(part.args) == 1 and isinstance(part.args[0], (ast.List, ast.Tuple))
                 if local_value and literal and tensor_kind in ('Vector', 'Matrix'):
                     elements = part.args[0].elts
