@@ -10,7 +10,8 @@ import copy
 import re
 
 from taichi_forge.lang.ast._uniform_schedule import (
-    helper_call_name, scalar_statement, schedule_value_parameters, uniform_range_schedule, uniform_range_statements,
+    helper_call_name, scalar_statement, schedule_value_parameters, terminal_value_branch,
+    uniform_range_schedule, uniform_range_statements,
 )
 
 
@@ -102,6 +103,7 @@ class StaticPreparation:
         self._contexts = {}
         self._entry_uses = {}
         self._functions = {}
+        self._parameters = {}
         self._names = {}
         self._syntax = {}
         self._local_values = {}
@@ -167,6 +169,7 @@ class StaticPreparation:
         # Distinct nested definitions can share a qualified analysis name;
         # their lexical parent relations still belong to different AST nodes.
         function_syntax = {}
+        indirect = {}
         for identity, function, kind in functions:
             nodes = [function]
             parents = {}
@@ -182,12 +185,23 @@ class StaticPreparation:
                     (reads if isinstance(node.ctx, ast.Load) else stores).setdefault(node.id, []).append(node)
             # Only immutable, dominating aliases are followed. Branch-local
             # assignments and rebinding retain the finite producer contract.
-            for statement in function.body:
+            for statement in nodes:
                 if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
                         and isinstance(statement.targets[0], ast.Name)
                         and isinstance(statement.value, ast.Call) and kind(statement.value.func) == 'static'):
                     name = statement.targets[0].id
-                    if (len(stores.get(name, ())) == 1
+                    # A local function value can hide a helper's member reads.
+                    # Include possible targets at actual calls, even for aliases
+                    # defined in loops, without assuming an exact binding.
+                    if len(statement.value.args) == 1 and not statement.value.keywords:
+                        expr = statement.value.args[0]
+                        callee = getattr(expr, 'attr', getattr(expr, 'id', None))
+                        if callee in self._names:
+                            for read in reads.get(name, ()):
+                                call = parents.get(id(read))
+                                if isinstance(call, ast.Call) and call.func is read:
+                                    indirect.setdefault(id(call), set()).add(callee)
+                    if (parents.get(id(statement)) is function and len(stores.get(name, ())) == 1
                             and all(read.lineno > statement.end_lineno for read in reads.get(name, ()))):
                         aliases[id(statement)] = name
             if any(isinstance(node, (ast.FunctionDef, ast.Lambda)) and node is not function
@@ -246,6 +260,7 @@ class StaticPreparation:
                     self.execution_functions.add(function.name)
                 if isinstance(node, ast.Call):
                     called.add(getattr(node.func, "attr", getattr(node.func, "id", "")))
+                    called.update(indirect.get(id(node), ()))
         while True:
             extra = {name for name, called in calls.items() if called & self.execution_functions}
             if extra <= self.execution_functions:
@@ -260,26 +275,52 @@ class StaticPreparation:
             if extra <= self.task_context_functions:
                 break
             self.task_context_functions.update(extra)
+        self._indirect_tasks = {key for key, callees in indirect.items() if callees & self.task_context_functions}
+        self._indirect_execution = {key for key, callees in indirect.items() if callees & self.execution_functions}
         for identity, function, kind in functions:
             nodes, parents = function_syntax[id(function)]
             uses = {False: {}, True: {}}
             edges = set()
             parameters = (*function.args.posonlyargs, *function.args.args)
             receiver = parameters[0].arg if parameters and identity in self._task_context_methods else None
-            if receiver and any(
-                (isinstance(n, (ast.FunctionDef, ast.Lambda)) and n is not function)
-                or (isinstance(n, (ast.Name, ast.Attribute)) and isinstance(n.ctx, (ast.Store, ast.Del))
-                    and _receiver_path(n, receiver) is not None)
-                for n in nodes
-            ):
+            self._parameters[identity] = tuple(arg.arg for arg in parameters)
+            stable = {arg.arg for arg in (*parameters, *function.args.kwonlyargs)}
+            for part in nodes:
+                if isinstance(part, (ast.FunctionDef, ast.Lambda)) and part is not function:
+                    stable.clear()
+                    break
+                if isinstance(part, (ast.Name, ast.Attribute)) and isinstance(part.ctx, (ast.Store, ast.Del)):
+                    while isinstance(part, ast.Attribute):
+                        part = part.value
+                    if isinstance(part, ast.Name):
+                        stable.discard(part.id)
+
+            if receiver not in stable:
                 receiver = None
+
+            def source_path(expr):
+                root = expr
+                while isinstance(root, ast.Attribute):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id in stable:
+                    return (root.id, *_receiver_path(expr, root.id))
+                return None
+
             for node in nodes:
                 if isinstance(node, ast.Call):
                     callee = getattr(node.func, "attr", getattr(node.func, "id", ""))
+                    for target in indirect.get(id(node), ()):
+                        edges.add((target, self._threaded(node, parents, kind), None, ()))
                     if callee in self._names:
-                        path = (_receiver_path(node.func.value, receiver)
-                                if receiver and isinstance(node.func, ast.Attribute) else None)
-                        edges.add((callee, self._threaded(node, parents, kind), path))
+                        path = source_path(node.func.value) if isinstance(node.func, ast.Attribute) else None
+                        forwarded = ()
+                        if (path and not any(isinstance(arg, ast.Starred) for arg in node.args)
+                                and all(kw.arg for kw in node.keywords)):
+                            actual = [(i, arg) for i, arg in enumerate(node.args, 1)]
+                            actual.extend((kw.arg, kw.value) for kw in node.keywords)
+                            forwarded = tuple((slot, origin) for slot, arg in actual
+                                              if (origin := source_path(arg)) is not None)
+                        edges.add((callee, self._threaded(node, parents, kind), path, forwarded))
                     if (
                         isinstance(node.func, ast.Name)
                         and callee in ("getattr", "hasattr")
@@ -367,26 +408,53 @@ class StaticPreparation:
             return self._entry_uses[identity]
         if identity not in self._functions:
             return self.uses
-        pending, visited, result = [(identity, False, () if owners else None)], set(), {}
+        # Bind only actual owner ports. Propagate paths, never user objects,
+        # through a resolved method's positional or keyword arguments.
+        initial = {}
+        if owners:
+            names = self._parameters[identity]
+            if () in owners and names:
+                initial[names[0]] = ()
+            else:
+                initial = {path[0][5:]: path for path in owners
+                           if len(path) == 1 and path[0].startswith('_arg_')}
+        pending, visited, result = [(identity, False, tuple(initial.items()))], set(), {}
         while pending:
             state = pending.pop()
             if state in visited:
                 continue
             visited.add(state)
-            key, threaded, prefix = state
+            key, threaded, paths = state
+            bound = dict(paths)
+
+            def resolve(relative):
+                if relative and relative[0] in bound:
+                    return bound[relative[0]] + relative[1:]
+                return None
+
             contexts, edges = self._functions[key]
             for name, reasons in contexts[threaded].items():
                 result.setdefault(name, set()).update(reasons)
-            for callee, local, relative in edges:
-                if prefix is not None and relative is not None:
-                    path = prefix + relative
+            for callee, local, relative, forwarded in edges:
+                path = resolve(relative)
+                if path is not None:
                     target = self._method_implementations.get(owners.get(path), {}).get(callee)
-                    if target in self._names[callee]:
-                        pending.append((target, threaded or local, path))
+                    if target in self._names[callee] and self._parameters[target]:
+                        names = self._parameters[target]
+                        inputs = [(names[0], path)]
+                        for slot, origin in forwarded:
+                            argument = resolve(origin)
+                            if argument is not None and argument in owners:
+                                if isinstance(slot, int):
+                                    if slot >= len(names):
+                                        continue
+                                    slot = names[slot]
+                                inputs.append((slot, argument))
+                        pending.append((target, threaded or local, tuple(inputs)))
                         continue
                 # Unknown dispatch cannot transfer the caller's binding proof
                 # to another function's first argument.
-                pending.extend((target, threaded or local, None) for target in self._names[callee])
+                pending.extend((target, threaded or local, ()) for target in self._names[callee])
         if not owners:
             self._entry_uses[identity] = result
         return result
@@ -474,6 +542,8 @@ class StaticPreparation:
                     if value is not None:
                         return any(visit(child) for child in (node.body if value else node.orelse))
             if isinstance(node, ast.Call):
+                if id(node) in self._indirect_tasks:
+                    return True
                 name = getattr(node.func, 'attr', getattr(node.func, 'id', ''))
                 if name in self.task_context_functions:
                     targets = self._names.get(name, ())
@@ -555,12 +625,53 @@ class StaticPreparation:
                 result[name] = statement.lineno
         return result
 
-    def _structural(self, node, kind, parents):
+    @staticmethod
+    def _value_branch(node, parents, kind):
+        """A typed result or matching arithmetic operands can share a result slot."""
+        function = parents.get(id(node))
+        if not (isinstance(function, ast.FunctionDef) and isinstance(node.test, ast.Call)
+                and kind(node.test.func) == 'static'):
+            return None
+        branch = terminal_value_branch(node, function.body)
+        if branch is None:
+            return None
+        if function.returns is not None:
+            from ._package_types import qualified_kind
+
+            dtype = qualified_kind(function.returns, kind) or ''
+            if dtype in ('i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'f16', 'f32', 'f64') or (
+                    re.fullmatch(r'math\.[iud]?vec[234]', dtype)):
+                return branch
+            return None
+
+        # Untyped arithmetic on the same operands has the same promotion
+        # rules on both paths. Do not merge distinct Python objects or infer
+        # types from unrelated calls, division or unbound template values.
+        def operands(arm):
+            if len(arm) != 1 or not isinstance(arm[0].value, ast.BinOp):
+                return None
+            result = set()
+            for part in ast.walk(arm[0].value):
+                if isinstance(part, ast.Name):
+                    result.add(part.id)
+                elif isinstance(part, ast.Constant) and type(part.value) in (float, int):
+                    result.add(type(part.value))
+                elif not isinstance(part, (ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Load)):
+                    return None
+            values = {arg.arg for arg in (*function.args.posonlyargs, *function.args.args)
+                      if arg.annotation is None or kind(arg.annotation) != 'template'}
+            names = {key for key in result if isinstance(key, str)}
+            return result if names and names <= values else None
+
+        left = operands(branch.body)
+        return branch if left and left == operands(branch.orelse) else None
+
+    def _structural(self, node, kind, parents, *, terminal=None):
         # These operations define types, Python objects, or execution structure.
         # Their branch alternatives cannot be represented by a scalar IR phi.
         fixed_cast_types = set()
         fixed_tensor_values = set()
-        branch = parents.get(id(node))
+        branch = terminal or parents.get(id(node))
         branch_nodes = set()
         if isinstance(branch, ast.If):
             statements = branch.body if node in branch.body else branch.orelse
@@ -592,7 +703,7 @@ class StaticPreparation:
                         and len(elements[0].elts) > 0)
                     if elements and rectangular:
                         fixed_tensor_values.add(id(constructor))
-                if isinstance(constructor, ast.Attribute) and constructor.attr == 'zero':
+                if isinstance(constructor, ast.Attribute) and constructor.attr in ('zero', 'one'):
                     dimensions = {'Vector': 1, 'Matrix': 2}.get(kind(constructor.value))
                     if (local_value and dimensions is not None and len(part.args) == dimensions + 1
                             and kind(part.args[0]) in ('i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64',
@@ -611,6 +722,8 @@ class StaticPreparation:
                         'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'f16', 'f32', 'f64'):
                     fixed_cast_types.add(id(dtype))
             # ast.walk visits the call before its dtype operand.
+            if terminal and part is node and isinstance(part, ast.Return):
+                continue
             if isinstance(part, (ast.Return, ast.Raise)):
                 return True
             if isinstance(part, (ast.Break, ast.Continue)):
@@ -644,6 +757,10 @@ class StaticPreparation:
                     while function is not None and not isinstance(function, ast.FunctionDef):
                         function = parents.get(id(function))
                     numeric = self._numeric_locals.get(id(function), {})
+                    # An arm-local value cannot select a Python alias for
+                    # a continuation when both arms end in a value return.
+                    if terminal and isinstance(part.value, ast.Name):
+                        continue
                     if not (isinstance(part.value, ast.Name)
                             and all(isinstance(t, ast.Name) and numeric.get(t.id, part.lineno) < part.lineno
                                     for t in part.targets)):
@@ -670,6 +787,12 @@ class StaticPreparation:
         return result
 
     def _argument_use(self, call, child, parents, kind, threaded, visiting):
+        # A cast materializes a DSL value even if its input is a static
+        # option. The dtype remains a separate, structural operand.
+        if (kind(call.func) == 'cast' and call.args and child is call.args[0]
+                and isinstance(child, ast.Call) and kind(child.func) == 'static'
+                and len(child.args) == 1 and isinstance(child.args[0], (ast.Name, ast.Attribute))):
+            return {'prepare_condition'}
         name = helper_call_name(call)
         if isinstance(call.func, ast.Attribute):
             # A template receiver can be a declared owner parameter or one of
@@ -731,13 +854,18 @@ class StaticPreparation:
                 branches = parent.body + parent.orelse if isinstance(parent, ast.If) else (parent.body, parent.orelse)
                 if uniform_range_schedule(parent, kind, self.schedule_functions, self.scalar_functions):
                     return {"prepare_condition"}
-                if any(self._structural(branch, kind, parents) for branch in branches):
+                terminal = self._value_branch(parent, parents, kind)
+                if terminal is not None:
+                    branches = terminal.body + terminal.orelse
+                if any(self._structural(branch, kind, parents, terminal=terminal)
+                       for branch in branches):
                     return {"structural_branch"}
                 threaded = outer_threaded or self._threaded(parent, parents, kind)
                 if not threaded and any(
                     isinstance(part, (ast.For, ast.While))
                     or isinstance(part, ast.Call)
-                    and getattr(part.func, "attr", getattr(part.func, "id", "")) in self.execution_functions
+                    and (id(part) in self._indirect_execution
+                         or getattr(part.func, "attr", getattr(part.func, "id", "")) in self.execution_functions)
                     for branch in branches
                     for part in ast.walk(branch)
                 ):
@@ -854,12 +982,14 @@ class StaticPreparation:
         from ._component import RuntimeValue
 
         owners = None
-        if self._method_implementations.get(owner_type, {}).get(kernel.func.__name__) == identity:
+        method = self._method_implementations.get(owner_type, {}).get(kernel.func.__name__)
+        if method == identity or any(item['kind'] == 'owner_input' for item in schema.values()):
             # construct() has already selected this environment's declared
             # child implementations, including conditional and borrowed ones.
             owners = {tuple(environment._paths[name]): item['owner_type'] for name, item in schema.items()
                       if item['kind'] in ('owner', 'owner_input') and name in environment._paths}
-            owners[()] = owner_type
+            if method == identity:
+                owners[()] = owner_type
         uses = self.schema_uses(environment._paths, identity, owners=owners)
         facts = self.classify(schema, environment._paths, identity, uses=uses)
         updates, projected = {}, dict(schema)

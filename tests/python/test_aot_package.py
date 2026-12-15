@@ -7475,11 +7475,15 @@ def test_package_owner_inputs_allow_same_or_distinct_resource_instances(tmp_path
     )
     package = _source_package(tmp_path, monkeypatch, source)
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
-    assert len(manifest["entries"]) == 4
+    # Instance aliasing and a prepared bias choice share the numerical body.
+    steps = [e for e in manifest["entries"].values() if e["definition"].endswith(".Reader.step")]
+    assert len(steps) == 1
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         a, b = code.host.Model(7, True), code.host.Model(7, False)
         a.step(3.0)
         np.testing.assert_array_equal(a.storage.values.to_numpy(), 3 * np.arange(7) + 8)
+        b.step(3.0)
+        np.testing.assert_array_equal(b.storage.values.to_numpy(), 3 * np.arange(7) + 3)
         b.storage.clear()
         distinct = type(a.storage.reader)(a.storage, b.storage)
         distinct.step(2.0)
@@ -29926,13 +29930,25 @@ def test_package_conditional_model_tensor_rejects_unguarded_reads(tmp_path, monk
         _conditional_struct_source("SOA")
         .replace("ti.types.vector(3, ti.f32)", "ti.types.vector(self.m, ti.f32)")
         .replace("        if self.first:", "        scope.dim('m')\n        if self.first:", 1)
+        .replace(
+            "self.extra.v[i] = ti.Vector([i, i + 1, i + 2])",
+            "for j in range(self.m):\n                    self.extra.v[i][j] = i + j",
+        )
     )
     source = source.replace("self.values[i] = gain * (i + 1)", "self.values[i] = self.extra.v[i][0]")
     package = _source_package(tmp_path, monkeypatch, source)
-    with pytest.raises(ti.aot.PackageExportError, match="NoneType|Conditional"):
-        ti.aot.export_package(package, tmp_path / "sdk")
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].constructors == 0
-    assert not (tmp_path / "sdk").exists()
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        absent = code.host.Model(5, 0, False, False)
+        absent.first_step()
+        with pytest.raises(ValueError, match="missing or ambiguous package code"):
+            absent.common(1.)
+        np.testing.assert_array_equal(absent.values.to_numpy(), np.full(5, 10.))
+        present = code.host.Model(5, 7, True, False)
+        present.first_step()
+        present.common(1.)
+        np.testing.assert_array_equal(present.values.to_numpy(), np.arange(5))
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
@@ -31416,14 +31432,18 @@ class Model:
 '''
 
 
-@pytest.mark.parametrize('call_style', ['direct', 'unresolved', 'method'])
+@pytest.mark.parametrize('call_style', ['direct', 'free', 'unresolved', 'method'])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_numerical_owner_inputs_keep_used_children_without_host_tree(tmp_path, monkeypatch, call_style):
     from taichi_forge.aot._package_owner_graph import OwnerGraph
 
     source_text = NUMERICAL_OWNER_CHILDREN_SOURCE
-    if call_style == 'unresolved':
+    if call_style == 'free':
         source_text = source_text.replace('value = lighting.sample()', 'value = query(lighting)')
+    elif call_style == 'unresolved':
+        # Preserve the complete input view for an indirect device call.
+        source_text = source_text.replace('value = lighting.sample()',
+                                          'dispatch = ti.static(query)\n        value = dispatch(lighting)')
     elif call_style == 'method':
         start = source_text.index('@ti.kernel\ndef compose(')
         end = source_text.index('@ti.data_oriented\nclass Model:', start)

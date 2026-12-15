@@ -33,6 +33,30 @@ def _bound(node, descriptor_bound=None):
     return False
 
 
+def terminal_value_branch(node, body):
+    """Return a local view of a final value choice, including a fall-through tail.
+
+    Never move a continuation past another exit or out of its enclosing block.
+    The source tree is shared with signature analysis and must stay intact.
+    """
+    if not isinstance(node, ast.If) or node not in body:
+        return None
+    if node.orelse:
+        if body[-1] is not node:
+            return None
+        other = node.orelse
+    else:
+        other = body[body.index(node) + 1:]
+    for arm in (node.body, other):
+        if not arm or not isinstance(arm[-1], ast.Return) or arm[-1].value is None:
+            return None
+        if any(isinstance(part, ast.Return) for stmt in arm[:-1] for part in ast.walk(stmt)):
+            return None
+    branch = copy.copy(node)
+    branch.orelse = other
+    return branch
+
+
 def helper_call_name(call):
     if isinstance(call.func, ast.Name):
         return call.func.id

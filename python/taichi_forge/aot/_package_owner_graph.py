@@ -29,6 +29,9 @@ def _member_paths(node, receiver, forwarded=None, method_reads=None, nodes=None,
         if (isinstance(part, ast.Name) and part.id in origins and isinstance(part.ctx, ast.Load)
                 and id(part) not in attributes):
             prefix = origins[part.id]
+            if id(part) in presence_reads:
+                presence.add(prefix)
+                continue
             if forwarded is not None:
                 resolved = forwarded(part, parents)
                 if resolved is not None:
@@ -151,8 +154,8 @@ class _MethodInputPaths:
     def parameter(self, owner, method, parameter, visiting=frozenset(), literals=()):
         return self._parameter(owner, self.methods[owner][method], parameter, visiting, literals, True)
 
-    def _parameter(self, owner, node, parameter, visiting, literals, is_method):
-        key = owner, id(node), parameter, tuple((name, type(value), value) for name, value in literals)
+    def _parameter(self, owner, node, parameter, visiting, literals, is_method, input_owners=()):
+        key = owner, id(node), parameter, tuple((name, type(value), value) for name, value in literals), input_owners
         recursion_key = owner, id(node), parameter
         if recursion_key in visiting:
             return frozenset(((),))
@@ -175,6 +178,9 @@ class _MethodInputPaths:
         for part in ast.walk(node):
             if isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
                 writes[part.id] = writes.get(part.id, 0) + 1
+        owners = {name: kind for name, kind in input_owners if name not in writes}
+        if is_method:
+            owners[receiver] = owner
         for statement in node.body:
             if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
                     and isinstance(statement.targets[0], ast.Name)):
@@ -266,21 +272,26 @@ class _MethodInputPaths:
             if (not known_receiver or any(isinstance(arg, ast.Starred) for arg in call.args)
                     or any(arg.arg is None for arg in call.keywords)):
                 return None
-            if (is_method and isinstance(call.func, ast.Attribute)
-                    and isinstance(call.func.value, ast.Name)
-                    and (call.func.value.id == receiver or parameter == receiver
-                         and aliases.get(call.func.value.id) == ())
-                    and call.func.attr in self.methods[owner]):
-                callee, bound = self.methods[owner][call.func.attr], True
+            # A typed input may call a method with another input as an
+            # argument. Resolve it on the declared receiver, never by name
+            # alone or with a proof borrowed from the caller's class.
+            target = None
+            if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+                name = call.func.value.id
+                target = owner if parameter == receiver and aliases.get(name) == () else owners.get(name)
+            if target is not None:
+                callee = self.methods.get(target, {}).get(call.func.attr)
+                if callee is None:
+                    return None
                 if any(getattr(decorator, 'id', getattr(decorator, 'attr', '')) in ('staticmethod', 'classmethod')
                        for decorator in (*node.decorator_list, *callee.decorator_list)):
                     return None
             else:
-                callee, bound = self.functions.get(id(bound_symbol(call.func))), False
+                callee = self.functions.get(id(bound_symbol(call.func)))
                 if callee is None:
                     return None
             all_positional = (*callee.args.posonlyargs, *callee.args.args)
-            positional = all_positional[1:] if bound else all_positional
+            positional = all_positional[1:] if target is not None else all_positional
             if len(call.args) > len(positional):
                 return None
             arguments = {arg.arg: value for arg, value in zip(positional, call.args)}
@@ -298,7 +309,11 @@ class _MethodInputPaths:
                     constants[arg.arg] = default.value
             constants.update((name, value) for name, expr in arguments.items()
                              if (value := literal(expr)) is not unknown)
-            return callee, bound, arguments, tuple(sorted(constants.items()))
+            forwarded_owners = tuple(sorted(
+                (name, owners[expr.id]) for name, expr in arguments.items()
+                if isinstance(expr, ast.Name) and expr.id in owners
+            )) if input_owners else ()
+            return callee, target, arguments, tuple(sorted(constants.items())), forwarded_owners
 
         def forwarded(value, parents):
             parent = parents.get(id(value))
@@ -313,9 +328,10 @@ class _MethodInputPaths:
             resolved = declared_call(call)
             if resolved is None:
                 return None
-            callee, bound, arguments, constants = resolved
+            callee, callee_owner, arguments, constants, forwarded_owners = resolved
             target = next((name for name, argument in arguments.items() if argument is value), None)
-            return (self._parameter(owner, callee, target, visiting | {recursion_key}, constants, bound)
+            return (self._parameter(callee_owner or owner, callee, target, visiting | {recursion_key},
+                                    constants, callee_owner is not None, forwarded_owners)
                     if target is not None else None)
 
         def method_reads(part, parents):
@@ -327,11 +343,12 @@ class _MethodInputPaths:
             resolved = declared_call(call)
             if resolved is None:
                 return None
-            callee, bound, _, constants = resolved
-            if not bound:
+            callee, callee_owner, _, constants, forwarded_owners = resolved
+            if callee_owner is None:
                 return None
             callee_receiver = (*callee.args.posonlyargs, *callee.args.args)[0].arg
-            return self._parameter(owner, callee, callee_receiver, visiting | {recursion_key}, constants, True)
+            return self._parameter(callee_owner, callee, callee_receiver, visiting | {recursion_key},
+                                   constants, True, forwarded_owners)
 
         result = frozenset(_member_paths(node, parameter, forwarded, method_reads, active_nodes(),
                                          aliases, alias_values))
@@ -383,7 +400,7 @@ class OwnerGraph:
         self._resource_contexts = {}
         self._allocation_schemas = {}
         self._field_witnesses = {}
-        self._call_contexts = set()
+        self._call_contexts = {}
         self._call_input_paths = {}
         self._input_field_types = {}
         self.definitions = {
@@ -430,13 +447,14 @@ class OwnerGraph:
         # indices do not. They do not own or construct application resources.
         reads = _MethodInputPaths(methods, node_modules, device_functions, static)
         declarations = _MethodDeclarationCache(build_cache, reads) if build_cache is not None else None
-        self._method_input_paths = {}
+        self._call_member_paths = {}
         self.method_implementations = {}
         for identity, nodes in methods.items():
             name, cls_name, _ = self.definitions[identity]
             cls = getattr(imported[name], cls_name)
             implementations = self.method_implementations[identity] = {}
             summaries = self._device_methods.setdefault(identity, {})
+            method_inputs = {}
             for method, node in nodes.items():
                 # Only a normal bound DSL method proves the identity of its
                 # receiver. Look up descriptors without executing Host code.
@@ -451,8 +469,7 @@ class OwnerGraph:
                 names = [parameter.arg for parameter in parameters]
                 inputs = (declarations.parameters(identity, method, node, names) if declarations is not None else
                           {name: reads.parameter(identity, method, name) for name in names})
-                for parameter, paths in inputs.items():
-                    self._method_input_paths[identity, id(node), parameter] = paths
+                method_inputs[id(node)] = inputs
                 summaries[method] = inputs[names[0]]
             paths = {path for members in summaries.values() for path in members}
             # Free entries with one receiver use this same owner witness.
@@ -461,7 +478,21 @@ class OwnerGraph:
             # before slicing the child's resources, even on a warm build.
             for call in (function_inputs or {}).get(identity, ()):
                 node, receiver = call["node"], call["receiver"]
-                if call["owner_inputs"] or (identity, id(node), receiver) in self._method_input_paths:
+                if call["owner_inputs"]:
+                    bindings = tuple(sorted(call["owner_inputs"].items()))
+                    # The cached method summary knows only the bound receiver.
+                    # Refine escapes using the peer types for this call ABI.
+                    base = method_inputs.get(id(node), {})
+                    selected = self._call_member_paths.setdefault((id(node), bindings), {})
+                    for key, _ in bindings:
+                        if key not in selected:
+                            members = base.get(key)
+                            if members is None or (() in members and len(bindings) > 1):
+                                members = reads._parameter(identity, node, key, frozenset(), (),
+                                                           id(node) in method_inputs, bindings)
+                            selected[key] = members
+                    continue
+                if id(node) in method_inputs:
                     continue
                 paths.update(reads._parameter(identity, node, receiver, frozenset(), (), False))
                 paths.update(map(tuple, call["resources"].values()))
@@ -509,7 +540,10 @@ class OwnerGraph:
         that unmentioned members are unused. The result only narrows query
         projection; it never changes an owner's allocation contract.
         """
-        if method not in self._device_methods.get(identity, {}):
+        entries = self._device_methods.get(identity)
+        if entries is None:
+            entries = self._call_contexts.get(identity, {})
+        if method not in entries:
             return None
         portable = getattr(self.module, '_artifact_format', None) == 'unified-bc-library'
         if not any(item['kind'] == 'owner_input' or
@@ -520,7 +554,7 @@ class OwnerGraph:
                   if item['kind'] in ('owner', 'owner_input')}
         declared = {tuple(paths[key]) for key, item in schema.items()
                     if item['kind'] not in ('owner', 'owner_input', 'host_owner_sequence')}
-        pending, visited = [(identity, (), (method,))], set()
+        pending, visited = [(identity, (), path) for path in entries[method]], set()
         reads, unknown = set(), set()
         while pending:
             owner, prefix, path = pending.pop()
@@ -577,23 +611,29 @@ class OwnerGraph:
         """Compose declared input views without an application owner or constructor."""
         schema = {"_arg_" + key: dict(kind="owner_input", owner_type=value) for key, value in inputs.items()}
         schema.update({"_arg_" + key: dict(kind="ndarray", **value) for key, value in fields.items()})
+        # Equal typed ports share one allocation witness. Keep each entry's
+        # projection separate, unioning calls with the same lookup name so
+        # overloads and forwarded Field choices cannot hide a possible read.
         paths = self._call_input_paths.setdefault(identity, {})
-        parameters = (*node.args.posonlyargs, *node.args.args)
-        receiver_type = inputs.get(parameters[0].arg) if parameters else None
+        query = self._call_contexts.setdefault(identity, {}).setdefault(node.name, set())
+        members = self._call_member_paths.get((id(node), tuple(sorted(inputs.items()))), {})
         for key in inputs:
-            read_paths = self._method_input_paths.get((receiver_type, id(node), key))
-            paths.setdefault('_arg_' + key, set()).update(
-                _member_paths(node, key) if read_paths is None else read_paths)
+            read_paths = members.get(key)
+            if read_paths is None:
+                read_paths = _member_paths(node, key)
+            slot = '_arg_' + key
+            paths.setdefault(slot, set()).update(read_paths)
+            query.update((slot, *member) for member in read_paths)
         # A forwarded Field is read through its template parameter in the
         # kernel. Only the call site names the Field on its owning input.
         for slot, *member in resource_paths:
             paths[slot].add(tuple(member))
+            query.add((slot, *member))
         if identity in self.definitions:
             if self.definitions[identity][2] != schema:
                 raise ValueError("Call context changed its declared input types")
             return
         self.definitions[identity] = (*identity.rsplit(".", 1), schema)
-        self._call_contexts.add(identity)
 
     def context(self, identity, choices=None):
         """Reuse definition witnesses across kernels, never consumer instances."""

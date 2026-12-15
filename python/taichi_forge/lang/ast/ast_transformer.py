@@ -24,7 +24,7 @@ from taichi_forge.lang.argpack import ArgPackType
 from taichi_forge.lang.ast.ast_transformer_utils import Builder, LoopStatus, ReturnStatus
 from taichi_forge.lang.ast.symbol_resolver import ASTResolver
 from taichi_forge.lang.ast._uniform_schedule import (
-    _bound, scalar_statement, snapshot_schedule_arguments, uniform_range_schedule,
+    _bound, scalar_statement, snapshot_schedule_arguments, terminal_value_branch, uniform_range_schedule,
 )
 from taichi_forge.lang.exception import (
     _UnsupportedValueReturn,
@@ -967,6 +967,8 @@ class ASTTransformer(Builder):
 
         with ctx.variable_scope_guard():
             compilation = getattr(ctx.deployment.kernel, '_package_compilation', None) if ctx.deployment else None
+            if ctx.deployment is not None:
+                ctx.deployment_body = node.body
             if (compilation is not None and compilation.schedule_guard is not None
                     and not compilation.thread_local_call and not ctx.is_real_function
                     and compilation.static_preparation is not None
@@ -2245,7 +2247,13 @@ class ASTTransformer(Builder):
                 with ctx.deployment.input_condition(node.test.ptr, taken):
                     target = ast.copy_location(ast.Name(id=name, ctx=ast.Store()), arm[-1])
                     bind = ast.copy_location(ast.Assign(targets=[target], value=arm[-1].value), arm[-1])
-                    values.append(build_stmts(ctx, [*arm[:-1], bind], capture_scope=True)[name])
+                    value = build_stmts(ctx, [*arm[:-1], bind], capture_scope=True)[name]
+                    # Match build_Return's scalar conversion on each path
+                    # before joining (e.g. one arm returns an int literal).
+                    types = ctx.func.return_type
+                    if types and len(types) == 1 and id(types[0]) in primitive_types.type_ids:
+                        value = impl.expr_init(ti_ops.cast(value, types[0]))
+                    values.append(value)
                 ctx.ast_builder.pop_scope()
             result = ASTTransformer.merge_branch_value(ctx, name, *values, dbg)
         with ctx.variable_scope_guard():
@@ -2259,8 +2267,10 @@ class ASTTransformer(Builder):
         is_static_if = ASTTransformer.build_branch_test(ctx, node.test)
 
         device_mask = getattr(node.test.ptr, "_portable_device_mask", None)
-        if getattr(node.test.ptr, "_portable_prepare_condition", False) and ASTTransformer.build_device_return(ctx, node):
-            return node
+        if getattr(node.test.ptr, "_portable_prepare_condition", False):
+            branch = terminal_value_branch(node, ctx.deployment_body) or node
+            if ASTTransformer.build_device_return(ctx, branch):
+                return node
         if device_mask is not None:
             from taichi_forge.aot._package_errors import is_error_interface
             from taichi_forge.lang.misc import loop_config
@@ -2296,6 +2306,11 @@ class ASTTransformer(Builder):
                 else:
                     build_stmts(ctx, statements)
                 return node
+
+            if ctx.deployment is not None and model_test:
+                branch = terminal_value_branch(node, ctx.deployment_body)
+                if branch is not None and ASTTransformer.build_device_return(ctx, branch):
+                    return node
 
         # Prepare folds a device branch before resolving its helpers and
         # offloading loops. An empty range would still expose its body to a
