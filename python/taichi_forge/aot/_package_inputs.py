@@ -15,27 +15,26 @@ def _inherited_input_calls(owners, inputs, signature):
     the constructor call's source evidence for the base declaration as well;
     no constructor is executed and no type is inferred from a sample owner.
     """
-    classes = {cls: name for name, (_, cls) in owners.items()}
+    targets = {}
     parameters = {}
+    for owner, (_, cls) in owners.items():
+        targets.setdefault(cls, []).append(owner)
     for (owner, _), item in inputs.items():
-        parameters.setdefault(owner, set()).add(item['input_parameter'])
+        parameters.setdefault(owners[owner][1], set()).add(item['input_parameter'])
     for caller, (_, cls) in owners.items():
         defining = next((base for base in cls.__mro__ if '__init__' in vars(base)), object)
         function = vars(defining).get('__init__')
         if not inspect.isfunction(function):
             continue
         # An inherited constructor can also run directly, without super().
-        if defining is not cls and defining in classes:
-            target = classes[defining]
-            if target in parameters:
-                arguments = {name: ast.Name(id=name, ctx=ast.Load()) for name in parameters[target]}
-                yield target, (caller, arguments, {'inherited_input_forward': True})
+        if defining is not cls and defining in parameters:
+            arguments = {name: ast.Name(id=name, ctx=ast.Load()) for name in parameters[defining]}
+            yield targets[defining], (caller, arguments, {'inherited_input_forward': True})
         # Only this next constructor can receive an ordinary super() call.
         # Skip source inspection when it has no inputs to resolve.
         next_base = next((base for base in cls.__mro__[cls.__mro__.index(defining) + 1:]
                           if '__init__' in vars(base)), object)
-        target = classes.get(next_base)
-        if target not in parameters:
+        if next_base not in parameters:
             continue
         try:
             tree = factory_source(function)[1].body[0]
@@ -66,11 +65,11 @@ def _inherited_input_calls(owners, inputs, signature):
                    and (node.lineno, node.col_offset) < (call.lineno, call.col_offset)}
         if 'super' in parameters_here or 'super' in mutated:
             continue
-        arguments = {name: bound.arguments.get(name) for name in parameters[target]}
+        arguments = {name: bound.arguments.get(name) for name in parameters[next_base]}
         if not all(isinstance(value, ast.Name) and value.id in parameters_here
                    and value.id not in mutated for value in arguments.values()):
             continue
-        yield target, (caller, arguments, {'inherited_input_forward': True})
+        yield targets[next_base], (caller, arguments, {'inherited_input_forward': True})
 
 
 def default_owner_call(constructor, parameter, before):
@@ -231,8 +230,22 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
             except TypeError as error:
                 raise ValueError("Declared constructor argument mismatch: " + target) from error
             calls.setdefault(target, []).append((caller, bound.arguments, item))
-    for target, site in _inherited_input_calls(owners, inputs, signature):
-        calls.setdefault(target, []).append(site)
+    inherited = []
+    for candidates, site in _inherited_input_calls(owners, inputs, signature):
+        if len(candidates) == 1:
+            calls.setdefault(candidates[0], []).append(site)
+        else:
+            inherited.append((candidates, site))
+    if inherited:
+        # One Python class can represent several declared input contracts.
+        # Match the entire tuple, including borrowed Field paths, after the
+        # forwarding owner's inputs resolve. Never select by insertion order.
+        contracts = {
+            choice['owner']: choice['inputs']
+            for _, _, _, _, tree, *_ in sources
+            for family in getattr(tree, '_package_input_families', {}).values()
+            for choice in family
+        }
     untyped_targets = {owner for owner, name in inputs if (owner, name) not in annotated} | sequence_parameters
     # Preparation discovery needs provisional input facts, not admission of
     # every ordinary Host constructor call. The complete pass below remains
@@ -506,6 +519,23 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
                 if item.get("owner_type") != source_type:
                     item["owner_type"] = source_type
                     changed = True
+            pending, inherited = inherited, []
+            for candidates, site in pending:
+                caller, arguments, _ = site
+                actual = {key: input_types(caller, value) for key, value in arguments.items()}
+                if any(value is None for value in actual.values()):
+                    inherited.append((candidates, site))
+                    continue
+                matching = [
+                    target for target in candidates
+                    if contracts.get(target) and all(
+                        actual.get(key) == {(source['source_type'], tuple(source['source_member']))}
+                        for key, source in contracts[target].items()
+                    )
+                ]
+                if len(matching) != 1:
+                    raise ValueError('Inherited constructor inputs require one matching source tuple: ' + caller)
+                calls.setdefault(matching[0], []).append(site)
             for sites in calls.values():
                 if any(expand_sequence_parameter(*site) for site in sites):
                     return True
@@ -567,6 +597,8 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
         # The caller always runs complete resolution before compiling or exporting.
         if partial:
             return
+        if inherited:
+            raise ValueError('Inherited constructor inputs require a proven source tuple: ' + inherited[0][1][0])
         for (owner, name), item in aliases.items():
             if "owner_type" not in item:
                 raise ValueError(f"Owner reference {owner}.{name} requires a resolved declared owner path")

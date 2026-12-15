@@ -7580,13 +7580,20 @@ def test_package_typed_owner_input_needs_no_constructor_call_sample(tmp_path, mo
     )
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].constructors == 0
-    assert len(manifest["entries"]) == 4
+    # The same step definition accepts both Storage configurations. Verify
+    # admission, the source alias and the selected bias on the loaded package.
+    assert sorted(item["definition"] for item in manifest["entries"].values()) == [
+        "definition_fixture.model.Reader.step",
+        "definition_fixture.model.Storage.clear",
+        "definition_fixture.unimported.available_without_a_test",
+    ]
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
-        storage = code.host.Storage(7, True)
-        reader = code.host.Model(storage)
-        reader.step(3.0)
-        assert reader.alias is storage.values
-        np.testing.assert_array_equal(storage.values.to_numpy(), 3 * np.arange(7) + 7)
+        for n, first, bias in ((7, True, 7), (9, False, 2)):
+            storage = code.host.Storage(n, first)
+            reader = code.host.Model(storage)
+            reader.step(3.0)
+            assert reader.alias is storage.values
+            np.testing.assert_array_equal(storage.values.to_numpy(), 3 * np.arange(n) + bias)
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
@@ -9543,6 +9550,55 @@ class Model:
                 assert model.total[None] == 2 * increment
                 assert cached_calls() == first
                 assert all(call.prepared is not None for call in first)
+
+
+@pytest.mark.parametrize("case", ["forward", "reverse", "outside"])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_inherited_input_family_preserves_complete_tuple(tmp_path, monkeypatch, case):
+    choices = "VectorStorage | ScalarStorage" if case == "reverse" else "ScalarStorage | VectorStorage"
+    source = TYPED_OWNER_INPUT_SOURCE.split("@ti.data_oriented\nclass Reader:")[0] + f"""
+@ti.data_oriented
+class Reader:
+    def __init__(self, source: {choices}, peer: {choices}):
+        scope = ti.experimental.ResourceScope(self)
+        scope.owner_reference('source', source)
+        scope.owner_reference('peer', peer)
+        scope.saved = scope.field(ti.f32, shape=(), initialization='zero')
+
+    @ti.kernel
+    def read(self) -> ti.f32:
+        self.saved[None] = self.source.read(0) - self.peer.read(0)
+        return self.saved[None]
+
+class Direct(Reader):
+    pass
+
+class Model(Reader):
+    def __init__(self, source: ScalarStorage, peer: VectorStorage):
+        super().__init__(source, peer=peer)
+"""
+    if case == "outside":
+        source = source.replace("peer: VectorStorage", "peer: Direct")
+    package = _source_package(
+        tmp_path, monkeypatch, source,
+        initializer="from .model import ScalarStorage, VectorStorage, Reader, Model, Direct\n",
+    )
+    if case == "outside":
+        with pytest.raises(ValueError, match="contradicts its declared source type"):
+            ti.aot.check_package(package)
+        return
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    assert sys.modules["definition_fixture.model"].constructors == 0
+    assert len(manifest['input_families']['definition_fixture.model.Reader']) == 4
+    with Runtime(manifest['target']) as runtime, load_package(runtime, tmp_path / 'sdk') as code:
+        scalar, vector = code.host.ScalarStorage(2), code.host.VectorStorage(3)
+        assert code.host.Model(scalar, vector).read() == 8.0
+        assert code.host.Reader(vector, scalar).read() == -8.0
+        assert code.host.Direct(vector, scalar).read() == -8.0
+        with pytest.raises(ValueError, match="no unique declared resource contract"):
+            code.host.Reader(vector, None)
+        with pytest.raises(ValueError, match="declared source type"):
+            code.host.Model(scalar, scalar)
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
@@ -18599,15 +18655,21 @@ print('CONDITIONAL_RECORD_SOURCE_FREE_OK')
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-@pytest.mark.parametrize('case', ['unknown_guard', 'escaped_shape'])
+@pytest.mark.parametrize('case', ['unknown_guard', 'unknown_layout', 'escaped_shape', 'escaped_record'])
 def test_package_conditional_external_record_requires_declared_branch(tmp_path, monkeypatch, case):
     source = CONDITIONAL_EXTERNAL_RECORD_SOURCE
     if case == 'unknown_guard':
         source = source.replace("        scope.static('enabled', choices=(False, True))\n", '')
+    elif case == 'unknown_layout':
+        source = source.replace("if record.batched else", "if record.unregistered else")
+    elif case == 'escaped_record':
+        # A proven layout selector cannot authorize another use of the same scope.
+        source = source.replace("            record.borrow(", "            self.leak = record\n            record.borrow(")
     else:
         source = source.replace("            record.borrow('values'", "        record.borrow('values'")
     package = _source_package(tmp_path, monkeypatch, source)
-    with pytest.raises(ValueError, match='declared boolean|declaration branch'):
+    diagnostic = 'ResourceScope use' if case == 'escaped_record' else 'declared boolean|declaration branch'
+    with pytest.raises(ValueError, match=diagnostic):
         ti.aot.check_package(package)
     assert ti.lang.impl.get_runtime().get_num_compiled_functions() == 0
 
@@ -30079,7 +30141,6 @@ def test_package_conditional_dense_layouts_share_code_and_native_rules(tmp_path,
     [
         ("missing_declaration", "unconditional declared boolean"),
         ("kernel_only", "unconditional declared boolean"),
-        ("unguarded_field", "None"),
         ("empty_placement", "requires a member whenever its branch is active"),
         ("escaped_dimension", "Dimension alias must remain within its declaration branch"),
     ],
@@ -30102,13 +30163,30 @@ def test_package_conditional_layouts_reject_unproven_guards(tmp_path, monkeypatc
             "self.tree = fields.finalize()",
             "scope.invalid = scope.field(ti.f32, shape=only_here)\n        self.tree = fields.finalize()",
         )
-    else:
-        source = source.replace("if ti.static(self.first):", "if ti.static(True):")
     package = _source_package(tmp_path, monkeypatch, source)
     with pytest.raises(ti.aot.PackageExportError, match=diagnostic):
         ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].constructors == 0
     assert not (tmp_path / "sdk").exists()
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_required_field_restricts_only_its_entry(tmp_path, monkeypatch):
+    source = CONDITIONAL_LAYOUT_SOURCE.replace("if ti.static(self.first):", "if ti.static(True):")
+    package = _source_package(tmp_path, monkeypatch, source)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    assert sys.modules["definition_fixture.model"].constructors == 0
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        on = code.host.Model(7, 9, True, False)
+        on.first_step()
+        np.testing.assert_array_equal(on.extra.to_numpy(), np.arange(7)[:, None] + np.arange(3))
+        off = code.host.Model(7, 9, False, False)
+        off.common(3.0)
+        with pytest.raises(ValueError, match="missing or ambiguous package code"):
+            off.first_step()
+        np.testing.assert_array_equal(off.values.to_numpy(), 3.0 * np.arange(1, 8))
+        on.first_step()
+        np.testing.assert_array_equal(on.extra.to_numpy(), np.arange(7)[:, None] + np.arange(3))
 
 
 @pytest.mark.parametrize("names", ["('first', 'first')", "tuple(('first', 'second'))", "('first', n)"])

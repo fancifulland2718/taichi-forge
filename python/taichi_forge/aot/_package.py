@@ -1971,6 +1971,12 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None):
         for base, variants in getattr(tree, "_package_input_families", {}).items()
     }
     for name, _, _, _, tree, _, schemas, _ in sources:
+        # Inherited methods still have one Python definition. Their receivers
+        # must use the same concrete identities as the projected owner schemas.
+        for attribute in ("_package_construction_owners", "_package_preparation_owners"):
+            receivers = getattr(tree, attribute, {})
+            for method, declared in receivers.items():
+                receivers[method] = {concrete for key in declared for concrete in input_contexts.get(key, (key,))}
         for owner, schema in schemas.items():
             for member, declaration in schema.items():
                 relation = declaration.get("sequence_dimension")

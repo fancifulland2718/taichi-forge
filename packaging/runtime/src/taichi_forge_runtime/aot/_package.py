@@ -1500,6 +1500,8 @@ def managed_class(package, cls):
     @functools.wraps(original)
     def initialize(self, *args, **kwargs):
         package._check()
+        construction = _construction.get()
+        cooperative = construction is not None and construction[0] is package and construction[2] is self
         selected_key = key
         if family:
             from ._package_values import owner_type
@@ -1543,7 +1545,10 @@ def managed_class(package, cls):
             if not matches or ambiguous_present_inputs:
                 raise ValueError("Constructor inputs have no unique declared resource contract")
             selected_key = matches[0]["owner"]
-            self._forge_package_contract = selected_key
+            # A cooperative base checks its own arguments, but the outer
+            # constructor owns the receiver's concrete resource contract.
+            if not cooperative:
+                self._forge_package_contract = selected_key
         if parameters:
             bound = signature.bind(self, *args, **kwargs)
             bound.apply_defaults()
@@ -1554,8 +1559,7 @@ def managed_class(package, cls):
                 elif type(value) is not bool:
                     raise ValueError(f"Optional resource parameter {parameter!r} requires a boolean")
                 setattr(self, attribute, value)
-        construction = _construction.get()
-        if construction is not None and construction[0] is package and construction[2] is self:
+        if cooperative:
             # Cooperative base construction belongs to this same invocation.
             # Do not reset groups or lose allocations needed for failure rollback.
             return original(self, *args, **kwargs)

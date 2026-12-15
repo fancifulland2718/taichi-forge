@@ -1520,7 +1520,12 @@ def scope_declarations(
         return name
 
     def layout_guard(scope, choice):
-        test, invert = expand_local_type(choice.test, {}, kind), False
+        # Scope escape checks below use the original Name's identity.
+        # Expansion deep-copies that node. Only forwarded helper arguments
+        # need substitution in a literal owner or record layout predicate.
+        test, invert = choice.test, False
+        if any(hasattr(part, "_package_forwarded_argument") for part in ast.walk(test)):
+            test = expand_local_type(test, {}, kind)
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             test, invert = test.operand, True
         identity = None
