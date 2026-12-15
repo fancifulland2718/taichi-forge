@@ -185,6 +185,74 @@ well-defined derivatives across a cut. `hinge_jvp(h, da, db, dc, dd)` returns ra
 raw angle and relative angle. `hinge_vjp(h, sine_seed, cosine_seed, raw_seed, relative_seed)` maps
 the same channels back to the four positions. Masked angle channels contribute zero.
 
+## Discrete curves
+
+Use `ti.geometry.curve` inside a kernel for an ordered polyline in 3D. The input consists
+of existing f32 vectors. The functions construct no mesh, topology, fields or runtime.
+The caller owns vertex order, open or closed neighborhoods and the lifetime of any cached data.
+The original `ti.geometry.turning_angle` and `ti.geometry.dihedral_angle` imports still refer
+to the same functions.
+
+```python
+import taichi_forge as ti
+
+curve = ti.geometry.curve
+
+@ti.kernel
+def rates(x: ti.template(), dx: ti.template(), out: ti.template(), ok: ti.template()):
+    for i in out:  # len(out) == len(x) - 2
+        h = curve.turning_angle(x[i], x[i + 1], x[i + 2])
+        r = curve.turning_vector(h)
+        ok[i] = ti.cast(r.smooth, ti.i32)
+        if r.smooth:
+            out[i] = curve.turning_vector_jvp(r, dx[i], dx[i + 1], dx[i + 2])
+```
+
+Only read rows with a set mask. For a reverse product, use
+`ga, gb, gc = curve.turning_vector_vjp(r, seed)` under the same condition.
+The caller accumulates overlapping vertex contributions. These are position
+derivatives with the input point order held fixed.
+
+* `segment(a, b)` returns `length`, `tangent` along b−a and `valid`. Check the
+  squared edge length is finite and greater than 1e-20 in the working units.
+  Lengths above about 1.84e19 overflow the squared norm. Use local coordinates
+  if the world offset would erase vertex differences when stored as f32.
+* `turning_angle(a, b, c)` also returns `u`, `v`, `length0`, `length1`.
+  For repeated use of an edge, supply the two adjacent segments to
+  `turning_angle_from_tangents(e.tangent, f.tangent, e.length, f.length)`.
+  Supply finite, positive lengths and unit tangents from the same pose.
+  The squared norm check allows 2⁻¹⁹ error. It cannot detect stale data.
+* `turning_vector(h)` follows the existing chord orientation **u−v**.
+  Its value has magnitude θ in radians. Reversing the vertex order negates
+  and swaps the two tangents, so the vector is invariant. For the opposite
+  convention negate both the vector and its JVP, and negate the VJP seed.
+* `dihedral_angle(p0, p1, p2, p3, rest)` uses the same local differential
+  as a hinge, in chain order. Check the plane normals and status as described
+  above. A geometric turn between planes does not measure independent
+  cross-section spin.
+
+Let s = ‖u−v‖ and t = ‖u+v‖. The unsigned angle uses 2 atan2(s, t).
+Below s = 1/64 the factor θ/s is evaluated as 1 + s²/24 + 3s⁴/640
+and differentiated with the same polynomial. This preserves the angle-squared
+measure to f32 accuracy. The vector and scalar tests differ at the endpoints.
+
+| Input | Values | Scalar derivative | Vector differential |
+| --- | --- | --- | --- |
+| Invalid edge, nonfinite or overflowing squared length | Ignore both results | Invalid | Invalid |
+| s ≤ 1e-6 | Angle and vector valid | Masked | Smooth, including s = 0 |
+| s and t both > 1e-6 | Angle and vector valid | Smooth | Smooth |
+| t ≤ 1e-6 | Angle and vector valid, θ = π at exact reversal | Masked | Masked |
+
+Check `h.valid` and `r.valid` for values, `h.smooth` and `r.smooth` for derivatives.
+Masked channels must never be interpreted as a known zero derivative.
+At u = v, let P = I − uuᵀ. The vector is zero and its rate is
+P[(δb−δa)/L₀ − (δc−δb)/L₁]. A nonzero preferred angle can still produce
+a nonsmooth scalar energy there. The caller owns that decision.
+
+The [array benchmark](../../benchmarks/geometry_turn.py) measures forward products and
+Graph replay. The [curve tests](../../tests/python/test_geometry_turning_angle.py)
+reuse segments on a nonuniform spatial curve, including a reversible invalid edge.
+
 ## Experimental geometry inventory
 
 `from taichi_forge.geometry import experimental as g` still has seven

@@ -83,3 +83,47 @@ def local(scale: ti.f32, rest: ti.f32) -> ti.types.vector(8, ti.f32):
             expected = [-np.pi / 2 - rest, np.pi / 2 - rest, -1, -1,
                         np.arctan(abs(scale)), -1, abs(scale), float(scale != 0)]
             np.testing.assert_allclose(query(scale, rest), expected, rtol=2e-6, atol=1e-9)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_turning_vector_replay(tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    from taichi_forge_runtime.aot import load_package
+
+    from tests.python.aot_curve_probe import check_turn
+
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "curve_fixture.py").write_text(
+        """
+import taichi_forge as ti
+
+
+@ti.kernel
+def turn(left: ti.f32, x: ti.f32, y: ti.f32) -> ti.types.vector(8, ti.f32):
+    o = ti.math.vec3(0.)
+    e = ti.math.vec3(0., 1., 0.)
+    first = ti.geometry.curve.segment(ti.math.vec3(-left, 0., 0.), o)
+    second = ti.geometry.curve.segment(o, ti.math.vec3(x, y, 0.))
+    h = ti.geometry.curve.turning_angle_from_tangents(
+        first.tangent, second.tangent, first.length, second.length)
+    r = ti.geometry.curve.turning_vector(h)
+    j = ti.geometry.curve.turning_vector_jvp(r, o, o, e)
+    a, b, c = ti.geometry.curve.turning_vector_vjp(r, e)
+    return ti.Vector([h.angle, r.value.x, r.value.y, j.y, c.y,
+                      ti.cast(r.valid, ti.f32), ti.cast(h.smooth, ti.f32), ti.cast(r.smooth, ti.f32)])
+""", encoding="utf8")
+    monkeypatch.syspath_prepend(str(source))
+    monkeypatch.delitem(sys.modules, "curve_fixture", raising=False)
+    model = importlib.import_module("curve_fixture")
+    output = tmp_path / "package"
+    arch = ti.cfg.arch.name
+    options = (dict(arch=arch) if ti.cfg.arch == ti.vulkan else
+               dict(arch=[arch], artifact_format="unified-bitcode-library"))
+    ti.aot.export_package(model, output, source_root=source, build_cache=None, **options)
+    with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as package:
+        check_turn(package.module("curve_fixture").turn)
+    probe = Path(__file__).with_name("aot_curve_probe.py")
+    subprocess.run([sys.executable, str(probe), arch, str(output)], cwd=tmp_path, check=True)

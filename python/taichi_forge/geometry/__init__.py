@@ -10,6 +10,7 @@ from ._mesh.native import mesh_local as mesh_local
 from ._mesh.native import mesh_patch_idx as mesh_patch_idx
 
 if _TYPE_CHECKING:
+    from . import curve as curve
     from . import experimental as experimental
     from ._api import *
 
@@ -19,6 +20,8 @@ def __getattr__(name):
     # Keep the native types importable without evaluating device decorators.
     from importlib import import_module
 
+    if name == "curve":
+        return import_module(".curve", __name__)
     if name == "experimental":
         return import_module(".experimental", __name__)
     if name in __all__:
@@ -52,6 +55,7 @@ __all__ = [
     "closest_point_triangle",
     "closest_segment_box",
     "closest_segments",
+    "curve",
     "cylinder_path",
     "dihedral_angle",
     "grid_corner",

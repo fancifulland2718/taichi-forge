@@ -30,7 +30,8 @@
 
 ## 0.7.3（本地候选）
 
-新增 [局部几何计算](geometry_integration.md#local-geometry)。`turning_angle` 在直线极限保留单位切向差的微分。
+[`ti.geometry.curve`](geometry_integration.md#discrete-curves) 提供有向线段、相邻切向复用及转角向量的正反向微分。
+直线处保留向量微分，单独标记标量角不可微。原有 `ti.geometry.turning_angle` 入口继续可用。
 `hinge`、`dihedral_angle` 区分壳体与链的点序，`hinge_jvp` 和 `hinge_vjp` 支持两者。
 `principal_stretches` 用面积与最大主伸长恢复较小主伸长。旧的实验导入路径继续有效。
 固定绕向圆柱路径和正向镜头投影已纳入公开接口，反投影、表面缓存与多世界查询仍属实验功能。

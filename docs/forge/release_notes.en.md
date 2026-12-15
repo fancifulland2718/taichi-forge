@@ -31,8 +31,9 @@ Use the documentation at your release tag for version-specific API details.
 
 ## 0.7.3 (local candidate)
 
-[Local geometry](geometry_integration.md#local-geometry) now includes `turning_angle` with tangent-difference
-derivatives at a straight turn. `hinge` and `dihedral_angle` use shell and chain vertex order respectively.
+[`ti.geometry.curve`](geometry_integration.md#discrete-curves) adds reusable oriented segments,
+cached-tangent queries and angle-magnitude vectors with forward and reverse products.
+The vector differential remains valid at a straight turn. The existing `turning_angle` name is retained. `hinge` and `dihedral_angle` use shell and chain vertex order respectively.
 Both work with `hinge_jvp` and `hinge_vjp`. `principal_stretches` recovers the smaller stretch from area
 and the larger stretch. Existing experimental imports remain available. Fixed-side cylinder paths and
 forward camera projection are public. Inverse projection, surface caches and world views remain experimental.

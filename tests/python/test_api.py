@@ -298,6 +298,7 @@ user_api[ti.geometry] = [
     "closest_point_triangle",
     "closest_segment_box",
     "closest_segments",
+    "curve",
     "cylinder_path",
     "dihedral_angle",
     "experimental",
@@ -339,6 +340,15 @@ user_api[ti.geometry] = [
     "triangle_plane_coordinates",
     "triangle_sphere",
     "turning_angle",
+]
+user_api[ti.geometry.curve] = [
+    "dihedral_angle",
+    "segment",
+    "turning_angle",
+    "turning_angle_from_tangents",
+    "turning_vector",
+    "turning_vector_jvp",
+    "turning_vector_vjp",
 ]
 user_api[ti.Mesh] = [
     "boundary",

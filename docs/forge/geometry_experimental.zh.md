@@ -34,7 +34,10 @@
 
 `ti.geometry.hinge` 和 `dihedral_angle` 分别按壳体共享边与有序链解释四点。
 `hinge_jvp`、`hinge_vjp` 接受两种结果。原始角与相对角的有效位分别对应各自的分支。
-`turning_angle` 提供三点转角和单位切向差的微分，`principal_stretches` 直接接收 3×2 变形梯度。
+[`ti.geometry.curve`](geometry_integration.md#discrete-curves) 为有序三维折线提供线段、转角、转角向量和微分。
+`turning_angle` 与 `dihedral_angle` 的原入口保留。`turning_vector` 沿 u−v，模长等于转角。
+同向时标量角不可微，向量微分仍有效。反平行时检查各自的 `smooth`，不能把屏蔽结果当成零导数。
+`principal_stretches` 直接接收 3×2 变形梯度。
 [参数、方向与退化判据](geometry_integration.md#local-geometry)也适用于冻结后换参。
 
 ## 仍含实验能力的六个入口

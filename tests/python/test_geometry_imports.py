@@ -20,8 +20,11 @@ assert 'experimental' in dir(ti.geometry)
 from taichi_forge.geometry import (
     interpolate, scatter_add, perspective, perspective_jvp, perspective_vjp, segment_box_interval,
     brown_conrady, project_brown_conrady, cylinder_path,
-    dihedral_angle, hinge, hinge_jvp, hinge_vjp, principal_stretches, turning_angle,
+    curve, dihedral_angle, hinge, hinge_jvp, hinge_vjp, principal_stretches, turning_angle,
 )
+assert curve is ti.geometry.curve
+assert curve.turning_angle is turning_angle
+assert curve.dihedral_angle is dihedral_angle
 assert 'taichi_forge.geometry._differential.camera' not in sys.modules
 assert 'taichi_forge.geometry._material.world_surface' not in sys.modules
 assert 'taichi_forge.geometry.experimental' not in sys.modules
