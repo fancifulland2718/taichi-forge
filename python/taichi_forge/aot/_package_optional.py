@@ -516,8 +516,11 @@ def project_nested_query_records(environment, schema, uses, *, query_paths=None,
     # It uses the same admission contract as the jointly dynamic nested case.
     if not candidates or all(schema[key].get('dynamic_storage_condition') for key in candidates):
         return
+    # A reference follows its owner. It may not even have a Python slot
+    # on the absent arm and cannot supply the owner's presence predicate.
     records = {key: item for key, item in schema.items()
-               if key in required and item['kind'] in ('owner', 'owner_input', 'record') and item.get('conditions')
+               if key in required and not item.get('reference_path')
+               and item['kind'] in ('owner', 'owner_input', 'record') and item.get('conditions')
                and any(flag in candidates and paths[flag][:-1] == paths[key][:-1]
                        for flag in item['conditions'])}
     declarations = dict(environment.declarations)

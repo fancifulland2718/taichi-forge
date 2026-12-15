@@ -12869,12 +12869,33 @@ def test_package_conditional_children_keep_local_state_and_code_domains(tmp_path
     original.step(2.0)
     expected = original.values.to_numpy()
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
-    assert manifest["version"] == (38 if reference is True else 37)
+    assert manifest["version"] >= 81  # prepare_static on the child flag
     assert sys.modules["definition_fixture.model"].constructors == 2
-    assert len(manifest["entries"]) == 6  # Three step paths, fill, common, unimported entry.
-    (family,) = manifest["entry_families"].values()
-    assert len(family["variants"]) == 3
-    assert list(family["conditions"].values()) == [{"enabled": True}]
+    entries = manifest["entries"]
+    steps = [e for e in entries.values() if e["definition"].endswith(".Model.step")]
+    other = [e["definition"].split(".")[-1] for e in entries.values() if not e["definition"].endswith(".Model.step")]
+    assert sorted(other) == ["available_without_a_test", "common", "fill"]
+    # The child flag is fixed by Prepare, independent of the parent layout.
+    (flag,) = [c for step in steps for c in step["captures"] if tuple(c.get("path", ())[-1:]) == ("first",)]
+    assert tuple(map(tuple, flag["prepare_static"])) == (("bool", False), ("bool", True))
+    if reference is True:
+        # A nullable owner reference can represent both parent layouts in one ABI.
+        assert len(steps) == 1 and not manifest["entry_families"]
+        assert tuple(flag["path"]) == ("selected", "first")
+        assert tuple(flag["nullable_boolean"]) == ("enabled",)
+        assert any(c["name"] == "enabled" and c.get("prepare_static") for c in steps[0]["captures"])
+        # The inactive branch need not construct the alias, even as None.
+        reference_binding = steps[0]["admission"]["owner_bindings"]["selected"]
+        assert tuple(reference_binding["reference_path"]) == ("child", "left")
+        assert [tuple(g["path"]) for g in reference_binding["presence_conditions"]] == [("enabled",)]
+    else:
+        assert len(steps) == 2
+        (family,) = manifest["entry_families"].values()
+        assert set(family["domain"]) == {"enabled"}
+        assert len(family["variants"]) == 2
+        paths = {tuple(v["selection"]["enabled"]): entries[v["symbol"]] for v in family["variants"]}
+        assert [c["name"] for c in paths[("bool", False)]["captures"]] == ["values"]
+        assert flag in paths[("bool", True)]["captures"]
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         a, b, c = code.host.Model(7, True, True), code.host.Model(19, True), code.host.Model(5, False)
         assert c.child is None
@@ -12955,14 +12976,38 @@ def test_package_conditional_children_keep_local_state_and_code_domains(tmp_path
     assert "CONDITIONAL_CHILD_SOURCE_FREE_OK" in result.stdout
 
 
+def _assert_present_only_entry(manifest, method, flag):
+    # An unguarded read is valid only for the configuration owning this resource.
+    (symbol,) = [s for s, entry in manifest["entries"].items() if entry["definition"].endswith(f".Model.{method}")]
+    (family,) = [
+        f for f in manifest["entry_families"].values() if any(v["symbol"] == symbol for v in f["variants"])
+    ]
+    (variant,) = family["variants"]
+    assert set(family["domain"]) == set(variant["selection"]) == {flag}
+    assert tuple(variant["selection"][flag]) == ("bool", True)
+
+
 @pytest.mark.parametrize("expression", ["self.child.left.values[i]", "self.child.left.bias()"])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_conditional_child_capture_requires_parent_guard(tmp_path, monkeypatch, expression):
     source = CONDITIONAL_CHILD_SOURCE.replace("self.values[i] = 2 * i", f"self.values[i] = {expression}")
     package = _source_package(tmp_path, monkeypatch, source)
-    with pytest.raises(ti.aot.PackageExportError, match="requires its declared static guard"):
-        ti.aot.export_package(package, tmp_path / "sdk")
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].constructors == 0
+    _assert_present_only_entry(manifest, "common", "enabled")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        present = code.host.Model(7, True, True)
+        present.child.fill(3.0)
+        present.common()
+        expected = 3 * np.arange(7) if "values" in expression else np.full(7, 7)
+        np.testing.assert_array_equal(present.values.to_numpy(), expected)
+        absent = code.host.Model(5, False)
+        absent.step(2.0)
+        with pytest.raises(ValueError, match="missing or ambiguous package code"):
+            absent.common()
+        with pytest.raises(ValueError, match="missing or ambiguous package code"):
+            code.graph_builder().dispatch(absent.common)
+        np.testing.assert_array_equal(absent.values.to_numpy(), -2 * np.arange(5))
 
 
 @pytest.mark.parametrize(
@@ -14472,7 +14517,13 @@ def test_package_optional_prepared_field_inputs_reuse_presence_contract(tmp_path
     package, _ = _resource_context_fixture(tmp_path, monkeypatch, model=source)
     module = sys.modules["definition_fixture.model"]
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
-    assert manifest["version"] == 57
+    assert manifest["version"] >= 57  # optional input presence
+    schema = manifest["owners"]["definition_fixture.model.Model"]
+    presence = {
+        tuple(item["path"]): item["input_presence_attribute"]
+        for item in schema.values() if item.get("input_presence_attribute") and item.get("path")
+    }
+    assert set(presence) == {("binding", "values"), ("binding", "unused")}
     assert module.constructors == module.preparations == 0
     reference = module.Harness(7)
     reference.source.storage.from_numpy(np.arange(7, dtype=np.int32))
@@ -14482,7 +14533,7 @@ def test_package_optional_prepared_field_inputs_reuse_presence_contract(tmp_path
     # The unused optional binding does not multiply the actual numerical code.
     family = next(value for value in manifest["entry_families"].values() if len(value["variants"]) > 1)
     assert len(family["variants"]) == 2
-    assert len(family["domain"]) == 1
+    assert set(family["domain"]) == {presence[("binding", "values")]}
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         a, b = code.host.model.Harness(7), code.host.model.Harness(31)
         a.source.storage.from_numpy(np.arange(7, dtype=np.int32))
@@ -14587,10 +14638,32 @@ def test_package_optional_prepared_inputs_reject_unproven_sources(tmp_path, monk
     else:
         source = source.replace("if ti.static(self.binding.values is not None):", "if ti.static(True):")
     package, _ = _resource_context_fixture(tmp_path, monkeypatch, model=source)
-    with pytest.raises(ti.aot.PackageExportError):
-        ti.aot.export_package(package, tmp_path / "sdk")
-    assert not (tmp_path / "sdk").exists()
-    assert sys.modules["definition_fixture.model"].constructors == 0
+    if change != "unguarded_numerics":
+        with pytest.raises(ti.aot.PackageExportError):
+            ti.aot.export_package(package, tmp_path / "sdk")
+        assert not (tmp_path / "sdk").exists()
+        assert sys.modules["definition_fixture.model"].constructors == 0
+        return
+
+    # This source is proven. Only instances missing the required binding are invalid.
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    model = sys.modules["definition_fixture.model"]
+    assert model.constructors == model.preparations == 0
+    schema = manifest["owners"]["definition_fixture.model.Model"]
+    (source,) = [s for s in schema.values() if tuple(s.get("path", ())) == ("binding", "values")]
+    _assert_present_only_entry(manifest, "step", source["input_presence_attribute"])
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        instance = code.host.model.Harness(7)
+        instance.source.storage.from_numpy(np.arange(7, dtype=np.int32))
+        instance.prepare(False, True)
+        with pytest.raises(ValueError, match="missing or ambiguous package code"):
+            instance.consumer.step(3)
+        with pytest.raises(ValueError, match="missing or ambiguous package code"):
+            instance.consumer.graph().bind({"delta": 3})
+        np.testing.assert_array_equal(instance.consumer.output.to_numpy(), np.zeros(7))
+        instance.prepare(True, False)
+        instance.consumer.step(3)
+        np.testing.assert_array_equal(instance.consumer.output.to_numpy(), np.arange(7) + 3)
 
 
 @pytest.mark.parametrize("change", ["model_names", "duplicate_names", "shadowed_getattr"])
@@ -26531,7 +26604,7 @@ def test_package_rejects_ambiguous_construction_methods(tmp_path, monkeypatch, c
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_conditional_construction_preserves_host_return(tmp_path, monkeypatch, statement_form):
     source = """
-import taichi as ti
+import taichi_forge as ti
 constructors = 0
 @ti.data_oriented
 class Model:
@@ -28171,9 +28244,18 @@ def test_package_conditional_contexts_prepare_only_enabled_native_groups(tmp_pat
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].constructors == 0
     assert len(manifest["field_groups"]) == 3
-    assert len(manifest["entries"]) == 6  # 1 common + 2 per used flag + 1 other public function.
+    # Each conditional step has one body with its own nullable storage input.
+    entries = manifest["entries"]
+    names = sorted(e["definition"].split(".")[-1] for e in entries.values())
+    assert names == ["available_without_a_test", "common", "first_step", "second_step"]
+    for flag, member in (("first", "a"), ("second", "b")):
+        (entry,) = [e for e in entries.values() if e["definition"].endswith(f".Model.{flag}_step")]
+        captures = {c["name"]: c for c in entry["captures"]}
+        assert set(captures) == {"total", flag, member}
+        assert tuple(captures[member]["nullable_boolean"]) == (flag,)
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        assert len([n for n in archive.namelist() if n.endswith((".ll", ".bc"))]) == 6
+        kernels = [Path(n).stem for n in archive.namelist() if n.endswith((".ll", ".bc"))]
+        assert sorted(kernels) == sorted(entries)
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         instances = []
         for first, second in ((False, False), (True, False), (False, True), (True, True)):
@@ -29806,10 +29888,28 @@ print('CONDITIONAL_STRUCT_SOURCE_FREE_OK')
 def test_package_conditional_struct_requires_valid_presence(tmp_path, monkeypatch, read):
     source = _conditional_struct_source("SOA").replace("self.values[i] = gain * (i + 1)", f"self.values[i] = {read}")
     package = _source_package(tmp_path, monkeypatch, source)
-    with pytest.raises(ti.aot.PackageExportError, match="NoneType|Conditional"):
-        ti.aot.export_package(package, tmp_path / "sdk")
+    if read != "self.extra.x[0]":
+        with pytest.raises(ti.aot.PackageExportError, match="NoneType|Conditional"):
+            ti.aot.export_package(package, tmp_path / "sdk")
+        assert sys.modules["definition_fixture.model"].constructors == 0
+        assert not (tmp_path / "sdk").exists()
+        return
+
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].constructors == 0
-    assert not (tmp_path / "sdk").exists()
+    _assert_present_only_entry(manifest, "common", "first")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        present = code.host.Model(7, 9, True, False)
+        present.extra.x.from_numpy(np.arange(7, dtype=np.float32) + 4)
+        present.common(2.0)
+        np.testing.assert_array_equal(present.values.to_numpy(), np.full(7, 4))
+        absent = code.host.Model(5, 9, False, True)
+        absent.first_step()
+        with pytest.raises(ValueError, match="missing or ambiguous package code"):
+            absent.common(2.0)
+        with pytest.raises(ValueError, match="missing or ambiguous package code"):
+            code.graph_builder().dispatch(absent.common, 2.0)
+        np.testing.assert_array_equal(absent.values.to_numpy(), np.full(5, 10))
 
 
 @pytest.mark.parametrize("layout,record", [("AOS", False), ("AOS", True), ("SOA", True), ("placement", False)])
@@ -30256,7 +30356,7 @@ holder = Hidden()
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_literal_member_names_keep_values_dynamic(tmp_path, monkeypatch, model_name):
     source = """
-import taichi as ti
+import taichi_forge as ti
 constructors = 0
 @ti.data_oriented
 class Model:
@@ -31039,12 +31139,21 @@ def test_package_keeps_choices_reachable_on_another_target():
 
 
 @pytest.mark.parametrize("narrow", [True, False])
+@pytest.mark.parametrize("operator", ["and", "or"])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-def test_package_disjunctive_boolean_choices(tmp_path, monkeypatch, narrow):
+def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operator):
+    if operator == "and":
+        domain = "(False, True)" if narrow else "(True,)"
+        choices = domain + " if (self.first and self.second) else (False,)"
+        forbidden = "not (self.first and self.second)"
+        diagnostic = "Conjunctive guards can only widen"
+    else:
+        choices = "(False,) if (self.first or self.second) else " + ("(False, True)" if narrow else "(True,)")
+        forbidden = "self.first or self.second"
+        diagnostic = "Disjunctive guards can only narrow"
     source = STATIC_DOMAIN_SOURCE.replace(
         "'third', choices=(False, True), kernel_only=True",
-        "'third', choices=(False,) if (self.first or self.second) else "
-        + ("(False, True)" if narrow else "(True,)"),
+        "'third', choices=" + choices,
     )
     source = source.replace("'second', choices=(False, True), kernel_only=True", "'second', choices=(False, True)")
     source = source.replace("        self.values = ti.field", """        scope.anchor = scope.field(ti.i32, shape=())
@@ -31057,25 +31166,26 @@ def test_package_disjunctive_boolean_choices(tmp_path, monkeypatch, narrow):
         self.values = ti.field""")
     start = source.index("        result = 0")
     end = source.index("        return result", start)
-    source = source[:start] + """        result = 0
+    source = source[:start] + f"""        result = 0
         if ti.static(self.first):
             result += 1 + self.left[None]
         if ti.static(self.second):
             result += 2 + self.right[None]
         if ti.static(self.third):
             result += 4 + self.extra[None]
-            if ti.static(self.first or self.second):
+            if ti.static({forbidden}):
                 result = self.unreachable_input
 """ + source[end:]
     package = _source_package(tmp_path, monkeypatch, source)
     if not narrow:
-        with pytest.raises(ti.aot.PackageExportError, match="Disjunctive guards can only narrow"):
+        with pytest.raises(ti.aot.PackageExportError, match=diagnostic):
             ti.aot.export_package(package, tmp_path / "sdk")
         return
     ti.aot.export_package(package, tmp_path / "sdk")
     with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
-        for first, second, third in ((False, False, False), (False, False, True),
-                                     (True, False, False), (False, True, False), (True, True, False)):
+        active = operator == "and"
+        for first, second, third in ((False, False, False), (True, False, False), (False, True, False),
+                                     (True, True, False), (active, active, True)):
             instance = loaded.host.Model(3, first, second, third, 0)
             instance.compute()
             np.testing.assert_array_equal(instance.values.to_numpy(), np.arange(3) + first + 2 * second + 4 * third)
@@ -34998,6 +35108,66 @@ class Model:
     ti.reset()
     with Runtime("x64") as runtime, load_package(runtime, sdk) as code:
         check(code.host.Model)
+
+@pytest.mark.parametrize("direct", [True, False])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_fixed_subclass_without_inherited_diagnostics(tmp_path, monkeypatch, direct):
+    source = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Base:
+    def __init__(self, enabled):
+        self.enabled = enabled
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("enabled", choices=(False, True))
+        scope.value_out = scope.field(ti.i32, shape=())
+        if self.enabled:
+            scope.history = scope.field(ti.i32, shape=())
+
+    @ti.kernel
+    def write(self, value: ti.i32):
+        self.value_out[None] = value
+
+    @ti.kernel
+    def record(self):
+        self.history[None] = self.value_out[None]
+
+@ti.data_oriented
+class Child(Base):
+    def __init__(self):
+        self.enabled = False
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("enabled", choices=(False,))
+        scope.value_out = scope.field(ti.i32, shape=())
+        if self.enabled:
+            scope.history = scope.field(ti.i32, shape=())
+"""
+    if direct:
+        source += """
+    @ti.kernel
+    def record(self):
+        self.history[None] = self.value_out[None]
+"""
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Base, Child\n")
+    sdk = tmp_path / "sdk"
+    if direct:
+        with pytest.raises(ti.aot.PackageExportError, match="no admissible"):
+            ti.aot.export_package(package, sdk, arch=ti.cpu, artifact_format="unified-bc-library")
+        return
+    ti.aot.export_package(package, sdk, arch=ti.cpu, artifact_format="unified-bc-library")
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, sdk) as loaded:
+        base, child = loaded.host.Base(True), loaded.host.Child()
+        base.write(7)
+        base.record()
+        assert base.history[None] == 7
+        child.write(11)
+        assert child.value_out[None] == 11
+        assert not hasattr(child, "history")
+        with pytest.raises(ValueError, match="missing or ambiguous"):
+            child.record()
+
 
 @pytest.mark.parametrize("case", ("direct", "repeated", "shadowed", "opaque_condition"))
 @test_utils.test(arch=ti.cpu, offline_cache=False)

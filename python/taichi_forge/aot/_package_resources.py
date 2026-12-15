@@ -1377,7 +1377,7 @@ def scope_declarations(
         fields, records, borrows = set(), {}, set()
         owners = set()
 
-        def declared_owner_path(reference):
+        def declared_owner_path(reference, *, local_only=False):
             # Recognize aliases of declared owners, including one introduced
             # earlier in this arm. Normal declaration/type checks still follow.
             path = []
@@ -1386,9 +1386,9 @@ def scope_declarations(
                 reference = reference.value
             return (
                 path and isinstance(reference, ast.Name) and reference.id == "self"
-                and (path[0] in owners or
-                     {**(earlier or {}), **declarations}.get(path[0], {}).get("kind")
-                     in ("owner", "owner_input"))
+                and (path[0] in owners or (
+                    not local_only and {**(earlier or {}), **declarations}.get(path[0], {}).get("kind")
+                    in ("owner", "owner_input")))
             )
 
         for node in body:
@@ -1439,6 +1439,10 @@ def scope_declarations(
                                 or declared_owner_path(source))):
                     return None
                 fields.add(call.args[0].value)
+                if declared_owner_path(source, local_only=True):
+                    # This alias cannot outlive the owner declared by the same
+                    # arm. External inputs still require their own absence arm.
+                    borrows.add(call.args[0].value)
                 owners.add(call.args[0].value)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(call, ast.Name):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -1666,7 +1670,8 @@ def scope_declarations(
                 # two finite axes without executing application preparation.
                 expr = keywords["choices"]
                 disjunction = isinstance(expr.test, ast.BoolOp) and isinstance(expr.test.op, ast.Or)
-                guards = expr.test.values if disjunction else (expr.test,)
+                conjunction = isinstance(expr.test, ast.BoolOp) and isinstance(expr.test.op, ast.And)
+                guards = expr.test.values if disjunction or conjunction else (expr.test,)
                 for guard in guards:
                     if not (not scope_paths[scope] and isinstance(guard, ast.Attribute)
                             and isinstance(guard.value, ast.Name) and guard.value.id == "self"
@@ -1681,10 +1686,13 @@ def scope_declarations(
                            and len(set(arm)) == len(arm) for arm in arms):
                     raise ValueError("Conditional choices require distinct boolean literals in each arm")
                 choices = tuple(dict.fromkeys((*arms[0], *arms[1])))
-                # Each true operand suffices to narrow the choices. A restriction
-                # only on the all-false arm cannot be expressed by pair exclusions.
+                # Each true disjunct or false conjunct can independently restrict
+                # the domain. A restriction *only* at their joint complement
+                # needs a higher-order constraint, not a list of pair exclusions.
                 if disjunction and not set(arms[1]).issubset(arms[0]):
                     raise ValueError("Disjunctive guards can only narrow the choices")
+                if conjunction and not set(arms[0]).issubset(arms[1]):
+                    raise ValueError("Conjunctive guards can only widen the true arm")
                 excluded_pairs = [(guard.attr, flag, value) for guard in guards
                                   for flag, arm in zip((False, True), arms)
                                   for value in choices if value not in arm]

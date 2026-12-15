@@ -59,7 +59,8 @@ def _static_reference_aliases(schema, domains):
 
 
 def compile_static_variants(environment, entry, arguments, owner, schema, *, template_args=None, fixed=None,
-                            on_compiled=None, rejected=None, validate_capture=None, query_paths=None, owner_type=None):
+                            on_compiled=None, rejected=None, validate_capture=None, query_paths=None, owner_type=None,
+                            inherited_absences=None):
     """Cover a kernel's finite declaration domain without multiplying owners.
 
     A compiled contract covers every assignment of unread configuration values.
@@ -271,6 +272,15 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
                 # on that branch; all other compilation failures still abort.
                 # Do not keep the traceback/capture/IR graph while visiting
                 # neighboring selections. Only these facts affect coverage.
+                if inherited_absences is not None:
+                    # A concrete subclass may rule out a base method's storage
+                    # altogether. Only a declared, fixed guard is proof here.
+                    conditions = schema.get(missing.name, {}).get("conditions", {})
+                    inherited_absences.append(any(
+                        schema[flag]["kind"] == "static"
+                        and all(tuple(v) != static_key(value) for v in schema[flag]["choices"])
+                        for flag, value in conditions.items()
+                    ))
                 code = SimpleNamespace(static=dict(missing.static), objects=dict(missing.objects))
                 if missing.proof is None:
                     visits = None
@@ -321,7 +331,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             write_member(owner, name, value, schema)
         for name, value in previous.items():
             write_member(owner, name, value, schema)
-    if not codes and rejected is None:
+    if not codes and rejected is None and not (inherited_absences and all(inherited_absences)):
         raise ValueError("Numerical entry has no admissible resource/configuration choice")
     # One accepted visit covered the entire effective domain, including any
     # fixed outer choices. For a family, every visit must have a restorable
@@ -332,7 +342,7 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
 
 
 def compile_owner_variants(graph, identity, entry, arguments, *, template_args=None, on_compiled=None,
-                           validate_capture=None):
+                           validate_capture=None, inherited_absences=None):
     """Explore child implementations only after an entry actually uses them.
 
     The parent class/instance and Host constructor remain single definitions.
@@ -406,6 +416,7 @@ def compile_owner_variants(graph, identity, entry, arguments, *, template_args=N
             validate_capture=validate_capture,
             query_paths=graph.entry_query_paths(identity, entry._primal.func.__name__, schema, environment._paths),
             owner_type=identity,
+            inherited_absences=inherited_absences,
         )
         dependencies = []
         for code in codes:
@@ -461,6 +472,6 @@ def compile_owner_variants(graph, identity, entry, arguments, *, template_args=N
                         if flag not in item.get("conditions", {})
                     }
                     schedule({**selection, **guards})
-    if not results:
+    if not results and not (inherited_absences and all(inherited_absences)):
         raise ValueError("Numerical entry has no admissible resource/configuration choice")
     return results

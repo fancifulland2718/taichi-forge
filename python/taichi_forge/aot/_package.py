@@ -2941,6 +2941,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             owner_type = (name + "." + owner_name
                           if owner_name is not None and "closure_environment" not in definition else None)
             try:
+                inherited_absences = [] if definition.get("inherited") else None
                 if "closure_environment" not in definition and any(
                     item.get("owner_alternatives")
                     or item.get("storage_flags")
@@ -2953,6 +2954,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         owner_graph, name + "." + owner_name, entry, values, template_args=template_arguments,
                         on_compiled=compilation.compile,
                         validate_capture=validate_capture,
+                        inherited_absences=inherited_absences,
                     )
                 else:
                     contexts = [
@@ -2966,6 +2968,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                             template_args=template_arguments(owner),
                             on_compiled=compilation.compile,
                             validate_capture=validate_capture,
+                            inherited_absences=inherited_absences,
                             query_paths=(owner_graph.entry_query_paths(
                                 owner_type, entry._primal.func.__name__,
                                 compilation_schema, environment._paths)
@@ -3009,10 +3012,15 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         nullable = ("nullable_boolean" if compilation_schema[predicate].get("dynamic_storage_condition")
                                     else "nullable_record")
                         result[nullable] = list(environment._paths[predicate])
-                    if resource.get("input_conditions"):
+                    guards = resource.get("input_conditions", ())
+                    # A single condition may already be the boolean presence
+                    # slot of the same field. Nested and flat projections must
+                    # describe that capture identically. Keep the short-circuit
+                    # order intact for paths with more than one predicate.
+                    if guards and not (len(guards) == 1 and "nullable_boolean" in result
+                                       and guards[0] == resource["input_record"]):
                         result["nullable_booleans"] = [
-                            {"path": list(environment._paths[predicate])}
-                            for predicate in resource["input_conditions"]
+                            {"path": list(environment._paths[predicate])} for predicate in guards
                         ]
                     return result
 
@@ -3395,7 +3403,9 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 if projection_key is not None:
                     cache.remember_projection(projection_key, entry_manifest, variants[-1]["selection"], manifest["version"])
                     manifest["version"] = max(previous_version, manifest["version"])
-            if any(variant["selection"] for variant in variants):
+            if not variants or any(variant["selection"] for variant in variants):
+                # An inherited method excluded by this receiver's fixed guards
+                # keeps a normal empty family. It cannot bind the base code.
                 # Logical method identity is separate from its shared numerical
                 # entries. Unread owner options are absent from this family.
                 # One Host sequence position may select several factory
