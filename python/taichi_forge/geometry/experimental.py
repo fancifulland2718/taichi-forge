@@ -1,4 +1,4 @@
-"""Geometry APIs whose contracts may still change."""
+"""Experimental geometry, plus compatibility aliases for stable forward cameras and paths."""
 
 from ._differential import camera, sliding
 from ._differential import hinge as shell

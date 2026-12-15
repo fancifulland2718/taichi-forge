@@ -3,6 +3,8 @@
 from ._core.corners import interpolate_corners as interpolate_corners
 from ._core.support import interpolate as interpolate
 from ._core.support import scatter_add as scatter_add
+from ._differential.brown_conrady import brown_conrady as brown_conrady
+from ._differential.brown_conrady import project_brown_conrady as project_brown_conrady
 from ._differential.perspective import perspective as perspective
 from ._differential.perspective import perspective_jvp as perspective_jvp
 from ._differential.perspective import perspective_vjp as perspective_vjp
@@ -15,6 +17,7 @@ from ._material.triangle_binding import TriangleBinding as TriangleBinding
 from ._material.triangle_binding import bind_triangles as bind_triangles
 from ._mesh.parametric import SurfaceData as SurfaceData
 from ._core.topology import SurfaceTopology as SurfaceTopology
+from ._paths.cylinder import cylinder_path as cylinder_path
 from ._queries.analytic_rays import ray_aabb_interval as ray_aabb_interval
 from ._queries.analytic_rays import ray_aabb_interval_inv as ray_aabb_interval_inv
 from ._queries.analytic_rays import ray_box as ray_box

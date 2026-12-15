@@ -1,8 +1,9 @@
 # Geometry 实验接口评估
 
-对照 `forge-v0.7.2` 和本轮主分支。稳定入口与调用示例见[接口指南](geometry_integration.md)。
-原有 24 个 Geometry 实验名中，11 个进入 `ti.geometry`，6 个并入现有入口，7 个继续实验。
-不为未发布的快照保留旧导入路径。`ti.Mesh is ti.geometry.Mesh` 及已经发布的 MeshTaichi 路径保留。
+稳定入口与调用示例见[接口指南](geometry_integration.md)。与 `forge-v0.7.2` 对照时整理的
+24 个实验名中，现有 12 个进入 `ti.geometry`，6 个并入已有入口，6 个仍含实验能力。
+本次保留圆柱路径和正向镜头的原实验导入路径，两处指向同一实现。
+`ti.Mesh is ti.geometry.Mesh` 及已经发布的 MeshTaichi 路径保留。
 
 | 原实验名 | 现在的调用方式 |
 | --- | --- |
@@ -11,14 +12,31 @@
 | 两个 `closest_point_*_f64` | 在对应的线段或三角形投影中传入编译期参数 `precision="f64"` |
 | `grid_rays`、`gather`、`transpose_add`、`sample_hit` | 状态常量归 `GridRays`，固定支撑用 `interpolate` 和 `scatter_add`，动态采样归 `WorldSurface.sample_hit` |
 
-## 七个实验入口
+## 已稳定的圆柱路径与正向镜头
+
+* `ti.geometry.cylinder_path(a, b, radius, side, margin=1e-5)` 计算局部 +Z 无限圆柱上
+  不加整圈的固定绕向路径。端点严格在柱外，正向逆时针取 +1，顺时针取 −1。
+  仅在 `valid` 成立时使用长度、切点和长度导数。绕角严格位于 (margin, 2π − margin)。
+  `test_geometry_cylinder_path.py` 用独立弧长、反向交换、差分、半径内外一 ULP
+  和绕角排除区两侧验证。实际肌腱的选侧、释放、端点恰在柱面及张力仍由调用方处理。
+* `ti.geometry.brown_conrady(q, coeff)` 返回归一化畸变点和 2×2 雅可比。
+  系数依次为 k1、k2、p1、p2，可追加 k3。四系数路径保留按半径平方嵌套求值的次序。
+  `ti.geometry.project_brown_conrady(p, focal, center, coeff, radius)` 限定正光轴深度、
+  正焦距和畸变前归一化闭圆盘。有效时返回像素和对相机坐标的 2×3 雅可比。
+  保留像素轴向和主点约定，不自动偏移半个像素。`test_geometry_camera.py` 覆盖两种
+  系数宽度、独立多项式和差分、圆盘边界、无效深度与焦距。标定域认证由调用方负责。
+
+输入使用有限 f32，避开中间量溢出或下溢的尺度。以 `fast_math=False` 检查边界。
+系数宽度由向量类型决定。标定数值、绕向和余量可以作为运行时参数传递。
+`test_geometry_aot.py` 在 x64 冻结单个数值入口并换参消费，不涵盖整个求解器或渲染器。
+
+## 仍含实验能力的六个入口
 
 下表按建议的整理顺序排列。测试名均对应 `tests/python/test_geometry_<名称>.py`。
 
 | 入口 | 已有依据 | 建议保留的边界和下一项判据 |
 | --- | --- | --- |
-| `cylinder_path` | cylinder_path 用独立弧长、两种绕向、反向交换和差分检查端点与导向件梯度 | 最接近直接稳定。限定局部 +Z 无限圆柱、给定绕向和无额外圈数。补半径外一 ULP 与绕角排除区两侧的检查，接触切换仍交给调用方 |
-| `camera` | camera 覆盖正向像素、雅可比和固定光轴深度反投影。下方反例显示局部收敛的限制 | 正向 Brown–Conrady 模型可以先稳定，明确像素坐标、正 Z 和归一化半径。反向需约定标定域的单射前提及失败语义 |
+| `camera.unproject` | camera 覆盖固定光轴深度反投影。下方反例显示局部收敛的限制 | 反向仍需约定标定域的单射前提及失败语义 |
 | `shell` | hinge 覆盖定向、非流形、角度割线、正反微分和力矩平衡 | 可先稳定有向面及铰链的正余弦。原始角与相对角各有距割线 1e−4 弧度的保护区，不能共用一个有效位。先确认两侧极限及病态面阈值 |
 | `Tri3` | tri3 覆盖梯度与转置配对、物理排列、细长单元和显示投影 | 将参考构形与当前构形上的局部算子同显示投影分开。当前构造即分配投影缓冲，更新几何后旧投影仍可读。检查 rebase 与 update 后的失效行为再稳定对象 |
 | `WorldSurface` | world_surface、material_history、material_rows 覆盖双布局、跨视图隔离、旧命中和动态采样 | 明确单写者、发布顺序、局部停用与版本耗尽。重新创建视图后需要重建依赖表，旧命中不可复用。多世界适配与单构形借用分开 |

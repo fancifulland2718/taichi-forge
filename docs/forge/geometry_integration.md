@@ -14,8 +14,8 @@ table and regression notes](legacy_geometry_api.md).
 | `ti.math.stable` | In-kernel norm increments, positive-square remainder and quadratic roots |
 | `ti.linalg.small` | Fixed-size factorization and solve, cofactors and signed SVD in kernels |
 | `ti.algorithms` | Workgroup scan, bounded reservation, device-count sort and grouped reduction plans |
-| `ti.geometry` | Mesh, surface data, queries, grid sampling, fixed supports and perspective correction |
-| `ti.geometry.experimental` | Opt-in camera, shell, guided path and world APIs |
+| `ti.geometry` | Mesh, surface data, queries, grid sampling, fixed supports, perspective correction, forward lens mapping and fixed-side cylinder paths |
+| `ti.geometry.experimental` | Opt-in inverse camera, shell, sliding and world APIs |
 
 The experimental namespace loads on first access. Import it in Python
 scope before capturing a kernel that uses it. Its nested modules expose
@@ -55,6 +55,51 @@ weights. Invalid records yield zero differentials.
 `a + t * (b - a)`. The result includes `lower`, `upper`, their midpoint
 `t`, points `first` and `second`, and `distance_squared`. A collapsed
 segment has interval [0, 1]. Zero distance does not give penetration depth.
+
+### Forward lens mapping
+
+Use finite f32 inputs and an f32 scale at which intermediate products and
+derivatives are representable. `ti.geometry.brown_conrady(q, coeff)` takes
+an undistorted normalized vec2 and returns the distorted vec2 and its
+2×2 Jacobian with respect to q. Coefficients are a vec4 (k1, k2, p1, p2)
+or a five-vector with k3 last. The shorter form omits the cubic radial
+term. With t = x² + y² and p = (p2, p1), the map is
+`q * (1 + k1*t + k2*t² + k3*t³ + 2*dot(p,q)) + t*p`.
+This polynomial has no domain check. The caller owns calibration.
+
+`ti.geometry.project_brown_conrady(p, focal, center, coeff, radius)`
+uses a camera-local vec3 (X, Y, Z), positive optical depth Z and positive
+focal lengths in pixels. The undistorted (X/Z, Y/Z) must be within the
+closed disc of finite radius ≥ 0 in normalized units. On success
+`pixel = focal * distorted + center`. Increasing X and Y point along
+increasing pixel coordinates. There is no implicit half-pixel shift,
+Y flip, visibility check or image clipping. Only when `valid` is true
+use `pixel` and `jacobian`, the 2×3 derivative with respect to XYZ at
+fixed calibration. Projection does not certify a unique inverse.
+
+### Fixed-side cylindrical guide
+
+`ti.geometry.cylinder_path(a, b, radius, side, margin=1e-5)` takes
+finite f32 local vec3 endpoints strictly outside an infinite cylinder of
+positive radius about +Z. The caller selects the wrapped path. Pass i32
++1 for counterclockwise about +Z or −1 for clockwise, with no extra turns.
+The angular margin satisfies 0 ≤ margin < π. Only consume a valid result.
+The computed `sweep` must lie strictly between margin and 2π − margin
+in radians. Choose a margin large enough for the input precision near a
+winding change.
+
+`first` and `last` are local tangent points. The straight and helical
+portions have one slope when unrolled. `length` includes the axial
+displacement. Its derivatives `grad_a` and `grad_b` hold the branch
+and guide fixed. `translation` and `rotation` differentiate length for
+guide motion about its local origin with the endpoints fixed in space,
+expressed in guide axes. Selection, release, on-cylinder endpoints and
+tension belong to the application.
+
+These functions are ordinary device helpers. The coefficient width is a
+type choice. Pass changing calibration, side and margin as runtime values
+in a JIT or AOT kernel. See `tests/python/test_geometry_aot.py` for a
+frozen x64 kernel using both coefficient widths and changing inputs.
 
 ### Projection precision
 
@@ -123,17 +168,18 @@ and requires explicit weights. See [grouped writes](cooperative.md).
 
 ## Experimental geometry inventory
 
-`from taichi_forge.geometry import experimental as g` has seven entries.
+`from taichi_forge.geometry import experimental as g` still has seven
+entries. For compatibility `g.cylinder_path`, `g.camera.distort` and
+`g.camera.project` reference the stable functions above.
 See the [per-interface assessment and reproductions (Chinese)](geometry_experimental.zh.md).
 
 | Group | Exported names | Decision before stabilizing |
 | --- | --- | --- |
 | World views | `WorldSurface`, `SphereBlocks` | Separate snapshot publication and stale-hit rejection from the f32 block reduction and its capacity. |
-| Camera | `camera` | Separate forward projection from certification of a unique inverse. |
+| Camera | `camera.unproject` | Local convergence alone cannot certify a unique inverse. |
 | Surface derivatives | `sliding`, `shell`, `Tri3` | Keep invalidity, orientation, reference changes and branch switches visible. Derivatives apply to the selected smooth branch. |
-| Guided paths | `cylinder_path` | The caller selects the winding side and handles switching. The current guide is infinite and aligned with local +Z. |
 
-Development snapshots have no compatibility aliases. Use the stable
+For earlier development snapshots use the stable
 projection precision keyword in place of separate f64 names, read grid
 status constants on `GridRays`, and use `interpolate` and `scatter_add`
 for inline gather and transpose. Use `view.sample_hit(hit, request)`
@@ -189,9 +235,8 @@ For a captured graph use the inline pair above.
 
 ## Other opt-in functions
 
-* `g.camera` uses a positive optical Z, focal lengths in pixels and a
-  normalized calibrated disc. Pass finite f32 inputs. Distortion parameters
-  are k1,k2,p1,p2,k3. Project returns d(pixel)/d(XYZ). Unproject uses
+* `g.camera.unproject` uses the same camera convention and requires
+  a positive calibrated radius. The solver uses
   bounded Newton steps and a normalized residual test. Its Jacobian holds
   optical depth fixed. Use depth one for a non-unit ray. Certify injectivity
   separately. Reject nonpositive depths, invalid iterates and out-of-domain
@@ -199,12 +244,6 @@ For a captured graph use the inline pair above.
 * Use `g.sliding` for a selected smooth contact or ray branch
   and attribute rates (including changes of weights). At a seam choose
   the relevant corner stream. Visibility switches have no implied derivative.
-* `g.cylinder_path` works on an infinite guide about local +Z with
-  strictly external endpoints. Choose side explicitly. The straight and
-  helical portions have a common slope on the unrolled path. Translation
-  and rotation gradients are for guide motion about its origin, expressed
-  in guide axes. Reject invalid or winding-switch results. Choose free
-  versus wrapped paths and apply tension outside this function.
 * `g.shell` holds face and hinge operations, including their directional
   and transpose actions. The oriented edge runs from a to b and the two
   incident faces use opposite edge directions. `g.Tri3` holds reference

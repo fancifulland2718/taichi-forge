@@ -18,7 +18,8 @@ import taichi_forge as ti
 assert ti.geometry.Mesh is ti.Mesh
 assert 'experimental' in dir(ti.geometry)
 from taichi_forge.geometry import (
-    interpolate, scatter_add, perspective, perspective_jvp, perspective_vjp, segment_box_interval
+    interpolate, scatter_add, perspective, perspective_jvp, perspective_vjp, segment_box_interval,
+    brown_conrady, project_brown_conrady, cylinder_path,
 )
 assert 'taichi_forge.geometry._differential.camera' not in sys.modules
 assert 'taichi_forge.geometry._material.world_surface' not in sys.modules

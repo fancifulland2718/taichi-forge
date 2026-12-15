@@ -22,6 +22,10 @@ def test_numerics_and_geometry_exports():
         assert sorted(module.__all__) == sorted(names.split()), module.__name__
         for name in module.__all__:
             assert getattr(module, name) is not None
+    assert ti.geometry.brown_conrady is geo.camera.distort
+    assert ti.geometry.project_brown_conrady is geo.camera.project
+    assert ti.geometry.cylinder_path is geo.cylinder_path
+    assert not hasattr(ti.geometry, "unproject")
     for name in (
         "BoxIndex", "GridRays", "MaterialRows", "TriangleBinding", "bind_triangles",
         "interpolate", "scatter_add", "perspective", "perspective_jvp",
