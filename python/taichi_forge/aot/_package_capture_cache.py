@@ -32,6 +32,10 @@ def _callable(module, name):
     if module == "taichi_forge.lang.matrix_ops":
         from taichi_forge.lang import matrix_ops as obj
     else:
+        if module not in sys.modules and module.startswith("taichi_forge.geometry."):
+            # A unified-cache hit can need a helper's lexical owner before
+            # replaying its caller. Load the fixed API, never a name from disk.
+            from taichi_forge.geometry import _api  # noqa: F401
         obj = sys.modules[module]
     for part in name.split("."):
         obj = inspect.getattr_static(obj, part)

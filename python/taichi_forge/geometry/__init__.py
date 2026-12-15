@@ -15,7 +15,7 @@ if _TYPE_CHECKING:
     from ._api import *
 
 
-def __getattr__(name):
+def _load_export(name):
     # lang.impl needs the mesh proxies before ti.func and ti.kernel exist.
     # Keep the native types importable without evaluating device decorators.
     from importlib import import_module
@@ -29,6 +29,11 @@ def __getattr__(name):
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# Keep a stable identity for the compiler to distinguish this resolver from
+# application-installed module hooks. Normal imports stay lazy.
+__getattr__ = _load_export
 
 
 def __dir__():

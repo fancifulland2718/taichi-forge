@@ -160,3 +160,58 @@ def test_capture_workgroup_scan(tmp_path):
     module = ti.aot.Module()
     code.export(module, "scan")
     module.archive(str(tmp_path / "scan.tcm"))
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=True)
+def test_lazy_geometry_export_reuses_package_without_ignoring_rebinding(tmp_path, monkeypatch):
+    """The first device lookup must not change a package's namespace digest."""
+    from taichi_forge.aot._package_build_cache import _namespace_inputs
+    from taichi_forge.aot._component import _module_member
+    from taichi_forge.lang.kernel_impl import Kernel
+
+    model = _model(tmp_path, monkeypatch, """\
+import taichi_forge as ti
+@ti.func
+def replacement(x):
+    return ti.u32(0)
+@ti.kernel
+def key(x: ti.i32) -> ti.u32:
+    return ti.geometry.morton30(ti.Vector([x, 0, 0]))
+""")
+    namespace = vars(ti.geometry)
+    monkeypatch.delitem(namespace, "morton30", raising=False)
+    assert "morton30" not in namespace
+    materialize = Kernel.materialize
+    captures = []
+
+    def track(kernel, *args, **kwargs):
+        if getattr(kernel, "_package_compilation", None) is not None:
+            captures.append(kernel.func.__name__)
+        return materialize(kernel, *args, **kwargs)
+
+    def export(name):
+        captures.clear()
+        out = tmp_path / name
+        ti.aot.export_package(model, out, artifact_format="x64-bitcode-library", build_cache=tmp_path / "cache")
+        return out
+
+    monkeypatch.setattr(Kernel, "materialize", track)
+    export("cold")
+    assert captures == ["key"]
+    assert (tmp_path / "cache/latest.json").is_file()
+    recorded = _namespace_inputs({model.__name__: model})
+    monkeypatch.delitem(namespace, "morton30")
+    export("warm")
+    assert not captures
+    assert _namespace_inputs({model.__name__: model}) == recorded
+    monkeypatch.setattr(ti.geometry, "morton30", model.replacement)
+    changed = export("changed")
+    assert captures == ["key"]
+
+    # A shadowed lazy hook is never an admissible fallback for a miss.
+    monkeypatch.delitem(namespace, "morton30")
+    monkeypatch.setattr(ti.geometry, "__getattr__", lambda name: pytest.fail("invoked dynamic lookup"))
+    assert _module_member(ti, ("geometry", "morton30")) is None
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, changed) as package:
+        assert package.host.key(3) == 0

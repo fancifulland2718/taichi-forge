@@ -20,6 +20,8 @@ from math import prod
 from types import BuiltinMethodType, CodeType, FunctionType, GetSetDescriptorType, MappingProxyType, MemberDescriptorType, ModuleType, SimpleNamespace
 from typing import Final, get_origin
 
+from taichi_forge import geometry as _geometry
+from taichi_forge.geometry import _load_export as _load_geometry_export
 from taichi_forge.lang import impl, kernel_arguments
 from taichi_forge.lang._resource_declaration import (
     Extent,
@@ -177,11 +179,19 @@ def _module_path(node):
 
 
 def _module_member(value, path):
-    # Revalidation must never invoke lazy imports or user descriptors.
+    # Never call an application's __getattr__ while revalidating a binding.
+    # The geometry facade publishes device helpers lazily. Resolve its own
+    # declared exports identically before and after the first compilation.
     for part in path:
         if not isinstance(value, ModuleType):
             return None
-        value = vars(value).get(part)
+        namespace = vars(value)
+        if (part not in namespace and value is _geometry
+                and namespace.get("__getattr__") is _load_geometry_export
+                and part in namespace.get("__all__", ())):
+            value = _load_geometry_export(part)
+        else:
+            value = namespace.get(part)
     return value
 
 
