@@ -381,7 +381,7 @@ def project_nested_query_records(environment, schema, uses, *, query_paths=None,
     from taichi_forge.types import primitive_types
     from ._component import (Array, DenseField, Dimension, _ConditionalDenseField, _ConditionalRecord,
                              _ConditionalDimension, _InputPresence, _InputRecord, _LayoutArray, _OptionalArray,
-                             _OwnerReference)
+                             _ConditionalOwnerRecord, _OwnerReference)
 
     paths = environment._paths
     inputs = [paths[key] for key, item in schema.items() if item['kind'] == 'owner_input']
@@ -551,7 +551,12 @@ def project_nested_query_records(environment, schema, uses, *, query_paths=None,
             item.pop('dynamic_input_record', None)
             item.pop('input_presence_attribute', None)
             if not isinstance(declarations[key], _OwnerReference):
-                declarations[key] = _ConditionalRecord(tuple((flag, True) for flag in guards))
+                # A nullable alias borrows the parent's presence. It has no
+                # independent presence slot, but comparing the alias with None
+                # still observes that guard, even in a forwarded template.
+                record_type = (_ConditionalOwnerRecord if item.get('reference_path') and item.get('optional_presence')
+                               else _ConditionalRecord)
+                declarations[key] = record_type(tuple((flag, True) for flag in guards))
         elif isinstance(declarations[key], DenseField):
             value = declarations[key]
             declarations[key] = _ConditionalDenseField(value.dtype, value.shape, value.group,

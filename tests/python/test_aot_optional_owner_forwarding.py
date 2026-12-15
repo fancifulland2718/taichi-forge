@@ -192,3 +192,82 @@ def test_python_none_initializer_does_not_declare_a_template(tmp_path, monkeypat
     package = _source_package(tmp_path, monkeypatch, source)
     with pytest.raises(ti.aot.PackageExportError, match="unproven template|template input"):
         ti.aot.export_package(package, tmp_path / "sdk", artifact_format="unified-bitcode-library")
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_optional_alias_preserves_absent_fallback_in_nested_queries(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Query:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.data = scope.field(ti.f32, shape=(), initialization="zero")
+    @ti.func
+    def read(self):
+        return self.data[None]
+
+@ti.data_oriented
+class Dome:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.query = Query()
+
+@ti.data_oriented
+class Light:
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("enabled", choices=(False, True))
+        if self.enabled:
+            scope.dome = Dome()
+        else:
+            scope.record("dome", None, optional=True)
+        if self.enabled:
+            scope.owner_reference("lookup", self.dome.query)
+        else:
+            scope.record("lookup", None, optional=True)
+
+    @ti.func
+    def shade(self, sky):
+        value = 0.
+        if ti.static(self.lookup is not None):
+            value = self.lookup.read()
+        if ti.static(self.lookup is None):
+            value += sky
+        return value
+
+    @ti.kernel
+    def local(self, sky: ti.f32) -> ti.f32:
+        return self.shade(sky)
+
+@ti.data_oriented
+class Model:
+    def __init__(self, enabled: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.light = Light(enabled)
+
+    @ti.kernel
+    def render(self, sky: ti.f32) -> ti.f32:
+        return self.light.shade(sky)
+""")
+    output = tmp_path / "sdk"
+    ti.aot.export_package(package, output, artifact_format="unified-bitcode-library")
+    for enabled in (False, True):
+        model = package.Model(enabled)
+        if enabled:
+            model.light.lookup.data[None] = 9.
+        expected = 9. if enabled else 3.
+        assert model.light.local(3.) == model.render(3.) == expected
+
+    ti.reset()
+    with Runtime("cpu") as runtime, load_package(runtime, output) as code:
+        for enabled in (False, True):
+            model = code.host.Model(enabled)
+            if enabled:
+                assert model.light.lookup is model.light.dome.query
+                model.light.lookup.data.from_numpy(np.array(9., np.float32))
+            for sky in (3., 7.):
+                expected = 9. if enabled else sky
+                assert model.light.local(sky) == model.render(sky) == expected

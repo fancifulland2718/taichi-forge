@@ -2834,6 +2834,8 @@ class _Capture:
                     raise TaichiCompilationError(f"Numerical entry requires resource or owner self.{'.'.join(path)}")
                 return None
             if dynamic_record:
+                if isinstance(declaration, _ConditionalOwnerRecord):
+                    return _InputRecordReference(path)
                 return _RecordReference(path)
         if isinstance(declaration, _OwnerReference):
             if not declaration.matches(self.component, self.owner, name):
@@ -2960,8 +2962,14 @@ class _Capture:
         # A conditional field has no independent nullable pointer. Its
         # allocation is present iff all its owning groups are present.
         # Read their existing predicates without requiring field storage.
-        guards = (declaration.conditions if isinstance(declaration, _ConditionalDenseField)
-                  else ((declaration.presence, True),))
+        if isinstance(declaration, _ConditionalDenseField):
+            guards = declaration.conditions
+        elif isinstance(declaration, _ConditionalOwnerRecord):
+            # Static ancestors have already been resolved at attribute access.
+            guards = ((key, expected) for key, expected in declaration.conditions
+                      if isinstance(self.declarations[key], (_InputRecord, _InputPresence)))
+        else:
+            guards = ((declaration.presence, True),)
         positive = operation in ("IsNot", "NotEq")
         combine = ops.logical_and if positive else ops.logical_or
         result = None
