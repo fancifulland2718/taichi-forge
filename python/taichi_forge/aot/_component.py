@@ -165,6 +165,26 @@ def _function(value):
     return value
 
 
+def _module_path(node):
+    """A lexical name followed only by literal attributes."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        return (node.id, *reversed(parts))
+    return ()
+
+
+def _module_member(value, path):
+    # Revalidation must never invoke lazy imports or user descriptors.
+    for part in path:
+        if not isinstance(value, ModuleType):
+            return None
+        value = vars(value).get(part)
+    return value
+
+
 def _dsl_function(value):
     return getattr(value, "_is_taichi_function", False) or (
         inspect.isfunction(value) and value.__module__.startswith("taichi_forge.")
@@ -3210,12 +3230,27 @@ class _Capture:
             "use a declared component value, an immutable module typing.Final, or a literal"
         )
 
+    def record_module_function(self, ctx, node):
+        """Track the same DSL definition for both f(...) and ti.submodule.f(...)."""
+        if not inspect.isfunction(node.ptr) or not getattr(node.ptr, "_is_taichi_function", False):
+            return
+        path = _module_path(node)
+        if path and not ctx.is_var_declared(path[0]) and isinstance(ctx.global_vars.get(path[0]), ModuleType):
+            self.functions[(ctx.func.func, ".".join(path))] = _definition(node.ptr)
+
     def check_call(self, value, *, ctx=None, args=(), keywords=None):
         if getattr(value, "_is_taichi_function", False):
             return
         # The AST routes builtin print to ti_print/PrintStmt, never to a host
         # Python callback. Preserve diagnostics in original deployed kernels.
         if any(value is item for item in (range, len, min, max, abs, int, float, bool, enumerate, zip, print)):
+            return
+        # A power-of-two scan computes its stage count at specialization.
+        # Admit only the exact integer builtin, never a model expression or an
+        # overridable method on an application object.
+        if (type(value) is BuiltinMethodType and type(value.__self__) is int
+                and value.__name__ == "bit_length" and ctx is not None
+                and ctx.is_in_static_scope() and not args and not keywords):
             return
         # Definition tables may use tuple queries while resolving a static
         # template. Both the receiver and query must be immutable: otherwise
@@ -3470,7 +3505,9 @@ class _Capture:
             # Resolve that recorded name in the real lexical environment.
             cells = dict(zip(function.__code__.co_freevars, function.__closure__ or ()))
             try:
-                value = cells[name].cell_contents if name in cells else function.__globals__.get(name)
+                root, *path = name.split(".")
+                value = cells[root].cell_contents if root in cells else function.__globals__.get(root)
+                value = _module_member(value, path)
             except ValueError:  # An emptied nonlocal cell invalidates the guard.
                 return f"function {name!r} in {function.__qualname__}"
             if not _dsl_function(value) or _definition(value) != definition:

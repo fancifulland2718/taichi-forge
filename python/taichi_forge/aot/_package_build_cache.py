@@ -261,10 +261,35 @@ def _namespace_inputs(modules):
     from taichi_forge.types._argument_descriptor import describe_annotation
 
     active = set()
+    # Keep shared numerical callees bounded by the number of definitions,
+    # even for a deep DAG with many paths to the same helper.
+    numerical_digests = {}
 
     def framework(name):
         return any(name == root or name.startswith(root + ".")
                    for root in ("taichi_forge", "taichi_forge_runtime"))
+
+    def numerical_bindings(wrapper):
+        # A whole-package hit bypasses Component's lexical guards. Follow the
+        # same literal module paths without running module __getattr__ hooks.
+        from ._component import _module_member, _module_path
+
+        function = wrapper.func
+        try:
+            tree, _ = wrapper._definition.acquire(cache=True)
+        except (OSError, TypeError, SyntaxError) as error:
+            raise _UntrackedInput(function.__qualname__) from error
+        result = {}
+        for node in ast.walk(tree.body[0]):
+            if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+                continue
+            path = _module_path(node)
+            if not path or path[0] in function.__code__.co_varnames:
+                continue
+            target = _module_member(function.__globals__.get(path[0]), path[1:])
+            if inspect.isfunction(target) and getattr(target, "_is_taichi_function", False):
+                result[".".join(path)] = encode(target)
+        return result
 
     def encode(value):
         if value is Final:
@@ -299,7 +324,12 @@ def _namespace_inputs(modules):
         if isinstance(value, property):
             return ("property", encode(value.fget), encode(value.fset), encode(value.fdel))
         origin = getattr(value, "__module__", "") or ""
-        if framework(origin) or origin in ("builtins", "typing", "enum", "dataclasses", "math"):
+        numerical = inspect.isfunction(value) and (
+            getattr(value, "_is_wrapped_kernel", False) or getattr(value, "_is_taichi_function", False)
+        )
+        if numerical and value in numerical_digests:
+            return numerical_digests[value]
+        if (not numerical and framework(origin)) or origin in ("builtins", "typing", "enum", "dataclasses", "math"):
             if inspect.isclass(value) or inspect.isroutine(value):
                 return ("external", origin, value.__qualname__)
         if id(value) in active:
@@ -325,13 +355,22 @@ def _namespace_inputs(modules):
                     options = value._primal.opt_level
                 elif getattr(value, "_is_taichi_function", False):
                     function = value.func.func
-                if function.__module__ not in modules:
+                    options = (value.func.pyfunc, value.func.is_real_function)
+                if function.__module__ not in modules and not (numerical and framework(function.__module__)):
                     raise _UntrackedInput(function.__module__ + "." + function.__qualname__)
-                return ("function", function.__module__, function.__qualname__,
-                        _code_definition(function.__code__), options,
-                        encode(function.__annotations__),
-                        encode(function.__defaults__), encode(function.__kwdefaults__),
-                        [encode(cell.cell_contents) for cell in function.__closure__ or ()])
+                if numerical:
+                    options = options, numerical_bindings(getattr(value, "_primal", None) or value.func)
+                definition = (
+                    "function", function.__module__, function.__qualname__,
+                    _code_definition(function.__code__), options,
+                    encode(function.__annotations__), encode(function.__defaults__),
+                    encode(function.__kwdefaults__),
+                    [encode(cell.cell_contents) for cell in function.__closure__ or ()],
+                )
+                if numerical:
+                    numerical_digests[value] = ("numerical", value_digest(definition))
+                    return numerical_digests[value]
+                return definition
             raise _UntrackedInput(type(value).__name__)
         finally:
             active.remove(id(value))
@@ -516,8 +555,8 @@ class PackageBuildCache:
         from ._package_capture_cache import _body, _callable
 
         fn = kernel.func
-        if (not self.objects_enabled or fn.__module__ not in self.modules
-                or environment._lexical_bindings):
+        if (not self.objects_enabled or environment._lexical_bindings
+                or (fn.__module__ not in self.modules and not fn.__module__.startswith("taichi_forge."))):
             return None
         try:
             if not getattr(kernel, "_package_factory_entry", False) and _body(_callable(fn.__module__, fn.__qualname__)) is not fn:

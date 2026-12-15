@@ -1,0 +1,162 @@
+"""Built-in numerical code uses the same component and package guards as application code."""
+import importlib
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+import taichi_forge as ti
+import taichi_forge_runtime
+from taichi_forge_runtime.aot import Runtime, load_package
+from tests import test_utils
+
+
+@ti.func
+def replacement(q):
+    return q
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_qualified_helper_rebinding_invalidates_component(monkeypatch):
+    @ti.kernel
+    def sign(x: ti.f32) -> ti.f32:
+        return ti.math.rotation.conjugate(ti.Vector([1.0, x, 0.0, 0.0]))[1]
+
+    env = ti.aot.Component()
+    first = env.compile(sign, 2.0)
+    assert env.compile(sign, 2.0) is first
+    assert any(path == "ti.math.rotation.conjugate" for _, path in first.functions)
+    monkeypatch.setattr(ti.math.rotation, "conjugate", replacement)
+    assert env.compile(sign, 2.0) is not first
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_static_integer_stage_count():
+    @ti.kernel
+    def stages() -> ti.i32:
+        return ti.static((128).bit_length() - 1)
+
+    @ti.kernel
+    def dynamic() -> ti.i32:
+        return (128).bit_length()
+
+    assert stages() == 7
+    ti.aot.Component().compile(stages)
+    with pytest.raises(ti.TaichiCompilationError, match="Uncontrolled Python"):
+        ti.aot.Component().compile(dynamic)
+
+
+SOURCE = """\
+import taichi_forge as ti
+from taichi_forge._kernels import transform_affine_i32_ndarray as affine
+@ti.func
+def identity(q):
+    return q
+@ti.kernel
+def sign(x: ti.f32) -> ti.f32:
+    return ti.math.rotation.conjugate(ti.Vector([1.0, x, 0.0, 0.0]))[1]
+"""
+
+
+def _model(tmp_path, monkeypatch, text):
+    path = tmp_path / "internal_numerics.py"
+    path.write_text(text, encoding="utf8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+    return importlib.import_module(path.stem)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=True)
+def test_imported_kernel_and_qualified_function(tmp_path, monkeypatch):
+    model = _model(tmp_path, monkeypatch, SOURCE)
+    for label in ("cold", "warm"):
+        out = tmp_path / label
+        ti.aot.export_package(model, out, artifact_format="unified-bitcode-library", build_cache=tmp_path / "cache")
+    # No application source or compiler in the consumer. Exercise both the
+    # imported entry and the function inlined into the local entry.
+    consumer = """\
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+from taichi_forge_runtime.aot import Runtime, load_package
+with Runtime("x64") as runtime, load_package(runtime, sys.argv[2]) as package:
+    assert package.host.sign(3.0) == -3.0
+    src = runtime.ndarray("i32", (3,))
+    dst = runtime.ndarray("i32", (3,))
+    for bias in (2, -5):
+        data = np.arange(3, dtype=np.int32) + bias
+        src.from_numpy(data)
+        package.host.affine(src, dst, 3, bias, 3)
+        np.testing.assert_array_equal(dst.to_numpy(), 3 * data + bias)
+assert not {"taichi", "taichi_forge", "internal_numerics"}.intersection(sys.modules)
+"""
+    runtime_root = Path(taichi_forge_runtime.__file__).resolve().parents[1]
+    subprocess.run([sys.executable, "-I", "-c", consumer, str(runtime_root), str(out)], check=True)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_imported_kernel_rejects_untyped_ndarray(tmp_path, monkeypatch):
+    model = _model(tmp_path, monkeypatch, "from taichi_forge._kernels import complement_sort_keys as bad\n")
+    with pytest.raises(ValueError, match="explicit element type/rank"):
+        ti.aot.check_package(model)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_imported_kernel_rejects_shadowed_binding(tmp_path, monkeypatch):
+    model = _model(tmp_path, monkeypatch, """\
+from taichi_forge._kernels import transform_affine_i32_ndarray as affine
+affine = None
+""")
+    with pytest.raises(ValueError, match="unchanged free definition"):
+        ti.aot.check_package(model)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=True)
+def test_imported_kernel_and_helper_cache(tmp_path, monkeypatch):
+    from taichi_forge.lang.kernel_impl import Kernel
+
+    ti.lang.impl.current_cfg().offline_cache_file_path = str(tmp_path / "native")
+    model = _model(tmp_path, monkeypatch, SOURCE)
+    captures = []
+    materialize = Kernel.materialize
+
+    def track(kernel, *args, **kwargs):
+        if getattr(kernel, "_package_compilation", None) is not None:
+            captures.append(kernel.func.__name__)
+        return materialize(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(Kernel, "materialize", track)
+
+    def export(label):
+        captures.clear()
+        out = tmp_path / label
+        ti.aot.export_package(model, out, artifact_format="x64-bitcode-library", build_cache=tmp_path / "cache")
+        return out
+
+    export("cold")
+    assert set(captures) == {"sign", "transform_affine_i32_ndarray"}
+    export("warm")
+    assert captures == []
+    monkeypatch.setattr(ti.math.rotation, "conjugate", model.identity)
+    edited = export("edited")
+    assert captures == ["sign"]
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, edited) as package:
+        assert package.host.sign(3.0) == 3.0
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_capture_workgroup_scan(tmp_path):
+    @ti.kernel
+    def scan(output: ti.types.ndarray(ti.i32, ndim=1)):
+        ti.loop_config(block_dim=128)
+        for i in range(128):
+            prefix, total = ti.algorithms.workgroup_exclusive_sum(i % 3, 128)
+            output[i] = prefix + total
+
+    output = ti.ndarray(ti.i32, shape=(128,))
+    code = ti.aot.Component().compile(scan, output)
+    assert any(path == "ti.algorithms.workgroup_exclusive_sum" for _, path in code.functions)
+    module = ti.aot.Module()
+    code.export(module, "scan")
+    module.archive(str(tmp_path / "scan.tcm"))

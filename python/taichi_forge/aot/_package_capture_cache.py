@@ -252,8 +252,12 @@ def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior
             wrapper = getattr(obj, "_primal", None) or getattr(obj, "func", None)
         if (fn.__module__, fn.__qualname__) != (module, qualified):
             raise Unavailable("rebound definition")
-        if module.startswith("taichi_forge."):
-            continue  # Covered by the producer toolchain fingerprint.
+        # Frontend intrinsics belong to the toolchain. Numerical definitions,
+        # including helpers shipped with Forge, use the application's guards.
+        if (not local_entry and module.startswith("taichi_forge.")
+                and not getattr(obj, "_is_wrapped_kernel", False)
+                and not getattr(obj, "_is_taichi_function", False)):
+            continue
         if fn.__closure__ or fn.__globals__ is not vars(sys.modules[module]):
             raise Unavailable("non-module lexical environment")
         if wrapper is None or (not local_entry and wrapper._definition.compiled is not None):

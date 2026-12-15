@@ -11,6 +11,7 @@ from collections import ChainMap
 import inspect
 import math
 from contextlib import nullcontext
+from types import ModuleType
 
 import numpy as np
 from taichi_forge._lib import core as _ti_core
@@ -1225,6 +1226,8 @@ class ASTTransformer(Builder):
                 setattr(node, "caller", node.value.ptr)
         else:
             node.ptr = getattr(node.value.ptr, node.attr)
+            if ctx.deployment is not None and isinstance(node.value.ptr, ModuleType):
+                ctx.deployment.record_module_function(ctx, node)
         return node.ptr
 
     @staticmethod

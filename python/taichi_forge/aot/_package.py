@@ -15,6 +15,7 @@ import json
 from functools import reduce
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -500,6 +501,45 @@ def _module_syntax(module, tree, kind):
     return nested, target_reference
 
 
+def _imported_kernels(tree, namespace, module):
+    """Expose explicitly imported Forge kernels without shipping the frontend.
+
+    Project only the actual bound free definitions. The declaration tree is
+    private to this build and the entry compiler still consumes the original
+    Kernel, including its own lexical namespace and annotation descriptors.
+    """
+    body = []
+    imported = set()
+    for statement in tree.body:
+        if (not isinstance(statement, ast.ImportFrom) or statement.level
+                or not (statement.module or "").startswith(("taichi_forge.", "taichi."))):
+            body.append(statement)
+            continue
+        origin = sys.modules.get(statement.module)
+        remaining = []
+        for alias in statement.names:
+            name = alias.asname or alias.name
+            value = vars(origin).get(alias.name) if origin is not None else None
+            if not inspect.isfunction(value) or not getattr(value, "_is_wrapped_kernel", False):
+                remaining.append(alias)
+                continue
+            kernel = value._primal
+            if (name in imported or namespace.get(name) is not value
+                    or not kernel.func.__module__.startswith("taichi_forge.")
+                    or kernel.func.__qualname__ != kernel.func.__name__):
+                _fail(module, statement, "Imported kernel requires an unchanged free definition")
+            imported.add(name)
+            entry = kernel._definition.acquire(cache=True)[0].body[0]
+            entry.name = name
+            ast.copy_location(entry, alias)
+            entry._package_imported_kernel = True
+            body.append(entry)
+        if remaining:
+            statement.names = remaining
+            body.append(statement)
+    tree.body = body
+
+
 def _analyze(module, source, namespace, target, *, defer_owners=False, build_cache=None, tree=None):
     if tree is None:
         tree = ast.parse(source.removeprefix("\ufeff"))
@@ -531,6 +571,7 @@ def _analyze(module, source, namespace, target, *, defer_owners=False, build_cac
     tree._package_closure_factories, closures = discover(module, tree, kind, namespace, _fail) if nested else ({}, [])
     definitions.extend(closures)
     supported.update(id(item["node"]) for item in closures)
+    _imported_kernels(tree, namespace, module)
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             decorators = [kind(d) for d in node.decorator_list]
@@ -585,7 +626,10 @@ def _analyze(module, source, namespace, target, *, defer_owners=False, build_cac
         for owner, entry in members:
             if not isinstance(entry, ast.FunctionDef):
                 continue
-            decorators = [kind(d) for d in entry.decorator_list]
+            if getattr(entry, "_package_imported_kernel", False):
+                decorators = ["kernel"]
+            else:
+                decorators = [kind(d) for d in entry.decorator_list]
             dsl = next((d for d in decorators if d in _DECORATORS), None)
             if dsl is None:
                 continue
