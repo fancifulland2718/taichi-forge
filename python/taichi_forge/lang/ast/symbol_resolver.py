@@ -1,13 +1,14 @@
 """Provides helpers to resolve AST nodes."""
 
 import ast
+from types import ModuleType
 
 
 class ASTResolver:
     """Provides helper methods to resolve AST nodes."""
 
     @staticmethod
-    def resolve_to(node, wanted, scope):
+    def resolve_to(node, wanted, scope, *, static_modules=False):
         """Check if symbol ``node`` resolves to ``wanted`` object.
 
         This is only intended to check if a given AST node resolves to a symbol
@@ -47,6 +48,10 @@ class ASTResolver:
             try:
                 if isinstance(scope, dict):
                     scope = scope[attr]
+                elif static_modules and isinstance(scope, ModuleType):
+                    # Probing a decorator/target must not trigger a user's
+                    # lazy import hook before the deployment capture sees it.
+                    scope = vars(scope)[attr]
                 else:
                     scope = getattr(scope, attr)
             except (KeyError, AttributeError):

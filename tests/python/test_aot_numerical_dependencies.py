@@ -388,3 +388,36 @@ class Owner(Mixin):
         methods = graph._device_methods["internal_numerics.Owner"]
         assert methods["read"] == {("values",)}
         assert methods["run"] == {("values",)}
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_application_module_tracks_only_the_selected_dsl_function(monkeypatch):
+    from types import ModuleType
+
+    helpers = ModuleType("helpers")
+    helpers.scale = replacement
+    missing = []
+    helpers.__getattr__ = lambda name: missing.append(name)
+
+    @ti.func
+    def double(x):
+        return 2 * x
+
+    @ti.kernel
+    def scaled(x: ti.i32) -> ti.i32:
+        return helpers.scale(x)
+
+    env = ti.aot.Component()
+    first = env.compile(scaled, 7)
+    assert first.run(env, None, 7) == 7
+    assert any(name == "helpers.scale" for _, name in first.functions)
+    helpers.unrelated = 11
+    assert env.compile(scaled, 4) is first
+    monkeypatch.setattr(helpers, "scale", double)
+    second = env.compile(scaled, 4)
+    assert second is not first
+    assert second.run(env, None, 4) == 8
+    del helpers.scale
+    with pytest.raises(ti.TaichiCompilationError, match="undeclared global/closure"):
+        env.compile(scaled, 4)
+    assert 'scale' not in missing

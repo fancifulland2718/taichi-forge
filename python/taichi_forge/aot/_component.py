@@ -2936,14 +2936,26 @@ class _Capture:
         if other is not None or operation not in ("Is", "IsNot", "Eq", "NotEq"):
             raise TaichiCompilationError("Optional input references only support comparison with None")
         declaration = self.declarations[_capture_id(reference.path)]
-        if isinstance(declaration, _ConditionalDenseField):
-            raise TaichiCompilationError("Test a conditional workspace's record presence explicitly")
         if isinstance(reference, _InputRecordReference) and operation in ("Eq", "NotEq"):
             raise TaichiCompilationError("Optional input records require 'is None' or 'is not None'")
-        name = declaration.presence
-        path = self.component._paths[name]
-        value = self.attribute(ctx, path[-1], prefix=path[:-1])
-        return ops.cmp_ne(value, 0) if operation in ("IsNot", "NotEq") else ops.cmp_eq(value, 0)
+
+        # A conditional field has no independent nullable pointer. Its
+        # allocation is present iff all its owning groups are present.
+        # Read their existing predicates without requiring field storage.
+        guards = (declaration.conditions if isinstance(declaration, _ConditionalDenseField)
+                  else ((declaration.presence, True),))
+        positive = operation in ("IsNot", "NotEq")
+        combine = ops.logical_and if positive else ops.logical_or
+        result = None
+        for name, expected in guards:
+            predicate = self.declarations[name]
+            if isinstance(predicate, _InputRecord):
+                name = predicate.presence
+            path = self.component._paths[name]
+            value = self.attribute(ctx, path[-1], prefix=path[:-1])
+            test = ops.cmp_ne(value, 0) if positive == expected else ops.cmp_eq(value, 0)
+            result = test if result is None else combine(result, test)
+        return result
 
     def input_condition(self, condition, truth):
         from contextlib import contextmanager
@@ -3224,7 +3236,7 @@ class _Capture:
                 and vars(value).get("lang") is frontend.lang
             ):
                 return
-        if _dsl_function(value):
+        if not isinstance(value, ModuleType) and _dsl_function(value):
             self.functions[(ctx.func.func, node.id)] = _definition(value)
             return
         if id(value) in primitive_types.type_ids or isinstance(value, MatrixType):
@@ -3248,6 +3260,24 @@ class _Capture:
             f"Component entry {self.kernel.func.__qualname__}: undeclared global/closure capture {node.id!r}; "
             "use a declared component value, an immutable module typing.Final, or a literal"
         )
+
+    def resolve_module_function(self, ctx, node):
+        """Resolve a qualified DSL helper without capturing its module as state."""
+        path = _module_path(node)
+        if not path or ctx.is_var_declared(path[0]):
+            return False
+        module = ctx.global_vars.get(path[0])
+        if not isinstance(module, ModuleType):
+            return False
+        parent = _module_member(module, path[1:-1])
+        if not isinstance(parent, ModuleType):
+            return False
+        fn = _module_member(parent, path[-1:])
+        if not inspect.isfunction(fn) or not getattr(fn, "_is_taichi_function", False):
+            return False
+        node.value.ptr, node.ptr = parent, fn
+        self.record_module_function(ctx, node)
+        return True
 
     def record_module_function(self, ctx, node):
         """Track the same DSL definition for both f(...) and ti.submodule.f(...)."""

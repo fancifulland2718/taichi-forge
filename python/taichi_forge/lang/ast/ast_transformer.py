@@ -222,6 +222,13 @@ class ASTTransformer(Builder):
             ctx.create_variable(target.id, var)
         else:
             var = build_stmt(ctx, target)
+            if (var is None and is_local and target.id in getattr(ctx, "absent_arguments", ())
+                    and not ctx.is_in_non_static_control_flow()):
+                # Bind the original argument scope, not the temporary scope
+                # of "if ti.static(arg is None)". Later writes use _assign.
+                var = impl.expr_init(value)
+                ctx.absent_arguments[target.id] = var
+                return var
             try:
                 var._assign(value)
             except AttributeError:
@@ -885,6 +892,15 @@ class ASTTransformer(Builder):
                         ctx.create_variable(ctx.func.arguments[i].name, data)
                         continue
 
+                    # An omitted default is not an uninitialized local.
+                    # Keep None across inline calls until a static fallback
+                    # supplies a value; no operand or untyped alloca exists.
+                    formal = ctx.func.arguments[i]
+                    if data is None and (formal.annotation is inspect.Parameter.empty or formal.default is None):
+                        ctx.create_variable(arg.arg, None)
+                        ctx.absent_arguments = ctx.current_scope()
+                        continue
+
                     # Ndarray arguments are passed by reference.
                     if isinstance(ctx.func.arguments[i].annotation, (ndarray_type.NdarrayType)):
                         if not isinstance(
@@ -1149,6 +1165,8 @@ class ASTTransformer(Builder):
 
     @staticmethod
     def build_Attribute(ctx, node):
+        if ctx.deployment is not None and ctx.deployment.resolve_module_function(ctx, node):
+            return node.ptr
         # There are two valid cases for the methods of Dynamic SNode:
         #
         # 1. x[i, j].append (where the dimension of the field (3 in this case) is equal to one plus the number of the
@@ -1430,6 +1448,10 @@ class ASTTransformer(Builder):
         return node.ptr
 
     @staticmethod
+    def resolves(ctx, node, target):
+        return ASTResolver.resolve_to(node, target, ctx.global_vars, static_modules=ctx.deployment is not None)
+
+    @staticmethod
     def get_decorator(ctx, node):
         if not isinstance(node, ast.Call):
             return ""
@@ -1439,7 +1461,7 @@ class ASTTransformer(Builder):
             (impl.grouped, "grouped"),
             (ndrange, "ndrange"),
         ]:
-            if ASTResolver.resolve_to(node.func, wanted, ctx.global_vars):
+            if ASTTransformer.resolves(ctx, node.func, wanted):
                 return name
         return ""
 
@@ -1941,10 +1963,10 @@ class ASTTransformer(Builder):
     def schedule_kind(ctx, expression):
         from taichi_forge.lang.misc import loop_config
 
-        if ASTResolver.resolve_to(expression, loop_config, ctx.global_vars):
+        if ASTTransformer.resolves(ctx, expression, loop_config):
             return "loop_config"
         for operation in (ti_ops.min, ti_ops.max, ti_ops.cast, ti_ops.abs):
-            if ASTResolver.resolve_to(expression, operation, ctx.global_vars):
+            if ASTTransformer.resolves(ctx, expression, operation):
                 return operation.__name__
         return ASTTransformer.get_decorator(ctx, ast.Call(func=expression))
 
@@ -2051,7 +2073,7 @@ class ASTTransformer(Builder):
             if not isinstance(root, ast.Name) or ctx.is_var_declared(root.id):
                 return None
             for role, target in targets:
-                if ASTResolver.resolve_to(expression, target, ctx.global_vars):
+                if ASTTransformer.resolves(ctx, expression, target):
                     return role
             return None
 
@@ -2153,7 +2175,7 @@ class ASTTransformer(Builder):
                 root = root.value
             if isinstance(root, ast.Name) and not ctx.is_var_declared(root.id):
                 return next((role for role, target in roles
-                             if ASTResolver.resolve_to(node, target, ctx.global_vars)), None)
+                             if ASTTransformer.resolves(ctx, node, target)), None)
             return None
 
         condition = prepare_condition(predicate, kind)
@@ -2244,7 +2266,7 @@ class ASTTransformer(Builder):
             from taichi_forge.lang.misc import loop_config
 
             if all(isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
-                   and ASTResolver.resolve_to(s.value.func, loop_config, ctx.global_vars)
+                   and ASTTransformer.resolves(ctx, s.value.func, loop_config)
                    for s in (*node.body, *node.orelse)):
                 for mask, statements in ((device_mask, node.body), (7 ^ device_mask, node.orelse)):
                     if not statements:
