@@ -2,19 +2,17 @@
 
 [中文](index.zh.md)
 
-Start with the [0.7.0 concise reference](reference.en.md): installation, JIT/Graph/AOT choices,
-performance settings and upgrade guidance.
+The [0.7.3 concise reference](reference.en.md) covers installation, JIT, Graph and AOT execution, performance settings and upgrades.
 
 ## Versions and installation
 
-**0.7.3 candidate.** The [geometry guide](geometry_integration.md#local-geometry) covers signed dihedrals, centerline turns and principal stretches. Use a matching local frontend and Runtime pair. [Candidate notes](release_notes.en.md#073)
+**0.7.3 candidate on `master`.** Try [discrete curves](geometry_integration.md#discrete-curves), [local surface geometry](geometry_integration.md#local-geometry), [block preconditioning](physics_sparse_solver_selection.en.md) and [execution diagnostics](execution_diagnostics.en.md).
+[Install the candidate](install_release.en.md#candidate) · [Changes and AOT compatibility](release_notes.en.md#073)
 
-**Taichi Forge 0.7.2** covers selective AOT rebuilds, JIT and array fixes, solvers, autodiff and Vulkan graphics. [Release notes](release_notes.en.md#072) · [Fix records](pending_fixes.en.md)
-
-Install the version below from PyPI, or choose the frontend and Runtime wheels for your platform from GitHub. [Install and verify the release wheels](install_release.en.md)
+**Published version.** Install from PyPI below or use the [GitHub release wheels](install_release.en.md#published). See [release notes](release_notes.en.md) and [fix records](pending_fixes.en.md) for previous versions.
 
 ```bash
-python -m pip install --upgrade taichi-forge==0.7.2
+python -m pip install --upgrade taichi-forge
 python -c "import taichi_forge as ti; print(ti.__version__); print(ti.__file__)"
 ```
 
@@ -22,7 +20,7 @@ Import `taichi_forge`, not `taichi`. Pip installs the compatible native runtime
 dependency; do not require runtime and Python shim Git commits to match.
 Ordinary CUDA needs a driver, not a local CUDA Toolkit. Vendor libraries and
 Vulkan shader-compilation addons have explicit extra requirements.
-Standard 0.6.3 Windows/Linux wheels include basic `ti.amdgpu` support; HIP,
+Standard Windows and Linux wheels include basic `ti.amdgpu` support. HIP,
 its driver and linker remain user-installed and are optional for other backends.
 See [external providers](external_hardware_providers.en.md),
 [Linux setup](linux_revalidation.en.md) and [source builds](build_wheels.en.md).
@@ -34,6 +32,7 @@ Release artifacts, source archives and maintainer steps: [release process](../de
 | Task | Start here |
 | --- | --- |
 | Run a kernel and reuse a Graph | [Quick start](quickstart.en.md) |
+| Compute curve and surface derivatives or query a mesh | [Geometry guide](geometry_integration.md), [experimental interfaces](geometry_integration.md#experimental-geometry-inventory) |
 | Understand branch variable merging | [Language semantics](language_semantics.en.md) |
 | Migrate Python ndarray annotations and NumPy inputs | [Array compatibility](python_array_migration.en.md) |
 | Track public Python API findings and individual fixes | [Issue inventory (Chinese)](python_api_issue_inventory.md) |

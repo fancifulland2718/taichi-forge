@@ -6,7 +6,10 @@
 
 ## 组件配套与版本
 
-使用 ABI 相容的 Forge 前端、Python 扩展和原生 Runtime。分发与目标设备相符的模块、执行计划和 provider 依赖。独立 Runtime 拥有自己的资源；通过 `borrow_runtime()` 借用的 Runtime 与原 Program 共用生命周期。[0.7.2 版本配套](release_notes.zh.md#072) · [执行计划格式](../../taichi/aot/execution_plan.h) · [API 参考](forge_api_reference.zh.md)
+使用 ABI 相容的 Forge 前端、Python 扩展和原生 Runtime。分发与目标设备相符的模块、执行计划和 provider 依赖。独立 Runtime 拥有自己的资源。通过 `borrow_runtime()` 借用的 Runtime 与原 Program 共用生命周期。
+
+升级到 0.7.3 时，若 Vulkan AOT 内核在同一次调用的同一线程内先写后读同一字段，请重新导出。
+[0.7.3 版本配套](release_notes.zh.md#073) · [执行计划格式](../../taichi/aot/execution_plan.h) · [API 参考](forge_api_reference.zh.md)
 
 ## SDK 构建与安装
 
@@ -59,7 +62,7 @@ cmake --install BUILD --prefix SDK --component TaichiSDK
 消费端仍链接 `TaichiForge::c_api`；CMake package 选择 `taichi_runtime`，
 清单通过 `native_library` 和 `build_features.runtime_c_api` 记录此配置。
 构建匹配的 shim 和私有导出合同需要 Python，C/C++ 消费进程无需加载 Python。
-`TI_WITH_RUNTIME_C_API` 在独立 CMake 配置中默认关闭，0.7.0 runtime wheel 构建
+`TI_WITH_RUNTIME_C_API` 在独立 CMake 配置中默认关闭，标准 Runtime wheel 构建
 会开启它；此前构建的 wheel 可能没有这些入口。shim 与原生库必须配对。
 通过 `TI_PREBUILT_PYTHON_RUNTIME_DIR` 单独构建 shim 时，对包含兼容 C API 的
 runtime 同样启用 `TI_WITH_RUNTIME_C_API=ON`。这会编译 `borrow_runtime()` 绑定，

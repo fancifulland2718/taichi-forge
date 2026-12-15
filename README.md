@@ -11,18 +11,20 @@ execution, reusable Graphs, native algorithms and optional hardware providers.
 [![Python](https://img.shields.io/pypi/pyversions/taichi-forge.svg)](https://pypi.org/project/taichi-forge/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-**0.7.3 candidate.** The [geometry guide](docs/forge/geometry_integration.md#local-geometry) covers signed dihedrals, centerline turns and principal stretches. Use a matching local frontend and Runtime pair. [Candidate notes](docs/forge/release_notes.en.md#073)
+## What's new in the 0.7.3 candidate
 
-## What's new in 0.7.2
+- **Geometry.** Compute [turns on 3D curves](docs/forge/geometry_integration.md#discrete-curves) with a vector derivative that stays defined at a straight segment. Use [signed dihedrals and principal stretches](docs/forge/geometry_integration.md#local-geometry) directly in kernels.
+- **Sparse solvers.** Use [fixed-pattern BSR](docs/forge/physics_sparse_solver_selection.en.md) with square blocks of size 2–12 and build right preconditioners for invertible nonsymmetric blocks.
+- **Deployment and diagnostics.** Rebind independent owners in AOT exports and [trace Graph submissions and device tasks](docs/forge/execution_diagnostics.en.md).
 
-AOT exports can rebuild a changed kernel or a separately compiled helper while reusing unaffected entries. This release also improves CPU and GPU code generation, array transfers and numerical solvers. It fixes gradients for overwritten gather indices and adds Vulkan procedural AABB ray queries, asynchronous readbacks and scoped Torch buffer sharing. [Release notes](docs/forge/release_notes.en.md#072) · [Wheels and checksums](https://github.com/fancifulland2718/taichi-forge/releases/tag/forge-v0.7.2)
+[0.7.3 changes and upgrade guidance](docs/forge/release_notes.en.md#073) · [Install a local candidate](docs/forge/install_release.en.md#candidate)
 
 ## Install
 
-The PyPI package installs the matching native Runtime. To install the release wheels directly, follow the [GitHub Release installation guide](docs/forge/install_release.en.md).
+For the latest published version, use PyPI or the [GitHub release wheels](docs/forge/install_release.en.md#published). The 0.7.3 candidate requires a matched local frontend and Runtime.
 
 ```bash
-python -m pip install --upgrade taichi-forge==0.7.2
+python -m pip install --upgrade taichi-forge
 ```
 
 ```python
@@ -39,7 +41,7 @@ platform; the source build matrix covers Python 3.10–3.14 on Windows and Linux
 Ordinary CUDA execution requires a compatible driver, not a local CUDA Toolkit.
 Vulkan requires a compatible driver/ICD. Optional libraries are enabled explicitly
 and have their own version, device and deployment requirements.
-Standard 0.6.3 Windows/Linux runtime wheels also include `ti.amdgpu`; using it
+Standard Windows and Linux runtime wheels include `ti.amdgpu`. Using it
 requires a user-installed HIP runtime, AMD driver and linker. See the
 [ROCm setup and support limits](docs/forge/rocm_backend.en.md).
 
@@ -48,6 +50,7 @@ requires a user-installed HIP runtime, AMD driver and linker. See the
 | Task | Guide |
 | --- | --- |
 | Run kernels and reuse a Graph | [Quick start](docs/forge/quickstart.en.md) |
+| Work with curves, meshes and spatial queries | [Geometry guide](docs/forge/geometry_integration.md) |
 | Find public APIs or configuration | [API reference](docs/forge/forge_api_reference.en.md), [options](docs/forge/forge_options.en.md) |
 | Integrate Graph execution or migrate from Taichi | [Execution](docs/forge/graph_runtime_optimization.en.md), [migration](docs/forge/graph_migration_guide.en.md) |
 | Optimize complete Graph recipes with CompileIQ | [Search, reports and reuse](docs/forge/graph_recipe_integration.en.md) |
@@ -66,9 +69,8 @@ Taichi 1.7.4 is the public programming-model reference; Forge has an independent
 release track. Supported source-compatible APIs do not imply identical private
 implementation, binary ABI, backend coverage or performance.
 
-This documentation covers **Taichi Forge 0.7.2**. See the
-[release notes](docs/forge/release_notes.en.md) for changes and upgrade guidance.
-For another released version, use the documentation at its release tag.
+The documentation on `master` covers **Taichi Forge 0.7.3 (candidate)**.
+For a released wheel, use the documentation at its [release tag](https://github.com/fancifulland2718/taichi-forge/releases).
 
 Capability discovery, explicit execution, Graph recording and complete-recipe
 search are distinct support levels. Check dtype/layout, device and lifetime

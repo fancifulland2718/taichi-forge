@@ -1,7 +1,7 @@
 # Building Forge Wheels
 
-> This guide describes source wheel builds for `0.7.0` (in development). The split runtime/shim
-> model first shipped in `0.4.23`; see [release notes](release_notes.en.md).
+> This guide covers source builds of the 0.7.3 candidate. For prebuilt wheels, see
+> [installation](install_release.en.md) and [version compatibility](release_notes.en.md#073).
 
 This document mirrors the public wheel build path used by
 `.github/workflows/publish_runtime_pypi.yml` and

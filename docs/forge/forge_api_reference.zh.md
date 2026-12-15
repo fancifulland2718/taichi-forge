@@ -2,7 +2,7 @@
 
 [English](forge_api_reference.en.md) · [文档入口](index.zh.md)
 
-本文列出 Taichi Forge 0.7.0（开发中）的公共符号、调用位置与支持边界，
+本文列出 Taichi Forge 0.7.3 候选版的公共符号、调用位置与支持边界，
 请核对[安装版本说明](index.zh.md#版本与安装)。初始化和编译配置统一见 [Forge 选项](forge_options.zh.md)。
 
 ## 导航
@@ -11,7 +11,8 @@
 | --- | --- |
 | 基础 AMD GPU 后端（`ti.amdgpu`） | [ROCm/HIP 配置与限制](rocm_backend.zh.md) |
 | hardware、texture、ray、graphics | [顶层 API](#taichi_forge-顶层-api)、[provider 配置](external_hardware_providers.zh.md) |
-| runtime 诊断 | [Runtime](#taichi_forgeruntime) |
+| runtime 诊断 | [Runtime](#taichi_forgeruntime)、[执行诊断](execution_diagnostics.zh.md) |
+| `ti.geometry` | [曲线与向量微分](geometry_integration.md#discrete-curves)、[二面角和主伸长](geometry_integration.md#local-geometry)、[实验接口](geometry_experimental.zh.md) |
 | sort、scan、reduce、prepared plan | [Algorithms](#taichi_forgealgorithms)、[使用指南](native_algorithms.zh.md) |
 | Graph 构建、控制与完成 | [Graph 执行指南](graph_runtime_optimization.zh.md) |
 | recipe 搜索、报告、续跑与恢复 | [接入指南](graph_recipe_integration.zh.md) |
@@ -2199,7 +2200,7 @@ grid-stride 覆盖。未知调用、物理线程查询、BLS、辅助区域和�
 此证明不授予设备范围控制器资格，也不放宽 Vulkan 或可变边界 capture 的限制。
 
 当前 task 布局与入口策略使用的 LLVM/GFX metadata、JIT cache 和原生 ABI 版本见
-[0.7.0 升级说明](release_notes.zh.md#070)。旧候选产物需要重新导出并使用配对的前端/runtime 包。
+[0.7.3 升级说明](release_notes.zh.md#073)。旧候选产物需要重新导出并使用配对的前端和 Runtime。
 
 CUDA 选中的设备范围 task 策略现可进入普通平直 `Graph.run()` 录制与借用域的
 `Graph.prepare()`。它复用编译产物，每个选中 task 增加一个设备控制器和 48 B 控制

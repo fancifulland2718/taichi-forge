@@ -15,7 +15,9 @@ table and regression notes](legacy_geometry_api.md).
 | `ti.linalg.small` | Fixed-size factorization and solve, cofactors and signed SVD in kernels |
 | `ti.algorithms` | Workgroup scan, bounded reservation, device-count sort and grouped reduction plans |
 | `ti.geometry` | Mesh, surface data, queries, grid sampling, fixed supports, perspective correction, forward lens mapping and fixed-side cylinder paths |
-| `ti.geometry.experimental` | Opt-in inverse camera, shell, sliding and world APIs |
+| `ti.geometry.curve` | [Ordered 3D segments, turns and vector differentials](#discrete-curves) |
+| `ti.geometry.hinge`, `dihedral_angle`, `principal_stretches` | [Local signed angles and surface stretches](#local-geometry) |
+| `ti.geometry.experimental` | Opt-in inverse camera, face helpers, hinge topology, Tri3 caches, sliding and world APIs |
 
 The experimental namespace loads on first access. Import it in Python
 scope before capturing a kernel that uses it. Its nested modules expose
@@ -340,7 +342,18 @@ For a captured graph use the inline pair above.
 
 ## Reproduce locally
 
-With the development package active, run
+From the repository root with the matching candidate installed, check the
+[hinge](../../benchmarks/geometry_hinge.md) and [Tri3](../../benchmarks/geometry_tri3.md) comparisons.
+The cached hinge evaluator belongs to the benchmark. Applications can use the inline
+`ti.geometry.hinge` without allocating a face cache.
+
+```sh
+python -m benchmarks.geometry_hinge cpu --resolution 32 --reps 1
+python -m benchmarks.geometry_tri3 cpu --reps 1
+python -m benchmarks.geometry_turn cpu --method public --strict
+```
+
+For end-to-end examples, run
 
 ```sh
 python -m taichi_forge.examples.features.pose_trial

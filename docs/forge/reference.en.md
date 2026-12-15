@@ -1,15 +1,14 @@
-# Taichi Forge 0.7.0 concise reference
+# Taichi Forge 0.7.3 concise reference
 
 [中文](reference.zh.md) · [Documentation](index.en.md) · [Full changes](release_notes.en.md)
 
-This page covers the 0.7.0 source and corresponding release. Before publication,
-`pip install -U` may still select an older version. Linked API contracts define
-the precise types, layouts and lifetimes supported by each operation.
+This page covers the 0.7.3 candidate on `master`. The linked API contracts define
+the types, layouts and lifetimes supported by each operation.
 
 ## Installation and compatibility
 
-After release, install `taichi-forge==0.7.0`; pip installs its declared
-`taichi-forge-runtime` dependency. Use `import taichi_forge as ti`, check
+Choose the [local 0.7.3 pair](install_release.en.md#candidate) or the
+[published wheels](install_release.en.md#published). Use `import taichi_forge as ti`, check
 `ti.__version__` and `ti.__file__`, then run `python -m pip check`.
 For source builds, see the [build guide](build_wheels.en.md).
 
@@ -23,7 +22,7 @@ For source builds, see the [build guide](build_wheels.en.md).
 | CompileIQ | Only explicit search needs the maintained fork; the current new fork requires Python 3.11–3.14 |
 
 **Current ABI, cache and AOT format numbers are listed centrally in the
-[release notes](release_notes.en.md#upgrading-and-compilation-settings).**
+[0.7.3 release notes](release_notes.en.md#073).**
 External ABIs such as OptiX, operation schemas and Forge's private ABI are
 different identifiers. Old qualification records describe their original builds.
 
@@ -75,7 +74,12 @@ prove capture/AOT support; explicit AOT gradients do not imply automatic
 differentiation of every native operation. See [providers](external_hardware_providers.en.md)
 and [native algorithms](native_algorithms.en.md).
 
-## Upgrade from 0.6.3
+## Upgrade from 0.7.2
+
+For [curve and surface kernels](geometry_integration.md#local-geometry), use the public
+`ti.geometry` functions. At a straight turn the angle has no unique derivative.
+Use `ti.geometry.curve.turning_vector` and check its own `smooth` flag when a vector differential is needed.
+Re-export Vulkan AOT kernels that write and then read the same field in a single thread.
 
 Update paired frontend/runtime packages, re-export deployment artifacts and
 allow caches to rebuild on cold start. Check a representative scene's outputs,

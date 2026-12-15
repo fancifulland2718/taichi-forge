@@ -3,7 +3,7 @@
 [中文](forge_api_reference.zh.md) · [Documentation](index.en.md)
 
 This reference lists public symbols, call positions and support limits for
-Taichi Forge 0.7.0 (in development); see the
+the Taichi Forge 0.7.3 candidate. See the
 [installed-version guidance](index.en.md#versions-and-installation).
 Initialization and compile options belong in [Forge options](forge_options.en.md).
 
@@ -13,7 +13,8 @@ Initialization and compile options belong in [Forge options](forge_options.en.md
 | --- | --- |
 | Basic AMD GPU backend (`ti.amdgpu`) | [ROCm/HIP setup and limits](rocm_backend.en.md) |
 | Hardware, texture, ray and graphics | [Top-level APIs](#taichi_forge-top-level-apis), [provider setup](external_hardware_providers.en.md) |
-| Runtime diagnostics | [Runtime](#taichi_forgeruntime) |
+| Runtime diagnostics | [Runtime](#taichi_forgeruntime), [execution diagnostics](execution_diagnostics.en.md) |
+| `ti.geometry` | [Curves and vector differentials](geometry_integration.md#discrete-curves), [dihedrals and stretches](geometry_integration.md#local-geometry), [experimental APIs](geometry_integration.md#experimental-geometry-inventory) |
 | Sort, scan, reductions and prepared plans | [Algorithms](#taichi_forgealgorithms), [usage guide](native_algorithms.en.md) |
 | Graph construction, control and completion | [Kernel and Graph APIs](#kernel-and-graph-apis), [execution guide](graph_runtime_optimization.en.md) |
 | Recipe search, report, resume and restore | [Integration guide](graph_recipe_integration.en.md) |
@@ -2685,7 +2686,7 @@ calls, physical-thread queries, BLS, auxiliary regions and TLS combinations rema
 conservative. This proof does not qualify device-range controllers, Vulkan, or
 capture updates with mutable bounds.
 
-See the [0.7.0 upgrade guidance](release_notes.en.md#070) for the current LLVM/GFX
+See the [0.7.3 upgrade guidance](release_notes.en.md#073) for the current LLVM/GFX
 metadata, JIT cache and native ABI versions used by task layouts and entry policies.
 Re-export older candidate artifacts and use a paired frontend and runtime package.
 

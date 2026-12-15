@@ -995,7 +995,7 @@ fails during plan construction.
 
 ### Current unsupported boundary
 
-The current `0.7.0` development numerical-tooling contract intentionally does not provide:
+The following features remain outside the numerical tooling contract.
 
 - nonlinear, residual-dependent, adaptive, or Python-callback preconditioners;
 - automatic restart selection, block or multi-RHS Krylov methods, recycling,

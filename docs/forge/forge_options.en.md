@@ -44,8 +44,7 @@ compilation time need not increase: high-level simplification can reduce backend
 work. See [compilation tradeoffs](compilation_tradeoffs.en.md) for selection
 examples, numerical checks and compile-cost measurement.
 
-CPU fast O1 is [pending source fix F070-3](pending_fixes.en.md); released 0.7.0
-still uses CPU fast O0. Do not apply current-source behavior to older wheels.
+CPU `fast` switched from O0 in 0.7.0 to O1 in 0.7.1 ([F070-3](pending_fixes.en.md)).
 
 ### 2.2 Compile-pipeline batch & threading
 

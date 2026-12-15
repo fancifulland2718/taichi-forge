@@ -77,7 +77,7 @@ from direct-kernel timing trials.
 
 ### Kernel configuration candidates
 
-For 0.7.0 issues with interleaved calls and structured regions, see the pending [F070-2 fix](pending_fixes.en.md).
+For the 0.7.1 fix to interleaved calls and structured regions, see [F070-2](pending_fixes.en.md).
 
 The `kernel_configuration` family connects existing GPU tuning dimensions to
 complete Graph search. Primal dispatches with retained source descriptions can

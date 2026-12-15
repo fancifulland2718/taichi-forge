@@ -6,18 +6,20 @@ Taichi Forge 是面向仿真与渲染的社区维护版 [Taichi](https://github.
 通过嵌入 Python 的语言编写 kernel，使用 CPU、CUDA、Vulkan 或基础 ROCm/HIP 后端、可复用 Graph、
 native 算法及可选硬件 provider。
 
-**0.7.3 候选版**提供有向二面角、中心线转角和主伸长的[局部几何计算](docs/forge/geometry_integration.md#local-geometry)。请使用配套的本地前端与 Runtime。[候选版说明](docs/forge/release_notes.zh.md#073)
+## 0.7.3 候选版更新
 
-## 0.7.2 更新
+- **几何计算**　[三维离散曲线](docs/forge/geometry_integration.md#discrete-curves)的转角向量在直线处仍可求导。kernel 也可直接计算[有向二面角和主伸长](docs/forge/geometry_integration.md#local-geometry)。
+- **稀疏求解**　[固定拓扑 BSR](docs/forge/physics_sparse_solver_selection.zh.md) 支持 2 至 12 阶方块，可为非对称可逆块构造右预条件。
+- **部署与诊断**　AOT 导出支持重新绑定独立的资源所有者，可[跟踪 Graph 提交与设备任务](docs/forge/execution_diagnostics.zh.md)。
 
-AOT 导出可以局部重建改过的 kernel 或独立编译的 helper，并复用其余入口。本版还改进了 CPU 和 GPU 代码生成、数组传输与数值求解，修复了 gather 索引被覆盖时的梯度，并补充了 Vulkan 程序化 AABB 光线查询、异步回读及与 Torch 共享缓冲区的能力。[完整发布说明](docs/forge/release_notes.zh.md#072) · [安装包与校验和](https://github.com/fancifulland2718/taichi-forge/releases/tag/forge-v0.7.2)
+[0.7.3 版本变化与升级指引](docs/forge/release_notes.zh.md#073) · [安装本地候选包](docs/forge/install_release.zh.md#candidate)
 
 ## 安装
 
-从 PyPI 安装时，pip 会同时安装配套 Runtime。手动安装 wheel 时，按操作系统和 Python 版本选择两个附件。[从 GitHub Release 安装](docs/forge/install_release.zh.md)
+最新正式版可通过 PyPI 或 [GitHub 发行包](docs/forge/install_release.zh.md#published)安装。试用 0.7.3 候选版需要配套的本地前端与 Runtime。
 
 ```bash
-python -m pip install --upgrade taichi-forge==0.7.2
+python -m pip install --upgrade taichi-forge
 ```
 
 ```python
@@ -32,7 +34,7 @@ pip 会安装兼容的 `taichi-forge-runtime` 依赖。wheel 可用性取决于 
 
 普通 CUDA 执行需要兼容驱动，不需要本机 CUDA Toolkit；Vulkan 需要兼容驱动和 ICD。
 可选库需要显式启用，并遵守各自版本、设备及部署要求。
-0.6.3 标准 Windows/Linux runtime wheel 还编入 `ti.amdgpu`；使用它需要用户安装
+标准 Windows 和 Linux Runtime wheel 包含 `ti.amdgpu`。使用它需要另行安装
 HIP runtime、AMD 驱动与 linker，参见 [ROCm 配置与支持边界](docs/forge/rocm_backend.zh.md)。
 
 ## 按任务开始
@@ -40,6 +42,7 @@ HIP runtime、AMD 驱动与 linker，参见 [ROCm 配置与支持边界](docs/fo
 | 任务 | 指南 |
 | --- | --- |
 | 执行 kernel、复用 Graph | [快速开始](docs/forge/quickstart.zh.md) |
+| 曲线、网格与空间查询 | [几何接口指南](docs/forge/geometry_integration.md) |
 | 查公共 API 或配置 | [API 参考](docs/forge/forge_api_reference.zh.md)、[配置项](docs/forge/forge_options.zh.md) |
 | 接入 Graph 或从 Taichi 迁移 | [执行](docs/forge/graph_runtime_optimization.zh.md)、[迁移](docs/forge/graph_migration_guide.zh.md) |
 | 使用 CompileIQ 优化完整 Graph recipe | [搜索、报告与复用](docs/forge/graph_recipe_integration.zh.md) |
@@ -56,8 +59,7 @@ HIP runtime、AMD 驱动与 linker，参见 [ROCm 配置与支持边界](docs/fo
 Taichi 1.7.4 是公共编程模型的兼容参考；Forge 使用独立版本线。
 受支持的源码兼容 API 不代表私有实现、二进制 ABI、后端覆盖或性能完全相同。
 
-本文档适用于 **Taichi Forge 0.7.2**，版本变化与升级说明见
-[发布说明](docs/forge/release_notes.zh.md)。其他发行版本的用法请查阅对应标签下的文档。
+`master` 文档面向 **Taichi Forge 0.7.3 候选版**。使用正式版时，请查阅对应[发行标签](https://github.com/fancifulland2718/taichi-forge/releases)下的文档。
 
 能力发现、显式执行、Graph recording、完整 recipe 搜索是不同支持层级，
 需要逐项核对 dtype/layout、设备和生命周期要求。搜索使用维护版 CompileIQ fork；

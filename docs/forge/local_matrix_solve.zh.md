@@ -2,7 +2,7 @@
 
 [English](local_matrix_solve.en.md) · [文档入口](index.zh.md)
 
-本页描述待发布的 FG-MATH-01 增强。已发布 0.7.0 的 `ti.solve` 仅支持 2/3 阶，
+0.7.1 已引入 FG-MATH-01。0.7.0 的 `ti.solve` 仅支持 2/3 阶，
 `Matrix.inverse()` 仅支持 1–4 阶。
 
 定向验证覆盖 CPU/CUDA 的 1、5、9、16、32 阶 f32/f64，Vulkan 的这些尺寸 f32，

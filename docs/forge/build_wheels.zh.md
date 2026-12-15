@@ -1,7 +1,7 @@
 # 构建 Forge wheel
 
-> 本文介绍开发中 `0.7.0` 的源码 wheel 构建方式。
-> runtime/shim 拆包从 `0.4.23` 开始公开；版本归属见 [版本更新说明](release_notes.zh.md)。
+> 本文介绍 0.7.3 候选版的源码构建。已有 wheel 时请参考
+> [安装指引](install_release.zh.md)和[版本配套说明](release_notes.zh.md#073)。
 
 本文对齐 `.github/workflows/publish_runtime_pypi.yml` 和
 `.github/workflows/publish_pypi.yml` 的公开 wheel 构建路径，供外部开发者在本地复现

@@ -2,9 +2,8 @@
 
 [中文](language_semantics.zh.md) · [Documentation](index.en.md)
 
-FG-LANG-01 is an unreleased enhancement. Published 0.7.0 still requires defining
-variables before runtime branches. Current source permits a new variable defined
-in both runtime `if/else` branches to be read afterwards:
+Since 0.7.1, FG-LANG-01 allows a new variable defined in both runtime
+`if/else` branches to be read after the conditional. In 0.7.0, define it before the branch.
 
 ```python
 @ti.kernel

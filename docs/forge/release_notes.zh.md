@@ -8,7 +8,7 @@
 
 | 版本 | 主要内容 |
 | --- | --- |
-| [0.7.3](#073) | 局部几何微分、稳定主伸长、通用 BSR 块尺寸与非对称块预条件 |
+| [0.7.3](#073) | 三维曲线与曲面微分、块预条件、Graph 诊断与 AOT 重新绑定 |
 | [0.7.2](#072) | AOT 局部重建、JIT 与数组修复、数值算法、自动微分及 Vulkan 图形 |
 | [0.7.1](#071) | 按定义导出的通用 AOT 库、消费端特化、增量构建及 JIT 修复 |
 | [0.7.0](#070) | 编译改进、AOT 覆盖与后端/自动微分修复 |
@@ -28,22 +28,28 @@
 
 <a id="073"></a>
 
-## 0.7.3（本地候选）
+## 0.7.3（候选版）
 
-[`ti.geometry.curve`](geometry_integration.md#discrete-curves) 提供有向线段、相邻切向复用及转角向量的正反向微分。
-直线处保留向量微分，单独标记标量角不可微。原有 `ti.geometry.turning_angle` 入口继续可用。
-`hinge`、`dihedral_angle` 区分壳体与链的点序，`hinge_jvp` 和 `hinge_vjp` 支持两者。
-`principal_stretches` 用面积与最大主伸长恢复较小主伸长。旧的实验导入路径继续有效。
-固定绕向圆柱路径和正向镜头投影已纳入公开接口，反投影、表面缓存与多世界查询仍属实验功能。
+### 曲线与曲面
 
-此分支使用私有 ABI **226**，持久执行计划为 **29**，编译缓存 schema 为 **108**（CPU 为 **111**），GFX metadata 为 **24**。若 Vulkan AOT 内核在一次调用的同一线程内先写后读字段，请重新导出。
+- [`ti.geometry.curve`](geometry_integration.md#discrete-curves) 支持有向线段、复用已有切向计算转角，以及模长等于转角弧度值的向量。直线处无符号角不可微，转角向量仍有确定的微分。计算正向或反向微分前，请检查向量自身的 `smooth` 标志。原有 `ti.geometry.turning_angle` 入口继续可用。
+- [`hinge` 与 `dihedral_angle`](geometry_integration.md#local-geometry) 分别采用壳体和链的顶点顺序，均可配合 `hinge_jvp` 和 `hinge_vjp`。请分别检查原始角与相对角的有效标志。`principal_stretches` 通过面积与最大主伸长恢复较小主伸长。
+- 固定绕向圆柱路径和正向镜头投影已公开，并保留实验路径下的别名。反投影、滑动、`shell.HingeTable`、`Tri3`、`WorldSurface` 和 `SphereBlocks` 仍属[实验能力](geometry_experimental.zh.md)。
+
+### 求解器与执行
 
 - 固定拓扑 BSR 支持 2 至 12 的所有方块阶数。原生 SpMV 和 SPD Cholesky 块 Jacobi 沿用各后端的数据类型约束。CUDA 构造固定 BSR 矩阵仍要求 cuSPARSE 12.6.3 或更新版本并提供 `cusparseCreateBsr`。
 - `SmallBlockInverseBuilder` 支持 1 至 12 阶 f32 块，提供部分主元、对角正则化和设备端逐块状态。一般非对称可逆块可以通过 `inverse_block_diagonal(..., assume_nonsingular=True)` 构造固定右预条件。新增五组分有限体积示例，展示如何更新矩阵和预条件数值并复用 GMRES。[求解器使用指南](physics_sparse_solver_selection.zh.md)
 - 如需指定 cuBLAS 或 cuSPARSE，可在启动 Python 前把 `TI_CUBLAS_LIBRARY_PATH` 或 `TI_CUSPARSE_LIBRARY_PATH` 设为具体库文件。显式加载失败时会给出相应文件名。CUDA 对同步 warp 指令的最低 PTX 版本已覆盖 `activemask`。
+- [执行诊断](execution_diagnostics.zh.md)可分别观察主机提交、Graph 重放和设备任务耗时。遇到故障时请在重置 Runtime 前收集报告。完成票据可以标识提交，仅凭票据无法定位出错指令。
 - AOT 导出保留固定布局中的静态排除条件，支持独立 owner 序列的重新绑定。已独立导出的成员函数修改算式后，可沿用记录的类型接口重建函数体。
 - Windows 已验证 x64 和 RTX 5090 的 CUDA/Vulkan。8×8 和 9×9 块逆也已在 AMD Radeon 核显（设备 ID 0x13c0，驱动 32.0.21045.16010）上通过实测，包括 Vulkan 专用包和统一 LLVM 包的 AOT 特化调用。
-- 本地安装时，前端和 Runtime 均选择 0.7.3。
+
+### 从 0.7.2 升级
+
+一起安装[配套的前端与 Runtime](install_release.zh.md)。若 Vulkan AOT 内核在同一次调用的同一线程内先写后读同一字段，请重新导出。首次运行预留编译缓存重建时间。
+
+本版使用私有 ABI **226**，持久执行计划为 **29**，编译缓存 schema 为 **108**（CPU 为 **111**），GFX metadata 为 **24**。
 
 <a id="072"></a>
 

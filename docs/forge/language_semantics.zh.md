@@ -2,8 +2,8 @@
 
 [English](language_semantics.en.md) · [文档入口](index.zh.md)
 
-这是待发布的 FG-LANG-01 增强，已发布 0.7.0 仍要求在运行期分支外预先定义变量。
-当前源码允许运行期 `if/else` 的两个分支定义相同名称的变量，并在分支后读取：
+从 0.7.1 起，FG-LANG-01 允许运行期 `if/else` 的两个分支定义同名变量，并在分支后读取。
+使用 0.7.0 时仍需在分支外预先定义变量。
 
 ```python
 @ti.kernel

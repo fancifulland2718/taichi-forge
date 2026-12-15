@@ -9,7 +9,7 @@ Use the documentation at your release tag for version-specific API details.
 
 | Version | Main additions |
 | --- | --- |
-| [0.7.3](#073) | Local geometry differentials, stable principal stretches, general BSR sizes and nonsymmetric block preconditioning |
+| [0.7.3](#073) | 3D curve and surface differentials, block preconditioning, Graph diagnostics and AOT rebinding |
 | [0.7.2](#072) | Selective AOT rebuilds, JIT and array fixes, numerical algorithms, autodiff and Vulkan graphics |
 | [0.7.1](#071) | Portable definition-based AOT libraries, consumer specialization, incremental builds and JIT fixes |
 | [0.7.0](#070) | Compilation improvements, AOT coverage and backend/autodiff fixes |
@@ -29,23 +29,28 @@ Use the documentation at your release tag for version-specific API details.
 
 <a id="073"></a>
 
-## 0.7.3 (local candidate)
+## 0.7.3 (candidate)
 
-[`ti.geometry.curve`](geometry_integration.md#discrete-curves) adds reusable oriented segments,
-cached-tangent queries and angle-magnitude vectors with forward and reverse products.
-The vector differential remains valid at a straight turn. The existing `turning_angle` name is retained. `hinge` and `dihedral_angle` use shell and chain vertex order respectively.
-Both work with `hinge_jvp` and `hinge_vjp`. `principal_stretches` recovers the smaller stretch from area
-and the larger stretch. Existing experimental imports remain available. Fixed-side cylinder paths and
-forward camera projection are public. Inverse projection, surface caches and world views remain experimental.
+### Curves and surfaces
 
-The private ABI is **226**. This branch uses execution-plan version **29**, compiled-cache schema **108** (CPU **111**) and GFX metadata **24**. Rebuild Vulkan AOT kernels that read fields after writing them in one invocation.
+- [`ti.geometry.curve`](geometry_integration.md#discrete-curves) provides oriented segments, turns from cached tangents and a vector whose magnitude equals the turning angle in radians. At a straight turn the vector has a well-defined differential even though the unsigned angle does not. Check the vector's own `smooth` flag before either a forward or reverse product. The existing `ti.geometry.turning_angle` entry point remains available.
+- [`hinge` and `dihedral_angle`](geometry_integration.md#local-geometry) use shell and chain vertex order respectively. Both support `hinge_jvp` and `hinge_vjp`. Check the raw and relative angle flags separately. `principal_stretches` recovers the smaller stretch from the area and the larger stretch.
+- Fixed-side cylinder paths and forward camera projection are public and retain their experimental aliases. Inverse projection, sliding, `shell.HingeTable`, `Tri3`, `WorldSurface` and `SphereBlocks` remain [experimental](geometry_integration.md#experimental-geometry-inventory).
+
+### Solvers and execution
 
 - Fixed-pattern BSR supports every square block size from 2 through 12. Native SpMV and SPD Cholesky block-Jacobi retain their dtype and backend contracts. CUDA fixed BSR matrix construction still requires cuSPARSE 12.6.3 or later with `cusparseCreateBsr`.
 - `SmallBlockInverseBuilder` builds f32 inverses from size 1 through 12, with partial pivoting, diagonal regularization and a per-block device status. For nonsymmetric invertible blocks, `inverse_block_diagonal(..., assume_nonsingular=True)` supplies a fixed right preconditioner without asserting SPD. A five-species finite-volume example updates matrix and preconditioner values while reusing GMRES. [Solver guide](physics_sparse_solver_selection.en.md)
 - Set `TI_CUBLAS_LIBRARY_PATH` or `TI_CUSPARSE_LIBRARY_PATH` to a specific library file before starting Python to override discovery. An explicit load failure identifies the requested library. The CUDA PTX target floor for synchronized warp code now accounts for `activemask`.
+- [Execution diagnostics](execution_diagnostics.en.md) separate host submissions, Graph replays and device task timings. When investigating a failure, collect the diagnostic report before resetting the runtime. A ticket identifies a submission and cannot by itself locate a faulting instruction.
 - The AOT exporter preserves static exclusions in fixed layouts, supports rebinding independent owner sequences, and can rebuild outlined method bodies from recorded typed interfaces after arithmetic edits.
 - Windows qualification covers x64 and RTX 5090 CUDA/Vulkan. The 8×8 and 9×9 block inverses also run on the tested integrated AMD Radeon (device ID 0x13c0, driver 32.0.21045.16010), including prepared calls from both Vulkan and unified LLVM AOT modules.
-- Install the matching 0.7.3 frontend and runtime wheels together.
+
+### Upgrading from 0.7.2
+
+Install the [matching frontend and Runtime](install_release.en.md) together. Re-export Vulkan AOT kernels if a thread writes and then reads the same field within one invocation. Allow the compilation cache to rebuild on first use.
+
+The private ABI is **226**. The runtime supports execution-plan version **29**, compiled-cache schema **108** (CPU **111**) and GFX metadata **24**.
 
 <a id="072"></a>
 

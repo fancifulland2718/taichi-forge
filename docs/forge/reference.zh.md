@@ -1,13 +1,12 @@
-# Taichi Forge 0.7.0 简明参考
+# Taichi Forge 0.7.3 简明参考
 
 [English](reference.en.md) · [文档入口](index.zh.md) · [完整变更](release_notes.zh.md)
 
-本文面向 0.7.0 源码及对应发行包；发布前，`pip install -U` 仍可能得到旧版。
-它集中说明常见选择，具体类型、布局和生命周期以链接中的 API 合同为准。
+本文面向 `master` 上的 0.7.3 候选版，具体类型、布局和生命周期以链接中的 API 合同为准。
 
 ## 安装与配套
 
-正式发布后安装 `taichi-forge==0.7.0`，pip 会安装声明的 `taichi-forge-runtime`。
+选择[本地 0.7.3 配套包](install_release.zh.md#candidate)或[已发布的正式版](install_release.zh.md#published)。
 导入使用 `import taichi_forge as ti`。先核对 `ti.__version__`、`ti.__file__`，再运行
 `python -m pip check`。源码构建见[构建说明](build_wheels.zh.md)。
 
@@ -20,7 +19,7 @@
 | 可选 vendor 库 | 用户单独安装；Forge adapter 不等于 vendor runtime |
 | CompileIQ | 仅显式搜索需要维护版 fork；当前新版 fork 要求 Python 3.11–3.14 |
 
-**当前 ABI、缓存及 AOT 格式编号只在[发行说明](release_notes.zh.md#升级与编译设置)集中列出。**
+**当前 ABI、缓存及 AOT 格式编号见 [0.7.3 发布说明](release_notes.zh.md#073)。**
 OptiX 等外部库的 ABI、operation schema 和 Forge 私有 ABI 是不同编号，不能混用。
 旧验收记录中的 commit、ABI 和包体积只描述当时的构建。
 
@@ -62,7 +61,11 @@ provider 可用不等于支持 capture/AOT；AOT 能运行显式梯度不等于�
 外部库与原生算法入口见[provider](external_hardware_providers.zh.md)和
 [native algorithms](native_algorithms.zh.md)。
 
-## 从 0.6.3 升级
+## 从 0.7.2 升级
+
+[曲线和曲面 kernel](geometry_integration.md#local-geometry) 可以直接调用 `ti.geometry` 的公开函数。
+直线处的无符号角没有唯一导数。需要向量微分时使用 `ti.geometry.curve.turning_vector`，检查向量自身的 `smooth` 标志。
+若 Vulkan AOT 内核在同一次调用的同一线程内先写后读同一字段，请重新导出。
 
 配套更新主包和 runtime，重新导出部署产物，冷启动时允许缓存重建。
 先验证一个代表场景的输出、梯度及关闭流程，再比较同输入、同配置的完整运行窗口。

@@ -2,25 +2,24 @@
 
 [English](index.en.md)
 
-先看 [0.7.0 简明参考](reference.zh.md)：安装配套、JIT/Graph/AOT 选择、性能设置与升级注意事项。
+[0.7.3 简明参考](reference.zh.md)介绍安装配套、JIT、Graph 和 AOT 的选择、性能设置与升级注意事项。
 
 ## 版本与安装
 
-**0.7.3 候选版**提供有向二面角、中心线转角和主伸长的[局部几何计算](geometry_integration.md#local-geometry)。请使用配套的本地前端与 Runtime。[候选版说明](release_notes.zh.md#073)
+**`master` 上的 0.7.3 候选版**　可试用[离散曲线](geometry_integration.md#discrete-curves)、[曲面局部几何](geometry_integration.md#local-geometry)、[块预条件](physics_sparse_solver_selection.zh.md)和[执行诊断](execution_diagnostics.zh.md)。
+[安装候选版](install_release.zh.md#candidate) · [版本变化与 AOT 配套](release_notes.zh.md#073)
 
-**Taichi Forge 0.7.2** 改进了 AOT 局部重建、JIT、数组传输、求解器、自动微分和 Vulkan 图形功能。[发布说明](release_notes.zh.md#072) · [修复记录](pending_fixes.zh.md)
-
-可用以下命令从 PyPI 安装，也可以从 GitHub 选择与平台匹配的前端及 Runtime wheel。[从 Release 安装与验证](install_release.zh.md)
+**正式版**　使用下方命令从 PyPI 安装，或选择 [GitHub 发行包](install_release.zh.md#published)。历史版本见[发布说明](release_notes.zh.md)和[修复记录](pending_fixes.zh.md)。
 
 ```bash
-python -m pip install --upgrade taichi-forge==0.7.2
+python -m pip install --upgrade taichi-forge
 python -c "import taichi_forge as ti; print(ti.__version__); print(ti.__file__)"
 ```
 
 导入名称是 `taichi_forge`，不是 `taichi`。pip 会安装兼容的 native runtime 依赖，
 runtime 与 Python shim 不需要 Git commit 相同。普通 CUDA 运行需要驱动，不需要本机 CUDA Toolkit；
 vendor 库及 Vulkan shader 编译 addon 另有显式依赖。
-0.6.3 标准 Windows/Linux wheel 编入基础 `ti.amdgpu` 支持；HIP、驱动和 linker
+标准 Windows 和 Linux wheel 包含基础 `ti.amdgpu` 支持。HIP、驱动和 linker
 仍需用户安装，使用其他后端不要求安装 HIP。
 参见[外部 provider](external_hardware_providers.zh.md)、
 [Linux 环境](linux_revalidation.zh.md)和[源码构建](build_wheels.zh.md)。
@@ -33,7 +32,8 @@ vendor 库及 Vulkan shader 编译 addon 另有显式依赖。
 
 | 任务 | 文档 |
 | --- | --- |
-| 共享四面体拓扑并查询边界最近点 | [几何原型](geometry.zh.md) |
+| 计算曲线与曲面微分，查询网格 | [几何接口指南](geometry_integration.md)、[实验接口边界](geometry_experimental.zh.md) |
+| 共享四面体拓扑并查询边界最近点 | [固定拓扑几何查询](geometry.zh.md) |
 | 执行 kernel 并复用 Graph | [快速开始](quickstart.zh.md) |
 | 理解分支变量合并规则 | [语言语义](language_semantics.zh.md) |
 | 迁移 Python ndarray 注解与 NumPy 输入 | [数组兼容性](python_array_migration.zh.md) |

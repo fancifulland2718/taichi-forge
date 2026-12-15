@@ -45,8 +45,7 @@
 高层化简可能减少后端工作。选档示例、数值检查与编译成本的测量方式见
 [编译与高级优化权衡](compilation_tradeoffs.zh.md)。
 
-CPU fast 的 O1 策略属于[待发布修复 F070-3](pending_fixes.zh.md)；已发布 0.7.0 的 CPU
-fast 仍为 O0。不要把当前源码策略套用于旧 wheel。
+CPU `fast` 从 0.7.0 的 O0 调整为 0.7.1 的 O1，详见 [F070-3](pending_fixes.zh.md)。
 
 ### 2.2 编译管线 / 线程
 

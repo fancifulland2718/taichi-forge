@@ -2,7 +2,7 @@
 
 [中文](local_matrix_solve.zh.md) · [Documentation](index.en.md)
 
-This page describes unreleased FG-MATH-01. Published 0.7.0 restricts `ti.solve`
+FG-MATH-01 shipped in 0.7.1. Version 0.7.0 restricts `ti.solve`
 to dimensions 2/3 and `Matrix.inverse()` to dimensions 1–4.
 
 Focused validation covers dimensions 1, 5, 9, 16 and 32 in f32/f64 on CPU/CUDA,

@@ -6,7 +6,10 @@ Use the standalone SDK to load exported numerical modules from the Python runtim
 
 ## Component pairing and versions
 
-Use a Forge frontend, Python bridge and native runtime with compatible ABIs. Distribute the module, execution plans and provider dependencies required by the target device. An independent runtime owns its resources. A runtime obtained with `borrow_runtime()` shares the lifetime of its Program. [0.7.2 compatibility](release_notes.en.md#072) · [Execution plan format](../../taichi/aot/execution_plan.h) · [API reference](forge_api_reference.en.md)
+Use a Forge frontend, Python bridge and native runtime with compatible ABIs. Distribute the module, execution plans and provider dependencies required by the target device. An independent runtime owns its resources. A runtime obtained with `borrow_runtime()` shares the lifetime of its Program.
+
+For 0.7.3, re-export Vulkan AOT kernels if a thread writes and then reads the same field within a single invocation.
+[0.7.3 compatibility](release_notes.en.md#073) · [Execution plan format](../../taichi/aot/execution_plan.h) · [API reference](forge_api_reference.en.md)
 
 ## SDK build and installation
 
@@ -72,7 +75,7 @@ The consumer still links `TaichiForge::c_api`; the CMake package selects
 `build_features.runtime_c_api`. Python is required to build the matching shim
 and its private export contract, but the C/C++ consumer does not load Python.
 `TI_WITH_RUNTIME_C_API` defaults to `OFF` for standalone CMake configuration;
-the 0.7.0 runtime-wheel build enables it. Previously built wheels may lack the
+the release runtime-wheel build enables it. Earlier wheels may lack the
 C API. Keep the shim and native library paired.
 When building only the shim with `TI_PREBUILT_PYTHON_RUNTIME_DIR`, also enable
 `TI_WITH_RUNTIME_C_API=ON` for a compatible C API runtime. This includes the
