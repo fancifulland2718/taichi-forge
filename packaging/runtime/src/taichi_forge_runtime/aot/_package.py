@@ -1807,6 +1807,12 @@ class entry:
             return self.family
         return _entry_contract(self.package._manifest, self._logical_symbol)
 
+    def __set_name__(self, owner, name):
+        # Host recipes use the declared method name, even if the code is
+        # shared or selected from a family. Never expose generated symbols.
+        if "__name__" not in vars(self):
+            self.__name__ = name
+
     def __get__(self, owner, cls=None):
         if owner is None:
             return self
@@ -2044,6 +2050,10 @@ class _BoundEntry:
 
     def __post_init__(self):
         object.__setattr__(self, "__signature__", self.entry.signature)
+
+    @property
+    def __name__(self):
+        return self.entry.__name__
 
     def __call__(self, *args, **kwargs):
         return self.entry._call(self.entry.package, self.owner, *args, **kwargs)

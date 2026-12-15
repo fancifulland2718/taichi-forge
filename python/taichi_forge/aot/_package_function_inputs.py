@@ -932,6 +932,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                    == 'experimental.ResourceScope' else None)
         return scope_factories[key]
     sequence_projector = None
+    cached_inventories = {}
     iteration_failures = {}
 
     def function_namespace(function):
@@ -1442,6 +1443,29 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                         resolved = source(expression)
                         if inspect.isfunction(resolved) and resolved in kernels:
                             return _Kernel(resolved)
+                        if resource_inventory is not None and isinstance(receiver, _Owner):
+                            target = sequence_cached(expression, receiver)
+                            if target is not None:
+                                # A cached recipe may cross a Host call before it is
+                                # iterated. Reuse the direct-loop proof and keep the
+                                # receiver and choice IDs, never a concrete order or
+                                # iteration count. Only the prepared Graph selects writes.
+                                key = target, receiver
+                                if key not in cached_inventories:
+                                    from ._package_source_sequences import UnprovenSourceSequence
+
+                                    cached_inventories[key] = None
+                                    origin = ast.Name("_package_input_fact", ast.Load())
+                                    origin._package_input_fact = receiver
+                                    try:
+                                        projection = source_projection()
+                                        sequence = projection.invoke(target, [origin], {}, ())
+                                        if projection.immutable(sequence):
+                                            syntax = projection.syntax(sequence, allow_domain=True)
+                                            cached_inventories[key] = child(syntax)
+                                    except (UnprovenSourceSequence, TypeError) as error:
+                                        iteration_failures.setdefault(function, set()).add(str(error))
+                                return cached_inventories[key]
                     if isinstance(expression, (ast.Tuple, ast.List)):
                         items = tuple(child(item) for item in expression.elts)
                         return (_SourceDomain(items) if resource_inventory is not None
@@ -1813,8 +1837,9 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                         return callee
                     return None
 
-                def sequence_cached(expression):
-                    receiver = value(expression.value)
+                def sequence_cached(expression, receiver=None):
+                    if receiver is None:
+                        receiver = value(expression.value)
                     if isinstance(receiver, _Owner):
                         cls = classes[receiver.identity]
                         descriptor = static_member(cls, expression.attr, None)
