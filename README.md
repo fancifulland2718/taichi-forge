@@ -11,6 +11,8 @@ execution, reusable Graphs, native algorithms and optional hardware providers.
 [![Python](https://img.shields.io/pypi/pyversions/taichi-forge.svg)](https://pypi.org/project/taichi-forge/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
+**0.7.3 candidate.** The [geometry guide](docs/forge/geometry_integration.md#local-geometry) covers signed dihedrals, centerline turns and principal stretches. Use a matching local frontend and Runtime pair. [Candidate notes](docs/forge/release_notes.en.md#073)
+
 ## What's new in 0.7.2
 
 AOT exports can rebuild a changed kernel or a separately compiled helper while reusing unaffected entries. This release also improves CPU and GPU code generation, array transfers and numerical solvers. It fixes gradients for overwritten gather indices and adds Vulkan procedural AABB ray queries, asynchronous readbacks and scoped Torch buffer sharing. [Release notes](docs/forge/release_notes.en.md#072) · [Wheels and checksums](https://github.com/fancifulland2718/taichi-forge/releases/tag/forge-v0.7.2)

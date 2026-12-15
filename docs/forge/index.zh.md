@@ -6,6 +6,8 @@
 
 ## 版本与安装
 
+**0.7.3 候选版**提供有向二面角、中心线转角和主伸长的[局部几何计算](geometry_integration.md#local-geometry)。请使用配套的本地前端与 Runtime。[候选版说明](release_notes.zh.md#073)
+
 **Taichi Forge 0.7.2** 改进了 AOT 局部重建、JIT、数组传输、求解器、自动微分和 Vulkan 图形功能。[发布说明](release_notes.zh.md#072) · [修复记录](pending_fixes.zh.md)
 
 可用以下命令从 PyPI 安装，也可以从 GitHub 选择与平台匹配的前端及 Runtime wheel。[从 Release 安装与验证](install_release.zh.md)

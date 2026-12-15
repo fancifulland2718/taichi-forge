@@ -6,6 +6,8 @@ Taichi Forge 是面向仿真与渲染的社区维护版 [Taichi](https://github.
 通过嵌入 Python 的语言编写 kernel，使用 CPU、CUDA、Vulkan 或基础 ROCm/HIP 后端、可复用 Graph、
 native 算法及可选硬件 provider。
 
+**0.7.3 候选版**提供有向二面角、中心线转角和主伸长的[局部几何计算](docs/forge/geometry_integration.md#local-geometry)。请使用配套的本地前端与 Runtime。[候选版说明](docs/forge/release_notes.zh.md#073)
+
 ## 0.7.2 更新
 
 AOT 导出可以局部重建改过的 kernel 或独立编译的 helper，并复用其余入口。本版还改进了 CPU 和 GPU 代码生成、数组传输与数值求解，修复了 gather 索引被覆盖时的梯度，并补充了 Vulkan 程序化 AABB 光线查询、异步回读及与 Torch 共享缓冲区的能力。[完整发布说明](docs/forge/release_notes.zh.md#072) · [安装包与校验和](https://github.com/fancifulland2718/taichi-forge/releases/tag/forge-v0.7.2)

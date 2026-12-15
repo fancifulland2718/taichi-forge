@@ -166,6 +166,25 @@ atomic addition. The ordered alternatives `stable` and `shared` prepare
 permutations on first use. Replacing support invalidates both plans
 and requires explicit weights. See [grouped writes](cooperative.md).
 
+## Local geometry
+
+The following f32 functions run inside kernels without a mesh object, persistent fields or a host update.
+They carry geometric information only. The caller selects rest data, admissibility and material response.
+
+| Call under `ti.geometry` | Returned data and validity |
+| --- | --- |
+| `turning_angle(a,b,c)` | Unsigned turn in radians. `valid` requires finite squared edge lengths above 1e-20. `chord` is the difference of the unit tangents along ab and bc. Its endpoint Jacobians `d0,d2` remain available at straight and reversed turns. Use `g0,g2` for the angle only if `smooth` is set. The derivative at b is minus the sum at a and c. |
+| `hinge(a,b,c,d,rest,min_quality=2**-18)` | Rotation from face (a,b,c) to (b,a,d) about b−a. Quality is twice the area divided by the longest squared edge on each face. Zero allows the caller to apply its own absolute thresholds using `edge_squared`, `left_squared` and `right_squared`. The latter two measure squared cross product norms. |
+| `dihedral_angle(p0,p1,p2,p3,rest,min_edge_squared=1e-20,min_normal_squared=1e-20)` | Rotation from (p0,p1,p2) to (p1,p2,p3) about p2−p1. Reordering a shell hinge without reversing the second face shifts the angle by π. |
+| `principal_stretches(F)` | For a 3×2 matrix, check `valid` before using `minimum`, `maximum`, `normal`, `gram` and `half_gap` (half the Gram eigenvalue gap). The area must be positive and the Gram spectrum representable. Equal stretches have no preferred principal direction. |
+
+Both four-point calls report `status == 0` for usable geometry. `g0` through `g3` follow the input order.
+Use `raw_ok` and `relative_ok` independently for the principal angle and its difference from a fixed
+rest angle. Each excludes a 1e-4 radian neighborhood of its own cut at ±π. Sine and cosine can have
+well-defined derivatives across a cut. `hinge_jvp(h, da, db, dc, dd)` returns rates of sine, cosine,
+raw angle and relative angle. `hinge_vjp(h, sine_seed, cosine_seed, raw_seed, relative_seed)` maps
+the same channels back to the four positions. Masked angle channels contribute zero.
+
 ## Experimental geometry inventory
 
 `from taichi_forge.geometry import experimental as g` still has seven
@@ -177,7 +196,7 @@ See the [per-interface assessment and reproductions (Chinese)](geometry_experime
 | --- | --- | --- |
 | World views | `WorldSurface`, `SphereBlocks` | Separate snapshot publication and stale-hit rejection from the f32 block reduction and its capacity. |
 | Camera | `camera.unproject` | Local convergence alone cannot certify a unique inverse. |
-| Surface derivatives | `sliding`, `shell`, `Tri3` | Keep invalidity, orientation, reference changes and branch switches visible. Derivatives apply to the selected smooth branch. |
+| Surface derivatives | `sliding`, `shell.HingeTable`, `Tri3` | The topology table, cached views and selected-feature derivatives remain experimental. The local hinge functions also have stable imports above. |
 
 For earlier development snapshots use the stable
 projection precision keyword in place of separate f64 names, read grid

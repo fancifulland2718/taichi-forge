@@ -9,7 +9,7 @@ Use the documentation at your release tag for version-specific API details.
 
 | Version | Main additions |
 | --- | --- |
-| [0.7.3](#073) | General BSR sizes, nonsymmetric block preconditioning and an implicit FVM example |
+| [0.7.3](#073) | Local geometry differentials, stable principal stretches, general BSR sizes and nonsymmetric block preconditioning |
 | [0.7.2](#072) | Selective AOT rebuilds, JIT and array fixes, numerical algorithms, autodiff and Vulkan graphics |
 | [0.7.1](#071) | Portable definition-based AOT libraries, consumer specialization, incremental builds and JIT fixes |
 | [0.7.0](#070) | Compilation improvements, AOT coverage and backend/autodiff fixes |
@@ -30,6 +30,12 @@ Use the documentation at your release tag for version-specific API details.
 <a id="073"></a>
 
 ## 0.7.3 (local candidate)
+
+[Local geometry](geometry_integration.md#local-geometry) now includes `turning_angle` with tangent-difference
+derivatives at a straight turn. `hinge` and `dihedral_angle` use shell and chain vertex order respectively.
+Both work with `hinge_jvp` and `hinge_vjp`. `principal_stretches` recovers the smaller stretch from area
+and the larger stretch. Existing experimental imports remain available. Fixed-side cylinder paths and
+forward camera projection are public. Inverse projection, surface caches and world views remain experimental.
 
 The private ABI is **226**. This branch uses execution-plan version **29**, compiled-cache schema **108** (CPU **111**) and GFX metadata **24**. Rebuild Vulkan AOT kernels that read fields after writing them in one invocation.
 

@@ -7,6 +7,8 @@ performance settings and upgrade guidance.
 
 ## Versions and installation
 
+**0.7.3 candidate.** The [geometry guide](geometry_integration.md#local-geometry) covers signed dihedrals, centerline turns and principal stretches. Use a matching local frontend and Runtime pair. [Candidate notes](release_notes.en.md#073)
+
 **Taichi Forge 0.7.2** covers selective AOT rebuilds, JIT and array fixes, solvers, autodiff and Vulkan graphics. [Release notes](release_notes.en.md#072) · [Fix records](pending_fixes.en.md)
 
 Install the version below from PyPI, or choose the frontend and Runtime wheels for your platform from GitHub. [Install and verify the release wheels](install_release.en.md)
