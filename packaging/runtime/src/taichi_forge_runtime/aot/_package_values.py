@@ -124,6 +124,11 @@ def check_admission(owner, contract, *, arch=None):
                 for path in paths
             )
 
+        # Reuse the selected branch paths, including outer guards from
+        # callers of outlined functions. No device read is needed.
+        for message, paths in admission.get("static_assertions", {}).items():
+            if required(paths):
+                raise ValueError(message)
         records = {}
         for name, record in admission.get("input_records", {}).items():
             active = presence_active(owner, record)

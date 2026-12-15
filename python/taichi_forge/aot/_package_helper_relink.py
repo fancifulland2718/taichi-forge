@@ -100,7 +100,8 @@ def method_call_key(function, args, context, state):
         inputs = [_annotation(arg.annotation) for arg in function.arguments]
         key = value_digest((slots, inputs, [_annotation(t) for t in function.return_type],
                             maps, state["captures"], sorted(deps.record_equalities), sorted(deps.static_templates),
-                            {k: sorted(v) for k, v in state["input_requirements"].items()}))
+                            {k: sorted(v) for k, v in state["input_requirements"].items()},
+                            {k: sorted(v) for k, v in state.get("static_assertions", {}).items()}))
         # The producer needs these typed operands to compile the function without a kernel expression.
         # Retain the normal capture path for nested receivers and caller-owned operands.
         replay = None

@@ -2337,6 +2337,7 @@ class _Capture:
         self.resource_conditions = {}
         self.input_guards = []
         self.input_requirements = {}
+        self.static_assertions = {}
         self.record_equalities = set()
         self.record_field_keys = {}
         self.field_metadata = {}
@@ -2520,8 +2521,10 @@ class _Capture:
                 path = self.component._paths[name]
                 values.append(self.attribute(None, path[-1], prefix=path[:-1], _argument_binding=True))
             arguments.append(kernel_arguments.KernelArgument(self.declarations[name].annotation, "__capture_" + name))
-        for name, paths in state.get("input_requirements", {}).items():
-            self.input_requirements.setdefault(name, set()).update(tuple(self.input_guards) + path for path in paths)
+        for section, destination in (("input_requirements", self.input_requirements),
+                                     ("static_assertions", self.static_assertions)):
+            for name, paths in state.get(section, {}).items():
+                destination.setdefault(name, set()).update(tuple(self.input_guards) + path for path in paths)
         return function.func_call_rvalue(state["key"], args, capture_arguments=arguments, capture_values=values,
                                          inferred_return=state.get("inferred_return"))
 
@@ -2589,15 +2592,17 @@ class _Capture:
                 self._current_real_function,
                 self.input_guards,
                 self.input_requirements,
+                self.static_assertions,
             )
             self.expressions, self.dynamic, self.resource_aliases = {}, [], {}
-            self.input_guards, self.input_requirements = [], {}
+            self.input_guards, self.input_requirements, self.static_assertions = [], {}, {}
             self.local_tensor_scope, self._current_real_function = (None, ("const", 0)), state
             previous_facts = _FunctionDependencies.isolate(self) if track_dependencies else None
             try:
                 state["inferred_return"] = function.do_compile(key, args, features)
                 state["captures"] = tuple(self.dynamic)
                 state["input_requirements"] = self.input_requirements
+                state["static_assertions"] = self.static_assertions
                 if state["recursive"] and state["captures"]:
                     raise TaichiCompilationError(
                         "Recursive real_func captures require an explicit parameter contract; "
@@ -2618,6 +2623,7 @@ class _Capture:
                     self._current_real_function,
                     self.input_guards,
                     self.input_requirements,
+                    self.static_assertions,
                 ) = previous
                 state["compiling"] = False
         elif state["compiling"]:
@@ -2957,28 +2963,50 @@ class _Capture:
             result = test if result is None else combine(result, test)
         return result
 
+    def _guard_expression(self, condition):
+        from taichi_forge.lang._local_tensor import extent
+
+        expression = extent(condition)
+        if expression is not None and all(
+            isinstance(self.declarations.get(name), _InputPresence)
+            or (
+                isinstance(self.declarations.get(name), RuntimeValue)
+                and self.declarations[name].affects_plan
+                and self.declarations[name].dtype == primitive_types.i32
+            )
+            for name in extent_dependencies(expression)
+        ):
+            return expression
+        return None
+
+    def prepare_assertion(self, cond, msg=None):
+        """Defer only assertions whose failure depends on a package selection."""
+        if not self.component._symbolic_dimensions or not (msg is None or type(msg) is str):
+            return False
+        failure = tuple(self.input_guards)
+        if type(cond) in (bool, int):
+            if cond or not failure and self._current_real_function is None:
+                return False
+        else:
+            expression = self._guard_expression(cond)
+            if expression is None:
+                return False
+            failure += ((expression, False),)
+        self.static_assertions.setdefault(msg or "Static assertion failed", set()).add(failure)
+        return True
+
     def input_condition(self, condition, truth):
         from contextlib import contextmanager
-        from taichi_forge.lang._local_tensor import extent
 
         @contextmanager
         def scope():
-            expression = extent(condition)
-            known = expression is not None and all(
-                isinstance(self.declarations.get(name), _InputPresence)
-                or (
-                    isinstance(self.declarations.get(name), RuntimeValue)
-                    and self.declarations[name].affects_plan
-                    and self.declarations[name].dtype == primitive_types.i32
-                )
-                for name in extent_dependencies(expression)
-            )
-            if known:
+            expression = self._guard_expression(condition)
+            if expression is not None:
                 self.input_guards.append((expression, truth))
             try:
                 yield
             finally:
-                if known:
+                if expression is not None:
                     self.input_guards.pop()
 
         return scope()
@@ -3380,6 +3408,13 @@ class _Capture:
             )
         if self.resource_conditions:
             self.contract["resource_conditions"] = sorted(self.resource_conditions.items())
+        if self.static_assertions:
+            for message, paths in self.static_assertions.items():
+                if () in paths:
+                    raise TaichiCompilationError(message)
+            self.contract["static_assertions"] = {
+                msg: sorted(paths, key=repr) for msg, paths in sorted(self.static_assertions.items())
+            }
         if self.input_requirements:
             self.contract["input_requirements"] = {
                 name: sorted(paths, key=repr) for name, paths in sorted(self.input_requirements.items())

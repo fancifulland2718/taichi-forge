@@ -2200,6 +2200,7 @@ class LoadedPackage:
                 103,
                 104,
                 105,
+                106,
             )
             or manifest.get("kind") != "forge_definition_package_prototype"
         ):
@@ -2376,6 +2377,11 @@ class LoadedPackage:
             contract.get("shapes") for contract in manifest.get("field_groups", {}).values()
         ):
             raise ValueError("Field shape selection requires definition package format 70")
+        if manifest["version"] < 106 and any(
+            (contract.get("admission") or {}).get("static_assertions")
+            for contract in (*manifest["entries"].values(), *bindings.values())
+        ):
+            raise ValueError("Prepared static assertions require definition package format 106")
         if manifest["version"] < 80 and any(
             (contract.get("admission") or {}).get("input_guard_values")
             for contract in (*manifest["entries"].values(), *bindings.values())

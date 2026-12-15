@@ -3073,6 +3073,9 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 if dynamic_presence:
                     manifest["version"] = max(63, manifest["version"])
                 requirements = contract.get("input_requirements", {})
+                assertions = contract.get("static_assertions", {})
+                if assertions:
+                    manifest["version"] = max(106, manifest["version"])
                 record_names = code.used.keys() | requirements.keys()
                 # Admission also references predicates through resources and
                 # constraints; they need bindings even when absent from the ABI.
@@ -3104,7 +3107,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
 
                 guard_keys = {
                     key
-                    for paths in requirements.values()
+                    for paths in (*requirements.values(), *assertions.values())
                     for branch in paths
                     for expression, _ in branch
                     for key in extent_dependencies(expression)
@@ -3205,6 +3208,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         **({"input_presence": input_presence} if input_presence else {}),
                         **({"dynamic_input_presence": dynamic_presence} if dynamic_presence else {}),
                         **({"input_guard_values": guard_values} if guard_values else {}),
+                        **({"static_assertions": assertions} if assertions else {}),
                         **(
                             {
                                 "input_records": input_records,
@@ -3223,6 +3227,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         **({"constants": constants} if constants else {}),
                     )
                     if constraints
+                    or assertions
                     or source_bindings
                     or child_bindings
                     or input_presence

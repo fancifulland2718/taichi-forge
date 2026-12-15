@@ -629,6 +629,9 @@ class ASTTransformer(Builder):
             if func is isinstance:
                 node.ptr = ctx.deployment.field_type_check(args, keywords)
                 return node.ptr
+            if func is impl.static_assert and ctx.deployment.prepare_assertion(*args, **keywords):
+                node.ptr = None
+                return None
             ctx.deployment.check_call(func, ctx=ctx, args=args, keywords=keywords)
 
         if id(func) in [id(print), id(impl.ti_print)]:

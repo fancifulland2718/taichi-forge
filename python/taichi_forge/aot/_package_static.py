@@ -8,9 +8,10 @@ Unproven structural uses keep the ordinary finite specialization contract.
 import ast
 import copy
 import re
+from types import FunctionType
 
 from taichi_forge.lang.ast._uniform_schedule import (
-    helper_call_name, scalar_statement, schedule_value_parameters, terminal_value_branch,
+    _bound, helper_call_name, scalar_statement, schedule_value_parameters, terminal_value_branch,
     uniform_range_schedule, uniform_range_statements,
 )
 
@@ -120,10 +121,16 @@ class StaticPreparation:
                         if item['kind'] == 'dense_field' for flag in item.get('conditions', ())} if portable else set()
         functions = []
         function_globals = {}
+        helper_names = {}
         for module, _, _, _, tree, kind, _, _ in sources:
             namespace = vars(imported_modules[module]) if imported_modules and module in imported_modules else {}
             numeric_finals = {name for name, value in namespace.items()
                               if type(value) in (bool, int, float) and _module_final(namespace, name)}
+            # An explicit import can use another local name for a numerical
+            # helper. Keep the definition edge without inspecting Host objects.
+            renamed = {name: fn.__name__ for name, fn in namespace.items()
+                       if isinstance(fn, FunctionType) and getattr(fn, '_is_taichi_function', False)
+                       and name != fn.__name__}
             tree_parents = _suite_parents(tree)
             for function in ast.walk(tree):
                 # Name-based closure analysis must not mistake a shadowing
@@ -161,6 +168,8 @@ class StaticPreparation:
                 identity = module + "." + ".".join(names)
                 if len(names) > 1:
                     self._task_context_methods.add(identity)
+                if renamed:
+                    helper_names[id(function)] = renamed
                 functions.append((identity, function, kind))
                 self._names.setdefault(function.name, set()).add(identity)
         # This analysis does not rewrite syntax. The same function nodes and
@@ -185,7 +194,12 @@ class StaticPreparation:
                     (reads if isinstance(node.ctx, ast.Load) else stores).setdefault(node.id, []).append(node)
             # Only immutable, dominating aliases are followed. Branch-local
             # assignments and rebinding retain the finite producer contract.
+            renamed = helper_names.get(id(function), {})
             for statement in nodes:
+                if isinstance(statement, ast.Call) and isinstance(statement.func, ast.Name):
+                    target = renamed.get(statement.func.id)
+                    if target in self._names:
+                        indirect.setdefault(id(statement), set()).add(target)
                 if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
                         and isinstance(statement.targets[0], ast.Name)
                         and isinstance(statement.value, ast.Call) and kind(statement.value.func) == 'static'):
@@ -787,6 +801,9 @@ class StaticPreparation:
         return result
 
     def _argument_use(self, call, child, parents, kind, threaded, visiting):
+        if (kind(call.func) == 'static_assert' and call.args and child is call.args[0]
+                and _bound(child)):
+            return {'prepare_condition'}
         # A cast materializes a DSL value even if its input is a static
         # option. The dtype remains a separate, structural operand.
         if (kind(call.func) == 'cast' and call.args and child is call.args[0]
