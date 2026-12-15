@@ -341,3 +341,50 @@ class Body:
     with Runtime("x64") as runtime, load_package(runtime, out) as library:
         for n in (3, 7):
             assert library.host.Body(n).run() == 12 * n
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_inherited_device_reads_use_the_defining_module(tmp_path, monkeypatch):
+    from taichi_forge.aot._package import _preflight_package
+    from taichi_forge.aot._package_owner_graph import OwnerGraph
+
+    base = tmp_path / "base_numerics.py"
+    base.write_text("""\
+import taichi_forge as ti
+
+@ti.func
+def sample(owner: ti.template()):
+    return owner.values[0]
+
+class Mixin:
+    @ti.func
+    def read(self):
+        return sample(self)
+""", encoding="utf8")
+    monkeypatch.delitem(sys.modules, base.stem, raising=False)
+    model = _model(tmp_path, monkeypatch, """\
+import taichi_forge as ti
+from base_numerics import Mixin
+
+@ti.func
+def sample(owner: ti.template()):
+    return owner.other[0]
+
+@ti.data_oriented
+class Owner(Mixin):
+    def __init__(self):
+        s = ti.experimental.ResourceScope(self)
+        s.values = s.field(ti.i32, shape=1)
+        s.other = s.field(ti.i32, shape=1)
+
+    @ti.kernel
+    def run(self) -> ti.i32:
+        return self.read()
+""")
+    declarations = _preflight_package(model, source_root=tmp_path, portable=True)
+    sources, imported = declarations[0], declarations[4]
+    for order in (sources, list(reversed(sources))):
+        graph = OwnerGraph(order, imported, None, field_trees=[])
+        methods = graph._device_methods["internal_numerics.Owner"]
+        assert methods["read"] == {("values",)}
+        assert methods["run"] == {("values",)}

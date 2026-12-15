@@ -34338,6 +34338,7 @@ def test_package_entry_query_paths_respect_selected_owner_and_unknown_override()
     from taichi_forge.aot._package_owner_graph import OwnerGraph
 
     graph = object.__new__(OwnerGraph)
+    graph.module = None
     graph._device_methods = {
         'Root': {'entry': {('query', 'read'), ('other', 'value')}},
         'First': {'read': {('value',)}},

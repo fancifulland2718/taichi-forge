@@ -397,7 +397,10 @@ class OwnerGraph:
                 if definition.get('error_interface'):
                     continue
                 node = definition['node']
-                node_modules[id(node)] = imported[name]
+                # An inherited entry shares its defining AST. Its receiver
+                # changes, but free names still resolve in the base module.
+                if not definition.get('inherited'):
+                    node_modules[id(node)] = imported[name]
                 if definition['owner'] is None:
                     function = vars(imported[name]).get(node.name)
                     original = getattr(getattr(function, 'func', None), 'func', None)
