@@ -2,12 +2,16 @@
 
 import hashlib
 import json
+import operator
 import threading
 from copy import deepcopy
 from types import MappingProxyType
 import weakref
 
-from .._dimensions import check_constraints, evaluate_extent, extent_dependencies, validate_constraints, validate_extent, local_workspace_shape
+from .._dimensions import (
+    check_constraints, check_model_static_ranges, evaluate_extent, extent_dependencies,
+    local_workspace_shape, validate_constraints, validate_extent,
+)
 from ._component_info import _read_contract, _configuration, _check_configuration, _valid_source_path
 
 
@@ -52,6 +56,31 @@ def _dimensions(declarations, supplied):
 
     for name in declarations:
         resolve(name)
+    return result
+
+
+def _phase_range_checks(contract, phases):
+    """Match live loop expressions to the already split Plan's scalar slots."""
+    ranges = contract["model_static_ranges"]
+    if not isinstance(ranges, list) or len(ranges) != len(phases) or not any(ranges):
+        raise ValueError("Component static ranges differ from the execution phases")
+    result = {}
+    for phase, expressions in zip(phases, ranges):
+        if not isinstance(expressions, list):
+            raise ValueError("Invalid component static ranges")
+        if not expressions:
+            continue
+        inputs = {}
+        for symbol in phase.argument_names:
+            binding = contract["bindings"].get(symbol)
+            if not binding or binding["kind"] == "resource":
+                continue
+            name = binding["name"]
+            if binding["kind"] == "dimension" or contract["values"][name] == ["value", "i32", []]:
+                inputs[name] = symbol
+        if any(not extent_dependencies(expr) <= inputs.keys() for expr in expressions):
+            raise ValueError("Component static ranges require integer inputs from their phase")
+        result[phase] = expressions, inputs
     return result
 
 
@@ -130,6 +159,8 @@ class Component:
             workspace_capability = "component_local_tensor_workspaces_v1" in contract["required_capabilities"]
             if workspace_capability:
                 capabilities.add("component_local_tensor_workspaces_v1")
+            if "model_static_ranges" in contract:
+                capabilities.add("component_model_static_ranges_v1")
             optix_scenes = set()
             pending = [contract.get("control", {})]
             from ._component_native import operation_bindings
@@ -614,6 +645,14 @@ class Component:
                     self._replay_plan, contract["operation_bindings"])
                 if list(self._operation_plans) != [name for name, _ in contract["lifecycle"]["operation_nodes"]]:
                     raise ValueError("Component operation bindings differ from the declared entries")
+            self._range_checks = {}
+            if "model_static_ranges" in contract:
+                phases = list(self._setup_plans.values())
+                if self._initializer_plan is not None:
+                    phases.append(self._initializer_plan)
+                phases.extend(self._operation_plans.values())
+                phases.append(self._replay_plan)
+                self._range_checks = _phase_range_checks(contract, phases)
             self._module, self._plan = module, plan
             self._contract_json = json.dumps(contract)
             # Retain only validated binding facts for repeated phase preparation.
@@ -1005,7 +1044,7 @@ class ComponentInstance:
             plan = self._component._operation_plan(operation)
             input_owners = self._input_owners(execution_domain)
             bindings = self._bindings(plan, values, dimensions, arguments)
-            plan = self._workspace_plan(plan, bindings)
+            plan = self._snapshot_plan(plan, bindings)
             call = self._component._module.prepare_execution(
                 plan, bindings, execution_domain=execution_domain, snode_instance=self._fixed_state,
                 mutable_parameters=mutable_parameters,
@@ -1066,17 +1105,30 @@ class ComponentInstance:
                 )
         return bindings
 
-    def _workspace_plan(self, plan, bindings):
+    def _snapshot_plan(self, plan, bindings):
+        """Check loop bounds and size private storage from the same submission snapshot."""
+        checks = self._component._range_checks.get(plan)
+        if not checks and not self._component._workspaces:
+            return plan
         from ._runtime import Scalar
 
+        def resolve(key):
+            symbol = inputs[key]
+            value = bindings[symbol]
+            if isinstance(value, Scalar) and type(value.value) is not int:
+                # Resolve integer-like inputs once, including for native packing.
+                bindings[symbol] = value = Scalar(value.dtype, operator.index(value.value))
+            return value.value if isinstance(value, Scalar) else value
+
+        if checks:
+            expressions, inputs = checks
+            check_model_static_ranges(expressions, resolve, arch=self._component.runtime.arch)
         resources = []
         names = set(plan.argument_names)
         for name, spec in self._component._workspaces.items():
             if name not in names:
                 continue  # Initialization/operation splitting owns its closure.
-            def resolve(key):
-                value = bindings[spec["inputs"][key]]
-                return value.value if isinstance(value, Scalar) else value
+            inputs = spec["inputs"]
             resources.append(dict(kind="ndarray", name=name, dtype=spec["dtype"],
                                   shape=list(local_workspace_shape(spec["shape"], resolve))))
         return plan.with_argument_resources(resources) if resources else plan
@@ -1123,7 +1175,7 @@ class ComponentInstance:
                 if not required <= self._initialized:
                     raise ValueError("Component resources require explicit consumer initialization before state initialization")
                 bindings = self._bindings(plan, values, dimensions, arguments)
-                plan = self._workspace_plan(plan, bindings)
+                plan = self._snapshot_plan(plan, bindings)
                 self._transfer_active = True
                 runtime._binding_epoch += 1
             try:

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.aot._component import Component, RuntimeValue, StaticValue
+from taichi_forge.aot._component import Component, Dimension, RuntimeValue, StaticValue
 from taichi_forge_runtime.aot import Runtime
 from tests import test_utils
 
@@ -66,6 +66,28 @@ class _State:
     def static_shape(self):
         for i in ti.static(range(getattr(self, "current").shape[0])):
             self.current[i] = 1
+
+    @ti.kernel
+    def static_offset(self):
+        for i in ti.static(range(getattr(self, "offset"))):
+            self.current[0] += i
+
+    @ti.kernel
+    def triangular(self):
+        self.current[0] = 0
+        for i in ti.static(range(self.active * (self.active + 1) // 2)):
+            self.current[0] += 1
+
+    @ti.kernel
+    def stamp(self):
+        self.current[0] = self.active
+
+    def record_shape(self, builder):
+        builder.dispatch(self.static_shape)
+        builder.dispatch(self.stamp)
+
+    def record_triangular(self, builder):
+        builder.dispatch(self.triangular)
 
     @ti.kernel
     def static_load(self):
@@ -147,12 +169,94 @@ def test_static_resources_use_original_capture_contract_and_loaded_binding(tmp_p
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_static_resource_ranges_bind_current_owner_dimensions():
+    first, second = _State(3), _State(37)
+    env, other = _environment(first), _environment(second)
+    for name in ("static_count", "static_shape"):
+        code = env.compile(getattr(first, name))
+        assert code is other.compile(getattr(second, name))
+        assert code.model_static_ranges
+        for owner, scope in ((first, env), (second, other)):
+            owner.current.fill(-1)
+            code.run(scope, owner)
+            np.testing.assert_array_equal(owner.current.to_numpy(), np.ones(owner.count, dtype=np.int32))
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_static_range_graph_checks_only_the_prepared_phase(tmp_path):
+    source = _State(3)
+    source.active = 2
+    env = _environment(source, active=Dimension("active"))
+    root = env.compile_graph(source.record_shape, operations=dict(sum=source.record_triangular))
+    module = ti.aot.Module()
+    root.export(module, "ranges")
+    path = tmp_path / "ranges.tcm"
+    module.archive(str(path))
+    source.triangular()
+    np.testing.assert_array_equal(source.current.to_numpy(), [3, 0, 0])
+    source.static_shape()
+    np.testing.assert_array_equal(source.current.to_numpy(), [1, 1, 1])
+    ti.reset()
+    with Runtime("cpu") as runtime, runtime.load_module(path) as loaded:
+        code = loaded.component("ranges")
+        with code.instantiate(dict(count=37, active=50000)) as instance:
+            instance.initialize(zero=("current",))
+            # The triangular count fits i32 but its product overflows.
+            # The same dimension is safe in the ordinary replay.
+            with instance.prepare() as replay, instance.prepare(operation="sum", dimensions=dict(active=5)) as five:
+                replay.run()
+                expected = np.ones(37, dtype=np.int32)
+                expected[0] = 50000
+                np.testing.assert_array_equal(instance.resource("current").to_numpy(), expected)
+                with pytest.raises(ValueError, match="i32 intermediate range"):
+                    instance.prepare(operation="sum")
+                five.run()
+                expected[0] = 15
+                np.testing.assert_array_equal(instance.resource("current").to_numpy(), expected)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_static_range_graph_cold_and_replay_use_one_integer_snapshot(tmp_path):
+    class Once:
+        calls = 0
+
+        def __index__(self):
+            self.calls += 1
+            assert self.calls == 1
+            return 5
+
+    owner = _State(3)
+    owner.active = 2
+    env = _environment(owner, active=RuntimeValue(ti.i32, affects_plan=True))
+    root = env.compile_graph(owner.record_triangular, setup=dict(seed=owner.record_triangular),
+                             initializer=owner.record_shape)
+    module = ti.aot.Module()
+    root.export(module, "ranges")
+    path = tmp_path / "cold.tcm"
+    module.archive(str(path))
+    ti.reset()
+    with Runtime("cpu") as runtime, runtime.load_module(path) as loaded:
+        code = loaded.component("ranges")
+        with code.instantiate(dict(count=7), configuration=dict(active=2)) as instance:
+            instance.initialize(zero=("current",))
+            with pytest.raises(ValueError, match="i32 intermediate range"):
+                instance.run_setup("seed", values=dict(active=50000))
+            instance.run_setup("seed", values=dict(active=3))
+            instance.initialize_state(values=dict(active=50000))
+            assert instance.resource("current").to_numpy()[0] == 50000
+            value = Once()
+            with instance.prepare(values=dict(active=value)) as step:
+                step.run()
+                assert instance.resource("current").to_numpy()[0] == 15
+                assert value.calls == 1
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_static_resource_selection_does_not_constant_fold_data_or_invoke_getters():
     owner = _State(3)
     env = _environment(owner, trap=RuntimeValue(ti.i32))
     for entry, message in (
-        (owner.static_count, "runtime capture self.count"),
-        (owner.static_shape, "compile-time|integer|interpreted"),
+        (owner.static_offset, "runtime capture self.offset"),
         (owner.static_load, "compile-time"),
         (owner.dynamic_name, "compile-time string"),
         (owner.unsafe_getter, "descriptor|property"),

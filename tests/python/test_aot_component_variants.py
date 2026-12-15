@@ -199,7 +199,7 @@ def test_package_owner_frontier_deduplicates_shared_child_choices(monkeypatch):
         assert kwargs["owner_type"] == "Parent"
         return [
             SimpleNamespace(kernel=kernel, key=(owner.flag, i), static={"flag": static_key(owner.flag)},
-                            objects={}, used={"child_value"})
+                            objects={}, used={"child_value"}, fixed_dependencies={})
             for i in range(3)
         ]
 

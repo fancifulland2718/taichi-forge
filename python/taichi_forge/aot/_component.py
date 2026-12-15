@@ -2859,7 +2859,9 @@ class _Capture:
                 "cannot be used in ti.static; its declaration is dynamic"
             )
         if name not in self.expressions:
-            value = self.component.read(self.owner, name)
+            # dimension_dependency already resolved the declaration. A Field
+            # shape can name a derived extent with no Python attribute.
+            value = None if isinstance(declaration, Dimension) else self.component.read(self.owner, name)
             if isinstance(declaration, FixedSNodeField):
                 schema, members, dependency = _fixed_snode_group(self.component, self.owner, declaration.group)
                 previous = self.fixed_groups.setdefault(declaration.group, schema)
@@ -3693,8 +3695,10 @@ class _ComponentCode:
         for name in self.dynamic:
             if name in self.workspaces:
                 continue
-            value = component.read(owner, name)
             declaration = component.declarations[name]
+            if isinstance(declaration, Dimension):
+                continue
+            value = component.read(owner, name)
             if isinstance(declaration, DenseField) and layouts is not None and layouts.member_access is not None:
                 layouts.validate_dense_member(declaration, value, need_compact=False)
             elif isinstance(declaration, (Array, DenseField)):
@@ -3867,15 +3871,21 @@ class _ComponentCode:
     def run(self, component, owner, *args):
         if impl.get_runtime() is not self.runtime or self.key not in self.kernel.compiled_kernels:
             raise RuntimeError("Component code belongs to a retired Runtime")
-        if not self.matches(component, owner):
+        layouts = _DenseLayoutValidation(component, owner)
+        if not self.matches(component, owner, layouts=layouts):
             raise ValueError("Component bindings do not match the compiled declaration/static dependencies")
-        self.validate_bindings(component, owner)
+        self.validate_bindings(component, owner, layouts=layouts)
         if len(args) != len(self.explicit_arguments):
             raise TypeError("Wrong number of explicit component arguments")
         from taichi_forge.lang._storage_view import ndarray_view, _scalarized_ndarray_view
         from taichi_forge_runtime._dimensions import check_model_static_ranges, local_workspace_shape
 
-        captured = {name: component.read(owner, name) for name in self.dynamic if name not in self.workspaces}
+        # Launch and range checks consume the same dimensions that matched the
+        # layout, including expressions computed from the current owner.
+        captured = {
+            name: layouts.dimension_values[name] if name in layouts.dimension_values else component.read(owner, name)
+            for name in self.dynamic if name not in self.workspaces
+        }
         check_model_static_ranges(self.model_static_ranges, captured.__getitem__)
         workspaces = {
             name: impl.ndarray(getattr(primitive_types, spec["dtype"]), local_workspace_shape(

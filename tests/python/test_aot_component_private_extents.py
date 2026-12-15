@@ -212,3 +212,32 @@ def test_component_local_tensors_are_private_to_prepared_invocations(tmp_path):
             with Runtime(backend) as runtime, runtime.load_module(bad) as loaded:
                 with pytest.raises(ValueError, match=error):
                     loaded.component("locals")
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_model_width_ones_share_the_local_workspace_path(tmp_path):
+    @ti.data_oriented
+    class Ones:
+        def __init__(self, width):
+            self.width = width
+            scope = ti.experimental.ResourceScope(self)
+            scope.dim("width")
+            scope.out = scope.field(ti.f32, shape=2)
+
+        @ti.kernel
+        def step(self):
+            for i in range(2):
+                v = ti.Vector.one(ti.f32, self.width)
+                m = ti.Matrix.one(ti.f32, 2, self.width)
+                total = 0.
+                for j in ti.static(range(self.width)):
+                    total += v[j] + m[0, j] + 2 * m[1, j]
+                self.out[i] = total + i
+
+    first = Ones(3)
+    code = Component.from_owner(first).compile(first.step)
+    for model in (first, Ones(7)):
+        env = Component.from_owner(model)
+        assert env.compile(model.step) is code
+        code.run(env, model)
+        np.testing.assert_array_equal(model.out.to_numpy(), np.arange(2) + 4 * model.width)

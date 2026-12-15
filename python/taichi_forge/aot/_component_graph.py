@@ -207,8 +207,6 @@ class _GraphCapture:
             if arg.name in managed_symbols:
                 continue
             self.explicit_argument(arg)
-        if code.model_static_ranges:
-            raise TaichiCompilationError("Model-sized static iteration in component Graphs requires snapshot guards; use a definition package")
         contract = code.contract
         for group, schema in code.fixed_groups.items():
             if self.fixed_groups.setdefault(group, schema) != schema or (
@@ -745,7 +743,7 @@ class ComponentGraph:
         return plan
 
 
-def _complete_compiler_contract(graph, contract, capture, *, lifecycle=False):
+def _complete_compiler_contract(graph, contract, capture, *, phase_boundaries=()):
     """Project existing compiled Graph effects and final native task facts.
 
     This is a cold query, not another effects analyzer or launch evaluator.
@@ -843,7 +841,20 @@ def _complete_compiler_contract(graph, contract, capture, *, lifecycle=False):
         else:
             raise TaichiCompilationError("Component compiler facts require qualified sequential/while/if regions")
 
-    control = visit(graph._spec.ir_root)
+    # Match the preserved Graph boundaries used to split the native Plan.
+    # Collect only live dispatches, once per distinct expression in a phase.
+    root = graph._spec.ir_root
+    control = dict(kind="sequence", children=[])
+    ranges = []
+    start = 0
+    for end in (*phase_boundaries, len(root.children)):
+        first = len(codes)
+        control["children"].extend(visit(child) for child in root.children[start:end])
+        ranges.append(sorted({expr for code in codes[first:] for expr in code.model_static_ranges}, key=repr))
+        start = end
+    if any(ranges):
+        contract["model_static_ranges"] = ranges
+        contract["required_capabilities"].append("component_model_static_ranges_v1")
     if len(nodes) + skipped != len(capture.codes):
         raise TaichiCompilationError("Component compiled Graph changed its entry closure")
     contract["entries"] = entries_in_order
@@ -1073,7 +1084,7 @@ def _complete_compiler_contract(graph, contract, capture, *, lifecycle=False):
                                                  else "component_native_optix_v1")
     if native_private:
         contract["required_capabilities"].append("component_native_private_arrays_v1")
-    if has_control or "internal_arguments" in contract or constraints or fixed_groups or lifecycle:
+    if has_control or "internal_arguments" in contract or constraints or fixed_groups or phase_boundaries:
         contract["version"] = 5 if constraints else 4
         contract["control"] = control
         contract.setdefault("internal_arguments", {})
@@ -1189,8 +1200,11 @@ def compile_component_graph(component, record, *args, initializer=None, setup=No
             raise TaichiCompilationError("Component lifecycle requires a preserved initialization/replay boundary")
         if operation_nodes and not preserved_prefix(operation_prefix):
             raise TaichiCompilationError("Component operations require preserved boundaries and nonempty default replay")
-        contract = _complete_compiler_contract(graph, contract, capture,
-                                               lifecycle=bool(initialization_nodes or operation_nodes))
+        boundaries = [end for _, end in setup_nodes]
+        if initialization_nodes:
+            boundaries.append(len(initialization_nodes))
+        boundaries.extend(end for _, end in operation_nodes)
+        contract = _complete_compiler_contract(graph, contract, capture, phase_boundaries=boundaries)
         # Host choices remain part of admission even if no numerical entry uses
         # them. Explicit kernel-only policy follows the final compiler closure,
         # including dead-region pruning, rather than the whole owner registry.
