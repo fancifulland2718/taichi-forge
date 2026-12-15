@@ -113,6 +113,7 @@ def expand_declarations(function, statement, scopes, *, namespace, shadowed=(), 
             "value",
             "require_le",
             "borrow",
+            "owner_reference",
         )
     )
 
@@ -219,6 +220,13 @@ def expand_declarations(function, statement, scopes, *, namespace, shadowed=(), 
                 return ast.Constant(not bool(literal(operand)))
             except _Unproven:
                 return ast.UnaryOp(ast.Not(), operand)
+        if isinstance(node, ast.IfExp):
+            # Preserve lazy layout selection. The ordinary resource analysis
+            # proves the boolean guard and both shapes before materialization.
+            choice = ast.IfExp(expression(node.test), expression(node.body), expression(node.orelse))
+            if any(isinstance(part, ast.Call) and not extent(part) for part in ast.walk(choice)):
+                raise _Unproven("conditional layouts may only call dimension operations")
+            return choice
         if isinstance(node, ast.BoolOp):
             for term in node.values:
                 value = expression(term)

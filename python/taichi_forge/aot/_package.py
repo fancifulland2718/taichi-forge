@@ -146,8 +146,10 @@ def _describe_entry_argument(argument, *, portable=False):
     return descriptor
 
 
-def _signature_failures(sources, imported_modules):
+def _signature_failures(sources, imported_modules, *, templates_resolved=True):
     """Report independent kernel signature gaps together, without compilation."""
+    from taichi_forge.types.annotations import Template
+
     failures = []
     for module, _, _, _, tree, _, _, definitions in sources:
         imported = imported_modules[module]
@@ -162,6 +164,10 @@ def _signature_failures(sources, imported_modules):
                 continue  # The normal export check reports unsupported descriptors.
             arguments = kernel.arguments[1:] if owner is not None else kernel.arguments
             for argument in arguments:
+                # A failed declaration scan stops before discover_function_inputs.
+                # Only that later analysis can prove a template input is missing.
+                if not templates_resolved and isinstance(argument.annotation, Template):
+                    continue
                 if argument.name in definition.get("function_templates", ()):
                     continue
                 try:
@@ -1844,7 +1850,7 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None):
             continue
         sources.append((name, path, relative, text, tree, kind, owners, definitions))
     if failures:
-        signatures = _signature_failures(sources, imported_modules)
+        signatures = _signature_failures(sources, imported_modules, templates_resolved=False)
         if signatures:
             failures.append("Entry signatures:\n" + "\n".join(signatures))
         raise PackageExportError("Package declaration preflight failed:\n" + "\n".join(failures))

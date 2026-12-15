@@ -1634,11 +1634,12 @@ class Model:
             load_package(runtime, output)
 
 
+@pytest.mark.parametrize("forwarded", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-def test_package_optional_constructor_reference_keeps_managed_scope(tmp_path, monkeypatch):
+def test_package_optional_constructor_reference_keeps_managed_scope(tmp_path, monkeypatch, forwarded):
     from taichi_forge_runtime.aot._package import _ResourceScope, _construction
 
-    package = _source_package(tmp_path, monkeypatch, '''
+    source = '''
 import taichi_forge as ti
 @ti.data_oriented
 class Leaf:
@@ -1661,7 +1662,13 @@ class Model:
         if ti.static(self.enabled):
             value += self.leaf.values[None]
         return value
-''')
+'''
+    if forwarded:
+        start, end = source.index("        if self.enabled:"), source.index("    @ti.kernel")
+        helper = textwrap.dedent(source[start:end])
+        source = (source[:start] + "        declare_leaf(scope, self, leaf)\n" + source[end:]
+                  + "\ndef declare_leaf(scope, self, leaf):\n" + textwrap.indent(helper, "    "))
+    package = _source_package(tmp_path, monkeypatch, source)
     output = tmp_path / 'sdk'
     manifest = ti.aot.export_package(package, output)
     with Runtime(manifest['target']) as runtime, load_package(runtime, output) as code:
@@ -11362,16 +11369,22 @@ def test_package_prepared_child_reference_requires_owner_path_and_presence(tmp_p
     assert ti.lang.impl.get_runtime().get_num_compiled_functions() == 0
 
 
-@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("guard", ["static", "direct", "forwarded"])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
-def test_package_typed_owner_preparation_rebinds_optional_input(tmp_path, monkeypatch, direct):
+def test_package_typed_owner_preparation_rebinds_optional_input(tmp_path, monkeypatch, guard):
     source = PREPARED_OWNER_INPUT_SOURCE
-    if direct:
+    if guard != "static":
         source = "import typing\n" + source.replace("source: Storage = None", "source: 'typing.Optional[Storage]' = None")
         source = source.replace("        self.has_source = False\n", "").replace(
             "        scope.static('has_source', choices=(False, True))\n", "")
         source = source.replace("        self.has_source = source is not None\n", "").replace(
             "if self.has_source:", "if source is not None:")
+    if guard == "forwarded":
+        start = source.index("        if source is not None:")
+        end = source.index("    @ti.kernel", start)
+        helper = textwrap.dedent(source[start:end])
+        source = (source[:start] + "        declare_owner(scope, source)\n" + source[end:]
+                  + "\ndef declare_owner(scope, source):\n" + textwrap.indent(helper, "    "))
     package = _source_package(tmp_path, monkeypatch, source)
     manifest = ti.aot.export_package(package, tmp_path / 'sdk')
     assert manifest['version'] == 93  # Nullable owner record used by step.
@@ -15071,7 +15084,9 @@ def test_package_declaration_helpers_reject_unproven_execution(tmp_path, monkeyp
             "        declare_layout = layout.compute\n        parent = declare_layout",
         )
     package = _source_package(tmp_path, monkeypatch, source)
-    with pytest.raises(ti.aot.PackageExportError, match="factory forwarding is unproven|binding is shadowed"):
+    reason = ("Conditional resources require an unconditional declared boolean owner static"
+              if change == "condition" else "factory forwarding is unproven|binding is shadowed")
+    with pytest.raises(ti.aot.PackageExportError, match=reason):
         ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["declaration_helpers"].effects == []
     assert sys.modules["definition_fixture.model"].constructors == 0
@@ -18317,8 +18332,34 @@ def test_package_external_dtype_rejects_unproved_choice(tmp_path, monkeypatch, c
         ti.aot.export_package(package, tmp_path / 'sdk')
 
 
+@pytest.mark.parametrize("side_effect", [False, True])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_forwarded_layout_requires_static_guard_and_dimension_branches(tmp_path, monkeypatch, side_effect):
+    source = """
+        import taichi_forge as ti
+        def declare(scope, owner, data):
+            shape = (scope.dim('rows'), 2) if owner.batched else (2,)
+            scope.borrow('data', data, external=True, dtype=ti.i32, shape=shape)
+        @ti.data_oriented
+        class Model:
+            def __init__(self, data, batched: bool):
+                self.batched = batched
+                self.rows = 2
+                scope = ti.experimental.ResourceScope(self)
+                declare(scope, self, data)
+    """
+    reason = "Field shape selection requires a declared boolean static"
+    if side_effect:
+        source = source.replace("scope.dim('rows')", "scope.value('rows', ti.i32)")
+        reason = "conditional layouts may only call dimension operations"
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match=reason):
+        ti.aot.check_package(package)
+
+
+@pytest.mark.parametrize("forwarded", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
-def test_package_external_shape_choice_preserves_rank_and_live_data(tmp_path, monkeypatch):
+def test_package_external_shape_choice_preserves_rank_and_live_data(tmp_path, monkeypatch, forwarded):
     source = '''
 import taichi_forge as ti
 @ti.data_oriented
@@ -18357,6 +18398,12 @@ class Model:
             else:
                 self.reader.out[i] = gain * self.reader.values[i]
 '''
+    if forwarded:
+        start = source.index("        shape =")
+        end = source.index("    @ti.kernel", start)
+        helper = textwrap.dedent(source[start:end]).replace("self.batched", "owner.batched")
+        source = (source[:start] + "        declare_values(scope, self, values)\n" + source[end:]
+                  + "\ndef declare_values(scope, owner, values):\n" + textwrap.indent(helper, "    "))
     package = _source_package(tmp_path, monkeypatch, source)
     options = {'artifact_format': 'bc-library'} if ti.cfg.arch == ti.cuda else {}
     manifest = ti.aot.export_package(package, tmp_path / 'sdk', **options)
@@ -20530,6 +20577,31 @@ def test_package_does_not_defer_eager_unprojected_allocations(tmp_path, monkeypa
     with pytest.raises(ti.aot.PackageExportError, match="eager Host code"):
         ti.aot.export_package(package, tmp_path / "sdk")
     assert not (tmp_path / "sdk").exists()
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_declaration_failure_defers_only_unresolved_template_diagnostics(tmp_path, monkeypatch):
+    source = """
+        import taichi_forge as ti
+        class Model: pass
+        @ti.kernel
+        def store(owner: ti.template(), array: ti.types.ndarray()):
+            array[0] = owner.value[None]
+    """
+    broken = """
+        import taichi_forge as ti
+        if False:
+            @ti.func
+            def nested(x):
+                return x
+    """
+    package = _source_package(tmp_path, monkeypatch, source, extra_modules={"broken": broken})
+    with pytest.raises(ti.aot.PackageExportError, match="declaration preflight") as failure:
+        ti.aot.check_package(package)
+    message = str(failure.value)
+    assert "definition_fixture.broken:" in message
+    assert "store argument 'array': ndarray arguments require" in message
+    assert "template input requires" not in message
 
 
 @pytest.mark.parametrize("array_annotation", ["ti.types.ndarray(ndim=1)", "ti.types.ndarray(dtype=ti.f32)"])

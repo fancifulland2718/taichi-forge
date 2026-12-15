@@ -1349,6 +1349,11 @@ def scope_declarations(
             return None
         return call.args[0].value
 
+    def owner_source(call):
+        # Resolve forwarded aliases for proof only. The Host still evaluates
+        # each original argument exactly once, in the caller's order.
+        return expand_local_type(call.args[1], {}, kind) if len(call.args) == 2 else None
+
     def optional_arm(body):
         fields, records, borrows = set(), {}, set()
         owners = set()
@@ -1405,13 +1410,14 @@ def scope_declarations(
                 fields.add(call.args[0].value)
                 borrows.add(call.args[0].value)
             elif method == "owner_reference" and isinstance(node, ast.Expr):
+                source = owner_source(call)
                 if (len(call.args) != 2 or call.keywords
                         or not isinstance(call.args[0], ast.Constant)
-                        or not (isinstance(call.args[1], ast.Name)
-                                and (call.args[1].id in typed_owner_parameters
-                                     or call.args[1].id in local_owner_types
-                                     and local_owner_types[call.args[1].id][0] < call.lineno)
-                                or declared_owner_path(call.args[1]))):
+                        or not (isinstance(source, ast.Name)
+                                and (source.id in typed_owner_parameters
+                                     or source.id in local_owner_types
+                                     and local_owner_types[source.id][0] < call.lineno)
+                                or declared_owner_path(source))):
                     return None
                 fields.add(call.args[0].value)
                 owners.add(call.args[0].value)
@@ -1472,8 +1478,9 @@ def scope_declarations(
                     or not isinstance(present[0], ast.Expr) or not isinstance(present[0].value, ast.Call)):
                 return None
             ref = present[0].value
-            if (operation(ref) != (scope, "owner_reference") or len(ref.args) != 2
-                    or not isinstance(ref.args[1], ast.Name) or ref.args[1].id != parameter):
+            source = owner_source(ref)
+            if (operation(ref) != (scope, "owner_reference")
+                    or not isinstance(source, ast.Name) or source.id != parameter):
                 return None
             statement._package_bound_owner_presence = (name, parameter)
         if name not in declarations:
@@ -1494,7 +1501,7 @@ def scope_declarations(
         return name
 
     def layout_guard(scope, choice):
-        test, invert = choice.test, False
+        test, invert = expand_local_type(choice.test, {}, kind), False
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             test, invert = test.operand, True
         identity = None
@@ -2082,10 +2089,10 @@ def scope_declarations(
         elif method == "owner_reference" and isinstance(statement, ast.Expr):
             from ._package_inputs import default_owner_call
 
-            parameter = call.args[1].id if len(call.args) == 2 and isinstance(call.args[1], ast.Name) else None
+            reference = owner_source(call)
+            parameter = reference.id if isinstance(reference, ast.Name) else None
             local = local_owner_types.get(parameter)
             selected_type = local[1] if local and local[0] < call.lineno else None
-            reference = call.args[1] if len(call.args) == 2 else None
             reference_path = []
             while isinstance(reference, ast.Attribute):
                 reference_path.insert(0, reference.attr)
