@@ -1313,8 +1313,13 @@ class ASTTransformer(Builder):
                     build_stmt(ctx, value)
                 if accumulated is not None:
                     # Python and/or select an operand, not a boolean result.
-                    node.ptr = (ti_ops.ifte(accumulated, value.ptr, accumulated) if is_and
-                                else ti_ops.ifte(accumulated, accumulated, value.ptr))
+                    # Only a u1 short-circuit operand has a unique value on
+                    # the skipped path. Spell that literal directly so a
+                    # prepare-time target test has no second use in its own
+                    # select. An integer (e.g. policy or 7) must keep its value.
+                    short = (not is_and) if accumulated.ptr.get_rvalue_type() == primitive_types.u1 else accumulated
+                    node.ptr = (ti_ops.ifte(accumulated, value.ptr, short) if is_and
+                                else ti_ops.ifte(accumulated, short, value.ptr))
                     truth = (getattr(value.ptr, "_uniform_truth", None) if is_model_value(value.ptr)
                              else bool(value.ptr))
                     if truth is not None and truth != is_and:
