@@ -5,9 +5,15 @@ from ._core.support import interpolate as interpolate
 from ._core.support import scatter_add as scatter_add
 from ._differential.brown_conrady import brown_conrady as brown_conrady
 from ._differential.brown_conrady import project_brown_conrady as project_brown_conrady
+from ._differential.hinge import dihedral_angle as dihedral_angle
+from ._differential.hinge import hinge as hinge
+from ._differential.hinge import hinge_jvp as hinge_jvp
+from ._differential.hinge import hinge_vjp as hinge_vjp
 from ._differential.perspective import perspective as perspective
 from ._differential.perspective import perspective_jvp as perspective_jvp
 from ._differential.perspective import perspective_vjp as perspective_vjp
+from ._differential.rod import turning_angle as turning_angle
+from ._differential.tri3 import principal_stretches as principal_stretches
 from ._index.morton import morton30 as morton30
 from ._index.morton import morton30_numpy as morton30_numpy
 from ._index.box_index import BoxIndex as BoxIndex

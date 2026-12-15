@@ -43,3 +43,43 @@ def query(k: ti.math.vec4, lens: ti.types.vector(5, ti.f32), side: ti.i32) -> ti
             expected = [0.5 + k1 / 8, 1 + 3 * k1 / 4, 110 + 100 * k3 / 64, 2 * np.sqrt(3) + sweep]
             np.testing.assert_allclose(result, expected, rtol=1e-6)
         np.testing.assert_array_equal(query([0] * 4, [0] * 5, 0), np.zeros(4))
+
+
+@test_utils.test(arch=ti.x64, fast_math=False, offline_cache=False)
+def test_local_geometry_replay(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import load_package
+
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "geometry_local.py").write_text(
+        """
+import taichi_forge as ti
+
+
+@ti.kernel
+def local(scale: ti.f32, rest: ti.f32) -> ti.types.vector(8, ti.f32):
+    a = ti.math.vec3(0)
+    b = ti.math.vec3(1, 0, 0)
+    c = ti.math.vec3(0, 1, 0)
+    d = ti.math.vec3(1, 0, 1)
+    h = ti.geometry.hinge(a, b, c, d, rest)
+    t = ti.geometry.dihedral_angle(c, a, b, d, rest)
+    rate = ti.geometry.hinge_jvp(h, a, a, d - b, a)
+    ga, gb, gc, gd = ti.geometry.hinge_vjp(h, 0., 0., 0., 1.)
+    bend = ti.geometry.turning_angle(-b, a, b + scale * c)
+    s = ti.geometry.principal_stretches(ti.Matrix.cols([b, scale * c]))
+    return ti.Vector([h.relative, t.relative, rate.relative, gc.z,
+                      bend.angle, bend.d0[1, 1], s.minimum, ti.cast(s.valid, ti.f32)])
+""", encoding="utf8")
+    monkeypatch.syspath_prepend(str(source))
+    monkeypatch.delitem(sys.modules, "geometry_local", raising=False)
+    model = importlib.import_module("geometry_local")
+    output = tmp_path / "package"
+    ti.aot.export_package(model, output, arch=["x64"], source_root=source,
+                          artifact_format="unified-bitcode-library", build_cache=None)
+    with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as package:
+        query = package.module("geometry_local").local
+        for scale, rest in ((0., 0.), (1e-4, 0.25), (-0.3, -0.5)):
+            expected = [-np.pi / 2 - rest, np.pi / 2 - rest, -1, -1,
+                        np.arctan(abs(scale)), -1, abs(scale), float(scale != 0)]
+            np.testing.assert_allclose(query(scale, rest), expected, rtol=2e-6, atol=1e-9)

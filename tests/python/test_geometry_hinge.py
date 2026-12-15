@@ -168,3 +168,66 @@ def test_angle_covariance_and_balance():
         out.fill(0)
         assert pull() == pytest.approx(sign * angle, abs=6e-7)
         np.testing.assert_allclose(out.to_numpy(), sign * g[order] @ R.T / 4, atol=2.0e-7)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_chain_dihedral_direction_and_derivatives():
+    # Independent chain convention: successive crosses of the three edges.
+    def chain_angle(points):
+        u, v, w = np.diff(points, axis=0)
+        n, m = np.cross(u, v), np.cross(v, w)
+        return np.arctan2(v @ np.cross(n, m) / np.linalg.norm(v), n @ m)
+
+    x, d, g = [ti.Vector.field(3, ti.f32, shape=4) for _ in range(3)]
+
+    @ti.kernel
+    def measure(rest: ti.f32) -> ti.types.vector(10, ti.f32):
+        p = ti.geometry.dihedral_angle(x[0], x[1], x[2], x[3], rest)
+        h = ti.geometry.hinge(x[1], x[2], x[0], x[3], rest)
+        j = ti.geometry.hinge_jvp(p, d[0], d[1], d[2], d[3])
+        g[0], g[1], g[2], g[3] = ti.geometry.hinge_vjp(p, 0.0, 0.0, 0.0, 1.0)
+        return ti.Vector([
+            p.raw, p.relative, p.sine + h.sine, p.cosine + h.cosine,
+            j.sine, j.cosine, j.relative, ti.cast(p.raw_ok, ti.f32), ti.cast(p.relative_ok, ti.f32),
+            ti.cast(p.status, ti.f32),
+        ])
+
+    rng = np.random.default_rng(83)
+    dx = rng.normal(size=(4, 3)).astype("f").astype(float)
+    d.from_numpy(dx.astype("f"))
+    for scale in (0.01, 1.0, 4.0):
+        points = (scale * rng.normal(size=(4, 3))).astype("f").astype(float)
+        x.from_numpy(points.astype("f"))
+        value = np.array(measure(0.125))
+        theta = chain_angle(points)
+        epsilon = scale * 1.0e-6
+        delta = epsilon * np.eye(12).reshape(12, 4, 3)
+        ref = np.array([(chain_angle(points + u) - chain_angle(points - u)) / (2 * epsilon) for u in delta])
+        rate = ref @ dx.ravel()
+        np.testing.assert_allclose(value[:4], [theta, np.angle(np.exp(1j * (theta - 0.125))), 0., 0.], atol=2.e-6)
+        np.testing.assert_allclose(value[4:7], rate * np.array([np.cos(theta), -np.sin(theta), 1.]),
+                                   rtol=1.e-5, atol=2.e-6 / scale)
+        np.testing.assert_array_equal(value[7:], [1, 1, OK])
+        np.testing.assert_allclose(g.to_numpy().ravel(), ref, rtol=1.e-5, atol=2.e-6 / scale)
+
+    # A relative angle may stay smooth on the raw cut or vice versa.
+    for angle, rest, ok in ((0., 0.25, [0, 1]), (np.pi, np.pi, [1, 0])):
+        x.from_numpy(fold(angle)[[2, 0, 1, 3]])
+        np.testing.assert_array_equal(np.array(measure(rest))[7:], [*ok, OK])
+        if not ok[1]:
+            np.testing.assert_array_equal(g.to_numpy(), 0.)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_local_hinge_thresholds_are_live():
+    @ti.kernel
+    def measure(quality: ti.f32, edge2: ti.f32, normal2: ti.f32) -> ti.types.vector(2, ti.i32):
+        a, b = ti.math.vec3(0.), ti.math.vec3(1., 0., 0.)
+        c, d = ti.math.vec3(0., 0.5, 0.), ti.math.vec3(0., 0., 0.5)
+        h = ti.geometry.hinge(a, b, c, d, 0., quality)
+        p = ti.geometry.dihedral_angle(c, a, b, d, 0., edge2, normal2)
+        return ti.Vector([h.status, p.status])
+
+    np.testing.assert_array_equal(np.array(measure(.1, .5, .1)), [OK, OK])
+    np.testing.assert_array_equal(np.array(measure(.5, 1., .1)), [SINGULAR, SINGULAR])
+    np.testing.assert_array_equal(np.array(measure(.1, .5, .25)), [OK, SINGULAR])

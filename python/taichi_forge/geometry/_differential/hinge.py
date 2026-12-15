@@ -1,4 +1,6 @@
-"""Private position differentials of oriented triangles and two-face hinges."""
+"""Local position differentials for oriented faces, hinges and open chains."""
+
+from typing import Final
 
 import numpy as np
 
@@ -17,6 +19,7 @@ __all__ = [
     "SINGULAR",
     "WINDING",
     "cross_vjp",
+    "dihedral_angle",
     "face",
     "face_jvp",
     "face_vjp",
@@ -26,7 +29,12 @@ __all__ = [
     "scatter_hinge",
 ]
 
-OK, BOUNDARY, WINDING, NONMANIFOLD, COLLAPSED, SINGULAR = range(6)
+OK: Final[int] = 0
+BOUNDARY: Final[int] = 1
+WINDING: Final[int] = 2
+NONMANIFOLD: Final[int] = 3
+COLLAPSED: Final[int] = 4
+SINGULAR: Final[int] = 5
 
 
 class HingeTable:
@@ -116,30 +124,57 @@ def face_vjp(a, b, c, area_seed, normal_seed):
 
 
 @ti.func
-def _from_faces(a, b, c, d, left, right, rest):
-    """Faces follow (a,b,c), (b,a,d). Rest is a fixed angle in radians."""
+def _dihedral(a, b, c, d, rest, orientation, min_quality, min_edge_squared, min_normal_squared):
+    """Reversing one face shifts the angle by pi but preserves its rate."""
+    edge = b - a
+    ac, bd = c - a, d - b
+    left, right = edge.cross(ac), (-edge).cross(bd)
+    edge_squared = edge.norm_sqr()
+    l2, r2 = left.norm_sqr(), right.norm_sqr()
+    status = OK
+    if l2 == 0.0 or r2 == 0.0 or edge_squared == 0.0:
+        status = COLLAPSED
+    elif not (
+        0.0 <= min_edge_squared < edge_squared < ti.math.inf
+        and 0.0 <= min_normal_squared < l2 < ti.math.inf
+        and min_normal_squared < r2 < ti.math.inf
+        and min_quality >= 0.0
+    ):
+        status = SINGULAR
+    elif min_quality > 0.0:
+        lscale = ti.max(edge_squared, ac.norm_sqr(), (c - b).norm_sqr())
+        rscale = ti.max(edge_squared, bd.norm_sqr(), (d - a).norm_sqr())
+        if not (ti.sqrt(l2) > min_quality * lscale and ti.sqrt(r2) > min_quality * rscale):
+            status = SINGULAR
+
     g0, g1, g2, g3 = ti.math.vec3(0.0), ti.math.vec3(0.0), ti.math.vec3(0.0), ti.math.vec3(0.0)
-    status = ti.max(left.status, right.status)
     sine, cosine, raw, relative = 0.0, 0.0, 0.0, 0.0
     raw_ok, relative_ok = 0, 0
     if status == OK:
-        edge = b - a
-        length = edge.norm()
+        length = ti.sqrt(edge_squared)
         axis = edge / length
-        sine = axis.dot(left.normal.cross(right.normal))
-        cosine = left.normal.dot(right.normal)
+        n0, n1 = left / ti.sqrt(l2), right / ti.sqrt(r2)
+        sine = orientation * axis.dot(n0.cross(n1))
+        cosine = orientation * n0.dot(n1)
         raw = ti.atan2(sine, cosine)
-        relative = ti.atan2(sine * ti.cos(rest) - cosine * ti.sin(rest), cosine * ti.cos(rest) + sine * ti.sin(rest))
         # Separate cut guards. The circle-valued differential survives both.
         raw_ok = ti.cast(ti.abs(raw) < ti.math.pi - 1.0e-4, ti.i32)
-        relative_ok = ti.cast(ti.abs(relative) < ti.math.pi - 1.0e-4, ti.i32)
+        if rest == 0.0:
+            relative = raw
+            relative_ok = raw_ok
+        elif ti.abs(rest) < ti.math.inf:
+            relative = ti.atan2(sine * ti.cos(rest) - cosine * ti.sin(rest), cosine * ti.cos(rest) + sine * ti.sin(rest))
+            relative_ok = ti.cast(ti.abs(relative) < ti.math.pi - 1.0e-4, ti.i32)
         # Each opposite point rotates about its projected point on the edge.
-        g2 = -(0.5 * length / left.area) * left.normal
-        g3 = -(0.5 * length / right.area) * right.normal
-        g1 = -((c - a).dot(axis) * g2 + (d - a).dot(axis) * g3) / length
+        g2 = -(length / ti.sqrt(l2)) * n0
+        g3 = -(length / ti.sqrt(r2)) * n1
+        g1 = -(ac.dot(axis) * g2 + (d - a).dot(axis) * g3) / length
         g0 = -(g1 + g2 + g3)
     return ti.Struct(
         status=status,
+        edge_squared=edge_squared,
+        left_squared=l2,
+        right_squared=r2,
         sine=sine,
         cosine=cosine,
         raw=raw,
@@ -154,8 +189,37 @@ def _from_faces(a, b, c, d, left, right, rest):
 
 
 @ti.func
-def hinge(a, b, c, d, rest):
-    return _from_faces(a, b, c, d, face(a, b, c), face(b, a, d), rest)
+def hinge(a, b, c, d, rest, min_quality=2.0**-18):
+    """Signed angle from (a,b,c) to (b,a,d) about b-a, in radians.
+
+    The dimensionless quality is twice the face area divided by the square of
+    its longest edge. Both faces must exceed min_quality. Zero disables this
+    relative threshold for callers applying their own edge and area bounds.
+    edge_squared is the squared shared length. left_squared and right_squared
+    are the squared norms of the unnormalized face normals.
+
+    With status == 0, g0 through g3 differentiate the local rotation in input
+    order. Check raw_ok and relative_ok separately before differentiating the
+    principal angles raw and relative (relative to the fixed rest angle).
+    The sine and cosine remain differentiable across either angle cut.
+    """
+    return _dihedral(a, b, c, d, rest, 1.0, min_quality, 0.0, 0.0)
+
+
+@ti.func
+def dihedral_angle(p0, p1, p2, p3, rest, min_edge_squared=1.0e-20, min_normal_squared=1.0e-20):
+    """Signed rotation from (p0,p1,p2) to (p1,p2,p3) around p2-p1.
+
+    The shared edge and both cross products must exceed their respective
+    squared-norm thresholds. Same angle flags as hinge, with g0 through g3
+    in chain order. Inputs are f32 positions and a fixed rest angle in radians.
+    """
+    h = _dihedral(p1, p2, p0, p3, rest, -1.0, 0.0, min_edge_squared, min_normal_squared)
+    return ti.Struct(
+        status=h.status, edge_squared=h.edge_squared, left_squared=h.left_squared, right_squared=h.right_squared,
+        sine=h.sine, cosine=h.cosine, raw=h.raw, relative=h.relative, raw_ok=h.raw_ok, relative_ok=h.relative_ok,
+        g0=h.g2, g1=h.g0, g2=h.g1, g3=h.g3,
+    )
 
 
 @ti.func

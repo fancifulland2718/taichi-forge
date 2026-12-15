@@ -1,9 +1,10 @@
-"""Private Tri3 differentials on a fixed physical vertex layout."""
+"""Local surface stretches and the experimental fixed-layout Tri3 view."""
 
 import taichi_forge as ti
 
 from .._core.storage import _vector_table
 from .._core.support import scatter_add
+from .._queries.triangle import _cross_parts, _split
 
 _Metric = ti.types.struct(area=ti.f32, normal=ti.math.vec3, tangent=ti.math.vec3, g1=ti.math.vec3, g2=ti.math.vec3)
 
@@ -38,13 +39,41 @@ def _matrix(a, b, g, h):
 
 
 @ti.func
-def _stretch(a, b):
-    x, y = a.dot(a), b.dot(b)
-    largest = ti.sqrt(0.5 * (x + y + ti.sqrt((x - y) ** 2 + 4.0 * a.dot(b) ** 2)))
-    smallest = 0.0
-    if largest > 0.0:
-        smallest = a.cross(b).norm() / largest
-    return ti.Vector([largest, smallest])
+def principal_stretches(F):
+    """Singular values of a local 3x2 f32 surface deformation gradient.
+
+    gram = F^T F, half_gap = (maximum^2 - minimum^2) / 2. The normal
+    follows the column order. Require positive computed area and a finite,
+    representable Gram spectrum. Ignore the other fields unless valid.
+    Equal stretches are valid and do not select a principal direction.
+    """
+    ti.static_assert(F.n == 3 and F.m == 2, "expected a 3x2 deformation gradient")
+    a, b = F[:, 0], F[:, 1]
+    gram = F.transpose() @ F
+    mean = 0.5 * gram[0, 0] + 0.5 * gram[1, 1]
+    lo, hi, gap = 0.0, 0.0, 0.0
+    normal = ti.math.vec3(0)
+    valid = False
+    if 0.0 < mean < ti.math.inf:
+        # Scale before squaring to avoid fourth powers of the input scale.
+        deviator = ti.Vector([0.5 * (gram[0, 0] - gram[1, 1]), gram[0, 1]])
+        gap = mean * (deviator / mean).norm()
+        hi = ti.sqrt(mean + gap)
+        # sigma_min * sigma_max = area, even when mean - gap rounds to zero.
+        # Split products only on thin triangles with cancelling minors.
+        cross = a.cross(b)
+        if ti.abs(cross).max() < mean * (1.0 / 256.0):
+            ah, al = _split(a)
+            bh, bl = _split(b)
+            cross = _cross_parts(ah, al, bh, bl)
+        scaled = cross / mean
+        area = scaled.norm()
+        if 0.0 < area < ti.math.inf and 0.0 < hi < ti.math.inf:
+            normal = scaled / area
+            # Rounding the area ratio separately can split a repeated root.
+            lo = hi if gap == 0.0 else ti.min(hi, area * (mean / hi))
+            valid = lo > 0.0
+    return ti.Struct(minimum=lo, maximum=hi, gram=gram, half_gap=gap, normal=normal, valid=valid)
 
 
 def _check(x, n):
@@ -100,8 +129,10 @@ class Tri3:
                 u = r.normal.cross(t)
                 a = e * r.g1.dot(t) + f * r.g2.dot(t)
                 b = e * r.g1.dot(u) + f * r.g2.dot(u)
-            self.F[i] = ti.Matrix.cols([a, b])
-            self.stretch[i] = _stretch(a, b)
+            deformation = ti.Matrix.cols([a, b])
+            self.F[i] = deformation
+            s = principal_stretches(deformation)
+            self.stretch[i] = ti.Vector([s.maximum, s.minimum])
 
     def rebase(self, rest, x):
         _check(rest, self.n)

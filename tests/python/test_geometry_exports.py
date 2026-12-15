@@ -14,7 +14,7 @@ def test_numerics_and_geometry_exports():
         ti.math.stable: "positive_square_remainder quadratic smooth_increment smooth_increment_with_norm",
         ti.linalg.small: "cofactor cofactor_jvp det_increment det_jvp factor gram_residual proper_rotation signed_svd solve",
         geo.camera: "distort project unproject",
-        geo.shell: "BOUNDARY COLLAPSED HingeTable NONMANIFOLD OK SINGULAR WINDING cross_vjp face face_jvp face_vjp hinge hinge_jvp hinge_vjp scatter_hinge",
+        geo.shell: "BOUNDARY COLLAPSED HingeTable NONMANIFOLD OK SINGULAR WINDING cross_vjp dihedral_angle face face_jvp face_vjp hinge hinge_jvp hinge_vjp scatter_hinge",
         geo.sliding: "CLIPPED GRAZING OK STALE THIN TRANSITION UNCERTAIN ZERO_DISTANCE attribute_jvp attribute_vjp contact_frame contact_jvp contact_vjp ray_frame ray_jvp ray_vjp scatter_positions",
         geo: "SphereBlocks Tri3 WorldSurface camera cylinder_path shell sliding",
     }
@@ -25,7 +25,10 @@ def test_numerics_and_geometry_exports():
     assert ti.geometry.brown_conrady is geo.camera.distort
     assert ti.geometry.project_brown_conrady is geo.camera.project
     assert ti.geometry.cylinder_path is geo.cylinder_path
-    assert not hasattr(ti.geometry, "unproject")
+    for name in ("hinge", "hinge_jvp", "hinge_vjp"):
+        assert getattr(ti.geometry, name) is getattr(geo.shell, name)
+    for name in ("HingeTable", "Tri3", "WorldSurface", "SphereBlocks", "unproject"):
+        assert not hasattr(ti.geometry, name)
     for name in (
         "BoxIndex", "GridRays", "MaterialRows", "TriangleBinding", "bind_triangles",
         "interpolate", "scatter_add", "perspective", "perspective_jvp",

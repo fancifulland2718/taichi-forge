@@ -31,6 +31,40 @@ def oracle(x, e):
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)
+def test_local_principal_stretches():
+    @ti.kernel
+    def run(F: ti.types.matrix(3, 2, ti.f32)) -> ti.types.vector(10, ti.f32):
+        s = ti.geometry.principal_stretches(F)
+        return ti.Vector([
+            s.minimum, s.maximum, s.half_gap, s.gram[0, 0], s.gram[0, 1], s.gram[1, 1],
+            s.normal[0], s.normal[1], s.normal[2], ti.cast(s.valid, ti.f32),
+        ])
+
+    rotation = np.array([[.6, -.64], [.8, .48], [0., .6]])
+    basis = np.array([[.6, -.8], [.8, .6]])
+    for small, large in (
+        (1.e-4, 1.), (2.e-4, 1.), (1.e-4, 2.e-4), (1.e-4, 1.e-4),
+        (1., 1.), (2.**-40, 2.**-39), (2.**39, 2.**40),
+    ):
+        D = np.diag([large, small])
+        for F in (np.eye(3, 2) @ D, rotation @ D @ basis):
+            x = F.astype("f").astype(float)
+            y = np.asarray(run(x.astype("f")))
+            assert y[-1] == 1
+            singular = np.linalg.svd(x, compute_uv=False)
+            gram = x.T @ x
+            normal = np.cross(x[:, 0], x[:, 1])
+            np.testing.assert_allclose(y[:2], singular[::-1], rtol=3.e-6, atol=0.)
+            np.testing.assert_allclose(y[2], np.ptp(singular**2) / 2, atol=3.e-7 * np.trace(gram))
+            if y[2] == 0:
+                assert y[0] == y[1]
+            np.testing.assert_allclose(y[3:6], gram[[0, 0, 1], [0, 1, 1]], atol=3.e-7 * np.trace(gram))
+            np.testing.assert_allclose(y[6:9], normal / np.linalg.norm(normal), atol=3.e-6)
+    for x in (np.zeros((3, 2)), np.array([[1., 2.], [3., 6.], [5., 10.]]), np.eye(3, 2) * 1.e30):
+        assert not run(x.astype("f"))[9]
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
 def test_tangent_pairing_and_mapping():
     p = np.array([[0, 0, 0], [2, 0, 0], [0.25, 0.75, 0.5], [0.5, -1, 1]], "f")
     e = np.array([[0, 1, 2], [1, 0, 3]])
