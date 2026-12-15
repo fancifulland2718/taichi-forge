@@ -43,7 +43,8 @@ from ._package_construction import (
 _DTYPES = frozenset(("f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"))
 _DECORATORS = frozenset(("kernel", "func", "real_func", "pyfunc", "data_oriented", "dataclass"))
 _PREFIX = "_forge_package_"
-_HOST_OPS = frozenset(("ndarray", "graph", "sync", "algorithms", "hardware", "Format", "Texture", "TaichiRuntimeError"))
+_HOST_OPS = frozenset(("ndarray", "graph", "sync", "algorithms", "hardware", "Format", "Texture",
+                       "TaichiRuntimeError", "dense_storage_snapshot"))
 _HOST_RESOURCE_TYPES = frozenset(("Field", "ScalarField", "MatrixField", "StructField"))
 _PRODUCER_ALLOCATIONS = frozenset(
     ("root", "FieldsBuilder", "field", "axes", "Vector.field", "Matrix.field", "Struct.field", "types.struct.field")

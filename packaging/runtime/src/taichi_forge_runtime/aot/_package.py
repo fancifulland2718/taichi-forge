@@ -122,6 +122,54 @@ class _HostAPI(SimpleNamespace):
         raise RuntimeError(f"Host frontend capability ti.{name} has no Runtime projection")
 
 
+class _PackageDenseStorage:
+    """Cold inventory of one loaded package's dense allocation roots."""
+
+    def __init__(self, package):
+        from ._dense_group import DenseSNodeGroup
+
+        runtime = package.runtime
+        with runtime._lock:
+            package._check()
+            runtime._check()
+            self._package = package
+            # Keep actual objects alive for unambiguous identity in subsequent
+            # comparisons. A FieldTree can retire its root before package close.
+            self._roots = tuple(
+                value for value in package._arrays
+                if isinstance(value, DenseSNodeGroup) and value._memory._handle is not None
+            )
+            self._groups = tuple(sorted(
+                (id(group), len(group.layout["nodes"]), group.nbytes) for group in self._roots
+            ))
+            self._epoch = runtime._binding_epoch
+
+    @property
+    def runtime_identity(self):
+        return id(self._package.runtime)
+
+    @property
+    def package_identity(self):
+        return id(self._package)
+
+    @property
+    def groups(self):
+        """Root object identity, native layout node count and root bytes."""
+        return self._groups
+
+    def check_active(self):
+        """Validate the captured roots without traversing storage on each replay."""
+        self._package._check()
+        runtime = self._package.runtime
+        runtime._check()
+        if self._epoch != runtime._binding_epoch:
+            # Retiring an unrelated array or another package is harmless.
+            with runtime._lock:
+                for group in self._roots:
+                    group._memory._check()
+                self._epoch = runtime._binding_epoch
+
+
 @dataclass(frozen=True)
 class _ProducerType:
     name: str
@@ -204,6 +252,7 @@ class _ModuleBinding:
                               SubmissionTicket=SubmissionTicket)
         self.host = _HostAPI(
             ndarray=self.ndarray,
+            dense_storage_snapshot=package.dense_storage_snapshot,
             sync=package.runtime.wait,
             algorithms=Algorithms(package),
             hardware=_HostAPI(ray=RayAPI(package), graphics=GraphicsAPI(package),
@@ -2453,6 +2502,15 @@ class LoadedPackage:
         if not self._entered:
             raise RuntimeError("Enter the package context before resolving Host modules")
         return _ModuleBinding(self).import_module(name)
+
+    def dense_storage_snapshot(self):
+        """Inspect current native Dense groups owned by this package.
+
+        Each group reports its process-local object identity, native layout
+        node count and root size in bytes. Member views, standalone ndarrays
+        and execution scratch are excluded. No device operation is submitted.
+        """
+        return _PackageDenseStorage(self)
 
     def graph_builder(self):
         """Record retained Host methods against this package's loaded entries."""
