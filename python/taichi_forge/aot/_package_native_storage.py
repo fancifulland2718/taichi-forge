@@ -176,13 +176,29 @@ def register_tree(module, builder, chain, construction, witness_scope, group, gu
                              conditions=guards, nodes=chain, dimensions=expressions)
 
 
+def bind_storage_context(module, owner, identity, groups):
+    """Associate the actual witness, including reuse, with its typed owner."""
+    registry = getattr(module, "_package_native_storage_trees", {})
+    for witness in owner._forge_package_field_trees:
+        tree = registry.get(witness.id)
+        if tree is None:
+            continue
+        item = groups[tree["group"]]
+        if item["storage_nodes"] != tree["nodes"] or item["storage_guards"] != tree["conditions"]:
+            raise ValueError("Native storage witness differs from the selected layout or guards")
+        tree.setdefault("contexts", set()).add(identity)
+
+
 def public_groups(module, manifest):
     from taichi_forge_runtime._dimensions import extent_dependencies
 
     groups = manifest.setdefault("native_storage_groups", {})
-    for tree in getattr(module, "_package_native_storage_trees", {}).values():
+    trees = getattr(module, "_package_native_storage_trees", {}).values()
+    # Publish bindings only for contexts that actually constructed this tree.
+    # The source class may have no standalone contract after input projection.
+    for tree, owner_type in ((tree, key) for tree in trees
+                             for key in sorted(tree.get("contexts", (tree["owner_type"],)))):
         group = tree["group"]
-        owner_type = tree["owner_type"]
         # Witnesses for an inherited method are bound to the concrete owner type.
         resources = manifest["owners"].get(owner_type, {})
         fields = {key: item for key, item in resources.items() if item.get("kind") == "fixed_snode_field"

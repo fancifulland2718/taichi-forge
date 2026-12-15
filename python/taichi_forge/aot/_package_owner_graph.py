@@ -791,8 +791,10 @@ class OwnerGraph:
                 remaining = remaining[len(prefix) :]
                 source = self.definitions[item["owner_type"]][2]
 
+        native_groups = {}
         for attribute, item in schema.items():
             if item.get("storage_nodes"):
+                native_groups[item["group"]] = item
                 item["storage_guards"] = {flag: static_values[flag] for flag in item["storage_flags"]}
             if "source_policy" in item:
                 policy = item["source_policy"]
@@ -968,6 +970,10 @@ class OwnerGraph:
             child_values[attribute], children[attribute] = value, (child, expanded)
         # Parent fields see each child's final extent and retain their original dtype AST.
         declarations = allocate_fields()
+        if native_groups and identity != name + "." + class_name:
+            from ._package_native_storage import bind_storage_context
+
+            bind_storage_context(self.module, owner, identity, native_groups)
         for attribute, item in schema.items():
             if item["kind"] in ("dense_field", "dimension", "borrowed_field", "host_owner_sequence"):
                 continue
