@@ -14,6 +14,7 @@ from taichi_forge.aot._component import (
     _ModelTensorField,
     Dimension,
     RuntimeValue,
+    _PlanDimension,
     RootOption,
     StaticValue,
     _digest,
@@ -135,8 +136,10 @@ class _GraphCapture:
             )
             for name, declaration in self._choices.items()
         }
-        for name in self._plan_values:
+        for name, declaration in self._plan_values.items():
             selected = _static_value(self.component.read(self.owner, name))
+            if isinstance(declaration, _PlanDimension) and selected != _static_value(declaration.plan_extent):
+                raise TaichiCompilationError(f"Plan dimension {name!r} changed after resource construction")
             configuration[name] = dict(selected=selected, choices=[selected])
         return configuration
 

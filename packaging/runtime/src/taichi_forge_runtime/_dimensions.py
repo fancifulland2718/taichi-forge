@@ -22,7 +22,7 @@ def validate_extent(expression):
             valid = len(args) == 1 and type(args[0]) is int and 0 <= args[0] <= 2**31 - 1
         elif op == "target_mask":
             valid = len(args) == 1 and type(args[0]) is int and 0 < args[0] < 1 << len(PORTABLE_TARGETS)
-        elif op == "ceil_pow2":
+        elif op in ("ceil_pow2", "exp2"):
             valid = len(args) == 1
             if valid:
                 visit(args[0], depth + 1)
@@ -74,6 +74,12 @@ def evaluate_extent(expression, resolve, *, max_value=2**63 - 1, min_value=0, ar
             if minimum < 0:
                 raise ValueError("A power-of-two dimension minimum must be nonnegative")
             result = 1 << (max(1, minimum) - 1).bit_length()
+        elif op == "exp2":
+            exponent = evaluate(args[0])
+            # Bound *before* shifting, including for untrusted serialized input.
+            if not 0 <= exponent <= 30:
+                raise ValueError("Dimension exp2 requires an exponent in [0, 30]")
+            result = 1 << exponent
         elif op == "if_layout":
             result = evaluate(args[1] if evaluate(args[0]) else args[2])
         elif op == "select":
@@ -221,6 +227,14 @@ class Extent:
 
     def __floordiv__(self, other):
         return self._binary("floordiv", other)
+
+    def exp2(self):
+        """Return 2**self in the nonnegative i32 extent domain."""
+        expression = ("exp2", self.expression)
+        if self.expression[0] == "const":
+            # A recorded plan keeps the ordinary constant constraint ABI.
+            return Extent(("const", evaluate_extent(expression, None)))
+        return Extent(expression)
 
     def maximum(self, other):
         return self._binary("max", other)

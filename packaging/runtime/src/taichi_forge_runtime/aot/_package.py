@@ -1273,7 +1273,9 @@ class _ResourceScope:
             raise ValueError("static_dtype choices must be primitive DSL types")
         self.static(name, choices=choices, kernel_only=kernel_only)
 
-    def dim(self, name):
+    def dim(self, name, *, affects_plan=False):
+        if type(affects_plan) is not bool:
+            raise TypeError("Dimension affects_plan requires a bool")
         if not isinstance(name, str) or not name.isidentifier():
             raise ValueError("A dimension requires an explicit owner attribute name")
         value = operator.index(getattr(self._owner, name))
@@ -2183,6 +2185,7 @@ class LoadedPackage:
                 102,
                 103,
                 104,
+                105,
             )
             or manifest.get("kind") != "forge_definition_package_prototype"
         ):
@@ -2232,6 +2235,11 @@ class LoadedPackage:
             for schema in manifest.get("owners", {}).values() for item in schema.values()
         ):
             raise ValueError("Conditional external inputs require definition package version 90")
+        if manifest["version"] < 105 and any(
+            member.get("kind") == "dimension" and member.get("affects_plan")
+            for owner in manifest["owners"].values() for member in owner.values()
+        ):
+            raise ValueError("Plan dimensions require definition package version 105")
         if manifest["version"] < 89 and any(
             member.get("external") and member.get("dtype_policy")
             for owner in manifest["owners"].values() for member in owner.values()

@@ -168,6 +168,16 @@ ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 
 ## 模型输入与资源
 
+当非负 i32 计数决定图中记录的操作次数时，可用 `scope.dim("steps", affects_plan=True)` 声明。
+定义包保留符号关系，在 Prepare 绑定模型。具体 Graph 记录选定次数。已录制的 Component
+导出时固定该计划值与对应尺寸，更换输入大小不能自动延长原计划。
+
+例如二叉归约可声明 `width = scope.dim("count")` 和
+`levels = scope.dim("steps", affects_plan=True)`。声明表后使用
+`scope.require_le("fits", width, levels.exp2(), when="table")`，需要恰好覆盖时再声明反向不等式。
+i32 尺寸要求指数在 `[0, 30]` 内。`affects_plan` 必须是布尔字面量。
+这些新尺寸声明需要定义包版本 105。原有声明和已冻结的常量约束沿用原有格式。
+
 父对象构造设备存储和引用该存储的只读视图时，要同时保留两个子对象的声明。
 例如先用 `scope.buffer = Storage(n)` 分配，再用 `scope.view = View(self.buffer)` 组合。
 视图可以通过 `scope.owner_reference("source", source)` 表达借用关系。

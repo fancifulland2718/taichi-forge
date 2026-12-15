@@ -341,6 +341,13 @@ class RuntimeValue:
 
 
 @dataclass(frozen=True)
+class _PlanDimension(RuntimeValue):
+    # Keep the construction fact out of the numerical schema and cache keys.
+    # A concrete Graph must still match the extent used by its constraints.
+    plan_extent: int = 0
+
+
+@dataclass(frozen=True)
 class Array:
     dtype: object
     ndim: int

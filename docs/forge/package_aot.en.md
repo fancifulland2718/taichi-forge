@@ -212,6 +212,20 @@ ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 
 ## Model inputs and resources
 
+Use `scope.dim("steps", affects_plan=True)` when a nonnegative i32 count determines
+the number of recorded operations. A definition package carries the symbolic
+dimension into Prepare. Each concrete Graph records the selected count. When
+exporting an already recorded Component, the compiler fixes this plan value and
+its extent, so changing the input size cannot silently extend the recorded plan.
+
+For a binary reduction, declare `width = scope.dim("count")` and
+`levels = scope.dim("steps", affects_plan=True)`. After declaring the table,
+use `scope.require_le("fits", width, levels.exp2(), when="table")` and the
+reverse inequality if all levels are required. The exponent must be in
+`[0, 30]` for an i32 extent. Specify `affects_plan` as a literal boolean.
+These new dimension declarations require definition package version 105.
+Existing declarations and frozen constant constraints keep their earlier format.
+
 When an owner constructs device storage and a view of that storage, declare both children.
 For example, assign `scope.buffer = Storage(n)` followed by `scope.view = View(self.buffer)`.
 The view can declare `scope.owner_reference("source", source)`. Export retains the types and

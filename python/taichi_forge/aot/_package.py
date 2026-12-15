@@ -1526,6 +1526,8 @@ def _host_projection(
             return self.generic_visit(node)
 
         def visit_Call(self, node):
+            if getattr(node, "_package_plan_extent", False):
+                self.minimum_version = max(self.minimum_version, 105)
             if (qualified_kind(node.func, kind) in ("lang.misc.is_extension_supported", "is_extension_supported")
                     and len(node.args) == 2 and not node.keywords and backend_query(node.args[0], kind)
                     and qualified_kind(node.args[1], kind) == "extension.data64"):

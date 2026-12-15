@@ -840,6 +840,8 @@ def scope_declarations(
             }
             return
         if existing is not None and existing["kind"] == spec["kind"] == "dimension":
+            if existing.get("affects_plan") != spec.get("affects_plan"):
+                fail(module, node, f"Conflicting dimension plan role {name!r}")
             # Two explicit groups may use the same owner count. Provenance of
             # its declaration does not create a different dimension value.
             if spec.get("expression"):
@@ -1164,8 +1166,15 @@ def scope_declarations(
                 if len(node.args) == 1
                 else None
             )
-            if len(node.args) != 1 or node.keywords or not isinstance(name, str) or not name.isidentifier():
+            if len(node.args) != 1 or not isinstance(name, str) or not name.isidentifier():
                 fail(module, node, "ResourceScope.dim requires a literal owner attribute name")
+            if node.keywords:
+                if (method != "dim" or len(node.keywords) != 1 or node.keywords[0].arg != "affects_plan"
+                        or not isinstance(node.keywords[0].value, ast.Constant)
+                        or type(node.keywords[0].value.value) is not bool):
+                    fail(module, node, "ResourceScope.dim affects_plan requires a literal bool")
+                # The Host records the plan after binding this ordinary count.
+                node._package_plan_extent = True
             if node.lineno < scopes[scope].lineno:
                 fail(module, node, "Dimension declaration precedes its resource scope")
             allowed.add(id(node.func.value))
@@ -1182,6 +1191,7 @@ def scope_declarations(
                     dtype="i32",
                     scope_allocation=origin(scope),
                     **({"path": list((*path, name))} if path else {}),
+                    **({"affects_plan": True} if node.keywords and node.keywords[0].value.value else {}),
                 ),
                 node,
             )
@@ -1238,6 +1248,15 @@ def scope_declarations(
                 extent_namespaces[id(result)] = extent_namespaces.get(id(left), set()) | extent_namespaces.get(
                     id(right), set()
                 )
+                return result
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "exp2" and not node.args and not node.keywords):
+            exponent = dimension(node.func.value, bindings, selection_scope)
+            if isinstance(exponent, Extent):
+                node._package_plan_extent = True
+                result = exponent.exp2()
+                extent_objects.append(result)
+                extent_namespaces[id(result)] = extent_namespaces.get(id(exponent), set())
                 return result
         if (
             isinstance(node, ast.Call)

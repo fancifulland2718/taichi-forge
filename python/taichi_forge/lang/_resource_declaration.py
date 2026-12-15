@@ -49,6 +49,7 @@ class ResourceScope:
 
     struct_member_initialization = True
     optional_owner_references = True
+    plan_dimensions = True
     whole_struct_borrows = True
 
     def __init__(self, owner, *, builder=None, initialization="consumer_explicit"):
@@ -131,6 +132,7 @@ class ResourceScope:
             previous = values[name]["declaration"]
             if (
                 previous.schema != declaration.schema
+                or getattr(previous, "plan_extent", None) != getattr(declaration, "plan_extent", None)
                 or getattr(previous, "affects_plan", False) != getattr(declaration, "affects_plan", False)
             ) or (
                 isinstance(declaration, StaticValue)
@@ -192,16 +194,31 @@ class ResourceScope:
             raise ValueError("Static dtype choices require actual qualified DSL primitive types")
         self._declare_value(name, StaticValue(choices=choices, kernel_only=kernel_only))
 
-    def dim(self, name):
+    def dim(self, name, *, affects_plan=False):
+        """Declare a count, optionally fixing it when a concrete Graph is recorded.
+
+        A plan dimension is a nonnegative i32 plan value in a frozen component.
+        Its extent denotes the recorded count, so constraints can check a new
+        model against that plan. Definition packages have no recorded plan at
+        produce time and keep it symbolic until the Host constructs the model.
+        """
+        if type(affects_plan) is not bool:
+            raise TypeError("Dimension affects_plan requires a bool")
         if not isinstance(name, str) or not name.isidentifier():
             raise ValueError("A dimension requires an explicit owner attribute name")
-        if name in self._registry.get("values", {}):
+        if not affects_plan and name in self._registry.get("values", {}):
             raise ValueError(f"Normal attribute {name!r} already has a value role")
         # Counts may be zero; Field extents are independently required positive.
         # Accessing the owner here also catches misspelled declarations early.
         value = operator.index(getattr(self._owner, name))
         if not 0 <= value <= 2**31 - 1:
             raise ValueError(f"Dimension {name!r} is outside the i32 count range")
+        if affects_plan:
+            from taichi_forge.aot._component import _PlanDimension
+            from taichi_forge.types.primitive_types import i32
+
+            self._declare_value(name, _PlanDimension(i32, affects_plan=True, plan_extent=value))
+            return Extent(("const", value))
         caller = inspect.currentframe().f_back
         self._registry["dimensions"].setdefault(name, (caller.f_code.co_filename, caller.f_lineno))
         del caller
