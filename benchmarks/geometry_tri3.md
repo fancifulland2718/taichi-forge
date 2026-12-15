@@ -80,7 +80,9 @@ for mode, expected in (("equal", .5), ("reference", .9), ("current", 18/19)):
 
 Run `python -m benchmarks.geometry_tri3 cuda` or use cpu or vulkan.
 The benchmark compares a fused hand kernel for valid faces, refreshing
-both geometry tables, and refreshing current geometry alone. It times
+both geometry tables, and refreshing current geometry alone. All three
+paths use `ti.geometry.principal_stretches` in descending order. The hand
+kernel independently constructs the deformation gradient. It times
 resident results and six output downloads separately. Each operation has
 two warmups and 24 rotating synchronized samples. The nonuniform cylinder
 test excludes both open end rings from curvature statistics.

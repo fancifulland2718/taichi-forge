@@ -5,8 +5,8 @@ import json
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._differential.hinge import HingeTable, _from_faces, face, hinge, hinge_jvp
-from taichi_forge.geometry._core.storage import _field
+from taichi_forge.geometry import hinge, hinge_jvp
+from taichi_forge.geometry.experimental import shell
 
 from benchmarks.geometry_chain import once, timed
 from benchmarks.geometry_ray_precision import identity
@@ -48,11 +48,35 @@ def _hand(a, b, c, d, rest):
     return raw, relative, ok, x, y, z, w
 
 
+@ti.func
+def _cached_hinge(a, b, c, d, left, right, rest):
+    # Benchmark only. Reuse the oriented face metrics prepared for this frame.
+    raw, relative, sine, cosine = 0.0, 0.0, 0.0, 0.0
+    g0, g1, g2, g3 = ti.math.vec3(0.0), ti.math.vec3(0.0), ti.math.vec3(0.0), ti.math.vec3(0.0)
+    raw_ok, relative_ok = 0, 0
+    if left.status == shell.OK and right.status == shell.OK:
+        length = (b - a).norm()
+        axis = (b - a) / length
+        sine, cosine = axis.dot(left.normal.cross(right.normal)), left.normal.dot(right.normal)
+        raw = ti.atan2(sine, cosine)
+        relative = ti.atan2(sine * ti.cos(rest) - cosine * ti.sin(rest), cosine * ti.cos(rest) + sine * ti.sin(rest))
+        raw_ok = ti.cast(ti.abs(raw) < ti.math.pi - 1.0e-4, ti.i32)
+        relative_ok = ti.cast(ti.abs(relative) < ti.math.pi - 1.0e-4, ti.i32)
+        g2 = -(0.5 * length / left.area) * left.normal
+        g3 = -(0.5 * length / right.area) * right.normal
+        g1 = -((c - a).dot(axis) * g2 + (d - a).dot(axis) * g3) / length
+        g0 = -(g1 + g2 + g3)
+    return ti.Struct(
+        sine=sine, cosine=cosine, raw=raw, relative=relative, raw_ok=raw_ok, relative_ok=relative_ok,
+        g0=g0, g1=g1, g2=g2, g3=g3,
+    )
+
+
 def profile(p, t, reps=24, amplitude=0.001):
     p = np.asarray(p, "f")
     n = len(p)
     (mesh, init) = once(lambda: ti.Mesh(p, t))
-    (topo, build) = once(lambda: HingeTable(mesh.faces))
+    (topo, build) = once(lambda: shell.HingeTable(mesh.faces))
     faces = len(t)
     h = topo.count
     assert h
@@ -66,7 +90,9 @@ def profile(p, t, reps=24, amplitude=0.001):
     seeds.from_numpy((rng.uniform(-1.0, 1.0, size=(8, h)) / np.sqrt(n)).astype("f"))
 
     def allocate():
-        return _field(topo.rows), ti.types.struct(area=ti.f32, normal=ti.math.vec3, status=ti.i32).field(shape=len(t))
+        rows = ti.Vector.field(2, ti.i32, shape=h)
+        rows.from_numpy(np.ascontiguousarray(topo.rows, dtype=np.int32))
+        return rows, ti.types.struct(area=ti.f32, normal=ti.math.vec3, status=ti.i32).field(shape=faces)
 
     (rows, metrics), cache_ms = once(allocate)
 
@@ -79,7 +105,7 @@ def profile(p, t, reps=24, amplitude=0.001):
     def prepare():
         for f in range(faces):
             i, j, k = mesh.faces.indices(f)
-            m = face(x[i], x[j], x[k])
+            m = shell.face(x[i], x[j], x[k])
             metrics.area[f] = m.area
             metrics.normal[f] = m.normal
             metrics.status[f] = m.status
@@ -96,7 +122,7 @@ def profile(p, t, reps=24, amplitude=0.001):
             return hinge(x[a], x[b], x[c], x[d], 0.17)
         else:
             j, l = rows[i]
-            return _from_faces(x[a], x[b], x[c], x[d], metrics[j], metrics[l], 0.17)
+            return _cached_hinge(x[a], x[b], x[c], x[d], metrics[j], metrics[l], 0.17)
 
     @ti.kernel
     def run(mode: ti.template(), forward: ti.template(), backward: ti.template(), num: ti.i32):

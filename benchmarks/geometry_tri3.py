@@ -5,7 +5,8 @@ import json
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._differential.tri3 import Tri3, _stretch
+from taichi_forge.geometry import principal_stretches
+from taichi_forge.geometry.experimental import Tri3
 
 from benchmarks.geometry_chain import once, timed
 from benchmarks.geometry_ray_precision import identity
@@ -97,8 +98,10 @@ def profile(p, e, x, scalar, reps):
             c = x[ids.z] - x[ids.x]
             first = b / d0.norm()
             second = (c - first * d1.dot(t)) / d1.dot(bit)
-            a.F[i] = ti.Matrix.cols([first, second])
-            a.stretch[i] = _stretch(first, second)
+            deformation = ti.Matrix.cols([first, second])
+            a.F[i] = deformation
+            stretches = principal_stretches(deformation)
+            a.stretch[i] = ti.Vector([stretches.maximum, stretches.minimum])
             raw = b.cross(c)
             twice = raw.norm()
             normal = raw / twice

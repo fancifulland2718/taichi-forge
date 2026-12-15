@@ -6,6 +6,15 @@ from pathlib import Path
 import taichi_forge as ti
 
 
+def test_geometry_benchmark_entry_points_import():
+    # Resolve the repository's module entry points without initializing a device.
+    subprocess.run(
+        [sys.executable, "-c", "from benchmarks import geometry_hinge, geometry_tri3, geometry_turn"],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+    )
+
+
 def test_experimental_import_is_lazy():
     subprocess.run(
         [

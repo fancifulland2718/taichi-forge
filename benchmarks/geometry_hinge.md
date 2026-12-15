@@ -80,7 +80,9 @@ that is the intended observation.
 Run `python -m benchmarks.geometry_hinge cuda` with cpu or vulkan as
 alternatives. Use `--resolution 32` or `--resolution 128` to isolate
 one grid. The benchmark checks a hand-expanded kernel, inlined local
-operators and a face cache refreshed once per frame. Each direction has
+operators and a face cache refreshed once per frame. The cached comparison
+uses a benchmark-local evaluator over experimental `shell.face` metrics.
+The inline path calls the public `ti.geometry.hinge`. Each direction has
 its own output. Forward and transpose timings exclude cache preparation.
 Full timings include position update, clearing, optional preparation,
 fused evaluation and a synchronized two-scalar readback. The benchmark
