@@ -335,6 +335,11 @@ def project(owner, environment, schema):
             _source_scope_alias(declarations, paths, source_paths, alias_name, alias_path, original_name)
             source_paths[alias_name] = original_path(tuple(paths[original_name]))
             if item.get("source_presence"):
+                # The allocation owner proves presence when the supplied Field
+                # is bound. Only the borrower's own guards select a kernel.
+                # Reapplying provider-local predicates here loses their owner
+                # ancestry and multiplies otherwise identical consumer code.
+                inherited_guards = {}
                 original = declarations[alias_name]
                 declarations[alias_name] = (
                     _ModelTensorField(original.dtype, original.shape, original.group, original.element_shape)

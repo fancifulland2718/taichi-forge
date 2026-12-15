@@ -13,7 +13,10 @@ def warp_sum(value, dtype: template() = ti.f32, broadcast: template() = True):
     Supply explicit zeros for padding. With broadcast=False only lane 0
     has the sum. Integer intermediates must fit i32.
     """
-    ti.static_assert(impl.current_cfg().arch == ti.cuda)
+    # In a portable capture the enclosing CUDA branch has a symbolic target.
+    # Keep the CUDA intrinsics in that branch for target admission at prepare.
+    if ti.static(not impl.inside_portable_capture()):
+        ti.static_assert(impl.current_cfg().arch == ti.cuda)
     ti.static_assert(dtype == ti.f32 or dtype == ti.i32)
     result = ti.cast(value, dtype)
     mask = ti.u32(0xFFFFFFFF)

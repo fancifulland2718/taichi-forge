@@ -215,3 +215,129 @@ def key(x: ti.i32) -> ti.u32:
     ti.reset()
     with Runtime("x64") as runtime, load_package(runtime, changed) as package:
         assert package.host.key(3) == 0
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_warp_sum_uses_the_prepared_target(tmp_path, monkeypatch):
+    model = _model(tmp_path, monkeypatch, """\
+import taichi_forge as ti
+from taichi_forge.algorithms import warp_sum
+@ti.kernel
+def run(y: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    if ti.static(ti.lang.impl.current_cfg().arch == ti.cuda):
+        ti.loop_config(block_dim=32)
+        for lane in range(32):
+            y[lane] = warp_sum(lane, ti.i32)
+    else:
+        for lane in range(32):
+            y[lane] = lane
+""")
+    ti.aot.export_package(model, tmp_path / "sdk", artifact_format="unified-bitcode-library")
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, tmp_path / "sdk") as library:
+        out = runtime.ndarray("i32", (32,))
+        library.host.run(out)
+        assert out.to_numpy().tolist() == list(range(32))
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_conditional_struct_and_borrowed_member_have_distinct_guards(tmp_path, monkeypatch):
+    model = _model(tmp_path, monkeypatch, """\
+import taichi_forge as ti
+
+@ti.data_oriented
+class Rows:
+    def __init__(self, soft: bool):
+        self.soft = soft
+        s = ti.experimental.ResourceScope(self)
+        s.static("soft", choices=(False, True))
+        s.values = s.field(ti.i32, shape=2)
+        if self.soft:
+            s.extra = s.struct_field(dict(scale=ti.i32), shape=2)
+
+    @ti.kernel
+    def fill(self, x: ti.i32):
+        for i in range(2):
+            row = self.extra[i]
+            row.scale = x + i
+            self.extra[i] = row
+
+@ti.data_oriented
+class Storage:
+    def __init__(self, active: bool, soft: bool):
+        self.active = active
+        s = ti.experimental.ResourceScope(self)
+        s.static("active", choices=(False, True))
+        if self.active:
+            s.rows = Rows(soft)
+
+@ti.data_oriented
+class Reader:
+    def __init__(self, storage: Storage, read: bool):
+        self.read = read
+        s = ti.experimental.ResourceScope(self)
+        s.owner_reference("storage", storage)
+        s.static("read", choices=(False, True))
+        if self.read:
+            s.borrow("scale", self.storage.rows.extra.scale, source_scope=True)
+
+    @ti.kernel
+    def sample(self) -> ti.i32:
+        x = 0
+        if ti.static(self.read):
+            x = self.scale[1]
+        return x
+""")
+    out = tmp_path / "sdk"
+    m = ti.aot.export_package(model, out, artifact_format="unified-bitcode-library")
+    entries = m["base"]["entries"].values()
+    assert sum("internal_numerics.Reader.sample" in entry["definitions"] for entry in entries) == 2
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, out) as library:
+        host = library.host
+        cold = host.Storage(False, False)
+        assert host.Reader(cold, False).sample() == 0
+        hard = host.Storage(True, False)
+        assert host.Reader(hard, False).sample() == 0
+        with pytest.raises(ValueError, match="missing or ambiguous"):
+            hard.rows.fill(4)
+        with pytest.raises((ValueError, AttributeError)):
+            host.Reader(hard, True)
+        warm = host.Storage(True, True)
+        warm.rows.fill(6)
+        assert host.Reader(warm, True).sample() == 7
+        assert host.Reader(warm, False).sample() == 0
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_local_field_helper_reuses_the_owner_scope(tmp_path, monkeypatch):
+    model = _model(tmp_path, monkeypatch, """\
+import taichi_forge as ti
+
+def declare_state(scope):
+    scope.mass = scope.field(dtype=ti.i32, shape=scope.dim("n"))
+    scope.x = scope.vector_field(3, dtype=ti.i32, shape=scope.dim("n"))
+    scope.M = scope.matrix_field(2, 2, dtype=ti.i32, shape=scope.dim("n"))
+
+@ti.data_oriented
+class Body:
+    def __init__(self, n: int):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        declare_state(scope)
+
+    @ti.kernel
+    def run(self) -> ti.i32:
+        total = 0
+        for i in self.mass:
+            self.mass[i] = 2
+            self.x[i] = ti.Vector([1, 2, 3])
+            self.M[i] = ti.Matrix([[4, 5], [6, 7]])
+            total += self.mass[i] + self.x[i][2] + self.M[i][1, 1]
+        return total
+""")
+    out = tmp_path / "sdk"
+    ti.aot.export_package(model, out, artifact_format="unified-bitcode-library")
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, out) as library:
+        for n in (3, 7):
+            assert library.host.Body(n).run() == 12 * n

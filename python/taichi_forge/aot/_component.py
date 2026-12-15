@@ -2814,7 +2814,7 @@ class _Capture:
                     and ctx is not None
                     and not ctx.is_in_static_scope()
                     and isinstance(declaration, (_ConditionalDenseField, _ConditionalModelTensorField,
-                                                 _ConditionalOwnerRecord, _ChoiceRecord, _LayoutArray))
+                                                 _ConditionalRecord, _ChoiceRecord, _LayoutArray))
                 ):
                     self.missing_resource = name
                     raise TaichiCompilationError(f"Numerical entry requires resource or owner self.{'.'.join(path)}")

@@ -103,6 +103,9 @@ def expand_declarations(function, statement, scopes, *, namespace, shadowed=(), 
     operations = frozenset(
         (
             "record",
+            "field",
+            "vector_field",
+            "matrix_field",
             "dim",
             "parent_dim",
             "derived_dim",
