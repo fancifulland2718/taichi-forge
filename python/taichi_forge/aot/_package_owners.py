@@ -74,6 +74,7 @@ def resolve_owners(sources, imported, owner_schema, fail):
 
     def inherited_allocation_order(cls, base, methods, overrides):
         """Follow self-only allocation hooks invoked by the effective constructor."""
+        replaced = frozenset(overrides)
         local = {method.name: method for method in methods}
         inherited = {}
         for declaring in cls.__mro__:
@@ -90,7 +91,9 @@ def resolve_owners(sources, imported, owner_schema, fail):
                            and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
                            and call.func.value.id == "self"), key=lambda call: (call.lineno, call.col_offset))
 
-        if not inherited or not any(call.func.attr in inherited for method in methods for call in receiver_calls(method)):
+        if not overrides and (not inherited or not any(
+            call.func.attr in inherited for method in methods for call in receiver_calls(method)
+        )):
             return methods
         ordered, seen = [], set()
         module = classes[base][0]
@@ -103,6 +106,10 @@ def resolve_owners(sources, imported, owner_schema, fail):
                 fail(origin, method, "Construction resource methods must have one call site")
             seen.add(method.name)
             ordered.append(method)
+            if method in replaced:
+                # Python dispatch replaced the entire base body with a
+                # proven leaf. Its nested allocations are unreachable.
+                return
             sites = construction_call_sites(method, conditions)
             for call in receiver_calls(method):
                 name = call.func.attr
@@ -130,6 +137,7 @@ def resolve_owners(sources, imported, owner_schema, fail):
         return ordered
 
     bound_hooks = {}
+    constructor_receivers = {}
 
     def constructor_schema(cls, start=0):
         mro = cls.__mro__
@@ -164,12 +172,12 @@ def resolve_owners(sources, imported, owner_schema, fail):
                 if (override is None or override.decorator_list
                         or tuple(inspect.signature(actual).parameters) != ("self",)):
                     fail(name, method, "Allocation hook must have an ordinary bound receiver")
-                # The base constructor records each allocation hook at its call
-                # site. A nested hook would also change that original call graph.
+                # A replacement must itself be a leaf. Reconstructing order
+                # below drops any children of the displaced base hook.
                 if any(isinstance(call, ast.Call) and (
                         isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
                         and call.func.value.id == "self" or isinstance(call.func, ast.Name) and call.func.id == "super")
-                       for body in (override, method) for call in ast.walk(body)):
+                       for call in ast.walk(override)):
                     fail(name, method, "Overridden nested allocation hooks require their own constructor contract")
                 if any(isinstance(part, ast.Return) and part is not override.body[-1] for part in ast.walk(override)):
                     fail(name, method, "Overridden allocation hooks require a single construction path")
@@ -273,6 +281,10 @@ def resolve_owners(sources, imported, owner_schema, fail):
                     implicit_groups.add(group)
         if any(len(group_frames[group]) > 1 for group in implicit_groups):
             fail(name, constructor, "Fields allocated by multiple constructors require separate native group contracts")
+        # An inherited allocation hook alone does not execute the declaring
+        # constructor. Keep the exact frame receivers for lexical factories.
+        concrete_module, concrete_node, *_ = classes[cls]
+        constructor_receivers.setdefault(constructor, set()).add(concrete_module + "." + concrete_node.name)
         # Projection needs the original allocation sites even for a plain
         # resource mixin. This is metadata, not an additional application decorator.
         if base in templates:
@@ -302,7 +314,6 @@ def resolve_owners(sources, imported, owner_schema, fail):
                 ) != description({k: v for k, v in item.items() if not (constant_override and k == "value")}):
                     fail(name, node, "Cooperative construction has incompatible resource projections: " + key)
                 local[key] = copy.deepcopy(item)
-            concrete_module, concrete_node, *_ = classes[cls]
             tree._package_construction_owners.setdefault(node.name, set()).add(
                 concrete_module + "." + concrete_node.name
             )
@@ -314,7 +325,6 @@ def resolve_owners(sources, imported, owner_schema, fail):
             tree = trees[name]
             if not hasattr(tree, "_package_construction_owners"):
                 tree._package_construction_owners = {}
-            concrete_module, concrete_node, *_ = classes[cls]
             tree._package_construction_owners.setdefault(node.name, set()).update(
                 (name + "." + node.name, concrete_module + "." + concrete_node.name)
             )
@@ -408,6 +418,8 @@ def resolve_owners(sources, imported, owner_schema, fail):
                         )
             pending.append((schemas, name, node, schema, entries, effective))
 
+    for constructor, receivers in constructor_receivers.items():
+        constructor._package_constructor_receivers = tuple(sorted(receivers))
     del constructor_schema  # Release the recursive walk's MRO and syntax references.
 
     def group_shared_hooks(schema, module, node):

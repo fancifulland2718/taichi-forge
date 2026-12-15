@@ -372,7 +372,7 @@ def layout_owner(environment, owner_paths, name):
 
 
 class OwnerGraph:
-    def __init__(self, sources, imported, module, *, field_trees, build_cache=None):
+    def __init__(self, sources, imported, module, *, field_trees, build_cache=None, function_inputs=None):
         from ._package_input_families import source_class
         from taichi_forge.lang.impl import static
 
@@ -454,7 +454,18 @@ class OwnerGraph:
                 for parameter, paths in inputs.items():
                     self._method_input_paths[identity, id(node), parameter] = paths
                 summaries[method] = inputs[names[0]]
-            self._device_paths[identity] = frozenset(path for paths in summaries.values() for path in paths)
+            paths = {path for members in summaries.values() for path in members}
+            # Free entries with one receiver use this same owner witness.
+            # A child may only be read inside a forwarded @func, with no
+            # corresponding method on the receiver. Include that exact read
+            # before slicing the child's resources, even on a warm build.
+            for call in (function_inputs or {}).get(identity, ()):
+                node, receiver = call["node"], call["receiver"]
+                if call["owner_inputs"] or (identity, id(node), receiver) in self._method_input_paths:
+                    continue
+                paths.update(reads._parameter(identity, node, receiver, frozenset(), (), False))
+                paths.update(map(tuple, call["resources"].values()))
+            self._device_paths[identity] = frozenset(paths)
         validated = set()
         for identity in self.definitions:
             self._validate(identity, (), validated)

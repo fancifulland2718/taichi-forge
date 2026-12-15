@@ -126,7 +126,7 @@ def _code(function, node):
 
 def calls(sources, imported, fail):
     from ._package_function_inputs import module_call_sites
-
+    from ._package_input_families import source_class
     from ._package_factory_inputs import constructor_calls
 
     factories = {
@@ -134,27 +134,41 @@ def calls(sources, imported, fail):
         for *_, tree, kind, schemas, definitions in sources
         for function, recipe in tree._package_closure_factories.items()
     }
+    if not factories:
+        return {}
+    # A lexical constructor can run on a derived class with a different
+    # Field layout or a projected input family. Use its actual resource schema.
+    contexts = {}
+    for module, _, _, _, tree, _, schemas, _ in sources:
+        for key, schema in schemas.items():
+            source = module + "." + source_class(tree, key)
+            contexts.setdefault(source, []).append((module + "." + key, schema))
     result, covered = {}, set()
     inactive = set()
     for module, _, _, _, tree, _, schemas, _ in sources:
         inactive.update((module, name) for name in getattr(tree, "_package_inactive_constructor_calls", ()))
         for owner in tree.body:
-            if not isinstance(owner, ast.ClassDef) or owner.name not in schemas:
+            if not isinstance(owner, ast.ClassDef):
                 continue
             constructor = next((n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
             if constructor is None:
                 continue
-            try:
-                inputs, observed = constructor_calls(
-                    constructor,
-                    schemas[owner.name],
-                    vars(imported[module]),
-                    lambda value: factories.get(value) if _callable(value) else None,
-                )
-            except (ValueError, TypeError, SyntaxError) as error:
-                fail(module, constructor, str(error))
-            result.setdefault(module + "." + owner.name, []).extend(inputs)
-            covered.update(observed)
+            receivers = getattr(constructor, "_package_constructor_receivers", (module + "." + owner.name,))
+            for identity, schema in (item for key in receivers for item in contexts.get(key, ())):
+                try:
+                    inputs, observed = constructor_calls(
+                        constructor,
+                        schema,
+                        vars(imported[module]),
+                        lambda value: factories.get(value) if _callable(value) else None,
+                    )
+                except (ValueError, TypeError, SyntaxError) as error:
+                    fail(module, constructor, str(error))
+                if not observed:
+                    # Factory call sites are lexical, only their inputs vary.
+                    break
+                result.setdefault(identity, []).extend(inputs)
+                covered.update(observed)
         for call in module_call_sites(tree):
             if id(call) not in covered:
                 target = _source_value(call.func, vars(imported[module]))

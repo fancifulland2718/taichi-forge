@@ -50,7 +50,7 @@ def audit_imports(filename, *, source_root=None, roots=()):
     return audit_source_imports(dict(candidates, **selected), roots=roots, selected=selected, aliases=aliases)
 
 
-def _runtime_import_nodes(tree):
+def _inactive_type_checking_suites(tree):
     """Skip only proven stdlib TYPE_CHECKING arms, retaining ordinary branches.
 
     Any rebinding (including a nested argument) makes the name conservative.
@@ -62,8 +62,7 @@ def _runtime_import_nodes(tree):
         or isinstance(s, ast.Import) and any(a.name == 'typing' for a in s.names)
         for s in tree.body
     ):
-        yield from ast.walk(tree)
-        return
+        return {}
     nodes = tuple(ast.walk(tree))
     bindings = {}
     for node in nodes:
@@ -99,10 +98,8 @@ def _runtime_import_nodes(tree):
                     constants[name] = statement.lineno
                 elif isinstance(statement, ast.Import) and alias.name == 'typing':
                     modules[name] = statement.lineno
-    pending = [tree]
-    while pending:
-        node = pending.pop()
-        yield node
+    inactive = {}
+    for node in nodes:
         if isinstance(node, ast.If):
             test, negated = node.test, False
             if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
@@ -114,9 +111,23 @@ def _runtime_import_nodes(tree):
                   and isinstance(test.value, ast.Name)):
                 line = modules.get(test.value.id)
             if line is not None and line < node.lineno:
-                pending.extend(reversed([node.test, *(node.body if negated else node.orelse)]))
-                continue
-        pending.extend(reversed(list(ast.iter_child_nodes(node))))
+                inactive[node] = "orelse" if negated else "body"
+    return inactive
+
+
+def _runtime_import_nodes(tree):
+    inactive = _inactive_type_checking_suites(tree)
+    if not inactive:
+        yield from ast.walk(tree)
+        return
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        yield node
+        if node in inactive:
+            pending.extend(reversed([node.test, *(node.body if inactive[node] == "orelse" else node.orelse)]))
+        else:
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 def _lazy_facade_body(tree):

@@ -284,6 +284,13 @@ class _Choice:
 
 
 @dataclass(frozen=True)
+class _FieldTuple:
+    """An immutable sequence of already-proven Field sources."""
+
+    items: tuple
+
+
+@dataclass(frozen=True)
 class _AbsentMember:
     """No member/call exists on the absent arm of an optional owner."""
 
@@ -740,10 +747,12 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
             from taichi_forge.types.ndarray_type import NdarrayType
 
             kinds = owner_annotation_types(annotation, namespace)
-            if kinds and all(classes.get(kind.__module__ + "." + kind.__qualname__) is kind
-                             for kind in kinds):
+            # Constructor inputs may give a single source class several
+            # declared layouts. Preserve their complete tuples, not a guessed
+            # receiver or a product of the individual input fields.
+            if kinds and all(kind in class_contexts for kind in kinds):
                 root = identity + ":" + parameter
-                choices = tuple(_Owner(kind.__module__ + "." + kind.__qualname__, root) for kind in kinds)
+                choices = tuple(_Owner(context, root) for kind in kinds for context in class_contexts[kind])
                 return choices[0] if len(choices) == 1 else _Choice((identity, name, parameter), choices)
             elif isinstance(declared, NdarrayType):
                 descriptor = describe_annotation(declared)
@@ -753,6 +762,32 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                         and not declared.needs_grad):
                     element = type_spec(declared.dtype, imported[function.__module__])
                     return _FieldABI(json.dumps(element, sort_keys=True), declared.ndim)
+
+    def typed_inputs(function, identity, name, initial):
+        inputs = dict(initial)
+        node = functions[function][1]
+        for parameter in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            if parameter.arg in initial or parameter.annotation is None:
+                continue
+            fact = annotation_fact(parameter.annotation, function, identity, name, parameter.arg)
+            if fact is not None:
+                inputs[parameter.arg] = fact
+        if not initial and not any(isinstance(item, (_Owner, _Choice)) for item in inputs.values()):
+            return  # A free Host forwarder needs a real declared receiver.
+        for parameter, fact in inputs.items():
+            if isinstance(fact, _FieldABI):
+                host_array_inputs.setdefault(function, {})[parameter] = fact
+        if preparation_receivers is None:
+            for parameter in inspect.signature(function).parameters:
+                inputs.setdefault(parameter, _UnboundInput((identity, name, parameter)))
+        for context in _choice_contexts(inputs):
+            pending.append((function, context, (function,), None))
+
+    if resource_inventory is None and preparation_receivers is None:
+        for function, (module, node) in functions.items():
+            if (function.__qualname__ == node.name and function.__module__ == module
+                    and not node.decorator_list):
+                typed_inputs(function, module + '.' + node.name, node.name, {})
 
     for identity, cls in classes.items():
         if resource_inventory is not None:
@@ -766,26 +801,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                 if inspect.isfunction(function) and function in functions:
                     parameters = list(inspect.signature(function).parameters)
                     if parameters and parameters[0] == "self":
-                        inputs = {"self": _Owner(identity)}
-                        # Public recording methods may receive their builder
-                        # from the consumer instead of a call in this package.
-                        # Use the explicit API type, never the parameter name
-                        # or the spelling of a dispatch method. Read the AST
-                        # so postponed annotations need no eval/import hooks.
-                        node = functions[function][1]
-                        for parameter in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                            if parameter.arg == "self" or parameter.annotation is None:
-                                continue
-                            fact = annotation_fact(parameter.annotation, function, identity, name, parameter.arg)
-                            if fact is not None:
-                                inputs[parameter.arg] = fact
-                                if isinstance(fact, _FieldABI):
-                                    host_array_inputs.setdefault(function, {})[parameter.arg] = fact
-                        if preparation_receivers is None:
-                            for parameter in parameters[1:]:
-                                inputs.setdefault(parameter, _UnboundInput((identity, name, parameter)))
-                        for context in _choice_contexts(inputs):
-                            pending.append((function, context, (function,), None))
+                        typed_inputs(function, identity, name, {"self": _Owner(identity)})
 
     inventory = set()
     if resource_inventory is not None:
@@ -1013,7 +1029,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                 return _Host(method.__func__)
             if inspect.isfunction(method) and method in kernels:
                 return _Kernel(method, receiver)
-            if resource_inventory is not None and inspect.isfunction(method) and method in functions:
+            if inspect.isfunction(method) and method in functions:
                 return _Host(method, receiver)
         if resource_inventory is not None and isinstance(receiver, _Record):
             method = static_member(receiver.cls, name, None)
@@ -1468,6 +1484,9 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 return cached_inventories[key]
                     if isinstance(expression, (ast.Tuple, ast.List)):
                         items = tuple(child(item) for item in expression.elts)
+                        if (resource_inventory is None and isinstance(expression, ast.Tuple)
+                                and items and all(isinstance(v, (_Resource, _FieldABI)) for v in items)):
+                            return _FieldTuple(items)
                         return (_SourceDomain(items) if resource_inventory is not None
                                 and getattr(expression, '_package_source_domain', False) else items)
                     if isinstance(expression, ast.Constant) and (
@@ -1478,11 +1497,19 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                         left, right = child(expression.left), child(expression.right)
                         if isinstance(left, _Literal) and isinstance(right, _Literal) and type(left.value) is type(right.value) is str:
                             return _Literal(left.value + right.value)
-                    if resource_inventory is not None and isinstance(expression, ast.Subscript):
-                        parent, index = child(expression.value), child(expression.slice)
-                        if isinstance(parent, _Literal) and type(parent.value) is tuple and isinstance(index, _Literal) and type(index.value) is int:
+                    if isinstance(expression, ast.Subscript):
+                        index = child(expression.slice)
+                        if isinstance(index, _Literal) and type(index.value) is int:
+                            parent = child(expression.value)
+                            if isinstance(parent, _UnboundInput):
+                                # A typed caller still has to prove this tuple
+                                # projection at the very same kernel call site.
+                                return parent
                             try:
-                                return _Literal(parent.value[index.value])
+                                if isinstance(parent, _FieldTuple):
+                                    return parent.items[index.value]
+                                if resource_inventory is not None and isinstance(parent, _Literal) and type(parent.value) is tuple:
+                                    return _Literal(parent.value[index.value])
                             except IndexError:
                                 return None
                     if isinstance(expression, ast.Dict):
@@ -1781,7 +1808,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                     if isinstance(root, ast.Name) and root.id in local_names:
                         if isinstance(expression, ast.Name):
                             item = value(expression, visiting, bindings)
-                            if isinstance(item, _Kernel):
+                            if isinstance(item, (_Kernel, _Host)):
                                 return item.function, item.receiver
                         if isinstance(expression, ast.Attribute):
                             receiver = value(expression.value, visiting, bindings)
@@ -2015,6 +2042,8 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                     for argument in call.args:
                         if isinstance(argument, ast.Starred):
                             items = value(argument.value)
+                            if isinstance(items, _FieldTuple):
+                                items = items.items
                             if isinstance(items, tuple) and not unknown_position:
                                 values.extend(items)
                             else:
@@ -2022,7 +2051,14 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 unknown_position = True
                         elif not unknown_position:
                             values.append(value(argument))
-                    if unknown_expansion and callee in kernels:
+                    # A positional spread after the last template cannot
+                    # change its binding. Keep Python arity/type validation at
+                    # the real call. Never infer a template through *args or
+                    # allow **kwargs to supply a hidden argument.
+                    if unknown_expansion and callee in kernels and (
+                        any(k.arg is None for k in call.keywords)
+                        or not set(kernels[callee][2]).issubset(tuple(inspect.signature(callee).parameters)[:len(values)])
+                    ):
                         failures.append(f"{module}:{call.lineno}: free Kernel inputs require explicit argument sources")
                         invalid.add(callee)
                         return

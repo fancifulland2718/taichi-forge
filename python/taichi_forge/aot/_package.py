@@ -768,6 +768,7 @@ def _host_projection(
 
         def __init__(self):
             self.producer_only = []
+            self.optional_imports = set()
             self.host_functions = []
             self.runtime_requirements = set()
             self.uses_algorithms = False
@@ -986,6 +987,15 @@ def _host_projection(
                     replacements.append(ast.Import([alias]))
             return replacements
 
+        def visit_Try(self, node):
+            # Only a direct import probe with its own ImportError fallback
+            # can opt into the consumer's frontend-free import boundary.
+            if (len(node.handlers) == 1 and isinstance(node.handlers[0].type, ast.Name)
+                    and node.handlers[0].type.id == "ImportError"
+                    and all(isinstance(stmt, ast.ImportFrom) for stmt in node.body)):
+                self.optional_imports.update(node.body)
+            return self.generic_visit(node)
+
         def visit_ImportFrom(self, node):
             origin = import_origin(node)
             if host_contexts is not None:
@@ -1098,6 +1108,20 @@ def _host_projection(
                             )
                             for a in node.names
                         ]
+                if (node in self.optional_imports and node.module.startswith(("taichi.lang.", "taichi_forge.lang."))
+                        and all(a.name != "*" for a in node.names)):
+                    # Keep ordinary projections (e.g. Ndarray) above. An
+                    # unavailable implementation detail raises ImportError
+                    # through the same boundary as importlib.import_module.
+                    return [
+                        ast.Assign(
+                            [ast.Name(a.asname or a.name, ast.Store())],
+                            ast.Attribute(ast.Call(
+                                ast.Attribute(ast.Name(_PREFIX + "runtime", ast.Load()), "dynamic_import", ast.Load()),
+                                [ast.Constant(node.module)], []), a.name, ast.Load()),
+                        )
+                        for a in node.names
+                    ]
                 _fail(module, node, "frontend submodule imports require further Host projection support")
             if not node.level and internal_import(origin):
                 if any(a.name == "*" for a in node.names):
@@ -1211,7 +1235,7 @@ def _host_projection(
             return node
 
         def visit_FunctionDef(self, node):
-            nonlocal kind
+            nonlocal kind, namespace
             preparation = getattr(node, "_package_free_preparation", None)
             if preparation is not None:
                 identity, receiver, normalized = preparation
@@ -1237,9 +1261,7 @@ def _host_projection(
             if definition is None:
                 if host_contexts is not None and self.owner is None:
                     node = host_contexts.project_definition(module, node)
-                previous = kind
-                local = decorator_resolver(node)
-                kind = lambda expression: local(expression) or previous(expression)
+                previous, outer_namespace = kind, namespace
                 try:
                     # Defaults, annotations and decorators execute in the outer
                     # scope, unlike the deferred body of ordinary Host methods.
@@ -1247,6 +1269,18 @@ def _host_projection(
                     node.decorator_list = [self.visit(d) for d in node.decorator_list]
                     if node.returns is not None:
                         node.returns = self.visit(node.returns)
+                    # The same lexical frontend imports used to classify a
+                    # type expression must also be visible to resolve_type.
+                    # Keep them out of defaults and out of sibling methods.
+                    local = decorator_resolver(node)
+                    kind = lambda expression: local(expression) or previous(expression)
+                    for statement in node.body:
+                        if isinstance(statement, ast.Import):
+                            for alias in statement.names:
+                                if alias.name in ("taichi", "taichi_forge"):
+                                    import taichi_forge as frontend
+
+                                    namespace = {**namespace, alias.asname or alias.name: frontend}
                     self.host_functions.append(".".join(n for n in (self.owner, node.name) if n))
                     try:
                         groups = (
@@ -1307,7 +1341,7 @@ def _host_projection(
                         self.host_functions.pop()
                     return node
                 finally:
-                    kind = previous
+                    kind, namespace = previous, outer_namespace
             if definition.get("error_interface"):
                 return self.generic_visit(project_error_interface(node, module + "." + definition["name"]))
             if definition.get("closure_definition"):
@@ -1435,7 +1469,9 @@ def _host_projection(
                 return ast.copy_location(
                     ast.Attribute(ast.Name(_PREFIX + "runtime", ast.Load()), "written_resources", ast.Load()), node
                 )
-            if role in ("aot.Component", "aot.Module") and isinstance(node.ctx, ast.Load):
+            # Window creation belongs to the frontend. Offscreen consumers
+            # can use the rest of a package, but cannot construct its UI.
+            if role in ("aot.Component", "aot.Module", "ui.Window", "ui.Gui", "ui.Canvas") and isinstance(node.ctx, ast.Load):
                 self.minimum_version = max(self.minimum_version, 9)
                 self.producer_only.append(dict(module=module, operation=role, line=node.lineno))
                 return ast.copy_location(
@@ -1779,6 +1815,12 @@ def _host_projection(
             # typed numerical call tuples. Changing that discovery syntax can
             # lose receiver provenance for Host-selected Kernel references.
             select_target_branches(host_tree, kind, builder._arch.name, module, _fail, include_host=True)
+        # Host projection follows the same proven TYPE_CHECKING guards
+        # as source discovery. Keep annotation imports in the producer AST.
+        from taichi_forge.tools._host_inventory import _inactive_type_checking_suites
+
+        for statement, arm in _inactive_type_checking_suites(host_tree).items():
+            setattr(statement, arm, [ast.copy_location(ast.Pass(), statement)] if arm == "body" else [])
         projected = projector.visit(host_tree)
         factory_definitions = {fact["definition"] for fact in tree._package_factory_declarations}
 
@@ -2223,7 +2265,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             module._package_storage_cache = cache
     from ._package_owner_graph import OwnerGraph, owner_bindings, layout_owner
 
-    owner_graph = OwnerGraph(sources, imported_modules, module, field_trees=compilation.field_trees, build_cache=cache)
+    owner_graph = OwnerGraph(sources, imported_modules, module, field_trees=compilation.field_trees,
+                             build_cache=cache, function_inputs=function_inputs)
     # Configuration classification belongs to the definition producer, not
     # the CUDA function-library storage format. All specialization-capable IR
     # routes must project the same numeric predicates and query resources

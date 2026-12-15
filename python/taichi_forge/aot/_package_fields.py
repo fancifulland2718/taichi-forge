@@ -222,6 +222,17 @@ def construct_fields(
                 expression = expression.value
             spec = next((item for key, item in schema.items() if item.get("path", [key]) == path), {})
             if not spec.get("static_dtype"):
+                if spec.get("kind") == "static":
+                    # A kernel selector does not define a unique storage ABI.
+                    # Report the unresolved Field type at export, without
+                    # sampling a selector or restricting ordinary construction.
+                    from ._package import PackageExportError
+
+                    location = ".".join(witness_scope[:2]) if witness_scope else type(owner).__name__
+                    raise PackageExportError(
+                        f"{location}.{name}: Field type depends on static selector self.{'.'.join(path)}. "
+                        "A tensor axis needs a declared model dimension or a definition constant."
+                    )
                 return None
             if len(spec["choices"]) != 1:
                 raise ValueError("Field layout requires one fixed dtype; numerical dtype choices cannot change its ABI")
