@@ -19,7 +19,7 @@ namespace capi {
 // A strided view needs the target compiler's proof when it is first bound.
 class DeferredArrayLayouts {
  public:
-  virtual const std::vector<std::vector<int>> &resolve_array_layouts() = 0;
+  virtual bool supports_affine_array(const std::vector<int> &path) = 0;
  protected:
   ~DeferredArrayLayouts() = default;
 };

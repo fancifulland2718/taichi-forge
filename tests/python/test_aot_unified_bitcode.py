@@ -3024,3 +3024,57 @@ def test_import_only_preflight_uses_cached_requests_and_refreshes_edits(tmp_path
     assert changed == ["params.py"] and edited != before
     assert sorted(visited) == ["model.py", "params.py", "params.py"]
     assert snapshots["params"][1].body[0].value.value == 3
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_strides_are_proven_per_argument(tmp_path):
+    """A compact sibling must not force a second lowering for an affine view."""
+    from contextlib import closing
+    import numpy as np
+    from taichi_forge._lib import core
+    from taichi_forge_runtime.aot import AotError, Runtime
+
+    arch = ti.cfg.arch
+    ti.init(arch=ti.cpu, offline_cache=False)
+
+    @ti.kernel
+    def increment(x: ti.types.ndarray(ti.i32, 1), other: ti.types.ndarray(ti.i32, 1)):
+        for i in range(x.shape[0]):
+            x[i] += other[i]
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    prototype = ti.ndarray(ti.i32, 16)
+    producer.add_kernel(increment, template_args={
+        "x": ti.experimental.ndarray_view(prototype, slices=(slice(0, 16, 2),)),
+        "other": ti.ndarray(ti.i32, 8),
+    })
+    path = tmp_path / "mixed.tcm"
+    producer.archive(str(path))
+    builder = ti.FieldsBuilder()
+    builder.dense(ti.i, 8).place(ti.field(ti.i32), ti.field(ti.i32))
+    schema = core.DenseSNodeSchema.capture(builder.ptr, []).to_json()
+    builder.finalize()
+    ti.reset()
+    with Runtime(arch.name) as runtime, runtime.load_module(path) as library:
+        kernel = library.kernel("increment")
+        with runtime.dense_snode_group(schema, {}) as group, closing(runtime.ndarray("i32", (8,))) as right:
+            left = group.member([[0, 0]], "i32")
+            pad = group.member([[0, 1]], "i32")
+            pad.fill(77)
+            left.from_numpy(np.arange(8, dtype=np.int32))
+            right.from_numpy(np.arange(8, dtype=np.int32) + 1)
+            with ti.compile_profile() as profile:
+                with kernel.bind(left, right).prepare(specialize=True) as call:
+                    call.submit().wait()
+            expected = np.arange(8, dtype=np.int32) * 2 + 1
+            np.testing.assert_array_equal(pad.to_numpy(), np.full(8, 77))
+            np.testing.assert_array_equal(left.to_numpy(), expected)
+            stages = [row["path"].split("/")[-1] for row in profile.records(include_python=False)]
+            assert "cpp.unified.prepare.lower_array_layouts" not in stages
+            with ti.compile_profile() as fallback:
+                for _ in range(2):
+                    with pytest.raises(AotError, match="compiler-proven runtime stride"):
+                        kernel.bind(right, left).prepare(specialize=True)
+            assert sum(int(row["calls"]) for row in fallback.records(include_python=False)
+                       if row["path"].endswith("cpp.unified.prepare.lower_array_layouts")) == 1
+            np.testing.assert_array_equal(left.to_numpy(), expected)

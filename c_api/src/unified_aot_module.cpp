@@ -6,6 +6,7 @@
 
 #include "taichi_core_impl.h"
 #include "argument_binding.h"
+#include "taichi/analysis/gather_snode_tree_dependencies.h"
 #include "taichi/aot/specialization.h"
 #include "taichi/codegen/llvm/unified_kernel_reader.h"
 #include "taichi/ir/analysis.h"
@@ -56,18 +57,25 @@ template <typename BackendKernel>
 class DeferredLayoutKernel final : public BackendKernel, public DeferredArrayLayouts {
  public:
   template <typename... Args>
-  DeferredLayoutKernel(std::function<ArrayPaths()> load_layouts, Args &&...args)
-      : BackendKernel(std::forward<Args>(args)...), load_layouts_(std::move(load_layouts)) {}
+  DeferredLayoutKernel(ArrayPaths proven, std::function<ArrayPaths()> load_layouts, Args &&...args)
+      : BackendKernel(std::forward<Args>(args)...),
+        proven_(std::move(proven)), load_layouts_(std::move(load_layouts)) {}
 
-  const ArrayPaths &resolve_array_layouts() override {
+  bool supports_affine_array(const std::vector<int> &path) override {
+    // An unrelated compact or unused parameter cannot invalidate the proof
+    // for this path. Keep the target pass for unresolved accesses only.
+    if (std::find(proven_.begin(), proven_.end(), path) != proven_.end())
+      return true;
     std::call_once(once_, [&] {
+      TI_COMPILE_PROFILER("cpp.unified.prepare.lower_array_layouts");
       layouts_ = load_layouts_();
       load_layouts_ = {};
     });
-    return layouts_;
+    return std::find(layouts_.begin(), layouts_.end(), path) != layouts_.end();
   }
 
  private:
+  const ArrayPaths proven_;
   std::once_flag once_;
   std::function<ArrayPaths()> load_layouts_;
   ArrayPaths layouts_;
@@ -766,6 +774,9 @@ class UnifiedModule final : public aot::Module {
   std::unique_ptr<aot::Kernel> deferred(const std::string &name, Kernel &kernel,
                                         const CompileConfig &cfg) {
     const auto &caps = runtime_.get().get_caps();
+    // The unbound reader has inlined the selected helper graph. Reuse
+    // its typed accesses before the temporary IR is retired.
+    auto proven = irpass::analysis::gather_kernel_runtime_dependencies(*kernel.ir).runtime_affine_arrays;
     auto load_layouts = [this, name, cfg] {
       auto &program = runtime_.get_unified_compiler();
       const auto &target_caps = runtime_.get().get_caps();
@@ -786,7 +797,7 @@ class UnifiedModule final : public aot::Module {
       abi.args_type = kernel.args_type;
       abi.args_size = kernel.args_size;
       return std::make_unique<DeferredLayoutKernel<llvm_aot::KernelImpl>>(
-          std::move(load_layouts), launcher_.get(), KernelLaunchHandle{}, arch(), name, abi, ArrayPaths{},
+          std::move(proven), std::move(load_layouts), launcher_.get(), KernelLaunchHandle{}, arch(), name, abi, ArrayPaths{},
           [this, name, cfg] { return register_llvm(*materialize(name, cfg)); });
     }
 #ifdef TI_WITH_VULKAN
@@ -799,7 +810,7 @@ class UnifiedModule final : public aot::Module {
       slot->compiled_params = std::make_unique<gfx::GfxRuntime::RegisterParams>(std::move(params));
     };
     registrations_.push_back(registration);
-    return std::make_unique<DeferredLayoutKernel<gfx::KernelImpl>>(std::move(load_layouts),
+    return std::make_unique<DeferredLayoutKernel<gfx::KernelImpl>>(std::move(proven), std::move(load_layouts),
                                              graphics_, std::move(binding), nullptr,
                                              std::vector<uint32_t>{}, std::move(registration));
 #else
