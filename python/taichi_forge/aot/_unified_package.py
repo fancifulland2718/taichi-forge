@@ -636,8 +636,10 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
         record = json.loads(receipt.read_bytes())
         record["output"] = str(output)
         inputs = record.pop("link_inputs", None)
+        # Slices cannot replace an entire library. They can still supply its
+        # packed units to the next producer through the indexed snapshot.
+        record["tcm_sha256"] = archive_digest
         if inputs is not None:
-            record["tcm_sha256"] = archive_digest
             record["link"] = hashlib.sha256(_bytes([inputs, archive_digest, record["entry_blocks"]])).hexdigest()
         directory.mkdir(parents=True, exist_ok=True)
         for field, filename in (("catalog", "roots.tcb"), ("helpers", "helpers.tcb"), ("calls", "calls.tcb")):

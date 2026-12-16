@@ -745,6 +745,38 @@ def test_grouped_unified_units_relink_only_changed_blocks(tmp_path):
     assert link("incremental.tcm", seed, {"0"}).read_bytes() == link("clean.tcm").read_bytes()
 
 
+def test_slice_cache_restores_packed_units_without_authorizing_archive_reuse(tmp_path):
+    from types import SimpleNamespace
+    from taichi_forge.aot._unified_package import _record_leaf_cache, _restore_leaf_cache, _reuse_archive
+    from taichi_forge.aot._unified_unit_blocks import block_name, stripe_units
+
+    directory = tmp_path / "build"
+    bodies = directory / "bodies"
+    bodies.mkdir(parents=True)
+    for name in ("helpers.tcb", "roots.tcb"):
+        (bodies / name).write_bytes(name.encode("ascii"))
+    stats = dict(version=3, context="producer", link_inputs=None)
+    (directory / "portable-statistics.json").write_text(json.dumps(stats), encoding="utf8")
+    (directory / "portable-declarations.json").write_text("{}", encoding="utf8")
+    output = tmp_path / "slice"
+    output.mkdir()
+    units = (b"first", b"second")
+    group = tuple((hashlib.sha256(unit).hexdigest(), len(unit)) for unit in units)
+    with zipfile.ZipFile(output / "code.tcm", "w") as archive:
+        archive.writestr(block_name(group), stripe_units(units))
+        archive.writestr("unified_llvm.json", json.dumps(dict(version=3, unit_blocks=[group])))
+    digest = hashlib.sha256((output / "code.tcm").read_bytes()).hexdigest()
+    cache = tmp_path / "cache"
+    _record_leaf_cache(cache, directory, output, digest)
+    replay = tmp_path / "replay"
+    replay.mkdir()
+    previous = _restore_leaf_cache(cache / "unified", replay, SimpleNamespace(object_context="producer"))
+    assert previous["tcm_sha256"] == digest and "link" not in previous
+    members = (replay / "bodies/baseline-members.index").read_text(encoding="ascii").splitlines()
+    assert set(members) == {"code_units/" + key + ".bc" for key, _ in group}
+    assert not _reuse_archive(previous, ["other"], replay / "baseline.tcm", replay / "code.tcm")
+
+
 def test_unified_incremental_cache_keys_follow_compiler_stages(tmp_path, monkeypatch):
     import taichi_forge_runtime
     from taichi_forge.aot._package_build_cache import PackageBuildCache
