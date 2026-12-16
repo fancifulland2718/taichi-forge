@@ -17115,7 +17115,7 @@ def test_package_required_resource_can_select_nondefault_borrow_layout(tmp_path,
             unsupported.step(4)
 
 
-@test_utils.test(arch=ti.cuda, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_rejected_layout_retires_capture_before_next_selection(tmp_path, monkeypatch):
     import weakref
     from taichi_forge.aot._component import _Capture

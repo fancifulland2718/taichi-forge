@@ -208,9 +208,10 @@ class PackageCompilation(FunctionLibrary):
         code.kernel.compiled_kernels.pop(code.key)
         code.kernel.kernel_cpp = None
         self._release_functions(self._retain_functions(code))
-        # Lowering contexts can form Python cycles through AST/Expr objects.
-        # Release their reference-internal builder leases before native GC.
-        gc.collect(1)
+        # Automatic GC is paused, so the lowering cycles are still young.
+        # On CPython 3.14 an incremental collection (1) can defer even those
+        # cycles. Collect young objects explicitly before sweeping native IR.
+        gc.collect(0)
         code.runtime.collect_unused_kernel_definitions(force=True)
 
     def symbol(self, code):
@@ -234,7 +235,7 @@ class PackageCompilation(FunctionLibrary):
         # Failed captures never publish their states. Keep the last successful
         # closure intact, retiring only definitions created by the failed try.
         self._release_functions(self._retained_definitions())
-        gc.collect(1)
+        gc.collect(0)
         kernel.runtime.collect_unused_kernel_definitions(force=True)
 
     def __exit__(self, *exception):
