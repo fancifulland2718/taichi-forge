@@ -8,7 +8,7 @@ Unproven structural uses keep the ordinary finite specialization contract.
 import ast
 import copy
 import re
-from types import FunctionType
+from types import FunctionType, ModuleType
 
 from taichi_forge.lang.ast._uniform_schedule import (
     _bound, helper_call_name, scalar_statement, schedule_value_parameters, terminal_value_branch,
@@ -121,16 +121,18 @@ class StaticPreparation:
                         if item['kind'] == 'dense_field' for flag in item.get('conditions', ())} if portable else set()
         functions = []
         function_globals = {}
-        helper_names = {}
+        namespaces = {}
+        # Use the same override order as the owner graph. An inherited body
+        # may run on several classes with different implementations of a call.
+        receivers = {}
+        for methods in self._method_implementations.values():
+            for implementation in methods.values():
+                receivers.setdefault(implementation, []).append(methods)
+        self._qualified_calls = {}
         for module, _, _, _, tree, kind, _, _ in sources:
             namespace = vars(imported_modules[module]) if imported_modules and module in imported_modules else {}
             numeric_finals = {name for name, value in namespace.items()
                               if type(value) in (bool, int, float) and _module_final(namespace, name)}
-            # An explicit import can use another local name for a numerical
-            # helper. Keep the definition edge without inspecting Host objects.
-            renamed = {name: fn.__name__ for name, fn in namespace.items()
-                       if isinstance(fn, FunctionType) and getattr(fn, '_is_taichi_function', False)
-                       and name != fn.__name__}
             tree_parents = _suite_parents(tree)
             for function in ast.walk(tree):
                 # Name-based closure analysis must not mistake a shadowing
@@ -168,10 +170,14 @@ class StaticPreparation:
                 identity = module + "." + ".".join(names)
                 if len(names) > 1:
                     self._task_context_methods.add(identity)
-                if renamed:
-                    helper_names[id(function)] = renamed
+                if id(function) in function_globals:
+                    namespaces[id(function)] = namespace
                 functions.append((identity, function, kind))
-                self._names.setdefault(function.name, set()).add(identity)
+                # Kernels are roots, never callable from a device expression.
+                # Keep their own use summaries, but do not attach a same-named
+                # kernel's loops or SIMT operations to an unrelated helper.
+                if not any(kind(d) == "kernel" for d in function.decorator_list):
+                    self._names.setdefault(function.name, set()).add(identity)
         # This analysis does not rewrite syntax. The same function nodes and
         # parent relation serve local-use, call-graph and structural-use passes;
         # retain them only until this constructor finishes its classification.
@@ -194,12 +200,16 @@ class StaticPreparation:
                     (reads if isinstance(node.ctx, ast.Load) else stores).setdefault(node.id, []).append(node)
             # Only immutable, dominating aliases are followed. Branch-local
             # assignments and rebinding retain the finite producer contract.
-            renamed = helper_names.get(id(function), {})
+            parameters = (*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs)
+            local = stores.keys() | {arg.arg for arg in parameters}
+            namespace = namespaces.get(id(function), {})
+            methods = receivers.get(identity, ())
+            receiver = parameters[0].arg if parameters and methods else None
             for statement in nodes:
-                if isinstance(statement, ast.Call) and isinstance(statement.func, ast.Name):
-                    target = renamed.get(statement.func.id)
-                    if target in self._names:
-                        indirect.setdefault(id(statement), set()).add(target)
+                if isinstance(statement, ast.Call):
+                    target = self._qualified_call(statement.func, namespace, local, receiver, stores, methods)
+                    if target is not None:
+                        self._qualified_calls[id(statement)] = target
                 if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
                         and isinstance(statement.targets[0], ast.Name)
                         and isinstance(statement.value, ast.Call) and kind(statement.value.func) == 'static'):
@@ -251,44 +261,41 @@ class StaticPreparation:
             if not new_names:
                 break
             for identity, function, kind in functions:
-                if function.name in new_names:
+                if function.name in new_names and identity in self._names[function.name]:
                     parameters = schedule_value_parameters(function, kind)
                     self.schedule_functions.setdefault(function.name, parameters).intersection_update(parameters)
-        # Inline helpers at kernel scope can contribute parallel tasks. Follow
-        # their ordinary call names conservatively before moving a condition;
-        # the absence of loop_config at the call site is not a legality proof.
-        self.execution_functions = set()
-        self.task_context_functions = set()
-        calls = {}
+        # Propagate task requirements on qualified definitions, not on bare
+        # spellings. Unknown dispatch still visits every possible helper.
+        execution, tasks, callers = set(), set(), {}
         for identity, function, kind in functions:
-            if any(kind(d) == "real_func" for d in function.decorator_list):
+            if any(kind(d) in ("kernel", "real_func") for d in function.decorator_list):
                 continue
-            called = calls.setdefault(function.name, set())
             for node in function_syntax[id(function)][0]:
-                task_context = (
-                    isinstance(node, ast.Attribute) and node.attr in ("loop_config", "SharedArray", "simt")
-                )
-                if task_context:
-                    self.task_context_functions.add(function.name)
-                if isinstance(node, (ast.For, ast.While)) or task_context:
-                    self.execution_functions.add(function.name)
-                if isinstance(node, ast.Call):
-                    called.add(getattr(node.func, "attr", getattr(node.func, "id", "")))
-                    called.update(indirect.get(id(node), ()))
-        while True:
-            extra = {name for name, called in calls.items() if called & self.execution_functions}
-            if extra <= self.execution_functions:
-                break
-            self.execution_functions.update(extra)
-        # Reuse the production closure's conservative call graph. A helper
-        # containing a barrier/shared allocation through another helper still
-        # belongs to its offloaded task. Serial loops alone do not impose this
-        # restriction on per-thread function units.
-        while True:
-            extra = {name for name, called in calls.items() if called & self.task_context_functions}
-            if extra <= self.task_context_functions:
-                break
-            self.task_context_functions.update(extra)
+                if isinstance(node, ast.Attribute) and node.attr in ("loop_config", "SharedArray", "simt"):
+                    tasks.add(identity)
+                    execution.add(identity)
+                elif isinstance(node, (ast.For, ast.While)):
+                    execution.add(identity)
+                elif isinstance(node, ast.Call):
+                    for target in self._call_targets(node):
+                        callers.setdefault(target, set()).add(identity)
+                    for alias in indirect.get(id(node), ()):
+                        for target in self._names[alias]:
+                            callers.setdefault(target, set()).add(identity)
+
+        def propagate(required):
+            pending = list(required)
+            while pending:
+                for caller in callers.get(pending.pop(), ()):
+                    if caller not in required:
+                        required.add(caller)
+                        pending.append(caller)
+            return {name.rsplit(".", 1)[-1] for name in required}
+
+        self.execution_functions = propagate(execution)
+        self.task_context_functions = propagate(tasks)
+        self._execution = execution
+        self._tasks = tasks
         self._indirect_tasks = {key for key, callees in indirect.items() if callees & self.task_context_functions}
         self._indirect_execution = {key for key, callees in indirect.items() if callees & self.execution_functions}
         for identity, function, kind in functions:
@@ -324,8 +331,9 @@ class StaticPreparation:
                 if isinstance(node, ast.Call):
                     callee = getattr(node.func, "attr", getattr(node.func, "id", ""))
                     for target in indirect.get(id(node), ()):
-                        edges.add((target, self._threaded(node, parents, kind), None, ()))
-                    if callee in self._names:
+                        edges.add((target, self._threaded(node, parents, kind), None, (), None))
+                    qualified = self._qualified_calls.get(id(node))
+                    if qualified or callee in self._names:
                         path = source_path(node.func.value) if isinstance(node.func, ast.Attribute) else None
                         forwarded = ()
                         if (path and not any(isinstance(arg, ast.Starred) for arg in node.args)
@@ -334,7 +342,7 @@ class StaticPreparation:
                             actual.extend((kw.arg, kw.value) for kw in node.keywords)
                             forwarded = tuple((slot, origin) for slot, arg in actual
                                               if (origin := source_path(arg)) is not None)
-                        edges.add((callee, self._threaded(node, parents, kind), path, forwarded))
+                        edges.add((callee, self._threaded(node, parents, kind), path, forwarded, qualified))
                     if (
                         isinstance(node.func, ast.Name)
                         and callee in ("getattr", "hasattr")
@@ -401,8 +409,47 @@ class StaticPreparation:
         self._syntax = {
             identity: (function, None, kind)
             for identity, (function, _, kind) in self._syntax.items()
-            if function.name in self.task_context_functions
+            if identity in self._tasks
         }
+        # Retain no module objects or syntax outside the refinable call graph.
+        self._qualified_calls = {
+            id(node): self._qualified_calls[id(node)] for function, _, _ in self._syntax.values()
+            for node in ast.walk(function) if id(node) in self._qualified_calls
+        }
+
+    def _qualified_call(self, callee, namespace, local, receiver, stores, methods):
+        """Resolve ordinary Python bindings without evaluating descriptors or Host expressions."""
+        if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            if callee.value.id == receiver and receiver not in stores:
+                targets = {table.get(callee.attr) for table in methods}
+                if len(targets) == 1:
+                    target = next(iter(targets))
+                    if target in self._names.get(callee.attr, ()):
+                        return target
+                return None
+        path = []
+        while isinstance(callee, ast.Attribute):
+            path.append(callee.attr)
+            callee = callee.value
+        if not isinstance(callee, ast.Name) or callee.id in local:
+            return None
+        value = namespace.get(callee.id)
+        for name in reversed(path):
+            if type(value) is not ModuleType:
+                return None
+            value = vars(value).get(name)
+        if isinstance(value, FunctionType) and getattr(value, "_is_taichi_function", False):
+            target = value.__module__ + "." + value.__qualname__
+            if target in self._names.get(value.__name__, ()):
+                return target
+        return None
+
+    def _call_targets(self, node):
+        qualified = self._qualified_calls.get(id(node))
+        if qualified:
+            return (qualified,)
+        name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+        return self._names.get(name, ())
 
     def release_entry(self, kernel):
         identity = kernel.func.__module__ + "." + kernel.func.__qualname__
@@ -449,11 +496,11 @@ class StaticPreparation:
             contexts, edges = self._functions[key]
             for name, reasons in contexts[threaded].items():
                 result.setdefault(name, set()).update(reasons)
-            for callee, local, relative, forwarded in edges:
+            for callee, local, relative, forwarded, qualified in edges:
                 path = resolve(relative)
                 if path is not None:
                     target = self._method_implementations.get(owners.get(path), {}).get(callee)
-                    if target in self._names[callee] and self._parameters[target]:
+                    if target in self._names.get(callee, ()) and self._parameters[target]:
                         names = self._parameters[target]
                         inputs = [(names[0], path)]
                         for slot, origin in forwarded:
@@ -468,7 +515,8 @@ class StaticPreparation:
                         continue
                 # Unknown dispatch cannot transfer the caller's binding proof
                 # to another function's first argument.
-                pending.extend((target, threaded or local, ()) for target in self._names[callee])
+                targets = (qualified,) if qualified else self._names[callee]
+                pending.extend((target, threaded or local, ()) for target in targets)
         if not owners:
             self._entry_uses[identity] = result
         return result
@@ -490,7 +538,7 @@ class StaticPreparation:
 
     def _function_task_context(self, identity, bindings, active):
         if identity not in self._syntax:
-            return True
+            return identity not in self._functions
         key = identity, tuple(sorted(bindings.items()))
         if key in active:
             return True
@@ -559,11 +607,10 @@ class StaticPreparation:
                 if id(node) in self._indirect_tasks:
                     return True
                 name = getattr(node.func, 'attr', getattr(node.func, 'id', ''))
-                if name in self.task_context_functions:
-                    targets = self._names.get(name, ())
-                    if (name in self._ambiguous_names or not targets
-                            or any(call_context(node, target) for target in targets)):
-                        return True
+                targets = self._tasks.intersection(self._call_targets(node))
+                if targets and ((id(node) not in self._qualified_calls and name in self._ambiguous_names)
+                                or any(call_context(node, target) for target in targets)):
+                    return True
             return any(visit(child) for child in ast.iter_child_nodes(node))
 
         result = any(visit(statement) for statement in function.body)
@@ -854,6 +901,9 @@ class StaticPreparation:
             targets = self._names.get(name, ())
         else:
             targets = self._names.get(name, ()) if name not in self._ambiguous_names else ()
+        qualified = self._qualified_calls.get(id(call))
+        if qualified:
+            targets = (qualified,)
         if not targets or any(isinstance(arg, ast.Starred) for arg in call.args):
             return {'unresolved_argument_use'}
         keyword = child.arg if isinstance(child, ast.keyword) else None
@@ -871,7 +921,7 @@ class StaticPreparation:
                     return {'unresolved_argument_use'}
                 name = keyword
             else:
-                offset = int(isinstance(call.func, ast.Attribute))
+                offset = int(identity in self._task_context_methods and isinstance(call.func, ast.Attribute))
                 index = call.args.index(child) + offset
                 if index >= len(parameters):
                     return {'unresolved_argument_use'}
@@ -900,7 +950,7 @@ class StaticPreparation:
                     isinstance(part, (ast.For, ast.While))
                     or isinstance(part, ast.Call)
                     and (id(part) in self._indirect_execution
-                         or getattr(part.func, "attr", getattr(part.func, "id", "")) in self.execution_functions)
+                         or not self._execution.isdisjoint(self._call_targets(part)))
                     for branch in branches
                     for part in ast.walk(branch)
                 ):

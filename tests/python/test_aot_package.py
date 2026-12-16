@@ -3288,6 +3288,23 @@ def test_package_library_keeps_transitive_task_context_inline(tmp_path, monkeypa
 
     source = '''import taichi_forge as ti
 @ti.data_oriented
+class Scalar:
+    def __init__(self, n: int):
+        self.n = n
+        s = ti.experimental.ResourceScope(self)
+        s.out = s.field(ti.i32, shape=s.dim('n'))
+    @ti.func
+    def leaf(self, x: ti.i32, amount: ti.i32) -> ti.i32:
+        return x - amount
+    @ti.func
+    def wrapper(self, x: ti.i32, amount: ti.i32) -> ti.i32:
+        return self.leaf(x, amount)
+    @ti.kernel
+    def step(self, amount: ti.i32):
+        for i in range(self.n):
+            self.out[i] = self.wrapper(i, amount)
+
+@ti.data_oriented
 class Model:
     def __init__(self, n: int):
         self.n = n
@@ -3320,7 +3337,12 @@ class Model:
     def observe(compilation, function, args, **kwargs):
         promoted = original(compilation, function, args, **kwargs)
         name = function.func.__name__
-        if name in ('wrapper', 'inner', 'leaf'):
+        if function.func.__qualname__ == 'Scalar.wrapper':
+            seen.add('Scalar.wrapper')
+            assert promoted is not None
+        elif function.func.__qualname__.startswith('Scalar.'):
+            return promoted
+        elif name in ('wrapper', 'inner', 'leaf'):
             seen.add(name)
             assert promoted is None
         elif name == 'independent':
@@ -3332,8 +3354,11 @@ class Model:
     package = _source_package(tmp_path, monkeypatch, source)
     output = tmp_path / 'sdk'
     ti.aot.export_package(package, output, artifact_format='bc-library')
-    assert seen == {'wrapper', 'inner', 'leaf', 'independent'}
+    assert seen == {'wrapper', 'inner', 'leaf', 'independent', 'Scalar.wrapper'}
     with Runtime('cuda') as runtime, load_package(runtime, output) as code:
+        scalar = code.host.model.Scalar(128)
+        scalar.step(9)
+        np.testing.assert_array_equal(scalar.out.to_numpy(), np.arange(128) - 9)
         for n in (128, 256):
             jit, aot = package.model.Model(n), code.host.Model(n)
             for amount in (3, 9):
@@ -3507,6 +3532,119 @@ def helper(value):
     function.body.pop(0)
     third = StaticPreparation(sources)
     assert 'helper' not in third.task_context_functions
+
+
+def test_package_task_context_does_not_call_same_named_kernel():
+    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.tools._compiled_host import decorator_resolver
+
+    source = """import taichi_forge as ti
+class Particles:
+    @ti.kernel
+    def resolve(self):
+        ti.loop_config(block_dim=32)
+        for i in range(32):
+            self.out[i] = self.grid[i]
+
+class Material:
+    @ti.func
+    def resolve(self, index):
+        return self.table[index]
+
+    @ti.func
+    def shade(self, index):
+        return self.resolve(index)
+"""
+    tree = ast.parse(source)
+    sources = [('model', None, None, source, tree, decorator_resolver(tree), None, None)]
+    proof = StaticPreparation(sources)
+    assert 'shade' not in proof.task_context_functions
+    assert 'shade' not in proof.execution_functions
+    assert 'grid' in proof.entry_uses('model.Particles.resolve')
+    assert 'grid' not in proof.entry_uses('model.Material.shade')
+    assert 'table' in proof.entry_uses('model.Material.shade')
+    # A device helper can actually be called and must retain its task context.
+    tree.body[1].body[0].decorator_list[0].attr = 'func'
+    assert 'shade' in StaticPreparation(sources).task_context_functions
+
+
+def test_package_task_context_resolves_methods_and_module_aliases():
+    from types import ModuleType
+    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.tools._compiled_host import decorator_resolver
+
+    sources, imported = [], {}
+    for module, code in {
+        "ordinary": "return x + 1",
+        "cooperative": "ti.simt.block.sync()\n    return x",
+    }.items():
+        source = f"""import taichi_forge as ti
+@ti.func
+def resolve(x):
+    {code}
+"""
+        tree = ast.parse(source)
+        sources.append((module, None, None, source, tree, decorator_resolver(tree), None, None))
+        namespace = imported[module] = ModuleType(module)
+        exec(source.replace("@ti.func", ""), vars(namespace))
+        namespace.resolve._is_taichi_function = True
+
+    source = """import taichi_forge as ti
+class Local:
+    @ti.func
+    def resolve(self, i):
+        return self.data[i]
+
+    @ti.func
+    def lookup(self, i):
+        return self.resolve(i)
+
+class Collective:
+    @ti.func
+    def resolve(self, i):
+        ti.simt.block.sync()
+        return self.scratch[i]
+
+    @ti.func
+    def lookup(self, i):
+        return self.resolve(i)
+
+@ti.func
+def local(x):
+    return alias(x) + plain.resolve(x)
+
+@ti.func
+def needs_block(x):
+    return simt_module.resolve(x)
+
+@ti.func
+def unknown(plain: ti.template(), x):
+    return plain.resolve(x)
+"""
+    module = imported["scene"] = ModuleType("scene")
+    module.alias = imported["ordinary"].resolve
+    module.plain = imported["ordinary"]
+    module.simt_module = imported["cooperative"]
+    tree = ast.parse(source)
+    sources.append(("scene", None, None, source, tree, decorator_resolver(tree), None, None))
+    owners = {cls: {op: f"{cls}.{op}" for op in ("resolve", "lookup")}
+              for cls in ("scene.Local", "scene.Collective")}
+    proof = StaticPreparation(sources, method_implementations=owners, imported_modules=imported)
+    for name in ("Local.lookup", "local"):
+        assert not proof._function_task_context("scene." + name, {}, set())
+    for name in ("Collective.lookup", "needs_block", "unknown"):
+        assert proof._function_task_context("scene." + name, {}, set())
+    assert "data" in proof.entry_uses("scene.Local.lookup")
+    assert "scratch" not in proof.entry_uses("scene.Local.lookup")
+    assert "data" not in proof.entry_uses("scene.Collective.lookup")
+
+    # A derived override can run from the inherited body. Its task requirements
+    # remain possible until the actual owner is bound.
+    owners["scene.Child"] = dict(owners["scene.Local"], resolve="scene.Collective.resolve")
+    proof = StaticPreparation(sources, method_implementations=owners, imported_modules=imported)
+    assert proof._function_task_context("scene.Local.lookup", {}, set())
+    assert "scratch" in proof.entry_uses("scene.Local.lookup", {(): "scene.Child"})
+    assert "scratch" not in proof.entry_uses("scene.Local.lookup", {(): "scene.Local"})
 
 
 def test_package_static_analysis_keeps_same_named_function_syntax_distinct():
