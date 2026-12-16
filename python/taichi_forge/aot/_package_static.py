@@ -27,6 +27,17 @@ def _receiver_path(expression, receiver):
     return None
 
 
+def _in_arm(node, statements, parents):
+    # A terminal choice may use a fall-through tail as its second arm. Follow
+    # the existing lexical links to the statements in that view, even when
+    # their parent is the function itself.
+    while node is not None:
+        if isinstance(node, ast.stmt) and node in statements:
+            return True
+        node = parents.get(id(node))
+    return False
+
+
 def _suite_parents(tree):
     # A def/class can occur only in a statement suite. Its qualification
     # never needs parent pointers for expressions in unrelated Host code.
@@ -738,10 +749,9 @@ class StaticPreparation:
         fixed_cast_types = set()
         fixed_tensor_values = set()
         branch = terminal or parents.get(id(node))
-        branch_nodes = set()
+        statements = ()
         if isinstance(branch, ast.If):
             statements = branch.body if node in branch.body else branch.orelse
-            branch_nodes = {id(part) for statement in statements for part in ast.walk(statement)}
         function = node
         while function is not None and not isinstance(function, ast.FunctionDef):
             function = parents.get(id(function))
@@ -758,14 +768,14 @@ class StaticPreparation:
                 local_value = not isinstance(assignment, ast.Assign) or (
                     all(isinstance(target, ast.Name) for target in assignment.targets)
                     and all(numeric.get(target.id, assignment.lineno) < assignment.lineno
-                            or all(id(read) in branch_nodes for read in reads.get(target.id, ()))
+                            or all(_in_arm(read, statements, parents) for read in reads.get(target.id, ()))
                             for target in assignment.targets))
                 if (not local_value and isinstance(assignment, ast.Assign) and isinstance(branch, ast.If)
                         and id(function) in self._local_values):
                     # A fresh loop-local vector cannot escape its lexical scope.
                     # A later sibling loop may independently reuse the same name.
                     parent = parents.get(id(assignment))
-                    if isinstance(parent, (ast.For, ast.While)) and id(parent) in branch_nodes:
+                    if isinstance(parent, (ast.For, ast.While)) and _in_arm(parent, statements, parents):
                         stores = self._local_values[id(function)][1]
                         parameters = {arg.arg for arg in (*function.args.posonlyargs, *function.args.args,
                                                           *function.args.kwonlyargs)}

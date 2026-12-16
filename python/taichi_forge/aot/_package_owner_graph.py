@@ -143,11 +143,56 @@ class _MethodDeclarationCache:
         return result
 
 
+class _MethodSyntax:
+    """Lexical facts shared by all parameter and receiver queries of one body."""
+
+    def __init__(self, node):
+        parameters = {arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+        self.rebound = set()
+        self.nested = self.has_super = False
+        writes = {}
+        seen = set()
+        candidates = []
+        # Only direct body statements can bind a straight-line alias. Defaults
+        # and decorators still participate in the whole-function scope checks.
+        for root in ast.iter_child_nodes(node):
+            if (isinstance(root, ast.Assign) and len(root.targets) == 1
+                    and isinstance(root.targets[0], ast.Name)):
+                name = root.targets[0].id
+                if name not in parameters and name not in seen:
+                    candidates.append((name, root.value))
+            for part in ast.walk(root):
+                if isinstance(part, ast.Name):
+                    if isinstance(root, ast.stmt):
+                        seen.add(part.id)
+                    if isinstance(part.ctx, (ast.Store, ast.Del)):
+                        writes[part.id] = writes.get(part.id, 0) + 1
+                        if isinstance(part.ctx, ast.Store):
+                            self.rebound.add(part.id)
+                elif isinstance(part, (ast.FunctionDef, ast.Lambda)):
+                    self.nested = True
+                elif isinstance(part, ast.Call) and isinstance(part.func, ast.Name) and part.func.id == 'super':
+                    self.has_super = True
+        self.local_names = parameters | self.rebound
+        self.written = writes.keys()
+        self.aliases = []
+        for name, value in candidates:
+            if writes.get(name) != 1:
+                continue
+            suffix, base = [], value
+            while isinstance(base, ast.Attribute):
+                suffix.append(base.attr)
+                base = base.value
+            if isinstance(base, ast.Name):
+                self.aliases.append((name, base.id, tuple(reversed(suffix)), id(value)))
+
+
 class _MethodInputPaths:
     """Summarize exact declared helper calls, then discard the syntax index."""
 
     def __init__(self, methods, modules=None, functions=None, static_function=None):
         self.methods, self.cache = methods, {}
+        self.syntax = {}
         self.modules, self.functions = modules or {}, functions or {}
         self.static_function = static_function
 
@@ -164,48 +209,26 @@ class _MethodInputPaths:
         parameters = (*node.args.posonlyargs, *node.args.args)
         receiver = parameters[0].arg if is_method else None
         values, unknown = dict(literals), object()
-        local_names = {arg.arg for arg in (*parameters, *node.args.kwonlyargs)}
-        rebound = {part.id for part in ast.walk(node)
-                   if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)}
-        local_names.update(rebound)
-        for name in rebound:
+        if node not in self.syntax:
+            self.syntax[node] = _MethodSyntax(node)
+        syntax = self.syntax[node]
+        local_names = syntax.local_names
+        for name in syntax.rebound:
             values.pop(name, None)
-        # A single unconditional local binding preserves the source path.
-        # Resolve only straight-line aliases before their first use; branches,
-        # reassignment and opaque expressions retain the complete source view.
-        aliases, alias_values, seen = {}, set(), set()
-        writes = {}
-        for part in ast.walk(node):
-            if isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
-                writes[part.id] = writes.get(part.id, 0) + 1
-        owners = {name: kind for name, kind in input_owners if name not in writes}
+        owners = {name: kind for name, kind in input_owners if name not in syntax.written}
         if is_method:
             owners[receiver] = owner
-        for statement in node.body:
-            if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
-                    and isinstance(statement.targets[0], ast.Name)):
-                target = statement.targets[0].id
-                suffix, base = [], statement.value
-                while isinstance(base, ast.Attribute):
-                    suffix.insert(0, base.attr)
-                    base = base.value
-                origin = ({parameter: (), **aliases}.get(base.id)
-                          if isinstance(base, ast.Name) else None)
-                if (origin is not None and writes.get(target) == 1 and target not in seen
-                        and target not in {arg.arg for arg in (*parameters, *node.args.kwonlyargs)}):
+        # The binding syntax is shared, but its origin belongs to this parameter.
+        known_receiver = not syntax.nested and receiver not in syntax.rebound and parameter not in syntax.rebound
+        aliases, alias_values = {}, set()
+        if known_receiver:
+            for target, base, suffix, value in syntax.aliases:
+                origin = () if base == parameter else aliases.get(base)
+                if origin is not None:
                     aliases[target] = (*origin, *suffix)
-                    alias_values.add(id(statement.value))
-            seen.update(part.id for part in ast.walk(statement) if isinstance(part, ast.Name))
+                    alias_values.add(value)
         module = self.modules.get(id(node))
         namespace = vars(module) if module is not None else {}
-        # Rebound receivers and nested lexical scopes do not prove the callee.
-        known_receiver = not any(
-            isinstance(part, ast.Name) and part.id in (receiver, parameter) and isinstance(part.ctx, ast.Store)
-            or isinstance(part, (ast.FunctionDef, ast.Lambda)) and part is not node
-            for part in ast.walk(node))
-        if not known_receiver:
-            aliases.clear()
-            alias_values.clear()
 
         def literal(part):
             if isinstance(part, ast.Constant) and isinstance(part.value, (str, int, float, bool, type(None))):
@@ -352,9 +375,7 @@ class _MethodInputPaths:
 
         result = frozenset(_member_paths(node, parameter, forwarded, method_reads, active_nodes(),
                                          aliases, alias_values))
-        if parameter in rebound or any(
-                isinstance(part, ast.Call) and isinstance(part.func, ast.Name) and part.func.id == 'super'
-                for part in ast.walk(node)):
+        if parameter in syntax.rebound or syntax.has_super:
             result = result | {()}
         self.cache[key] = result
         return result

@@ -51,6 +51,41 @@ def escape(self, provider):
     assert inputs.parameter('Caller', 'escape', 'provider') == {(), ('value',)}
 
 
+def test_method_scan_reuses_syntax_but_resolves_aliases_per_input(monkeypatch):
+    methods = {node.name: node for node in ast.parse("""
+def read(self, left, right):
+    channel = left.child
+    alias = channel
+    other = right
+    return alias.x + other.y
+def deleted(self, port):
+    alias = port
+    del alias
+    return alias.value
+def nested(self, port):
+    alias = port
+    return (lambda: alias.value)()
+def derived(self, port):
+    return super().read(port) + port.x
+""").body}
+    reader = _MethodInputPaths({'Caller': methods})
+    walk = ast.walk
+    visited = []
+
+    def count_walk(node):
+        visited.append(node)
+        return walk(node)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(ast, 'walk', count_walk)
+        assert reader.parameter('Caller', 'read', 'right') == {('y',)}
+        visited.clear()
+        assert reader.parameter('Caller', 'read', 'left') == {('child', 'x')}
+        assert not visited
+    for method in ('deleted', 'nested', 'derived'):
+        assert () in reader.parameter('Caller', method, 'port')
+
+
 def test_sibling_receiver_is_specific_to_the_declared_port():
     methods = {node.name: node for node in ast.parse("""
 def read(self, port, data):
