@@ -442,11 +442,4 @@ def matches(code, facts, contract, memo, component, owner, signature, resources,
         name: component._sources[name] for name in code.used if name in component._sources
     }:
         return False
-    for name, access in contract.get("dense_access", ()):
-        field = component.read(owner, name)
-        declaration = component.declarations[name]
-        compact = layouts.allows_compact_access(declaration.group) and layouts.validate_dense_member(
-            declaration, field, need_compact=True)
-        if compact != (access == "compact"):
-            return False
-    return True
+    return layouts.matches_dense_access(contract)

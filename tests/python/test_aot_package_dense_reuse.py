@@ -100,6 +100,66 @@ def test_package_dense_slots_separate_element_abi(tmp_path, monkeypatch, second)
     assert counts["Checkpoint.save"] == counts["Checkpoint.restore"] == 2
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_dense_slots_relocate_model_scratch_without_crossing_method_overrides(tmp_path, monkeypatch):
+    counts = _capture_counts(monkeypatch)
+    source = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Small:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.value = scope.field(ti.i32, shape=())
+    @ti.func
+    def bias(self):
+        return 1
+
+@ti.data_oriented
+class Large:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.padding = scope.field(ti.i32, shape=())
+        scope.value = scope.field(ti.i32, shape=())
+    @ti.func
+    def bias(self):
+        return 2
+
+@ti.data_oriented
+class Model:
+    def __init__(self, state: Small | Large, n: int):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.dim('n')
+        scope.state = state
+
+    @ti.kernel
+    def save(self):
+        for _ in range(1):
+            scratch = ti.Vector.zero(ti.i32, self.n)
+            for j in ti.static(range(self.n)):
+                scratch[j] = j + 1
+            self.state.value[None] = scratch[self.n - 1]
+
+    @ti.kernel
+    def adjust(self):
+        for j in ti.static(range(self.n)):
+            self.state.value[None] += self.state.bias()
+"""
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Small, Large")
+    manifest = ti.aot.export_package(package, tmp_path / "sdk", artifact_format="bc-library")
+    assert counts["Model.save"] == 1
+    assert counts["Model.adjust"] == 2
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        for state, bias in ((code.host.Small(), 1), (code.host.Large(), 2)):
+            for n in (3, 7):
+                model = code.host.Model(state, n)
+                model.save()
+                assert state.value[None] == n
+                model.adjust()
+                assert state.value[None] == n * (1 + bias)
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_dense_slots_separate_compact_and_affine_abi(tmp_path, monkeypatch):
     counts = _capture_counts(monkeypatch)

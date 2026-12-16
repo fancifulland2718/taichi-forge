@@ -1267,6 +1267,16 @@ class _DenseLayoutValidation:
             self.member_access[key] = compact
         return compact
 
+    def matches_dense_access(self, contract):
+        for name, access in contract.get("dense_access", ()):
+            field = self.component.read(self.owner, name)
+            declaration = self.component.declarations[name]
+            compact = self.allows_compact_access(declaration.group) and self.validate_dense_member(
+                declaration, field, need_compact=True)
+            if compact != (access == "compact"):
+                return False
+        return True
+
     def validate_unchanged(self, current):
         for group, previous in self.groups.items():
             if current.dense(group) != previous or current.extents[group] != self.extents[group]:
@@ -3807,8 +3817,36 @@ class _ComponentCode:
         """
         import copy
 
-        if not self.dynamic or self.fixed_groups or self.workspaces or self.model_static_ranges:
+        if not self.dynamic or self.fixed_groups:
             return None
+        if self.workspaces or self.model_static_ranges:
+            # Scratch extents and model-sized loops retain the original hidden
+            # ABI. Only relocate the Dense allocation, as in incremental replay.
+            # The ordinary matcher checks every declaration, method and alias.
+            updates = {}
+            if (any(component._paths.get(name) != path for name, path in self.capture_paths.items())
+                    or self.dependency_mismatch(component, owner, layouts=layouts, allocation_updates=updates)
+                    or not updates):
+                return None
+            contract = self.contract
+            if not layouts.matches_dense_access(contract):
+                return None
+            bound = copy.copy(self)
+            bound.groups, bound.member_paths = self.groups.copy(), self.member_paths.copy()
+            for group, (layout, members) in updates.items():
+                bound.groups[group] = layout
+                if members:
+                    bound.member_paths.update(members)
+            bound.validate_bindings(component, owner, layouts=layouts)
+            bound.capture_source_paths = {
+                name: component._source_scope_paths[name] for name in self.dynamic if name in component._source_scope_paths
+            }
+            contract.update(groups=bound.groups, members=bound.member_paths,
+                            declaration_sources={name: component._sources[name] for name in self.used
+                                                 if name in component._sources})
+            bound._contract = contract
+            bound._package_rebound_dense_slots = True
+            return bound
         if any(self.used[name][0] not in ("dense_field", "dimension", "value", "ndarray") for name in self.dynamic):
             return None
         has_value_slots = any(self.used[name][0] != "dense_field" for name in self.dynamic)
