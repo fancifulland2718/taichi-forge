@@ -2969,3 +2969,58 @@ def test_relink_skips_decoding_unrelated_entry_projections(monkeypatch):
     monkeypatch.setattr(zlib, "decompress", lambda *_: pytest.fail("unrelated projection was decoded"))
     updated = _commit_declarations(before, empty, {"retired": None}, (), ())
     assert list(updated["entry_projections"]) == ["live"]
+
+
+def test_unified_link_groups_units_without_opening_contracts(tmp_path):
+    from taichi_forge.aot import _unified_package as linker
+    from taichi_forge_runtime.aot._package_manifest import _EntryRecords
+
+    # Immutable units are grouped by definition, regardless of admission data.
+    entries = _EntryRecords({"step": {"definition": "scope.step", "admission": 0}},
+                            {"recipes": [[0]], "fragments": ["{}"]})
+    digest = hashlib.sha256(b"BC\xc0\xde").hexdigest()
+    (tmp_path / "units.bin").write_bytes(b"BC\xc0\xde")
+    (tmp_path / "units.index").write_text(f"{digest} 0 4\n", encoding="ascii")
+    with zipfile.ZipFile(tmp_path / "part.zip", "w") as target:
+        linker._write_units(target, tmp_path, linker._CompressedMembers(None),
+                            {"step": digest}, {"entries": entries})
+    assert not entries._cache
+
+
+def test_import_only_preflight_uses_cached_requests_and_refreshes_edits(tmp_path, monkeypatch):
+    import ast
+    from taichi_forge.aot._package_preflight_cache import PreflightIndex
+    from taichi_forge.tools import _host_inventory as inventory
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "model.py").write_text("import params\n", encoding="utf8")
+    helper = src / "params.py"
+    helper.write_text("rate = 2\n", encoding="utf8")
+    available = inventory.source_inventory(src)
+    visited = []
+    original = ast.parse
+
+    def record(data, filename, **kwargs):
+        visited.append(Path(filename).name)
+        return original(data, filename=filename, **kwargs)
+
+    def discover(snapshots=None):
+        with PreflightIndex(tmp_path / "cache", inventory.__file__) as index:
+            return inventory.audit_source_imports(available, roots=["model"], source_snapshots=snapshots,
+                                                  import_index=index, include_type_checking=False)
+
+    before = discover()
+    with monkeypatch.context() as watched:
+        watched.setattr(ast, "parse", record)
+        repeated = discover()
+        unchanged = visited.copy()
+        helper.write_text("rate = 3\n", encoding="utf8")
+        edited = discover()
+        changed = visited.copy()
+        snapshots = {}
+        discover(snapshots)
+    assert repeated == before and not unchanged
+    assert changed == ["params.py"] and edited != before
+    assert sorted(visited) == ["model.py", "params.py", "params.py"]
+    assert snapshots["params"][1].body[0].value.value == 3

@@ -270,8 +270,11 @@ def audit_source_imports(available, *, roots=(), selected=None, aliases=None, in
                 pending.append((parent, name, 0, "package_initializer"))
             parent = parent.rpartition(".")[0]
         package = name if item["package"] else name.rpartition(".")[0]
-        tree = ast.parse(data, filename=item["source"])
+        # A caller requesting source snapshots consumes the tree in its
+        # declaration pass. Import-only discovery needs it only on a miss.
+        tree = None
         if source_snapshots is not None:
+            tree = ast.parse(data, filename=item["source"])
             # The package compiler reads UTF-8 with universal newlines. A
             # Python encoding cookie can select another codec for the import
             # walk; in that case the compiler must parse its own text.
@@ -281,7 +284,8 @@ def audit_source_imports(available, *, roots=(), selected=None, aliases=None, in
         runtime_only = not include_type_checking and 'typing' not in local_roots
 
         def scan():
-            return _import_requests(tree, name, package, initializer=item["package"], runtime_only=runtime_only)
+            syntax = tree if tree is not None else ast.parse(data, filename=item["source"])
+            return _import_requests(syntax, name, package, initializer=item["package"], runtime_only=runtime_only)
 
         requests = (scan() if import_index is None else
                     import_index.query("imports/" + name, f"{digest}/{item['package']}/{runtime_only}", scan))

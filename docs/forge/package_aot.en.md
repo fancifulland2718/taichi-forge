@@ -187,7 +187,10 @@ before every export would repeat that work.
 Pass the same `build_cache="path/to/build-cache"` to checks and exports to
 reuse import scans and resource factory name lookups. Forge stores the name
 paths in `preflight.sqlite3` in the build directory and resolves them against
-the current modules and bindings on each run. The consumer needs only the
+the current modules and bindings on each run. Import-only scans skip parsing
+on a cache hit. Declaration snapshots still parse the current source. During
+unified relinking, grouping by definition uses entry headers so unchanged
+contract fragments can be copied directly. The consumer needs only the
 exported package.
 
 During export, Forge generates the retained Host Python against the current

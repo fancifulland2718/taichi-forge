@@ -476,6 +476,7 @@ def _write_library(archive, baseline, roots, records, directory, manifest, *, va
 
 
 def _write_units(archive, directory, baseline, roots, manifest):
+    from taichi_forge_runtime.aot._package_manifest import entry_headers
     from ._unified_unit_blocks import block_candidates, block_name, deflate_size, stripe_units, verify_unit
 
     offsets, sizes = {}, {}
@@ -503,7 +504,9 @@ def _write_units(archive, directory, baseline, roots, manifest):
                 data = baseline.read_unit(digest)
             return verify_unit(digest, data)
 
-        for group in block_candidates(manifest["entries"], roots, sizes):
+        # Grouping needs only the definition name. Opening retained contracts
+        # here would also force the manifest writer to encode them again.
+        for group in block_candidates(entry_headers(manifest), roots, sizes):
             name = block_name(group)
             first = group[0][0]
             if first in baseline.packed_units and baseline.packed_units[first][0] == group:
