@@ -182,6 +182,7 @@ def project_owned_records(environment, schema, *, borrowed=False, uses=()):
     declarations = environment.declarations
     query_paths = [tuple(item.get("path", (key,))) for key, item in schema.items()
                    if item["kind"] == "owner_input"] if borrowed else []
+    members_by_path = None
     for name, record in schema.items():
         conditions = record.get("conditions", {})
         path = tuple(record.get("path", (name,)))
@@ -208,9 +209,23 @@ def project_owned_records(environment, schema, *, borrowed=False, uses=()):
                        or schema[key].get("prepare_static") for key in parents)
                 or {tuple(v) for v in predicate["choices"]} != {("bool", False), ("bool", True)}):
             continue
-        members = {key: item for key, item in schema.items()
-                   if len(item.get("path", (key,))) > len(path)
-                   and tuple(item.get("path", (key,)))[:len(path)] == path}
+        if members_by_path is None:
+            # Index only conditional owner namespaces. Projection preserves paths
+            # and declaration order, but may replace a borrowed member in schema.
+            members_by_path = {
+                tuple(item.get("path", (key,))): []
+                for key, item in schema.items()
+                if item["kind"] in ("owner", "owner_input") and item.get("conditions")
+            }
+            depths = {len(prefix) for prefix in members_by_path}
+            for key, item in schema.items():
+                child = item.get("path", (key,))
+                for depth in depths:
+                    if len(child) > depth:
+                        keys = members_by_path.get(tuple(child[:depth]))
+                        if keys is not None:
+                            keys.append(key)
+        members = {key: schema[key] for key in members_by_path[path]}
 
         def numeric_member(key, item):
             if borrowed and any(item.get(part) for part in (

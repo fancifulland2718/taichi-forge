@@ -9,6 +9,44 @@ from tests import test_utils
 from tests.python.test_aot_package import _source_package
 
 
+def test_package_optional_query_members_use_exact_paths_without_repeated_scans():
+    from types import SimpleNamespace
+    from taichi_forge.aot._component import Array
+    from taichi_forge.aot._package_optional import project_owned_records
+    from taichi_forge.types import primitive_types
+
+    class Unrelated(dict):
+        reads = 0
+
+        def get(self, key, default=None):
+            if key == 'path':
+                self.reads += 1
+            return super().get(key, default)
+
+    unrelated = Unrelated(kind='value', path=['other', 'values'])
+    schema = {'root': dict(kind='owner_input'), 'other': unrelated}
+    arrays = {}
+    for i in range(12):
+        name, flag = f'view{i}', f'has{i}'
+        path = ['root', name]
+        schema[flag] = dict(kind='static', path=['root', flag], choices=[('bool', False), ('bool', True)])
+        schema[name] = dict(kind='owner', path=path, conditions={flag: True})
+        schema[f'a{i}'] = dict(kind='ndarray', path=[*path, 'values'], external=True, conditions={flag: True})
+        arrays[f'a{i}'] = Array(primitive_types.f32, 1)
+    # An incompatible descendant of view10 must not block view1.
+    schema['extra'] = dict(kind='constant', path=['root', 'view10', 'extra', 'tag'])
+    paths = {key: tuple(item.get('path', (key,))) for key, item in schema.items()}
+    original = dict(schema)
+    unrelated.reads = 0
+    env = SimpleNamespace(declarations=arrays, _paths=paths, _set_declarations=arrays.update)
+    project_owned_records(env, schema, borrowed=True)
+    assert unrelated.reads < 12
+    assert [item['input_record'] for item in schema.values() if 'input_record' in item] == [
+        f'view{i}' for i in range(12) if i != 10
+    ]
+    assert all('input_record' not in item for item in original.values())
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_optional_owner_template_guard_and_actual_member_access(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, """
