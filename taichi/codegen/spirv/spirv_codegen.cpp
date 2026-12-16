@@ -2667,9 +2667,14 @@ class TaskCodegen : public IRVisitor {
         ir_->make_inst(spv::OpBranch, fl_head_lbl);
 
         ir_->start_label(fl_merge_lbl);
+        // Retain each lane's successful CAS result on loop exit.
+        auto recycled = ir_->make_value(spv::OpPhi, u32_t, zero_v,
+                                        fl_head_lbl, fhead_cas, fl_body_lbl);
+        auto needs_bump = ir_->make_value(spv::OpIEqual, ir_->bool_type(),
+                                          recycled, zero_v);
         ir_->make_inst(spv::OpSelectionMerge, publish_lbl,
                        spv::SelectionControlMaskNone);
-        ir_->make_inst(spv::OpBranchConditional, fhead_empty, bump_lbl, pop_lbl);
+        ir_->make_inst(spv::OpBranchConditional, needs_bump, bump_lbl, pop_lbl);
 
         // bump_path: freelist empty, fall back to watermark bump.
         ir_->start_label(bump_lbl);
@@ -2691,7 +2696,7 @@ class TaskCodegen : public IRVisitor {
         // Publish either the bounded bump result or the recycled slot.
         ir_->start_label(publish_lbl);
         new_slot = ir_->make_value(spv::OpPhi, u32_t, new_slot_bump,
-                                   bump_lbl, fhead_cur, pop_lbl);
+                                   bump_lbl, recycled, pop_lbl);
         winner_terminator_label = publish_pointer_slot(new_slot);
         ir_->make_inst(spv::OpBranch, alloc_done_label);
       } else {
@@ -2888,7 +2893,7 @@ class TaskCodegen : public IRVisitor {
     return cell_byte_offset;
   }
 
-  // is_active: returns u32 (1 if active, else 0) -- callers cast to ret_type.
+  // SNodeOpType::is_active has type u1. Keep the query boolean until use.
   spirv::Value pointer_is_active(spirv::Value parent_byte_offset,
                                  int root_id,
                                  const SNode *sn,
@@ -3087,9 +3092,6 @@ class TaskCodegen : public IRVisitor {
         auto is_active =
             bitmasked_activation(ActivationOp::query, parent_val, root_id,
                                  stmt->snode, input_index_val);
-        is_active =
-            ir_->cast(ir_->get_primitive_type(stmt->ret_type), is_active);
-        is_active = ir_->make_value(spv::OpSNegate, is_active.stype, is_active);
         ir_->register_value(stmt->raw_name(), is_active);
       } else if (stmt->op_type == SNodeOpType::deactivate) {
         spirv::Value prev_word = bitmasked_activation(
@@ -3163,9 +3165,6 @@ class TaskCodegen : public IRVisitor {
       if (stmt->op_type == SNodeOpType::is_active) {
         auto is_active = pointer_is_active(parent_val, root_id, stmt->snode,
                                            input_index_val);
-        is_active =
-            ir_->cast(ir_->get_primitive_type(stmt->ret_type), is_active);
-        is_active = ir_->make_value(spv::OpSNegate, is_active.stype, is_active);
         ir_->register_value(stmt->raw_name(), is_active);
       } else if (stmt->op_type == SNodeOpType::deactivate) {
         pointer_deactivate(parent_val, root_id, stmt->snode, input_index_val);
@@ -3183,9 +3182,6 @@ class TaskCodegen : public IRVisitor {
       if (stmt->op_type == SNodeOpType::is_active) {
         auto is_active =
             hash_is_active(parent_val, root_id, stmt->snode, input_index_val);
-        is_active =
-            ir_->cast(ir_->get_primitive_type(stmt->ret_type), is_active);
-        is_active = ir_->make_value(spv::OpSNegate, is_active.stype, is_active);
         ir_->register_value(stmt->raw_name(), is_active);
       } else if (stmt->op_type == SNodeOpType::deactivate) {
         hash_deactivate(parent_val, root_id, stmt->snode, input_index_val);
@@ -3242,11 +3238,7 @@ class TaskCodegen : public IRVisitor {
             /*semantics=*/ir_->const_i32_zero_);
         auto active = ir_->make_value(spv::OpULessThan, ir_->bool_type(),
                                       idx, len_val);
-        auto active_int =
-            ir_->cast(ir_->get_primitive_type(stmt->ret_type), active);
-        active_int = ir_->make_value(spv::OpSNegate, active_int.stype,
-                                     active_int);
-        ir_->register_value(stmt->raw_name(), active_int);
+        ir_->register_value(stmt->raw_name(), active);
       } else if (stmt->op_type == SNodeOpType::activate) {
         auto idx =
             ir_->cast(u32_t, ir_->query_value(stmt->val->raw_name()));

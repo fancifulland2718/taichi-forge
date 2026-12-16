@@ -160,7 +160,8 @@
     CACHE_VALUE(std::string("spirv-subgroup-atomics-v1"));
     CACHE_VALUE(std::string("spirv-quant-atomic-store-v1"));
     CACHE_VALUE(std::string("spirv-quant-atomic-return-v1"));
-    CACHE_VALUE(std::string("spirv-pointer-freelist-merge-v1"));
+    // Keep the winning slot per invocation and preserve boolean SNode queries.
+    CACHE_VALUE(std::string("spirv-pointer-freelist-merge-v2"));
     // Cached shaders and their metadata must agree on helper-forwarded strides.
     CACHE_VALUE(std::string("spirv-descriptor-array-offsets-v2"));
     CACHE_VALUE(std::string("spirv-rng-entry-variable-order-v2"));
