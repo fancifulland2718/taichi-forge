@@ -699,6 +699,7 @@ class PackageBuildCache:
         except (KeyError, TypeError, ValueError, zlib.error):
             return None
         if source == key:
+            record["symbol"] = entry["symbol"]
             self.entry_projections[key] = record
         else:
             # The typed call was relocated with its ABI and capture bindings
@@ -714,7 +715,8 @@ class PackageBuildCache:
         # the single-definition result before another binding can mutate it.
         encoded = json.dumps((entry, selection, version), separators=(",", ":")).encode()
         compressed = zlib.compress(encoded, 1)
-        self.entry_projections[key] = dict(payload=base64.b64encode(compressed).decode("ascii"),
+        self.entry_projections[key] = dict(symbol=entry["symbol"],
+                                           payload=base64.b64encode(compressed).decode("ascii"),
                                            digest=_capture_digest(key, "projection", compressed))
 
     @staticmethod

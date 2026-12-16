@@ -101,6 +101,35 @@ class FrozenBuildCache:
     """
 
     @classmethod
+    def _for_source_export(cls, directory, source_root):
+        """Track the declared application tree and installed compiler for export_package.
+
+        A direct export has no wheel recipe. Keep the input boundary at the
+        source root, Forge and the selected native toolchain. Callers with
+        extra build inputs use for_unified to declare the enclosing recipe.
+        """
+        from taichi_forge._lib import core, utils
+
+        cache = Path(directory).resolve()
+        source = Path(source_root).resolve()
+        if cache.is_relative_to(source):
+            return None
+        tools = [root for _, root in forge_sources()]
+        native = getattr(utils, "_loaded_native_runtime_path", None)
+        if not native and os.environ.get("TAICHI_NATIVE_RUNTIME_DIR"):
+            native = Path(os.environ["TAICHI_NATIVE_RUNTIME_DIR"]) / utils._native_runtime_library_name()
+        if not native or not Path(native).is_file():
+            return None
+        for path in (core.__file__, native, utils._runtime_bitcode_dir(), sys.executable):
+            path = Path(path).resolve()
+            if not any(path.is_relative_to(parent) for parent in tools):
+                tools.append(path)
+        if any(cache.is_relative_to(root) for root in tools):
+            return None
+        return cls(cache / "source-export", inputs=[source], toolchain=tools,
+                   settings="source-export", unified_library=(source, cache))
+
+    @classmethod
     def for_unified(cls, directory, source_root, *, inputs=(), toolchain=(), settings=None, wheel_sources=()):
         """Use the standard producer toolchain for a deterministic source-based package.
 
@@ -461,27 +490,31 @@ class FrozenBuildCache:
         if not self.kernel_root or not self.snapshot_files or not previous.is_dir():
             return None
         base = json.loads((previous / "package.json").read_bytes())["base"]
-        roots = base["module_roots"]
-        if len(roots) < 2:
-            return None
         report = base["dependencies"]
         resolved, current = self.snapshot_files[str(self.kernel_root)]
         prior = current.copy()
-        changed = set()
+        changed = {}
         for module, row in report["missing_modules"].items():
             path = str(Path(row["path"]))
-            if path not in current:
-                return None
-            if current[path] != row["sha256"]:
-                changed.add(module)
+            if current.get(path) != row["sha256"]:
+                changed[module] = path
                 prior[path] = row["sha256"]
+        # A new sibling in an exported package was absent from the previous
+        # snapshot. Verify that exact snapshot after removing just the new
+        # sources. A pre-existing unvisited file cannot pass this comparison.
+        known = set(self.last.get("python_sources", current))
+        for path in current.keys() - known:
+            item = Path(path)
+            if item.suffix == ".py" and item.name != "__init__.py":
+                changed[".".join(item.with_suffix("").parts)] = path
+                del prior[path]
         if not changed or self._key({**self.snapshot_files, str(self.kernel_root): (resolved, prior)}) != self.last["key"]:
             return None
-        from ._root_update import independent_root
+        from ._root_update import isolated_scope
 
-        root = independent_root(roots, report, changed)
+        root = isolated_scope(base["module_roots"], report, changed)
         if root and self.is_recorded_output(previous):
-            self._changed_module_paths = {str(Path(report["missing_modules"][m]["path"])) for m in changed}
+            self._changed_module_paths = set(changed.values())
             return root
         return None
 
@@ -503,7 +536,7 @@ class FrozenBuildCache:
         log = build_log("recipe")
         if log:
             if structural:
-                log.write(f"incremental: rebuilding public root {structural}")
+                log.write(f"incremental: rebuilding source scope {structural}")
             elif kernels or helpers:
                 log.write(f"incremental: trying local rebuild for {', '.join(kernels + helpers)}")
             else:
@@ -768,6 +801,7 @@ class FrozenBuildCache:
                             helper_scopes[name] = scope
                         if arguments:
                             host_arguments[name] = arguments
+                record["python_sources"] = [name for name in rows if name.endswith(".py")]
                 record["kernel_modules"] = modules
                 record["projected_syntax"] = syntax_records
                 record["host_arguments"] = host_arguments

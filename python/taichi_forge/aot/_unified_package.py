@@ -698,6 +698,10 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
     if log:
         log.write(f"export {', '.join(root.__name__ for root in roots)} for {', '.join(targets)}")
     frozen = build_cache if isinstance(build_cache, FrozenBuildCache) else None
+    # Only the complete public request owns a receipt. A relink invokes
+    # export_library again with a private numerical slice and its own catalog.
+    if frozen is None and numerical_slice is None and source_root and build_cache is not None:
+        frozen = FrozenBuildCache._for_source_export(build_cache, source_root)
     output.parent.mkdir(parents=True, exist_ok=True)
     if frozen is not None:
         if not source_root or frozen.kernel_root != Path(source_root).resolve():
@@ -710,6 +714,8 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             if log:
                 log.finish()
             return restored
+        if log and frozen.last:
+            log.write("no matching receipt or isolated edit; resolving the full declaration scope")
     with tempfile.TemporaryDirectory(prefix=".forge-unified-build-", dir=output.parent) as temporary:
         workspace = Path(temporary)
         request = dict(directory=str(workspace), compiler=core.__file__, options=options,

@@ -2197,7 +2197,11 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     ``build_cache=directory`` selects a producer workspace; ``build_cache=None``
     disables the package result cache for this request.
     Unchanged source-driven builds reuse the previous complete package before
-    declaration analysis. With CPU or Vulkan offline caching, free scalar kernels and
+    declaration analysis. Unified exports with a source_root automatically use
+    the last published output for local edits. Include every source input under
+    that root, or pass FrozenBuildCache.for_unified with additional inputs for
+    a custom build recipe. Keep the cache and output outside the source tree.
+    With CPU or Vulkan offline caching, free scalar kernels and
     owner-bound entries with matching source, bindings and resource contracts
     can reuse their compiled objects before capture after a local edit.
     Keep the referenced output for full-package

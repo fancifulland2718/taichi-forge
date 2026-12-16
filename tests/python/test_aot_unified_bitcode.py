@@ -2490,6 +2490,9 @@ class Exchange:
     try:
         ti.aot.export_package(root, tmp_path / "cold", arch=targets, source_root=src,
                               artifact_format="unified-bc-library", build_cache=cache)
+        # Exercise lower-level capture reuse after the source receipt misses.
+        # A byte-identical request now skips the producer entirely.
+        (src / "revision.txt").write_text("second", encoding="utf8")
         ti.aot.export_package(root, output, arch=targets, source_root=src,
                               artifact_format="unified-bc-library", build_cache=cache)
     finally:
@@ -2888,3 +2891,81 @@ def scheduled(data: ti.types.ndarray(dtype=ti.i32, ndim=1)):
                 package.module("unified_source").routed(data)
                 runtime.wait()
                 np.testing.assert_array_equal(np.frombuffer(data.read(), np.int32)[:3], [23, 8, 7])
+
+
+def test_unified_source_cache_selects_new_sibling_and_reuses_result(tmp_path, monkeypatch):
+    """A directory cache and the implicit cache should both reach the local linker."""
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    package = src / "model_scope"
+    part = package / "coupon"
+    part.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf8")
+    (part / "__init__.py").write_text("", encoding="utf8")
+    head = "import taichi_forge as ti\n"
+    body = "@ti.kernel\ndef run(x: ti.i32) -> ti.i32:\n    return x + 1\n"
+    (package / "other.py").write_text(head + body, encoding="utf8")
+    model = part / "step.py"
+    model.write_text(head + body, encoding="utf8")
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    from taichi_forge.aot import _package_build_cache
+
+    ti.init(arch=ti.cpu, offline_cache=True, offline_cache_file_path=str(tmp_path / "index"))
+    root = importlib.import_module(package.name)
+    cache = _package_build_cache.default_cache_directory(root, src, ["x64"], "unified-bc-library")
+    assert cache.is_relative_to(tmp_path)
+
+    def build(label, **options):
+        output = tmp_path / label
+        ti.aot.export_package(root, output, source_root=src, arch=["x64"], files_only=True,
+                              artifact_format="unified-bitcode-library", **options)
+        return output
+
+    def stats():
+        return json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    try:
+        initial = build("initial")
+        assert (cache / "source-export/last-build").is_file()
+        helper = part / "direction.py"
+        helper.write_text(head + "@ti.func\ndef value(x: ti.i32) -> ti.i32:\n    return 4 * x\n", encoding="utf8")
+        model.write_text(head + "from .direction import value\n" + body.replace("x + 1", "value(x)"), encoding="utf8")
+        changed = build("changed", build_cache=cache)
+        assert stats()["rebuilt_public_root"] == "model_scope.coupon"
+        assert (changed / "host/model_scope/coupon/direction.py").exists()
+        with monkeypatch.context() as scope:
+            scope.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("unchanged export started a worker"))
+            same = build("identical")
+        assert (same / "code.tcm").read_bytes() == (changed / "code.tcm").read_bytes()
+        model.write_text(head + body, encoding="utf8")
+        helper.unlink()
+        reverted = build("reverted")
+        assert stats()["rebuilt_public_root"] == "model_scope.coupon"
+        assert not (reverted / "host/model_scope/coupon/direction.py").exists()
+        assert json.loads((initial / "package.json").read_bytes()) == json.loads((reverted / "package.json").read_bytes())
+    finally:
+        sys.modules.pop(package.name, None)
+        ti.reset()
+
+    with Runtime("cpu") as rt, load_package(rt, changed) as deployed:
+        assert deployed.module("model_scope.coupon.step").run(5) == 20
+        assert deployed.module("model_scope.other").run(5) == 6
+
+
+def test_relink_skips_decoding_unrelated_entry_projections(monkeypatch):
+    import zlib
+    from taichi_forge.aot._package_build_cache import PackageBuildCache
+    from taichi_forge_build._kernel_update import _commit_declarations
+
+    cache = object.__new__(PackageBuildCache)
+    cache.entry_projections = {}
+    for name in ("retired", "live"):
+        cache.remember_projection(name, {"symbol": name}, {}, 1)
+    empty = {key: {} for key in ("captures", "entry_families", "method_inputs", "layouts", "module_syntax",
+                                 "toolchain_files", "call_offsets", "objects", "rejections", "entry_projections")}
+    before = dict(empty, entry_projections=cache.entry_projections)
+    monkeypatch.setattr(zlib, "decompress", lambda *_: pytest.fail("unrelated projection was decoded"))
+    updated = _commit_declarations(before, empty, {"retired": None}, (), ())
+    assert list(updated["entry_projections"]) == ["live"]

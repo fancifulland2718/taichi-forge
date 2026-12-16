@@ -25,6 +25,22 @@ def independent_root(roots, discovery, changes):
     return root
 
 
+def isolated_scope(roots, discovery, changes):
+    """A package already exported in full can own an independent subtree."""
+    exported = set(discovery["roots"])
+    prefix = next(iter(changes))
+    while prefix:
+        # Only a package can absorb an added sibling. Do not turn a single
+        # selected file into an implicit export of its whole parent.
+        source = discovery["missing_modules"].get(prefix)
+        if (prefix in exported and source and source["path"].endswith("/__init__.py")
+                and not any(r != prefix and belongs(r, prefix) for r in roots)
+                and independent_root([prefix], discovery, changes)):
+            return prefix
+        prefix = prefix.rpartition(".")[0]
+    return independent_root(roots, discovery, changes)
+
+
 def discover(source, cache, manifest, root):
     from taichi_forge.tools import _host_inventory as inventory
     from taichi_forge.aot._package_preflight_cache import PreflightIndex
@@ -32,16 +48,24 @@ def discover(source, cache, manifest, root):
     available = {k: v for k, v in inventory.source_inventory(source).items()
                  if k.partition(".")[0] not in {"taichi", "taichi_forge", "taichi_forge_runtime"}}
     prior = manifest["dependencies"]
+    roots = prior["roots"]
+    if prior["missing_modules"][root]["path"].endswith("/__init__.py"):
+        roots = sorted({n for n in roots if not belongs(n, root)} |
+                       {n for n in available if belongs(n, root)})
     with PreflightIndex(cache, inventory.__file__) as index:
-        report = inventory.audit_source_imports(available, roots=prior["roots"], include_type_checking=False,
+        report = inventory.audit_source_imports(available, roots=roots, include_type_checking=False,
                                                 import_index=index)
+
     def shared_imports(graph):
         return {row["module"] for row in graph["import_edges"] if row["importer"]
                 and belongs(row["importer"], root) and not belongs(row["module"], root)}
 
-    if (report["unresolved_local_imports"] or report["visited"] != prior["visited"]
+    def outside(graph):
+        return {name for name in graph["visited"] if not belongs(name, root)}
+
+    if (report["unresolved_local_imports"] or outside(report) != outside(prior)
             or shared_imports(prior) != shared_imports(report)
-            or not independent_root(manifest["module_roots"], report, {root})):
+            or not independent_root([root], report, {root})):
         raise ValueError("Public source boundary changed")
     return report
 
@@ -275,7 +299,12 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
 
     paths = {"host/" + row["path"] for name, row in report["missing_modules"].items()
              if (name in new["sources"] if definitions is not None else owns(name))}
-    m["files"] = _replace(prior["files"], new["files"], paths, paths)
+    retired = paths
+    if definitions is None:
+        retired = {"host/" + row["path"] for name, row in prior["dependencies"]["missing_modules"].items()
+                   if owns(name)}
+        m["application_modules"] = report["visited"]
+    m["files"] = _replace(prior["files"], new["files"], retired, paths)
     if not paths.issubset(m["files"]) or any(prior["files"].get(p) != digest for p, digest in new["files"].items() if p not in paths):
         raise ValueError("Changed shared Host file or asset")
     for path in m["files"]:

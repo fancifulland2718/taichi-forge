@@ -52,33 +52,40 @@ def _commit_declarations(before, after, mapping, removed_rejections, new_rejecti
 
         projections = before["entry_projections"]
         for key, record in list(projections.items()):
-            entry, _, _ = json.loads(zlib.decompress(base64.b64decode(record["payload"])))
-            if entry["symbol"] in retired:
+            if "symbol" not in record:
+                # Upgrade older private cache records once. The payload is
+                # still validated by previous_projection before consumption.
+                entry, _, _ = json.loads(zlib.decompress(base64.b64decode(record["payload"])))
+                record["symbol"] = entry["symbol"]
+            if record["symbol"] in retired:
                 del projections[key]
     before["entry_projections"].update(after["entry_projections"])
     return before
 
 
-def _independent(view, deps, kernels, objects):
+def _restore_scalar_imports(view, deps, objects, selected):
     # Scalar kernels may have a complete object record instead of a capture.
     # Use its native imports only for the exact currently published root.
     from taichi_forge.lang._build_cache import value_digest
 
-    wanted = set(kernels)
-    if not wanted:
-        return {}
     for key, record in objects.items():
         if "native" in record:
             # Storage accessor records have no public entry or call bindings.
             continue
         native, entry, _ = record["payload"]
         symbol = entry["symbol"]
-        if (entry["definition"] in wanted and symbol not in deps["imports"]
+        if (symbol not in deps["imports"] and selected(entry["definition"])
                 and entry == view.manifest["entries"].get(symbol) and not entry["captures"]
                 and not any(entry["dependencies"].values()) and record["digest"] == value_digest((key, record["payload"]))):
             native = json.loads(native)
             if native["unit"] == view.index["entries"][symbol]:
                 deps["imports"][symbol] = native["imports"]
+
+
+def _independent(view, deps, kernels, objects):
+    if not kernels:
+        return {}
+    _restore_scalar_imports(view, deps, objects, set(kernels).__contains__)
     entries = standalone_entries(view.manifest, deps, kernels)
     symbols = set(entries.values())
     if (any(view.manifest["entries"][s]["captures"] for s in symbols)
@@ -274,6 +281,10 @@ def rebuild(work, request, recovery):
                 if log:
                     log.write(f"{error}; rebuilding public root {structural}")
         if structural:
+            def in_scope(name):
+                return _root_update.belongs(name, structural)
+
+            _restore_scalar_imports(old, deps, before["objects"], in_scope)
             ownership = _root_update.plan(old, structural, deps)
             report = _root_update.discover(source, cache, old.manifest, structural)
             selection["retained_functions"] = old.manifest.get("function_entries", {})
@@ -443,6 +454,8 @@ def rebuild(work, request, recovery):
                 direct_targets = sealed.bind_dispatch(old, part)
                 sealed.bind_host(old, part, direct_targets)
             current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
+            if structural:
+                _restore_scalar_imports(part, current_deps, current["objects"], in_scope)
             # A first use can publish the same typed calls as a cold build.
             # Existing uncovered callers would still need rebuilding after an edit.
             new_names = set(partial_state.get("value_types", ())).difference(
