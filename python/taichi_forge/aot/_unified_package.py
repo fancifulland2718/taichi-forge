@@ -25,7 +25,9 @@ def _bytes(value, *, sort_keys=False):
 
 
 def _ordered_entries(manifest):
-    entries = manifest["entries"]
+    from taichi_forge_runtime.aot._package_manifest import entry_headers
+
+    entries = entry_headers(manifest)
     return sorted(entries, key=lambda name: (entries[name]["definition"], name))
 
 

@@ -8,6 +8,8 @@ import shutil
 import sys
 from zipfile import BadZipFile, ZipFile
 
+from taichi_forge_runtime.aot._package_manifest import entry_dependencies
+
 from . import _root_update
 from ._helper_relink import affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper
 from ._numerical_slice import SliceUnavailable
@@ -288,9 +290,8 @@ def rebuild(work, request, recovery):
             actions = None  # Include inherited and newly declared definitions.
         elif dispatch:
             revisit = edited.intersection(deps["unreplayable_callables"])
-            for symbol, row in old.manifest["entries"].items():
-                if symbol not in original and any(".".join(ref[:2]) in callees
-                        for refs in row.get("dependencies", {}).values() for _, ref in refs):
+            for dependencies in entry_dependencies(old.manifest, original):
+                if any(".".join(ref[:2]) in callees for refs in dependencies.values() for _, ref in refs):
                     return False
             modules, actions, rejected_origins = numerical_actions(old.manifest, original, deps, callees)
             all_actions = actions
@@ -414,7 +415,7 @@ def rebuild(work, request, recovery):
             return False
         current = json.loads(records.read_bytes())
         with ZipFile(compiled / "code.tcm") as partial_archive:
-            part = View(compiled, partial_archive)
+            part = View(compiled, partial_archive, editable=True)
             if sealed:
                 sealed.complete(old, part, current, work, request.get("options") or {})
                 if old.index["version"] == 5 or part.index["version"] == 5:

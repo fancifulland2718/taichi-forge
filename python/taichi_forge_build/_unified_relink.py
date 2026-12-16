@@ -12,7 +12,9 @@ import zlib
 
 from taichi_forge.aot import _unified_package as linker
 from taichi_forge_runtime.aot._entry_blocks import ENTRY_PREFIX, pack_entry_blocks, read_entry
-from taichi_forge_runtime.aot._package_manifest import decode_manifest, encode_manifest, materialize_manifest
+from taichi_forge_runtime.aot._package_manifest import (
+    decode_manifest, encode_manifest, entry_headers, materialize_manifest, with_entry_headers,
+)
 from ._digests import file_digest
 from ._frozen import manifest_for_files
 
@@ -28,10 +30,12 @@ def write_linked_manifest(document, manifest, out):
 
 
 class View:
-    def __init__(self, path, archive):
+    def __init__(self, path, archive, *, editable=False):
         self.path = path
         self.document = json.loads((path / "package.json").read_bytes())
-        self.manifest = materialize_manifest(decode_manifest(self.document["base"]))
+        self.manifest = decode_manifest(self.document["base"])
+        if editable:
+            materialize_manifest(self.manifest)
         self.archive = linker._CompressedMembers(archive)
         self.index = json.loads(archive.read("unified_llvm.json"))
         self._logical = {}
@@ -134,7 +138,7 @@ def standalone_entries(manifest, deps, kernels):
     result = {}
     if wanted.intersection(deps["missing"].values()) or any(deps["users"].get(k) for k in wanted):
         raise ValueError("Kernel has callers or rejected configurations")
-    for symbol, row in manifest["entries"].items():
+    for symbol, row in entry_headers(manifest).items():
         if wanted.isdisjoint(row["definitions"]):
             continue
         name = row["definition"]
@@ -355,12 +359,13 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
 
 def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=(), additions=()):
     """Replace compiled entries and retain the complete package surrounding them."""
-    original = old.manifest["entries"]
+    original = entry_headers(old.manifest)
     changed_arguments = {new for s, new in mapping.items()
                          if original[s]["arguments"] != part.manifest["entries"][new]["arguments"]}
-    old.manifest["entries"] = {mapping.get(s, s): part.manifest["entries"][mapping[s]] if s in mapping else row
-                               for s, row in original.items()}
-    old.manifest["entries"].update((s, part.manifest["entries"][s]) for s in sorted(additions))
+    headers = {mapping.get(s, s): part.manifest["entries"][mapping[s]] if s in mapping else row
+               for s, row in original.items()}
+    headers.update((s, part.manifest["entries"][s]) for s in sorted(additions))
+    old.manifest["entries"] = with_entry_headers(old.manifest["entries"], headers)
     for table in ("entry_bindings", "entry_families"):
         if table in old.manifest:
             old.manifest[table] = {targets.get(s, s): part.manifest[table][targets[s]] if s in targets else row

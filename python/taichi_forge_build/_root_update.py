@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 
+from taichi_forge_runtime.aot._package_manifest import entry_headers, with_entry_headers
 
 
 def belongs(name, root):
@@ -47,7 +48,7 @@ def discover(source, cache, manifest, root):
 
 def _symbols(manifest, owns):
     owned = set()
-    for symbol, record in manifest["entries"].items():
+    for symbol, record in entry_headers(manifest).items():
         flags = {owns(name) for name in record["definitions"]}
         if len(flags) != 1:
             raise ValueError("Shared entry spans the public root")
@@ -197,10 +198,13 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     for table in ("entries", "entry_families", "entry_bindings"):
         if table in prior or table in new:
             before, after = prior.get(table, {}), new.get(table, {})
-            if definitions is None:
+            if table == "entries":
+                headers = entry_headers(prior)
+                updated = (_replace(headers, after, old_targets, new_targets) if definitions is None
+                           else _replace_method_entries(headers, after, removed, added))
+                m[table] = with_entry_headers(before, updated)
+            elif definitions is None:
                 m[table] = _replace(before, after, old_targets, new_targets)
-            elif table == "entries":
-                m[table] = _replace_method_entries(before, after, removed, added)
             else:
                 # Keep each receiver's registration at its original position.
                 # The replacement table has the producer's declaration order.

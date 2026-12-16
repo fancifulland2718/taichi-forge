@@ -4,15 +4,18 @@ from collections import defaultdict
 import hashlib
 import json
 
+from taichi_forge_runtime.aot._package_manifest import entry_dependencies, entry_headers
+
 from ._numerical_slice import SliceUnavailable
 from ._unified_relink import source_module
 
 
 def affected_entries(manifest, deps, kernels, helpers):
     """Collect the edited implementations and every published caller of an edited helper."""
+    entries = entry_headers(manifest)
     symbols = set()
     for helper in helpers:
-        callers = manifest["entries"].keys() & deps["users"].get(helper, ())
+        callers = entries.keys() & deps["users"].get(helper, ())
         if not callers:
             raise SliceUnavailable("No positive capture for " + helper)
         symbols.update(callers)
@@ -24,10 +27,10 @@ def affected_entries(manifest, deps, kernels, helpers):
     if kernels:
         # An inherited public name can refer to an edited implementation.
         short_names = {name.rpartition(".")[2] for name in kernels}
-        for symbol in manifest["entries"].keys() - deps["captures"].keys():
-            if any(n.rpartition(".")[2] in short_names for n in manifest["entries"][symbol]["definitions"]):
+        for symbol in entries.keys() - deps["captures"].keys():
+            if any(n.rpartition(".")[2] in short_names for n in entries[symbol]["definitions"]):
                 raise SliceUnavailable("Unobserved kernel implementation: " + symbol)
-    return {s: manifest["entries"][s]["definition"] for s in sorted(symbols)}
+    return {s: entries[s]["definition"] for s in sorted(symbols)}
 
 
 def unreferenced_helpers(manifest, deps, candidates):
@@ -36,11 +39,14 @@ def unreferenced_helpers(manifest, deps, candidates):
         return set()
     remaining = set(candidates).difference(deps["users"], deps["rejected"], deps["unreplayable_callables"],
                                            manifest.get("function_entries", {}), manifest["closure_entries"])
-    for entry in manifest["entries"].values():
+    for entry in entry_headers(manifest).values():
         if not remaining or "dependencies" not in entry:
             return set()
         remaining.difference_update(entry["definitions"])
-        remaining.difference_update(".".join(ref[:2]) for refs in entry["dependencies"].values() for _, ref in refs)
+    for dependencies in entry_dependencies(manifest):
+        remaining.difference_update(".".join(ref[:2]) for refs in dependencies.values() for _, ref in refs)
+        if not remaining:
+            break
     return remaining
 
 
@@ -101,7 +107,8 @@ def numerical_actions(manifest, definitions, deps, changed):
     symbols = set(definitions)
     for name in missing:
         symbols.update(deps["rejection_callers"][name])
-    actions = missing | {n for s in symbols for n in manifest["entries"][s]["definitions"]}
+    entries = entry_headers(manifest)
+    actions = missing | {n for s in symbols for n in entries[s]["definitions"]}
     modules = sorted({source_module(manifest, n) for n in actions.union(changed)})
     return modules, sorted(actions), missing
 
@@ -111,11 +118,12 @@ def _family_symbol(name, variants):
 
 
 def _public_family_names(manifest, family, variants):
+    entries = entry_headers(manifest)
     names = set()
     for variant in variants:
         symbol = variant["symbol"]
         code = manifest.get("entry_bindings", {}).get(symbol, {}).get("code", symbol)
-        names.update(manifest["entries"][code]["definitions"])
+        names.update(entries[code]["definitions"])
     return sorted(n for n in names if _family_symbol(n, variants) == family)
 
 

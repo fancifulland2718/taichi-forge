@@ -4,6 +4,8 @@ import importlib
 import json
 from pathlib import Path
 
+from taichi_forge_runtime.aot._package_manifest import entry_dependencies
+
 from ._sealed_callers import _payload
 
 
@@ -14,9 +16,8 @@ def bound_plan(old, records, name, module, callers):
     ident = [module, name[len(module) + 1:]]
     if "." not in ident[1]:
         return None
-    for symbol, entry in old.manifest["entries"].items():
-        if symbol not in callers and any(ref[:2] == ident for refs in entry.get("dependencies", {}).values()
-                                         for _, ref in refs):
+    for dependencies in entry_dependencies(old.manifest, callers):
+        if any(ref[:2] == ident for refs in dependencies.values() for _, ref in refs):
             return None
     plans = {}
     slots = defaultdict(lambda: defaultdict(set))

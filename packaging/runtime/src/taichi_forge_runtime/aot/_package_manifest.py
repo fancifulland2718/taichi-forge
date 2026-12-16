@@ -9,6 +9,7 @@ The public manifest and kernel binding layer see the original logical records.
 import json
 import zlib
 from collections.abc import Mapping
+from copy import copy
 
 
 _SECTIONS = ("admission", "dependencies")
@@ -56,13 +57,21 @@ def encode_manifest(manifest):
     original = zlib.compressobj(1)
     original_size = 0
     references = []
-    for symbol, entry in manifest["entries"].items():
+    entries = manifest["entries"]
+    for symbol, entry in entry_headers(manifest).items():
+        if isinstance(entries, _EntryRecords):
+            entry = entries._cache.get(symbol, entry)
         header = entry.copy()
         for field in _SECTIONS:
             section = entry.get(field)
-            if not isinstance(section, dict) or not section:
+            if isinstance(entries, _EntryRecords) and type(section) is int:
+                # Renumber retained fragments in the new declaration order.
+                # Unchanged rules need no round trip through Python objects.
+                pieces = entries.pieces(section)
+            elif isinstance(section, dict) and section:
+                pieces = tuple(_fragments(section))
+            else:
                 continue
-            pieces = tuple(_fragments(section))
             recipe = tuple(fragments.setdefault(piece, len(fragments)) for piece in pieces)
             index = recipes.setdefault(recipe, len(recipes))
             header[field] = index
@@ -70,11 +79,11 @@ def encode_manifest(manifest):
             original_size += len(original.compress("".join(pieces).encode("ascii")))
         headers[symbol] = header
     if not references:
-        return manifest
+        return materialize_manifest(manifest)
     pool = dict(version=manifest["version"], fragments=list(fragments), recipes=[list(recipe) for recipe in recipes])
     storage_cost = len(zlib.compress(_json({_POOL: pool, "references": references}).encode("ascii"), 1))
     if storage_cost >= original_size + len(original.flush()):
-        return manifest
+        return materialize_manifest(manifest)
     return {**manifest, "version": _STORAGE_VERSION, "entries": headers, _POOL: pool}
 
 
@@ -100,6 +109,17 @@ class _EntryRecords(Mapping):
     def __iter__(self):
         return iter(self.headers)
 
+    def pieces(self, index):
+        if type(index) is not int or not 0 <= index < len(self._recipes):
+            raise ValueError("Invalid package entry contract reference")
+        return tuple(self._fragments[i] for i in self._recipes[index])
+
+    def section(self, index):
+        value = json.loads("".join(self.pieces(index)))
+        if not isinstance(value, dict):
+            raise ValueError("Expected a definition package contract object")
+        return value
+
     def __getitem__(self, symbol):
         if symbol in self._cache:
             return self._cache[symbol]
@@ -108,12 +128,7 @@ class _EntryRecords(Mapping):
             index = entry.get(field)
             if index is None or isinstance(index, dict):
                 continue
-            if type(index) is not int or not 0 <= index < len(self._recipes):
-                raise ValueError("Invalid package entry contract reference")
-            value = json.loads("".join(self._fragments[i] for i in self._recipes[index]))
-            if not isinstance(value, dict):
-                raise ValueError("Expected a definition package contract object")
-            entry[field] = value
+            entry[field] = self.section(index)
         return self._cache.setdefault(symbol, entry)
 
 
@@ -140,6 +155,35 @@ def decode_manifest(document):
 def entry_headers(manifest):
     entries = manifest["entries"]
     return entries.headers if isinstance(entries, _EntryRecords) else entries
+
+
+def with_entry_headers(entries, headers):
+    """Keep the original pool for retained headers beside logical replacements."""
+    if not isinstance(entries, _EntryRecords):
+        return headers
+    result = copy(entries)
+    result.headers = headers
+    result._cache = {s: row for s, row in entries._cache.items() if headers.get(s) is entries.headers[s]}
+    return result
+
+
+def entry_dependencies(manifest, exclude=()):
+    """Visit each referenced dependency section once, without opening admission records."""
+    entries = manifest["entries"]
+    seen = set()
+    for symbol, header in entry_headers(manifest).items():
+        if symbol in exclude:
+            continue
+        if isinstance(entries, _EntryRecords):
+            header = entries._cache.get(symbol, header)
+        dependencies = header.get("dependencies")
+        if type(dependencies) is int and isinstance(entries, _EntryRecords):
+            if dependencies in seen:
+                continue
+            seen.add(dependencies)
+            dependencies = entries.section(dependencies)
+        if dependencies:
+            yield dependencies
 
 
 def materialize_manifest(manifest):
