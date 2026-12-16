@@ -146,6 +146,11 @@ def _same_declaration(left, right):
     return left == right
 
 
+def _exclusion_key(record):
+    guards, when, value = record
+    return (tuple(guards) if isinstance(guards, list) else guards, when, value)
+
+
 def common_resource_schema(schemas, fail):
     """Give the producer a common typed slot; preserve device-specific allocation facts for prepare."""
     result = {}
@@ -169,20 +174,22 @@ def common_resource_schema(schemas, fail):
         if kinds == {"static"}:
             if len({s.get("kernel_only") for s in present}) != 1:
                 fail(f"Inconsistent static resource role for {name!r}")
-            # A device can rule out a pair explicitly, or never offer its value.
-            pairs = {tuple(pair) for view in present for pair in view.get("excluded_static_pairs", ())}
-            if pairs:
+            # Keep a restriction only when all targets exclude this choice.
+            for exclusion in ("excluded_static_pairs", "excluded_static_groups"):
+                rules = {_exclusion_key(record) for view in present for record in view.get(exclusion, ())}
+                if not rules:
+                    continue
                 excluded = [
-                    pair for pair in sorted(pairs)
+                    rule for rule in sorted(rules)
                     if all(view is not None and (
-                        not any(tag == "bool" and value == pair[2] for tag, value in view["choices"])
-                        or any(tuple(rule) == pair for rule in view.get("excluded_static_pairs", ()))
+                        not any(tag == "bool" and value == rule[2] for tag, value in view["choices"])
+                        or any(_exclusion_key(record) == rule for record in view.get(exclusion, ()))
                     ) for view in views.values())
                 ]
                 if excluded:
-                    item["excluded_static_pairs"] = excluded
+                    item[exclusion] = excluded
                 else:
-                    item.pop("excluded_static_pairs", None)
+                    item.pop(exclusion, None)
             item["choices"] = []
             for declaration in present:
                 for choice in declaration["choices"]:

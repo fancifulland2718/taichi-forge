@@ -75,6 +75,7 @@ _HOST_SOURCE_POSITIONS = frozenset((
 
 _DIRECT_OPTION_KEYS = _HOST_SOURCE_POSITIONS | {
     "kind", "choices", "excluded_static_pairs", "kernel_only", "declaration_module", "declaration_owner",
+    "excluded_static_groups",
 }
 _PREPARED_OPTION_KEYS = _DIRECT_OPTION_KEYS | {
     "prepare_static", "dynamic_storage_condition", "input_presence_attribute", "nested_query_input",

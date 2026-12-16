@@ -144,6 +144,9 @@ def _allocation_schema(index, source_paths, *, declarations=()):
         # The guard need not appear in the consumer's device reads.
         for guard, _, _ in item.get('excluded_static_pairs', ()):
             require(guard)
+        for guards, _, _ in item.get('excluded_static_groups', ()):
+            for guard in guards:
+                require(guard)
         for alternative in item.get('owner_alternatives', ()):
             for condition in alternative.get('conditions', {}):
                 require(condition)

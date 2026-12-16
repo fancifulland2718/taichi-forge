@@ -31324,12 +31324,15 @@ def test_package_keeps_choices_reachable_on_another_target():
     from taichi_forge.aot._package_targets import common_resource_schema, device_resource
 
     flag = {"kind": "static", "choices": [("bool", False), ("bool", True)]}
-    restricted = {**flag, "excluded_static_pairs": [("adaptive", True, False)]}
+    restricted = {**flag, "excluded_static_pairs": [("adaptive", True, False)],
+                  "excluded_static_groups": [(("adaptive", "seed"), False, True)]}
     views = {"cuda": {"history": restricted}, "x64": {"history": flag}}
     for schemas in (views, dict(reversed(views.items()))):
         merged = common_resource_schema(schemas, pytest.fail)["history"]
         assert "excluded_static_pairs" not in merged
+        assert "excluded_static_groups" not in merged
         assert device_resource(merged, "cuda")["excluded_static_pairs"] == restricted["excluded_static_pairs"]
+        assert device_resource(merged, "cuda")["excluded_static_groups"] == restricted["excluded_static_groups"]
 
 
 @pytest.mark.parametrize("narrow", [True, False])
@@ -31340,11 +31343,9 @@ def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operato
         domain = "(False, True)" if narrow else "(True,)"
         choices = domain + " if (self.first and self.second) else (False,)"
         forbidden = "not (self.first and self.second)"
-        diagnostic = "Conjunctive guards can only widen"
     else:
         choices = "(False,) if (self.first or self.second) else " + ("(False, True)" if narrow else "(True,)")
         forbidden = "self.first or self.second"
-        diagnostic = "Disjunctive guards can only narrow"
     source = STATIC_DOMAIN_SOURCE.replace(
         "'third', choices=(False, True), kernel_only=True",
         "'third', choices=" + choices,
@@ -31371,18 +31372,19 @@ def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operato
                 result = self.unreachable_input
 """ + source[end:]
     package = _source_package(tmp_path, monkeypatch, source)
-    if not narrow:
-        with pytest.raises(ti.aot.PackageExportError, match=diagnostic):
-            ti.aot.export_package(package, tmp_path / "sdk")
-        return
     ti.aot.export_package(package, tmp_path / "sdk")
     with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
         active = operator == "and"
-        for first, second, third in ((False, False, False), (True, False, False), (False, True, False),
-                                     (True, True, False), (active, active, True)):
-            instance = loaded.host.Model(3, first, second, third, 0)
-            instance.compute()
-            np.testing.assert_array_equal(instance.values.to_numpy(), np.arange(3) + first + 2 * second + 4 * third)
+        for first, second in ((False, False), (True, False), (False, True), (True, True)):
+            required = first == second == active
+            for third in (False, True):
+                if third != required and (not narrow or third):
+                    with pytest.raises(ValueError, match="outside.*domain"):
+                        loaded.host.Model(3, first, second, third, 0)
+                    continue
+                instance = loaded.host.Model(3, first, second, third, 0)
+                instance.compute()
+                np.testing.assert_array_equal(instance.values.to_numpy(), np.arange(3) + first + 2 * second + 4 * third)
 
 
 def test_package_skips_pair_unreachable_on_every_target():
@@ -34428,13 +34430,14 @@ def test_package_slices_keep_static_choice_guards_without_unrelated_domains():
     index = AllocationSchema({
         "mode": dict(kind="static"),
         "enabled": dict(kind="static", excluded_static_pairs=[("mode", True, True)]),
-        "detail": dict(kind="static", excluded_static_pairs=[("enabled", False, True)]),
+        "extra": dict(kind="static"),
+        "detail": dict(kind="static", excluded_static_groups=[(("enabled", "extra"), False, True)]),
         "other": dict(kind="static", excluded_static_pairs=[("mode", False, True)]),
         "work": dict(kind="dense_field", shape=[1], conditions={"detail": True}),
     })
     query, _ = index.select_query([("detail",)])
     borrowed, _ = index.select([("work",)])
-    assert set(query) == {"mode", "enabled", "detail"}
+    assert set(query) == {"mode", "enabled", "extra", "detail"}
     assert set(borrowed) == {*query, "work"}
 
 

@@ -78,13 +78,22 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     # explorer the guard dependency even when the whole family is replayed.
     layout_pairs = set()
     if fixed and rejected is not None:
+        layout_group = {}
         for name, item in schema.items():
             if name not in fixed and item["kind"] == "static" and not item.get("conditions"):
                 layout_pairs.update((guard, when, name, value)
                                     for guard, when, value in item.get("excluded_static_pairs", ())
                                     if guard in fixed and fixed[guard] is when and not schema[guard].get("conditions"))
+            # Report the layout dependencies before a possible cache hit.
+            # Either side of a joint clause can be supplied by a layout.
+            for guards, when, value in item.get("excluded_static_groups", ()):
+                clause = (*((guard, when) for guard in guards), (name, value))
+                if all(n not in fixed or fixed[n] is v for n, v in clause):
+                    layout_group.update((n, static_key(v)) for n, v in clause if n in fixed)
         if layout_pairs:
             rejected.append({guard: static_key(when) for guard, when, _, _ in layout_pairs})
+        if layout_group:
+            rejected.append(layout_group)
     family_key = replay = None
     if compilation is not None and compilation.capture_cache is not None:
         compilation.capture_scope = (None if compilation.object_kernel is entry._primal else
@@ -177,6 +186,14 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
                 and (not fixed or (key not in fixed and guard not in fixed)
                      or (guard, when, key, value) in layout_pairs)
                 and not schema[key].get("conditions") and not schema[guard].get("conditions")]
+    groups = []
+    for key in domains:
+        for guards, when, value in schema[key].get("excluded_static_groups", ()):
+            clause = tuple((n, when) for n in guards) + ((key, value),)
+            if any(n not in domains or n in indirect or schema[n].get("conditions") for n, _ in clause):
+                continue
+            if all(v in domains[n] for n, v in clause):
+                groups.append(clause)
 
     def schedule(delta, name, key):
         candidate = delta.copy()
@@ -258,6 +275,15 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
                     for axis, other in ((guard, not when), (name, not value)):
                         if other in domains[axis]:
                             schedule(delta, axis, static_key(other))
+                    continue
+            if groups:
+                conflict = next((clause for clause in groups
+                                 if all(selected_key(n) == ("bool", v) for n, v in clause)), None)
+                if conflict is not None:
+                    # Every legal neighbor must flip at least one literal.
+                    for name, value in conflict:
+                        if (not value) in domains[name]:
+                            schedule(delta, name, static_key(not value))
                     continue
             if any(
                 all(selected_key(name) == value for name, value in static.items())

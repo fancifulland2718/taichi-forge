@@ -1257,6 +1257,11 @@ def _compose(environment, schema, children):
                 transformed["excluded_static_pairs"] = [
                     (names[guard], when, value) for guard, when, value in item["excluded_static_pairs"]
                 ]
+            if "excluded_static_groups" in item:
+                transformed["excluded_static_groups"] = [
+                    (tuple(names[guard] for guard in guards), when, value)
+                    for guards, when, value in item["excluded_static_groups"]
+                ]
             if item.get("external"):
                 transformed["shape_expressions"] = [expression(axis) for axis in item["shape_expressions"]]
             if "reference_path" in item:

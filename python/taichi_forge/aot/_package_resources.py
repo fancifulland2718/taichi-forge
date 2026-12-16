@@ -1648,6 +1648,7 @@ def scope_declarations(
         ):
             fail(module, call, "Static declaration requires explicit finite choices")
         excluded_pairs = None
+        excluded_groups = None
         try:
             dtype_domain = call.func.attr == "static_dtype"
             if dtype_domain:
@@ -1691,16 +1692,20 @@ def scope_declarations(
                            and len(set(arm)) == len(arm) for arm in arms):
                     raise ValueError("Conditional choices require distinct boolean literals in each arm")
                 choices = tuple(dict.fromkeys((*arms[0], *arms[1])))
-                # Each true disjunct or false conjunct can independently restrict
-                # the domain. A restriction *only* at their joint complement
-                # needs a higher-order constraint, not a list of pair exclusions.
-                if disjunction and not set(arms[1]).issubset(arms[0]):
-                    raise ValueError("Disjunctive guards can only narrow the choices")
-                if conjunction and not set(arms[0]).issubset(arms[1]):
-                    raise ValueError("Conjunctive guards can only widen the true arm")
-                excluded_pairs = [(guard.attr, flag, value) for guard in guards
-                                  for flag, arm in zip((False, True), arms)
-                                  for value in choices if value not in arm]
+                # Any true disjunct or false conjunct proves the corresponding
+                # arm. Its complement requires *all* guards simultaneously.
+                # Keep that single clause intact, including for a derived flag
+                # whose two arms are opposite singletons.
+                names = tuple(dict.fromkeys(guard.attr for guard in guards))
+                excluded_pairs, excluded_groups = [], []
+                for flag, arm in zip((False, True), arms):
+                    for value in choices:
+                        if value in arm:
+                            continue
+                        if len(names) > 1 and flag == conjunction:
+                            excluded_groups.append((names, flag, value))
+                        else:
+                            excluded_pairs.extend((name, flag, value) for name in names)
             else:
                 choices = domain_value(keywords["choices"])
             kernel_only = ast.literal_eval(keywords.get("kernel_only", ast.Constant(False)))
@@ -1741,6 +1746,7 @@ def scope_declarations(
                 kind="static",
                 choices=[_static_value(v) for v in declaration.choices],
                 **({"excluded_static_pairs": excluded_pairs} if excluded_pairs else {}),
+                **({"excluded_static_groups": excluded_groups} if excluded_groups else {}),
                 kernel_only=kernel_only,
                 **({"static_dtype": True} if dtype_domain else {}),
                 static_declaration=[statement.lineno, statement.col_offset],

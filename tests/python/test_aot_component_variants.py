@@ -155,6 +155,33 @@ def test_fixed_layout_restricts_inner_static_choices(constrained, referenced):
     assert rejected == ([{"layout": static_key(True)}] if constrained else [])
 
 
+@pytest.mark.parametrize("fixed", [{}, {"a": False}, {"a": True}, {"a": False, "b": False}])
+def test_joint_static_exclusion_keeps_legal_neighbors(fixed):
+    from itertools import product
+    from types import SimpleNamespace
+    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge_runtime._static_values import static_key
+
+    owner = SimpleNamespace(a=False, b=False, c=False, grouped=False)
+    schema = {name: dict(kind="static", choices=[static_key(False), static_key(True)]) for name in vars(owner)}
+    guards = ("a", "b", "c")
+    schema["grouped"]["excluded_static_pairs"] = [(name, True, False) for name in guards]
+    schema["grouped"]["excluded_static_groups"] = [(guards, False, True)]
+    seen = []
+
+    class Compiler:
+        def compile(self, entry, *args, owner, template_args):
+            assert owner.grouped == (owner.a or owner.b or owner.c)
+            seen.append(tuple(vars(owner).values()))
+            return SimpleNamespace(static={n: static_key(v) for n, v in vars(owner).items()}, objects={})
+
+    compile_static_variants(Compiler(), SimpleNamespace(_primal=None), (), owner, schema, fixed=fixed, rejected=[])
+    expected = [(*values, any(values)) for values in product((False, True), repeat=3)
+                if fixed.items() <= dict(zip(guards, values)).items()]
+    assert sorted(seen) == expected
+    assert not any(vars(owner).values())
+
+
 def test_package_owner_frontier_deduplicates_shared_child_choices(monkeypatch):
     from collections import deque
     from types import SimpleNamespace

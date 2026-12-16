@@ -240,6 +240,11 @@ when adaptive mode always allocates history and other modes may also use it.
 The constructor checks the selected domain. During export Forge can skip the
 unreachable combination before capturing kernels and retain all three legal configurations.
 
+A conditional domain can depend on several previously declared unconditional booleans.
+For example, `scope.static("grouped", choices=(True,) if self.plastic or self.liquid else (False,))`
+preserves all four input combinations and derives the grouping flag. A conjunction works
+the same way. Each arm supplies a nonempty sequence of distinct boolean literals.
+
 Declare fields, dimensions and ownership at their normal allocation sites. Device code reads current scalar and array values on each invocation. Compatible models can share code and bind their own storage. Static control, element type and layout specialize the entries that depend on them. Active nodes in supported pointer-block and bitmasked sparse layouts belong to the model instance.
 
 Stable bindings can reuse a prepared call. Include code generation and pipeline creation in first-use measurements. Measure steady-state time from submission through completion. Follow the runtime ownership contract for asynchronous work, rebinding and retirement. [Standalone runtime](aot_sdk.en.md) · [Deployment profiles](aot_deployment_profiles.en.md)
