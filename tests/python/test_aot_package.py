@@ -36057,8 +36057,10 @@ def test_frozen_bound_helper_relinks_coefficients_with_the_same_resource_and_res
         out = tmp_path / stage
         ti.aot.export_package(module, out, arch=[ti.cpu], artifact_format="unified-bc-library",
                               source_root=src, build_cache=cache)
-        counts = json.loads((producer / "unified/latest.json").read_bytes())["produce"]
+        receipt = json.loads((producer / "unified/latest.json").read_bytes())
+        counts = receipt["produce"]
         if stage in ("scale", "rescale"):
+            assert "definition_fixture.model" in receipt["bound_function"]["resolved_sources"]
             assert counts["unified_root_emissions"] == 0
             assert counts["helper_caller_relinks"] == 0
             assert counts["value_function_emissions"] >= 1

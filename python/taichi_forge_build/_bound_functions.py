@@ -63,6 +63,13 @@ def bound_plan(old, records, name, module, callers):
                  for units in variants.values() for unit, symbols in units.items()):
             return None
     plan = dict(ident=ident, plans=plans, bases={abi: sorted(units) for abi, units in slots.items()})
+    if records.get("resolved_sources"):
+        from taichi_forge.aot._package_declaration_replay import owner_sources
+
+        roots = {recipe[1][0][0][2] for recipe, *_ in plans.values()}
+        sources = owner_sources(records["resolved_sources"], roots)
+        if sources:
+            plan["resolved_sources"] = sources
     return plan, {name: routes} if prior.get(name) != routes else None
 
 
@@ -91,8 +98,15 @@ def compile_bound(request, plan, log):
     if any(recipe[0] != shape for recipe, *_ in plans.values()):
         return None
     roots = sorted({recipe[1][0][0][2] for recipe, *_ in plans.values()})
-    declarations = _preflight_package([importlib.import_module(m) for m in roots], arch=ti.cpu,
-                                      source_root=Path(request["source"]), portable=True)
+    modules = [importlib.import_module(m) for m in roots]
+    if plan.get("resolved_sources"):
+        from taichi_forge.aot import _package_declaration_replay as replay
+
+        snapshot = dict(sources=plan["resolved_sources"], missing={})
+        inputs = replay.source_inputs(snapshot, modules, request["source"], ti.cpu)
+        declarations = replay.declarations(inputs, None, snapshot)
+    else:
+        declarations = _preflight_package(modules, arch=ti.cpu, source_root=Path(request["source"]), portable=True)
     sources, _, _, _, imported, *_ = declarations
     result = {}
     if log:
