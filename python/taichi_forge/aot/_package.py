@@ -2277,6 +2277,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     from taichi_forge.aot._component import Component
     from taichi_forge_runtime._static_values import static_key, read_static_key
     from ._package_variants import compile_owner_variants, compile_static_variants, family_domain
+    from ._package_input_families import source_class
     from taichi_forge.aot.module import Module
     from taichi_forge.types.ndarray_type import NdarrayType
     from taichi_forge.lang.matrix import MatrixType
@@ -2469,8 +2470,11 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         entries = {}
         compiled_definitions = []
         input_families = getattr(tree, "_package_input_families", {})
+        inherited_templates = set()
         for definition in definitions:
             if definition.get("free_template"):
+                if definition.get("inherited"):
+                    inherited_templates.add((definition["owner"], definition["function_identity"]))
                 continue
             variants = input_families.get(definition["owner"])
             if variants:
@@ -2520,6 +2524,10 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         node=call["node"],
                         kind="kernel",
                         name=function_name,
+                        # Template expansion replaces the method definition. Preserve
+                        # the concrete receiver's MRO decision, including fixed guards
+                        # that rule out the base method's required storage.
+                        inherited=(source_class(tree, class_name), call["definition"]) in inherited_templates,
                         function_kernel=call["kernel"],
                         function_identity=call["definition"],
                         function_receiver=call["receiver"],

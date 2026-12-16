@@ -35412,8 +35412,9 @@ class Model:
         check(code.host.Model)
 
 @pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("templated", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-def test_package_fixed_subclass_without_inherited_diagnostics(tmp_path, monkeypatch, direct):
+def test_package_fixed_subclass_without_inherited_diagnostics(tmp_path, monkeypatch, direct, templated):
     source = """
 import taichi_forge as ti
 
@@ -35451,6 +35452,12 @@ class Child(Base):
     def record(self):
         self.history[None] = self.value_out[None]
 """
+    if templated:
+        source = source.replace("def record(self):", "def record(self, offset: ti.template()):")
+        source = source.replace("= self.value_out[None]", """= self.value_out[None] + offset
+
+    def save(self):
+        self.record(3)""")
     package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Base, Child\n")
     sdk = tmp_path / "sdk"
     if direct:
@@ -35462,13 +35469,19 @@ class Child(Base):
     with Runtime("x64") as runtime, load_package(runtime, sdk) as loaded:
         base, child = loaded.host.Base(True), loaded.host.Child()
         base.write(7)
-        base.record()
-        assert base.history[None] == 7
+        if templated:
+            base.save()
+        else:
+            base.record()
+        assert base.history[None] == (10 if templated else 7)
         child.write(11)
         assert child.value_out[None] == 11
         assert not hasattr(child, "history")
         with pytest.raises(ValueError, match="missing or ambiguous"):
-            child.record()
+            if templated:
+                child.save()
+            else:
+                child.record()
 
 
 @pytest.mark.parametrize("case", ("direct", "repeated", "shadowed", "opaque_condition"))
