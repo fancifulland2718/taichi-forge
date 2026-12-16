@@ -2439,7 +2439,10 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         sources = numerical_slice.select_sources(sources, function_inputs, factory_calls, owner_graph)
     host_projections, host_failures = {}, []
     with host_source_index(cache.directory if cache is not None else None) as source_index:
-        for name, _, _, _, tree, kind, schemas, definitions in sources:
+        for name, _, relative, _, tree, kind, schemas, definitions in sources:
+            if numerical_slice is not None and numerical_slice.replay:
+                host_projections[name] = numerical_slice.previous_host(name, relative)
+                continue
             imported = imported_modules[name]
             try:
                 host_projections[name] = _host_projection(
@@ -2453,6 +2456,10 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     if host_failures:
         raise PackageExportError("Package Host projection failed before numerical compilation:\n"
                                  + "\n".join(host_failures))
+    if compilation.portable and cache is not None and source_root and numerical_slice is None:
+        from ._package_declaration_replay import record_sources
+
+        cache.resolved_sources = record_sources(sources, host_projections, function_inputs, factory_calls)
     from ._primitive_exports import export_host_unique_recipes
     export_host_unique_recipes(module, sources, host_projections)
     if log:

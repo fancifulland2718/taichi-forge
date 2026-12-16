@@ -35705,6 +35705,74 @@ def update(x, y, z):
     assert shape(kernel) != shape(kernel.replace("    for i", "    def nested():\n        return 1\n    for i"))
 
 
+def test_frozen_kernel_formula_reuses_owner_declarations(tmp_path, monkeypatch):
+    src = tmp_path / "app"
+    src.mkdir()
+    base = src / "base.py"
+    original = """import taichi_forge as ti
+@ti.data_oriented
+class Base:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.left = scope.field(ti.f32, shape=())
+        scope.right = scope.field(ti.f32, shape=())
+    @ti.kernel
+    def write(self, x: ti.f32):
+        self.left[None] = x * 2.0
+    @ti.kernel
+    def other(self, x: ti.f32):
+        self.right[None] = x - 1.0
+    def run(self, x: float):
+        self.other(x)
+        self.write(x)
+        return self.left[None], self.right[None]
+"""
+    (src / "derived.py").write_text("""import taichi_forge as ti
+from base import Base
+@ti.data_oriented
+class Derived(Base):
+    pass
+""")
+    (src / "peer.py").write_text("""import taichi_forge as ti
+@ti.kernel
+def independent(x: ti.f32) -> ti.f32:
+    return x + 1.0
+""")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(src), os.environ.get("PYTHONPATH", "")]))
+    script = """from pathlib import Path
+import sys, base, derived, peer, taichi_forge as ti
+from taichi_forge_build import FrozenBuildCache
+src, cache, out = map(Path, sys.argv[1:])
+build = FrozenBuildCache(cache / "receipt", inputs=[src], toolchain=[], settings="owner",
+                         unified_library=(src, cache))
+ti.aot.export_package([derived, base, peer], out, arch=[ti.cpu], build_cache=build,
+                      source_root=src, artifact_format="unified-bc-library")
+"""
+    cache = tmp_path / "cache"
+    for tag, scale in (("initial", 2), ("comment", 2), ("formula", 3), ("repeat", 4), ("clean", 4)):
+        program = original.replace("x * 2.0", f"x * {scale}.0")
+        if tag != "initial":
+            program += "# New comment\n"
+        base.write_text(program, encoding="utf8")
+        output = tmp_path / tag
+        directory = tmp_path / "reference" if tag == "clean" else cache
+        subprocess.run([sys.executable, "-B", "-c", script, str(src), str(directory), str(output)], check=True)
+        counts = json.loads((directory / "unified/latest.json").read_bytes())["produce"]
+        if tag == "comment":
+            assert not counts["rebuilt_kernels"] and not counts["unified_root_emissions"]
+        if tag in ("formula", "repeat"):
+            assert counts["reused_declaration_modules"] == ["base", "derived"]
+            assert counts["rebuilt_kernel"] == "base.Base.write"
+            assert counts["unified_root_emissions"] == 1
+        with Runtime("x64") as runtime, load_package(runtime, output) as package:
+            for model in (package.module("base").Base, package.module("derived").Derived):
+                assert model().run(3.0) == (3.0 * scale, 2.0)
+            assert package.module("peer").independent(4.0) == 5.0
+    for f in (tmp_path / "clean").rglob("*"):
+        if f.is_file():
+            assert f.read_bytes() == (tmp_path / "repeat" / f.relative_to(tmp_path / "clean")).read_bytes()
+
+
 def test_frozen_kernel_guard_edits_are_distinct_from_formula_edits():
     from taichi_forge_build._kernel_edits import source_bodies
 
@@ -36615,7 +36683,9 @@ class Meter:
     action, target = ("rebuilt_kernel", "meter.Meter.read") if public_variants else ("rebuilt_public_root", "meter")
     if helper:
         action, target = "rebuilt_helpers", ["meter.Meter.evaluate"]
-    assert json.loads((cache / "unified/latest.json").read_bytes())["produce"][action] == target
+    counts = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert counts[action] == target
+    assert "reused_declaration_modules" not in counts
     assert edited == export("reference", tmp_path / "independent")
     with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "edited") as package:
         for arguments in ([(False,), (True,)] if public_variants else [()]):

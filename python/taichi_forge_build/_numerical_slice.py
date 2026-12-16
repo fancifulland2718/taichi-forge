@@ -70,7 +70,7 @@ class HostDeclarationQueries:
 class NumericalSlice:
     def __init__(self, baseline, modules, definitions, template_calls=None, retained_functions=None,
                  receiver_families=(), external_calls=False, package_roots=(), source_root=None,
-                 host_query_builds=None, edited_helper=None, added_entries=False):
+                 host_query_builds=None, edited_helper=None, added_entries=False, replay=None):
         self.host = Path(baseline) / "host"
         self.modules = frozenset(modules)
         self.definitions = None if definitions is None else frozenset(definitions)
@@ -83,6 +83,7 @@ class NumericalSlice:
         self.host_query_builds = host_query_builds
         self.edited_helper = edited_helper
         self.added_entries = added_entries
+        self.replay = replay
 
     def family_roots(self, imported):
         """Select concrete consumers after ordinary discovery has loaded all classes."""
@@ -190,6 +191,23 @@ class NumericalSlice:
                 or definition.get("function_identity") in self.definitions
                 or definition.get("closure_identity") in self.definitions)
 
+    def previous_host(self, name, relative):
+        from taichi_forge.aot._package_host_source import ProjectedHost
+
+        names, offsets, version, only, requirements = self.replay["sources"][name]["host"]
+        source = (self.host / relative).read_bytes().decode("utf8")
+        # Offsets are relative to the unbound template. Retain the text
+        # between slots and account for the actual previous symbol widths.
+        positions = []
+        shift = 0
+        for start, end, slot in offsets:
+            match = _SYMBOL.match(source, start + shift)
+            if not match:
+                raise SliceUnavailable(f"Missing retained Host slot in {relative}")
+            positions.append((match.start(), match.end(), slot))
+            shift = match.end() - end
+        return ProjectedHost.from_bound(source, names, positions), version, only, requirements
+
     def bind_host(self, projected, entries, relative):
         if self.definitions is None:
             return projected.bind(entries)
@@ -197,7 +215,7 @@ class NumericalSlice:
             return projected.bind(entries)
         # Recover only the unvisited slots from the previously published Host
         # template. Compare every intervening literal, including its suffix.
-        previous = (self.host / relative).read_bytes().decode("utf8")
+        previous = projected.source if self.replay else (self.host / relative).read_bytes().decode("utf8")
         if self.added_entries:
             from ._host_arguments import kernel_bindings
 

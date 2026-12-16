@@ -369,6 +369,14 @@ def rebuild(work, request, recovery):
             if selected_templates:
                 modules = sorted(set(modules) | {source_module(old.manifest, owner) for name in selected_templates
                                                  for owner in functions[name]["owners"]})
+        if (kernels and not helpers and not (structural or family_root or added_kernels or selected_templates)
+                and request.get("body_only") and not request.get("method_guard_edits")
+                and not selection and set(actions).isdisjoint(old.manifest["closure_entries"])):
+            from taichi_forge.aot._package_declaration_replay import select
+
+            replay = select(before.get("resolved_sources"), modules, kernels, source, old.manifest)
+            if replay:
+                selection["replay"] = replay
         if selected_templates is not None and functions:
             # A sibling kernel may get all its template arguments from a Host
             # caller outside the slice. Keep its known declaration; only the
@@ -393,14 +401,25 @@ def rebuild(work, request, recovery):
         records.parent.mkdir(parents=True)
         records.write_bytes(declarations)
         del declarations
-        try:
+
+        def build_selected():
             export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                            old.document["target_capabilities"], source, local, options=request.get("options"),
                            numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
+
+        try:
+            build_selected()
         except SliceUnavailable as error:
-            if structural:
-                raise ValueError(str(error)) from error  # Already at the public-root boundary.
-            raise
+            if selection.pop("replay", None):
+                # A Host slot may have moved since the original receipt.
+                # Rediscover this same selection, without widening the build.
+                if log:
+                    log.write(f"refreshing selected declarations: {error}")
+                build_selected()
+            elif structural:
+                raise ValueError(str(error)) from error
+            else:
+                raise
         if log:
             log.stage("verify replacements and relink package")
         partial_state = json.loads((catalog / "latest.json").read_bytes())
@@ -528,6 +547,13 @@ def rebuild(work, request, recovery):
         rechecked = {proof for name in edited.union(helpers) for proof in deps["rejected"].get(name, ())}
         removed = [r for p in rechecked for r in deps["rejection_records"][p]]
         added = [r for p in rechecked for r in current_deps["rejection_records"][p]]
+    if structural or family_root or added_kernels:
+        # A caller reaching a retired owner will rediscover its declarations.
+        # Independent roots can keep using their own receipts.
+        records_by_module = before.get("resolved_sources", {})
+        for name in list(records_by_module):
+            if name in changed_modules or structural and _root_update.belongs(name, structural):
+                del records_by_module[name]
     committed = _commit_declarations(before, current, mapping, removed, added)
     records.write_bytes(encoded(committed))
     excluded = set(partial_state.get("value_exclusions", ()))

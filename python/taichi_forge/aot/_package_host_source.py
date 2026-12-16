@@ -53,6 +53,14 @@ class ProjectedHost:
             digest = hashlib.sha256(self.source.encode("utf8")).hexdigest()
             self.offsets = index.query("host-source/" + module, digest, validate)
 
+    @classmethod
+    def from_bound(cls, source, names, offsets):
+        """Reuse the retained Host text with slots at their published offsets."""
+        projected = cls.__new__(cls)
+        projected.source, projected.names, projected.offsets = source, names, offsets
+        projected.uses_algorithms, projected.tree = False, None
+        return projected
+
     def bind(self, entries):
         if not self.offsets:
             return self.source

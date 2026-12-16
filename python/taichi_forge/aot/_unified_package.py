@@ -165,7 +165,13 @@ def _worker(request):
 
         selection = NumericalSlice(**selection)
     with _preflight_gc():
-        inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
+        replay = selection.replay if selection is not None else None
+        if replay:
+            from . import _package_declaration_replay
+
+            inputs = _package_declaration_replay.source_inputs(replay, roots, source_root, ti.cpu)
+        else:
+            inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         if selection is not None and selection.receiver_families:
             family_roots = selection.family_roots(inputs[4])
             if family_roots is not None:
@@ -173,7 +179,7 @@ def _worker(request):
                 roots = family_roots
                 inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         files, _, discovery, _, modules, _, packages, syntax = inputs
-        assets = shader_assets(files, modules, syntax)
+        assets = {} if replay else shader_assets(files, modules, syntax)
         cache = previous = None
         if cache_dir:
             if log:
@@ -198,9 +204,14 @@ def _worker(request):
 
             host_queries = HostDeclarationQueries(selection.host_query_builds, selection.edited_helper, files,
                                                   (previous or {}).get("host_queries"))
-        declarations = _preflight_package(
-            roots, inputs=inputs, build_cache=cache, portable=True, preflight_cache=cache_dir,
-            template_calls=selection.template_calls if selection else None, host_queries=host_queries)
+        if replay:
+            if log:
+                log.write(f"reuse resolved declarations for {len(files)} source modules")
+            declarations = _package_declaration_replay.declarations(inputs, cache, replay)
+        else:
+            declarations = _preflight_package(
+                roots, inputs=inputs, build_cache=cache, portable=True, preflight_cache=cache_dir,
+                template_calls=selection.template_calls if selection else None, host_queries=host_queries)
         del inputs, files, modules
     # Import and declaration code may call a kernel and bake its result into a
     # different root. Device call edges cannot describe that Host dependency.
@@ -235,6 +246,8 @@ def _worker(request):
             counts["helper_caller_relinks"] = cache.relinker.restores
             counts["helper_rejection_reuses"] = cache.relinker.rejections
             declarations = cache.declaration_record()
+            if cache.resolved_sources:
+                declarations["resolved_sources"] = cache.resolved_sources
             # A generated accessor or a non-replayable root can still own a
             # shared unit. Capture records already describe all other imports.
             roots = json.loads((directory / "module/unified_llvm.json").read_bytes())
@@ -300,6 +313,8 @@ def _worker(request):
             produce=counts, link_inputs=projection.link_inputs, preflight_without_kernels=preflight_without_kernels,
             entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))
         statistics["value_types"] = value_types(value_routes)
+        if replay:
+            counts["reused_declaration_modules"] = list(replay["sources"])
         if selection is None:
             statistics["dependency_rows"] = rows_digest
         else:

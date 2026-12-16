@@ -450,6 +450,7 @@ class PackageBuildCache:
         self.object_context = None
         self.native_context = None
         self.toolchain_files = {}
+        self.resolved_sources = None
         try:
             self.previous = json.loads((self.directory / "latest.json").read_text(encoding="utf8"))
             if not isinstance(self.previous, dict) or self.previous.get("version") != 1:
