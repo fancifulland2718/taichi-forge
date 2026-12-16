@@ -19510,6 +19510,33 @@ class Model:
         assert "OPTIONAL_RECORD_SOURCE_FREE_OK" in result.stdout
 
 
+def test_package_requires_inputs_only_on_distinct_reachable_paths():
+    from itertools import product
+    from taichi_forge.aot._package import _input_requirement_paths
+
+    present = (("dim", "parent"), True)
+    enabled = (("dim", "member"), True)
+    disabled = (enabled[0], False)
+    other = (("dim", "other"), False)
+    paths = {
+        (present, present, enabled),
+        (present, enabled, other),
+        (present, disabled, enabled),
+        (other, present, other),
+    }
+    reduced = _input_requirement_paths(json.loads(json.dumps(list(paths))))
+    assert reduced == sorted([(present, enabled), (other, present)], key=repr)
+    assert _input_requirement_paths({(enabled, disabled)}) == []
+    assert _input_requirement_paths(paths | {()}) == [[]]
+    for flags in product((True, False), repeat=3):
+        values = dict(zip(("parent", "member", "other"), flags))
+
+        def required(conditions):
+            return any(all(values[expr[1]] == truth for expr, truth in path) for path in conditions)
+
+        assert required(paths) == required(reduced)
+
+
 def test_package_admission_reads_record_guards_only_on_reached_branches():
     from types import SimpleNamespace
 

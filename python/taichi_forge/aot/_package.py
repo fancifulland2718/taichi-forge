@@ -72,6 +72,43 @@ def _same_entry_contract(left, right):
     return False
 
 
+def _input_requirement_paths(paths):
+    """Preserve short-circuit order while combining reads of one optional input."""
+    if not paths or all(len(path) < 2 for path in paths):
+        return paths
+    if any(not path for path in paths):
+        return [[]]
+
+    from ._package_capture_cache import _tuples
+
+    # A caller and an outlined helper may test the same Prepare fact. The
+    # first read dominates later occurrences, and opposite outcomes cannot
+    # occur on the same path. Never hoist a member test above its parent.
+    normalized = set()
+    for path in paths:
+        seen = {}
+        for expression, truth in path:
+            expression = _tuples(expression)
+            if seen.setdefault(expression, truth) != truth:
+                break
+        else:
+            normalized.add(tuple(seen.items()))
+
+    # Once a prefix requires this input, no extension can require it more.
+    # Retain incomparable branches in the original deterministic wire order.
+    prefixes, kept = {}, []
+    for path in sorted(normalized, key=len):
+        branch = prefixes
+        for test in path:
+            if None in branch:
+                break
+            branch = branch.setdefault(test, {})
+        else:
+            branch[None] = True
+            kept.append(path)
+    return sorted(kept, key=repr)
+
+
 class _EntryResources:
     """Index the parts of one resolved owner schema used by entry projection."""
 
@@ -3081,7 +3118,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 }
                 if dynamic_presence:
                     manifest["version"] = max(63, manifest["version"])
-                requirements = contract.get("input_requirements", {})
+                reads = contract.get("input_requirements", {})
+                requirements = {key: _input_requirement_paths(paths) for key, paths in reads.items()}
                 assertions = contract.get("static_assertions", {})
                 if assertions:
                     manifest["version"] = max(106, manifest["version"])
@@ -3190,11 +3228,13 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 if conditional_resources:
                     manifest["version"] = max(65, manifest["version"])
                     for key, resource in conditional_resources.items():
-                        member_reads = requirements.get(key, [[]])
-                        if member_reads != requirements.get(resource["input_record"], [[]]):
+                        # The original read relationship decides whether this
+                        # member has an independent guard. Only compact the
+                        # predicates shipped to the consumer.
+                        if reads.get(key, [[]]) != reads.get(resource["input_record"], [[]]):
                             # Keep ownership admission for present storage, but
                             # do not require a late member on an inactive branch.
-                            resource["required_when"] = member_reads
+                            resource["required_when"] = requirements.get(key, [[]])
                             manifest["version"] = max(95, manifest["version"])
                 constants = {
                     key: dict(path=list(environment._paths[key]), value=value,
