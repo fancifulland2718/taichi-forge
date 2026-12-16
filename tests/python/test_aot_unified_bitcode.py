@@ -760,8 +760,11 @@ def test_unified_incremental_cache_keys_follow_compiler_stages(tmp_path, monkeyp
     sources = tmp_path / ti.__name__ / "aot"
     projection = sources / "_package_resources.py"
     frontend = sources / "_component.py"
-    projection.write_text("# projection", encoding="utf8")
-    frontend.write_text("# numerical frontend", encoding="utf8")
+    projection.write_text("projection = 1", encoding="utf8")
+    frontend.write_text("lowering = 1", encoding="utf8")
+    helper = sources.parent / "helper.py"
+    helper_body = "import taichi_forge as ti\n@ti.func\ndef scale(x): return x * 2\n"
+    helper.write_text(helper_body, encoding="utf8")
     try:
         def keys():
             cache = PackageBuildCache(tmp_path / "declarations", [], {}, (), (), "unified-bc-library")
@@ -769,10 +772,19 @@ def test_unified_incremental_cache_keys_follow_compiler_stages(tmp_path, monkeyp
             return cache
 
         first = keys()
-        projection.write_text("# new projection", encoding="utf8")
+        frontend.write_text("# explanation\nlowering = 1", encoding="utf8")
+        assert keys().object_context == first.object_context
+        helper.write_text(helper_body.replace("* 2", "* 5"), encoding="utf8")
+        assert keys().object_context == first.object_context
+        helper.write_text(helper_body.replace("scale(x)", "scale(x, y)"), encoding="utf8")
+        assert keys().object_context != first.object_context
+        helper.write_text(helper_body + "def host(x): return x\n", encoding="utf8")
+        assert keys().object_context != first.object_context
+        helper.write_text(helper_body, encoding="utf8")
+        projection.write_text("projection = 2", encoding="utf8")
         projected = keys()
         assert projected.object_context == first.object_context
-        frontend.write_text("# new numerical frontend", encoding="utf8")
+        frontend.write_text("lowering = 2", encoding="utf8")
         captured = keys()
         assert captured.object_context != first.object_context
         assert captured.native_context == first.native_context

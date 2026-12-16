@@ -690,8 +690,40 @@ def test_unified_producer_identity_tracks_shared_runtime_code(tmp_path, monkeypa
         source.write_text("# updated consumer binding\n")
     assert identity(True) == before
     assert identity(False) != dedicated
-    encoder.write_text("# updated shared encoder\n")
+    encoder.write_text("# comments do not change the shared encoder\n")
+    assert identity(True) == before
+    encoder.write_text("VERSION = 2\n")
     assert identity(True) != before
+
+
+def test_unified_source_identity_separates_analysis_and_lowering(tmp_path):
+    from taichi_forge_build._digests import file_digest
+    from taichi_forge_build._toolchain import method_rules, source_identity
+
+    source = tmp_path / "producer.py"
+
+    def keys(name, text):
+        source.write_text(text, encoding="utf8")
+        digest = file_digest(source)
+        return tuple(source_identity(source, name, digest, {}, capture=capture) for capture in (False, True))
+
+    module = "aot/_package_owner_graph.py"
+    analysis = "def _member_paths(): return 1\n"
+    layout = "def layout_owner(): return 1\n"
+    first = keys(module, analysis + layout)
+    methods = method_rules(source)
+    updated = keys(module, analysis.replace("1", "2") + layout)
+    assert updated[0] != first[0] and updated[1] == first[1]
+    assert method_rules(source) != methods
+    assert keys(module, analysis + layout.replace("1", "2"))[1] != first[1]
+    assert method_rules(source) == methods
+
+    helper = "from taichi_forge.lang.kernel_impl import func as inline\n@inline\ndef f(x): return x + 1\n"
+    for name in ("linalg/helper.py", "lang/intrinsic.py"):
+        first = keys(name, helper)
+        updated = keys(name, helper.replace("+ 1", "+ 2"))
+        assert updated[0] != first[0]
+        assert (updated[1] == first[1]) == name.startswith("linalg/")
 
 
 def test_build_cache_toolchain_digest_reuses_only_unchanged_files(tmp_path, monkeypatch):

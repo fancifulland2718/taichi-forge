@@ -1,4 +1,7 @@
 """Inputs to the definition producer and public Host wheel writer."""
+import ast
+from functools import lru_cache
+import hashlib
 import importlib.util
 import os
 import sys
@@ -11,16 +14,119 @@ from pathlib import Path
 WHEEL_ONLY_SOURCES = {"taichi_forge": "tools/_host_wheel.py", "taichi_forge_build": "_host_wheel.py"}
 
 
-def wheel_only_sources():
-    """Locate the installed tools without importing the numerical frontend."""
-    for package, filename in WHEEL_ONLY_SOURCES.items():
+# These passes run before capture lookup. The projected schema, actual
+# receiver, choices and bindings they produce already key the lookup.
+_DECLARATION_PASSES = frozenset({
+    "aot/_package_function_inputs.py", "aot/_package_inputs.py",
+    "aot/_package_resources.py", "aot/_package_host_source.py",
+})
+
+# Other modules mix query analysis with work that affects lowering. Keep the
+# task-context proof and the actual construction of layout witnesses in the
+# compiler identity. Only the analysis below is replayed from its outputs.
+_METHOD_ANALYSIS = {"_member_paths", "_MethodSyntax", "_MethodInputPaths", "_MethodDeclarationCache"}
+_STATIC_ANALYSIS = {"_structural", "_local_use", "_argument_use", "_use", "_value_branch",
+                    "entry_uses", "schema_uses", "classify", "project"}
+
+
+def _syntax_digest(tree):
+    return hashlib.sha256(ast.dump(tree).encode("utf8")).hexdigest()
+
+
+def method_rules(path):
+    tree = ast.parse(Path(path).read_bytes())
+    tree.body = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
+                 or getattr(node, "name", None) in _METHOD_ANALYSIS]
+    return _syntax_digest(tree)
+
+
+def _capture_outline(tree, name):
+    # A numerical helper shipped with Forge has the same per-use source and
+    # binding observations as a user helper. Keep its interface and all Host
+    # code here. Edits to its body are checked by _source_facts at its users.
+    decorators = ("func", "real_func", "kernel")
+    modules = {a.asname or a.name for n in tree.body if isinstance(n, ast.Import)
+               for a in n.names if a.name == "taichi_forge"}
+    # lang and math also supply intrinsics invoked implicitly by the frontend.
+    # Keep those implementations in the shared compiler key.
+    if name.startswith(("lang/", "math/")):
+        return False
+    direct = {a.asname or a.name for n in tree.body if isinstance(n, ast.ImportFrom)
+              and n.module in ("taichi_forge", "taichi_forge.lang.kernel_impl")
+              for a in n.names if a.name in decorators}
+    changed = False
+    if name == "aot/_package_owner_graph.py":
+        tree.body = [n for n in tree.body if getattr(n, "name", None) not in _METHOD_ANALYSIS]
+        changed = True
+    if name == "aot/_package_static.py":
+        for n in tree.body:
+            if isinstance(n, ast.ClassDef) and n.name == "StaticPreparation":
+                n.body = [part for part in n.body if getattr(part, "name", None) not in _STATIC_ANALYSIS]
+        tree.body = [n for n in tree.body if getattr(n, "name", None) != "_in_arm"]
+        changed = True
+    if name == "aot/_package_optional.py":
+        # ordered_presence_conditions also participates in manifest creation.
+        tree.body = [n for n in tree.body if not (isinstance(n, ast.FunctionDef) and n.name.startswith("project_"))]
+        changed = True
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or len(node.decorator_list) != 1:
+            continue
+        decorator = node.decorator_list[0]
+        if ((isinstance(decorator, ast.Name) and decorator.id in direct) or
+                (isinstance(decorator, ast.Attribute) and decorator.attr in decorators
+                 and isinstance(decorator.value, ast.Name) and decorator.value.id in modules)):
+            node.body = []
+            changed = True
+    return changed
+
+
+@lru_cache(maxsize=1024)
+def _source_keys(path, name, digest):
+    # The byte digest is the lookup key. Do not retain source text or syntax.
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except (SyntaxError, ValueError):
+        return digest, digest
+    source = _syntax_digest(tree)
+    capture = _syntax_digest(tree) if _capture_outline(tree, name) else source
+    return source, capture
+
+
+_SYNTAX_KEY = "forge_syntax_v1"
+
+
+def source_records(memo):
+    """Share only reusable source observations with the isolated worker."""
+    return {path: row for path, row in memo.items() if _SYNTAX_KEY in row}
+
+
+def source_identity(path, name, digest, memo, *, capture=False):
+    """Use the full syntax for the recipe and only capture inputs for its numerical cache."""
+    record = memo.get(str(path))
+    if record is not None and _SYNTAX_KEY in record:
+        identities = record[_SYNTAX_KEY]
+    else:
+        identities = _source_keys(Path(path), name, digest)
+        if record is not None:
+            record[_SYNTAX_KEY] = identities
+    return identities[1 if capture else 0]
+
+
+def forge_sources(*, required=False):
+    """Locate packages without importing the numerical frontend."""
+    for name in ("taichi_forge", "taichi_forge_runtime", "taichi_forge_build"):
         try:
-            spec = importlib.util.find_spec(package)
+            spec = importlib.util.find_spec(name)
         except (ImportError, ValueError):
-            continue  # A custom loader without a package spec stays fully tracked.
-        if spec and spec.submodule_search_locations:
-            for directory in spec.submodule_search_locations:
-                yield Path(directory).resolve() / filename
+            if required:
+                raise
+            continue  # Keep custom loaders without package specs fully byte-tracked.
+        if spec is None:
+            if required:
+                raise ModuleNotFoundError(f"Missing frozen producer package: {name}")
+            continue
+        for directory in spec.submodule_search_locations or ():
+            yield name, Path(directory).resolve()
 
 
 def _pth_roots(site_dirs, search_path):
@@ -64,14 +170,9 @@ def unified_toolchain(cache, source_root, extra):
     if libdir and libname and (Path(libdir) / libname).is_file():
         toolchain.add(Path(libdir) / libname)
     toolchain.add(Path(sys.executable))
-    for module in ("taichi_forge", "taichi_forge_runtime", "taichi_forge_build"):
-        spec = importlib.util.find_spec(module)
-        if spec is None:
-            raise ModuleNotFoundError(f"Missing frozen producer package: {module}")
-        for path in spec.submodule_search_locations or ():
-            root = Path(path).resolve()
-            if not any(root.is_relative_to(parent.resolve()) for parent in toolchain):
-                toolchain.add(root)
+    for _, root in forge_sources(required=True):
+        if not any(root.is_relative_to(parent.resolve()) for parent in toolchain):
+            toolchain.add(root)
     for name in ("TI_LIB_DIR", "TAICHI_RUNTIME_DIR"):
         if os.environ.get(name):
             toolchain.add(Path(os.environ[name]))

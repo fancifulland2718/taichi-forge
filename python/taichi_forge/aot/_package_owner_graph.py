@@ -6,7 +6,8 @@ import copy
 import inspect
 from types import FunctionType, MappingProxyType, ModuleType, SimpleNamespace
 
-from taichi_forge.lang._build_cache import file_digest, value_digest
+from taichi_forge.lang._build_cache import value_digest
+from taichi_forge_build._toolchain import method_rules
 
 
 def _member_paths(node, receiver, forwarded=None, method_reads=None, nodes=None, aliases=None, alias_values=()):
@@ -78,7 +79,7 @@ class _MethodDeclarationCache:
         self.previous = build_cache.previous.get("method_inputs", {})
         self.current = build_cache.method_inputs
         self.reads = reads
-        self.version = file_digest(__file__)
+        self.version = method_rules(__file__)
         self.syntax = {}
         self.keys = {}
 

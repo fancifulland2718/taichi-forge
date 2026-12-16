@@ -385,7 +385,7 @@ def _producer_inputs(previous, current, *, unified):
     import taichi_forge
     import taichi_forge_runtime
     from taichi_forge._lib import core, utils
-    from taichi_forge_build._toolchain import WHEEL_ONLY_SOURCES
+    from taichi_forge_build._toolchain import WHEEL_ONLY_SOURCES, _DECLARATION_PASSES, source_identity
 
     result = {}
     for module in (taichi_forge, taichi_forge_runtime):
@@ -400,15 +400,10 @@ def _producer_inputs(previous, current, *, unified):
             # code. These two binding implementations execute only on consumption.
             if unified and module is taichi_forge_runtime and name in {"aot/_package.py", "aot/_package_closures.py"}:
                 continue
-            # Unified preflight reruns resource projection. Capture keys contain
-            # the resulting declaration domain and the layouts of accessed fields.
-            if unified and module is taichi_forge and name == "aot/_package_resources.py":
+            if unified and module is taichi_forge and (name in _DECLARATION_PASSES or name.startswith("examples/")):
                 continue
-            # Retained Python is emitted anew on every changed build. Its
-            # validation and relocation index has its own producer policy.
-            if unified and module is taichi_forge and name == "aot/_package_host_source.py":
-                continue
-            files[name] = unchanged_file_digest(path, previous, current)
+            digest = unchanged_file_digest(path, previous, current)
+            files[name] = source_identity(path, name, digest, current, capture=True) if unified else digest
         result[module.__name__] = value_digest(files)
     native = getattr(utils, "_loaded_native_runtime_path", None)
     if not native:
@@ -427,7 +422,8 @@ def _producer_inputs(previous, current, *, unified):
 
 
 class PackageBuildCache:
-    def __init__(self, directory, sources, modules, packages, caps, artifact_format, *, discovery=None, assets=None):
+    def __init__(self, directory, sources, modules, packages, caps, artifact_format, *, discovery=None, assets=None,
+                 toolchain_files=None):
         from taichi_forge._lib import core
         from taichi_forge.lang import impl
 
@@ -476,7 +472,7 @@ class PackageBuildCache:
             if artifact_format == "unified-bc-library":
                 # Unified production restores individual captures and leaf
                 # units. No consumer of this route looks up a package key.
-                self._compiler_inputs()
+                self._compiler_inputs(toolchain_files)
                 return
             namespaces = _namespace_inputs(modules)
             self.inputs = dict(
@@ -496,9 +492,13 @@ class PackageBuildCache:
             if artifact_format == "unified-bc-library":
                 self.objects_enabled = False
 
-    def _compiler_inputs(self):
+    def _compiler_inputs(self, toolchain_files=None):
+        previous = self.previous.get("toolchain_files", {})
+        if toolchain_files:
+            # Each inherited stamp is rechecked against this worker's installation.
+            previous = {**previous, **toolchain_files}
         producer = _producer_inputs(
-            self.previous.get("toolchain_files", {}), self.toolchain_files,
+            previous, self.toolchain_files,
             unified=self.build_settings["artifact_format"] == "unified-bc-library",
         )
         context = dict(producer=producer, **self.build_settings)

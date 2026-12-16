@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ._build_log import build_environment, build_log
 from ._digests import _hash, checked_file_digest, file_digest, unchanged_file_digest
-from ._toolchain import wheel_only_sources
+from ._toolchain import WHEEL_ONLY_SOURCES, forge_sources, source_identity
 
 _RECORD_VERSION = 6
 _PRODUCER_RECORDS = ("unified/latest.json", "portable/declarations/latest.json")
@@ -191,19 +191,26 @@ class FrozenBuildCache:
     def _snapshot(self):
         files = {}
         memo = {}
-        wheel_tools = tuple(wheel_only_sources()) if self.kernel_root is not None else ()
+        sources = tuple(forge_sources()) if self.kernel_root is not None and self.toolchain else ()
+        packages = tuple(str(p) + os.sep for _, p in sources)
+        wheel_tools = tuple(p / WHEEL_ONLY_SOURCES[name] for name, p in sources if name in WHEEL_ONLY_SOURCES)
         wheel_digests = {}
         for stable, roots in ((True, self.toolchain), (False, self.inputs)):
             digest = checked_file_digest if stable else unchanged_file_digest
             for root in roots:
                 resolved = root.resolve(strict=True)
                 rows = {}
+                project = stable and root not in self.inputs and resolved.is_dir()
                 paths = _entries(resolved, inputs=True) if resolved.is_dir() else [("", str(resolved))]
                 for name, path in paths:
                     if path is None:
                         rows[name] = None
                     else:
-                        rows[name] = digest(path, self.memo, memo)
+                        key = digest(path, self.memo, memo)
+                        if project and path.endswith(".py") and path.startswith(packages):
+                            prefix = next(p for p in packages if path.startswith(p))
+                            key = source_identity(path, path[len(prefix):].replace(os.sep, "/"), key, memo)
+                        rows[name] = key
                 # The unified definition tree is published before wheel assembly.
                 # Keep the writer in the Host identity. Explicitly declared
                 # input directories and individual tool files retain all bytes.

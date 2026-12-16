@@ -179,7 +179,8 @@ def _worker(request):
             if log:
                 log.stage("load producer cache")
             cache = PackageBuildCache(Path(cache_dir) / "portable" / "declarations", files, modules,
-                                      packages, (), "unified-bc-library", discovery=discovery, assets=assets)
+                                      packages, (), "unified-bc-library", discovery=discovery, assets=assets,
+                                      toolchain_files=request.get("toolchain_files"))
             previous = _restore_leaf_cache(Path(cache_dir) / "unified", directory.parent, cache)
         if log:
             if selection is not None:
@@ -696,6 +697,10 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                        roots=root_files,
                        source_root=str(Path(source_root).resolve()) if source_root else None,
                        cache=str(Path(build_cache).resolve()) if build_cache is not None else None)
+        if frozen is not None:
+            from taichi_forge_build._toolchain import source_records
+
+            request["toolchain_files"] = source_records(frozen.memo)
         if numerical_slice is not None:
             request["numerical_slice"] = numerical_slice
         request_path = workspace / "request.json"
