@@ -2059,6 +2059,26 @@ def scope_declarations(
             add(absent_name, dict(kind="record", optional=True, initial_owner_absence=True,
                                  scope_allocation=origin(scope)), statement)
             allowed.add(id(call.func.value))
+        elif method == "owner_static" and isinstance(statement, ast.Expr):
+            from taichi_forge_runtime._static_values import owner_static_domain
+
+            if (conditions or scope_paths[scope] or len(call.args) != 2
+                    or len(call.keywords) != 1 or call.keywords[0].arg != "choices"):
+                fail(module, call, "owner_static requires an unconditional input, member and choices")
+            try:
+                reference, member_path = map(ast.literal_eval, call.args)
+                keys = owner_static_domain(reference, member_path, ast.literal_eval(call.keywords[0].value))
+            except (TypeError, ValueError) as error:
+                fail(module, call, f"Invalid owner_static literal domain: {error}")
+            source = declarations.get(reference, {})
+            if (source.get("kind") != "owner_input" or source.get("conditions")
+                    or source.get("optional_input") or "input_parameter" not in source):
+                fail(module, call, "owner_static requires a declared owner input")
+            domains = source.setdefault("owner_static_choices", {})
+            if member_path in domains:
+                fail(module, call, f"Duplicate owner_static for {reference}.{member_path}")
+            domains[member_path] = keys
+            allowed.add(id(call.func.value))
         elif method in ("static", "static_dtype") and isinstance(statement, ast.Expr):
             declare_static(scope, call, statement, conditions)
         elif method == "constant" and isinstance(statement, ast.Expr):

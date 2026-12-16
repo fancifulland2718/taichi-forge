@@ -603,7 +603,17 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
             if "owner_type" not in item:
                 raise ValueError(f"Owner reference {owner}.{name} requires a resolved declared owner path")
         for owner, (schema, _) in owners.items():
-            for item in schema.values():
+            for name, item in schema.items():
+                for path, choices in item.get("owner_static_choices", {}).items():
+                    source = item
+                    for part in path.split("."):
+                        if (source.get("kind") not in ("owner_input", "owner") or source.get("conditions")
+                                or source.get("optional_input") or source.get("owner_alternatives")):
+                            raise ValueError(f"owner_static requires an unconditional path: {owner}.{name}.{path}")
+                        source = owners.get(source.get("owner_type"), ({}, None))[0].get(part, {})
+                    if (source.get("kind") != "static" or source.get("conditions")
+                            or not set(choices).issubset(map(tuple, source["choices"]))):
+                        raise ValueError(f"owner_static must select declared static choices: {owner}.{name}.{path}")
                 relation = item.get("sequence_dimension")
                 if relation:
                     types = schema[relation["sequence"]].get("owner_types", ())

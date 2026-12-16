@@ -1385,6 +1385,14 @@ class _ResourceScope:
         check_sequence_dimensions(self._root)
         return self.dim(name)
 
+    def owner_static(self, reference, member, *, choices):
+        from .._static_values import owner_static_domain
+        from ._package_values import path_value
+
+        keys = owner_static_domain(reference, member, choices)
+        if static_key(path_value(self._owner, (reference, *member.split(".")))) not in keys:
+            raise ValueError(f"Static configuration {reference}.{member} is outside the consumer domain")
+
     def owner_dim(self, reference, name):
         if self._parent is not None or any(
             type(value) is not str or not value.isidentifier() for value in (reference, name)

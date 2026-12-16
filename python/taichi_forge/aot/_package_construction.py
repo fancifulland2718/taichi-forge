@@ -327,7 +327,7 @@ def discover_construction_methods(tree, namespace, module, fail, kind):
                 if (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
                         and call.func.value.id in scopes):
                     if call.func.attr not in (
-                            'record', 'value', 'static', 'dim', 'owner_dim', 'owner_reference', 'borrow'):
+                            'record', 'value', 'static', 'dim', 'owner_dim', 'owner_static', 'owner_reference', 'borrow'):
                         return False
                     if (call.func.attr == 'borrow'
                             and not {keyword.arg for keyword in call.keywords} >= {'external', 'dtype', 'shape'}):

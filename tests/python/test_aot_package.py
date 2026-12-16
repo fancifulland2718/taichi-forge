@@ -7515,7 +7515,13 @@ def test_package_owner_dimensions_preserve_source_relations_before_allocation(tm
     )
     package = _source_package(tmp_path, monkeypatch, source)
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
-    assert manifest["version"] == 42
+    # Reader also consumes a Prepare-time predicate on its source. Its
+    # version floor supersedes the older owner-dimension format.
+    assert manifest["version"] >= 81
+    reader = manifest["owners"]["definition_fixture.model.Reader"]
+    assert any(item.get("owner_dimension") == ["source", "n"] for item in reader.values())
+    assert any(c.get("prepare_static") for entry in manifest["entries"].values()
+               if entry["definition"].endswith(".Reader.step") for c in entry["captures"])
     assert sys.modules["definition_fixture.model"].constructors == 0
     original = package.Model(7, True)
     original.step(3.0)
@@ -31385,6 +31391,83 @@ def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operato
                 instance = loaded.host.Model(3, first, second, third, 0)
                 instance.compute()
                 np.testing.assert_array_equal(instance.values.to_numpy(), np.arange(3) + first + 2 * second + 4 * third)
+
+
+OWNER_STATIC_SOURCE = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Storage:
+    def __init__(self, heavy: bool):
+        self.heavy = heavy
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("heavy", choices=(False, True))
+        scope.base = scope.field(ti.i32, shape=(), initialization="zero")
+        if self.heavy:
+            scope.extra = scope.field(ti.i32, shape=(), initialization="zero")
+
+@ti.data_oriented
+class Source:
+    def __init__(self, storage: Storage, mode: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.storage = storage
+        self.mode = mode
+        scope.static("mode", choices=(False, True))
+
+    @ti.kernel
+    def read(self) -> ti.i32:
+        result = self.storage.base[None]
+        if ti.static(self.mode):
+            result += 1
+        if ti.static(self.storage.heavy):
+            result += 2 + self.storage.extra[None]
+        return result
+
+@ti.data_oriented
+class Model:
+    def __init__(self, source: Source):
+        scope = ti.experimental.ResourceScope(self)
+        scope.source = source
+        scope.owner_static("source", "mode", choices=(True,))
+        scope.owner_static("source", "storage.heavy", choices=(False,))
+
+    @ti.kernel
+    def run(self) -> ti.i32:
+        result = 7
+        if ti.static(not self.source.mode or self.source.storage.heavy):
+            result = self.unreachable_input[None]
+        return result
+"""
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_owner_static_is_local_to_the_consumer(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, OWNER_STATIC_SOURCE,
+                              initializer="from .model import Model, Source, Storage\n")
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    instance = package.Model(package.Source(package.Storage(False), True))
+    assert instance.run() == 7
+    with pytest.raises(ValueError, match="consumer domain"):
+        package.Model(package.Source(package.Storage(True), True))
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        for heavy in (False, True):
+            for mode in (False, True):
+                source = code.host.Source(code.host.Storage(heavy), mode)
+                assert source.read() == int(mode) + 2 * int(heavy)
+                if mode and not heavy:
+                    assert code.host.Model(source).run() == 7
+                else:
+                    with pytest.raises(ValueError, match="consumer domain"):
+                        code.host.Model(source)
+
+
+@pytest.mark.parametrize("path", ["missing", "storage", "storage.extra"])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_owner_static_requires_a_declared_leaf(tmp_path, monkeypatch, path):
+    source = OWNER_STATIC_SOURCE.replace('"storage.heavy"', repr(path))
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ValueError, match="owner_static"):
+        ti.aot.export_package(package, tmp_path / "sdk")
 
 
 def test_package_skips_pair_unreachable_on_every_target():

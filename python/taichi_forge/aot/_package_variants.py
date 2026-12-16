@@ -58,6 +58,38 @@ def _static_reference_aliases(schema, domains):
     return aliases
 
 
+def _consumer_schema(schema):
+    """Project direct input restrictions before Prepare can absorb the predicate."""
+    from ._component import _capture_id
+
+    changes = {}
+    for reference, item in schema.items():
+        if "owner_static_choices" not in item or "path" in item:
+            continue
+        for path, choices in item["owner_static_choices"].items():
+            axis = _capture_id((reference, *path.split(".")))
+            if axis in schema:
+                changes[axis] = choices
+    if not changes:
+        return schema
+    # Multiple paths may name one physical owner. Intersect on the
+    # canonical path, then keep every proven alias on that same domain.
+    domains = {n: tuple(map(read_static_key, item["choices"])) for n, item in schema.items()
+               if item["kind"] == "static"}
+    aliases = _static_reference_aliases(schema, domains)
+    result = schema.copy()
+    for axis, choices in changes.items():
+        key = aliases.get(axis, axis)
+        allowed = [v for v in result[key]["choices"] if tuple(v) in choices]
+        if not allowed:
+            raise ValueError(f"Conflicting owner_static choices for {key!r}")
+        result[key] = {**result[key], "choices": allowed}
+    for alias, key in aliases.items():
+        if result[key] is not schema[key]:
+            result[alias] = {**result[alias], "choices": result[key]["choices"]}
+    return result
+
+
 def compile_static_variants(environment, entry, arguments, owner, schema, *, template_args=None, fixed=None,
                             on_compiled=None, rejected=None, validate_capture=None, query_paths=None, owner_type=None,
                             inherited_absences=None):
@@ -68,6 +100,8 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     different branch reads another value, that compiler result extends coverage.
     No application constructor, Host recording or numerical execution is used.
     """
+    original_schema = schema
+    schema = _consumer_schema(schema)
     compilation = getattr(entry._primal, "_package_compilation", None)
     if compilation is not None and compilation.static_preparation is not None:
         environment, schema, facts = compilation.static_preparation.project(
@@ -139,6 +173,10 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             if static_key(value) in map(tuple, item["choices"]):
                 continue
         if name not in domains or static_key(value) not in tuple(static_key(v) for v in domains[name]):
+            if (rejected is not None and name in domains and schema[name] is not original_schema[name]
+                    and static_key(value) in map(tuple, original_schema[name].get("choices", ()))):
+                rejected.append({name: static_key(value)})
+                return []
             raise ValueError(f"Child implementation guard is outside the declared static domain: {name!r} = {value!r}")
         domains[name] = (value,)
     records = {

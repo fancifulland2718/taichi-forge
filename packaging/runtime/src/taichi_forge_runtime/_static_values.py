@@ -38,6 +38,19 @@ def static_key(value):
     raise ValueError("Component static captures must be immutable scalar values or tuples, or a qualified static dtype")
 
 
+def owner_static_domain(reference, member, choices):
+    """Normalize a consumer's restriction on an existing static owner input."""
+    if (type(reference) is not str or not reference.isidentifier()
+            or type(member) is not str or not all(part.isidentifier() for part in member.split("."))):
+        raise ValueError("owner_static requires an owner name and a member path")
+    if not isinstance(choices, (tuple, list)) or not choices:
+        raise ValueError("owner_static requires a nonempty list or tuple of choices")
+    keys = tuple(static_key(value) for value in choices)
+    if len(set(keys)) != len(keys):
+        raise ValueError("owner_static choices must be distinct")
+    return keys
+
+
 def read_static_key(key):
     """Validate a serialized key without coercing booleans, numbers or tuples."""
     if not isinstance(key, (list, tuple)) or len(key) != 2:

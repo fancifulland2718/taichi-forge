@@ -182,6 +182,25 @@ def test_joint_static_exclusion_keeps_legal_neighbors(fixed):
     assert not any(vars(owner).values())
 
 
+def test_consumer_choices_follow_references_without_changing_the_source():
+    from taichi_forge.aot._component import _capture_id
+    from taichi_forge.aot._package_variants import _consumer_schema
+    from taichi_forge_runtime._static_values import static_key
+
+    full = [static_key(False), static_key(True)]
+    a, b = (_capture_id((n, "active")) for n in ("body", "alias"))
+    schema = {
+        "body": dict(kind="owner_input", owner_static_choices={"active": (static_key(True),)}),
+        "alias": dict(kind="owner_input", reference_path=["body"]),
+        a: dict(kind="static", choices=full, path=["body", "active"]),
+        b: dict(kind="static", choices=full, path=["alias", "active"]),
+    }
+    projected = _consumer_schema(schema)
+    for key in (a, b):
+        assert projected[key]["choices"] == [static_key(True)]
+        assert schema[key]["choices"] == full
+
+
 def test_package_owner_frontier_deduplicates_shared_child_choices(monkeypatch):
     from collections import deque
     from types import SimpleNamespace

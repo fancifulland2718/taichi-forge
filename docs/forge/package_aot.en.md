@@ -245,6 +245,13 @@ For example, `scope.static("grouped", choices=(True,) if self.plastic or self.li
 preserves all four input combinations and derives the grouping flag. A conjunction works
 the same way. Each arm supplies a nonempty sequence of distinct boolean literals.
 
+For a typed owner input bound by `scope.source = source`, a consumer can declare
+`scope.owner_static("source", "storage.adaptive", choices=(False,))`.
+The path follows unconditional owner links to an existing static option. Construction
+checks the value and the producer narrows that consumer's choices before numerical capture.
+Other consumers keep the source's full domain. Use this for actual input constraints.
+Leave adjustable iteration budgets and live parameters in the normal preparation or call API.
+
 Declare fields, dimensions and ownership at their normal allocation sites. Device code reads current scalar and array values on each invocation. Compatible models can share code and bind their own storage. Static control, element type and layout specialize the entries that depend on them. Active nodes in supported pointer-block and bitmasked sparse layouts belong to the model instance.
 
 Stable bindings can reuse a prepared call. Include code generation and pipeline creation in first-use measurements. Measure steady-state time from submission through completion. Follow the runtime ownership contract for asynchronous work, rebinding and retirement. [Standalone runtime](aot_sdk.en.md) · [Deployment profiles](aot_deployment_profiles.en.md)

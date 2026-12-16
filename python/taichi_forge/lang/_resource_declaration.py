@@ -479,6 +479,22 @@ class ResourceScope:
                 self.require_le(f"{name}_max_{index}", term, dimension, when=name)
         return dimension
 
+    def owner_static(self, reference, member, *, choices):
+        """Restrict a declared owner input for this consumer only.
+
+        A dotted member path follows unconditional owner inputs. The source
+        keeps its own domain, including when shared with another consumer.
+        """
+        from taichi_forge.aot._component import _member, _static_value
+        from taichi_forge_runtime._static_values import owner_static_domain
+
+        keys = owner_static_domain(reference, member, choices)
+        value = _member(self._owner, reference)
+        for part in member.split("."):
+            value = _member(value, part)
+        if _static_value(value) not in keys:
+            raise ValueError(f"Static configuration {reference}.{member} is outside the consumer domain")
+
     def owner_dim(self, reference, name):
         """Use a declared non-owning owner's dimension in this owner's layout.
 

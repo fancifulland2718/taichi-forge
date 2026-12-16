@@ -195,6 +195,12 @@ def common_resource_schema(schemas, fail):
                 for choice in declaration["choices"]:
                     if choice not in item["choices"]:
                         item["choices"].append(choice)
+        elif kinds == {"owner_input"}:
+            # A shared producer must cover every target. A target-specific
+            # consumer still checks its own declaration during construction.
+            if any(view is None or view.get("owner_static_choices") != item.get("owner_static_choices")
+                   for view in views.values()):
+                item.pop("owner_static_choices", None)
         elif kinds == {"constant", "dimension"}:
             item = next(s for s in present if s["kind"] == "dimension").copy()
             if any(s.get("value", ["unknown"])[0] != "int" for s in present if s["kind"] == "constant"):
