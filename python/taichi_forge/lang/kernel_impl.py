@@ -445,24 +445,19 @@ class Func:
             and not runtime.unrolling_kernel_hard_limit
             and (not runtime.func_inline_depth_limit or runtime.func_inline_depth < runtime.func_inline_depth_limit)
         ):
-            started = time.perf_counter_ns() if runtime._ti_func_expansion_profile else None
-            reused = self._try_inline_ir_call(kernel, args)
-            if reused is not None:
-                if started is not None:
-                    self._record_inline_expansion(time.perf_counter_ns() - started)
-                return reused
-        tree, ctx = _get_tree_and_ctx(
-            self,
-            is_kernel=False,
-            args=args,
-            # Inline control flow must share the owner of its local variables.
-            ast_builder=runtime.compiling_callable.ast_builder(),
-        )
-        # P3.b — enforce @ti.func inline recursion depth cap. 0 = disabled.
-        # Only non-real @ti.func calls are counted: they perform a Python-level
-        # AST expansion that compounds with each nested call, whereas
-        # is_real_function uses a C++-side call and caches per-signature IR.
+            return self._call_with_inline_ir(kernel, args)
+        return self._expand_inline(args)
+
+    def _expand_inline(self, args, tree=None, ctx=None):
         runtime = impl.get_runtime()
+        # An ineligible syntax proof still has an untouched tree and scope.
+        # Lower that same tree once, with the caller's control-flow owner.
+        builder = runtime.compiling_callable.ast_builder()
+        if tree is None:
+            tree, ctx = _get_tree_and_ctx(self, is_kernel=False, args=args, ast_builder=builder)
+        else:
+            ctx.ast_builder = builder
+        # Only ordinary expansion consumes the Python recursion budget.
         depth_limit = getattr(runtime, "func_inline_depth_limit", 0)
         runtime.func_inline_depth += 1
         try:
@@ -508,35 +503,37 @@ class Func:
         stats["cumulative_ns"] += elapsed_ns
         stats["max_ns"] = max(stats["max_ns"], elapsed_ns)
 
-    def _try_inline_ir_call(self, kernel, args):
+    def _call_with_inline_ir(self, kernel, args):
+        runtime = impl.get_runtime()
+        started = time.perf_counter_ns() if runtime._ti_func_expansion_profile else None
         # Scalar value arguments only; references/resources keep normal lowering.
         syntax = getattr(self, "_inline_ir_syntax", None)
         if syntax is not None and not syntax.safe:
-            return None
+            return self._expand_inline(args)
         if self.return_type is not None and (
             len(self.return_type) != 1 or id(self.return_type[0]) not in primitive_types.type_ids
         ):
-            return None
+            return self._expand_inline(args)
         signature, dtypes, values = [], [], []
         for argument, value in zip(self.arguments, args):
             annotation = argument.annotation
             if isinstance(annotation, template):
                 key = scalar_key(value)
                 if key is None:
-                    return None
+                    return self._expand_inline(args)
                 signature.append(("static", key))
                 dtypes.append(None)
                 continue
             if annotation is not inspect.Parameter.empty and id(annotation) not in primitive_types.type_ids:
-                return None
+                return self._expand_inline(args)
             if type(value) is not Expr and type(value) not in (int, float, bool):
-                return None
+                return self._expand_inline(args)
             value = Expr(value)
             if value.is_tensor() or value.is_struct():
-                return None
+                return self._expand_inline(args)
             dtype = value.ptr.get_rvalue_type()
             if dtype not in primitive_types.all_types:
-                return None
+                return self._expand_inline(args)
             signature.append(("value", dtype))
             dtypes.append(dtype)
             values.append(value)
@@ -548,11 +545,13 @@ class Func:
             self._inline_ir_syntax = syntax
         dependencies = syntax.dependency_key(self._definition.scope())
         if dependencies is None:
-            return None
+            return self._expand_inline(args, tree, ctx)
+        if kernel._inline_ir_cache is None:
+            kernel._inline_ir_cache = {}
         key = (self, tuple(signature), dependencies)
         cached = kernel._inline_ir_cache.get(key)
         if cached is False:
-            return None
+            return self._expand_inline(args)
         if cached is None:
             if tree is None:
                 tree, ctx = _get_tree_and_ctx(self, is_kernel=False, args=args)
@@ -591,7 +590,7 @@ class Func:
                     fn.set_inline_body(body)
             except UnsupportedInlineResult:
                 kernel._inline_ir_cache[key] = False
-                return None
+                return self._expand_inline(args)
             kernel._inline_ir_cache[key] = fn
         else:
             fn = cached
@@ -601,7 +600,9 @@ class Func:
                 impl.make_expr_group(values),
                 _ti_core.DebugInfo(impl.get_runtime().get_current_src_info()),
             )
-            return Expr(result)
+        if started is not None:
+            self._record_inline_expansion(time.perf_counter_ns() - started)
+        return Expr(result)
 
     def func_call_rvalue(self, key, args, *, capture_arguments=(), capture_values=(), inferred_return=None):
         # Skip the template args, e.g., |self|
@@ -1890,7 +1891,7 @@ class Kernel:
             self._deployment_context = deployment
             assert self.runtime.compiling_callable is None
             self.runtime.compiling_callable = kernel_cxx
-            self._inline_ir_cache = {} if self.runtime.inline_ir_cache else None
+            self._inline_ir_cache = None
             self._jit_function_library = None
             if (deployment is None and self.runtime.jit_function_library
                     and self.autodiff_mode == AutodiffMode.NONE

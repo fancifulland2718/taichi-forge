@@ -294,7 +294,7 @@ class _SpecialConfig:
         # inline more than this many frames deep.
         self.func_inline_depth_limit = 0
         # Experimental reuse of scalar ti.func IR within one kernel compilation.
-        self.inline_ir_cache = False
+        self.inline_ir_cache = True
         self.jit_function_library = False
         # R4.a — toggle the PyTaichi.materialize() fast path on the kernel
         # hot call path. Default ON; set to False to restore the

@@ -655,3 +655,54 @@ def test_inline_ir_autodiff_sees_expanded_body(mode):
     np.testing.assert_allclose(y.to_numpy(), expected, rtol=1e-6)
     actual = y.dual.to_numpy() if mode == "forward" else x.grad.to_numpy()
     np.testing.assert_allclose(actual, derivative, rtol=1e-6)
+
+
+def test_typed_helper_reuses_syntax_across_abi_and_dependency_queries(monkeypatch):
+    from taichi_forge.lang._jit_function_library import JitFunctionLibrary
+
+    bias = 3
+
+    @ti.func
+    def add(x: ti.i32) -> ti.i32:
+        return x + bias
+
+    helper = add.func
+    original = helper._definition.acquire
+    visits = []
+
+    def acquire(*, cache):
+        visits.append(cache)
+        return original(cache=cache)
+
+    monkeypatch.setattr(helper._definition, "acquire", acquire)
+    library = JitFunctionLibrary()
+    first = library.analysis.dependencies(helper, [1])
+    assert first is not None and library._function_template(helper)[0]
+    bias = 7
+    assert library.analysis.dependencies(helper, [1]) != first
+    assert visits == [True]
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_default_scalar_reuse_rebinds_data_and_preserves_effects():
+    seen = []
+
+    @ti.func
+    def scalar(x: ti.i32) -> ti.i32:
+        return x * 3 + 2
+
+    @ti.func
+    def effect(x):
+        ti.static(seen.append(1))
+        return x
+
+    @ti.kernel
+    def apply(x: ti.i32) -> ti.i32:
+        return scalar(effect(x)) + scalar(effect(x + 1))
+
+    with ti.compile_profile() as profile:
+        assert apply(4) == 31
+        assert apply(-2) == -5
+    assert builds(profile, "scalar") == 1
+    assert builds(profile, "effect") == 0
+    assert seen == [1, 1]

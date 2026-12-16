@@ -9,9 +9,8 @@ import builtins
 import inspect
 import operator
 import types
-from collections import Counter
 
-from taichi_forge.lang._function_library import FunctionLibrary
+from taichi_forge.lang._function_library import FunctionBodies, FunctionLibrary
 from taichi_forge.lang.ast._inline_ir import InlineSyntax, _MISSING, _PURE_CALLS, _path, scalar_key
 from taichi_forge.lang.field import Field
 from taichi_forge._lib import core
@@ -150,7 +149,7 @@ def _literal_integer_loop(iterator, scope):
 
 class FunctionSyntax(InlineSyntax):
     def __init__(self, tree, scope, bindings, static_scope, *, package_fields=False,
-                 single_assignments=(), returned_record=None, declared_static=None):
+                 single_assignments=(), returned_record=None, declared_static=None, facts=None):
         self.scope = scope
         self.static_scope = static_scope
         self.bindings = bindings
@@ -163,7 +162,7 @@ class FunctionSyntax(InlineSyntax):
         self.returned_record = returned_record
         self.local_bindings = {k: v for k, v in bindings.items() if isinstance(v, _LocalRecord)}
         self.single_assignments = single_assignments
-        super().__init__(tree, allow_void=package_fields)
+        super().__init__(tree, allow_void=package_fields, facts=facts)
 
     def static_literal(self, node):
         return _literal(node, self.static_scope, attribute=self.member_value if self.declared_static else None)
@@ -430,22 +429,21 @@ class FunctionSyntax(InlineSyntax):
 
 
 class FunctionDependencyAnalysis:
-    def __init__(self, *, allow_fields, package_fields=False, declared_static=None):
+    def __init__(self, *, allow_fields, package_fields=False, declared_static=None, bodies=None):
         self.allow_fields = allow_fields
         self.package_fields = package_fields
         self.declared_static = declared_static
-        self._syntax = {}
-        self._single_assignments = {}
+        self._bodies = bodies if bodies is not None else FunctionBodies()
         self._record_factories = {}
 
     def _returned_record(self, source):
         if source not in self._record_factories:
-            tree, _ = source._definition.acquire(cache=True)
-            body = tree.body[0].body
+            facts = self._bodies.get(source)
+            body = facts.tree.body[0].body
             record = None
             if isinstance(body[-1], ast.Return):
                 result = body[-1].value
-                stores = Counter(n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+                stores = facts.stores
                 if isinstance(result, ast.Name) and stores[result.id] == 1:
                     result = next((s.value for s in body if isinstance(s, ast.Assign) and len(s.targets) == 1
                                    and isinstance(s.targets[0], ast.Name) and s.targets[0].id == result.id), None)
@@ -463,20 +461,13 @@ class FunctionDependencyAnalysis:
         # Sibling calls frequently forward the exact same receiver. Its Python
         # bindings are stable for this proof only. Discard the memo before the
         # next capture so that rebindings remain visible.
-        if memo is None:
-            return self._inspect_dependencies(source, bindings, active, memo, fixed_flags)
         key = (source, frozenset(active), tuple((name, id(value)) for name, value in bindings.items()), fixed_flags)
         if key not in memo:
             memo[key] = (tuple(bindings.values()), self._inspect_dependencies(source, bindings, active, memo, fixed_flags))
         return memo[key][1]
 
     def _inspect_dependencies(self, source, bindings, active, memo, fixed_flags):
-        if source not in self._syntax:
-            self._syntax[source], _ = source._definition.acquire(cache=True)
-            if self.package_fields:
-                stores = Counter(n.id for n in ast.walk(self._syntax[source])
-                                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
-                self._single_assignments[source] = {name for name, count in stores.items() if count == 1}
+        facts = self._bodies.get(source)
         scope = source._definition.scope()
         scope.update(bindings)
         # JIT specializes the bound object. In a portable package the same
@@ -484,10 +475,10 @@ class FunctionDependencyAnalysis:
         # Only bound flags and producer-static declarations can prune a package
         # callee. Prepare facts and live scalars can share the same witness type.
         static_scope = scope if self.allow_fields else {name: bindings[name] for name in fixed_flags}
-        syntax = FunctionSyntax(self._syntax[source], scope, bindings, static_scope,
+        syntax = FunctionSyntax(facts.tree, scope, bindings, static_scope, facts=facts,
                                 package_fields=self.package_fields,
                                 declared_static=self.declared_static,
-                                single_assignments=self._single_assignments.get(source, ()),
+                                single_assignments=facts.single_assignments if self.package_fields else (),
                                 returned_record=self._returned_record)
         if not syntax.safe or any(name in scope for name in syntax.assigned):
             return None
@@ -610,7 +601,7 @@ class FunctionDependencyAnalysis:
         }
         flags = frozenset(name for name, value in bindings.items() if self.package_fields and type(value) is bool)
         try:
-            return self._dependencies(source, bindings, set(), {} if self.package_fields else None, flags)
+            return self._dependencies(source, bindings, set(), {}, flags)
         except RecursionError:
             return None
 
@@ -620,7 +611,7 @@ class JitFunctionLibrary(FunctionLibrary):
         super().__init__()
         self.function_library = True
         self.allow_spirv = True
-        self.analysis = FunctionDependencyAnalysis(allow_fields=True)
+        self.analysis = FunctionDependencyAnalysis(allow_fields=True, bodies=self._bodies)
 
     def library_function(self, source, args):
         if not self.thread_local_call or source.is_real_function or source.pyfunc:

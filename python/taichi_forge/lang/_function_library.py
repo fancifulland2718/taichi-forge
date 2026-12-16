@@ -97,6 +97,24 @@ def outlined_function(source, arguments, returns, *, infer_value=False, copy_val
     return function
 
 
+class FunctionBodies:
+    """Share the unlowered helper tree between dependency and ABI analysis."""
+
+    def __init__(self):
+        self._facts = {}
+
+    def get(self, source):
+        if source not in self._facts:
+            from taichi_forge.lang.ast._inline_ir import FunctionBody
+
+            tree, _ = source._definition.acquire(cache=True)
+            self._facts[source] = FunctionBody(tree)
+        return self._facts[source]
+
+    def clear(self):
+        self._facts.clear()
+
+
 class FunctionLibrary:
     # A consumer that lowers typed array references can retain the descriptor
     # across a helper call. Native LLVM calls use their ordinary expanded ABI.
@@ -107,21 +125,20 @@ class FunctionLibrary:
         self.functions = {}
         self._function_variants = {}
         self._function_templates = {}
+        self._bodies = FunctionBodies()
         self.function_library = False
         self.thread_local_call = False
         self.allow_spirv = False
 
     def _function_template(self, source):
         if source not in self._function_templates:
-            tree, _ = source._definition.acquire(cache=True)
-            returns = [node for node in ast.walk(tree) if isinstance(node, ast.Return)]
+            facts = self._bodies.get(source)
+            tree = facts.tree
+            returns = facts.returns
             projection = ()
             numeric_expression = False
             tensor_constructor = False
-            supported = not any(
-                isinstance(node, ast.Attribute) and node.attr in ("simt", "SharedArray", "loop_config")
-                for node in ast.walk(tree)
-            )
+            supported = not facts.requires_task
             if source.return_type is None and any(node.value is not None for node in returns):
                 body = tree.body[0].body
                 value = returns[0].value
@@ -163,11 +180,7 @@ class FunctionLibrary:
                     # local value with a Python object. Do not change that ABI.
                     names = {node.id for node in values}
                     scope = source._definition.scope()
-                    local_names = set(parameters) | {
-                        node.id
-                        for node in ast.walk(tree)
-                        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-                    }
+                    local_names = parameters.keys() | facts.stores.keys()
                     scope = {name: value for name, value in scope.items() if name not in local_names}
                     for node in ast.walk(tree):
                         targets = (

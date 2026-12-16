@@ -125,11 +125,11 @@ bodies or introduce device function calls. No function-size or call-count limit
 is added. The `python.frontend.<name>.ast_parse` profile event includes both
 initial parsing/layout construction and subsequent AST instantiation.
 
-### Experimental inline function IR reuse
+### Inline function IR reuse
 
-`ti.init(inline_ir_cache=True)` (or `TI_INLINE_IR_CACHE=1`) enables reuse of
-eligible scalar `ti.func` bodies within one kernel materialization. It defaults
-to `False` while coverage is experimental. Its benefit depends on how much
+Ordinary JIT reuses eligible scalar `ti.func` frontend IR within one kernel
+materialization by default. Set `ti.init(inline_ir_cache=False)` or
+`TI_INLINE_IR_CACHE=0` to disable it. Its benefit depends on how much
 compilation time is spent repeatedly lowering eligible helpers; it does not
 reduce the size of the expanded backend IR.
 The AST copy-layout optimization above remains enabled independently.

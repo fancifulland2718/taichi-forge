@@ -76,7 +76,7 @@ class PackageCompilation(FunctionLibrary):
             self.allow_spirv = True
             self.array_descriptor_arguments = True
             self.spirv_dependencies = FunctionDependencyAnalysis(
-                allow_fields=False, package_fields=True, declared_static=declared_static)
+                allow_fields=False, package_fields=True, declared_static=declared_static, bodies=self._bodies)
         # Discovery has finished. Keep short-lived lowering cycles in the young
         # generations until each private definition is sealed. Otherwise the
         # automatic collector can promote them, requiring a scan of the entire
@@ -275,6 +275,7 @@ class PackageCompilation(FunctionLibrary):
         self.functions.clear()
         self._function_variants.clear()
         self._function_templates.clear()
+        self._bodies.clear()
         self.kernels.clear()
         self.static_preparation = None
         if self.module is not None:

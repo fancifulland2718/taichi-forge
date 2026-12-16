@@ -94,10 +94,10 @@ AST 节点和子列表，递归展开与编译失败后的重试也相互隔离�
 设备函数调用；不增加函数大小或调用次数限制。`python.frontend.<name>.ast_parse`
 计时项包含首次解析、复制结构构建，以及后续 AST 实例化。
 
-### 实验性内联函数 IR 复用
+### 内联函数 IR 复用
 
-`ti.init(inline_ir_cache=True)`（或 `TI_INLINE_IR_CACHE=1`）可在一次 kernel materialize
-内复用符合条件的标量 `ti.func` 函数体。覆盖范围仍属实验性，默认 `False`。收益取决于
+普通 JIT 默认在单次 kernel 编译中复用合格标量 `ti.func` 的前端 IR。
+用 `ti.init(inline_ir_cache=False)` 或 `TI_INLINE_IR_CACHE=0` 可关闭。收益取决于
 重复降级合格 helper 占总编译时间的比例；它不会缩小展开后的后端 IR。
 上文的 AST 复制结构优化仍独立默认启用。
 诊断时关闭 `TI_SOURCE_TEMPLATE_CACHE` 也会绕过 IR 复用。

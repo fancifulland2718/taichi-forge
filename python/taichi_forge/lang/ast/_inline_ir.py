@@ -7,6 +7,7 @@ syntax paths here: expanded AST nodes can retain native expressions.
 
 import ast
 import builtins
+from collections import Counter
 import struct
 import types
 
@@ -92,21 +93,39 @@ def _path(node):
     return None
 
 
+class FunctionBody:
+    """Read-only syntax facts local to one compilation, independent of bindings."""
+
+    def __init__(self, tree):
+        self.tree = tree
+        parameters = {arg.arg for arg in tree.body[0].args.args}
+        self.stores = Counter()
+        self.returns = []
+        self.requires_task = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                self.stores[node.id] += 1
+            elif isinstance(node, ast.Return):
+                self.returns.append(node)
+            elif isinstance(node, ast.Attribute) and node.attr in ("simt", "SharedArray", "loop_config"):
+                self.requires_task = True
+        self.assigned = self.stores.keys() - parameters
+        self.locals = parameters | self.assigned
+        self.single_assignments = {name for name, count in self.stores.items() if count == 1}
+
+
 class InlineSyntax(ast.NodeVisitor):
-    def __init__(self, tree, *, allow_void=False):
+    def __init__(self, tree, *, allow_void=False, facts=None):
         function = tree.body[0]
         self.safe = True
         self.references = set()
-        parameters = {arg.arg for arg in function.args.args}
-        self.assigned = {
-            node.id
-            for statement in function.body
-            for node in ast.walk(statement)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-        } - parameters
-        self.locals = parameters | self.assigned
+        facts = facts or FunctionBody(tree)
+        self.assigned = facts.assigned
+        self.locals = facts.locals
         body = self.return_block(function.body)
-        returns = [node for statement in body for node in ast.walk(statement) if isinstance(node, ast.Return)]
+        returns = facts.returns if body == function.body else [
+            node for statement in body for node in ast.walk(statement) if isinstance(node, ast.Return)
+        ]
         # Preserve regular ti.func return semantics; no early-return rewriting.
         if returns:
             if len(returns) != 1 or returns[0] is not body[-1] or (returns[0].value is None and not allow_void):
