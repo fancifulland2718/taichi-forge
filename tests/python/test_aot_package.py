@@ -35810,6 +35810,14 @@ def test_frozen_shared_helper_rebuilds_direct_and_transitive_callers(tmp_path, m
     export(previous, producer)
     declarations = json.loads((producer / "portable/declarations/latest.json").read_bytes())
     assert "uncaptured_imports" in declarations
+    from taichi_forge_build._unified_relink import dependency_index, load_dependency_rows
+
+    # The initial producer must leave a usable index before any edits.
+    index = producer / "unified"
+    receipt = json.loads((index / "latest.json").read_bytes())
+    projected = {}
+    dependency_index(declarations, projected=projected)
+    assert projected and load_dependency_rows(index, receipt) == projected
     export(tmp_path / "unchanged", producer)
     shutil.rmtree(previous)
     for old, new in ((1, 3), (3, 5)):

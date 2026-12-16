@@ -256,7 +256,16 @@ def _worker(request):
     exclusions = set()
     if cache is not None and cache.object_context is not None:
         from taichi_forge_build._value_functions import value_function_index, value_types
-        value_routes = value_function_index(declarations, manifest, exclusions)
+        from taichi_forge_build._unified_relink import load_dependency_rows, write_dependency_rows
+
+        # The incremental linker merges its own selected rows with the baseline.
+        dependency_rows = {} if selection is None else None
+        prior_rows = load_dependency_rows(Path(cache_dir) / "unified", previous) if selection is None else None
+        value_routes = value_function_index(declarations, manifest, exclusions,
+                                            dependency_rows=dependency_rows, prior_rows=prior_rows)
+        if dependency_rows is not None:
+            rows_digest = write_dependency_rows(directory.parent, dependency_rows)
+        del prior_rows, dependency_rows
     if projection.reused:
         destination = projection.staging / "code.tcm"
         with zipfile.ZipFile(destination) as archive:
@@ -290,7 +299,9 @@ def _worker(request):
             produce=counts, link_inputs=projection.link_inputs, preflight_without_kernels=preflight_without_kernels,
             entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))
         statistics["value_types"] = value_types(value_routes)
-        if selection is not None:
+        if selection is None:
+            statistics["dependency_rows"] = rows_digest
+        else:
             statistics["value_exclusions"] = sorted(exclusions)
         if host_queries is not None:
             statistics["host_queries"] = host_queries.record
@@ -629,6 +640,8 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
         declarations = directory.parent / "portable" / "declarations"
         declarations.mkdir(parents=True, exist_ok=True)
         _publish_cache_file(workspace / "portable-declarations.json", declarations / "latest.json")
+        if record.get("dependency_rows"):
+            _publish_cache_file(workspace / "dependency-rows.json", directory / "dependency-rows.json")
         receipt.write_bytes(_bytes(record))
         _publish_cache_file(receipt, directory / "latest.json")
     except OSError as error:

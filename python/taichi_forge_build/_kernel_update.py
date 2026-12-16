@@ -15,7 +15,8 @@ from ._helper_relink import affected_entries, numerical_actions, replacement_sym
 from ._numerical_slice import SliceUnavailable
 from ._sealed_callers import SealedCallers
 from ._unified_relink import (
-    View, _same_array_slots, dependency_index, encoded, link_replacements, source_module, standalone_entries,
+    View, _same_array_slots, dependency_index, encoded, link_replacements, load_dependency_rows,
+    source_module, standalone_entries, write_dependency_rows,
 )
 
 
@@ -232,14 +233,7 @@ def rebuild(work, request, recovery):
         )
         if state.get("tcm_sha256") != old.document["tcm_sha256"]:
             return False
-        prior_rows = {}
-        if state.get("dependency_rows"):
-            try:
-                packed = (cache / "unified/dependency-rows.json").read_bytes()
-                if hashlib.sha256(packed).hexdigest() == state["dependency_rows"]:
-                    prior_rows = json.loads(packed)
-            except OSError:
-                pass
+        prior_rows = load_dependency_rows(cache / "unified", state)
         rows = {}
         edited = set(kernels) if dispatch else set()
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited)
@@ -541,9 +535,7 @@ def rebuild(work, request, recovery):
                             if (name in table or name in part.first_value_uses) and name not in excluded}
     # Only the last transition is retained. The next build collects rows for
     # its live captures again, dropping any obsolete rows from this transition.
-    packed = encoded(rows)
-    (catalog / "dependency-rows.json").write_bytes(packed)
-    state["dependency_rows"] = hashlib.sha256(packed).hexdigest()
+    state["dependency_rows"] = write_dependency_rows(catalog, rows)
     # The native root catalog extends the seed. Helper and relocation catalogs
     # emitted by this partial action cover only its imports. Keep the complete
     # baseline catalogs; newly captured root call offsets live in declarations.

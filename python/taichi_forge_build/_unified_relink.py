@@ -61,6 +61,30 @@ def _capture_signature(facts):
     return hashlib.sha256(json.dumps(dict(inputs, maps=maps), sort_keys=True).encode()).hexdigest()
 
 
+def load_dependency_rows(directory, state):
+    digest = state.get("dependency_rows") if state else None
+    if digest:
+        try:
+            raw = (directory / "dependency-rows.json").read_bytes()
+        except OSError:
+            return {}
+        if hashlib.sha256(raw).hexdigest() == digest:
+            return json.loads(raw)
+    return {}
+
+
+def write_dependency_rows(directory, rows):
+    packed = encoded(rows)
+    (directory / "dependency-rows.json").write_bytes(packed)
+    return hashlib.sha256(packed).hexdigest()
+
+
+def dependency_key(symbol, record, is_capture):
+    # The capture digest binds its scope and observation. Negative visits
+    # also depend on a variant stored outside the compressed observation.
+    return record["digest"] if is_capture else symbol + ":" + encoded(record["variant"]).decode()
+
+
 def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False):
     from taichi_forge.aot._package_build_cache import _capture_digest
 
@@ -69,7 +93,13 @@ def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False):
     if _capture_digest(scope, symbol if is_capture else "missing", packed) != checksum:
         raise ValueError("Damaged producer dependency record")
     result = json.loads(zlib.decompress(packed))
-    observed = result[2 if is_capture else 1]
+    imports = json.loads(result[0])["imports"] if is_capture else None
+    return dependency_row(scope, record, result, imports, compare_body=compare_body)
+
+
+def dependency_row(scope, record, result, imports, *, compare_body=False):
+    """Project decoded capture facts while the producer already owns them."""
+    observed = result[2 if imports is not None else 1]
     if compare_body:
         # The edited kernel body acquires a new digest. Compare the original
         # callable identity, its full binding and its resource observations.
@@ -78,10 +108,7 @@ def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False):
     targets = [ref for _, _, _, ref in maps["functions"]]
     targets.extend(ref for _, ref in maps["methods"])
     signature = _capture_signature(observed)
-    imports = None
-    if is_capture:
-        imports = json.loads(result[0])["imports"]
-    else:
+    if imports is None:
         rejection = [scope, record["variant"], result[0], signature, result[2]]
         signature = hashlib.sha256(encoded(rejection)).hexdigest()
     return [signature, ".".join(observed["entry"][:2]), sorted({".".join(ref[:2]) for ref in targets}), imports]
@@ -98,9 +125,7 @@ def dependency_index(records, *, previous=None, projected=None, edited_kernels=(
         for scope, rows in records[section].items():
             for symbol, record in rows.items():
                 is_capture = section == "captures"
-                # The capture digest already binds scope, symbol and observation.
-                # Rejections also depend on a variant outside the packed data.
-                key = record["digest"] if is_capture else symbol + ":" + encoded(record["variant"]).decode()
+                key = dependency_key(symbol, record, is_capture)
                 row = previous.get(key) if previous is not None else None
                 if row is None:
                     row = _dependency_row(scope, symbol, record, is_capture)
