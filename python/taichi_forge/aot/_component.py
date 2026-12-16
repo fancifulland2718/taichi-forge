@@ -60,6 +60,17 @@ class _DefinitionMissingResource(ValueError):
         self.materialized = materialized
         self.proof = proof
 
+    @staticmethod
+    def still_absent(component, name, observed):
+        # Conditional fields may have a non-null layout witness.
+        declaration = component.declarations.get(name)
+        return declaration is not None and (
+            observed.objects.get(name) is False or any(
+                observed.static.get(guard) == ("bool", not expected) or observed.objects.get(guard) is (not expected)
+                for guard, expected in getattr(declaration, "conditions", ())
+            )
+        )
+
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -1332,6 +1343,7 @@ class Component:
     __slots__ = (
         "_declarations",
         "_dense_members",
+        "_source_edges",
         "_has_owner_sequences",
         "_sources",
         "_paths",
@@ -1403,6 +1415,7 @@ class Component:
         self._sources = MappingProxyType({})
         self._borrowed_reads = MappingProxyType({})
         self._source_scope_paths = MappingProxyType({})
+        self._source_edges = None
         self._derived_attributes = frozenset()
         self._constraints = MappingProxyType({})
         # Filled only by definition-based producer analysis. It does not alter
@@ -2167,6 +2180,10 @@ class Component:
                         bound = code.rebind_dense_slots(self, owner, layouts=layouts)
                         if bound is not None:
                             return bound
+            if index is not None:
+                bound = index.alternative(self, owner, layouts, signature, resource_templates)
+                if bound is not None:
+                    return bound
             if compilation is not None and compilation.capture_scope is not None:
                 code = compilation.capture_cache.restore_capture(
                     compilation, self, owner, kernel, signature, resource_templates, layouts)
@@ -2191,6 +2208,8 @@ class Component:
                     if (proof is None and compilation is not None and compilation.portable
                             and compilation.capture_cache is not None):
                         compilation.capture_cache.note_unreplayable_prefix(context)
+                    if proof is None and index is not None:
+                        index.remember_missing(context)
                     raise _DefinitionMissingResource(context.missing_resource, context, proof=proof) from error
                 raise
             code = _ComponentCode(kernel, key, context)
@@ -2346,6 +2365,7 @@ class _Capture:
         self.dynamic = []
         self.static = {}
         self.static_objects = {}
+        self.numeric_static = set()
         self.objects = {}
         self.missing_resource = None
         self.resource_conditions = {}
@@ -2726,7 +2746,7 @@ class _Capture:
         for dependency in extent_dependencies(declaration.expression) if declaration.expression else ():
             self.dimension_dependency(dependency)
 
-    def attribute(self, ctx, name, *, prefix=(), _argument_binding=False):
+    def attribute(self, ctx, name, *, prefix=(), _argument_binding=False, _source_edge=False):
         path = (*prefix, name)
         name = _capture_id(path)
         declaration = self.declarations.get(name)
@@ -2820,7 +2840,8 @@ class _Capture:
                 if isinstance(predicate, Record) and predicate.optional and not getattr(predicate, "conditions", ()):
                     actual = self.attribute(ctx, condition) is not None
                 elif isinstance(predicate, StaticValue):
-                    actual = self.attribute(ctx, condition)
+                    sources = self.component._source_edges
+                    actual = self.attribute(ctx, condition, _source_edge=sources and sources.get(name) == condition)
                 else:
                     raise TaichiCompilationError(
                         "Conditional Field presence requires a declared boolean or optional record"
@@ -2869,6 +2890,8 @@ class _Capture:
             fact = declaration.validate(value, name, self.kernel.func.__qualname__)
             if name in self.static and self.static[name] != fact:
                 raise TaichiCompilationError(f"Component static dependency {name!r} changed during compilation; retry")
+            if not _source_edge:
+                self.numeric_static.add(name)
             self.static[name] = fact
             self.static_objects[name] = value
             return self.static_objects[name]
@@ -3646,7 +3669,7 @@ class _FunctionDependencies:
         "member_paths", "dense_access", "fixed_groups", "fixed_members",
         "fixed_dependencies", "resource_templates",
     )
-    _sets = ("record_equalities", "static_templates", "model_static_ranges", "model_blocks",
+    _sets = ("numeric_static", "record_equalities", "static_templates", "model_static_ranges", "model_blocks",
              "outlined_values", "inline_functions")
 
     @classmethod
@@ -3741,6 +3764,11 @@ class _ComponentCode:
             for name in context.dynamic if name in context.component._source_scope_paths
         }
         self.static = dict(context.static)
+        self.source_selectors = ()
+        sources = context.component._source_edges
+        if sources and context.member_paths and not context.fixed_groups:
+            guards = {sources[n] for n in context.resource_conditions if n in sources}
+            self.source_selectors = tuple(k for k in self.static if k in guards and k not in context.numeric_static)
         self.objects = dict(context.objects)
         self.resource_conditions = dict(context.resource_conditions)
         self.record_equalities = frozenset(context.record_equalities)

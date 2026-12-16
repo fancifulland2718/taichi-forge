@@ -806,13 +806,7 @@ class PackageBuildCache:
                     prior_syntax=prior_syntax,
                 ):
                     continue
-                # Recheck the actual reason independently of the variant hint.
-                # Conditional fields can have a non-null producer layout witness.
-                declaration = component.declarations[name]
-                if observed.objects.get(name) is not False and not any(
-                    observed.static.get(guard) == ("bool", not expected) or observed.objects.get(guard) is (not expected)
-                    for guard, expected in getattr(declaration, "conditions", ())
-                ):
+                if not _DefinitionMissingResource.still_absent(component, name, observed):
                     continue
             except (KeyError, AttributeError, OSError, ValueError, TypeError, zlib.error, TaichiCompilationError):
                 continue

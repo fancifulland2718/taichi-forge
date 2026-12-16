@@ -1105,5 +1105,7 @@ class StaticPreparation:
             project_owned_records(result, projected, borrowed=True, uses=uses)
         if borrowed or (self._portable and query_paths is not None):
             project_nested_query_records(result, projected, uses, query_paths=query_paths, local_fields=self._portable)
+        result._source_edges = {name: item["source_policy"]["condition"] for name, item in projected.items()
+                                if item.get("source_policy")}
         self._contexts[key] = result, projected, facts
         return result, projected, facts

@@ -312,6 +312,8 @@ def freeze(code, memo, component, owner, *, portable):
         raise Unavailable("target-specific model block")
     facts = _freeze_inputs(code, memo, component, owner, portable)
     facts["maps"]["capture_source_paths"] = list(code.capture_source_paths.items())
+    if code.source_selectors:
+        facts["source_selectors"] = code.source_selectors
     return dict(facts, signature=code.call_signature, dynamic=code.dynamic)
 
 
@@ -394,6 +396,7 @@ def thaw(facts, kernel, key, entry, *, sealed=False):
     code = _SealedPackageEntry() if sealed else _ComponentCode.__new__(_ComponentCode)
     _restore_inputs(code, facts, kernel)
     code.runtime, code.key = kernel.runtime, key
+    code.source_selectors = tuple(facts.get("source_selectors", ()))
     code.capture_source_paths = {name: _tuples(path) for name, path in facts["maps"]["capture_source_paths"]}
     code.dynamic = tuple(facts["dynamic"])
     contract = entry["contract"]

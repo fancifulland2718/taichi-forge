@@ -86,7 +86,7 @@ class PackageCompilation(FunctionLibrary):
 
     def entry(self, entry):
         from taichi_forge.lang.kernel_impl import Kernel, TaichiCallableTemplateMapper
-        from ._component import _ComponentCandidateIndex
+        from ._package_entry_topology import PackageCandidates
 
         source = entry._primal
         if source not in self.kernels:
@@ -101,7 +101,7 @@ class PackageCompilation(FunctionLibrary):
             kernel._package_compilation = self
             kernel.runtime.kernels.add(kernel)
             self.kernels[source] = kernel
-            self.candidate_indices[kernel] = _ComponentCandidateIndex()
+            self.candidate_indices[kernel] = PackageCandidates()
         return SimpleNamespace(_primal=self.kernels[source], _kernel_owner=getattr(entry, "_kernel_owner", None))
 
     def library_function(self, source, args, *, dependencies=None):

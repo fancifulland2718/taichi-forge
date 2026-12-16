@@ -16925,12 +16925,14 @@ def bind_view(model):
     package = _source_package(tmp_path, monkeypatch, source)
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].constructors == 0
-    assert manifest["version"] == 73
+    assert manifest["version"] == 84
     steps = [e for e in manifest["entries"].values() if "definition_fixture.model.Model.step" in e["definitions"]]
     independent = [
         e for e in manifest["entries"].values() if "definition_fixture.model.Model.independent" in e["definitions"]
     ]
-    assert len(steps) == 2
+    step, = steps
+    binding, = (row for row in manifest["entry_bindings"].values() if row["code"] == step["symbol"])
+    assert binding["admission"]["source_bindings"] != step["admission"]["source_bindings"]
     assert len(independent) == 1
     for second in (False, True):
         original = package.Model(7, second)
@@ -16992,9 +16994,16 @@ def bind_view(model):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "BORROW_CHOICES_SOURCE_FREE_OK" in result.stdout
-    manifest["version"] = 72
-    (tmp_path / "sdk/package.json").write_text(json.dumps(manifest), encoding="utf8")
     with Runtime(manifest["target"]) as runtime:
+        manifest["version"] = 83
+        (tmp_path / "sdk/package.json").write_text(json.dumps(manifest), encoding="utf8")
+        with pytest.raises(ValueError, match="version 84"):
+            load_package(runtime, tmp_path / "sdk")
+        # Isolate the original source-selection gate from capture overrides.
+        for row in manifest["entry_bindings"].values():
+            row.pop("captures", None)
+        manifest["version"] = 72
+        (tmp_path / "sdk/package.json").write_text(json.dumps(manifest), encoding="utf8")
         with pytest.raises(ValueError, match="format 73"):
             load_package(runtime, tmp_path / "sdk")
 
