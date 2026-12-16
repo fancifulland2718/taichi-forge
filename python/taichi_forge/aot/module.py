@@ -277,7 +277,8 @@ class Module:
         # for running ``foo`` and ``bar``.
     """
 
-    def __init__(self, arch=None, caps=None, *, compile_options=None, artifact_format=None):
+    def __init__(self, arch=None, caps=None, *, compile_options=None, artifact_format=None,
+                 vulkan_single_compact_packet_limit=None):
         """Creates a new AOT module instance
 
         Args:
@@ -291,6 +292,10 @@ class Module:
             Select capabilities for the deployed devices, not merely those of
             the export machine. ``compile_options`` does not enable hardware
             capabilities.
+          vulkan_single_compact_packet_limit (int): Deployment limit for single-iteration
+            compact Vulkan control. Defaults to 64. Select 256 only for consumers
+            reporting ``vulkan_single_compact_256`` in execution_control_capabilities().
+            The actual compiled task counts are checked at save/archive time.
           compile_options (dict): Optional export-only overrides for
             ``compile_tier``, ``advanced_optimization``, ``llvm_opt_level``,
             ``external_optimization_level``, ``fast_math`` and
@@ -364,6 +369,12 @@ class Module:
                         raise ValueError(f"AOT {key} must be an integer from 0 to 3")
                 setattr(options, key, value)
 
+        if vulkan_single_compact_packet_limit is not None and (
+            arch != taichi_forge.vulkan or type(vulkan_single_compact_packet_limit) is not int
+            or vulkan_single_compact_packet_limit not in (64, 256)
+        ):
+            raise ValueError("vulkan_single_compact_packet_limit requires Vulkan and a limit of 64 or 256")
+        self._vulkan_single_compact_packet_limit = vulkan_single_compact_packet_limit or 64
         self._arch = arch
         self._artifact_format = artifact_format
         self._kernels = []
@@ -846,6 +857,16 @@ class Module:
             self._aot_builder._dump_vulkan_package(filepath)
         else:
             self._aot_builder.dump(filepath, "")
+        if self._arch == taichi_forge.vulkan and self._artifact_format != "unified-bc-library":
+            counts = None
+            for name, plan in self._execution_plans.items():
+                if plan._vulkan_regions:
+                    if counts is None:
+                        from taichi_forge_runtime.aot._plan import _vulkan_task_counts
+
+                        counts = _vulkan_task_counts((output_dir / "metadata.json").read_bytes())
+                    plan._check_vulkan_packets(counts, self._vulkan_single_compact_packet_limit,
+                                               f"export target for {name!r}")
         data_entries = {key for plan in self._execution_plans.values() for key in plan.data_entries}
         data_entries.update(descriptor[3] for descriptor in self._initial_root_data.values())
         if data_entries:

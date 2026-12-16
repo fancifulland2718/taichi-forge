@@ -127,6 +127,9 @@ constexpr std::size_t kStructuredPacketWords = 3;
 constexpr std::size_t kStructuredObservationWords = 5;
 constexpr std::size_t kStructuredChainedSinkWords = 3;
 constexpr std::size_t kStructuredMaximumPackets = 64;
+// One compact pass reuses a single dispatch table. Multi-pass and other
+// strategies retain their independent controller/command expansion bounds.
+constexpr std::size_t kSingleCompactMaximumPackets = 256;
 constexpr std::size_t kStructuredMaximumEncodedActions = 4096;
 constexpr std::size_t kStructuredChainedMaximumDispatches = 256;
 constexpr std::size_t kStructuredChainedMaximumControlBytes = 64 * 1024;
@@ -5344,8 +5347,18 @@ bool GfxRuntime::launch_graph_impl(
     const std::size_t encoded_actions =
         static_cast<std::size_t>(structured_control->max_iterations) *
         (structured_group_counts.size() + 1);
+    const bool single_compact =
+        structured_control->max_iterations == 1 &&
+        (structured_control->strategy == GraphStructuredStrategy::automatic ||
+         structured_control->strategy == GraphStructuredStrategy::compact);
+    const auto packet_limit = single_compact ? kSingleCompactMaximumPackets
+                                             : kStructuredMaximumPackets;
     if (structured_group_counts.empty() ||
-        structured_group_counts.size() > kStructuredMaximumPackets) {
+        structured_group_counts.size() > packet_limit) {
+      TI_ERROR_IF(prepare_only && structured_group_counts.size() > packet_limit,
+                  "Prepared Vulkan control needs {} task packets, limit is {} "
+                  "for the selected strategy and iteration count",
+                  structured_group_counts.size(), packet_limit);
       return reject();
     }
     const std::size_t chained_control_bytes =

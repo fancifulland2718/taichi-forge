@@ -89,6 +89,17 @@ def _control_version(steps):
     return version
 
 
+def _vulkan_task_counts(payload):
+    """Resolve the physical kernel rows, including exports sharing one row."""
+    metadata = json.loads(payload)
+    kernels = metadata["kernels"]
+    counts = [len(kernel["tasks_attribs"]) for kernel in kernels]
+    entries = {kernel["name"]: count for kernel, count in zip(kernels, counts)}
+    for alias in metadata.get("kernel_aliases", ()):
+        entries[alias["name"]] = counts[alias["kernel_index"]]
+    return entries
+
+
 class ExecutionPlan:
     """Persistent kernels, native operations and private resource reconstruction.
 
@@ -215,11 +226,22 @@ class ExecutionPlan:
     def to_json(self):
         return self._json.decode("utf-8")
 
+    def _check_vulkan_packets(self, counts, single_limit, target):
+        for predicate, single, entries in self._vulkan_regions:
+            packets = sum(counts[entry] for entry in entries)
+            limit = single_limit if single else 64
+            if packets > limit:
+                raise ValueError(
+                    f"Vulkan while {predicate!r} needs {packets} task packets, "
+                    f"{target} limit is {limit}. Use a smaller region or a fixed schedule."
+                )
+
     def _validate(self, document):
         from ._runtime import _name
         from ._resources import external_arguments, retained_arguments
         from ._native import NATIVE_FIELDS, native_references
 
+        self._vulkan_regions = []
         kernels = []
         arguments = set()
         operations = document["operations"]
@@ -344,6 +366,13 @@ class ExecutionPlan:
                 remaining -= chunk["iterations"]
             if remaining:
                 raise ValueError("Vulkan control chunks must cover the loop budget")
+            # FixedExecution records condition, body, condition. Only the
+            # first condition is outside replay. Lowered Graphs can already
+            # include the tail in the body and leave condition empty.
+            single = all(c["iterations"] == 1 and c["strategy"] == "compact" for c in chunks)
+            if chunks:
+                entries = tuple(k["entry"] for k in op["body"] + op["condition"])
+                self._vulkan_regions.append((op["predicate"], single, entries))
 
         def validate_steps(steps, *, allow_empty=False):
             if not isinstance(steps, list) or (not steps and not allow_empty):
@@ -741,6 +770,21 @@ class ExecutionPlan:
         )
 
         runtime = module._runtime
+        if self._vulkan_regions and runtime.arch == "vulkan":
+            # Older native libraries cannot diagnose oversized regions.
+            # Only those libraries need a cold metadata read, once per module.
+            with runtime._lock:
+                if not hasattr(module, "_legacy_vulkan_tasks"):
+                    counts = None
+                    query = getattr(runtime._api.library, "ti_get_execution_control_capabilities_ext", None)
+                    if query is None or "vulkan_single_compact_256" not in runtime.execution_control_capabilities():
+                        from ._component_info import _document_reader
+
+                        with _document_reader(module._source_path, module=module) as read:
+                            counts = _vulkan_task_counts(read("metadata.json"))
+                    module._legacy_vulkan_tasks = counts
+                if module._legacy_vulkan_tasks is not None:
+                    self._check_vulkan_packets(module._legacy_vulkan_tasks, 64, "loaded runtime")
         from ._parameters import SubmissionParameters
         submission_parameters = SubmissionParameters(mutable_parameters)
         if submission_parameters.names and execution_domain is None:

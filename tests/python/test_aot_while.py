@@ -3,11 +3,61 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
+import pytest
+
 import taichi_forge as ti
 from tests import test_utils
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_single_compact_packet_target(tmp_path):
+    @ti.kernel
+    def increment(v: ti.types.ndarray(ti.i32, ndim=1)):
+        v[0] += 1
+
+    @ti.kernel
+    def check(count: ti.types.ndarray(ti.i32, ndim=1), pred: ti.types.ndarray(ti.i32, ndim=1)):
+        pred[0] = ti.cast(count[0] == 0, ti.i32)
+
+    def export(packets, limit=None):
+        module = ti.aot.Module(vulkan_single_compact_packet_limit=limit)
+        module.add_kernel(increment)
+        module.add_kernel(check)
+        loop = dict(
+            kind="while", predicate="p", max_iterations=1,
+            condition=[dict(kind="kernel", entry="check", arguments=["count", "p"])],
+            body=[dict(kind="kernel", entry="increment", arguments=["count"])] * (packets - 1),
+            lowering=dict(kind="vulkan_structured", version=1, counter="count",
+                          chunks=[dict(iterations=1, strategy="compact")]),
+        )
+        module.add_execution_plan("step", ti.aot.ExecutionPlan([loop]))
+        path = tmp_path / f"step-{packets}-{limit}.tcm"
+        module.archive(str(path))
+        return path
+
+    with pytest.raises(ValueError, match="needs 65 task packets.*limit is 64"):
+        export(65)
+    with pytest.raises(ValueError, match="needs 257 task packets.*limit is 256"):
+        export(257, 256)
+    with ti.aot.borrow_runtime() as runtime:
+        assert "vulkan_single_compact_256" in runtime.execution_control_capabilities()
+        for packets, limit in ((64, None), (256, 256)):
+            with runtime.load_module(export(packets, limit)) as module:
+                count, pred = runtime.ndarray("i32", 1), runtime.ndarray("i32", 1)
+                try:
+                    count.write(struct.pack("<i", 0))
+                    with module.prepare_execution("step", dict(count=count, p=pred)) as call:
+                        for _ in range(2):
+                            call()
+                            runtime.wait()
+                            assert struct.unpack("<i", count.read()) == (packets - 1,)
+                finally:
+                    count.close()
+                    pred.close()
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)

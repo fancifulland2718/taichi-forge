@@ -3217,7 +3217,8 @@ TiFlags ti_get_execution_control_capabilities_ext(TiRuntime runtime) {
   // Compact masked replay uses core Vulkan compute indirect dispatch. The
   // prepared executor checks the specific region and control bindings.
   if (rt.arch == taichi::Arch::vulkan && dynamic_cast<::GfxRuntime *>(&rt))
-    return TI_EXECUTION_CONTROL_CAPABILITY_VULKAN_MASKED_WHILE_BIT_EXT;
+    return TI_EXECUTION_CONTROL_CAPABILITY_VULKAN_MASKED_WHILE_BIT_EXT |
+           TI_EXECUTION_CONTROL_CAPABILITY_VULKAN_SINGLE_COMPACT_256_BIT_EXT;
 #endif
   return 0;
   TI_CAPI_TRY_CATCH_END();

@@ -522,6 +522,37 @@ def test_typed_array_layout_roundtrip_and_rejection():
             ExecutionPlan(operations, constraints=[dict(layout, dtype=dtype)])
 
 
+def test_vulkan_control_packet_budget_counts_compiled_tasks_and_aliases():
+    from taichi_forge_runtime.aot._plan import _vulkan_task_counts
+
+    counts = _vulkan_task_counts(json.dumps(dict(
+        kernels=[dict(name="pair", tasks_attribs=[{}, {}]), dict(name="tail", tasks_attribs=[{}])],
+        kernel_aliases=[dict(name="again", kernel_index=0)],
+    )))
+
+    def region(n, iterations=1, strategy="compact"):
+        entries = ["again"] * (n // 2) + ["tail"] * (n % 2)
+        return ExecutionPlan([dict(
+            kind="while", predicate="active", max_iterations=iterations, condition=[],
+            body=[dict(kind="kernel", entry=name, arguments=["active"]) for name in entries],
+            lowering=dict(kind="vulkan_structured", version=1, counter="count",
+                          chunks=[dict(iterations=iterations, strategy=strategy)]),
+        )])
+
+    for limit in (64, 256):
+        region(limit)._check_vulkan_packets(counts, limit, "target")
+        with pytest.raises(ValueError, match=f"needs {limit + 1} task packets, target limit is {limit}"):
+            region(limit + 1)._check_vulkan_packets(counts, limit, "target")
+    for plan in (region(65, 2), region(65, strategy="chained"), region(65, strategy="conditional")):
+        with pytest.raises(ValueError, match="limit is 64"):
+            plan._check_vulkan_packets(counts, 256, "target")
+    region(205)._check_vulkan_packets(counts, 256, "target")
+    explicit = json.loads(region(64).to_json())
+    explicit["operations"][0]["condition"] = [dict(kind="kernel", entry="tail", arguments=["active"])]
+    with pytest.raises(ValueError, match="needs 65 task packets"):
+        ExecutionPlan.from_json(json.dumps(explicit))._check_vulkan_packets(counts, 64, "target")
+
+
 def test_selected_vulkan_control_recipe_closure_and_version():
     lowering = dict(
         kind="vulkan_structured",

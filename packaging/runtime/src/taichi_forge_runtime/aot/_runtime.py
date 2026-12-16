@@ -330,6 +330,7 @@ class Runtime:
                     (1, "cpu_exact_while"),
                     (2, "cuda_conditional_while"),
                     (4, "vulkan_masked_while"),
+                    (8, "vulkan_single_compact_256"),
                 ) if flags & bit
             )
 

@@ -317,6 +317,9 @@ class _ModuleBinding:
                 "runtime_path_qualified": native or masked,
                 "device_controlled_masking": masked,
                 "parallel_indirect_dispatch": masked,
+                "single_compact_packet_limit": (
+                    256 if "vulkan_single_compact_256" in modes else 64 if masked else 0
+                ),
                 "chunk_iteration_limit": _VULKAN_COMPACT_CHUNK_LIMIT if masked else 0,
                 "stops_command_issue_after_exit": native,
                 "per_iteration_host_observation": not (native or masked),
