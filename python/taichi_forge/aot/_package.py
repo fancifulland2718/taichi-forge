@@ -1954,16 +1954,16 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None):
 
 
 def _preflight_package(package, *, arch=None, source_root=None, inputs=None, build_cache=None, portable=False,
-                       preflight_cache=None, template_calls=None, host_queries=None):
+                       preflight_cache=None, template_calls=None, host_queries=None, selected_modules=None):
     if preflight_cache is None and build_cache is not None:
         preflight_cache = build_cache.directory
     if inputs is None:
         inputs = _package_source_inputs(package, arch, source_root, build_cache=preflight_cache)
     with reuse_factory_sources(preflight_cache), reuse_declaration_syntax(host_queries):
-        return _resolve_declarations(inputs, build_cache, portable, template_calls)
+        return _resolve_declarations(inputs, build_cache, portable, template_calls, selected_modules)
 
 
-def _resolve_declarations(inputs, build_cache, portable, template_calls=None):
+def _resolve_declarations(inputs, build_cache, portable, template_calls=None, selected_modules=None):
     """Resolve declarations once the current sources and imported bindings are known."""
     source_files, namespaces, dependency_report, application_modules, imported_modules, target_arch, packages, syntax = inputs
     sources, failures = [], []
@@ -2031,7 +2031,7 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None):
     resolve_sequences(sources, imported_modules)
     from ._package_inputs import resolve_inputs
 
-    resolve_inputs(sources, imported_modules, partial=True)
+    resolve_inputs(sources, imported_modules, partial=True, selected_modules=selected_modules)
     from ._package_preparations import resolve as resolve_preparations
 
     try:
@@ -2046,7 +2046,7 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None):
         )
     except ValueError as error:
         raise PackageExportError(str(error)) from error
-    resolve_inputs(sources, imported_modules)
+    resolve_inputs(sources, imported_modules, selected_modules=selected_modules)
     input_contexts = {
         name + "." + base: [variant["owner"] for variant in variants]
         for name, _, _, _, tree, *_ in sources

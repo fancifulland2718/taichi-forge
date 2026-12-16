@@ -211,7 +211,9 @@ def _worker(request):
         else:
             declarations = _preflight_package(
                 roots, inputs=inputs, build_cache=cache, portable=True, preflight_cache=cache_dir,
-                template_calls=selection.template_calls if selection else None, host_queries=host_queries)
+                template_calls=selection.template_calls if selection else None, host_queries=host_queries,
+                selected_modules=(selection.modules if selection and selection.definitions
+                                  and not selection.external_calls and not selection.template_calls else None))
         del inputs, files, modules
     # Import and declaration code may call a kernel and bake its result into a
     # different root. Device call edges cannot describe that Host dependency.

@@ -10202,6 +10202,41 @@ class Model:
 '''
 
 
+@pytest.mark.parametrize("selected", [None, "model", "side"])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_write_inventory_scope_preserves_selected_and_full_declarations(tmp_path, monkeypatch, selected):
+    from taichi_forge.aot._package import _preflight_package
+
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace(
+        """def __init__(self, solver):
+        scope = ti.experimental.ResourceScope(self)
+        scope.owner_reference('solver', solver)
+        sources = ti.aot.written_resources(solver, solver.record)""",
+        """def __init__(self, sources):
+        scope = ti.experimental.ResourceScope(self)""",
+    ).replace("Checkpoint(self)", "Checkpoint(ti.aot.written_resources(self, self.record))")
+    package = _source_package(tmp_path, monkeypatch, source, extra_modules={"side": """
+import taichi_forge as ti
+@ti.data_oriented
+class Side:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.x = scope.field(ti.i32, shape=1)
+    @ti.kernel
+    def advance(self):
+        self.x[0] += 1
+"""})
+    modules = {"definition_fixture." + selected} if selected else None
+    sources = _preflight_package(package, portable=True, selected_modules=modules)[0]
+    schemas = {name: owners for name, _, _, _, _, _, owners, _ in sources}
+    model = schemas["definition_fixture.model"]
+    assert "Side" in schemas["definition_fixture.side"]
+    assert "Model" in model and "Checkpoint" in model
+    assert bool(model["Checkpoint"]["copies"]["constructors"]) == (selected != "side")
+    assert any(name.startswith("Copy") for name in model) == (selected != "side")
+    assert package.model.constructors == 0
+
+
 @test_utils.test(arch=[ti.cpu], offline_cache=False)
 @pytest.mark.parametrize("argument, independent", [("ti.Vector([self.values[i]])", True), ("self.values", False)])
 def test_graph_inventory_tracks_tensor_formula_resource_arguments(tmp_path, monkeypatch, argument, independent):

@@ -106,7 +106,70 @@ def default_owner_call(constructor, parameter, before):
     return None
 
 
-def resolve_inputs(sources, imported, *, partial=False):
+def _scope_sequences(sources, owners, sequences, selected_modules):
+    """Defer private sequence elements outside an exact numerical slice.
+
+    Preparation and provisional types are known here. Both ends of an owner
+    or borrow edge matter: callers can establish their providers' input types.
+    Keep the containers, ordinary members and all module/function discovery.
+    """
+    from collections import Counter, defaultdict
+    from ._package_owner_sequences import constructor_items
+
+    selected = {name for name in owners if name.rpartition(".")[0] in selected_modules}
+    if not selected or sequences.keys() <= selected:
+        return False
+    related = defaultdict(set)
+    uses = Counter()
+
+    def connect(owner, target):
+        if target:
+            related[owner].add(target)
+            related[target].add(owner)
+            uses[target] += 1
+
+    for owner, (schema, cls) in owners.items():
+        for base in cls.__mro__[:-1]:
+            identity = base.__module__ + "." + base.__qualname__
+            if identity != owner:
+                connect(owner, identity)
+        for item in constructor_items(schema):
+            connect(owner, item.get("owner_type"))
+            connect(owner, item.get("source_type"))
+        for item in schema.values():
+            for target in item.get("owner_types", ()):
+                connect(owner, target)
+
+    pending = list(selected)
+    while pending:
+        for other in related[pending.pop()]:
+            if other not in selected:
+                selected.add(other)
+                pending.append(other)
+
+    skipped = set()
+    for owner in sequences.keys() - selected:
+        schema = owners[owner][0]
+        for key, item in schema.items():
+            if item["kind"] != "host_owner_sequence" or len(item["constructors"]) != 1:
+                continue
+            call = item["constructors"][0]
+            child = call["owner_type"]
+            if id(call) not in sequences[owner] or uses[child] != 1:
+                continue
+            if any(r.get("sequence_dimension", {}).get("sequence") == key for r in schema.values()):
+                continue
+            # No other declaration uses this element. Avoid producing a
+            # separate input family per written field just to discard it.
+            item["constructors"] = []
+            skipped.add(child)
+    for identity in skipped:
+        module, _, name = identity.rpartition(".")
+        sources[module].pop(name)
+    return bool(skipped)
+
+
+def resolve_inputs(sources, imported, *, partial=False, selected_modules=None):
     # Splitting a typed owner or a sequence changes declarations, not module
     # syntax. Keep the source sites and Python signatures for these restarts.
     # A later preparation pass gets a fresh index after Host AST normalization.
@@ -125,11 +188,11 @@ def resolve_inputs(sources, imported, *, partial=False):
         return sites
 
     signature = lru_cache(maxsize=None)(inspect.signature)
-    while _resolve_inputs(sources, imported, partial, constructor_sites, signature):
+    while _resolve_inputs(sources, imported, partial, constructor_sites, signature, selected_modules):
         pass
 
 
-def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
+def _resolve_inputs(sources, imported, partial, constructor_sites, signature, selected_modules):
     from ._package_factories import _source_value
     from ._package_input_families import (
         owner_annotation_types, source_class, split_constructor_inputs, split_declared_owner_inputs,
@@ -190,14 +253,17 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
                 raise ValueError("Default owner input contradicts its declared source type: " + key[0])
             item["owner_type"] = classes[default_type]
             annotated.add(key)
-    sequence_parameters = {
-        owner for owner, (schema, _) in owners.items()
-        for item in constructor_items(schema)
-        if "constructor_call" in item
-        for node in ast.walk(item["constructor_call"])
-        if getattr(node, '_package_source_sequence_parameter', None)
-    }
-    targets = {owner for owner, _ in inputs} | sequence_parameters
+    sequence_parameters = {}
+    for owner, (schema, _) in owners.items():
+        for item in constructor_items(schema):
+            call = item.get("constructor_call")
+            if call and any(getattr(n, "_package_source_sequence_parameter", None) for n in ast.walk(call)):
+                sequence_parameters.setdefault(owner, set()).add(id(item))
+    if not partial and selected_modules and sequence_parameters and _scope_sequences(
+        {row[0]: row[6] for row in sources}, owners, sequence_parameters, selected_modules
+    ):
+        return True
+    targets = {owner for owner, _ in inputs} | sequence_parameters.keys()
     calls = {}
     sequence_sites = {
         id(call): item["constructors"]
@@ -247,7 +313,7 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
             for family in getattr(tree, '_package_input_families', {}).values()
             for choice in family
         }
-    untyped_targets = {owner for owner, name in inputs if (owner, name) not in annotated} | sequence_parameters
+    untyped_targets = {owner for owner, name in inputs if (owner, name) not in annotated} | sequence_parameters.keys()
     # Preparation discovery needs provisional input facts, not admission of
     # every ordinary Host constructor call. The complete pass below remains
     # authoritative after preparation declarations and input families exist.
@@ -380,9 +446,9 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
                   if getattr(value, '_package_source_sequence_parameter', None)]
         if not marked:
             return False
-        if partial and not calls.get(caller):
-            # Normal preparation functions have not contributed their declared
-            # construction sites yet. The final pass must prove the source.
+        if partial and (not calls.get(caller) or selected_modules and caller.rpartition(".")[0] not in selected_modules):
+            # Defer imported source sequences until preparation has contributed
+            # all call sites and the selected owner closure can be resolved.
             return False
         if len(marked) != 1 or id(declaration) not in sequence_sites:
             raise ValueError('Resource sequences require one independent Host owner sequence input')
