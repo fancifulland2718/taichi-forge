@@ -1665,13 +1665,18 @@ def scope_declarations(
                 ):
                     raise ValueError("static_dtype choices must be primitive DSL types")
             elif isinstance(keywords["choices"], ast.IfExp):
+                from ._package_types import expand_local_type
+
                 # The normal Host declaration checks the selected arm when it
                 # binds an instance. Only a declared owner boolean can relate
                 # two finite axes without executing application preparation.
                 expr = keywords["choices"]
-                disjunction = isinstance(expr.test, ast.BoolOp) and isinstance(expr.test.op, ast.Or)
-                conjunction = isinstance(expr.test, ast.BoolOp) and isinstance(expr.test.op, ast.And)
-                guards = expr.test.values if disjunction or conjunction else (expr.test,)
+                # Resolve forwarded owner arguments just as for an ordinary
+                # declaration guard. Keep the original Host expression intact.
+                test = expand_local_type(expr.test, {}, kind)
+                disjunction = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or)
+                conjunction = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And)
+                guards = test.values if disjunction or conjunction else (test,)
                 for guard in guards:
                     if not (not scope_paths[scope] and isinstance(guard, ast.Attribute)
                             and isinstance(guard.value, ast.Name) and guard.value.id == "self"

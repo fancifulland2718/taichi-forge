@@ -165,12 +165,15 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     # Do not copy and hash an owner's complete declaration for every edge.
     pending, scheduled, codes, covered = deque([{}]), {frozenset()}, [], []
     visits = [] if family_key is not None else None
-    # A fixed outer guard may constrain an inner choice. Leave alias axes,
-    # prepare arguments and choices owned by the outer layout to their owners.
-    alias_axes = set(aliases).union(aliases.values())
+    # A reference to an owner does not invalidate the owner's own exclusions.
+    # Do not project a child's rules back onto its parent, or treat an axis
+    # fixed only through a reference as a free numerical choice.
+    indirect = set(aliases)
+    if fixed:
+        indirect.update(target for name, target in aliases.items() if name in fixed and target not in fixed)
     excluded = [(guard, when, key, value)
                 for key in domains for guard, when, value in schema[key].get("excluded_static_pairs", ())
-                if guard in domains and key not in alias_axes and guard not in alias_axes
+                if guard in domains and key not in indirect and guard not in indirect
                 and (not fixed or (key not in fixed and guard not in fixed)
                      or (guard, when, key, value) in layout_pairs)
                 and not schema[key].get("conditions") and not schema[guard].get("conditions")]

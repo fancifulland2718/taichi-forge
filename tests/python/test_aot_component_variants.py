@@ -127,7 +127,8 @@ def test_package_reference_frontier_keeps_unrelated_owners_independent():
 
 
 @pytest.mark.parametrize("constrained", [False, True])
-def test_fixed_layout_restricts_inner_static_choices(constrained):
+@pytest.mark.parametrize("referenced", [False, True])
+def test_fixed_layout_restricts_inner_static_choices(constrained, referenced):
     from types import SimpleNamespace
     from taichi_forge.aot._package_variants import compile_static_variants
     from taichi_forge_runtime._static_values import static_key
@@ -135,6 +136,10 @@ def test_fixed_layout_restricts_inner_static_choices(constrained):
     owner = SimpleNamespace(layout=constrained, events=False)
     schema = {name: dict(kind="static", choices=[static_key(False), static_key(True)]) for name in vars(owner)}
     schema["events"]["excluded_static_pairs"] = [("layout", True, True)]
+    if referenced:
+        owner.child = SimpleNamespace(parent=owner)
+        schema["parent"] = dict(kind="owner_input", path=["child", "parent"], reference_path=[])
+        schema["borrowed"] = dict(schema["layout"], path=["child", "parent", "layout"])
     visited = []
 
     class Compiler:

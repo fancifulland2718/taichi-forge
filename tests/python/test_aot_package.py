@@ -27666,7 +27666,9 @@ def second(owner):
             ti.aot.export_package(package, tmp_path / "sdk")
         return
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
-    assert sum(entry["definition"].endswith(".Model.read") for entry in manifest["entries"].values()) == 2
+    read, = (entry for entry in manifest["entries"].values() if entry["definition"].endswith(".Model.read"))
+    enabled, = (item for item in read["captures"] if item["name"] == "enabled")
+    assert tuple(map(tuple, enabled["prepare_static"])) == (("bool", False), ("bool", True))
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         a, b = code.host.Model(False), code.host.Model(True)
         assert a.read() == 1 and b.read() == 7
@@ -30772,9 +30774,9 @@ def test_package_static_domains_use_declared_definition_constants(tmp_path, monk
     package = _source_package(tmp_path, monkeypatch, source)
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].preparations == 0
-    family = next(iter(manifest["entry_families"].values()))
-    assert family["domain"]["mode"] == [("int", 4), ("int", 9)]
-    assert len(family["variants"]) == 2
+    compute, = (entry for entry in manifest["entries"].values() if entry["definition"].endswith(".Model.compute"))
+    mode, = (item for item in compute["captures"] if item["name"] == "mode")
+    assert tuple(map(tuple, mode["prepare_static"])) == (("int", 4), ("int", 9))
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         a, b = code.host.Model(7, False), code.host.Model(19, True)
         for model, alternate in ((a, False), (b, True)):
@@ -30786,6 +30788,9 @@ def test_package_static_domains_use_declared_definition_constants(tmp_path, monk
         b.compute()
         np.testing.assert_array_equal(b.values.to_numpy(), np.arange(19) + 2)
         np.testing.assert_array_equal(a.values.to_numpy(), np.arange(7) + 2)
+        b.mode = 8
+        with pytest.raises(ValueError, match="outside.*domain"):
+            b.compute()
     if origin == "class":
         probe = tmp_path / "consume_constant_domains.py"
         probe.write_text(
@@ -31283,12 +31288,15 @@ def test_package_rejects_unproven_static_domains(tmp_path, monkeypatch, choices)
 
 
 @pytest.mark.parametrize("history_without_seed", [True, False])
+@pytest.mark.parametrize("forwarded", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-def test_package_conditional_boolean_choices(tmp_path, monkeypatch, history_without_seed):
+def test_package_conditional_boolean_choices(tmp_path, monkeypatch, history_without_seed, forwarded):
     false_choices = "(False, True)" if history_without_seed else "(False,)"
-    source = STATIC_DOMAIN_SOURCE.replace(
-        "'second', choices=(False, True), kernel_only=True", f"'second', choices=(True,) if self.first else {false_choices}"
-    )
+    declaration = f"scope.static('second', choices=(True,) if self.first else {false_choices})"
+    source = STATIC_DOMAIN_SOURCE.replace("scope.static('second', choices=(False, True), kernel_only=True)", declaration)
+    if forwarded:
+        source = source.replace(declaration, "declare_history(scope, self)")
+        source += "\ndef declare_history(scope, owner):\n    " + declaration.replace("self.first", "owner.first") + "\n"
     source = source.replace("        self.values = ti.field", """        scope.anchor = scope.field(ti.i32, shape=())
         if self.first:
             scope.seed = scope.field(ti.i32, shape=(), initialization="zero")
@@ -34412,6 +34420,22 @@ def diagnostics():
         assert native.visited is True
         with pytest.raises(RuntimeError, match='ti.runtime.stats.*producer-only'):
             code.host.diagnostics()
+
+
+def test_package_slices_keep_static_choice_guards_without_unrelated_domains():
+    from taichi_forge.aot._package_resource_slice import AllocationSchema
+
+    index = AllocationSchema({
+        "mode": dict(kind="static"),
+        "enabled": dict(kind="static", excluded_static_pairs=[("mode", True, True)]),
+        "detail": dict(kind="static", excluded_static_pairs=[("enabled", False, True)]),
+        "other": dict(kind="static", excluded_static_pairs=[("mode", False, True)]),
+        "work": dict(kind="dense_field", shape=[1], conditions={"detail": True}),
+    })
+    query, _ = index.select_query([("detail",)])
+    borrowed, _ = index.select([("work",)])
+    assert set(query) == {"mode", "enabled", "detail"}
+    assert set(borrowed) == {*query, "work"}
 
 
 def test_package_query_slice_keeps_native_groups_and_declared_dependencies():

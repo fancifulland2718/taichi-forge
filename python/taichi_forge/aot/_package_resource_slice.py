@@ -140,6 +140,10 @@ def _allocation_schema(index, source_paths, *, declarations=()):
         for part in ('conditions', 'choice_guards', 'shape_guards', 'dtype_guards', 'source_guards'):
             for condition in item.get(part, {}):
                 require(condition)
+        # Child composition qualifies both ends of each static exclusion.
+        # The guard need not appear in the consumer's device reads.
+        for guard, _, _ in item.get('excluded_static_pairs', ()):
+            require(guard)
         for alternative in item.get('owner_alternatives', ()):
             for condition in alternative.get('conditions', {}):
                 require(condition)
