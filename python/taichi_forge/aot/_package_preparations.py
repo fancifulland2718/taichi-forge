@@ -126,7 +126,7 @@ def preparation_candidates(sources, imported):
     return candidates
 
 
-def _guard_returns(body, module, fail, *, validate=True):
+def _guard_returns(body, module, fail, *, validate=True, skip_inputs=()):
     """Make fallthrough resource conditions explicit, preserving Host returns."""
     for index, statement in enumerate(body):
         if (
@@ -140,6 +140,10 @@ def _guard_returns(body, module, fail, *, validate=True):
                 and statement.body[0].value.value is None
             )
         ):
+            # A leading argument-only return precedes every owner write. It
+            # keeps the existing publication and creates no layout alternative.
+            if index == 0 and isinstance(statement.test, ast.Name) and statement.test.id in skip_inputs:
+                continue
             # The original predicate and return still execute normally. Only
             # the lexical placement of the remaining statements changes, so
             # the existing resource parser validates their actual guard.

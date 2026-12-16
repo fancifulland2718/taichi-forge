@@ -517,14 +517,13 @@ def discover_construction_methods(tree, namespace, module, fail, kind):
                 for n in syntax_of(method)[0]
             ):
                 fail(module, method, "Preparation resource allocations require explicit group contexts")
-            # Match free Host preparation: allocations after a bare return
-            # guard belong to its fallthrough branch, not an unconditional
-            # owner layout. Keep the same predicate and ordinary Host return.
             from ._package_preparations import _guard_returns
 
-            # Existing owner methods also allow Host result returns and nested
-            # helpers. Do not impose free-preparation admission on those forms.
-            method.body = _guard_returns(method.body, module, fail, validate=False)
+            # Late preparation methods may skip publication entirely before
+            # they open their local scope. Keep owner layout guards explicit.
+            inputs = {arg.arg for arg in (*method.args.args[1:], *method.args.kwonlyargs)} if input_declarations else ()
+            start = int(ast.get_docstring(method) is not None)
+            method.body[start:] = _guard_returns(method.body[start:], module, fail, validate=False, skip_inputs=inputs)
             syntax.pop(method, None)
             method._package_preparation_method = True
             method._package_construction_order = len(selected) + method.lineno

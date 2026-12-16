@@ -3797,7 +3797,8 @@ class Model:
     assert snapshots[-1]['llvm_function_body_emissions'] == 2
     assert snapshots[-1]['llvm_function_body_reuses'] == 3
     assert snapshots[-1]['cached_llvm_functions'] == 2
-    assert snapshots[-1]['shared_code_units'] == (0 if helper == 'func' else 2)
+    # Both explicit and automatically outlined helpers share their two typed bodies.
+    assert snapshots[-1]['shared_code_units'] == 2
     # Auto-promoted definitions belong to the build. Explicit caller-owned
     # real_func definitions retain their existing separate capture lifetime.
     assert frontend['leaf'] == (2 if helper == 'func' else 4)
@@ -13810,11 +13811,35 @@ class Root:
     return source
 
 
+def _check_optional_layout_selection(manifest):
+    # Only layout presence changes the resource ABI. Prepare supplies mode on
+    # the present path. Unread records and members do not enter either domain.
+    assert manifest["version"] == 81
+    assert len(manifest["entry_families"]) == 1
+    family = next(iter(manifest["entry_families"].values()))
+    assert family["record_presence"] == ["layout"]
+    assert len(family["variants"]) == 2
+    selected = set()
+    for variant in family["variants"]:
+        assert set(variant["selection"]) == {"layout"}
+        present = tuple(variant["selection"]["layout"])
+        selected.add(present)
+        captures = manifest["entries"][variant["symbol"]]["captures"]
+        prepared = [(item["path"], tuple(map(tuple, item["prepare_static"])))
+                    for item in captures if "prepare_static" in item]
+        if present[1]:
+            assert prepared == [(["layout", "mode"], (("bool", False), ("bool", True)))]
+        else:
+            assert not prepared
+    assert selected == {("bool", False), ("bool", True)}
+
+
 @pytest.mark.parametrize("alias", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_optional_record_prepares_only_its_workspace(tmp_path, monkeypatch, alias):
     source = _record_workspace_source()
     if alias:
+        source = source.replace("if skip:\n            return", "if skip:\n            return None")
         source += "\n@dataclass(frozen=True)\nclass Input:\n    layout: object\n"
         source = source.replace(
             "        record = scope.record('layout', layout, optional=True)",
@@ -13825,12 +13850,8 @@ def test_package_optional_record_prepares_only_its_workspace(tmp_path, monkeypat
     package, _ = _resource_context_fixture(tmp_path, monkeypatch, model=source)
     module = sys.modules["definition_fixture.model"]
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
-    assert manifest["version"] == 58
+    _check_optional_layout_selection(manifest)
     assert module.constructors == 0
-    assert len(manifest["entry_families"]) == 1
-    family = next(iter(manifest["entry_families"].values()))
-    assert family["record_presence"] == ["layout"]
-    assert len(family["variants"]) == 3
     reference = module.Model()
     reference.prepare(7, module.Layout(5, 2.5, True))
     reference.step()
@@ -13936,9 +13957,9 @@ def test_package_optional_record_prepares_only_its_workspace(tmp_path, monkeypat
     assert "RECORD_WORKSPACE_SOURCE_FREE_OK" in result.stdout
 
 
-@pytest.mark.parametrize("invalid", (None, "workspace", "equality"))
+@pytest.mark.parametrize("query", (None, "workspace", "equality"))
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
-def test_package_dynamic_record_owns_optional_workspace(tmp_path, monkeypatch, invalid):
+def test_package_dynamic_record_owns_optional_workspace(tmp_path, monkeypatch, query):
     source = """
 from dataclasses import dataclass
 import taichi_forge as ti
@@ -13984,12 +14005,12 @@ class Model:
         b.dispatch(self.step)
         return b.compile()
 """
-    if invalid:
-        predicate = "self.workspace is not None" if invalid == "workspace" else "self.packet == None"
-        source += f"\n    @ti.kernel\n    def invalid(self) -> ti.i32:\n        return ti.cast(ti.static({predicate}), ti.i32)\n"
+    if query:
+        predicate = "self.workspace is not None" if query == "workspace" else "self.packet == None"
+        source += f"\n    @ti.kernel\n    def present(self) -> ti.i32:\n        return ti.cast(ti.static({predicate}), ti.i32)\n"
     package, _ = _resource_context_fixture(tmp_path, monkeypatch, model=source)
-    if invalid:
-        with pytest.raises(ti.aot.PackageExportError, match="record presence|require 'is None'"):
+    if query == "equality":
+        with pytest.raises(ti.aot.PackageExportError, match="require 'is None'"):
             ti.aot.export_package(package, tmp_path / "sdk")
         return
     original = sys.modules["definition_fixture.model"]
@@ -14004,6 +14025,9 @@ class Model:
         a, b = Model(), Model()
         a.prepare(Packet(5, 3))
         b.prepare(None)
+        if query == "workspace":
+            # Presence comes from the owning record, without reading missing storage.
+            assert a.present() == 1 and b.present() == 0
         assert len(a._forge_package_field_groups) == 2
         assert len(b._forge_package_field_groups) == 1 and not hasattr(b, "workspace")
         a.step()
@@ -14012,6 +14036,8 @@ class Model:
         old = a.workspace
         with a.graph().bind({}) as call:
             a.prepare(None)
+            if query == "workspace":
+                assert a.present() == 0
             assert not hasattr(a, "workspace") and len(a._forge_package_field_groups) == 1
             a.step()
             call.run()
@@ -14378,13 +14404,8 @@ def test_package_optional_records_project_only_used_presence(tmp_path, monkeypat
         return instance
 
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
-    assert manifest["version"] == 54
+    _check_optional_layout_selection(manifest)
     assert sys.modules["definition_fixture.model"].constructors == 0
-    assert len(manifest["entry_families"]) == 1
-    family = next(iter(manifest["entry_families"].values()))
-    assert family["record_presence"] == ["layout"]
-    assert len(family["variants"]) == 3  # absent, mode False, mode True; unused record has no axis
-    assert all("unused" not in item["selection"] for item in family["variants"])
     Layout = sys.modules["definition_fixture.model"].Layout
     reference = make(package.Model, 7, Layout(5, 2.5, True))
     reference.step()
@@ -34062,15 +34083,21 @@ class Model:
                 with a.graph().bind({}) as call:
                     a.enabled = False
                     call.run()
+                # The bound graph retains its enabled workspace. A fresh call
+                # uses the disabled branch without touching that allocation.
+                np.testing.assert_array_equal(a.out.to_numpy(), 2 * (np.arange(13) + 6))
+                a.step()
+                np.testing.assert_array_equal(a.out.to_numpy(), 2 * (np.arange(13) + 6) + 1)
+                b.enabled = True
                 try:
-                    a.step()
-                except ValueError as error:
-                    assert 'layout configuration' in str(error)
+                    b.step()
+                except (ValueError, AttributeError) as error:
+                    assert 'presence' in str(error) or 'workspace' in str(error)
                 else:
-                    raise AssertionError('Changed allocation flag admitted')
+                    raise AssertionError('Missing enabled workspace admitted')
                 a.enabled = True
                 a.step()
-                np.testing.assert_array_equal(a.out.to_numpy(), 3 * (np.arange(13) + 6))
+                np.testing.assert_array_equal(a.out.to_numpy(), 3 * (np.arange(13) + 6) + 1)
             print('BOOLEAN_WORKSPACE_SOURCE_FREE_OK')
         """),
             encoding="utf8",
