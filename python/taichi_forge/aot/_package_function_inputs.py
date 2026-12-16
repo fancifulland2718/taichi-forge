@@ -164,13 +164,13 @@ def _local_imports(node):
     return result
 
 
-def source_function_namespace(function, node, imported):
+def source_function_namespace(function, node, imported, *, signature=inspect.signature):
     """Resolve lexical imports against the live bindings in the current closure."""
     imports, writes = _local_imports(node)
     namespace = dict(function.__globals__)
     if not imports:
         return namespace
-    bindings, shadowed = {}, set(inspect.signature(function).parameters).union(writes)
+    bindings, shadowed = {}, set(signature(function).parameters).union(writes)
     for part in imports:
         origin = None
         if isinstance(part, ast.ImportFrom):
@@ -541,6 +541,12 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
     from taichi_forge.lang.struct import StructField
 
     descriptors = {}
+    # Signatures are stable for this pass. Bind each call separately and keep
+    # classes and other callables with custom lookup out of the function cache.
+    cached_signature = functools.lru_cache(maxsize=None)(inspect.signature)
+
+    def signature_of(function):
+        return cached_signature(function) if type(function) is types.FunctionType else inspect.signature(function)
 
     def static_member(cls, name, default=None):
         # Discovery neither executes models nor mutates their classes. Resolve
@@ -710,7 +716,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
         constructor = classes[identity].__init__
         if not inspect.isfunction(constructor):
             continue
-        parameters = inspect.signature(constructor).parameters
+        parameters = signature_of(constructor).parameters
         for name, item in schema.items():
             if item.get('kind') != 'owner_input' or 'input_parameter' not in item:
                 continue
@@ -742,7 +748,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
             origin = function.__module__
             if origin not in annotation_namespaces:
                 annotation_namespaces[origin] = source_function_namespace(
-                    function, module_nodes[origin], imported)
+                    function, module_nodes[origin], imported, signature=signature_of)
             namespace = annotation_namespaces[origin]
             declared = _source_value(annotation, namespace)
         if declared is GraphBuilder:
@@ -785,7 +791,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
             if isinstance(fact, _FieldABI):
                 host_array_inputs.setdefault(function, {})[parameter] = fact
         if preparation_receivers is None:
-            for parameter in inspect.signature(function).parameters:
+            for parameter in signature_of(function).parameters:
                 inputs.setdefault(parameter, _UnboundInput((identity, name, parameter)))
         for context in _choice_contexts(inputs):
             pending.append((function, context, (function,), None))
@@ -806,7 +812,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                     continue
                 seen.add(name)
                 if inspect.isfunction(function) and function in functions:
-                    parameters = list(inspect.signature(function).parameters)
+                    parameters = list(signature_of(function).parameters)
                     if parameters and parameters[0] == "self":
                         typed_inputs(function, identity, name, {"self": _Owner(identity)})
 
@@ -817,7 +823,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
         if function not in functions or function in kernels:
             raise ValueError("Write inventory requires an ordinary recording definition: " + identity + "." + method)
         try:
-            inputs = inspect.signature(function).bind(_Owner(identity), _Graph()).arguments
+            inputs = signature_of(function).bind(_Owner(identity), _Graph()).arguments
         except TypeError as error:
             raise ValueError("Write inventory recording requires its owner and a Graph builder") from error
         pending.append((function, dict(inputs), (function,), None))
@@ -963,7 +969,8 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
             return namespaces[function]
         _, node = functions[function]
         namespace = source_function_namespace(
-            inspect.unwrap(function) if resource_inventory is not None else function, node, imported
+            inspect.unwrap(function) if resource_inventory is not None else function,
+            node, imported, signature=signature_of,
         )
         namespaces[function] = namespace
         return namespace
@@ -1272,7 +1279,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                     stores = dict(stores)
                     for name in imported_arguments:
                         stores[name] = stores.get(name, 0) + lexical.imports[name]
-                local_names = set(stores) | set(inspect.signature(function).parameters)
+                local_names = set(stores) | set(signature_of(function).parameters)
 
                 def source_value(expression):
                     if (
@@ -1767,12 +1774,12 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                         ):
                             args = ([receiver] if receiver is not None else []) + [child(arg) for arg in expression.args]
                             try:
-                                bound = inspect.signature(callee).bind(
+                                bound = signature_of(callee).bind(
                                     *args, **{k.arg: child(k.value) for k in expression.keywords}
                                 )
                             except TypeError:
                                 return None
-                            for name, parameter in inspect.signature(callee).parameters.items():
+                            for name, parameter in bound.signature.parameters.items():
                                 if name not in bound.arguments and parameter.default is not inspect.Parameter.empty:
                                     try:
                                         static_key(parameter.default)
@@ -2079,7 +2086,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                     # allow **kwargs to supply a hidden argument.
                     if unknown_expansion and callee in kernels and (
                         any(k.arg is None for k in call.keywords)
-                        or not set(kernels[callee][2]).issubset(tuple(inspect.signature(callee).parameters)[:len(values)])
+                        or not set(kernels[callee][2]).issubset(tuple(signature_of(callee).parameters)[:len(values)])
                     ):
                         failures.append(f"{module}:{call.lineno}: free Kernel inputs require explicit argument sources")
                         invalid.add(callee)
@@ -2094,7 +2101,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                         return
                     if consulted is not None:
                         consulted.add(callee)
-                    signature = inspect.signature(callee)
+                    signature = signature_of(callee)
                     try:
                         # A successful ordinary Host call preserves its explicit
                         # positional prefix and named arguments even when other options
@@ -2253,11 +2260,11 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                 if any(isinstance(arg, ast.Starred) for arg in call.args) or any(k.arg is None for k in call.keywords):
                     return False
                 try:
-                    arguments = inspect.signature(callee).bind(*call.args, **{k.arg: k.value for k in call.keywords})
+                    arguments = signature_of(callee).bind(*call.args, **{k.arg: k.value for k in call.keywords})
                 except TypeError:
                     return False
                 actual = arguments.arguments.get(next(iter(receivers)))
-                if not isinstance(actual, ast.Name) or actual.id not in inspect.signature(function).parameters:
+                if not isinstance(actual, ast.Name) or actual.id not in signature_of(function).parameters:
                     return False
                 return not any(
                     isinstance(part, ast.Name)

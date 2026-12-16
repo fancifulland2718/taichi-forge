@@ -193,7 +193,8 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature):
     sequence_parameters = {
         owner for owner, (schema, _) in owners.items()
         for item in constructor_items(schema)
-        for node in ast.walk(item.get('constructor_call', ast.Constant(None)))
+        if "constructor_call" in item
+        for node in ast.walk(item["constructor_call"])
         if getattr(node, '_package_source_sequence_parameter', None)
     }
     targets = {owner for owner, _ in inputs} | sequence_parameters

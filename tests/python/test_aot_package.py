@@ -12437,6 +12437,35 @@ def test_package_type_resolution_releases_build_references_without_gc(failure):
             gc.enable()
 
 
+def test_package_function_signatures_are_shared_only_within_one_discovery(monkeypatch):
+    import inspect
+    from types import ModuleType
+    from taichi_forge.aot._package_function_inputs import discover
+
+    class Model:
+        def __init__(self, count=1):
+            pass
+
+    module = ModuleType("sample")
+    module.Model = Model
+    tree = ast.parse("class Model:\n    def __init__(self, count=1): pass")
+    sources = [("sample", None, None, "", tree, None, {"Model": {}}, [])]
+    original = inspect.signature
+    defaults = []
+
+    def signature(function, *args, **kwargs):
+        result = original(function, *args, **kwargs)
+        if function is Model.__init__:
+            defaults.append(result.parameters["count"].default)
+        return result
+
+    monkeypatch.setattr(inspect, "signature", signature)
+    for count in (1, 2):
+        Model.__init__.__defaults__ = (count,)
+        assert discover(sources, {"sample": module}, preparation_receivers={}) == ({}, [])
+    assert defaults == [1, 2]
+
+
 def test_package_function_input_discovery_releases_source_inventory_without_gc():
     import gc
     import types
@@ -24719,8 +24748,11 @@ def test_package_static_target_guards_preserve_unavailable_interfaces(tmp_path, 
 def test_package_unknown_target_conditions_do_not_hide_numerical_signatures(tmp_path, monkeypatch, guard):
     source = TARGET_ERROR_SOURCE.replace('ti.static(ti.cfg.arch == ti.vulkan)', guard)
     package = _source_package(tmp_path, monkeypatch, source)
-    with pytest.raises(ti.aot.PackageExportError, match='requires an explicit value or ndarray type'):
+    with pytest.raises(ti.aot.PackageExportError) as error:
         ti.aot.export_package(sys.modules['definition_fixture.model'], tmp_path/'sdk')
+    message = str(error.value)
+    assert "image_only argument 'image'" in message and 'storage image inputs require Vulkan' in message
+    assert "image_only argument 'owner'" in message and 'template input requires a definition-proven owner' in message
     assert not (tmp_path/'sdk').exists()
 
 
