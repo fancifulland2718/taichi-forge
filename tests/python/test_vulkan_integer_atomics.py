@@ -11,6 +11,33 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_wide_atomic_after_odd_storage_allocations():
+    if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_atomic_int64"):
+        pytest.skip("Device has no 64-bit integer atomics")
+
+    @ti.kernel
+    def update(values: ti.types.ndarray(ti.u64, ndim=1), old: ti.types.ndarray(ti.u64, ndim=1)):
+        for i in range(37):
+            old[i] = ti.atomic_add(values[0], ti.u64(1))
+
+    # A 4-byte storage allocation can otherwise shift the following binding
+    # by half a word on devices reporting 4-byte VkMemoryRequirements.
+    live = []
+    old = ti.ndarray(ti.u64, shape=37)
+    start = 0x12345678FFFFFFF0
+    for n in (1, 3, 5, 17):
+        guard = ti.ndarray(ti.i32, shape=n)
+        values = ti.ndarray(ti.u64, shape=1)
+        live.extend((guard, values))
+        guard.fill(n)
+        values.from_numpy(np.array([start], dtype=np.uint64))
+        update(values, old)
+        np.testing.assert_array_equal(values.to_numpy(), [start + 37])
+        np.testing.assert_array_equal(np.sort(old.to_numpy()), np.arange(37, dtype=np.uint64) + start)
+        np.testing.assert_array_equal(guard.to_numpy(), np.full(n, n))
+
+
 @pytest.mark.parametrize("dtype", [ti.i32, ti.i64, ti.u64])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_integer_atomic_native_operations(dtype, tmp_path):

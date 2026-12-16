@@ -666,8 +666,13 @@ IVkBuffer create_buffer(const DeviceHandle &device,
   buffer->allocator = allocator;
   buffer->usage = buffer_info->usage;
 
-  VkResult res = vmaCreateBuffer(allocator, buffer_info, alloc_info,
-                                 &buffer->buffer, &buffer->allocation, nullptr);
+  // Some Vulkan devices report only 4-byte binding alignment for storage
+  // buffers, but 64-bit atomics can silently fail at offsets 4 mod 8.
+  const VkDeviceSize alignment =
+      (buffer_info->usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ? 8 : 1;
+  VkResult res = vmaCreateBufferWithAlignment(
+      allocator, buffer_info, alloc_info, alignment, &buffer->buffer,
+      &buffer->allocation, nullptr);
   if (res != VK_SUCCESS)
     creation_failed(res, "vmaCreateBuffer",
                     fmt::format("bytes={}, usage={}", buffer_info->size,
