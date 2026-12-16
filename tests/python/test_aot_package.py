@@ -8014,15 +8014,16 @@ def test_package_declared_owner_graph_shares_children_and_keeps_instance_binding
     original.step(3.0)
     expected = original.alias.to_numpy()
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
-    assert manifest["version"] == 21
+    assert manifest["version"] == 81
     assert sys.modules["definition_fixture.model"].constructors == 2
     assert len(manifest["field_groups"]) == 1
-    assert len(manifest["entries"]) == 4
+    assert len(manifest["entries"]) == 3
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        assert len([n for n in archive.namelist() if n.removesuffix(".b4").endswith((".ll", ".bc", ".spv"))]) == 4
-    family = next(iter(manifest["entry_families"].values()))
-    assert list(family["paths"].values()) == [["child", "left", "first"]]
-    assert len(family["variants"]) == 2
+        assert len([n for n in archive.namelist() if n.removesuffix(".b4").endswith((".ll", ".bc", ".spv"))]) == 3
+    step = next(row for row in manifest["entries"].values() if row["definition"].endswith(".Model.step"))
+    choice, = (c for c in step["captures"] if "prepare_static" in c)
+    assert choice["path"] == ["child", "left", "first"]
+    assert choice["prepare_static"] == [("bool", False), ("bool", True)]
     host = (tmp_path / "sdk/host/model.py").read_text(encoding="utf8")
     assert "self.left.fill(gain)" in host and "scope.left = Storage(n, first)" in host
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
@@ -16316,9 +16317,9 @@ class Model:
     admission, bind = _package.check_admission, _runtime.Kernel.bind
     prepare = _runtime.BoundCall.prepare
 
-    def checked(*args):
+    def checked(*args, **kwargs):
         counts["admission"] += 1
-        return admission(*args)
+        return admission(*args, **kwargs)
 
     def bound(*args, **kwargs):
         counts["bind"] += 1
@@ -16361,7 +16362,8 @@ class Model:
             from taichi_forge._lib import core
             code_count = core.query_int64("cuda_artifact_entry_points_loaded")
         a.step(5)
-        assert counts["bind"] == initial["bind"] + 1
+        # Scalar frame updates reuse the prepared resource bindings.
+        assert counts["bind"] == initial["bind"]
         assert counts["prepare"] == initial["prepare"]
         assert counts["admission"] == initial["admission"]
         if ti.cfg.arch == ti.cuda:
@@ -28719,7 +28721,7 @@ class Model:
         source = source.replace(binding, "").replace("        for name, value", binding + "        for name, value")
     package = _source_package(tmp_path, monkeypatch, source)
     if not before:
-        with pytest.raises(ti.aot.PackageExportError, match="Field-name loop|ResourceScope"):
+        with pytest.raises(ti.aot.PackageExportError, match="Field-name loop|ResourceScope|Fixed Field rows"):
             ti.aot.export_package(package, tmp_path / "sdk")
         assert sys.modules["definition_fixture.model"].constructors == 0
         return
