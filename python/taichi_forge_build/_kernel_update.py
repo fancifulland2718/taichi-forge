@@ -8,7 +8,7 @@ import shutil
 import sys
 from zipfile import BadZipFile, ZipFile
 
-from taichi_forge_runtime.aot._package_manifest import entry_dependencies
+from taichi_forge_runtime.aot._package_manifest import entry_dependencies, entry_headers
 
 from . import _root_update
 from ._helper_relink import affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper
@@ -82,7 +82,7 @@ def _independent(view, deps, kernels, objects):
     entries = standalone_entries(view.manifest, deps, kernels)
     symbols = set(entries.values())
     if (any(view.manifest["entries"][s]["captures"] for s in symbols)
-            or any(row["code"] in symbols for row in view.manifest.get("entry_bindings", {}).values())):
+            or any(row["code"] in symbols for row in entry_headers(view.manifest, "entry_bindings").values())):
         raise ValueError("Kernel uses captured resources or indirect dispatch")
     for family in view.manifest["entry_families"].values():
         if (any(row["symbol"] in symbols for row in family.get("variants", ()))

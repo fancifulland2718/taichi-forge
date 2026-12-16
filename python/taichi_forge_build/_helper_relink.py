@@ -122,14 +122,15 @@ def _public_family_names(manifest, family, variants):
     names = set()
     for variant in variants:
         symbol = variant["symbol"]
-        code = manifest.get("entry_bindings", {}).get(symbol, {}).get("code", symbol)
+        code = entry_headers(manifest, "entry_bindings").get(symbol, {}).get("code", symbol)
         names.update(entries[code]["definitions"])
     return sorted(n for n in names if _family_symbol(n, variants) == family)
 
 
 def _selection_paths(manifest, symbols):
     """Disambiguate equal capture observations using typed edges, in dispatch order."""
-    bindings = {s: row for s, row in manifest.get("entry_bindings", {}).items() if row["code"] in symbols}
+    bindings = {s: manifest["entry_bindings"][s] for s, row in entry_headers(manifest, "entry_bindings").items()
+                if row["code"] in symbols}
     needed = symbols | bindings.keys()
     families = {s: row for s, row in manifest["entry_families"].items()
                 if any(v["symbol"] in needed for v in row.get("variants", ()))}
@@ -178,6 +179,14 @@ def _redirect(row, targets):
     return dict(row, owner_inputs={owner: targets.get(s, s) for owner, s in row["owner_inputs"].items()})
 
 
+def _dispatch_rows(manifest, table, targets):
+    if table == "entry_bindings":
+        # Only redirected code needs a full logical contract.
+        return ((s, manifest[table][s]) for s, row in entry_headers(manifest, table).items()
+                if row["code"] in targets)
+    return manifest.get(table, {}).items()
+
+
 def _match_dispatch(old, part, mapping):
     # Dispatch goes from owner inputs through a variant and optional resource
     # binding to numerical code. Reconstruct it in reverse dependency order.
@@ -187,7 +196,7 @@ def _match_dispatch(old, part, mapping):
         for s, row in part.get(table, {}).items():
             if field in row:
                 candidates[json.dumps(row, sort_keys=True)].append(s)
-        for symbol, row in old.get(table, {}).items():
+        for symbol, row in _dispatch_rows(old, table, targets):
             if field not in row:
                 continue
             redirected = _redirect(row, targets)

@@ -1,8 +1,8 @@
 """Wire format for sharing repeated definition-package rules across kernels.
 
 Version 99 stores admission/dependency objects as indices into a recipe table.
-A recipe joins JSON fragments (one named rule or source per fragment). Keeping
-indices local to the two storage fields leaves application keys unrestricted.
+A recipe joins JSON fragments (one named rule or source per fragment). Logical bindings share
+the same dictionary as the physical entries, including per-slot capture overrides.
 The public manifest and kernel binding layer see the original logical records.
 """
 
@@ -22,6 +22,15 @@ _STORAGE_VERSION = 99
 _json = json.JSONEncoder(ensure_ascii=True, separators=(",", ":")).encode
 
 
+def _array_fragments(records):
+    yield "["
+    for i, record in enumerate(records):
+        if i:
+            yield ","
+        yield _json(record)
+    yield "]"
+
+
 def _fragments(section):
     # Keep each named input rule or source dependency intact. Punctuation is
     # explicit so original ordering and independent mutable records survive.
@@ -38,12 +47,7 @@ def _fragments(section):
                 yield _json(key) + ":" + _json(record)
             yield "}"
         elif isinstance(group, list):
-            yield "["
-            for j, record in enumerate(group):
-                if j:
-                    yield ","
-                yield _json(record)
-            yield "]"
+            yield from _array_fragments(group)
         else:
             yield _json(group)
     yield "}"
@@ -53,42 +57,53 @@ def encode_manifest(manifest):
     """Select compact storage when its table and references pay for themselves."""
     fragments = {}
     recipes = {}
-    headers = {}
     original = zlib.compressobj(1)
     original_size = 0
     references = []
-    entries = manifest["entries"]
-    for symbol, entry in entry_headers(manifest).items():
-        if isinstance(entries, _EntryRecords):
-            entry = entries._cache.get(symbol, entry)
-        header = entry.copy()
-        for field in _SECTIONS:
-            section = entry.get(field)
-            if isinstance(entries, _EntryRecords) and type(section) is int:
-                # Renumber retained fragments in the new declaration order.
-                # Unchanged rules need no round trip through Python objects.
-                pieces = entries.pieces(section)
-            elif isinstance(section, dict) and section:
-                pieces = tuple(_fragments(section))
-            else:
-                continue
-            recipe = tuple(fragments.setdefault(piece, len(fragments)) for piece in pieces)
-            index = recipes.setdefault(recipe, len(recipes))
-            header[field] = index
-            references.append(index)
-            original_size += len(original.compress("".join(pieces).encode("ascii")))
-        headers[symbol] = header
+
+    def encode_table(records, sections):
+        nonlocal original_size
+        headers = {}
+        lazy = isinstance(records, _EntryRecords)
+        for symbol, entry in (records.headers if lazy else records).items():
+            if lazy:
+                entry = records._cache.get(symbol, entry)
+            header = entry.copy()
+            for field in sections:
+                section = entry.get(field)
+                if lazy and type(section) is int:
+                    # Retained declarations already have ordered fragments.
+                    pieces = records.pieces(section)
+                elif isinstance(section, dict) and section:
+                    pieces = tuple(_fragments(section))
+                elif field == "captures" and section:
+                    # A binding often differs at just one layout member.
+                    pieces = tuple(_array_fragments(section))
+                else:
+                    continue
+                recipe = tuple(fragments.setdefault(piece, len(fragments)) for piece in pieces)
+                index = recipes.setdefault(recipe, len(recipes))
+                header[field] = index
+                references.append(index)
+                original_size += len(original.compress("".join(pieces).encode("ascii")))
+            headers[symbol] = header
+        return headers
+
+    tables = {"entries": encode_table(manifest["entries"], _SECTIONS)}
+    if manifest.get("entry_bindings"):
+        tables["entry_bindings"] = encode_table(manifest["entry_bindings"], ("admission", "captures"))
     if not references:
         return materialize_manifest(manifest)
     pool = dict(version=manifest["version"], fragments=list(fragments), recipes=[list(recipe) for recipe in recipes])
     storage_cost = len(zlib.compress(_json({_POOL: pool, "references": references}).encode("ascii"), 1))
     if storage_cost >= original_size + len(original.flush()):
         return materialize_manifest(manifest)
-    return {**manifest, "version": _STORAGE_VERSION, "entries": headers, _POOL: pool}
+    return {**manifest, **tables, "version": _STORAGE_VERSION, _POOL: pool}
 
 
 class _EntryRecords(Mapping):
     def __init__(self, headers, pool):
+        self._sections = _SECTIONS
         self.headers = headers
         self._cache = {}
         fragments = pool["fragments"]
@@ -114,21 +129,38 @@ class _EntryRecords(Mapping):
             raise ValueError("Invalid package entry contract reference")
         return tuple(self._fragments[i] for i in self._recipes[index])
 
-    def section(self, index):
+    def section(self, index, expected=dict):
         value = json.loads("".join(self.pieces(index)))
-        if not isinstance(value, dict):
+        if not isinstance(value, expected):
             raise ValueError("Expected a definition package contract object")
         return value
+
+    def binding_header(self, symbol):
+        # Linking needs code and capture slots, but not the admission tree.
+        if symbol in self._cache:
+            return self._cache[symbol]
+        row = self.headers[symbol]
+        if not isinstance(row, dict):
+            raise ValueError("Invalid logical entry binding")
+        if type(row.get("captures")) is int:
+            row["captures"] = self.section(row["captures"], list)
+        index = row.get("admission")
+        if type(index) is int:
+            if not 0 <= index < len(self._recipes):
+                raise ValueError("Invalid package entry contract reference")
+            return {**row, "admission": None}
+        return row
 
     def __getitem__(self, symbol):
         if symbol in self._cache:
             return self._cache[symbol]
         entry = self.headers[symbol].copy()
-        for field in _SECTIONS:
+        for field in self._sections:
             index = entry.get(field)
-            if index is None or isinstance(index, dict):
-                continue
-            entry[field] = self.section(index)
+            if type(index) is int:
+                entry[field] = self.section(index, list if field == "captures" else dict)
+            elif index is not None and not isinstance(index, list if field == "captures" else dict):
+                raise ValueError("Invalid package entry contract reference")
         return self._cache.setdefault(symbol, entry)
 
 
@@ -148,12 +180,21 @@ def decode_manifest(document):
         raise ValueError("Invalid definition package contract pool")
     document.pop(_POOL)
     document["version"] = pool["version"]
-    document["entries"] = _EntryRecords(document["entries"], pool)
+    entries = document["entries"] = _EntryRecords(document["entries"], pool)
+    bindings = document.get("entry_bindings")
+    if isinstance(bindings, dict) and bindings:
+        # Same pool, independent row caches. Do not decode unused bindings on
+        # incremental producer reads or when opening a single numerical entry.
+        rows = copy(entries)
+        rows.headers, rows._cache = bindings, {}
+        rows._sections = ("admission", "captures")
+        document["entry_bindings"] = rows
     return document
 
 
-def entry_headers(manifest):
-    entries = manifest["entries"]
+def entry_headers(manifest, table="entries"):
+    """Read symbol edges without expanding admission, capture or dependency recipes."""
+    entries = manifest.get(table, {})
     return entries.headers if isinstance(entries, _EntryRecords) else entries
 
 
@@ -187,6 +228,7 @@ def entry_dependencies(manifest, exclude=()):
 
 
 def materialize_manifest(manifest):
-    if isinstance(manifest["entries"], _EntryRecords):
-        manifest["entries"] = dict(manifest["entries"])
+    for table in ("entries", "entry_bindings"):
+        if isinstance(manifest.get(table), _EntryRecords):
+            manifest[table] = dict(manifest[table])
     return manifest

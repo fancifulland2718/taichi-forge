@@ -49,3 +49,43 @@ def test_relink_single_entry_can_drop_the_contract_pool():
         entry_contract_records=dict(version=98, recipes=[[0]], fragments=['{"f":[]}']),
     ))
     assert encode_manifest(manifest) == {"version": 98, "entries": {"one": record}}
+
+
+def test_binding_recipes_share_rules_without_sharing_mutable_state():
+    import pytest
+
+    from taichi_forge_build._helper_relink import _dispatch_rows
+    from taichi_forge_build._root_update import _symbols
+    from taichi_forge_runtime.aot._package import _entry_contract
+    from taichi_forge_runtime.aot._package_manifest import materialize_manifest
+
+    rules = {"paths": {str(i): [i, i + 1] for i in range(500)}}
+    capture = dict(kind="model_tensor_field", dtype="f32", layout_owner_path=["body"], layout_member="matrix")
+    entries = {"kernel": dict(symbol="kernel", definitions=["example.fn"], captures=[capture], admission=rules)}
+    bindings = {
+        str(i): dict(code="kernel", admission=rules, captures=[dict(capture, layout_member="matrix_" + str(i))])
+        for i in range(32)
+    }
+    logical = dict(version=98, entries=entries, entry_bindings=bindings)
+    wire = encode_manifest(logical)
+    for field in ("captures", "admission"):
+        assert type(wire["entry_bindings"]["0"][field]) is int
+    assert wire["entry_bindings"]["0"]["admission"] == wire["entries"]["kernel"]["admission"]
+    manifest = decode_manifest(wire.copy())
+    assert encode_manifest(manifest) == wire
+    symbols, targets = _symbols(manifest, lambda name: name.startswith("example."))
+    assert symbols == {"kernel"}
+    assert targets == {"kernel", *bindings}
+    assert not list(_dispatch_rows(manifest, "entry_bindings", {"unrelated": "new"}))
+    assert not manifest["entry_bindings"]._cache
+    header = _entry_contract(manifest, "0", header_only=True)
+    assert header["captures"][0]["layout_member"] == "matrix_0"
+    assert not manifest["entry_bindings"]._cache
+    assert materialize_manifest(decode_manifest(encode_manifest(manifest))) == logical
+    row = _entry_contract(manifest, "0")
+    row["admission"]["paths"].clear()
+    assert _entry_contract(manifest, "1")["admission"] == rules
+    assert _entry_contract(manifest, "kernel")["admission"] == rules
+    row["captures"][0]["dtype"] = "i32"
+    with pytest.raises(ValueError, match="numerical parameter contract"):
+        _entry_contract(manifest, "0")

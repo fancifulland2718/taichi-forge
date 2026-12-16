@@ -23,7 +23,7 @@ import threading
 import weakref
 from types import SimpleNamespace
 
-from ._package_manifest import decode_manifest, entry_headers, materialize_manifest
+from ._package_manifest import _EntryRecords, decode_manifest, entry_headers, materialize_manifest
 from ._runtime import NdArray, Scalar
 from ._package_values import StructField, capture_value, path_value, dimension_value, check_admission
 from .._dimensions import Extent, evaluate_extent, local_workspace_shape, check_model_static_ranges
@@ -1704,7 +1704,8 @@ def _entry_contract(manifest, symbol, *, header_only=False):
     entries = entry_headers(manifest) if header_only else manifest["entries"]
     if symbol not in bindings:
         return entries.get(symbol)
-    binding = bindings[symbol]
+    binding = (bindings.binding_header(symbol) if header_only and isinstance(bindings, _EntryRecords)
+               else bindings[symbol])
     if (
         not isinstance(binding, dict)
         or set(binding) not in ({"code", "admission"}, {"code", "admission", "captures"})
@@ -1730,7 +1731,7 @@ def _entry_contract(manifest, symbol, *, header_only=False):
                 != {key: value for key, value in source.items() if key not in binding_keys}
                 or ("layout_owner_path" in current) != ("layout_member" in current)
                 or "layout_member" in current and (
-                    current.get("kind") != "dense_field"
+                    current.get("kind") not in ("dense_field", "model_tensor_field")
                     or not isinstance(current["layout_owner_path"], list)
                     or any(type(part) is not str or not part for part in current["layout_owner_path"])
                     or type(current["layout_member"]) is not str or not current["layout_member"]
@@ -2271,7 +2272,7 @@ class LoadedPackage:
         if manifest.get("frontend_target", manifest["target"]) != runtime.arch:
             raise ValueError("Package target differs from Runtime")
         bindings = manifest.get("entry_bindings", {})
-        if not isinstance(bindings, dict) or bindings and manifest["version"] < 47:
+        if not isinstance(bindings, (dict, _EntryRecords)) or bindings and manifest["version"] < 47:
             raise ValueError("Logical entry bindings require definition package format 47")
         if bindings.keys() & (manifest["entries"].keys() | manifest.get("entry_families", {}).keys()):
             raise ValueError("Logical entry binding collides with another package entry")

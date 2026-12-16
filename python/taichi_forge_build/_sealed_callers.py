@@ -8,7 +8,9 @@ import sys
 from types import SimpleNamespace
 import zlib
 
-from ._helper_relink import _family_symbol, _public_family_names, _redirect
+from taichi_forge_runtime.aot._package_manifest import entry_headers
+
+from ._helper_relink import _dispatch_rows, _family_symbol, _public_family_names, _redirect
 from ._numerical_slice import SliceUnavailable
 from ._unified_relink import encoded, source_module
 
@@ -203,7 +205,7 @@ class SealedCallers:
         owners = {case["owner"]: public for public, cases in old.manifest.get("input_families", {}).items()
                   for case in cases}
         for table, key in (("entry_bindings", "code"), ("entry_families", "variants"), ("entry_families", "owner_inputs")):
-            for symbol, row in old.manifest.get(table, {}).items():
+            for symbol, row in _dispatch_rows(old.manifest, table, targets):
                 if key not in row:
                     continue
                 updated = _redirect(row, targets)
@@ -225,7 +227,7 @@ class SealedCallers:
                     variants = old.manifest["entry_families"].get(target, {}).get("variants")
                     if variants:
                         target = variants[0]["symbol"]
-                    code = old.manifest.get("entry_bindings", {}).get(target, {}).get("code", target)
+                    code = entry_headers(old.manifest, "entry_bindings").get(target, {}).get("code", target)
                     names = [owners[owner] + n[len(owner):] for n in old.manifest["entries"][code]["definitions"]
                              if n.startswith(owner + ".")]
                     names = [n for n in names if identity(n, row[key]) == symbol]

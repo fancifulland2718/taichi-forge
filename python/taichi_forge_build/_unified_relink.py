@@ -393,8 +393,9 @@ def link_replacements(old, part, mapping, targets, changed_modules, out, deps, c
     old.manifest["entries"] = with_entry_headers(old.manifest["entries"], headers)
     for table in ("entry_bindings", "entry_families"):
         if table in old.manifest:
-            old.manifest[table] = {targets.get(s, s): part.manifest[table][targets[s]] if s in targets else row
-                                   for s, row in old.manifest[table].items()}
+            rows = {targets.get(s, s): part.manifest[table][targets[s]] if s in targets else row
+                    for s, row in entry_headers(old.manifest, table).items()}
+            old.manifest[table] = with_entry_headers(old.manifest[table], rows)
     for table in ("function_entries", "closure_entries"):
         for public, row in old.manifest.get(table, {}).items():
             cases = row["owners"].values() if table == "function_entries" else [row]

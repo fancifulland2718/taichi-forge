@@ -55,7 +55,7 @@ def _symbols(manifest, owns):
         if True in flags:
             owned.add(symbol)
     targets = set(owned)
-    links = {s: {r["code"]} for s, r in manifest.get("entry_bindings", {}).items()}
+    links = {s: {r["code"]} for s, r in entry_headers(manifest, "entry_bindings").items()}
     for s, row in manifest.get("entry_families", {}).items():
         links[s] = {r["symbol"] for r in row.get("variants", ())} | set(row.get("owner_inputs", {}).values())
     while True:
@@ -197,14 +197,11 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     m = dict(dependencies=report, version=max(prior["version"], new["version"]))
     for table in ("entries", "entry_families", "entry_bindings"):
         if table in prior or table in new:
-            before, after = prior.get(table, {}), new.get(table, {})
-            if table == "entries":
-                headers = entry_headers(prior)
-                updated = (_replace(headers, after, old_targets, new_targets) if definitions is None
-                           else _replace_method_entries(headers, after, removed, added))
-                m[table] = with_entry_headers(before, updated)
-            elif definitions is None:
+            before, after = entry_headers(prior, table), new.get(table, {})
+            if definitions is None:
                 m[table] = _replace(before, after, old_targets, new_targets)
+            elif table == "entries":
+                m[table] = _replace_method_entries(before, after, removed, added)
             else:
                 # Keep each receiver's registration at its original position.
                 # The replacement table has the producer's declaration order.
@@ -215,11 +212,12 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
                     continue
                 if not after:
                     m[table] = {k: v for k, v in before.items() if k in retained}
-                    continue
-                if len(selected) != len(after) or retained & after.keys():
-                    raise ValueError("Dispatch registration changed outside existing slots")
-                records = iter(after.items())
-                m[table] = dict(next(records) if k in selected else (k, v) for k, v in before.items())
+                else:
+                    if len(selected) != len(after) or retained & after.keys():
+                        raise ValueError("Dispatch registration changed outside existing slots")
+                    records = iter(after.items())
+                    m[table] = dict(next(records) if k in selected else (k, v) for k, v in before.items())
+            m[table] = with_entry_headers(prior.get(table), m[table])
     for table in ("sources", "owners", "field_groups", "function_entries", "closure_entries", "input_families",
                   "target_selections", "preparation_owners", "construction_owners"):
         if table in prior or table in new:
