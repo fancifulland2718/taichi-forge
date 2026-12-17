@@ -306,9 +306,16 @@ assert x.grad[2] == 3.0
 ### Global data access rule violation checker
 A checker is provided for detecting potential violations of global data access rules.
 
-1. The checker only works in debug mode. To enable it, set `debug=True` when calling `ti.init()`.
+1. Enable `debug=True` in `ti.init()` on a backend with device assertions, such as CPU or CUDA.
 2. Set `validation=True` when using `ti.ad.Tape()` to validate the kernels captured by `ti.ad.Tape()`.
-*The checker pinpoints the line of code breaking the rules, if a violation occurs.*
+
+The checker tracks reads of differentiable Field and ndarray elements across
+recorded kernels and reports a subsequent store or atomic update to a read
+element. It does not detect every violation of rule #2, such as two assignments
+with no intervening read. Validation uses a separate zeroed device array per
+differentiable ndarray and preserves existing adjoints with `clear_gradients=False`.
+Vulkan lacks device assertions. A validation request there emits a warning
+and differentiation proceeds without these checks.
 
 For example:
 

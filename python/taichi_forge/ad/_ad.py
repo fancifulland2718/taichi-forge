@@ -9,6 +9,7 @@ from math import prod
 
 import numpy as np
 import taichi_forge.types.primitive_types as types
+from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl
 from taichi_forge.lang.argpack import ArgPack
 from taichi_forge.lang.enums import AutodiffMode, SNodeGradType
@@ -172,7 +173,10 @@ class Tape:
                 entry and the gradients of recorded Taichi ndarray arguments
                 once before backward. False preserves cross-Tape accumulation.
                 The loss gradient is always seeded with one.
-            validation(Bool): Check whether the code inside the context manager is autodiff valid, e.g., agree with the global data access rule.
+            validation(Bool): In debug mode on backends with assertions, check
+                for writes after reads of differentiable Fields and ndarrays.
+                Array markers are separate from the gradients and shared by
+                all validation launches in this Tape.
             grad_check(List[Field]): List of fields that need to check gradients.
 
         Example::
@@ -198,6 +202,18 @@ class Tape:
                 "Debug mode is disabled, autodiff valid check will not work. Please specify `ti.init(debug=True)` to enable the check.",
                 Warning,
             )
+            self.validation = False
+        elif self.validation and not _ti_core.is_extension_supported(
+            self.runtime.prog.config().arch, _ti_core.Extension.assertion
+        ):
+            warnings.warn(
+                f"Tape validation requires device assertions, unavailable on {self.runtime.prog.config().arch}. "
+                "Gradients will run without access checks.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self.validation = False
+        self._array_markers = {} if self.validation else None
         self.eval_on_exit = loss is not None
         self.loss = loss
         self.grad_checker = None
@@ -278,6 +294,12 @@ class Tape:
 
     def __exit__(self, _type, value, tb):
         self.runtime.target_tape = None
+        # Restore primal modes before any custom adjoints or grad_check
+        # replays. These calls are outside the validated recording window.
+        # Repeated calls may have recorded an already-transformed mode.
+        for calls, mode in zip(reversed(self.calls), reversed(self.modes)):
+            if mode is not None:
+                calls[0].autodiff_mode = mode
         try:
             # Do not launch adjoints after the context body failed.  Besides
             # masking the original exception, those kernels would consume a
@@ -285,11 +307,16 @@ class Tape:
             if self.eval_on_exit and _type is None:
                 self.grad()
         finally:
-            # Undo each transition in reverse order: repeated calls may have
-            # recorded an already-transformed mode after the original one.
-            for calls, mode in zip(reversed(self.calls), reversed(self.modes)):
-                if mode is not None:
-                    calls[0].autodiff_mode = mode
+            if self._array_markers is not None:
+                self._array_markers.clear()
+
+    def _validation_markers(self, array, allocate):
+        # Only the validation primal uses the adjoint slot for checkbits.
+        # The reverse kernel always receives the user's original gradient.
+        key = id(array)
+        if key not in self._array_markers:
+            self._array_markers[key] = allocate()
+        return self._array_markers[key]
 
     def insert(self, func, args, kwargs=None):
         # Kernels with mode `AutodiffMode.NONE` and `AutodiffMode.VALIDATION` are all forward kernels.

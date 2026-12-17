@@ -2133,7 +2133,7 @@ class Kernel:
                         )
                 layouts.append((indices, view, key))
 
-        def set_arg_ndarray(indices, v):
+        def set_arg_ndarray(indices, v, needed):
             v_primal = v.arr
             v_grad = v.grad.arr if v.grad else None
             if v_primal is None:
@@ -2147,6 +2147,12 @@ class Kernel:
             if v_grad is None:
                 launch_ctx.set_arg_ndarray(indices, v_primal)
             else:
+                if self.autodiff_mode == AutodiffMode.VALIDATION and needed.needs_grad is not False:
+                    # Scalar, vector and matrix ndarrays all default to zero
+                    # initialization. Keep the same element and index layout.
+                    v_grad = self.runtime.target_tape._validation_markers(
+                        v, lambda: type(v)(*v.element_shape, v.dtype, v.shape)
+                    ).arr
                 launch_ctx.set_arg_ndarray_with_grad(indices, v_primal, v_grad)
 
         def set_arg_texture(indices, v):
@@ -2299,6 +2305,11 @@ class Kernel:
 
                     tmp = v
                     tmp_grad = v.grad
+                    validating = (
+                        self.autodiff_mode == AutodiffMode.VALIDATION
+                        and needs_grad_pointer
+                        and needed.needs_grad is not False
+                    )
                     if (str(v.device) != "cpu") and not (
                         str(v.device).startswith("cuda")
                         and taichi_arch == _ti_core.Arch.cuda
@@ -2309,11 +2320,13 @@ class Kernel:
                         host_v = v.to(device="cpu", copy=True)
                         tmp = host_v
                         callbacks.append(get_call_back(v, host_v))
-                        if v.grad is not None:
+                        if v.grad is not None and not validating:
                             host_grad = v.grad.to(device="cpu", copy=True)
                             tmp_grad = host_grad
                             callbacks.append(get_call_back(v.grad, host_grad))
 
+                    if validating:
+                        tmp_grad = self.runtime.target_tape._validation_markers(v, lambda: torch.zeros_like(tmp))
                     launch_ctx.set_arg_external_array_with_shape(
                         indices,
                         int(tmp.data_ptr()),
@@ -2500,9 +2513,9 @@ class Kernel:
                 v, taichi_forge.lang._ndarray.Ndarray
             ):
                 if in_argpack:
-                    set_later_list.append((set_arg_ndarray, (v,)))
+                    set_later_list.append((set_arg_ndarray, (v, needed)))
                     return 0
-                set_arg_ndarray(indices, v)
+                set_arg_ndarray(indices, v, needed)
                 return 1
             if isinstance(needed, texture_type.TextureType) and isinstance(
                 v, taichi_forge.lang._texture.Texture

@@ -2500,93 +2500,105 @@ void auto_diff(IRNode *root,
   irpass::analysis::verify(root);
 }
 
-class GloablDataAccessRuleChecker : public BasicStmtVisitor {
+class GlobalDataAccessRuleChecker : public BasicStmtVisitor {
  public:
   using BasicStmtVisitor::visit;
 
   void visit(GlobalLoadStmt *stmt) override {
-    GlobalPtrStmt *src = nullptr;
-    if (stmt->src->is<GlobalPtrStmt>()) {
-      src = stmt->src->as<GlobalPtrStmt>();
-    } else {
-      TI_ASSERT(stmt->src->is<MatrixPtrStmt>());
-      src = stmt->src->as<MatrixPtrStmt>()->origin->as<GlobalPtrStmt>();
-    }
-    auto snode = src->snode;
-    if (!snode->has_adjoint_checkbit()) {
-      return;
-    }
-    TI_ASSERT(snode->get_adjoint_checkbit() != nullptr);
-    snode = snode->get_adjoint_checkbit();
-    auto global_ptr =
-        stmt->insert_after_me(Stmt::make<GlobalPtrStmt>(snode, src->indices));
-    auto dtype = global_ptr->ret_type.ptr_removed();
-
-    auto one = insert_const(dtype, global_ptr, 1, false /*insert_before_me*/);
-    one->insert_after_me(Stmt::make<GlobalStoreStmt>(global_ptr, one));
-  }
-
-  void visit_gloabl_store_stmt_and_atomic_add(Stmt *stmt, GlobalPtrStmt *dest) {
-    auto snode = dest->snode;
-    if (!snode->has_adjoint_checkbit()) {
-      return;
-    }
-    TI_ASSERT(snode->get_adjoint_checkbit() != nullptr);
-    snode = snode->get_adjoint_checkbit();
-    auto global_ptr =
-        stmt->insert_before_me(Stmt::make<GlobalPtrStmt>(snode, dest->indices));
-    auto global_load =
-        stmt->insert_before_me(Stmt::make<GlobalLoadStmt>(global_ptr));
-    auto dtype = global_ptr->ret_type.ptr_removed();
-    auto zero = insert_const(dtype, stmt, 0, /*insert_before_me=*/true);
-    auto check_equal = stmt->insert_before_me(
-        Stmt::make<BinaryOpStmt>(BinaryOpType::cmp_eq, global_load, zero));
-    std::string msg = fmt::format(
-        "(kernel={}) Breaks the global data access rule. Snode {} is "
-        "overwritten unexpectedly.",
-        kernel_name_, dest->snode->get_node_type_name());
-    msg += "\n" + stmt->get_tb();
-
-    stmt->insert_before_me(
-        Stmt::make<AssertStmt>(check_equal, msg, std::vector<Stmt *>()));
+    check_access(stmt, stmt->src, true);
   }
 
   void visit(GlobalStoreStmt *stmt) override {
-    GlobalPtrStmt *dest = nullptr;
-    if (stmt->dest->is<GlobalPtrStmt>()) {
-      dest = stmt->dest->as<GlobalPtrStmt>();
-    } else {
-      TI_ASSERT(stmt->dest->is<MatrixPtrStmt>());
-      dest = stmt->dest->as<MatrixPtrStmt>()->origin->as<GlobalPtrStmt>();
-    }
-    visit_gloabl_store_stmt_and_atomic_add(stmt, dest);
+    check_access(stmt, stmt->dest, false);
   }
 
   void visit(AtomicOpStmt *stmt) override {
-    GlobalPtrStmt *dest = nullptr;
-    if (stmt->dest->is<GlobalPtrStmt>()) {
-      dest = stmt->dest->as<GlobalPtrStmt>();
-    } else {
-      TI_ASSERT(stmt->dest->is<MatrixPtrStmt>());
-      dest = stmt->dest->as<MatrixPtrStmt>()->origin->as<GlobalPtrStmt>();
-    }
-    visit_gloabl_store_stmt_and_atomic_add(stmt, dest);
+    check_access(stmt, stmt->dest, false);
   }
 
   static void run(IRNode *root, const std::string &kernel_name) {
-    GloablDataAccessRuleChecker checker;
+    GlobalDataAccessRuleChecker checker;
     checker.kernel_name_ = kernel_name;
     root->accept(&checker);
   }
 
  private:
   std::string kernel_name_;
+
+  void check_access(Stmt *stmt, Stmt *ptr, bool read) {
+    auto component = ptr->cast<MatrixPtrStmt>();
+    auto origin = component ? component->origin : ptr;
+    Stmt *flag = nullptr;
+    std::string name;
+    if (auto field = origin->cast<GlobalPtrStmt>()) {
+      if (!field->snode->has_adjoint_checkbit()) {
+        return;
+      }
+      flag = stmt->insert_before_me(Stmt::make<GlobalPtrStmt>(
+          field->snode->get_adjoint_checkbit(), field->indices));
+      name = "Snode " + field->snode->get_node_type_name();
+    } else if (auto array = origin->cast<ExternalPtrStmt>()) {
+      auto arg = array->base_ptr->as<ArgLoadStmt>();
+      auto type = arg->ret_type.ptr_removed()->as<StructType>();
+      if (type->elements().size() <= TypeFactory::GRAD_PTR_POS_IN_NDARRAY) {
+        return;  // Like a Field without an adjoint.
+      }
+      TI_ERROR_IF(array->is_grad,
+                  "Tape validation cannot differentiate an explicit ndarray "
+                  "gradient access. Pass the gradient as a separate argument.");
+      // Validation launches bind a zeroed, Tape-local array in the adjoint
+      // slot. Keep the primal addressing, including component offsets.
+      auto mirror = array->clone();
+      mirror->as<ExternalPtrStmt>()->is_grad = true;
+      flag = stmt->insert_before_me(std::move(mirror));
+      if (component) {
+        flag = stmt->insert_before_me(
+            Stmt::make<MatrixPtrStmt>(flag, component->offset));
+        flag->ret_type = ptr->ret_type;
+      }
+      name = fmt::format("ndarray argument [{}]", fmt::join(arg->arg_id, ", "));
+    } else {
+      return;  // Local memory has no global access checkbit.
+    }
+
+    // A whole vector can overlap a later scalar access (and vice versa).
+    if (auto tensor = flag->ret_type.ptr_removed()->cast<TensorType>()) {
+      for (int i = 0; i < tensor->get_num_elements(); ++i) {
+        auto index = insert_const(PrimitiveType::i32, stmt, i, true);
+        auto lane = stmt->insert_before_me(Stmt::make<MatrixPtrStmt>(flag, index));
+        lane->ret_type = tensor->get_element_type();
+        lane->ret_type.set_is_pointer(true);
+        check_scalar(stmt, lane, read, name);
+      }
+    } else {
+      check_scalar(stmt, flag, read, name);
+    }
+  }
+
+  void check_scalar(Stmt *stmt, Stmt *flag, bool read, const std::string &name) {
+    auto dtype = flag->ret_type.ptr_removed();
+    if (read) {
+      auto one = insert_const(dtype, stmt, 1);
+      one->insert_after_me(Stmt::make<GlobalStoreStmt>(flag, one));
+      return;
+    }
+    auto loaded = stmt->insert_before_me(Stmt::make<GlobalLoadStmt>(flag));
+    auto zero = insert_const(dtype, stmt, 0, true);
+    auto valid = stmt->insert_before_me(
+        Stmt::make<BinaryOpStmt>(BinaryOpType::cmp_eq, loaded, zero));
+    auto msg = fmt::format(
+        "(kernel={}) Breaks the global data access rule. {} is "
+        "overwritten unexpectedly.\n{}",
+        kernel_name_, name, stmt->get_tb());
+    stmt->insert_before_me(
+        Stmt::make<AssertStmt>(valid, msg, std::vector<Stmt *>()));
+  }
 };
 
 void differentiation_validation_check(IRNode *root,
                                       const CompileConfig &config,
                                       const std::string &kernel_name) {
-  return irpass::GloablDataAccessRuleChecker::run(root, kernel_name);
+  return irpass::GlobalDataAccessRuleChecker::run(root, kernel_name);
 }
 
 }  // namespace irpass
