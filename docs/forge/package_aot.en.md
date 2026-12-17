@@ -103,6 +103,8 @@ These calls prepare eligible entries automatically. Prepare binds instance resou
 
 Unified libraries specialize on array dimensions the kernel reads and on supported integer scalars explicitly selected for binding. Vulkan reuses code according to the layout words read across the specialized tasks. For example, changing the row width of an array used only in a removed branch can reuse the prepared code. Bind the full signature for each call. Storage and graph resources remain instance-specific.
 
+The standalone Vulkan Runtime uses the Forge offline cache by default. Set `TI_OFFLINE_CACHE_FILE_PATH` to choose a local directory or `TI_OFFLINE_CACHE=0` to disable it before launching the process. A borrowed Runtime follows the existing Program configuration. Only kernels with a persistent identity can reuse device code across processes. Array bindings, offsets and graphs still belong to the current instance.
+
 See [Producing and consuming a package](#producing-and-consuming-a-package) for multiple source roots, target capabilities and incremental build details.
 
 ## Producing and consuming a package

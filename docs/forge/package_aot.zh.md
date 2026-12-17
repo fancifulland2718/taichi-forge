@@ -103,6 +103,8 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 
 统一库只把内核实际读取的数组维度和显式选定、受支持的整数标量用于代码特化。Vulkan 按特化后各个任务读取的布局值复用代码。例如，固定分支后，改变已裁剪分支中数组的行宽可以沿用已有代码。仍需绑定完整签名，各实例的存储和图资源保持独立。
 
+独立 Runtime 在 Vulkan 上默认使用 Forge 离线缓存。运行前可用 `TI_OFFLINE_CACHE_FILE_PATH` 指定本机缓存目录，或用 `TI_OFFLINE_CACHE=0` 关闭。借用 Runtime 时沿用已初始化的 Program 设置。只有具备持久身份的内核能跨进程复用设备代码。更换数组、重新绑定偏移或重建图时仍会准备当前实例。
+
 多源码根、目标设备能力及增量导出的细节见[生产与消费](#生产与消费)。
 
 ## 生产与消费

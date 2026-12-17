@@ -3627,6 +3627,14 @@ Program::Program(Arch desired_arch, bool compile_only)
   auto &config = compile_config_;
   config = default_compile_config;
   config.arch = desired_arch;
+  if (compile_only && desired_arch == Arch::vulkan) {
+    // Standalone unified Vulkan has no frontend to supply cache settings.
+    // Borrowed runtimes keep the caller's Program and its explicit policy.
+    const char *enabled = std::getenv("TI_OFFLINE_CACHE");
+    config.offline_cache = !enabled || !*enabled || std::stoi(enabled) != 0;
+    if (const char *path = std::getenv("TI_OFFLINE_CACHE_FILE_PATH"); path && *path)
+      config.offline_cache_file_path = path;
+  }
   config.fit();
 
   profiler = make_profiler(config.arch, config.kernel_profiler);
