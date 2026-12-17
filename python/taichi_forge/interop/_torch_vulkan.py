@@ -110,8 +110,7 @@ def capabilities():
     grouped = hasattr(getattr(core, "_TorchVulkanBuffer", None), "begin_group")
     return {
         "hardware": facts,
-        "candidate": bool(facts and facts["vendor_id"] == 0x10DE
-                          and facts["external_memory"] and facts["external_semaphore"]),
+        "candidate": bool(facts and facts["external_memory"] and facts["external_semaphore"]),
         "requires_at_open": ("exportable_handle_types", "matching_device_uuid", "same_cuda_context"),
         "grouped_access": grouped,
         "torch_access_session": grouped,

@@ -61,8 +61,7 @@ int main(int argc, char **argv) {
     int ordinal = -1;
     VkPhysicalDeviceIDProperties ids{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-    VkPhysicalDeviceExternalComputeQueuePropertiesNV external{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV};
+    VkPhysicalDeviceExternalComputeQueuePropertiesNV external{};
     ids.pNext = &external;
     VkPhysicalDeviceProperties2 props{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -70,12 +69,14 @@ int main(int argc, char **argv) {
     int count = 0;
     checked(cu("cuDeviceGetCount", &count), "cuDeviceGetCount");
     for (auto dev : devices) {
+      external = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV};
       vkGetPhysicalDeviceProperties2(dev, &props);
       std::printf("vk_name=%s uuid=", props.properties.deviceName);
       for (auto b : ids.deviceUUID)
         std::printf("%02x", b);
       std::puts("");
-      if (props.properties.vendorID != 0x10de)
+      if (!external.externalDataSize || !external.maxExternalQueues)
         continue;
       for (int i = 0; i < count; i++) {
         unsigned char uuid[16]{};
@@ -99,14 +100,14 @@ int main(int argc, char **argv) {
         break;
     }
     if (!physical)
-      throw std::runtime_error("no matching GPU UUID");
+      throw std::runtime_error("no external compute queue with matching GPU UUID");
     std::printf("device=%s ordinal=%d queue_data_bytes=%u max_queues=%u\n",
                 props.properties.deviceName, ordinal, external.externalDataSize,
                 external.maxExternalQueues);
     int supported = 0;
     checked(cu("cuDeviceGetAttribute", &supported, 138, ordinal),
             "vulkan_cig_attribute");
-    if (!supported || !external.externalDataSize)
+    if (!supported)
       throw std::runtime_error("CiG unavailable");
     uint32_t qn = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &qn, nullptr);

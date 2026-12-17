@@ -256,8 +256,7 @@ void export_torch_vulkan(py::module &m) {
     result["device_name"] = props.deviceName;
     result["external_memory"] = device->vk_caps().external_memory;
     result["external_semaphore"] = device->vk_caps().external_semaphore;
-    result["graphics_buffers"] = props.vendorID == 0x10de &&
-                                 device->graphics_queue() != VK_NULL_HANDLE &&
+    result["graphics_buffers"] = device->graphics_queue() != VK_NULL_HANDLE &&
                                  device->vk_caps().external_memory &&
                                  device->vk_caps().external_semaphore;
     return result;

@@ -87,16 +87,16 @@ struct Owner {
           "devices");
     VkPhysicalDeviceIDProperties id{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-    VkPhysicalDeviceExternalComputeQueuePropertiesNV caps{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV};
+    VkPhysicalDeviceExternalComputeQueuePropertiesNV caps{};
     id.pNext = &caps;
     VkPhysicalDeviceProperties2 properties{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     properties.pNext = &id;
     for (auto physical : devices) {
+      caps = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV};
       vkGetPhysicalDeviceProperties2(physical, &properties);
-      if (properties.properties.vendorID == 0x10de && caps.externalDataSize &&
-          caps.maxExternalQueues) {
+      if (caps.externalDataSize && caps.maxExternalQueues) {
         runtime.physical_device = physical;
         break;
       }

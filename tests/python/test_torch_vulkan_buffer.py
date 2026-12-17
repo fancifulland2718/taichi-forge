@@ -12,6 +12,21 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_torch_vulkan_candidate_uses_enabled_features(monkeypatch):
+    from taichi_forge.interop import _torch_vulkan
+
+    # Hardware identity is diagnostic. No Torch or CUDA context is needed
+    # until a buffer is opened and its physical UUID can be matched.
+    facts = {"external_memory": True, "external_semaphore": True}
+    monkeypatch.setattr(_torch_vulkan.core, "_torch_vulkan_device_caps", lambda _: facts, raising=False)
+    assert _torch_vulkan.capabilities()["candidate"]
+    for feature in ("external_memory", "external_semaphore"):
+        facts[feature] = False
+        assert not _torch_vulkan.capabilities()["candidate"]
+        facts[feature] = True
+
+
 def matching_torch():
     torch = pytest.importorskip("torch")
     caps = ti.interop.capabilities()["providers"]["torch_vulkan"]
