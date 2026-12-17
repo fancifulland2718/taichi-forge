@@ -16,6 +16,28 @@ struct ArgumentConstant {
 };
 using ArgumentConstants = std::map<int, ArgumentConstant>;
 
+inline DataType specialization_scalar_type(const Kernel &kernel, uint32_t index) {
+  const auto parameter = kernel.nested_parameters.find({static_cast<int>(index)});
+  TI_ERROR_IF(parameter == kernel.nested_parameters.end() || parameter->second.is_array ||
+                  parameter->second.ptype != ParameterType::kScalar ||
+                  !is_integral(parameter->second.get_dtype()),
+              "Specialization constants must name integer scalar arguments");
+  const auto type = parameter->second.get_dtype();
+  const auto bits = data_type_size(type) * 8;
+  TI_ERROR_IF(bits != 8 && bits != 16 && bits != 32 && bits != 64,
+              "Unsupported specialization integer width");
+  return type;
+}
+
+inline ArgumentConstant read_specialization_constant(
+    const Kernel &kernel, LaunchContextBuilder &context, int offset, unsigned bits) {
+  TI_ERROR_IF(offset < 0 || offset + bits / 8 > kernel.args_size,
+              "Specialization argument is outside the loaded ABI");
+  uint64_t value = 0;
+  std::memcpy(&value, static_cast<const char *>(context.get_context().arg_buffer) + offset, bits / 8);
+  return {bits, value};
+}
+
 // Facts belong to an immutable prepared invocation. Only ABI descriptor words
 // and explicitly selected integer scalars qualify, never pointers or contents.
 inline ArgumentConstants specialization_constants(
@@ -24,11 +46,7 @@ inline ArgumentConstants specialization_constants(
   ArgumentConstants constants;
   auto add = [&](const std::vector<int> &path, unsigned bits) {
     const int offset = kernel.args_type->get_element_offset(path);
-    TI_ERROR_IF(offset < 0 || offset + bits / 8 > kernel.args_size,
-                "Specialization argument is outside the loaded ABI");
-    uint64_t value = 0;
-    std::memcpy(&value, static_cast<const char *>(context.get_context().arg_buffer) + offset, bits / 8);
-    constants.emplace(offset, ArgumentConstant{bits, value});
+    constants.emplace(offset, read_specialization_constant(kernel, context, offset, bits));
   };
   for (const auto &[path, parameter] : kernel.nested_parameters) {
     if (parameter.ptype != ParameterType::kNdarray)
@@ -54,15 +72,8 @@ inline ArgumentConstants specialization_constants(
     add(member, 32);
   }
   for (uint32_t index : constant_args) {
-    const auto parameter = kernel.nested_parameters.find({static_cast<int>(index)});
-    TI_ERROR_IF(parameter == kernel.nested_parameters.end() || parameter->second.is_array ||
-                    parameter->second.ptype != ParameterType::kScalar ||
-                    !is_integral(parameter->second.get_dtype()),
-                "Specialization constants must name integer scalar arguments");
-    const auto bits = data_type_size(parameter->second.get_dtype()) * 8;
-    TI_ERROR_IF(bits != 8 && bits != 16 && bits != 32 && bits != 64,
-                "Unsupported specialization integer width");
-    add({static_cast<int>(index)}, bits);
+    const auto type = specialization_scalar_type(kernel, index);
+    add({static_cast<int>(index)}, data_type_size(type) * 8);
   }
   return constants;
 }

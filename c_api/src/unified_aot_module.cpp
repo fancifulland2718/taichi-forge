@@ -64,17 +64,18 @@ class DeferredLayoutKernel final : public BackendKernel, public DeferredArrayLay
   bool supports_affine_array(const std::vector<int> &path) override {
     // An unrelated compact or unused parameter cannot invalidate the proof
     // for this path. Keep the target pass for unresolved accesses only.
-    if (std::find(proven_.begin(), proven_.end(), path) != proven_.end())
+    if (std::binary_search(proven_.begin(), proven_.end(), path))
       return true;
     std::call_once(once_, [&] {
       TI_COMPILE_PROFILER("cpp.unified.prepare.lower_array_layouts");
       layouts_ = load_layouts_();
       load_layouts_ = {};
     });
-    return std::find(layouts_.begin(), layouts_.end(), path) != layouts_.end();
+    return std::binary_search(layouts_.begin(), layouts_.end(), path);
   }
 
  private:
+  // Both lists are emitted in argument-path order by the dependency collector.
   const ArrayPaths proven_;
   std::once_flag once_;
   std::function<ArrayPaths()> load_layouts_;
@@ -538,7 +539,27 @@ class UnifiedModule final : public aot::Module {
                                  const std::vector<uint32_t> &indices,
                                  const std::vector<uint32_t> &) override {
     const auto &reads = specialization_reads_.at(kernel.name);
-    const auto constants = aot::specialization_constants(kernel, context, indices);
+    // Only read the paths found in the unbound IR. An arbitrary array can
+    // have shape and stride slots in its ABI without using them as constants.
+    Facts facts;
+    auto bind = [&](const std::vector<int> &path) {
+      const auto offset = kernel.args_type->get_element_offset(path);
+      facts.emplace(path, static_cast<int32_t>(
+          aot::read_specialization_constant(kernel, context, offset, 32).value));
+    };
+    for (uint32_t index : indices) {
+      const auto type = aot::specialization_scalar_type(kernel, index);
+      if (type != PrimitiveType::i32)
+        continue;
+      std::vector<int> path{int(index)};
+      if (reads.count(path))
+        bind(path);
+    }
+    for (const auto &path : reads) {
+      // A root scalar is eligible only when explicitly selected above.
+      if (path.size() > 1)
+        bind(path);
+    }
     LayoutWords layout;
     for (const auto &path : layout_reads_[kernel.name]) {
       const auto offset = kernel.args_type->get_element_offset(path);
@@ -561,29 +582,6 @@ class UnifiedModule final : public aot::Module {
       }
     }
 #endif
-    Facts facts;
-    auto bind = [&](const std::vector<int> &path) {
-      if (!reads.count(path))
-        return;
-      const auto offset = kernel.args_type->get_element_offset(path);
-      auto it = constants.find(offset);
-      if (it != constants.end() && it->second.bits == 32)
-        facts[path] = static_cast<int32_t>(it->second.value);
-    };
-    for (auto index : indices)
-      if (kernel.nested_parameters.at({int(index)}).get_dtype() == PrimitiveType::i32)
-        bind({int(index)});
-    for (const auto &[path, arg] : kernel.nested_parameters) {
-      if (arg.ptype != ParameterType::kNdarray)
-        continue;
-      auto member = path;
-      member.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
-      member.push_back(0);
-      for (int axis = 0; axis < int(arg.total_dim - arg.element_shape.size()); ++axis) {
-        member.back() = axis;
-        bind(member);
-      }
-    }
     if (auto found = first_dispatch_counts_.find(kernel.name); found != first_dispatch_counts_.end()) {
       // Keep the first fixed launch just as before. When the caller also uses
       // other lengths, one dynamic CPU loop serves all of those bindings.
@@ -929,6 +927,25 @@ class UnifiedModule final : public aot::Module {
         }
         return false;
       });
+      // Texture extents and descriptor metadata are not ndarray shape facts.
+      for (auto it = reads.begin(); it != reads.end();) {
+        const auto &path = *it;
+        if (path.size() == 1) {
+          ++it;
+          continue;
+        }
+        if (path.size() >= 3 && path[path.size() - 2] == TypeFactory::SHAPE_POS_IN_NDARRAY) {
+          const auto origin = kernel->nested_parameters.find(
+              std::vector<int>(path.begin(), path.end() - 2));
+          if (origin != kernel->nested_parameters.end() &&
+              origin->second.ptype == ParameterType::kNdarray &&
+              unsigned(path.back()) < origin->second.total_dim - origin->second.element_shape.size()) {
+            ++it;
+            continue;
+          }
+        }
+        it = reads.erase(it);
+      }
       for (const auto &path : dispatch_paths)
         if (!other_extents.count(path))
           first_dispatch_counts_[name].try_emplace(path);

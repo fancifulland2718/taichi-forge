@@ -3078,3 +3078,35 @@ def test_unified_strides_are_proven_per_argument(tmp_path):
             assert sum(int(row["calls"]) for row in fallback.records(include_python=False)
                        if row["path"].endswith("cpp.unified.prepare.lower_array_layouts")) == 1
             np.testing.assert_array_equal(left.to_numpy(), expected)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_reads_only_selected_scalars_and_used_extents(tmp_path):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import AotError, Runtime, Scalar
+
+    @ti.kernel
+    def write(data: ti.types.ndarray(ti.i32, 1), bias: ti.i32, delta: ti.i32, unused: ti.f32):
+        data[0] = data.shape[0] + bias + delta
+
+    arch = ti.cfg.arch.name
+    archive = tmp_path / "projected.tcm"
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(write)
+    module.archive(str(archive))
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("write")
+        for size, bias, delta, miss in ((3, 1, 3, True), (3, 1, 7, False),
+                                        (4, 1, 7, True), (4, 2, 7, True)):
+            with closing(runtime.ndarray("i32", (size,))) as data:
+                bound = kernel.bind(data, Scalar("i32", bias), Scalar("i32", delta), Scalar("f32", 1.0))
+                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(1,)) as call:
+                    call.submit().wait()
+                assert data.to_numpy()[0] == size + bias + delta
+                actual = any(row["path"].endswith("cpp.unified.prepare.compile")
+                             for row in profile.records(include_python=False))
+                assert actual == miss
+                if not miss:
+                    with pytest.raises(AotError, match="integer scalar"):
+                        bound.prepare(specialize=True, constant_args=(3,))
