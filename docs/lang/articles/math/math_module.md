@@ -79,7 +79,22 @@ Vulkan requires arithmetic and storage support for the types used by the
 kernel. See [Vulkan integer diagnostics](../../../forge/vulkan_diagnostics.md#integer-bit-operations)
 for the portable lowering and an explicit workaround for affected drivers.
 
+### Integer inputs to smoothstep
+
+Use ordered edges with `edge0 < edge1` in each lane. With integer inputs,
+`ti.math.smoothstep(edge0, edge1, x)` clamps the input before subtracting
+the lower edge. This keeps values below an unsigned interval at 0 and
+retains small distances between adjacent large integers. The ratio and
+the cubic polynomial use floating-point arithmetic. Scalar edges broadcast
+over vector inputs. For example, with u32 inputs, edges 2 and 4 and the
+vector [1, 3, 4] give [0, 0.5, 1]. Use matching integer types to avoid
+mixed signed/unsigned promotion. Equal or reversed edges are undefined.
+
 ## Small vector and matrix types
+
+Matrix products accumulate each output from its own dot product. Overflow
+in a different row or column no longer supplies an invalid initial value.
+An individual dot product can still overflow at its working precision.
 
 
 Taichi's math module provides a few small vector and matrix types:

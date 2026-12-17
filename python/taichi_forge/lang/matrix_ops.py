@@ -19,6 +19,7 @@ from taichi_forge.lang.matrix_ops_utils import (
     square_matrix,
 )
 from taichi_forge.types.annotations import template
+from taichi_forge.types.primitive_types import integer_types
 
 
 @preconditions(arg_at(0, assert_tensor))
@@ -289,20 +290,27 @@ def _matmul_helper(mat_x, mat_y):
     shape_y = static(mat_y.get_shape())
     if static(len(shape_x) == 1 and len(shape_y) == 1):
         return dot(mat_x, mat_y)
+    # Seed each dot product independently. A shared product times zero can
+    # turn one overflowing term into NaN in every row and column.
+    first = (
+        Vector([mat_x[i, 0] * mat_y[0] for i in static(range(shape_x[0]))])
+        if static(len(shape_y) == 1)
+        else Matrix(
+            [[mat_x[i, 0] * mat_y[0, j] for j in static(range(shape_y[1]))] for i in static(range(shape_x[0]))]
+        )
+    )
+    # Preserve promotion to at least the default integer width for accumulation.
+    result = first + 0 if static(impl.inside_kernel() and first.element_type() in integer_types) else first
     if static(len(shape_y) == 1):
-        zero_elem = mat_x[0, 0] * mat_y[0] * 0  # for correct return type
-        vec_z = _filled_vector(shape_x[0], None, zero_elem)
         for i in static(range(shape_x[0])):
-            for j in static(range(shape_x[1])):
-                vec_z[i] = vec_z[i] + mat_x[i, j] * mat_y[j]
-        return vec_z
-    zero_elem = mat_x[0, 0] * mat_y[0, 0] * 0  # for correct return type
-    mat_z = _filled_matrix(shape_x[0], shape_y[1], None, zero_elem)
-    for i in static(range(shape_x[0])):
-        for j in static(range(shape_y[1])):
-            for k in static(range(shape_x[1])):
-                mat_z[i, j] = mat_z[i, j] + mat_x[i, k] * mat_y[k, j]
-    return mat_z
+            for k in static(range(1, shape_x[1])):
+                result[i] = result[i] + mat_x[i, k] * mat_y[k]
+    else:
+        for i in static(range(shape_x[0])):
+            for j in static(range(shape_y[1])):
+                for k in static(range(1, shape_x[1])):
+                    result[i, j] = result[i, j] + mat_x[i, k] * mat_y[k, j]
+    return result
 
 
 @pyfunc

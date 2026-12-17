@@ -28,7 +28,7 @@ from taichi_forge.lang.ops import (
     tanh,
 )
 from taichi_forge.types import matrix, template, vector
-from taichi_forge.types.primitive_types import f32, f64, u32, u64
+from taichi_forge.types.primitive_types import f32, f64, i64, integer_types, u32, u64
 
 from .rotation import rot_by_axis, rot_yaw_pitch_roll, rotation2d, rotation3d
 
@@ -226,6 +226,20 @@ def fract(x):
 
 
 @func
+def _integer_smoothstep_ratio(edge0, edge1, x):
+    if static(edge1.element_type() in integer_types):
+        # Clamp before subtraction. Unsigned differences also cover the
+        # full interval from the smallest to the largest signed integer.
+        v = clamp(x, edge0, edge1)
+        if static(v.element_type() in (i64, u64)):
+            lo = ops.cast(edge0, u64)
+            return (ops.cast(v, u64) - lo) / (ops.cast(edge1, u64) - lo)
+        lo = ops.cast(edge0, u32)
+        return (ops.cast(v, u32) - lo) / (ops.cast(edge1, u32) - lo)
+    return clamp((max(x, edge0) - edge0) / (edge1 - edge0), 0.0, 1.0)
+
+
+@func
 def smoothstep(edge0, edge1, x):
     """Performs smooth Hermite interpolation between 0 and 1 when
     `edge0 < x < edge1`, element-wise.
@@ -233,7 +247,9 @@ def smoothstep(edge0, edge1, x):
     The arguments can be scalars or :class:`~taichi_forge.Matrix`,
     as long as they can be broadcasted to a common shape.
 
-    This function is equivalent to the `smoothstep` in GLSL.
+    As in GLSL, each lane requires `edge0 < edge1`. Inputs at or below
+    the lower edge return 0, and those at or above the upper edge return 1.
+    Integer inputs are bounded before taking the differences.
 
     Args:
         edge0 (:mod:`~taichi_forge.types.primitive_types`, :class:`~taichi_forge.Matrix`): Specifies
@@ -249,12 +265,16 @@ def smoothstep(edge0, edge1, x):
     Example::
 
         >>> edge0 = ti.Vector([0, 1, 2])
-        >>> edge1 = 1
+        >>> edge1 = ti.Vector([1, 1.5, 3])
         >>> x = ti.Vector([0.5, 1.5, 2.5])
         >>> ti.math.smoothstep(edge0, edge1, x)
-        [0.500000, 1.000000, 0.000000]
+        [0.500000, 1.000000, 0.500000]
     """
-    t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t = (
+        _integer_smoothstep_ratio(edge0, edge1, x)
+        if static(x.element_type() in integer_types and edge0.element_type() in integer_types)
+        else clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    )
     return t * t * (3.0 - 2.0 * t)
 
 
