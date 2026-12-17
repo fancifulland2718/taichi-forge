@@ -22,6 +22,34 @@ def test_scan_executor_owner():
 
 
 @test_utils.test(arch=[ti.cuda, ti.vulkan])
+def test_padded_scan_crosses_lane_and_tile_boundaries(monkeypatch):
+    # Exercise the field implementation even when native scan is available.
+    executor_type = ti.algorithms.PrefixSumExecutor
+    monkeypatch.setattr(executor_type, "_try_vulkan_native_scan", lambda *args: False)
+    monkeypatch.setattr(executor_type, "_try_cuda_device_scan", lambda *args: False)
+    for n in (65, 512, 65537):
+        field = ti.field(ti.i32, n)
+        scan = executor_type(n)
+        for data in (np.ones(n, np.int32), np.arange(n, dtype=np.int32) % 7 - 3):
+            field.from_numpy(data)
+            scan.run(field)
+            np.testing.assert_array_equal(field.to_numpy(), np.cumsum(data, dtype=np.int32))
+
+
+@test_utils.test(arch=ti.vulkan)
+def test_graph_radix_scan_keeps_payloads_across_tiles():
+    n = 513
+    keys, payload = ti.ndarray(ti.i32, n), ti.ndarray(ti.i32, n)
+    data = np.random.default_rng(811).integers(-10, 10, n, dtype=np.int32)
+    keys.from_numpy(data)
+    payload.from_numpy(np.arange(n, dtype=np.int32))
+    ti.algorithms.sort(keys, payload, method="vulkan_graph_radix_u32")
+    order = np.argsort(data, kind="stable")
+    np.testing.assert_array_equal(keys.to_numpy(), data[order])
+    np.testing.assert_array_equal(payload.to_numpy(), order)
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan])
 def test_inclusive_scan_with_independent_offset_reference():
     # Read the input before the scan. An in-kernel duplicate Field can itself
     # be wrong, independently of the inclusive scan (legacy_component_probe).

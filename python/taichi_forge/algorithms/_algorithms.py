@@ -97,7 +97,6 @@ from taichi_forge._kernels import (
     rle_mark_boundaries_ndarray,
     rle_reset_count_field,
     rle_reset_count_ndarray,
-    scan_add_inclusive_ndarray,
     segmented_layout_finalize_device_counts,
     segmented_layout_prepare_device_counts,
     segmented_reduce_sum_field,
@@ -154,7 +153,7 @@ from taichi_forge.lang._ndarray import (
 from taichi_forge.lang.field import ScalarField, _dense_native_field_layout_supported
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.lang._storage_view import describe_storage
-from taichi_forge.algorithms._scan_executor import PrefixSumExecutor, _scan_layout
+from taichi_forge.algorithms._scan_executor import PrefixSumExecutor, _scan_layout, scan_add_inclusive_ndarray
 from taichi_forge.algorithms._sort_network import _parallel_sort_legacy
 from taichi_forge.lang.matrix import Matrix, MatrixField, MatrixNdarray, VectorNdarray
 from taichi_forge.lang.misc import arm64, cuda, vulkan, x64

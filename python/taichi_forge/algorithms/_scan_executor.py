@@ -2,18 +2,17 @@
 
 from taichi_forge._kernels import (
     blit_from_field_to_field,
-    scan_add_inclusive,
     scan_add_inclusive_cuda,
     uniform_add,
     uniform_add_cuda,
-    warp_shfl_up_i32,
 )
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active
+from taichi_forge.algorithms._group import workgroup_exclusive_sum
 from taichi_forge.algorithms._primitive_definitions import ScanDefinition
 from taichi_forge.lang.impl import current_cfg, field
-from taichi_forge.lang.kernel_impl import data_oriented
-from taichi_forge.lang.misc import arm64, cuda, vulkan, x64
-from taichi_forge.lang.simt import subgroup
+from taichi_forge.lang.kernel_impl import data_oriented, func, kernel
+from taichi_forge.lang.misc import arm64, cuda, loop_config, vulkan, x64
+from taichi_forge.types import ndarray_type, template
 from taichi_forge.types.primitive_types import i32
 
 
@@ -28,6 +27,33 @@ def _scan_layout(length, block_sz=64):
         start_pos += block_sz * ele_num
         ele_nums_pos.append(start_pos)
     return ele_nums, ele_nums_pos, max(start_pos, length)
+
+
+@func
+def _scan_tile(arr: template(), i, begin, end, single_block):
+    # Padded workspaces always supply full 64-lane tiles. Vulkan subgroup
+    # width and lane ordering need not match a CUDA warp.
+    value = arr[i]
+    prefix, total = workgroup_exclusive_sum(value, 64)
+    arr[i] = prefix + value
+    if not single_block and (i - begin) % 64 == 63:
+        arr[end + (i - begin) // 64] = total
+
+
+@kernel
+def scan_add_inclusive_ndarray(
+    arr_in: ndarray_type.ndarray(dtype=i32, ndim=1), in_beg: i32, in_end: i32, single_block: i32
+):
+    loop_config(block_dim=64)
+    for i in range(in_beg, in_end):
+        _scan_tile(arr_in, i, in_beg, in_end, single_block)
+
+
+@kernel
+def _scan_field_tile(arr: template(), begin: i32, end: i32, single_block: i32):
+    loop_config(block_dim=64)
+    for i in range(begin, end):
+        _scan_tile(arr, i, begin, end, single_block)
 
 
 @data_oriented
@@ -260,38 +286,19 @@ class PrefixSumExecutor:
     def _run_field_workspace(self, large_arr):
         ele_nums = self.ele_nums
         ele_nums_pos = self.ele_nums_pos
-        if current_cfg().arch == cuda:
-            inclusive_add = warp_shfl_up_i32
-            use_cuda_large_scan = self.block_sz == 256
-            scan_kernel = (
-                scan_add_inclusive_cuda if use_cuda_large_scan else scan_add_inclusive
-            )
-            uniform_kernel = uniform_add_cuda if use_cuda_large_scan else uniform_add
-        elif current_cfg().arch == vulkan:
-            inclusive_add = subgroup.inclusive_add
-            use_cuda_large_scan = False
-            scan_kernel = scan_add_inclusive
-            uniform_kernel = uniform_add
-        else:
-            raise RuntimeError(
-                f"{str(current_cfg().arch)} is not supported for prefix sum."
-            )
+        arch = current_cfg().arch
+        if arch not in (cuda, vulkan):
+            raise RuntimeError(f"{arch} is not supported for prefix sum.")
 
         for i in range(len(ele_nums) - 1):
             single_block = i == len(ele_nums) - 2
-            if use_cuda_large_scan:
-                scan_kernel(
-                    large_arr, ele_nums_pos[i], ele_nums_pos[i + 1], single_block
-                )
+            begin, end = ele_nums_pos[i], ele_nums_pos[i + 1]
+            if arch == cuda:
+                scan_add_inclusive_cuda(large_arr, begin, end, single_block, self.block_sz)
             else:
-                scan_kernel(
-                    large_arr,
-                    ele_nums_pos[i],
-                    ele_nums_pos[i + 1],
-                    single_block,
-                    inclusive_add,
-                )
+                _scan_field_tile(large_arr, begin, end, int(single_block))
 
+        uniform_kernel = uniform_add_cuda if self.block_sz == 256 else uniform_add
         for i in range(len(ele_nums) - 3, -1, -1):
             uniform_kernel(large_arr, ele_nums_pos[i], ele_nums_pos[i + 1])
 

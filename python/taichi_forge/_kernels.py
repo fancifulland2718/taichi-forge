@@ -9,7 +9,7 @@ from taichi_forge.lang.impl import grouped, static, static_assert
 from taichi_forge.lang.kernel_impl import func, kernel
 from taichi_forge.lang.misc import loop_config
 from taichi_forge.lang.matrix import Vector
-from taichi_forge.lang.simt import block, subgroup, warp
+from taichi_forge.lang.simt import block, warp
 from taichi_forge.lang.snode import deactivate
 from taichi_forge.types import ndarray_type, texture_type, vector
 from taichi_forge.types.annotations import template
@@ -941,48 +941,6 @@ def sort_copy_value_buffer_to_i32_ndarray(
 
 
 @kernel
-def scan_add_inclusive_ndarray(
-    arr_in: ndarray_type.ndarray(dtype=i32, ndim=1),
-    in_beg: i32,
-    in_end: i32,
-    single_block: i32,
-):
-    WARP_SZ = 32
-    BLOCK_SZ = 64
-    loop_config(block_dim=64)
-    for i in range(in_beg, in_end):
-        val = arr_in[i]
-
-        thread_id = i % BLOCK_SZ
-        block_id = int((i - in_beg) // BLOCK_SZ)
-        lane_id = thread_id % WARP_SZ
-        warp_id = thread_id // WARP_SZ
-
-        pad_shared = block.SharedArray((65,), i32)
-
-        val = subgroup.inclusive_add(val)
-        block.sync()
-
-        if thread_id % WARP_SZ == WARP_SZ - 1:
-            pad_shared[warp_id] = val
-        block.sync()
-
-        if warp_id == 0 and lane_id == 0:
-            for k in range(1, BLOCK_SZ // WARP_SZ):
-                pad_shared[k] += pad_shared[k - 1]
-        block.sync()
-
-        warp_sum = 0
-        if warp_id > 0:
-            warp_sum = pad_shared[warp_id - 1]
-        val += warp_sum
-        arr_in[i] = val
-
-        if single_block == 0 and (thread_id == BLOCK_SZ - 1):
-            arr_in[in_end + block_id] = val
-
-
-@kernel
 def uniform_add_ndarray(
     arr_in: ndarray_type.ndarray(dtype=i32, ndim=1),
     in_beg: i32,
@@ -1026,58 +984,12 @@ def warp_shfl_up_i32(val: template()):
 
 
 @kernel
-def scan_add_inclusive(
-    arr_in: template(),
-    in_beg: i32,
-    in_end: i32,
-    single_block: template(),
-    inclusive_add: template(),
+def scan_add_inclusive_cuda(
+    arr_in: template(), in_beg: i32, in_end: i32, single_block: template(), width: template()
 ):
     WARP_SZ = 32
-    BLOCK_SZ = 64
-    loop_config(block_dim=64)
-    for i in range(in_beg, in_end):
-        val = arr_in[i]
-
-        thread_id = i % BLOCK_SZ
-        block_id = int((i - in_beg) // BLOCK_SZ)
-        lane_id = thread_id % WARP_SZ
-        warp_id = thread_id // WARP_SZ
-
-        pad_shared = block.SharedArray((65,), i32)
-
-        val = inclusive_add(val)
-        block.sync()
-
-        # Put warp scan results to smem
-        # TODO replace smem with real smem when available
-        if thread_id % WARP_SZ == WARP_SZ - 1:
-            pad_shared[warp_id] = val
-        block.sync()
-
-        # Inter-warp scan, use the first thread in the first warp
-        if warp_id == 0 and lane_id == 0:
-            for k in range(1, BLOCK_SZ // WARP_SZ):
-                pad_shared[k] += pad_shared[k - 1]
-        block.sync()
-
-        # Update data with warp sums
-        warp_sum = 0
-        if warp_id > 0:
-            warp_sum = pad_shared[warp_id - 1]
-        val += warp_sum
-        arr_in[i] = val
-
-        # Update partial sums except the final block
-        if not single_block and (thread_id == BLOCK_SZ - 1):
-            arr_in[in_end + block_id] = val
-
-
-@kernel
-def scan_add_inclusive_cuda(arr_in: template(), in_beg: i32, in_end: i32, single_block: template()):
-    WARP_SZ = 32
-    BLOCK_SZ = 256
-    loop_config(block_dim=256)
+    BLOCK_SZ = width
+    loop_config(block_dim=width)
     for i in range(in_beg, in_end):
         val = arr_in[i]
 
