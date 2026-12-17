@@ -465,8 +465,14 @@ method/adjoint 能力与真实调度逐渐漂移。
   backward 的显式 native method 会在写入前拒绝。
 - `@ti.ad.grad_replaced` 调用成功后，Tape 只回放一次自定义反向。
   内部原生操作照常执行前向。`@ti.ad.no_grad` 使用相同的录制边界，反向为空。
-- Tape 录制原生 gather 时，每次调用为每个输出保存一个设备端 i32 索引。
-  调用方可以在反向前改写索引缓冲区。普通调用和自定义导数内部的调用跳过这次复制。
+- Tape 录制可微的 gather、scatter 或 scatter-add 时，每次调用单独在设备端
+  保存索引映射，每个 i32 索引占 4 字节，f32 通用内核路径也遵循此规则。
+  调用后即可重填索引缓冲区。普通调用和自定义导数内部的调用跳过这次复制。
+  这一约定只涉及索引。同一 Tape 内有重叠的覆盖写入应使用不同的输出，
+  需要累加时使用 scatter-add。
+- 原生 gather 的反向根据梯度类型和当前后端选择 scatter-add。原生 f32
+  scatter-add 不可用时，由同一设备上的通用内核累加重复索引的梯度。
+  显式指定原生 scatter-add 仍要求对应原生实现可用。
 - 原生仿射 transform 完整覆盖输出时，反向传播后会清零该次写入的输出梯度。
   原地 transform 直接按比例更新同一份梯度。
 - 在 `ti.ad.FwdMode()` 中，transform、reduce-sum、gather、scatter 和 scatter-add

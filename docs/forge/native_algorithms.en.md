@@ -617,9 +617,16 @@ drifting away from dispatch behavior.
 - A successful `@ti.ad.grad_replaced` call records its custom backward once.
   Native operations inside it run their forward pass. The same applies inside
   `@ti.ad.no_grad`, which supplies an empty backward.
-- A native gather recorded by Tape keeps one device-side i32 index per output
-  for that call. The caller can refill the index buffer before backward.
-  An ordinary gather or one inside a custom derivative scope skips this copy.
+- Tape records each differentiable gather, scatter or scatter-add with its own
+  device-side i32 index map (four bytes per index), including the f32 kernel
+  fallback. You may refill the index buffer after the call. Ordinary calls and
+  calls inside a custom derivative scope skip this copy. This exception covers
+  the indices only. Use separate destinations for overlapping assignments in
+  one Tape, or use scatter-add for accumulation.
+- A native gather's backward selects scatter-add by the gradient dtype and the
+  active backend. If native f32 scatter-add is unavailable, its device kernel
+  still accumulates duplicate indices. An explicitly requested native
+  scatter-add still requires the native provider.
 - A native affine transform that overwrites its destination consumes the
   destination gradient in backward. An in-place transform scales that gradient.
 - Under `ti.ad.FwdMode()`, transform, reduce-sum, gather, scatter, and

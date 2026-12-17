@@ -72,6 +72,7 @@ from taichi_forge._kernels import (
     compact_stable_serial_field_static_n,
     compact_single_item_field,
     complement_sort_keys,
+    copy_i32_field_indices,
     ext_arr_to_tensor,
     fill_i32_arange_ndarray,
     gather_f32_field,
@@ -83,6 +84,7 @@ from taichi_forge._kernels import (
     histogram_i32_field_direct,
     histogram_i32_field_private_count,
     histogram_i32_field_private_reduce,
+    indexed_f32_field_ndarray_indices,
     reduce_f32_field,
     reduce_f32_field_private_count,
     reduce_f32_field_private_reduce,
@@ -3725,36 +3727,48 @@ def _can_native_ad_gather(src, indices, dst):
     return _ad_real_dtype(src_grad)
 
 
+def _save_ad_indices(indices):
+    # Each Tape invocation owns its mapping. Keep the copy on the same
+    # Program queue as the primal and adjoint, without waiting on the host.
+    saved_indices = ScalarNdarray._private_scratch_storage(i32, indices.shape)
+    runtime = get_runtime()
+    if isinstance(indices, Ndarray):
+        runtime.prog.copy_ndarray(saved_indices.arr, indices.arr)
+    elif _is_contiguous_dense_field_view(_primitive_view(indices)):
+        runtime.prog._copy_dense_field_to_ndarray(
+            saved_indices.arr, indices.snode.ptr, _REDUCE_VALUE_TYPE[i32], indices.shape[0], 1
+        )
+    else:
+        # Field helpers also accept strided layouts and nonzero offsets.
+        with runtime.suppress_grad_recording():
+            copy_i32_field_indices(indices, saved_indices)
+    return saved_indices
+
+
+def _helper_ad_indices(src, indices, dst):
+    # Kernel AD retains its launch arguments. Pass the saved map directly so
+    # the primal and its generated adjoint both read that invocation's values.
+    if is_tape_active() and _ad_grad(src) is not None and _ad_grad(dst) is not None:
+        return _save_ad_indices(indices)
+    return indices
+
+
 def _record_native_gather_ad(src, indices, dst):
     if not is_tape_active():
         return
     if not _can_native_ad_gather(src, indices, dst):
         return
-    # The caller can refill indices before Tape.grad(). Copy only the index
-    # values, on the device, and keep the copy alive with this invocation.
-    saved_indices = ScalarNdarray._private_scratch_storage(i32, indices.shape)
-    prog = get_runtime().prog
-    if isinstance(indices, Ndarray):
-        # Both the gather and its snapshot run in the same Program. The
-        # backward launches there too, so no host-visible completion is needed.
-        prog.copy_ndarray(saved_indices.arr, indices.arr)
-    else:
-        # The native gather launcher already bound a contiguous i32 field.
-        prog._copy_dense_field_to_ndarray(
-            saved_indices.arr, indices.snode.ptr, _REDUCE_VALUE_TYPE[i32], indices.shape[0], 1
-        )
     native_primitive_ad.record_callable(
         "gather",
         _native_ad_backend_label(),
         _native_ad_gather_backward,
         src,
-        saved_indices,
+        _save_ad_indices(indices),
         dst,
     )
 
 
 def _native_ad_gather_backward(src, indices, dst):
-    _ad_sync_before_native_grad_read()
     src_grad = _ad_grad(src)
     dst_grad = _ad_grad(dst)
     if src_grad is None or dst_grad is None:
@@ -3763,7 +3777,9 @@ def _native_ad_gather_backward(src, indices, dst):
         dst_grad,
         indices,
         src_grad,
-        method=_native_copy_method_for_current_arch("auto"),
+        # A native indexed copy does not imply native float atomics. Resolve
+        # the adjoint's own value type and allow its device kernel fallback.
+        method="auto",
         workspace=ScatterAddWorkspace(
             max_items=indices.shape[0], max_groups=src_grad.shape[0]
         ),
@@ -3816,13 +3832,12 @@ def _record_native_scatter_add_ad(src, indices, dst):
         _native_ad_backend_label(),
         _native_ad_scatter_add_backward,
         src,
-        indices,
+        _save_ad_indices(indices),
         dst,
     )
 
 
 def _native_ad_scatter_add_backward(src, indices, dst):
-    _ad_sync_before_native_grad_read()
     src_grad = _ad_grad(src)
     dst_grad = _ad_grad(dst)
     if src_grad is None or dst_grad is None:
@@ -3887,13 +3902,12 @@ def _record_native_scatter_ad(src, indices, dst):
         _native_ad_backend_label(),
         _native_ad_scatter_backward,
         src,
-        indices,
+        _save_ad_indices(indices),
         dst,
     )
 
 
 def _native_ad_scatter_backward(src, indices, dst):
-    _ad_sync_before_native_grad_read()
     src_grad = _ad_grad(src)
     dst_grad = _ad_grad(dst)
     if src_grad is None or dst_grad is None:
@@ -14095,6 +14109,11 @@ def _indexed_copy_kernel(src, indices, dst, scatter):
             "backend."
         )
     n = indices.shape[0]
+    if src.dtype == f32:
+        indices = _helper_ad_indices(src, indices, dst)
+        if not isinstance(src, Ndarray) and isinstance(indices, Ndarray):
+            indexed_f32_field_ndarray_indices(src, indices, dst, n, "scatter" if scatter else "gather")
+            return
     if isinstance(src, Ndarray):
         if scatter:
             if src.dtype == i32:
@@ -15038,6 +15057,11 @@ def _try_two_level_scatter_add(src, indices, dst, method, workspace, value_type)
 
 def _scatter_add_kernel(src, indices, dst):
     n = indices.shape[0]
+    if src.dtype == f32:
+        indices = _helper_ad_indices(src, indices, dst)
+        if not isinstance(src, Ndarray) and isinstance(indices, Ndarray):
+            indexed_f32_field_ndarray_indices(src, indices, dst, n, "scatter_add")
+            return
     if isinstance(src, Ndarray):
         if src.dtype == i32:
             scatter_add_i32_ndarray(src, indices, dst, n)

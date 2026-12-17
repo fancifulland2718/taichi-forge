@@ -4,6 +4,7 @@ import pytest
 import numpy as np
 
 import taichi_forge as ti
+import taichi_forge.algorithms._algorithms as algorithms
 import taichi_forge.algorithms._autodiff as _autodiff
 from taichi_forge.lang import impl
 from tests import test_utils
@@ -254,6 +255,142 @@ def test_gather_replays_each_calls_indices(field_storage):
         index.fill(2)
     assert loss[None] == 25
     np.testing.assert_array_equal(x.grad.to_numpy(), [4, 4, 1])
+
+
+@pytest.mark.parametrize("field_storage", [False, True])
+@pytest.mark.parametrize("method", ["auto", "kernel"])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_indexed_tape_preserves_forward_map(field_storage, method):
+    storage = ti.field if field_storage else ti.ndarray
+    x, y = [storage(ti.f32, shape=3, needs_grad=True) for _ in range(2)]
+    indices = storage(ti.i32, shape=3)
+    loss = ti.field(ti.f32, shape=(), needs_grad=True)
+    port = ti.template() if field_storage else ti.types.ndarray(ti.f32, ndim=1)
+    x.from_numpy(np.array([2, 4, 8], dtype=np.float32))
+
+    @ti.kernel
+    def observe(y: port):
+        loss[None] = y[0] + 3 * y[1] + 7 * y[2]
+
+    for op, ids, expected_y, expected_grad in (
+        (algorithms.experimental_gather, [1, 2, 0], [4, 8, 2], [7, 1, 3]),
+        (algorithms.experimental_scatter, [1, 2, 0], [8, 2, 4], [3, 7, 1]),
+        (algorithms.experimental_scatter_add, [1, 2, 0], [8, 2, 4], [3, 7, 1]),
+        (algorithms.experimental_scatter_add, [1, 1, 0], [8, 6, 0], [3, 3, 1]),
+    ):
+        indices.from_numpy(np.array(ids, dtype=np.int32))
+        y.fill(0)
+        with ti.ad.Tape(loss):
+            op(x, indices, y, method=method)
+            observe(y)
+            indices.from_numpy(np.array([2, 0, 1], dtype=np.int32))
+        np.testing.assert_array_equal(y.to_numpy(), expected_y)
+        np.testing.assert_array_equal(x.grad.to_numpy(), expected_grad, err_msg=op.__name__)
+
+    # Reusing the same destination is valid for accumulation. Refill on
+    # device, including after the last call, and measure only warm Tape work.
+    stats = impl.get_runtime().prog._runtime_statistics_snapshot
+    for warm in (False, True):
+        indices.from_numpy(np.array([1, 2, 0], dtype=np.int32))
+        y.fill(0)
+        before = stats()
+        with ti.ad.Tape(loss):
+            algorithms.experimental_scatter_add(x, indices, y, method=method)
+            indices.fill(1)
+            algorithms.experimental_scatter_add(x, indices, y, method=method)
+            indices.fill(2)
+            observe(y)
+        after = stats()
+        if warm:
+            assert after["synchronization"]["program_syncs"] == before["synchronization"]["program_syncs"]
+            for key in ("host_to_device_bytes", "device_to_host_bytes"):
+                assert after["transfer"][key] == before["transfer"][key]
+        np.testing.assert_array_equal(y.to_numpy(), [8, 16, 4])
+        np.testing.assert_array_equal(x.grad.to_numpy(), [6, 10, 4])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_indexed_helper_tape_strided_offset_indices():
+    x = ti.field(ti.f32, shape=3, needs_grad=True)
+    y = ti.field(ti.f32, shape=3, needs_grad=True)
+    indices, neighbor = ti.field(ti.i32), ti.field(ti.i32)
+    ti.root.dense(ti.i, 3).place(indices, neighbor, offset=5)
+    loss = ti.field(ti.f32, shape=(), needs_grad=True)
+    x.from_numpy(np.array([2, 4, 8], dtype=np.float32))
+    indices.from_numpy(np.array([1, 2, 0], dtype=np.int32))
+    neighbor.fill(2)
+
+    @ti.kernel
+    def observe():
+        loss[None] = y[0] + 3 * y[1] + 7 * y[2]
+
+    with ti.ad.Tape(loss):
+        algorithms.experimental_scatter_add(x, indices, y, method="kernel")
+        observe()
+        indices.fill(2)
+    np.testing.assert_array_equal(y.to_numpy(), [8, 2, 4])
+    np.testing.assert_array_equal(x.grad.to_numpy(), [3, 7, 1])
+
+
+@pytest.mark.parametrize("field_storage", [False, True])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_gather_vulkan_backward_without_native_f32_scatter_add(monkeypatch, field_storage):
+    value_available = algorithms._prog_value_available
+    scatter_add_kernel = algorithms._scatter_add_kernel
+    calls = []
+
+    def available(prog, name, *args, **kwargs):
+        if name == "vulkan_scatter_add_value_type_available" and args == (1,):
+            return False
+        return value_available(prog, name, *args, **kwargs)
+
+    def fallback(src, indices, dst):
+        calls.append(src.dtype)
+        return scatter_add_kernel(src, indices, dst)
+
+    monkeypatch.setattr(algorithms, "_prog_value_available", available)
+    monkeypatch.setattr(algorithms, "_scatter_add_kernel", fallback)
+    storage = ti.field if field_storage else ti.ndarray
+    x, y = [storage(ti.f32, shape=3, needs_grad=True) for _ in range(2)]
+    indices = storage(ti.i32, shape=3)
+    loss = ti.field(ti.f32, shape=(), needs_grad=True)
+    port = ti.template() if field_storage else ti.types.ndarray(ti.f32, ndim=1)
+    x.from_numpy(np.array([2, 4, 8], dtype=np.float32))
+
+    @ti.kernel
+    def observe(y: port):
+        loss[None] = y[0] + 3 * y[1] + 7 * y[2]
+
+    stats = impl.get_runtime().prog._runtime_statistics_snapshot
+    for ids, expected_y, expected_loss, expected_grad in (
+        ([1, 2, 0], [4, 8, 2], 42, [7, 1, 3]),
+        ([1, 1, 0], [4, 4, 2], 30, [7, 4, 0]),
+    ):
+        indices.from_numpy(np.array(ids, dtype=np.int32))
+        before = stats()
+        with ti.ad.Tape(loss) as tape:
+            algorithms.experimental_gather(x, indices, y)
+            assert tape.calls[0][0].backend == "vulkan_native"
+            observe(y)
+        after = stats()
+        if len(calls) == 2:
+            assert after["synchronization"]["program_syncs"] == before["synchronization"]["program_syncs"]
+            for key in ("host_to_device_bytes", "device_to_host_bytes"):
+                assert after["transfer"][key] == before["transfer"][key]
+        np.testing.assert_array_equal(y.to_numpy(), expected_y)
+        assert loss[None] == expected_loss
+        np.testing.assert_array_equal(x.grad.to_numpy(), expected_grad)
+    assert calls == [ti.f32, ti.f32]
+    y.fill(0)
+    with ti.ad.Tape(loss):
+        algorithms.experimental_scatter_add(x, indices, y)
+        observe(y)
+        indices.fill(2)
+    assert calls == [ti.f32] * 3
+    np.testing.assert_array_equal(y.to_numpy(), [8, 6, 0])
+    np.testing.assert_array_equal(x.grad.to_numpy(), [3, 3, 1])
+    with pytest.raises(RuntimeError, match="available native"):
+        algorithms.experimental_scatter_add(x, indices, y, method="vulkan_native")
 
 
 @pytest.mark.parametrize("field_component", [False, True])

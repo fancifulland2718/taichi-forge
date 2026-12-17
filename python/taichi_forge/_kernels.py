@@ -410,18 +410,44 @@ def gather_i32_field(src: template(), indices: template(), dst: template(), n: i
 
 
 @kernel
-def gather_f32_field(src: template(), indices: template(), dst: template(), n: i32):
+def copy_i32_field_indices(indices: template(), saved: ndarray_type.ndarray(dtype=i32, ndim=1)):
+    offset = static(indices.snode.ptr.offset if len(indices.snode.ptr.offset) != 0 else [0])
+    for i in range(saved.shape[0]):
+        saved[i] = indices[i + offset[0]]
+
+
+@func
+def _indexed_f32_field_item(src: template(), dst: template(), i, index, op: template()):
     src_offset = static(src.snode.ptr.offset if len(src.snode.ptr.offset) != 0 else [0])
-    indices_offset = static(
-        indices.snode.ptr.offset if len(indices.snode.ptr.offset) != 0 else [0]
-    )
     dst_offset = static(dst.snode.ptr.offset if len(dst.snode.ptr.offset) != 0 else [0])
-    for i in range(n):
-        index = indices[i + indices_offset[0]]
+    if static(op == "gather"):
         if index >= 0 and index < src.shape[0]:
             dst[i + dst_offset[0]] = src[index + src_offset[0]]
         else:
             dst[i + dst_offset[0]] = 0.0
+    else:
+        if index >= 0 and index < dst.shape[0]:
+            if static(op == "scatter_add"):
+                ops.atomic_add(dst[index + dst_offset[0]], src[i + src_offset[0]])
+            else:
+                dst[index + dst_offset[0]] = src[i + src_offset[0]]
+
+
+@kernel
+def indexed_f32_field_ndarray_indices(
+    src: template(), indices: ndarray_type.ndarray(dtype=i32, ndim=1), dst: template(), n: i32, op: template()
+):
+    for i in range(n):
+        _indexed_f32_field_item(src, dst, i, indices[i], op)
+
+
+@kernel
+def gather_f32_field(src: template(), indices: template(), dst: template(), n: i32):
+    indices_offset = static(
+        indices.snode.ptr.offset if len(indices.snode.ptr.offset) != 0 else [0]
+    )
+    for i in range(n):
+        _indexed_f32_field_item(src, dst, i, indices[i + indices_offset[0]], "gather")
 
 
 @kernel
@@ -439,15 +465,11 @@ def scatter_i32_field(src: template(), indices: template(), dst: template(), n: 
 
 @kernel
 def scatter_f32_field(src: template(), indices: template(), dst: template(), n: i32):
-    src_offset = static(src.snode.ptr.offset if len(src.snode.ptr.offset) != 0 else [0])
     indices_offset = static(
         indices.snode.ptr.offset if len(indices.snode.ptr.offset) != 0 else [0]
     )
-    dst_offset = static(dst.snode.ptr.offset if len(dst.snode.ptr.offset) != 0 else [0])
     for i in range(n):
-        index = indices[i + indices_offset[0]]
-        if index >= 0 and index < dst.shape[0]:
-            dst[index + dst_offset[0]] = src[i + src_offset[0]]
+        _indexed_f32_field_item(src, dst, i, indices[i + indices_offset[0]], "scatter")
 
 
 @kernel
@@ -465,15 +487,11 @@ def scatter_add_i32_field(src: template(), indices: template(), dst: template(),
 
 @kernel
 def scatter_add_f32_field(src: template(), indices: template(), dst: template(), n: i32):
-    src_offset = static(src.snode.ptr.offset if len(src.snode.ptr.offset) != 0 else [0])
     indices_offset = static(
         indices.snode.ptr.offset if len(indices.snode.ptr.offset) != 0 else [0]
     )
-    dst_offset = static(dst.snode.ptr.offset if len(dst.snode.ptr.offset) != 0 else [0])
     for i in range(n):
-        index = indices[i + indices_offset[0]]
-        if index >= 0 and index < dst.shape[0]:
-            ops.atomic_add(dst[index + dst_offset[0]], src[i + src_offset[0]])
+        _indexed_f32_field_item(src, dst, i, indices[i + indices_offset[0]], "scatter_add")
 
 
 @kernel
