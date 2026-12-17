@@ -127,6 +127,21 @@ def inverse(mat):
         return _solve_pivoted(floating, identity)
     if static(shape[0] == 1):
         return Matrix([[1.0 / mat[0, 0]]])
+    # A = D B. Keep the minors and determinant of B in range, then
+    # rescale columns of its inverse (A^-1 = B^-1 D^-1). Separate row
+    # scales also preserve a tiny row beside an unrelated large one.
+    n = static(shape[0])
+    floating = mat / 1
+    scales = Vector([max(Vector([abs(floating[i, j]) for j in static(range(n))])) for i in static(range(n))])
+    factors = 1.0 / ops_mod.select(scales == 0, 1, scales)
+    balanced = Matrix([[floating[i, j] * factors[i] for j in static(range(n))] for i in static(range(n))])
+    result = _inverse_adjugate(balanced)
+    return Matrix([[result[i, j] * factors[j] for j in static(range(n))] for i in static(range(n))])
+
+
+@pyfunc
+def _inverse_adjugate(mat):
+    shape = static(mat.get_shape())
     inv_determinant = 1.0 / determinant(mat)
     if static(shape[0] == 2):
         return inv_determinant * Matrix([[mat[1, 1], -mat[0, 1]], [-mat[1, 0], mat[0, 0]]])

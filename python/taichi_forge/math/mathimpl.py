@@ -498,7 +498,9 @@ def mod(x, y):
         y (:mod:`~taichi_forge.types.primitive_types`, :class:`~taichi_forge.Matrix`): The second input.
 
     Returns:
-        the value of `x` modulo `y`. This is computed as `x - y * floor(x/y)`.
+        The remainder with the sign of the divisor, using the same rules as
+        `x % y`. Integer operands use integer arithmetic. Floating operands
+        use `x - y * floor(x / y)`.
 
     Example::
 
@@ -507,7 +509,7 @@ def mod(x, y):
         >>> ti.math.mod(x, y)
         [0.500000, 0.500000, 0.000000]
     """
-    return x - y * ops.floor(x / y)
+    return x % y
 
 
 @func

@@ -5,12 +5,46 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+def _require_precision(dtype):
+    if dtype == ti.f64 and ti.cfg.arch == ti.vulkan:
+        if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
+            pytest.skip("Vulkan device lacks shaderFloat64")
+
+
+@pytest.mark.parametrize("n", [2, 3, 4])
+@pytest.mark.parametrize("dtype,fp,exponent", [(ti.f32, np.float32, 80), (ti.f64, np.float64, 600)])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False, debug=False)
+def test_scaled_small_inverse(n, dtype, fp, exponent):
+    _require_precision(dtype)
+
+    @ti.kernel
+    def run(inputs: ti.types.ndarray(dtype, 3), output: ti.types.ndarray(dtype, 3)):
+        for i in range(inputs.shape[0]):
+            a = ti.Matrix([[inputs[i, r, c] for c in ti.static(range(n))] for r in ti.static(range(n))])
+            inv = a.inverse()
+            for r, c in ti.static(ti.ndrange(n, n)):
+                output[i, r, c] = inv[r, c]
+
+    identity = np.eye(n, dtype=fp)
+    high, low = fp(2.0**exponent), fp(2.0**-exponent)
+    # A common scale would lose the smaller row before forming the minors.
+    mixed = np.roll(np.diag([high, low] + [fp(1)] * (n - 2)), 1, axis=0)
+    dense = identity + fp(0.25) * np.roll(identity, 1, axis=0)
+    values = np.stack([high * identity, low * identity, mixed, high * dense, low * dense, 0 * identity])
+    output = np.empty_like(values)
+    run(values, output)
+    np.testing.assert_array_equal(output[0], low * identity)
+    np.testing.assert_array_equal(output[1], high * identity)
+    for a, inv in zip(values[:-1], output[:-1]):
+        np.testing.assert_allclose(a @ inv, identity, rtol=0, atol=8 * np.finfo(fp).eps)
+    assert np.isnan(output[-1]).all()
+
+
 @pytest.mark.parametrize("n", [1, 5, 9, 16, 32])
 @pytest.mark.parametrize("dtype", [ti.f32, ti.f64])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, fast_math=False)
 def test_pivoted_solve_and_inverse(n, dtype):
-    if dtype == ti.f64 and not ti._lib.core.is_extension_supported(ti.cfg.arch, ti.extension.data64):
-        pytest.skip("Backend lacks f64 support")
+    _require_precision(dtype)
     np_dtype = np.float32 if dtype == ti.f32 else np.float64
     rng = np.random.default_rng(318)
     values = rng.normal(size=(n, n)) * 0.2 + np.eye(n) * (n + 1)
@@ -87,9 +121,10 @@ def test_singular_large_solve_debug_assertion():
         run()
 
 
+@pytest.mark.parametrize("n", [3, 9])
 @test_utils.test(arch=ti.cpu)
-def test_host_inverse_preserves_input_and_pivots():
-    values = np.roll(np.diag(np.arange(1, 10, dtype=np.float64)), 1, axis=0)
+def test_host_inverse_preserves_input_and_pivots(n):
+    values = np.roll(np.diag(np.arange(1, n + 1, dtype=np.float64)), 1, axis=0)
     matrix = ti.Matrix(values)
     result = matrix.inverse().to_numpy()
     np.testing.assert_allclose(result, np.linalg.inv(values))

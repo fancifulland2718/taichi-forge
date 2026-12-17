@@ -6,6 +6,41 @@ from tests import test_utils
 
 
 @pytest.mark.parametrize(
+    "dtype,host_type", [(ti.i32, np.int32), (ti.u32, np.uint32), (ti.i64, np.int64), (ti.u64, np.uint64)]
+)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, fast_math=False)
+def test_math_mod_integer_precision(dtype, host_type):
+    if ti.cfg.arch == ti.vulkan and dtype in (ti.i64, ti.u64):
+        if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_int64"):
+            pytest.skip("Vulkan device lacks shaderInt64")
+
+    @ti.kernel
+    def evaluate(inputs: ti.types.ndarray(dtype, 2), out: ti.types.ndarray(dtype, 1)):
+        for i in out:
+            out[i] = ti.math.mod(inputs[i, 0], inputs[i, 1])
+
+    info = np.iinfo(host_type)
+    values = [2**24 + 1, int(info.max)]
+    if info.bits == 64:
+        values.append(2**53 + 1)
+    signs = [1, -1] if info.min < 0 else [1]
+    pairs = [(a * x, b * y) for a in values for b in (2, 3, 7) for x in signs for y in signs]
+    inputs = np.array(pairs, dtype=host_type)
+    output = np.empty(len(inputs), dtype=host_type)
+    evaluate(inputs, output)
+    np.testing.assert_array_equal(output, np.array([a % b for a, b in pairs], dtype=host_type))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_math_mod_float_vector():
+    @ti.kernel
+    def evaluate(a: ti.f32, b: ti.i32) -> ti.types.vector(2, ti.f32):
+        return ti.math.mod(ti.Vector([a, -a]), b)
+
+    np.testing.assert_array_equal(evaluate(10.25, -3).to_numpy(), [-1.75, -1.25])
+
+
+@pytest.mark.parametrize(
     "a,b",
     [
         (10, 3),
