@@ -2275,7 +2275,7 @@ object whose read method synchronizes one scalar.
 | `nan_count(values, *, method="auto", workspace=None)` | `DeviceCheckResult` | Count NaN values. |
 | `inf_count(values, *, method="auto", workspace=None)` | `DeviceCheckResult` | Count infinite values. |
 | `all_finite(values, *, method="auto", workspace=None)` | `DeviceCheckResult` | Check that all values are finite. |
-| `index_bounds_check(indices, upper, *, lower=0, method="auto", workspace=None)` | `DeviceCheckResult` | Count indices outside `[lower, upper)`. |
+| `index_bounds_check(indices, upper, *, lower=0, method="auto", workspace=None)` | `DeviceCheckResult` | Count integer indices outside `[lower, upper)`. Each finite fractional endpoint is rounded up to preserve the comparison. The resulting bounds must fit signed i32. |
 | `max_abs(values, *, method="auto", workspace=None)` | `DeviceMetricResult` | Compute max absolute value. |
 | `max_abs_delta(values, reference, *, method="auto", workspace=None)` | `DeviceMetricResult` | Compute max absolute difference. |
 
