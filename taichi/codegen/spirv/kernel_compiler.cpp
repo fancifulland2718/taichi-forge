@@ -160,6 +160,8 @@ KernelCompiler::CKDPtr KernelCompiler::compile(
   params.caps = device_caps;
   params.omit_value_names = compile_config.spirv_omit_value_names;
   params.cas32_add_zero = compile_config.vulkan_cas32_add_zero;
+  params.preserve_float_roundtrips =
+      params.arch == Arch::vulkan && !compile_config.fast_math;
   // P1.d + V1: compile_tier-aware SPIR-V opt level.
   //   "fast"     — skip the spvtools optimizer entirely (level 0, 0 passes).
   //                V1 revision: previously capped at level 1 (3 cheap passes),

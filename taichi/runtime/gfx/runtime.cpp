@@ -9063,6 +9063,8 @@ GfxRuntime::RegisterParams run_codegen(
   params.caps = caps;
   params.enable_spv_opt = compile_config.external_optimization_level > 0;
   params.cas32_add_zero = compile_config.vulkan_cas32_add_zero;
+  params.preserve_float_roundtrips =
+      params.arch == Arch::vulkan && !compile_config.fast_math;
   params.vulkan_listgen_reuse = compile_config.vulkan_listgen_reuse;
   spirv::KernelCodegen codegen(std::move(params));
   GfxRuntime::RegisterParams res;

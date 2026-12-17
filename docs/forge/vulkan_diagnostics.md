@@ -129,3 +129,26 @@ y = ti.select(x < ti.i16(0), -x, x)
 This keeps the original width, including -32768 at the negative limit.
 For a positive result of 32768, use an i32 expression and an i32 output.
 Forge does not select this workaround by device name.
+
+### Explicit floating-point round trips
+
+With `fast_math=False`, Forge preserves the intermediate precision of a
+direct Vulkan cast to a narrower float followed by a cast back to the
+original type, for example `ti.f64(ti.f32(x))` for f64 input. The result
+should agree with widening the stored intermediate under the same device
+rounding mode. This does not select a rounding mode, change denormal
+handling or guarantee NaN payloads. With fast math enabled, a driver may
+combine the conversions under the [Vulkan expression evaluation rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#spirvenv-precision-operation).
+
+The strict path protects only the adjacent conversion pair. It negates
+the rounded value before exact widening and reverses the sign afterwards.
+The two arithmetic instructions carry [NoContraction](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#_a_id_decoration_a_decoration).
+No intermediate buffer or synchronization is needed. Updating Forge changes
+the offline cache key for Vulkan kernels with fast math disabled. Regenerate
+precompiled shaders if they rely on the intermediate rounding.
+
+关闭 `fast_math` 时，Vulkan 内核中先窄化再直接转回原浮点类型的表达式保留
+中间精度。相同设备和舍入模式下，结果应与先存入窄类型数组再扩宽一致。
+此约定不指定设备舍入模式、次正规数处理或 NaN 载荷。默认快速数学配置仍允许
+驱动合并转换。升级后，关闭快速数学的 Vulkan 内核会使用新的离线缓存键。
+依赖该行为的旧着色器需要重新导出。

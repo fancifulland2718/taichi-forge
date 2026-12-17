@@ -470,6 +470,7 @@ class TaskCodegen : public IRVisitor {
     bool listgen_reuse{false};
     bool omit_value_names{false};
     bool cas32_add_zero{false};
+    bool preserve_float_roundtrips{false};
   };
 
   const bool use_64bit_pointers = false;
@@ -478,6 +479,7 @@ class TaskCodegen : public IRVisitor {
       : arch_(params.arch),
         caps_(params.caps),
         compact_aot_(params.omit_value_names),
+        preserve_float_roundtrips_(params.preserve_float_roundtrips),
         task_ir_(params.task_ir),
         compiled_structs_(params.compiled_structs),
         snode_to_root_(params.snode_to_root),
@@ -4215,7 +4217,22 @@ class TaskCodegen : public IRVisitor {
         TI_NOT_IMPLEMENTED
       }
     } else if (stmt->op_type == UnaryOpType::cast_value) {
-      val = ir_->cast(dst_type, operand_val);
+      const auto *prev = preserve_float_roundtrips_
+                             ? stmt->operand->cast<UnaryOpStmt>()
+                             : nullptr;
+      if (prev && prev->op_type == UnaryOpType::cast_value &&
+          prev->operand->element_type() == dst_dt && is_real(src_dt) &&
+          is_real(dst_dt) && data_type_bits(src_dt) < data_type_bits(dst_dt)) {
+        // Some drivers fold consecutive FConvert instructions to the input.
+        // Negating on both sides of the exact widening preserves the rounded
+        // value and its zero sign. NoContraction belongs on arithmetic ops.
+        auto neg = ir_->make_value(spv::OpFNegate, src_type, operand_val);
+        ir_->decorate(spv::OpDecorate, neg, spv::DecorationNoContraction);
+        val = ir_->make_value(spv::OpFNegate, dst_type, ir_->cast(dst_type, neg));
+        ir_->decorate(spv::OpDecorate, val, spv::DecorationNoContraction);
+      } else {
+        val = ir_->cast(dst_type, operand_val);
+      }
     } else if (stmt->op_type == UnaryOpType::cast_bits) {
       if (data_type_bits(src_dt) == data_type_bits(dst_dt)) {
         val = ir_->make_value(spv::OpBitcast, dst_type, operand_val);
@@ -8131,6 +8148,7 @@ class TaskCodegen : public IRVisitor {
   spirv::SType args_struct_type_;
   spirv::Value args_buffer_value_;
   bool compact_aot_;
+  bool preserve_float_roundtrips_;
 
   std::unordered_map<std::vector<int>,
                      spirv::SType,
@@ -8601,6 +8619,7 @@ void KernelCodegen::run(TaichiKernelAttributes &kernel_attribs,
     tp.listgen_reuse = params_.vulkan_listgen_reuse;
     tp.omit_value_names = params_.omit_value_names;
     tp.cas32_add_zero = params_.cas32_add_zero;
+    tp.preserve_float_roundtrips = params_.preserve_float_roundtrips;
 
     TaskCodegen cgen(tp);
     auto task_res = [&]() {

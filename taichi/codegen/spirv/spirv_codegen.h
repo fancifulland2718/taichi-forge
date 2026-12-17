@@ -36,6 +36,7 @@ class KernelCodegen {
     bool parallel_codegen{false};
     bool omit_value_names{false};
     bool cas32_add_zero{false};
+    bool preserve_float_roundtrips{false};
     // Cap on workers when parallel_codegen is true. Mirrors
     // CompileConfig::num_compile_threads. Single-task kernels always run
     // serially regardless of this value.
