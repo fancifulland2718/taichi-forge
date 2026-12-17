@@ -182,6 +182,12 @@ ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 
 ## 模型输入与资源
 
+若标量只约束使用它的内核，可声明
+`scope.value("mask", ti.u32, affects_plan=True, kernel_only=True)`。
+录制包含排序的图时，使用该掩码的内核仍要求计划匹配。同一对象上不使用掩码的
+组件可独立绑定。改变掩码后，需要为排序重新录图。数值参数仍在准备阶段绑定。
+若 Python 会依据该值选择操作或控制录制次数，请保留默认的 `kernel_only=False`。
+
 当非负 i32 计数决定图中记录的操作次数时，可用 `scope.dim("steps", affects_plan=True)` 声明。
 定义包保留符号关系，在 Prepare 绑定模型。具体 Graph 记录选定次数。已录制的 Component
 导出时固定该计划值与对应尺寸，更换输入大小不能自动延长原计划。

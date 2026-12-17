@@ -144,6 +144,37 @@ def test_component_can_only_narrow_normal_static_domains():
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_kernel_only_plan_parameters_follow_the_compiled_inputs():
+    from taichi_forge.aot._component_variants import Variant, build_variants
+
+    @ti.data_oriented
+    class Model:
+        def __init__(self):
+            self.mask, self.stride, self.unread = 31, 2, 7
+            scope = ti.experimental.ResourceScope(self)
+            scope.value("mask", ti.i32, affects_plan=True, kernel_only=True)
+            scope.value("unread", ti.i32, affects_plan=True, kernel_only=True)
+            scope.value("stride", ti.i32, affects_plan=True)
+            scope.result = scope.field(ti.i32, shape=())
+            with pytest.raises(ValueError, match="different value declaration"):
+                scope.value("mask", ti.i32, affects_plan=True)
+
+        @ti.kernel
+        def write(self):
+            self.result[None] = self.mask
+
+        def record(self, builder):
+            builder.dispatch(self.write)
+
+    m = Model()
+    family = build_variants([Variant(Component.from_owner(m), m.record)])
+    config, = family.report["requested_configurations"]
+    assert set(config) == {"mask", "stride"}
+    root = family.select({name: getattr(m, name) for name in config})
+    assert set(root.contract["values"]) == {"mask"}
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_kernel_only_policy_preserves_used_guards_without_unrelated_domains(tmp_path):
     from taichi_forge.aot._component import RootOption
     from taichi_forge.aot._component_variants import ComponentBuildError, Variant, build_variants

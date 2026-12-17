@@ -134,12 +134,12 @@ class ResourceScope:
                 previous.schema != declaration.schema
                 or getattr(previous, "plan_extent", None) != getattr(declaration, "plan_extent", None)
                 or getattr(previous, "affects_plan", False) != getattr(declaration, "affects_plan", False)
+                or getattr(previous, "kernel_only", False) != getattr(declaration, "kernel_only", False)
             ) or (
                 isinstance(declaration, StaticValue)
                 and (
                     (None if previous.choices is None else tuple(map(_static_value, previous.choices)))
                     != (None if declaration.choices is None else tuple(map(_static_value, declaration.choices)))
-                    or previous.kernel_only != declaration.kernel_only
                 )
             ):
                 raise ValueError(f"Normal attribute {name!r} already has a different value declaration")
@@ -150,17 +150,19 @@ class ResourceScope:
         )
         del caller
 
-    def value(self, name, dtype, *, affects_plan=False):
+    def value(self, name, dtype, *, affects_plan=False, kernel_only=False):
         """Declare an existing scalar/vector/matrix as a runtime input.
 
         The original owner value remains unchanged. Only entries that read it
         acquire an ABI input; dtype and fixed element shape come from this role.
         A scalar affecting Host graph construction can also guard the recorded
         plan. Its value remains a runtime kernel input, never a specialization.
+        Use kernel_only for a plan guard consumed only by kernels. It must
+        not affect which operations the Host records.
         """
         from taichi_forge.aot._component import RuntimeValue
 
-        self._declare_value(name, RuntimeValue(dtype, affects_plan=affects_plan))
+        self._declare_value(name, RuntimeValue(dtype, affects_plan=affects_plan, kernel_only=kernel_only))
 
     def static(self, name, *, choices, kernel_only=False):
         """Declare finite configuration; kernel-only values cannot control Host recording.

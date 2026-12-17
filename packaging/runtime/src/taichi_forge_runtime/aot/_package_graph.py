@@ -176,12 +176,12 @@ class GraphBuilder:
         self._native_extents = {}
         self._native_owners = {}
 
-    def _record_plan_values(self, owner):
+    def _record_plan_values(self, owner, captured):
         if owner is None:
             return
         schema = self.package._manifest["owners"].get(owner_type(owner), {})
         for name, item in schema.items():
-            if not item.get("affects_plan"):
+            if not item.get("affects_plan") or (item.get("kernel_only") and name not in captured):
                 continue
             spec = dict(name=name, kind="value", dtype=item["dtype"], path=item.get("path", [name]))
             value = _plan_value(owner, spec)
@@ -292,7 +292,7 @@ class GraphBuilder:
                 name, binding = captured[item["name"]]
             names.append(name)
             captures[name] = binding
-        self._record_plan_values(owner)
+        self._record_plan_values(owner, captured)
         self.operations.append(dict(kind="kernel", entry=kernel.symbol, arguments=names))
         self.arguments = arguments
         self._captures, self._constants = captures, constants

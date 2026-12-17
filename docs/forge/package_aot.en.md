@@ -227,6 +227,13 @@ ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 
 ## Model inputs and resources
 
+Use `scope.value("mask", ti.u32, affects_plan=True, kernel_only=True)` for a
+plan parameter read exclusively by kernels. A sort that reads the mask still
+checks the recorded value. Other components on the same owner can bind
+independently. Record the sort again after changing the mask. The numeric
+argument remains a Prepare input. Keep the default `kernel_only=False` when
+Python uses the value to select operations or determine their count.
+
 Use `scope.dim("steps", affects_plan=True)` when a nonnegative i32 count determines
 the number of recorded operations. A definition package carries the symbolic
 dimension into Prepare. Each concrete Graph records the selected count. When

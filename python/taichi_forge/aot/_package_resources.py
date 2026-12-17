@@ -2088,13 +2088,18 @@ def scope_declarations(
                 fail(module, statement, "Value declaration precedes its resource scope")
             args = dict(zip(("name", "dtype"), call.args))
             if len(call.args) > 2 or any(
-                k.arg not in ("name", "dtype", "affects_plan") or k.arg in args for k in call.keywords
+                k.arg not in ("name", "dtype", "affects_plan", "kernel_only") or k.arg in args for k in call.keywords
             ):
                 fail(module, statement, "ResourceScope.value requires explicit name and dtype")
             args.update((k.arg, k.value) for k in call.keywords)
             plan_option = args.pop("affects_plan", ast.Constant(False))
             if not isinstance(plan_option, ast.Constant) or type(plan_option.value) is not bool:
                 fail(module, statement, "ResourceScope.value affects_plan requires a literal bool")
+            kernel_only = args.pop("kernel_only", ast.Constant(False))
+            if not isinstance(kernel_only, ast.Constant) or type(kernel_only.value) is not bool:
+                fail(module, statement, "ResourceScope.value kernel_only requires a literal bool")
+            if kernel_only.value and not plan_option.value:
+                fail(module, statement, "ResourceScope.value kernel_only requires affects_plan=True")
             name = args.get("name")
             if not (
                 set(args) == {"name", "dtype"}
@@ -2117,6 +2122,7 @@ def scope_declarations(
                     type_node=dtype,
                     **({"conditions": dict(conditions)} if conditions else {}),
                     **({"affects_plan": True} if plan_option.value else {}),
+                    **({"kernel_only": True} if kernel_only.value else {}),
                     value_declaration=[statement.lineno, statement.col_offset],
                     scope_allocation=origin(scope),
                 ),

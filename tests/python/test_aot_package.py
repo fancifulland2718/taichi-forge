@@ -30701,6 +30701,52 @@ class Model:
         np.testing.assert_array_equal(a.data.to_numpy(), ((np.arange(7) + 2) & 7) << 1)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, vk_api_version="1.3")
+def test_package_kernel_only_plan_guards_follow_dispatch(tmp_path, monkeypatch):
+    source = """
+import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int):
+        self.n, self.mask, self.steps = n, 15, 2
+        scope = ti.experimental.ResourceScope(self)
+        scope.value('mask', ti.i32, affects_plan=True, kernel_only=True)
+        scope.value('steps', ti.i32, affects_plan=True)
+        scope.out = scope.field(ti.i32, shape=scope.dim('n'), initialization='zero')
+    @ti.kernel
+    def fill(self):
+        for i in range(self.n):
+            self.out[i] = i
+    @ti.kernel
+    def masked(self):
+        for i in range(self.n):
+            self.out[i] = i & self.mask
+    def graph(self, use_mask: bool):
+        builder = ti.graph.GraphBuilder()
+        if use_mask:
+            builder.dispatch(self.masked, template_args={'self': self})
+        else:
+            builder.dispatch(self.fill, template_args={'self': self})
+        return builder.compile()
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk", arch=ti.cfg.arch,
+                                     artifact_format="bc-library" if ti.cfg.arch == ti.cuda else None)
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        model = code.host.Model(19)
+        unmasked, masked = model.graph(False), model.graph(True)
+        model.mask = 3
+        unmasked.run({})
+        np.testing.assert_array_equal(model.out.to_numpy(), np.arange(19))
+        with pytest.raises(ValueError, match="mask"):
+            masked.run({})
+        model.graph(True).run({})
+        np.testing.assert_array_equal(model.out.to_numpy(), np.arange(19) & 3)
+        model.steps = 4
+        with pytest.raises(ValueError, match="steps"):
+            unmasked.run({})
+
+
 def _optional_layout_source():
     source = CONDITIONAL_LAYOUT_SOURCE
     for flag, field in (("first", "extra"), ("second", "other")):

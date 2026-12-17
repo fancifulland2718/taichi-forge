@@ -328,10 +328,15 @@ class _SourceScopeRequired:
 class RuntimeValue:
     dtype: object
     affects_plan: bool = False
+    kernel_only: bool = False
 
     def __post_init__(self):
         if type(self.affects_plan) is not bool:
             raise ValueError("Runtime value affects_plan must be bool")
+        if type(self.kernel_only) is not bool:
+            raise TypeError("Runtime value kernel_only must be bool")
+        if self.kernel_only and not self.affects_plan:
+            raise ValueError("Runtime value kernel_only requires affects_plan=True")
         if self.affects_plan and isinstance(self.dtype, MatrixType):
             raise ValueError("Plan-dependent runtime values currently require scalar types")
 

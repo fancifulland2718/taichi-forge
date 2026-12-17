@@ -1212,7 +1212,8 @@ def compile_component_graph(component, record, *args, initializer=None, setup=No
         configuration = {
             name: spec
             for name, spec in capture.configuration.items()
-            if not getattr(capture._choices.get(name), "kernel_only", False) or name in used_static
+            if (not getattr(capture._choices.get(name), "kernel_only", False) or name in used_static)
+            and (not getattr(capture._plan_values.get(name), "kernel_only", False) or name in contract["values"])
         }
         # Collection membership is a normal Host algorithm choice. Reuse
         # static admission for its length, without adding a Kernel argument.

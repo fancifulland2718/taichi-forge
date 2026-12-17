@@ -1112,7 +1112,9 @@ class OwnerGraph:
                 else:
                     dtype = getattr(ti, item["dtype"])
                 value_type = _InputPresence if item.get("input_presence") else RuntimeValue
-                declarations[attribute] = value_type(dtype, affects_plan=item.get("affects_plan", False))
+                declarations[attribute] = value_type(
+                    dtype, affects_plan=item.get("affects_plan", False), kernel_only=item.get("kernel_only", False)
+                )
                 value = dtype(0) if isinstance(dtype, MatrixType) else (0.0 if item["dtype"].startswith("f") else 0)
             write_member(owner, attribute, value, schema)
         from ._package_optional import project_input_records, project_boolean_groups
