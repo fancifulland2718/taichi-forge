@@ -129,8 +129,9 @@ def test_frexp():
 
 
 @pytest.mark.parametrize("dtype,numpy_type", [(ti.f32, np.float32), (ti.f64, np.float64)])
+@pytest.mark.parametrize("operand", ["direct", "local", "expression"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
-def test_frexp_pair(dtype, numpy_type):
+def test_frexp_pair(dtype, numpy_type, operand):
     if ti.cfg.arch == ti.vulkan and dtype == ti.f64:
         if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
             pytest.skip("Vulkan device lacks shaderFloat64")
@@ -139,8 +140,16 @@ def test_frexp_pair(dtype, numpy_type):
     def split(values: ti.types.ndarray(dtype, 1), mantissa: ti.types.ndarray(dtype, 1),
               exponent: ti.types.ndarray(ti.i32, 1)):
         for i in values:
-            a, b = ti.frexp(values[i])
-            mantissa[i], exponent[i] = a, b
+            if ti.static(operand == "direct"):
+                a, b = ti.frexp(values[i])
+                mantissa[i], exponent[i] = a, b
+            elif ti.static(operand == "local"):
+                value = values[i]
+                a, b = ti.frexp(value)
+                mantissa[i], exponent[i] = a, b
+            else:
+                a, b = ti.frexp(values[i] * 1.0)
+                mantissa[i], exponent[i] = a, b
 
     limits = np.finfo(numpy_type)
     x = np.array([0., 1., -1., -0.125, 1.75, -limits.tiny, limits.max], numpy_type)
