@@ -1379,6 +1379,7 @@ class _GraphStructuredTelemetryArena:
         self._pipeline_definition = pipeline_definition
         self._pipeline_definition_cache = None
         self._bounded_sources_cache = None
+        self._snapshots_ready = False
         self.capacity = _graph_slot_capacity(
             capacity
             if capacity is not None
@@ -1494,24 +1495,44 @@ class _GraphStructuredTelemetryArena:
                 ),
                 None,
             )
-            bounded_sources = self._bounded_sources()
 
-        # Compile the two opt-in snapshot kernels without launching them. The
-        # canonical ndarray specialization is shared by later telemetry slots;
-        # the temporary source only supplies the exact scalar/vector ABI.
-        if destination is not None and self.nodes:
-            source = ScalarNdarray(i32, ())
-            _pack_structured_submission_telemetry._primal.ensure_compiled(
-                source, source, source, destination, 0
-            )
-        if destination is not None and any(
-            item["count_source"] == "device_extent" for item in bounded_sources
-        ):
+        if destination is not None:
+            self.prepare_snapshots(destination)
+        return self
+
+    def prepare_snapshots(self, destination, arguments=None):
+        # The transaction holds a shared lifecycle guard. A first compilation
+        # can retire definitions and must finish before acquiring that guard.
+        if self._snapshots_ready or destination is None:
+            return
+        sources = {}
+        for node in self.nodes:
+            names = (node.predicate, node.counter, node.status or node.counter)
+            if arguments is not None:
+                inputs = tuple(arguments[name] for name in names)
+            else:
+                # Public prewarming has no live inputs. Use the declared
+                # ranks, including mixed scalar and singleton controls.
+                ranks = {
+                    arg.name: arg.field_dim
+                    for part in (node._condition, node._chunks.get(1))
+                    for dispatch in getattr(part, "recording_dispatches", ())
+                    for arg in dispatch.args
+                    if arg.name in names
+                }
+                if not all(name in ranks for name in names):
+                    return  # A provider can resolve these at first submit.
+                for rank in ranks.values():
+                    if rank not in sources:
+                        sources[rank] = ScalarNdarray(i32, (1,) * rank)
+                inputs = tuple(sources[ranks[name]] for name in names)
+            _pack_structured_submission_telemetry._primal.ensure_compiled(*inputs, destination, 0)
+        if any(item["count_source"] == "device_extent" for item in self._bounded_sources()):
             extent_state = ScalarNdarray(i32, (2,))
             _pack_bounded_pipeline_telemetry._primal.ensure_compiled(
                 extent_state, destination, 0
             )
-        return self
+        self._snapshots_ready = True
 
     def _read_slot(
         self,
@@ -4243,6 +4264,7 @@ def structured_control_capabilities():
             and not impl.current_cfg().vulkan_dispatch_cache
         )
         native = vulkan_runtime_mode_qualified
+        branch_native = native
         primitive = "vulkan_dispatch_indirect"
         rhi_primitive_compiled = True
         rhi_primitive_qualified = True
@@ -4300,11 +4322,7 @@ def structured_control_capabilities():
         )
         if nested_native:
             nested_async_route = "vulkan_conditional_replay"
-        reason = (
-            "vulkan_if_switch_runtime_not_compiled"
-            if vulkan_runtime_mode_qualified
-            else "vulkan_runtime_mode_disables_graph_replay"
-        )
+        reason = structured_submit_reason
     else:
         reason = "device_control_is_gpu_only"
     portable_while = (
@@ -6117,6 +6135,98 @@ def _while_upgrade_status(arch, mode, requested_recipe=None):
             f"Graph while native CUDA lowering unavailable: {reason}"
         )
     return False, reason
+
+
+@kernel_impl.kernel
+def _branch_packet(
+    selector: ndarray_type.ndarray(dtype=i32),
+    domain: ndarray_type.ndarray(ndim=1),
+    packet: ndarray_type.ndarray(dtype=u32, ndim=1),
+    index: i32,
+    cases: i32,
+    block: i32,
+):
+    # A negative case count denotes a nonzero test. For a switch the
+    # optional last arm handles both negative and out-of-range selectors.
+    for _ in range(1):
+        value = selector[impl.static([0] * len(selector.shape))]
+        selected = value
+        if cases < 0:
+            selected = ops.cast(value == 0, i32)
+        elif value < 0 or value >= cases:
+            selected = cases
+        packet[0] = 0
+        if selected == index and domain.shape[0] > 0:
+            # The Vulkan range task strides by the actual dispatch width.
+            # Cap at the portable grid limit even for very large arrays.
+            packet[0] = ops.cast(ops.min((domain.shape[0] - 1) // block + 1, 65535), u32)
+        packet[1] = 1
+        packet[2] = 1
+
+
+def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, cases):
+    """Gate flat array loops with the same indirect launches in JIT and AOT."""
+    cfg = impl.current_cfg()
+    if (branches is None or condition._component_capture is not None
+            or cfg.kernel_profiler or cfg.vulkan_dispatch_cache):
+        return None
+    control = next(
+        (arg for d in getattr(compiled_condition, "recording_dispatches", ())
+         for arg in d.args if arg.name == selector and arg.tag == ArgKind.NDARRAY),
+        None,
+    )
+    if control is None or control.element_shape or str(control.dtype()) != "i32":
+        return None
+    metadata = branches.compiled_graph._dispatch_metadata
+    if len(metadata) != len(branches.recording_dispatches) or branches.source_native_count:
+        return None
+    launches = []
+    for desc, dispatch in zip(metadata, branches.recording_dispatches):
+        domain = desc.get("iteration_domain") or {}
+        ids = domain.get("arg_id", ())
+        if (domain.get("kind") != "external_tensor" or len(ids) != 1
+                or dispatch.dispatch_packet is not None
+                or any(arg.tag != ArgKind.NDARRAY for arg in dispatch.args)):
+            return None
+        array = dispatch.args[ids[0]]
+        if array.field_dim != 1 or array.element_shape:
+            return None
+        tasks = tuple(impl.get_runtime().prog._kernel_task_manifest(dispatch.kernel))
+        if len(tasks) != 1 or tasks[0]["task_type"] != "range_for" or not tasks[0]["selected_block_size"]:
+            return None
+        launches.append((array, int(tasks[0]["selected_block_size"])))
+    # Publish all packets before running a body, even if it updates a
+    # control resource. The selected command stream owns its private packets.
+    region = condition.create_sequential(private_scope=True)
+    packets = []
+    count = region.private_scalar("cases", i32, cases)
+    for index, (array, block) in enumerate(launches):
+        packet = region.private_ndarray(f"gate_{index}", u32, 3, exclusive_submission=False)
+        packets.append(packet)
+        region.dispatch(
+            _branch_packet, control, array, packet,
+            region.private_scalar(f"index_{index}", i32, index), count,
+            region.private_scalar(f"block_{index}", i32, block),
+        )
+    for packet, dispatch, desc in zip(packets, branches.recording_dispatches, metadata):
+        region._record_indirect_dispatch(dispatch.kernel, dispatch.args, packet, desc["dispatch_label"])
+    return _compile_plain_sequential_runtime_node((region,), name="vulkan_branch")
+
+
+def _select_branch_lowering(node, condition, selector, kind, cases, mode, recipe):
+    arch = impl.current_cfg().arch
+    node._vulkan_branch = None
+    if arch == _ti_core.Arch.vulkan and mode in ("auto", "native_required"):
+        if not node._has_nested_control and all(n == 1 for n in node._native_branch_dispatch_counts):
+            node._vulkan_branch = _vulkan_branch_sequence(
+                condition, node._condition, node._native_branches, selector, cases
+            )
+        if node._vulkan_branch is not None:
+            return True, "vulkan_indirect"
+        if mode == "native_required":
+            raise TaichiRuntimeError(f"Graph {kind} requires a flat Vulkan array range kernel per branch")
+        return False, "unsupported_vulkan_branch"
+    return _cuda_branch_upgrade_status(arch, mode, kind, requested_recipe=recipe)
 
 
 def _cuda_branch_upgrade_status(arch, mode, kind, requested_recipe=None):
@@ -8452,11 +8562,8 @@ class _CompiledIfGraphNode:
         )
         arch = impl.current_cfg().arch
         self._native_upgrade_eligible, self._native_upgrade_reason = (
-            _cuda_branch_upgrade_status(
-                arch,
-                lowering_mode,
-                "if",
-                requested_recipe=_control_recipe,
+            _select_branch_lowering(
+                self, condition, predicate, "if", -1, lowering_mode, _control_recipe
             )
         )
         self._cuda_control_lowering = (
@@ -8476,6 +8583,9 @@ class _CompiledIfGraphNode:
             *(node.temporary_runtime_arg_names for node in nodes)
         )
         self.fixed_runtime_args = _merge_fixed_runtime_args(nodes)
+        if self._vulkan_branch is not None:
+            self.fixed_runtime_args.update(self._vulkan_branch.fixed_runtime_args)
+            nodes = (*nodes, self._vulkan_branch)
         self.recording_runtime_arg_names = frozenset().union(
             *(node.recording_runtime_arg_names for node in nodes)
         )
@@ -8535,9 +8645,14 @@ class _CompiledIfGraphNode:
 
     @property
     def supports_native_submission(self):
-        return self.lowering_mode == "native_required" and self._native_upgrade_eligible
+        return self._native_upgrade_eligible and (
+            self._vulkan_branch is not None or self.lowering_mode == "native_required"
+        )
 
     def _run_native_branch(self, context):
+        if self._vulkan_branch is not None:
+            self._vulkan_branch.run(context)
+            return True
         if self._native_branches is None:
             return False
         predicate_object = context.runtime_args()[self.predicate]
@@ -8570,7 +8685,7 @@ class _CompiledIfGraphNode:
     def run_for_submission(self, context, temporaries=None):
         if not self.supports_native_submission:
             raise TaichiRuntimeError(
-                "Graph if submission requires native_required CUDA lowering"
+                "Graph if submission requires a device-side branch lowering"
             )
         self._last_report = None
         self._pending_report = None
@@ -8612,7 +8727,7 @@ class _CompiledIfGraphNode:
             self._pending_report = (
                 runtime_args[self.predicate],
                 arch,
-                self._cuda_control_lowering,
+                "vulkan_indirect" if self._vulkan_branch is not None else self._cuda_control_lowering,
             )
             return
         self._pending_report = None
@@ -8692,12 +8807,12 @@ class _CompiledIfGraphNode:
             control_inputs=self.control_inputs,
             encoded_dispatch_count=(
                 sum(self._native_branch_dispatch_counts)
-                if lowering == "cuda_masked_bounded_graph"
+                if lowering in ("cuda_masked_bounded_graph", "vulkan_indirect")
                 else selected_dispatches
             ),
             masked_dispatch_count=(
                 sum(self._native_branch_dispatch_counts) - selected_dispatches
-                if lowering == "cuda_masked_bounded_graph"
+                if lowering in ("cuda_masked_bounded_graph", "vulkan_indirect")
                 else 0
             ),
         )
@@ -8705,6 +8820,8 @@ class _CompiledIfGraphNode:
 
     def invalidate_runtime(self, preserve_executables=False):
         self._pending_report = None
+        if self._vulkan_branch is not None:
+            self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
         if preserve_executables:
             self._native_jit_cache.retire_snode_tree_runtime_state()
         else:
@@ -8877,11 +8994,8 @@ class _CompiledSwitchGraphNode:
         self._native_default_branch = -1 if default_region is None else len(branches)
         arch = impl.current_cfg().arch
         self._native_upgrade_eligible, self._native_upgrade_reason = (
-            _cuda_branch_upgrade_status(
-                arch,
-                lowering_mode,
-                "switch",
-                requested_recipe=_control_recipe,
+            _select_branch_lowering(
+                self, condition, selector, "switch", len(branches), lowering_mode, _control_recipe
             )
         )
         self._cuda_control_lowering = (
@@ -8901,6 +9015,9 @@ class _CompiledSwitchGraphNode:
             *(node.temporary_runtime_arg_names for node in nodes)
         )
         self.fixed_runtime_args = _merge_fixed_runtime_args(nodes)
+        if self._vulkan_branch is not None:
+            self.fixed_runtime_args.update(self._vulkan_branch.fixed_runtime_args)
+            nodes = (*nodes, self._vulkan_branch)
         self.recording_runtime_arg_names = frozenset().union(
             *(node.recording_runtime_arg_names for node in nodes)
         )
@@ -8963,9 +9080,14 @@ class _CompiledSwitchGraphNode:
 
     @property
     def supports_native_submission(self):
-        return self.lowering_mode == "native_required" and self._native_upgrade_eligible
+        return self._native_upgrade_eligible and (
+            self._vulkan_branch is not None or self.lowering_mode == "native_required"
+        )
 
     def _run_native_branch(self, context):
+        if self._vulkan_branch is not None:
+            self._vulkan_branch.run(context)
+            return True
         if self._native_branches is None:
             return False
         selector_object = context.runtime_args()[self.selector]
@@ -8998,7 +9120,7 @@ class _CompiledSwitchGraphNode:
     def run_for_submission(self, context, temporaries=None):
         if not self.supports_native_submission:
             raise TaichiRuntimeError(
-                "Graph switch submission requires native_required CUDA lowering"
+                "Graph switch submission requires a device-side branch lowering"
             )
         self._last_report = None
         self._pending_report = None
@@ -9040,7 +9162,7 @@ class _CompiledSwitchGraphNode:
             self._pending_report = (
                 runtime_args[self.selector],
                 arch,
-                self._cuda_control_lowering,
+                "vulkan_indirect" if self._vulkan_branch is not None else self._cuda_control_lowering,
             )
             return
         self._pending_report = None
@@ -9120,12 +9242,12 @@ class _CompiledSwitchGraphNode:
             control_inputs=self.control_inputs,
             encoded_dispatch_count=(
                 sum(self._native_branch_dispatch_counts)
-                if lowering == "cuda_masked_bounded_graph"
+                if lowering in ("cuda_masked_bounded_graph", "vulkan_indirect")
                 else selected_dispatches
             ),
             masked_dispatch_count=(
                 sum(self._native_branch_dispatch_counts) - selected_dispatches
-                if lowering == "cuda_masked_bounded_graph"
+                if lowering in ("cuda_masked_bounded_graph", "vulkan_indirect")
                 else 0
             ),
         )
@@ -9133,6 +9255,8 @@ class _CompiledSwitchGraphNode:
 
     def invalidate_runtime(self, preserve_executables=False):
         self._pending_report = None
+        if self._vulkan_branch is not None:
+            self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
         if preserve_executables:
             self._native_jit_cache.retire_snode_tree_runtime_state()
         else:
@@ -16836,6 +16960,9 @@ class Sequential:
         label = _normalize_dispatch_label(label)
         kernel_cpp = gen_cpp_kernel(kernel_fn, args, template_args=template_args)
         unzipped_args = flatten_args(args)
+        return self._record_indirect_dispatch(kernel_cpp, unzipped_args, dispatch_packet, label)
+
+    def _record_indirect_dispatch(self, kernel_cpp, unzipped_args, dispatch_packet, label):
         self._bind_declared_private_args((*unzipped_args, dispatch_packet))
         self._items.append(
             (
@@ -19558,7 +19685,7 @@ class Graph:
         application arrays and Fields require explicit dependencies.
 
         Declare replay-only ``i32/u32/i64/u64`` (also ``f32/f64`` on qualified
-        CUDA runtimes) names in ``mutable_parameters`` to
+        CUDA and Vulkan domains) names in ``mutable_parameters`` to
         supply them via ``submit(values={...})``. Every declared value is required
         on every submit. CUDA permits one in-flight use per parameterized
         instance; Vulkan stages each admitted queue slot separately. Prepare
@@ -20443,6 +20570,10 @@ class Graph:
                         entrypoint="Graph.submit",
                         binding_version=binding_version,
                     )
+                    if telemetry_lease is not None:
+                        submission_instance._structured_telemetry_arena.prepare_snapshots(
+                            telemetry_lease.recorder._storage, prepared.arguments
+                        )
                     queue_before = (
                         _queue_submission_snapshot() if telemetry_enabled else None
                     )

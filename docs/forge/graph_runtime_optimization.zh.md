@@ -157,7 +157,11 @@ host WHILE 使用执行计划版本 26，frontend/native 需匹配私有 ABI 144
 - CPU 在 compiled dispatch 上使用精确 host control。
 - 合格 flat CUDA control 在支持的 Driver API 12.8+ runtime 上使用 conditional Graph；
   较旧且可 capture 的 runtime 可使用有界 masked control。后者保留逻辑结果，但可能仍 issue 非活跃 task。
-- Vulkan 原生 replay 支持有界 while，不支持原生 if/switch。单 region 最多八个 chunk，
+- Vulkan 在 JIT 和 AOT 中可直接在设备上选择单层 `if` 和 `switch`。选择器使用单元素 i32 数组，
+  每个分支包含一个遍历一维标量数组的 range 任务，参数均为数组。未选分支发射零个工作组。
+  其他形状在 `auto` 下沿用主机选择。显式查询分支统计可能读回选择器。
+  profiler 或 dispatch cache 开启时不使用间接执行。
+- Vulkan 原生 replay 支持有界 while。单 region 最多八个 chunk，
   每个最多 64 轮、合计 512 轮；profiler/dispatch-cache 配置可能阻止该路径。
 - GPU 可异步执行的二层形状是 outer while 内含一个或更多有序 inner while，间隔为合格 dispatch/action。
   不单独限制 region 数量；结构控制能力 schema 9 在路线可用时报告

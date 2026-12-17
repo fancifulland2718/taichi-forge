@@ -4435,8 +4435,8 @@ def test_structured_control_capabilities_separate_rhi_and_runtime_paths():
         assert device["runtime_path_compiled"]
         assert device["runtime_path_qualified"]
         assert device["while"]
-        assert not device["if"]
-        assert not device["switch"]
+        assert device["if"]
+        assert device["switch"]
         assert device["structured_submit"]
         assert device["structured_submit_reason"] == "none"
         assert device["compound_structured_submit"]
@@ -4509,7 +4509,7 @@ def test_structured_control_capabilities_separate_rhi_and_runtime_paths():
         assert not device["chained_runtime_qualified"]
         assert device["chained_max_encoded_dispatches"] == 256
         assert device["max_control_bytes_per_slot"] == 64 * 1024
-        assert device["unsupported_reason"] == ("vulkan_if_switch_runtime_not_compiled")
+        assert device["unsupported_reason"] == "none"
     else:
         assert capabilities["backend"] == "cpu"
         assert not device["conditional_rendering_available"]

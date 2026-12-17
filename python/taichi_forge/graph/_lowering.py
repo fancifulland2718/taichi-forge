@@ -882,6 +882,10 @@ def _parallel(context, node):
 def _branch(context, node):
     from taichi_forge.graph._graph import _CompiledIfGraphNode
 
+    if context.arch == core.Arch.vulkan and node._vulkan_branch is not None:
+        _node(context, node._condition)
+        _node(context, node._vulkan_branch)
+        return
     is_if = isinstance(node, _CompiledIfGraphNode)
     selector = node.predicate if is_if else node.selector
     fallback = node._else if is_if else node._default

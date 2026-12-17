@@ -195,7 +195,12 @@ Important current boundaries:
 - Eligible flat CUDA control uses conditional Graphs on supported Driver API
   12.8+ runtimes; older capture-capable runtimes can use bounded masked control.
   Masking preserves logical results but may still issue inactive tasks.
-- Vulkan supports bounded native while replay, not native if/switch. A region
+- Vulkan can select flat `if` and `switch` branches on device in JIT and AOT.
+  Use an i32 singleton selector and one array-only range task per arm over a
+  one-dimensional scalar array. Inactive arms dispatch zero groups. Other shapes
+  retain the portable host path in `auto`. Explicitly querying branch statistics
+  may read the selector back. Profiler and dispatch cache disable indirect replay.
+- Vulkan supports bounded native while replay. A region
   is limited to eight chunks of at most 64 iterations each (512 total).
   Profiler/dispatch-cache configurations can prevent this replay route.
 - The supported asynchronous depth-two GPU shape is an outer while containing
