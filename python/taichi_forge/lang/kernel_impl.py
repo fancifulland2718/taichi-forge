@@ -871,6 +871,8 @@ class TaichiCallableTemplateMapper:
     @staticmethod
     def extract_arg(arg, anno, arg_name):
         if isinstance(anno, template):
+            if type(arg) in (bool, int, float):
+                return arg
             # Import lazily: field.py and kernel_impl.py participate in the
             # frontend import cycle.
             from taichi_forge.lang.field import Field  # pylint: disable=C0415
@@ -1182,11 +1184,14 @@ class TaichiCallableTemplateMapper:
 
     @staticmethod
     def _make_cache_key(value):
-        if isinstance(value, tuple):
-            return tuple(
-                TaichiCallableTemplateMapper._make_cache_key(item) for item in value
-            )
-        if isinstance(value, list):
+        # Python equates True, 1 and 1.0, and both signs of zero. Preserve
+        # the same compile-time identity as inline IR without altering the
+        # raw argument features consumed by lowering.
+        if type(value) in (bool, int, float):
+            return scalar_key(value)
+        if isinstance(value, np.generic) and value.dtype.kind in "biuf":
+            return (type(value), value.tobytes())
+        if isinstance(value, (tuple, list)):
             return tuple(
                 TaichiCallableTemplateMapper._make_cache_key(item) for item in value
             )

@@ -1,6 +1,9 @@
 import gc
 import weakref
 
+import numpy as np
+import pytest
+
 from taichi_forge.lang.kernel_arguments import KernelArgument
 from taichi_forge.lang.kernel_impl import TaichiCallableTemplateMapper
 
@@ -68,8 +71,6 @@ def test_callable_template_mapper_numpy():
         KernelArgument(ti.template(), ti.template()),
         KernelArgument(ti.types.ndarray(), ti.types.ndarray()),
     )
-
-    import numpy as np
 
     mapper = TaichiCallableTemplateMapper(annotations, (0, 1, 2))
     assert mapper.lookup((0, 0, np.ones(shape=(1, 2, 3), dtype=np.float32)))[0] == 0
@@ -205,3 +206,56 @@ def test_callable_template_mapper_prunes_dead_field_identities():
     second = ti.field(ti.i32, shape=4)
     assert mapper.lookup((second,))[0] == 1
     assert len(mapper.mapping) == 1
+
+
+@test_utils.test(arch=ti.cpu)
+def test_template_numeric_keys_keep_features_and_nested_weak_references():
+    mapper = TaichiCallableTemplateMapper((KernelArgument(ti.template(), "arg"),), (0,))
+    field = ti.field(ti.i32, shape=1)
+    values = (True, 1, 1.0, np.bool_(True), np.int32(1), np.float32(1), np.float64(1),
+              0.0, -0.0, np.float32(0.0), np.float32(-0.0))
+    for index, value in enumerate(values):
+        identity, features = mapper.lookup(((field, (value,)),))
+        assert identity == index
+        assert features[0][1][0] is value
+        assert mapper.lookup(((field, (type(value)(value),)),))[0] == identity
+
+    ref = weakref.ref(field)
+    del field
+    gc.collect()
+    assert ref() is None
+    mapper.lookup(((ti.field(ti.i32, shape=1), (1,)),))
+    assert len(mapper.mapping) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=True)
+def test_template_scalar_identity_and_reuse(reverse):
+    @ti.kernel
+    def add(value: ti.template(), inc: ti.i32) -> ti.i32:
+        return ti.cast(value + inc, ti.i32)
+
+    @ti.kernel
+    def classify(value: ti.template()) -> ti.i32:
+        if ti.static(type(value[0][0]) == bool):
+            return 1
+        elif ti.static(type(value[0][0]) == int):
+            return 2
+        else:
+            return 3
+
+    @ti.kernel
+    def signed(value: ti.template()) -> ti.f32:
+        return value
+
+    # Adjacent integers cannot all be represented by f32 beyond 2**24.
+    step = -1 if reverse else 1
+    for _ in range(2):
+        for value in [16777216, 16777216.0, 16777218.0, 16777218][::step]:
+            expected = value + 1 if type(value) is int else int(np.float32(value) + np.float32(1))
+            assert add(value, 1) == expected
+        for value in [True, 1, 1.0][::step]:
+            assert classify(((value,),)) == {bool: 1, int: 2, float: 3}[type(value)]
+        for value in [0.0, -0.0][::step]:
+            assert np.signbit(signed(value)) == np.signbit(value)
+        assert [len(k._primal.mapper.mapping) for k in (add, classify, signed)] == [4, 3, 2]
