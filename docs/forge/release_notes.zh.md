@@ -43,6 +43,9 @@
 - 如需指定 cuBLAS 或 cuSPARSE，可在启动 Python 前把 `TI_CUBLAS_LIBRARY_PATH` 或 `TI_CUSPARSE_LIBRARY_PATH` 设为具体库文件。显式加载失败时会给出相应文件名。CUDA 对同步 warp 指令的最低 PTX 版本已覆盖 `activemask`。
 - [执行诊断](execution_diagnostics.zh.md)可分别观察主机提交、Graph 重放和设备任务耗时。遇到故障时请在重置 Runtime 前收集报告。完成票据可以标识提交，仅凭票据无法定位出错指令。
 - AOT 导出保留固定布局中的静态排除条件，支持独立 owner 序列的重新绑定。已独立导出的成员函数修改算式后，可沿用记录的类型接口重建函数体。
+- 指定 `source_root` 和目录缓存后，[统一 AOT 导出](package_aot.zh.md)默认先尝试局部重建。只改算式时，可单独更新符合条件的函数实现。返回结构或资源绑定改变时会重新检查相关入口。用 `TI_AOT_BUILD_LOG=1` 查看实际范围。
+- 普通 JIT 在单次内核编译中默认[复用符合条件的标量函数前端 IR](cache_compile.zh.md)。可通过 `ti.init(inline_ir_cache=False)` 关闭。
+- Vulkan Prepare 根据选定任务实际读取的数组形状和布局复用代码。独立 Runtime 默认启用离线缓存，可用 `TI_OFFLINE_CACHE_FILE_PATH` 选择目录，或用 `TI_OFFLINE_CACHE=0` 关闭。复用设备代码后仍需绑定当前实例的数组和图资源。
 - Windows 已验证 x64 和 RTX 5090 的 CUDA/Vulkan。8×8 和 9×9 块逆也已在 AMD Radeon 核显（设备 ID 0x13c0，驱动 32.0.21045.16010）上通过实测，包括 Vulkan 专用包和统一 LLVM 包的 AOT 特化调用。
 
 ### 从 0.7.2 升级
