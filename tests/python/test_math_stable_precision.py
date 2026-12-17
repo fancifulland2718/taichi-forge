@@ -25,6 +25,7 @@ def test_ordered_double_roots(fp):
         ((3, -2, 1, 1), [1/3, 1]),
         ((9, -3, 1, 0), [1/3, 1/3]),
         ((1, -1 - h/2, 1 + h, h*h/4), [1, 1 + h]),
+        ((1, -1, 1 - 2.0**-52, 2.0**-52), [1 - 2.0**-26, 1 + 2.0**-26]),
         ((1, 0, 1, -1), [np.inf, np.inf]),
     ):
         np.testing.assert_allclose(roots(*args).to_numpy(), expected, rtol=4e-16, atol=0)
@@ -46,6 +47,39 @@ def test_double_quaternion_range():
     np.testing.assert_allclose(check([1, 0.75, 0, 0]).to_numpy(), [0.64, 0.8, 1, 0, 1, 1], atol=2e-16, rtol=3e-16)
     np.testing.assert_array_equal(check([0, 0, 0, 0]).to_numpy(), [1, 1, 0, 0, 0, 0])
     assert check([np.inf, 0, 0, 0])[4] == 0
+
+    @ti.kernel
+    def rotated_y(q: vec) -> ti.f64:
+        unit, _ = ti.math.rotation.normalize(q)
+        return ti.math.rotation.rotate(unit, ti.Vector([0., 1., 0.], dt=ti.f64))[1]
+
+    h = 2.0**-26
+    expected = -h * (2 + h) / (1 + (1 + h)**2)
+    np.testing.assert_allclose(rotated_y([1, 1 + h, 0, 0]), expected, atol=1.e-15, rtol=0)
+
+
+@pytest.mark.parametrize("dt,default,threshold_exp", [
+    (ti.f32, ti.f32, 12), (ti.f64, ti.f32, 26), (ti.f64, ti.f64, 26),
+])
+@test_utils.test(**_ARCH)
+def test_equal_endpoint_norm_increments(dt, default, threshold_exp):
+    ti.init(arch=ti.lang.impl.current_cfg().arch, default_fp=default, fast_math=False,
+            offline_cache=False, enable_fallback=False)
+
+    @ti.kernel
+    def increments(h: dt, eps: dt) -> ti.types.vector(2, dt):
+        p = ti.Vector([dt(1.), dt(0.)])
+        across = ti.math.stable.smooth_increment(p, ti.Vector([dt(-2.), h]), eps)
+        along = ti.math.stable.smooth_increment(p, ti.Vector([dt(0.), h]), eps)
+        return ti.Vector([across.delta, along.delta])
+
+    for epsilon in (0., 1.):
+        for n in range(threshold_exp - 4, 30 if dt == ti.f32 else 53):
+            h = 2.0**-n
+            s = 1 + epsilon**2
+            expected = h*h / (np.sqrt(s + h*h) + np.sqrt(s))
+            np.testing.assert_allclose(increments(h, epsilon).to_numpy(), expected,
+                                       rtol=5e-7 if dt == ti.f32 else 1e-15, atol=0)
 
 
 @pytest.mark.parametrize("dt,exponents", [(ti.f32, (80, 100)), (ti.f64, (560, 600))])
