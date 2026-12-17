@@ -59,12 +59,14 @@ RhiResult report_creation_failure(Device &device,
 VkDescriptorBindingFlags descriptor_binding_flags(
     const VulkanResourceSet::Binding &binding,
     const VulkanCapabilities &caps) {
-  const bool array =
-      std::holds_alternative<VulkanResourceSet::BufferArray>(binding.res);
-  const bool buffer = binding.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                      binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  return ((array && caps.descriptor_storage_buffer_update_after_bind) ||
-          (!array && caps.descriptor_update_after_bind && buffer))
+  // A set can mix ordinary UBOs with update-after-bind SSBOs. Only graph
+  // descriptor patching requires both features to be enabled together.
+  const bool update_after_bind =
+      (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+       caps.descriptor_storage_buffer_update_after_bind) ||
+      (binding.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+       caps.descriptor_update_after_bind);
+  return update_after_bind
              ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
                    (caps.descriptor_binding_partially_bound
                         ? VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT

@@ -162,12 +162,13 @@ TEST(GfxAotValidation, StorageLimitPreservesFirstFailureAtThirdTask) {
   const auto kernels = runtime.debug_registered_kernel_count();
   const auto pipelines = runtime.debug_unique_pipeline_count();
   for (bool uab : {false, true}) {
-    if (uab && !original.descriptor_update_after_bind)
+    if (uab && !original.descriptor_storage_buffer_update_after_bind)
       continue;
     gfx::AotKernelRegistration registration;
     // Only task 2 needs a descriptor. Reduce the effective limits on this
     // private device for one request, then retry with normal device limits.
-    limits.descriptor_update_after_bind = uab;
+    limits.descriptor_update_after_bind = false;
+    limits.descriptor_storage_buffer_update_after_bind = uab;
     limits.max_per_stage_descriptor_storage_buffers = 0;
     if (uab)
       limits.max_per_stage_descriptor_update_after_bind_storage_buffers = 0;

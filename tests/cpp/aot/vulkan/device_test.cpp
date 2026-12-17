@@ -1313,18 +1313,117 @@ TEST(VulkanDescriptorSetTest, LayoutCacheDistinguishesBindingFlags) {
   auto &caps = device->vk_caps();
   if (!caps.descriptor_storage_buffer_update_after_bind)
     GTEST_SKIP() << "Storage update-after-bind unavailable";
-  const bool previous = caps.descriptor_update_after_bind;
   caps.descriptor_update_after_bind = false;
-  vulkan::VulkanResourceSet scalar(device), array(device), duplicate(device);
+  vulkan::VulkanResourceSet scalar(device), array(device), uniform(device);
   scalar.rw_buffer(0, kDeviceNullAllocation);
   array.rw_buffer_array(0, {kDeviceNullAllocation});
-  duplicate.rw_buffer_array(0, {kDeviceNullAllocation});
-  const auto scalar_layout = device->get_desc_set_layout(scalar);
-  const auto array_layout = device->get_desc_set_layout(array);
-  EXPECT_NE(scalar_layout, array_layout);
-  EXPECT_EQ(device->get_desc_set_layout(duplicate), array_layout);
-  caps.descriptor_update_after_bind = previous;
+  uniform.buffer(0, kDeviceNullAllocation);
+  const auto storage_layout = device->get_desc_set_layout(scalar);
+  const auto uniform_layout = device->get_desc_set_layout(uniform);
+  EXPECT_EQ(device->get_desc_set_layout(array), storage_layout);
+  caps.descriptor_storage_buffer_update_after_bind = false;
+  EXPECT_NE(device->get_desc_set_layout(scalar), storage_layout);
+  EXPECT_EQ(device->get_desc_set_layout(uniform), uniform_layout);
 }
+
+class VulkanMixedStorageTest : public testing::TestWithParam<uint32_t> {};
+
+TEST_P(VulkanMixedStorageTest, OrdinaryUniformWithIndependentStorageBuffers) {
+  if (!vulkan::is_vulkan_api_available())
+    GTEST_SKIP() << "Vulkan unavailable";
+  vulkan::VulkanDeviceCreator creator({});
+  auto *device = creator.device();
+  auto &caps = device->vk_caps();
+  const uint32_t count = GetParam();
+  if (!caps.descriptor_storage_buffer_update_after_bind ||
+      caps.max_per_stage_descriptor_update_after_bind_storage_buffers < count ||
+      caps.max_descriptor_set_update_after_bind_storage_buffers < count)
+    GTEST_SKIP() << "Requires " << count << " update-after-bind SSBOs";
+
+  // Match the ray tracing task ABI. Binding 1 is vacant. Each SSBO is a
+  // separate binding and writes one distinct range of the output allocation.
+  constexpr uint32_t lanes = 128;
+  DeviceCapabilityConfig features;
+  features.set(DeviceCapability::spirv_version, 0x10300);
+  spirv::IRBuilder ir(Arch::vulkan, &features);
+  ir.init_header();
+  const auto u32 = ir.u32_type();
+  std::vector<std::tuple<spirv::SType, std::string, size_t>> fields{
+      {u32, "seed", 0}};
+  const auto args =
+      ir.uniform_struct_argument(ir.create_struct_type(fields), 0, 0, "args");
+  std::vector<spirv::Value> outputs;
+  for (uint32_t i = 0; i < count; ++i)
+    outputs.push_back(ir.buffer_argument(u32, 0, i + 2, "out"));
+  const auto fn = ir.new_function();
+  ir.start_function(fn);
+  const auto seed = ir.make_access_chain(
+      ir.get_pointer_type(u32, spv::StorageClassUniform), args, {0});
+  const auto lane = ir.get_global_invocation_id(0);
+  const auto base = ir.add(ir.load_variable(seed, u32), lane);
+  for (uint32_t i = 0; i < count; ++i) {
+    ir.store_variable(ir.struct_array_access(u32, outputs[i], lane),
+                      ir.add(base, ir.uint_immediate_number(u32, i * lanes)));
+  }
+  ir.make_inst(spv::OpReturn);
+  ir.make_inst(spv::OpFunctionEnd);
+  ir.commit_kernel_function(fn, "main", {}, {lanes, 1, 1});
+  auto code = ir.finalize();
+  PipelineSourceDesc source{PipelineSourceType::spirv_binary, code.data(),
+                            code.size() * sizeof(uint32_t)};
+  const auto create = [&]() {
+    return device->create_compute_pipeline_checked(source, "mixed", nullptr);
+  };
+
+  // Constrain only this private test device. An ordinary set stays subject
+  // to its own limit, and storage UAB remains subject to the aggregate cap.
+  caps.descriptor_update_after_bind = false;
+  caps.max_descriptor_set_storage_buffers = 24;
+  caps.descriptor_storage_buffer_update_after_bind = false;
+  EXPECT_THROW(create(), std::invalid_argument);
+  caps.descriptor_storage_buffer_update_after_bind = true;
+  caps.max_descriptor_set_update_after_bind_storage_buffers = count - 1;
+  EXPECT_THROW(create(), std::invalid_argument);
+  caps.max_descriptor_set_update_after_bind_storage_buffers = count;
+  auto pipeline = create();
+
+  const uint32_t input = 73;
+  size_t bytes = sizeof(input);
+  auto [uniform, allocated] = device->allocate_memory_unique(
+      {bytes, true, false, false, AllocUsage::Uniform});
+  ASSERT_EQ(allocated, RhiResult::success);
+  auto pointer = uniform->get_ptr();
+  const void *host = &input;
+  ASSERT_EQ(device->upload_data(&pointer, &host, &bytes), RhiResult::success);
+  constexpr size_t stride = lanes * sizeof(uint32_t);
+  auto [output, status] = device->allocate_memory_unique(
+      {count * stride, false, true, false, AllocUsage::Storage});
+  ASSERT_EQ(status, RhiResult::success);
+  auto set = device->create_resource_set_unique();
+  set->buffer(0, *uniform);
+  for (uint32_t i = 0; i < count; ++i)
+    set->rw_buffer(i + 2, output->get_ptr(i * stride), stride);
+  EXPECT_EQ(set->prepare_for_replay(true), RhiResult::not_supported);
+  auto *stream = device->get_compute_stream();
+  auto [commands, recorded] = stream->new_command_list_unique();
+  ASSERT_EQ(recorded, RhiResult::success);
+  commands->bind_pipeline(pipeline.get());
+  ASSERT_EQ(commands->bind_shader_resources(set.get()), RhiResult::success);
+  ASSERT_EQ(commands->dispatch(1), RhiResult::success);
+  commands->memory_barrier();
+  ASSERT_NE(stream->submit_synced(commands.get()), nullptr);
+  std::vector<uint32_t> result(count * lanes);
+  pointer = output->get_ptr();
+  void *dst = result.data();
+  bytes = count * stride;
+  ASSERT_EQ(device->readback_data(&pointer, &dst, &bytes), RhiResult::success);
+  for (uint32_t i = 0; i < result.size(); ++i)
+    ASSERT_EQ(result[i], input + i) << "word " << i;
+}
+
+INSTANTIATE_TEST_SUITE_P(RayTracingLayouts,
+                         VulkanMixedStorageTest,
+                         testing::Values(38u, 258u, 310u));
 
 TEST(VulkanDescriptorSetTest, DirtyResourceSetDoesNotMutateRecordedSet) {
   if (!vulkan::is_vulkan_api_available()) {
