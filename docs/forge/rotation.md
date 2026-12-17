@@ -12,6 +12,9 @@ exceed the supplied nonnegative threshold. Check validity before using
 an identity fallback. Use `inverse` for a general nonzero quaternion and
 `conjugate` for the unit case. `matrix`, `log`, `angle` and `slerp`
 assume normalized inputs. `from_matrix` requires a proper rotation.
+Explicit f64 input keeps double precision in `normalize` and `inverse`,
+including kernels with default f32. A zero quaternion or an inverse that
+overflows returns the identity placeholder and a false validity flag.
 The principal logarithm uses atan2 and a small-angle series. Opposite signs
 represent the same rotation. At exactly pi the first nonzero axis component
 is positive. The old homogeneous `rot_by_axis` retains the transposed

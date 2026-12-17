@@ -78,6 +78,22 @@ def test_spectral_and_directional():
         )
 
 
+@test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)
+def test_integer_rhs_keeps_factor_precision():
+    @ti.kernel
+    def solve(a: ti.f32, d: ti.f32, b: ti.math.ivec2, chol: ti.template()) -> ti.math.vec4:
+        f = small.factor(ti.Matrix([[a, 0.0], [0.0, d]]), cholesky=chol)
+        x, ok = small.solve(f, b)
+        return ti.math.vec4(x[0], x[1], ti.cast(ok, ti.i32), f.failure)
+
+    for chol in (True, False):
+        for diagonal, b in [((4, 16), [1, 1]), ((2, 2), [2, 2])]:
+            x = solve(*diagonal, b, chol).to_numpy()
+            np.testing.assert_array_equal(x[2:], [1, -1])
+            np.testing.assert_allclose(diagonal * x[:2], b, rtol=1e-6)
+        np.testing.assert_array_equal(solve(4, 0, [1, 1], chol).to_numpy(), [0, 0, 0, 1])
+
+
 @test_utils.test(arch=ARCHS, fast_math=False)
 def test_scaled_factor():
     @ti.kernel

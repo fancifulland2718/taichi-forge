@@ -24,33 +24,40 @@ def smooth_increment(x, step, epsilon):
 @ti.func
 def smooth_increment_with_norm(x, step, epsilon):
     """Return the original augmented norm and its increment in one evaluation."""
-    scale = ti.max(abs(x).max(), abs(step).max(), abs(epsilon))
-    r = 0.0
-    diff, linear, remainder = 0.0, 0.0, 0.0
+    base = ti.max(abs(x).max(), abs(epsilon))
+    scale = ti.max(base, abs(step).max())
+    zero = ti.f64(0.0) if ti.static(scale.element_type() == ti.f64) else 0.0
+    r, diff, linear, remainder = zero, zero, zero, zero
     smooth = False
     if scale > 0:
-        a = x / scale
+        # Normalize the original point independently. A much larger step
+        # cannot change the differentiability of that point.
+        divisor = ti.select(base > 0, base, scale)
+        a = x / divisor
         d = step / scale
-        e = epsilon / scale
+        e = epsilon / divisor
         r = ti.sqrt(a.dot(a) + e * e)
-        b = a + d
-        s = ti.sqrt(b.dot(b) + e * e)
-        diff = (2 * a.dot(d) + d.dot(d)) / (r + s)
+        ratio = base / scale
+        b = ratio * a + d
+        s = ti.sqrt(b.dot(b) + (ratio * e) ** 2)
+        # Keep one factor in physical units. Squaring d first can underflow
+        # even when the rationalized increment is a normal number.
+        diff = ((ratio * a + b) / (ratio * r + s)).dot(step)
         if r > 0:
             smooth = True
-            linear = (a / r).dot(d)
-            # Orthogonal part of the augmented increment [d,0].
-            t = r + linear
+            linear = (a / r).dot(step)
+            # Orthogonal part of the augmented increment [step, 0].
+            t = ratio * r + linear / scale
             if t > 0:
-                u = d - linear * (a / r)
+                u = step - linear * (a / r)
                 z = linear * (e / r)
-                remainder = (u.dot(u) + z * z) / (s + t)
+                remainder = ((u / scale).dot(u) + (z / scale) * z) / (s + t)
             else:
-                remainder = s - t
-    return scale * r, ti.Struct(
-        delta=scale * diff,
-        linear=scale * linear,
-        remainder=scale * remainder,
+                remainder = scale * (s - t)
+    return base * r, ti.Struct(
+        delta=diff,
+        linear=linear,
+        remainder=remainder,
         differentiable=smooth,
     )
 
@@ -73,7 +80,10 @@ def quadratic(a, b, c, discriminant):
     A caller may use a more accurate geometric discriminant. Requires a>0.
     The sentinel for invalid or nonreal roots is positive infinity.
     """
-    x, y = ti.math.inf, ti.math.inf
+    wide = ti.static(a.element_type() == ti.f64 or b.element_type() == ti.f64
+                     or c.element_type() == ti.f64 or discriminant.element_type() == ti.f64)
+    sentinel = ti.f64(ti.math.inf) if ti.static(wide) else ti.math.inf
+    x, y = sentinel, sentinel
     if a > 0 and discriminant >= 0:
         q = -b - ti.select(b >= 0, 1.0, -1.0) * ti.sqrt(discriminant)
         x, y = q / a, q / a

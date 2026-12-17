@@ -137,7 +137,8 @@ def factor(a, pivot_tol=0.0, cholesky: ti.template() = True):
 @ti.func
 def solve(f, b):
     """One vector RHS. On failure return zero and False without dividing by a failed pivot."""
-    x = b * 0
+    # Keep fractional triangular intermediates even for integer input.
+    x = ti.Vector.zero(f.scale.element_type(), b.n)
     if f.failure < 0:
         for i in ti.static(range(b.n)):
             t = b[i] / f.scale[i]

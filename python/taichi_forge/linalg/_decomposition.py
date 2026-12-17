@@ -202,6 +202,23 @@ def _eig2x2(A, dt):
             if right.norm_sqr() > left.norm_sqr():
                 left = right
             vectors[:, i] = left.normalized()
+        if b == 0 or c == 0:
+            # Exact roots of a triangular matrix, including a tiny diagonal.
+            values[0, 0], values[1, 0] = ops.max(a, d), ops.min(a, d)
+        elif real > 0 and abs(abs(center) - real) < 0.25 * real:
+            # Recover the cancelled root by the product identity. Divide
+            # the larger factor first when scaling down, the smaller when
+            # scaling up, to keep reciprocal off-diagonals in range.
+            large = ops.select(center > 0, values[0, 0], values[1, 0])
+            if (abs(b) > abs(c)) != (abs(large) > 1):
+                b, c = c, b
+            if (abs(a) > abs(d)) != (abs(large) > 1):
+                a, d = d, a
+            small = (a / large) * d - (b / large) * c
+            if center > 0:
+                values[1, 0] = small
+            else:
+                values[0, 0] = small
     return values, vectors
 
 

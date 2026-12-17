@@ -54,6 +54,27 @@ def test_symmetric_three_basis_and_spectrum(dt, host):
 
 @pytest.mark.parametrize("dt,host", _DTYPES)
 @test_utils.test(**_ARCH)
+def test_two_by_two_eig_preserves_small_real_root(dt, host):
+    @ti.kernel
+    def solve(a: dt, b: dt, c: dt, d: dt) -> ti.types.vector(2, dt):
+        values, vectors = ti.eig(ti.Matrix([[a, b], [c, d]]), dt)
+        return ti.Vector([values[0, 0], values[1, 0]])
+
+    n = 26 if dt == ti.f32 else 55
+    for sign in (-1, 1):
+        for exponent in (n - 2, n, n + 6, n * 2):
+            tiny = sign * 2.0**-exponent
+            for a, d in ((1, tiny), (tiny, 1), (-1, tiny), (tiny, -1)):
+                for b, c in ((0, 0), (0.25, 0), (0, -0.25)):
+                    np.testing.assert_array_equal(solve(a, b, c, d).to_numpy(), [max(a, d), min(a, d)])
+            # Near-singular pair with no structural zero.
+            small = tiny / 2
+            pair = solve(1, .5, tiny, tiny).to_numpy()
+            np.testing.assert_allclose(pair[1], small / pair[0], rtol=4*np.finfo(host).eps, atol=0)
+
+
+@pytest.mark.parametrize("dt,host", _DTYPES)
+@test_utils.test(**_ARCH)
 def test_two_by_two_real_and_complex_eigenspaces(dt, host):
     @ti.kernel
     def solve(a: ti.types.ndarray(dt, 3), n: ti.i32, out: ti.types.ndarray(dt, 2)):

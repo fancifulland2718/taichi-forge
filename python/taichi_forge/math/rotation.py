@@ -27,10 +27,18 @@ __all__ = [
 
 
 @pyfunc
+def _identity(q):
+    if ti.static(ti.lang.impl.inside_kernel() and q.element_type() == ti.f64):
+        return ti.Vector([1, 0, 0, 0], dt=ti.f64)
+    else:
+        return ti.Vector([1.0, 0.0, 0.0, 0.0])
+
+
+@pyfunc
 def normalize(q, threshold=0.0):
     """Return unit q and validity. The identity payload on failure is not a pose."""
     scale = abs(q).max()
-    result = ti.Vector([1.0, 0.0, 0.0, 0.0])
+    result = _identity(q)
     valid = False
     if scale > 0:
         a = q / scale
@@ -49,11 +57,14 @@ def conjugate(q):
 @pyfunc
 def inverse(q):
     scale = abs(q).max()
-    result = ti.Vector([1.0, 0.0, 0.0, 0.0])
+    result = _identity(q)
+    valid = False
     if scale > 0:
         a = q / scale
-        result = conjugate(a) / a.dot(a) / scale
-    return result, scale > 0
+        value = conjugate(a) / a.dot(a) / scale
+        if abs(value).max() < ti.math.inf:
+            result, valid = value, True
+    return result, valid
 
 
 @pyfunc
