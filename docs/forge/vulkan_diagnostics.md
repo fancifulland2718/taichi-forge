@@ -92,9 +92,40 @@ and no longer depends on these trigonometric functions.
 双精度结果时可选择 CPU 或 CUDA。显式转换到 f32 前应核对输入范围与误差预算。
 三阶实对称矩阵的 `ti.sym_eig` 使用 Jacobi 旋转，已消除对这些三角函数的依赖。
 
+### Integer bit operations
+
 `ti.math.clz(x)` counts leading zeros in the 32-bit representation of i32
 and u32 values. Zero returns 32. Any value with the high bit set returns 0.
 Vulkan uses `FindUMsb` for both input types.
 
 `ti.math.clz(x)` 计算 i32 和 u32 的 32 位位串中前导零的数量。零返回 32，
 最高位置位的输入返回 0。Vulkan 对两种输入均使用 `FindUMsb`。
+
+Forge uses a 32-bit base for `OpBitCount`. Narrow integers are zero-extended
+as bit patterns. For 64-bit integers Forge sums the counts of the two halves.
+Extraction from a 64-bit packed field uses shifts, including when returning
+the old value of an atomic add. These paths work without enabling
+[`maintenance9`](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#VUID-RuntimeSpirv-None-10824).
+Re-export frozen modules containing older SPIR-V. A JIT cache update
+cannot replace instructions in an already distributed binary.
+
+Vulkan 的位计数将窄整数按原位串零扩展，64 位整数分为两个 32 位半字后分别计数再相加。
+64 位打包字段的读取和原子加返回旧值时的解包使用移位。已发布的旧 SPIR-V 需要重新导出。
+
+Some drivers have returned incorrect negative-input results for signed
+16-bit absolute value written back to 16-bit storage. If the issue reproduces,
+use an explicit conditional negation in the kernel. The reported issue
+also affected widening the input alone and writing the result back to i16.
+
+部分驱动上，有符号 16 位负数取绝对值后写回 i16 可能得到错误结果。
+若实机确认受到影响，可在内核中显式选择条件取负。仅在运算前扩宽再写回 i16
+也可能触发该问题。下式保持原位宽，最小值 −32768 仍返回 −32768。
+
+```python
+# x is an i16 kernel expression
+y = ti.select(x < ti.i16(0), -x, x)
+```
+
+This keeps the original width, including -32768 at the negative limit.
+For a positive result of 32768, use an i32 expression and an i32 output.
+Forge does not select this workaround by device name.

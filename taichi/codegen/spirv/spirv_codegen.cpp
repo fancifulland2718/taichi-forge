@@ -7109,12 +7109,27 @@ class TaskCodegen : public IRVisitor {
     auto bit_offset = query_bit_offset(pointer);
     auto *pointee = pointer->ret_type->as<PointerType>()->get_pointee_type();
     auto extract_integer = [&](QuantIntType *integer) {
-      auto count =
-          ir_->uint_immediate_number(ir_->u32_type(), integer->get_num_bits());
-      auto value =
-          ir_->make_value(integer->get_is_signed() ? spv::OpBitFieldSExtract
-                                                   : spv::OpBitFieldUExtract,
-                          physical_uint, word, bit_offset, count);
+      const int bits = integer->get_num_bits();
+      spirv::Value value;
+      if (data_type_bits(physical_type) == 64) {
+        // Core Vulkan bit-field extraction only accepts a 32-bit base.
+        // Move the field's high bit to bit 63, then extend it down to bit 0.
+        // Both shifts are in [0, 63], including a full-width field.
+        auto right = ir_->uint_immediate_number(ir_->u32_type(), 64 - bits);
+        auto left = ir_->sub(right, ir_->cast(ir_->u32_type(), bit_offset));
+        auto aligned = ir_->make_value(spv::OpShiftLeftLogical, physical_uint,
+                                       word, left);
+        value = ir_->make_value(integer->get_is_signed()
+                                    ? spv::OpShiftRightArithmetic
+                                    : spv::OpShiftRightLogical,
+                                physical_uint, aligned, right);
+      } else {
+        auto count = ir_->uint_immediate_number(ir_->u32_type(), bits);
+        value = ir_->make_value(integer->get_is_signed()
+                                    ? spv::OpBitFieldSExtract
+                                    : spv::OpBitFieldUExtract,
+                                physical_uint, word, bit_offset, count);
+      }
       if (integer->get_is_signed()) {
         // Preserve sign before converting to a wider compute type.
         auto signed_type = ir_->get_primitive_type(

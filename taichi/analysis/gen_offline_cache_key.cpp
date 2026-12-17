@@ -128,6 +128,13 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
   void visit(UnaryOpExpression *expr) override {
     emit(ExprOpCode::UnaryOpExpression);
     emit(expr->type);
+    // Older GPU cache entries can contain a non-32-bit OpBitCount or a
+    // narrowed CUDA result. Keep ordinary 32-bit counters reusable.
+    if (expr->type == UnaryOpType::popcnt &&
+        expr->ret_type != PrimitiveType::i32 &&
+        expr->ret_type != PrimitiveType::u32) {
+      emit(std::string("popcnt-width-v2"));
+    }
     if (expr->is_cast()) {
       emit(expr->cast_type);
     }
@@ -642,6 +649,13 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
       }
       emit(static_cast<std::size_t>(snode->get_snode_tree_id()));
       emit(static_cast<std::size_t>(snode->id));
+      // Older SPIR-V may use a 64-bit OpBitField*Extract. Version the
+      // packed field access, leaving unrelated fields in this tree reusable.
+      if (snode->is_bit_level && snode->parent &&
+          snode->parent->physical_type &&
+          data_type_bits(snode->parent->physical_type) == 64) {
+        emit(std::string("packed-extract64-v2"));
+      }
       const auto *root = snode->get_root();
       snode_tree_roots_.push_back(root);
     } else {

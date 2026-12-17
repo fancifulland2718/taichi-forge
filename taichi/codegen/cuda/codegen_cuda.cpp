@@ -694,16 +694,8 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
       builder->CreateStore(output, frac_ptr);
       llvm_val[stmt] = res;
     } else if (op == UnaryOpType::popcnt) {
-      if (input_taichi_type->is_primitive(PrimitiveTypeID::u64) ||
-          input_taichi_type->is_primitive(PrimitiveTypeID::i64)) {
-        stmt->ret_type = PrimitiveType::i32;
-        llvm_val[stmt] = call("__nv_popcll", input);
-      } else if (input_taichi_type->is_primitive(PrimitiveTypeID::i32) ||
-                 input_taichi_type->is_primitive(PrimitiveTypeID::u32)) {
-        llvm_val[stmt] = call("__nv_popc", input);
-      } else {
-        TI_NOT_IMPLEMENTED
-      }
+      // LLVM ctpop preserves the operand width, including for direct stores.
+      TaskCodeGenLLVM::emit_extra_unary(stmt);
     } else if (op == UnaryOpType::clz) {
       if (input_taichi_type->is_primitive(PrimitiveTypeID::i32) ||
           input_taichi_type->is_primitive(PrimitiveTypeID::u32)) {

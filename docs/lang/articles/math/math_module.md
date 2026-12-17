@@ -58,6 +58,27 @@ Taichi's math module overlaps to a large extent with Python's built-in math modu
 
 :::
 
+### Integer widths in kernels
+
+On CPU, CUDA and Vulkan, `ti.math.popcnt(x)` counts the set bits in
+the operand's fixed-width representation. The result has the input integer
+type. For example, `ti.math.popcnt(ti.i8(-1))` is 8. Casting the input to
+`ti.i32` first extends the sign and gives 32. This rule applies in kernels.
+Python integers outside a kernel have no fixed storage width.
+
+For signed 8-bit and 16-bit integers, `ti.abs` keeps the operand width.
+The most negative value has no positive counterpart at that width, so
+`ti.abs(ti.i8(-128))` gives -128 and `ti.abs(ti.i16(-32768))` gives -32768.
+To obtain the positive magnitude, widen **before** taking the absolute
+value and keep the result in the wider type, for example
+`magnitude = ti.abs(ti.cast(x, ti.i32))`. Unsigned absolute values are
+unchanged. For same-type 8-bit operands, `ti.min` and `ti.max` use the
+operand signedness, so `ti.u8(255)` compares greater than `ti.u8(7)`.
+
+Vulkan requires arithmetic and storage support for the types used by the
+kernel. See [Vulkan integer diagnostics](../../../forge/vulkan_diagnostics.md#integer-bit-operations)
+for the portable lowering and an explicit workaround for affected drivers.
+
 ## Small vector and matrix types
 
 

@@ -1958,18 +1958,26 @@ Value IRBuilder::get_subgroup_size() {
 
 Value IRBuilder::popcnt(Value x) {
   TI_ASSERT(is_integral(x.stype.dt));
-  // Core Vulkan requires a 32-bit base for OpBitCount. Count both halves
-  // without requiring an optional feature or changing the result type.
-  if (data_type_bits(x.stype.dt) == 64) {
+  if (x.stype.dt == PrimitiveType::u1) {
+    return x;
+  }
+  // Use a 32-bit base without depending on maintenance9. OpUConvert
+  // zero-extends narrow signed inputs, so only their own bits are counted.
+  const int width = data_type_bits(x.stype.dt);
+  if (width == 32) {
+    return make_value(spv::OpBitCount, x.stype, x);
+  }
+  auto word_count = [&](Value bits) {
+    auto word = make_value(spv::OpUConvert, t_uint32_, bits);
+    return make_value(spv::OpBitCount, t_uint32_, word);
+  };
+  auto count = word_count(x);
+  if (width == 64) {
     auto shifted = make_value(spv::OpShiftRightLogical, x.stype, x,
                               uint_immediate_number(t_uint32_, 32));
-    auto word_count = [&](Value bits) {
-      auto word = make_value(spv::OpUConvert, t_uint32_, bits);
-      return make_value(spv::OpBitCount, t_uint32_, word);
-    };
-    return cast(x.stype, add(word_count(x), word_count(shifted)));
+    count = add(count, word_count(shifted));
   }
-  return make_value(spv::OpBitCount, x.stype, x);
+  return cast(x.stype, count);
 }
 
 #define DEFINE_BUILDER_BINARY_USIGN_OP(_OpName, _Op)   \

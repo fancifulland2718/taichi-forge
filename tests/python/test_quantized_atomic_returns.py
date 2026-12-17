@@ -3,6 +3,33 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.vulkan, vulkan_quant_experimental=True, quant_opt_atomic_demotion=False, offline_cache=False)
+def test_packed_word_crosses_bit_32_and_preserves_neighbors():
+    caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+    if not caps.get("spirv_has_atomic_int64"):
+        pytest.skip("64-bit packed atomics require device integer atomics")
+    low = ti.field(ti.types.quant.int(29, signed=False))
+    middle = ti.field(ti.types.quant.int(7, signed=True, compute=ti.i64))
+    high = ti.field(ti.types.quant.int(28, signed=False))
+    packed = ti.BitpackedFields(max_num_bits=64)
+    packed.place(low, middle, high)
+    ti.root.place(packed)
+
+    @ti.kernel
+    def increment() -> ti.i64:
+        return ti.atomic_add(middle[None], 1)
+
+    low[None] = (1 << 29) - 1
+    high[None] = (1 << 27) + 3
+    for value in (-64, -1, 0, 63):
+        middle[None] = value
+        assert middle[None] == value
+        assert increment() == value
+        assert middle[None] == (-64 if value == 63 else value + 1)
+        assert low[None] == (1 << 29) - 1
+        assert high[None] == (1 << 27) + 3
+
+
 @pytest.mark.parametrize("word_bits", [32, 64])
 @pytest.mark.parametrize("kind", ["signed", "unsigned", "fixed"])
 @pytest.mark.parametrize("layout", ["bitpacked", "quant_array"])

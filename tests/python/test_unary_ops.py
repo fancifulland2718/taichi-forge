@@ -232,6 +232,32 @@ def test_clz():
     assert test_i32(1024) == 21
 
 
+@pytest.mark.parametrize("name", ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_popcnt_preserves_array_width(name):
+    dtype = getattr(ti, name)
+    bits = int(name[1:])
+    if ti.cfg.arch == ti.vulkan and bits != 32:
+        caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+        if not caps.get(f"spirv_has_int{bits}") or (bits < 32 and not caps.get(f"spirv_has_int{bits}_storage")):
+            pytest.skip(f"Vulkan device lacks {bits}-bit integer support")
+
+    @ti.kernel
+    def count(src: ti.types.ndarray(dtype, 1), dst: ti.types.ndarray(dtype, 1)):
+        for i in src:
+            dst[i] = ti.math.popcnt(src[i])
+
+    # Include the sign bit, all ones, and carries across every bit boundary.
+    mask = (1 << bits) - 1
+    patterns = sorted({((1 << i) + delta) & mask for i in range(bits + 1) for delta in (-1, 0, 1)})
+    values = np.array(patterns, dtype=f"uint{bits}")
+    if name.startswith("i"):
+        values = values.view(f"int{bits}")
+    result = np.zeros_like(values)
+    count(values, result)
+    np.testing.assert_array_equal(result, [bin(x).count("1") for x in patterns])
+
+
 @pytest.mark.parametrize("dtype", (ti.i32, ti.u32))
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_clz_bit_pattern(dtype):
