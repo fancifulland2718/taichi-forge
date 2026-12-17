@@ -5,6 +5,7 @@ Math functions for glsl-like functions and other stuff.
 import math
 from typing import Final
 
+from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl, ops
 from taichi_forge.lang.impl import static, zero
 from taichi_forge.lang.kernel_impl import func
@@ -28,7 +29,7 @@ from taichi_forge.lang.ops import (
     tanh,
 )
 from taichi_forge.types import matrix, template, vector
-from taichi_forge.types.primitive_types import f32, f64, i64, integer_types, u32, u64
+from taichi_forge.types.primitive_types import f32, f64, i64, u32, u64
 
 from .rotation import rot_by_axis, rot_yaw_pitch_roll, rotation2d, rotation3d
 
@@ -227,7 +228,7 @@ def fract(x):
 
 @func
 def _integer_smoothstep_ratio(edge0, edge1, x):
-    if static(edge1.element_type() in integer_types):
+    if static(_ti_core.is_integral(edge1.element_type())):
         # Clamp before subtraction. Unsigned differences also cover the
         # full interval from the smallest to the largest signed integer.
         v = clamp(x, edge0, edge1)
@@ -272,7 +273,7 @@ def smoothstep(edge0, edge1, x):
     """
     t = (
         _integer_smoothstep_ratio(edge0, edge1, x)
-        if static(x.element_type() in integer_types and edge0.element_type() in integer_types)
+        if static(_ti_core.is_integral(x.element_type()) and _ti_core.is_integral(edge0.element_type()))
         else clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
     )
     return t * t * (3.0 - 2.0 * t)
@@ -431,6 +432,13 @@ def distance(x, y):
         >>> ti.math.distance(x, y)
         1.732051
     """
+    if static(_ti_core.is_integral(x.element_type()) and _ti_core.is_integral(y.element_type())):
+        # Preserve small differences at large coordinates. Unsigned subtraction
+        # of the ordered endpoints also covers the full signed range.
+        hi, lo = max(x, y), min(x, y)
+        if static(hi.element_type() in (i64, u64)):
+            return (ops.cast(hi, u64) - ops.cast(lo, u64)).norm()
+        return (ops.cast(hi, u32) - ops.cast(lo, u32)).norm()
     return (x - y).norm()
 
 

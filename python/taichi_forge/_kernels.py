@@ -1,3 +1,5 @@
+import math
+
 from taichi_forge.lang._field_fill import field_fill_taichi_scope
 from taichi_forge._lib.utils import get_os_name
 from taichi_forge.lang import ops
@@ -1696,11 +1698,11 @@ def reduce_f32_field(values: template(), output: template(), N: i32, op: i32):
         for i in range(N):
             ops.atomic_add(output[None], values[i + values_offset])
     elif op == 1:
-        output[None] = 3.4028234663852886e38
+        output[None] = math.inf
         for i in range(N):
             ops.atomic_min(output[None], values[i + values_offset])
     else:
-        output[None] = -3.4028234663852886e38
+        output[None] = -math.inf
         for i in range(N):
             ops.atomic_max(output[None], values[i + values_offset])
 
@@ -1762,9 +1764,9 @@ def reduce_f32_field_private_count(
         if op == 0:
             partial[chunk] = 0.0
         elif op == 1:
-            partial[chunk] = 3.4028234663852886e38
+            partial[chunk] = math.inf
         else:
-            partial[chunk] = -3.4028234663852886e38
+            partial[chunk] = -math.inf
     for i in range(N):
         chunk = i // chunk_size
         if op == 0:
@@ -1782,11 +1784,11 @@ def reduce_f32_field_private_reduce(partial: template(), output: template(), num
         for chunk in range(num_chunks):
             ops.atomic_add(output[None], partial[chunk])
     elif op == 1:
-        output[None] = 3.4028234663852886e38
+        output[None] = math.inf
         for chunk in range(num_chunks):
             ops.atomic_min(output[None], partial[chunk])
     else:
-        output[None] = -3.4028234663852886e38
+        output[None] = -math.inf
         for chunk in range(num_chunks):
             ops.atomic_max(output[None], partial[chunk])
 

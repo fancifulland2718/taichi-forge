@@ -1,4 +1,5 @@
 import taichi_forge.lang.ops as ops_mod
+from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl
 from taichi_forge.lang.impl import static
 from taichi_forge.lang.kernel_impl import func, pyfunc
@@ -19,7 +20,7 @@ from taichi_forge.lang.matrix_ops_utils import (
     square_matrix,
 )
 from taichi_forge.types.annotations import template
-from taichi_forge.types.primitive_types import integer_types
+from taichi_forge.types.primitive_types import i64, u64
 
 
 @preconditions(arg_at(0, assert_tensor))
@@ -218,12 +219,23 @@ def norm_sqr(mat):
 @preconditions(arg_at(0, assert_tensor))
 @pyfunc
 def norm(mat, eps=0.0):
+    if static(impl.inside_kernel() and _ti_core.is_integral(mat.element_type())):
+        # Keep norm_sqr's integer contract, but form floating norms in the
+        # configured real precision before the first product.
+        if static(mat.element_type() in (i64, u64)):
+            # A u64 lane can round up to 2**64 in f32. A fixed binary
+            # scale keeps the square representable without a max reduction.
+            scaled = ops_mod.cast(mat, float) * (1.0 / 256.0)
+            return 256.0 * ops_mod.sqrt(norm_sqr(scaled) + eps * (1.0 / 65536.0))
+        return ops_mod.sqrt(norm_sqr(ops_mod.cast(mat, float)) + eps)
     return ops_mod.sqrt(norm_sqr(mat) + eps)
 
 
 @preconditions(arg_at(0, assert_tensor))
 @pyfunc
 def norm_inv(mat, eps=0.0):
+    if static(impl.inside_kernel() and _ti_core.is_integral(mat.element_type())):
+        return 1.0 / norm(mat, eps)
     return ops_mod.rsqrt(norm_sqr(mat) + eps)
 
 
@@ -300,7 +312,7 @@ def _matmul_helper(mat_x, mat_y):
         )
     )
     # Preserve promotion to at least the default integer width for accumulation.
-    result = first + 0 if static(impl.inside_kernel() and first.element_type() in integer_types) else first
+    result = first + 0 if static(impl.inside_kernel() and _ti_core.is_integral(first.element_type())) else first
     if static(len(shape_y) == 1):
         for i in static(range(shape_x[0])):
             for k in static(range(1, shape_x[1])):

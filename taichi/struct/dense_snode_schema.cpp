@@ -35,8 +35,11 @@ DenseSNodeMemberLayout dense_snode_member_layout(const SNode &leaf) {
   std::map<int, std::int64_t> strides;
   for (auto *node = &leaf; node->type != SNodeType::root;
        node = node->parent) {
+    // Explicit zero origins have the same dense addressing as omitted ones.
     require(node->parent && !node->is_bit_level && !node->_morton &&
-                node->index_offsets.empty() && !node->has_ambient,
+                std::all_of(node->index_offsets.begin(), node->index_offsets.end(),
+                            [](int offset) { return offset == 0; }) &&
+                !node->has_ambient,
             "Dense member requires plain Dense storage");
     const auto limit = std::uint64_t(std::numeric_limits<std::int64_t>::max());
     require(node->offset_bytes_in_parent_cell <= limit - layout.offset,

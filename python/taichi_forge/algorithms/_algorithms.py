@@ -9870,10 +9870,10 @@ def _check_compact_request(values, flags, output, count, method, workspace):
                 and output_view.dtype == values_view.dtype
                 and count_view.dtype == i32
             )
-        if not dense_field_native_mode and values.dtype != i32:
+        if not dense_field_native_mode and values.dtype not in _RLE_KEY_DTYPES:
             raise TypeError(
                 "experimental_compact() field_scan helper fallback currently "
-                "supports only ti.i32 values; dense native field mode supports "
+                "supports 32- and 64-bit integers; dense native field mode supports "
                 "ti.u32, ti.i32, ti.f32, ti.u64, ti.i64, and ti.f64 values."
             )
         if not count_is_scalar_field:
@@ -10172,9 +10172,9 @@ def _compact_field_scan(values, flags, output, count, workspace, method):
         values, flags, output, count, workspace, n
     ):
         return workspace
-    if values.dtype != i32:
+    if values.dtype not in _RLE_KEY_DTYPES:
         raise RuntimeError(
-            "experimental_compact() dense field values wider than ti.i32 "
+            "experimental_compact() floating-point field values "
             "require an available native dense field compact backend."
         )
     if arch in (x64, arm64):
@@ -10208,8 +10208,8 @@ def experimental_compact(
     This is an experimental Forge primitive. ``count`` remains on device:
     ndarray mode expects a one-element ndarray, while field mode expects a
     scalar field. Native ndarray mode supports 4-byte-aligned scalar, tensor,
-    and StructNdarray raw payloads; field fallback currently supports i32
-    payloads. Flags/count are i32.
+    and StructNdarray raw payloads. Field fallback supports signed and unsigned
+    32- and 64-bit integer payloads. Flags/count are i32.
     """
 
     _warn_cuda_toolkit_reference_method(method)
@@ -10385,11 +10385,17 @@ def _check_rle_key_output_count(
         raise ValueError(f"{op_name} key output capacity must be at least input length.")
     key_view = _primitive_view(keys)
     output_view = _primitive_view(output)
+    # Dense field kernels index logical coordinates and account for each
+    # field's origin, including nonzero origins outside the native contract.
+    if key_view is None:
+        key_view = _dense_field_view(keys)
+    if output_view is None:
+        output_view = _dense_field_view(output)
     if key_view is None or output_view is None:
         raise TypeError(
             f"{op_name} keys and key output must be ti.ndarray or dense ti.field."
         )
-    ndarray_mode = _rle_uses_ndarray_storage(keys)
+    ndarray_mode = not key_view.is_dense_field
     if ndarray_mode:
         if not (
             isinstance(keys, Ndarray)
