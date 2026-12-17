@@ -5541,6 +5541,12 @@ class TaskCodegen : public IRVisitor {
             continue;
           }
           auto *store = stmt->as<LocalStoreStmt>();
+          // A promoted slot written below its declaration is confined to
+          // this arm by ShaderBodyPlan. These arms contain no loads, so
+          // the store is dead and the slot has no SPIR-V pointer.
+          if (compact_aot_ && local_values_.count(store->dest)) {
+            continue;
+          }
           auto ptr = ir_->query_value(store->dest->raw_name());
           auto value = ir_->query_value(store->val->raw_name());
           auto old = ir_->load_variable(ptr, value.stype);

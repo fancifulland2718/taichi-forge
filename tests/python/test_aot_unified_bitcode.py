@@ -504,6 +504,55 @@ def fill(data: ti.types.ndarray(ti.i32, 1), bias: ti.i32):
             loaded.kernel(symbol)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_predicated_store_to_promoted_helper_slot(tmp_path, monkeypatch):
+    """An unused argument has no pointer. Keep live stores in the same arm."""
+    import numpy as np
+    from taichi_forge_runtime.aot import load_package
+
+    source = tmp_path / "conditional_helper.py"
+    source.write_text("""import taichi_forge as ti
+
+@ti.func
+def align(index):
+    pass
+
+@ti.kernel
+def copy(ids: ti.types.ndarray(ti.i32, 1), data: ti.types.ndarray(ti.i32, 1), flag: ti.i32):
+    for i in range(ids.shape[0]):
+        index = ids[i] + 1
+        data[i] = index
+        if flag:
+            align(index)
+
+@ti.kernel
+def select_value(ids: ti.types.ndarray(ti.i32, 1), data: ti.types.ndarray(ti.i32, 1), flag: ti.i32):
+    for i in range(ids.shape[0]):
+        index = ids[i] + 1
+        selected = -1
+        if flag:
+            selected = index
+            align(index)
+        data[i] = selected
+""", encoding="utf8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = importlib.import_module(source.stem)
+    output = tmp_path / "library"
+    try:
+        ti.aot.export_package(module, output, artifact_format="unified-bc-library")
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as package:
+            ids = np.array([2, 3, 0, 1], np.int32)
+            for flag in (0, 1):
+                data = np.zeros_like(ids)
+                package.host.copy(ids, data, flag)
+                np.testing.assert_array_equal(data, ids + 1)
+                data.fill(0)
+                package.host.select_value(ids, data, flag)
+                np.testing.assert_array_equal(data, ids + 1 if flag else -np.ones_like(ids))
+    finally:
+        sys.modules.pop(module.__name__, None)
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_unified_shader_loop_local_and_carried_values(tmp_path, monkeypatch):
     import numpy as np
