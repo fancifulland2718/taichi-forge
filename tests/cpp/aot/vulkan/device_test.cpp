@@ -265,6 +265,23 @@ DONE:
 
 }  // namespace
 
+TEST(VulkanDeviceCapabilityTest, HiddenCudaOnlyAffectsNvidiaRayDriver) {
+  using vulkan::detail::masked_nvidia_ray_driver;
+  constexpr auto nvidia = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+  EXPECT_FALSE(masked_nvidia_ray_driver(nvidia, nullptr, 1));
+  EXPECT_TRUE(masked_nvidia_ray_driver(nvidia, "", 1));
+  EXPECT_TRUE(masked_nvidia_ray_driver(nvidia, "-1", 1));
+  EXPECT_TRUE(masked_nvidia_ray_driver(nvidia, "99,0", 2));
+  EXPECT_TRUE(masked_nvidia_ray_driver(nvidia, "99999999999999", 2));
+  EXPECT_TRUE(masked_nvidia_ray_driver(nvidia, "1", 1));
+  EXPECT_FALSE(masked_nvidia_ray_driver(nvidia, "1,0", 2));
+  EXPECT_FALSE(masked_nvidia_ray_driver(nvidia, "0,-1", 1));
+  EXPECT_FALSE(masked_nvidia_ray_driver(nvidia, "GPU-1234", 1));
+  EXPECT_FALSE(masked_nvidia_ray_driver(nvidia, "MIG-GPU-1234/1/0", 1));
+  EXPECT_FALSE(masked_nvidia_ray_driver(VK_DRIVER_ID_MESA_DOZEN, "", 1));
+  EXPECT_FALSE(masked_nvidia_ray_driver(VK_DRIVER_ID_AMD_PROPRIETARY, "-1", 1));
+}
+
 TEST(VulkanDeviceCapabilityTest, PromotedCoreFeaturesDoNotNeedExtensionNames) {
   EXPECT_EQ(vulkan::detail::select_instance_api_version(
                 VK_API_VERSION_1_3, VK_API_VERSION_1_1),

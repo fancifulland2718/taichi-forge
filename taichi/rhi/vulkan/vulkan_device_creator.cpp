@@ -24,27 +24,6 @@ namespace {
 
 constexpr uint32_t kNvidiaVendorId = 0x10de;
 
-// On Windows (observed on 610.88), enabling acceleration structures in
-// vkCreateDevice enters the NVIDIA driver's CUDA component. With no visible
-// ordinal it can crash before returning a VkResult. No CUDA probe is needed.
-bool masked_nvidia_ray_driver(uint32_t vendor, uint32_t nvidia_device_count) {
-#if defined(_WIN32)
-  if (vendor == kNvidiaVendorId) {
-    const char *mask = std::getenv("CUDA_VISIBLE_DEVICES");
-    if (mask && *mask) {
-      // Only a leading invalid ordinal hides the entire list. Do not map
-      // Vulkan indices to CUDA ordinals or interpret UUID selections.
-      const char *end = mask + std::strcspn(mask, ",");
-      int first = 0;
-      const auto parsed = std::from_chars(mask, end, first);
-      return parsed.ec == std::errc{} && parsed.ptr == end &&
-             (first < 0 || uint32_t(first) >= nvidia_device_count);
-    }
-  }
-#endif
-  return false;
-}
-
 const std::vector<const char *> kValidationLayers = {
     "VK_LAYER_KHRONOS_validation",
 };
@@ -255,6 +234,26 @@ auto device_preference(VkPhysicalDevice device) {
 }
 
 }  // namespace
+
+bool detail::masked_nvidia_ray_driver(VkDriverId driver,
+                                      const char *mask,
+                                      uint32_t nvidia_device_count) {
+  if (driver != VK_DRIVER_ID_NVIDIA_PROPRIETARY || !mask)
+    return false;
+  if (!*mask)
+    return true;
+
+  // A later invalid ordinal leaves earlier devices visible. Use the adapter
+  // count as a bound only, without mapping Vulkan indices to CUDA ordinals.
+  // GPU and MIG identifiers are opaque to the Vulkan backend.
+  const char *end = mask + std::strcspn(mask, ",");
+  int first = 0;
+  const auto parsed = std::from_chars(mask, end, first);
+  if (parsed.ptr == end && parsed.ec == std::errc::result_out_of_range)
+    return true;
+  return parsed.ec == std::errc{} && parsed.ptr == end &&
+         (first < 0 || static_cast<uint32_t>(first) >= nvidia_device_count);
+}
 
 uint32_t detail::select_instance_api_version(uint32_t requested_api_version,
                                              uint32_t loader_api_version) {
@@ -894,24 +893,41 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
   // their optional feature paths independent; Vulkan 1.2 provides the core
   // SPIR-V 1.4 and buffer-device-address dependencies used by this backend.
   // Explicitly configured devices retain their opt-in extension contract.
-  const bool acceleration_structure_extensions_requested =
-      !manual_create ||
-      (extension_was_requested(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+  const bool explicit_as =
+      extension_was_requested(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+  const bool request_as = !manual_create ||
+      (explicit_as &&
        extension_was_requested(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME));
-  const bool masked_ray_driver = masked_nvidia_ray_driver(
-      physical_device_properties.vendorID, nvidia_device_count_);
-  if (masked_ray_driver &&
-      extension_was_requested(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
-    throw std::runtime_error(
-        "The NVIDIA Vulkan driver cannot create the requested acceleration "
-        "structures with the current CUDA_VISIBLE_DEVICES mask");
-  }
-  const bool acceleration_structure_extensions_available =
-      !masked_ray_driver &&
-      vk_api_version >= VK_API_VERSION_1_2 &&
-      acceleration_structure_extensions_requested &&
+  const bool supports_as = vk_api_version >= VK_API_VERSION_1_2 &&
       has_device_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
       has_device_extension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+  // With CUDA hidden, enabling AS can crash inside vkCreateDevice before it
+  // returns a VkResult (Windows 610.88, Linux 595.99.02). Identify the ICD,
+  // since translation layers can expose the same vendor ID. Never load CUDA.
+  const auto masked_ray_driver = [&] {
+    if (!supports_as || (!request_as && !explicit_as) ||
+        physical_device_properties.vendorID != kNvidiaVendorId ||
+        !ti_device_->vk_caps().physical_device_features2)
+      return false;
+    const char *mask = std::getenv("CUDA_VISIBLE_DEVICES");
+    if (!mask)
+      return false;
+    VkPhysicalDeviceDriverProperties driver{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    properties.pNext = &driver;
+    query_physical_device_properties2(&properties);
+    return detail::masked_nvidia_ray_driver(driver.driverID, mask,
+                                            nvidia_device_count_);
+  }();
+  if (masked_ray_driver && explicit_as) {
+    throw std::runtime_error(
+        "NVIDIA Vulkan acceleration structures were explicitly requested "
+        "but CUDA_VISIBLE_DEVICES hides all CUDA devices");
+  }
+  const bool acceleration_structure_extensions_available =
+      supports_as && request_as && !masked_ray_driver;
   const bool ray_query_extension_available =
       acceleration_structure_extensions_available &&
       has_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&

@@ -26,6 +26,10 @@ class VulkanDevice;
 
 namespace detail {
 
+bool masked_nvidia_ray_driver(VkDriverId driver,
+                              const char *mask,
+                              uint32_t nvidia_device_count);
+
 uint32_t select_instance_api_version(uint32_t requested_api_version,
                                      uint32_t loader_api_version);
 
