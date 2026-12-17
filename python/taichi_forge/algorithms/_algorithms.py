@@ -5357,7 +5357,7 @@ class SegmentedWorkspace:
         selected = (
             _select_segmented_scan_method(dtype, layout, method)
             if kind == "scan"
-            else "grouped" if ndarray_mode and method in ("auto", "grouped") else "serial"
+            else _select_segmented_reduce_method(dtype, method, ndarray_mode)
         )
         key = (kind, dtype, selected, ndarray_mode, layout.capacity, layout.num_segments, bool(inclusive), in_place)
         definition = self._definitions.get(key)
@@ -10862,6 +10862,29 @@ def _segmented_default_workspace(kind, values, layout, output, semantic_key):
     )
 
 
+def _select_segmented_reduce_method(dtype, method, ndarray_mode):
+    if not ndarray_mode or method == "serial":
+        return "serial"
+    if current_cfg().arch != vulkan:
+        return "grouped"
+
+    # The provider also covers storage-buffer CAS. A raw float-atomic
+    # extension flag would incorrectly disable that path.
+    prog = _current_program()
+    value_type = _grouped_reduce_value_type(dtype)
+    if _prog_available(prog, "vulkan_grouped_reduce_available") and _prog_value_available(
+        prog, "vulkan_grouped_reduce_atomic_value_type_available", value_type
+    ):
+        return "grouped"
+    if method == "grouped" or is_tape_active():
+        raise RuntimeError(
+            f"experimental_segmented_reduce() Vulkan grouped ti.ndarray sum requires "
+            f"atomic support for ti.{dtype}. Use method='serial' outside Tape; "
+            "reverse AD requires a supported grouped provider."
+        )
+    return "serial"
+
+
 def experimental_segmented_reduce(
     values,
     layout,
@@ -10873,9 +10896,11 @@ def experimental_segmented_reduce(
 ):
     """Reduce fixed-capacity values over one immutable segment layout.
 
-    `method="grouped"` reuses existing native grouped-reduce providers and is
-    the ndarray fast path. `method="serial"` reduces each segment in stable
-    left-to-right order and is the dense-field/deterministic path.
+    `method="grouped"` reuses native grouped-reduce providers for ndarrays.
+    `method="serial"` reduces each segment in stable left-to-right order.
+    Auto selects serial for dense fields and for Vulkan ndarrays without
+    grouped atomic support for their dtype. Segments still run in parallel
+    on the selected device. Reverse AD requires the grouped path.
     """
 
     _warn_cuda_toolkit_reference_method(method)
@@ -10894,13 +10919,12 @@ def experimental_segmented_reduce(
         workspace=workspace,
         scan=False,
     )
-    use_grouped = method in ("auto", "grouped") and ndarray_mode
     if method == "grouped" and not ndarray_mode:
         raise RuntimeError(
             "experimental_segmented_reduce() method='grouped' requires plain "
             "ti.ndarray values/output."
         )
-    if is_tape_active() and not use_grouped:
+    if (method == "serial" or not ndarray_mode) and is_tape_active():
         raise RuntimeError(
             "experimental_segmented_reduce() reverse AD requires the ndarray "
             "grouped path; serial/dense-field mode is not differentiable."

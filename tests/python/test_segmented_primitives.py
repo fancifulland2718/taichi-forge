@@ -188,6 +188,78 @@ def test_segmented_ndarray_reduce_and_scan_parity():
     assert workspace.last_scan_method is None
 
 
+def _disable_grouped_atomic(monkeypatch, dtype):
+    from taichi_forge.algorithms import _algorithms as impl
+
+    prog = ti.lang.impl.get_runtime().prog
+    value_type = impl._grouped_reduce_value_type(dtype)
+    if not prog.vulkan_grouped_reduce_value_type_available(value_type):
+        pytest.skip(f"Vulkan device cannot compute {dtype}")
+    original = impl._prog_value_available
+
+    def unavailable(program, name, *args, **kwargs):
+        if name == "vulkan_grouped_reduce_atomic_value_type_available" and args == (value_type,):
+            return False
+        return original(program, name, *args, **kwargs)
+
+    monkeypatch.setattr(impl, "_prog_value_available", unavailable)
+    return prog
+
+
+@pytest.mark.parametrize("dtype, scalar", [(ti.f32, np.float32), (ti.f64, np.float64)])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_segmented_auto_missing_atomic_uses_device_offsets(monkeypatch, dtype, scalar):
+    prog = _disable_grouped_atomic(monkeypatch, dtype)
+    offsets = np.array([0, 2, 2, 5, 6, 6], np.int32)
+    layout = ti.algorithms.SegmentedLayout.from_offsets(offsets, capacity=8)
+    values = ti.ndarray(dtype, shape=8)
+    output = ti.ndarray(dtype, shape=layout.num_segments)
+    workspace = ti.algorithms.SegmentedWorkspace()
+    reduce = ti.algorithms.experimental_segmented_reduce
+    source = np.array([1, 2, 4, 8, 16, -7, np.nan, np.inf], dtype=scalar)
+    expected = np.array([3, 0, 28, -7, 0], dtype=scalar)
+    values.from_numpy(source)
+    reduce(values, layout, output, workspace=workspace)
+    np.testing.assert_array_equal(output.to_numpy(), expected)
+    assert workspace._grouped_reduce_workspace is None
+    before = prog._runtime_statistics_snapshot()
+    reduce(values, layout, output, workspace=workspace)
+    after = prog._runtime_statistics_snapshot()
+    assert after["synchronization"]["program_syncs"] == before["synchronization"]["program_syncs"]
+    for key in ("host_to_device_bytes", "device_to_host_bytes"):
+        assert after["transfer"][key] == before["transfer"][key]
+
+    sequence = ti.algorithms.primitive_sequence().segmented_reduce(values, layout, output, workspace=workspace)
+    builder = ti.graph.GraphBuilder()
+    builder.append_native(sequence, prewarm=False)
+    graph = builder.compile()
+    try:
+        for scale in (2, -3):
+            values.from_numpy(source * scale)
+            graph.run({})
+            np.testing.assert_array_equal(output.to_numpy(), expected * scale)
+    finally:
+        graph.close()
+    output.fill(77)
+    with pytest.raises(RuntimeError, match=rf"Vulkan.*ndarray.*atomic.*{dtype}.*serial"):
+        reduce(values, layout, output, method="grouped", workspace=workspace)
+    np.testing.assert_array_equal(output.to_numpy(), np.full(layout.num_segments, 77, scalar))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_segmented_auto_missing_atomic_rejects_tape_before_write(monkeypatch):
+    _disable_grouped_atomic(monkeypatch, ti.f32)
+    layout = ti.algorithms.SegmentedLayout.from_offsets(np.array([0, 2, 2, 5], np.int32))
+    values = ti.ndarray(ti.f32, shape=5, needs_grad=True)
+    output = ti.ndarray(ti.f32, shape=3, needs_grad=True)
+    loss = ti.field(ti.f32, shape=(), needs_grad=True)
+    output.fill(77)
+    with pytest.raises(RuntimeError, match="Vulkan.*ndarray.*atomic.*f32.*reverse AD"):
+        with ti.ad.Tape(loss):
+            ti.algorithms.experimental_segmented_reduce(values, layout, output)
+    np.testing.assert_array_equal(output.to_numpy(), np.full(3, 77, np.float32))
+
+
 @test_utils.test(
     arch=[ti.cpu, ti.cuda, ti.vulkan],
     exclude=[(ti.vulkan, "Darwin")],

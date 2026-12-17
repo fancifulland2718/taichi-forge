@@ -29,10 +29,10 @@ def test_segmented_sequence_runtime_only_and_borrowed(tmp_path, monkeypatch):
     if arch == ti.cpu:
         configs.append((ti.f32, "grouped", 262151, [0, 262147, 262147]))
     for dtype, method, capacity, offsets in configs:
-        if arch == ti.vulkan and method != "serial" and not ti.lang.impl.get_runtime().prog.vulkan_grouped_reduce_atomic_value_type_available(
-            ti.algorithms._algorithms._grouped_reduce_value_type(dtype)
-        ):
-            continue
+        serial = method == "serial"
+        if arch == ti.vulkan and method == "auto":
+            value_type = ti.algorithms._algorithms._grouped_reduce_value_type(dtype)
+            serial = not ti.lang.impl.get_runtime().prog.vulkan_grouped_reduce_atomic_value_type_available(value_type)
         scalar = np.dtype(str(dtype).replace("i", "int").replace("u", "uint").replace("f", "float")).type
         layout = ti.algorithms.SegmentedLayout.from_offsets(np.asarray(offsets, np.int32), capacity=capacity)
         values, output = ti.ndarray(dtype, capacity), ti.ndarray(dtype, len(offsets) - 1)
@@ -76,11 +76,11 @@ def test_segmented_sequence_runtime_only_and_borrowed(tmp_path, monkeypatch):
         doc = json.loads(plan.to_json())
         data = [r for r in doc["resources"] if "initial_data" in r]
         assert len(data) == 1
-        assert data[0]["shape"] == [len(offsets) if method == "serial" else capacity]
+        assert data[0]["shape"] == [len(offsets) if serial else capacity]
         assert len(doc["operations"]) == 1
         operation = doc["operations"][0]
-        assert operation["kind"] == ("kernel" if method == "serial" else "native")
-        if method != "serial":
+        assert operation["kind"] == ("kernel" if serial else "native")
+        if not serial:
             assert operation["parameters"]["size"] == capacity
             if arch == ti.cpu:
                 assert operation["parameters"]["cpu_max_threads"] == 4
