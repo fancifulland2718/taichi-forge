@@ -84,7 +84,7 @@ def test_cpow_dynamic_scale_and_literal_powers():
                 out[i, 0, j], out[i, 1, j] = dyn[j], identity[j]
                 out[i, 2, j], out[i, 3, j] = root[j], inverse[j]
 
-    scales = [2.**k for k in range(-120, 120, 10)]
+    scales = [2.**k for k in (*range(-120, 120, 10), -64, -63, -62, 62, 63, 64)]
     x = np.array([(s, t, n) for s in scales for t in (0., s) for n in (1., 0.5, -1., 0.75)], np.float32)
     x = np.vstack((x, np.array([[-4, 0., 0.5], [-4, -0., 0.5]], np.float32)))
     out = np.empty((len(x), 4, 2), np.float32)

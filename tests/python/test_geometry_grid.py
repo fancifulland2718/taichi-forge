@@ -35,34 +35,6 @@ def test_grid_gradient_preserves_representable_slopes():
                 np.testing.assert_allclose(out, np.tile(expected, (len(x), 1)), rtol=1e-6, atol=0)
 
 
-@test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)
-def test_grid_gradient_preserves_representable_slopes():
-    field = ti.field(ti.f32, shape=(2, 2, 2))
-
-    @ti.kernel
-    def probe(x: ti.types.ndarray(ti.f32, 2), out: ti.types.ndarray(ti.f32, 2), h: ti.f32):
-        for i in range(x.shape[0]):
-            p = ti.math.vec3(x[i, 0], x[i, 1], x[i, 2]) * h
-            st = ti.geometry.grid_stencil(p, ti.math.vec3(0), ti.math.vec3(h), ti.math.ivec3(2))
-            s = ti.geometry.sample_grid(field, st, gradient=True)
-            for j in ti.static(range(3)):
-                out[i, j] = s.gradient[j]
-            out[i, 3] = ti.cast(s.valid and s.gradient_valid.min() == 1, ti.f32)
-
-    x = np.random.default_rng(30).random((256, 3), dtype=np.float32)
-    x[0] = [.920936525, .710331738, .444440007]
-    x[1] = [.079960398, .045493595, .812894702]
-    out = np.empty((len(x), 4), np.float32)
-    for h in (1/1024, 1/8):
-        for slopes in ((0, 0, 0), (1, 0, 0), (-2, 3, 1)):
-            samples = np.einsum("i,ijkl->jkl", slopes, np.indices((2, 2, 2))) / 128
-            for bias in (0, 101325):
-                field.from_numpy((bias + samples).astype("f"))
-                probe(x, out, h)
-                expected = np.r_[np.array(slopes) / (128*h), 1]
-                np.testing.assert_allclose(out, np.tile(expected, (len(x), 1)), rtol=1e-6, atol=0)
-
-
 @test_utils.test(arch=ARCHS, offline_cache=False)
 def test_grid_boundary_and_independent_dependencies():
     x = ti.field(ti.f32, shape=(4, 3, 2))

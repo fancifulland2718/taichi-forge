@@ -24,27 +24,6 @@ def test_round_rays_near_tangency():
             np.testing.assert_array_equal(hits([ox, oy, 0], [dx, dy, 0]).to_numpy(), [expected] * 3)
 
 
-@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
-def test_round_rays_near_tangency():
-    @ti.kernel
-    def hits(o: ti.math.vec3, d: ti.math.vec3) -> ti.math.ivec3:
-        s = ti.geometry.ray_sphere(o, d, 0.90625, 0., 4096.)
-        c = ti.geometry.ray_cylinder(o, d, 0.90625, 1., 0., 4096.)
-        k = ti.geometry.ray_capsule(o, d, 0.90625, 1., 0., 4096.)
-        return ti.math.ivec3(s.valid, c.valid, k.valid)
-
-    for near, far, direction in (
-        ((.03173828125, -1.28076171875), (-639.34326171875, -672.62451171875), (.625, .65625)),
-        ((.0311279296875, -1.2813720703125), (-639.3438720703125, -672.6251220703125),
-         (.386962890625, .40631103515625)),
-        ((-2., .90625), (-1000., .90625), (1., 0.)),
-    ):
-        dx, dy = direction
-        for ox, oy in (near, far):
-            expected = int((ox * dy - oy * dx)**2 <= (dx**2 + dy**2) * .90625**2)
-            np.testing.assert_array_equal(hits([ox, oy, 0], [dx, dy, 0]).to_numpy(), [expected] * 3)
-
-
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_analytic_roots():
     v = ti.math.vec3

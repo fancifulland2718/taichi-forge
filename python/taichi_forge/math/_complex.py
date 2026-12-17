@@ -202,16 +202,23 @@ def cpow(z, n: template()):
             x, y = base
             return Vector([x * x - y * y, 2 * (x * y)])
 
-    scale = abs(base).max()
     result = Vector.zero(base.element_type(), 2)
-    if scale > 0:
+    if base.any():
         if static(not ops.is_taichi_expr(n) and n == -1):
             result = cinv(base)
         else:
-            u = base / scale
-            # Even the modulus can exceed the range while its power fits.
-            radius = ops.exp(n * (ops.log(scale) + 0.5 * ops.log(dot(u, u))))
-            a = _principal_arg(base, u) * n
+            a = _principal_arg(base, base) * n
+            scale = abs(base).max()
+            # In this interval the largest square is normal and even
+            # twice that square is finite. Only the tails need scaling.
+            lo = f64(2.0**-511) if static(base.element_type() == f64) else 2.0**-63
+            hi = f64(2.0**511) if static(base.element_type() == f64) else 2.0**63
+            radius = ops.cast(0.0, base.element_type())
+            if scale < lo or scale > hi:
+                u = base / scale
+                radius = ops.exp(n * (ops.log(scale) + 0.5 * ops.log(dot(u, u))))
+            else:
+                radius = ops.pow(dot(base, base), 0.5 * n)
             result = radius * Vector([ops.cos(a), ops.sin(a)])
     elif n == 1:
         result = base
