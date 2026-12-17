@@ -1,0 +1,47 @@
+# Vulkan 原子操作与 AOT 兼容性
+
+LX PRO 的现场报告来自设备 `4c54:5004`、驱动包 `264.1.0.5153` 和 Forge 0.7.2。下列改动仍待实机复核。驱动包版本和 Vulkan 返回的 `driverVersion` 尚无可靠映射。
+
+## 两个独立开关
+
+| 设置 | 默认值 | 生效时机 | 影响 |
+| --- | --- | --- | --- |
+| `TI_VULKAN_CAS32_ADD_ZERO=1` | 关闭 | 生成 SPIR-V | 对可读写的 StorageBuffer 上由 Forge 合成的 32 位数值 CAS 循环，使用整数原子加零取得初值。常规循环以失败的 CAS 返回值继续重试。 |
+| `TI_VULKAN_DISABLE_SHARED_ATOMIC64=1` | 仅 `4c54:5004` 开启，覆盖该型号全部驱动版本 | 创建设备时读取，在构造计算管线时执行 | 拦截 Workgroup 地址上的 64 位原子指令，包括原生浮点操作和整数 CAS。 |
+
+启动前设置环境变量即可。Python 前端也可用 `ti.init(arch=ti.vulkan, enable_fallback=False, vulkan_cas32_add_zero=True)`。显式初始化参数优先。查询生效值可用以下代码。
+
+```python
+print(ti.lang.impl.current_cfg().vulkan_cas32_add_zero)
+device = ti.tools.vulkan_runtime_diagnostics()["device"]
+print(device["shared_atomic64_disabled"])
+print(device["VK_EXT_shader_atomic_float"])
+```
+
+### StorageBuffer CAS32
+
+这项实验仅改变原本执行数值 CAS 的目标，保留设备作用域、原有内存语义和成功更新前的返回值。普通只读加载、稀疏节点元数据、原生浮点加、Workgroup、物理地址指针和旧式 Uniform 缓冲区不在改写范围内。原子加零有写事务成本。报告中的 15 与 16 个描述符只区分了一个复现程序中的行为，Forge 不按描述符数量切换策略。
+
+编译配置参与 Vulkan 缓存键。专用 SPIR-V 包在 produce 时确定策略，改变策略需要重新导出。统一 LLVM 定义库在 Vulkan prepare 时生成代码，借用 Runtime 时采用当前 Program 的配置，独立 Runtime 在创建编译器之前读取环境。已准备的调用保持原策略。要恢复原生成方式，在新进程中取消该选项，并使用默认策略导出的专用包或重新准备统一库。
+
+### Workgroup 64 位原子
+
+构造管线时按 SPIR-V 操作数的指针类型识别实际的原子指令。缓存命中和预编译包同样受保护。共享 FP32 原子、共享 FP64 普通读写及缓冲区 FP64 原子仍按各自能力执行。仅有求和结果可观察且允许改变加法顺序时，调用方可选择分层归约。Forge 不会自动改变依赖旧值的操作。显式设置 `TI_VULKAN_DISABLE_SHARED_ATOMIC64=0` 可以解除保护，仅适合已验证的驱动或隔离复现，现场已有错误结果及管线崩溃报告。
+
+## 区分加载错误和准备错误
+
+- 专用包能力不足时保留 `TI_ERROR_INCOMPATIBLE_MODULE`。错误中的 `required`、`enabled`、`missing` 可用于选择匹配的包。Vulkan 诊断另列 `VK_EXT_shader_atomic_float` 的枚举和启用状态，以及缓冲区和共享 FP32 AtomicAdd 的物理查询值和逻辑启用值。未查询或无法获知的信息用 `null` 表示。需要原生浮点原子指令的包仍需满足原能力要求。
+- 任务布局构造失败时保留首个错误、kernel 名、从零开始的任务编号和任务名。描述符超限信息列出需求量、可用量及相关上限。普通与 update-after-bind 容量按原规则计算。失败的登记会重放首错，修正资源后需重新建立登记。
+- Vulkan 共享整数 `atomic_mul` 保留实际指针的符号与位宽。64 位路径要求 `spirv_has_int64` 和 `spirv_has_shared_atomic_int64`，另受设备策略限制。CPU 的共享工作组在既有顺序执行阶段可把乘法降为加载、乘法和存储，保留更新前的值。
+
+## 待执行的复核
+
+| 项目 | 检查方式 |
+| --- | --- |
+| 共享乘法 | `tests/python/test_shared_atomic_mul.py` 覆盖 16 组各 64 线程，核对逐组乘积及旧值，并检查模型尺寸变化。 |
+| 首错 | `GfxAotValidation.StorageLimitPreservesFirstFailureAtThirdTask` 注入第三个任务的容量不足。`tests/python/test_vulkan_aot_pipeline_errors.py` 另用不连续布局核对 C API 和 Python。 |
+| CAS32 | `tests/python/test_vulkan_cas32.py` 读取实际着色器中的存储缓冲区数量、初读和交换指令，交替冷编译与磁盘命中，逐槽检查 15、16、21、24 个缓冲区和旧值。LX PRO 上默认策略只编译对照。 |
+| FP64 | `tests/python/test_vulkan_atomic_policy.py`、`test_aot_shared_atomic.py` 检查加、减、乘、最小、最大及可用的原生与 CAS 路径，保留共享 FP32 和缓冲区 FP64 对照。 |
+| AOT 能力 | `tests/python/test_aot_device_capabilities.py` 核对缺项和设备报告。另需使用 LX PRO 对照原生包与以 CAS 为目标重新生成的专用包。 |
+
+还需在原机使用原始 8 粒子输入、步序和参考轨迹逐步回放 100 步，检查非有限值、最大速度误差和首次偏离。这里的逐槽计数不能替代该回放。独立 Vulkan 程序的 258 个 SSBO 管线异常仍单独跟踪。
