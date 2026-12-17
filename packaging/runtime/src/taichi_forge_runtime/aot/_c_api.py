@@ -431,6 +431,17 @@ class Api:
             function.argtypes, function.restype = arguments, result
             setattr(self, name, function)
 
+    def load_graph_value_query(self):
+        if hasattr(self, "ti_get_compute_graph_value_kernel_ext"):
+            return
+        try:
+            function = self.library.ti_get_compute_graph_value_kernel_ext
+        except AttributeError as error:
+            raise NotImplementedError("This runtime lacks Graph value reflection") from error
+        function.argtypes = [Handle, Handle, C.c_char_p, C.POINTER(UInt)]
+        function.restype = Handle
+        self.ti_get_compute_graph_value_kernel_ext = function
+
     def load_execution_control(self):
         name = "ti_get_execution_control_capabilities_ext"
         if getattr(self, name, None) is not None:

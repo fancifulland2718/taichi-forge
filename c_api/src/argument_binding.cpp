@@ -921,21 +921,33 @@ std::unique_ptr<BoundGraphArguments> bind_graph_arguments(
   const auto &graph_binding = runtime2.get_graph(compute_graph);
   auto &graph = *graph_binding.graph;
   std::unordered_map<std::string, const TiArgument *> named_args;
+  // Native image owners and encoded values need the compiled parameter
+  // layouts. Use the same dispatch binder as ArgPacks, not legacy IValues.
+  bool has_kernel_arguments = false;
   for (uint32_t i = 0; i < arg_count; ++i) {
     TI_CAPI_ARGUMENT_NULL_RV(args[i].name);
+    has_kernel_arguments |= args[i].argument.type == TI_ARGUMENT_TYPE_NATIVE_RESOURCE_EXT ||
+                            args[i].argument.type == TI_ARGUMENT_TYPE_VALUE_EXT;
     if (!named_args.emplace(args[i].name, &args[i].argument).second) {
       gradient_error("Duplicate Graph argument name");
       return nullptr;
     }
   }
-  if (std::any_of(graph.args.begin(), graph.args.end(), [](const auto &entry) {
-        return entry.second.tag == taichi::lang::aot::ArgKind::kArgPack;
+  if (has_kernel_arguments ||
+      std::any_of(graph.args.begin(), graph.args.end(), [](const auto &entry) {
+        return entry.second.tag == taichi::lang::aot::ArgKind::kArgPack ||
+               entry.second.tag == taichi::lang::aot::ArgKind::kTextureCollection;
       })) {
     if (named_args.size() != graph.args.size())
       throw MemoryBindingError("Argument names do not match the exported Graph ABI");
-    for (const auto &[name, symbol] : graph.args)
-      if (!named_args.count(name))
+    for (const auto &[name, symbol] : graph.args) {
+      const auto found = named_args.find(name);
+      if (found == named_args.end())
         throw MemoryBindingError("Missing Graph argument: " + name);
+      if (symbol.tag == taichi::lang::aot::ArgKind::kTextureCollection &&
+          found->second->type != TI_ARGUMENT_TYPE_NATIVE_RESOURCE_EXT)
+        throw MemoryBindingError("Graph TextureCollection requires a native image collection");
+    }
     if (binding_count)
       TI_CAPI_ARGUMENT_NULL_RV(bindings);
     std::unordered_map<std::string, const TiNamedNdArrayBinding *> named_bindings;

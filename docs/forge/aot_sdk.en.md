@@ -95,6 +95,39 @@ the current executor, excluding independent AOT owners.
 
 Select the backend with `taichi_forge_runtime.aot.Runtime` and load a TCM with `runtime.load_module(path)`. Submit an entry with `module.kernel(name)(*args)` or `module.graph(name)(args_by_name)`. Wait when results are needed and retain resources required by outstanding submissions. Use `runtime.ndarray(dtype, shape)` to allocate a device array. The `write` and `read_into` methods synchronously transfer contiguous host buffers. On CPU and CUDA, `Runtime(arch, debug=True)` enables checks of existing device assertions during development. [Execution domains and completion](cuda_execution_domains.en.md)
 
+### Binding values and images to a classic compute graph
+
+A graph exported by `Module.add_graph()` accepts named matrix and vector values
+in `graph.run()` and `graph.bind()`. For example, call
+`graph.run({"r": ((0., -1.), (1., 0.)), "d": (2., 3.), "dst": dst})`.
+Nested tuples and lists must match the exported shape. Use
+`graph.value("r", rotation)` to encode a matrix ahead of time. Binding takes a
+snapshot of the values. Bind again to change a transform.
+
+Use a sampled image from the same runtime, such as an `image/sampled`
+resource. A borrowed runtime can also bind an existing JIT texture through
+`runtime.import_texture(texture)`. Updating pixels in place preserves the
+binding. Keep the resources alive and order uploads before sampling on
+the owning executor.
+
+On Vulkan, export a four-member 2D `TextureCollection` with
+`caps=["spirv_has_sampled_image_array_non_uniform_indexing", "max_sampled_texture_collection_size=4"]`.
+The graph records the rank and capacity. Port names `image_0` through
+`image_3` specify the member order. Bind a new collection to change it.
+
+```python
+# images holds four sampled image resources from the same Vulkan runtime.
+table = runtime.native_resource(
+    "image", "collection",
+    parameters={"dimensions": 2, "image_count": 4},
+    bindings={f"image_{i}": image for i, image in enumerate(images)},
+)
+graph = module.graph("draw")
+with graph.bind({"t": table, "dst": dst}).prepare() as draw:
+    draw.run()
+    runtime.wait()
+```
+
 ### Vulkan buffer command sequences
 
 `Module.add_execution_plan()` reconstructs `ti.graph.VulkanBufferCommandRecording`

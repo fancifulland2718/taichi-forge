@@ -1407,6 +1407,13 @@ TI_DLL_EXPORT TiKernel TI_API_CALL ti_get_compute_graph_argpack_kernel_ext(
     TiRuntime runtime, TiComputeGraph graph, const char *name,
     uint32_t *logical_argument);
 
+// Resolve a named Graph value to its compiled kernel ABI. Use the returned
+// logical index and ti_get_kernel_argument_info_ext to encode the immutable
+// TI_ARGUMENT_TYPE_VALUE_EXT payload. The kernel belongs to the module.
+TI_DLL_EXPORT TiKernel TI_API_CALL ti_get_compute_graph_value_kernel_ext(
+    TiRuntime runtime, TiComputeGraph graph, const char *name,
+    uint32_t *logical_argument);
+
 // Supply exactly the value/resource leaves, excluding nested-pack nodes.
 // Values use TI_ARGUMENT_TYPE_VALUE_EXT with the queried compiled payload size;
 // resources use NDARRAY or NATIVE_RESOURCE_EXT. Layout and gradient descriptors

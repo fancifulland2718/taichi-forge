@@ -100,9 +100,10 @@ def test_texture_collection_dynamic_index_and_explicit_graph_rebind():
     selectors.from_numpy(np.asarray([2, 0, 1, 2, 1, 0], dtype=np.int32))
     output = ti.ndarray(dtype=ti.f32, shape=6)
     graph, fetch_selected = _collection_graph()
-    module = ti.aot.Module()
-    with pytest.raises((RuntimeError, ti.TaichiRuntimeError), match="JIT-only"):
-        module.add_graph("texture_collection", graph)
+    module = ti.aot.Module(
+        ti.vulkan, caps=["spirv_has_sampled_image_array_non_uniform_indexing", "max_sampled_texture_collection_size=3"]
+    )
+    module.add_graph("texture_collection", graph)
 
     # Direct launch and Graph dispatch exercise the same hardware descriptor
     # array path; no Python-side slot dispatch participates in either result.

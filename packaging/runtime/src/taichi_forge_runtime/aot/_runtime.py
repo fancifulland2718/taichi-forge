@@ -1986,6 +1986,35 @@ class Kernel:
 
 
 class Graph(Kernel):
+    def _value_layout(self, name):
+        # Called under the submission lock. Other keys in _layouts describe
+        # ndarray elements, never host values.
+        key = ("value", name)
+        if key not in self._layouts:
+            runtime = self._module._runtime
+            runtime._api.load_graph_value_query()
+            index = abi.UInt()
+            handle = runtime._api.call(
+                runtime._api.ti_get_compute_graph_value_kernel_ext,
+                runtime._handle, self._handle, name, C.byref(index),
+            )
+            layout = ArgumentLayout(self._module, handle)
+            if index.value not in layout.encoders:
+                raise ValueError("Graph argument has no compiled value layout")
+            self._layouts[key] = layout, index.value
+        return self._layouts[key]
+
+    def value(self, name, value):
+        """Encode an immutable named value using the loaded dispatch ABI.
+
+        Graph.bind also accepts matrix and vector tuples or lists directly.
+        Repeated bindings reuse the layout and snapshot each value separately.
+        """
+        runtime = self._module._runtime
+        with runtime._lock:
+            self._module._check()
+            return _BoundValue(*self._value_layout(_name(name)), value)
+
     def argpack(self, argument, values, *, gradients=None):
         """Create a named Graph pack using its compiled kernel contract.
 
@@ -2001,17 +2030,24 @@ class Graph(Kernel):
             return Kernel(self._module, handle).argpack(index.value, values, gradients=gradients)
 
     def bind(self, arguments, *, gradients=None):
+        """Bind named arguments, including imported images and native image collections."""
         runtime = self._module._runtime
         with runtime._lock:
             epoch = runtime._binding_epoch
             self._module._check()
-            owners = []
-            native = (abi.NamedArgument * len(arguments))(
-                *[
-                    abi.NamedArgument(_name(name), _argument(runtime, value, owners))
-                    for name, value in arguments.items()
-                ]
-            )
+            owners, buffers = [], []
+            native = (abi.NamedArgument * len(arguments))()
+            for i, (name, value) in enumerate(arguments.items()):
+                key = _name(name)
+                if isinstance(value, (tuple, list)):
+                    layout, index = self._value_layout(key)
+                    encoded = layout.encode(index, value, buffers)
+                elif isinstance(value, _BoundValue):
+                    buffers.append(value)
+                    encoded = value._argument()
+                else:
+                    encoded = _argument(runtime, value, owners)
+                native[i] = abi.NamedArgument(key, encoded)
             bindings = [
                 binding for name, value in arguments.items()
                 if (binding := _layout_binding(name, value, named=True)) is not None
@@ -2020,7 +2056,7 @@ class Graph(Kernel):
                 if name not in arguments or not isinstance(arguments[name], NdArray):
                     raise ValueError("Gradient names must refer to ndarray arguments")
                 bindings.append(_gradient_binding(runtime, name, arguments[name], gradient, owners, named=True))
-            return BoundCall(self, native, (abi.NamedBinding * len(bindings))(*bindings), owners,
+            return BoundCall(self, native, (abi.NamedBinding * len(bindings))(*bindings), owners, buffers,
                              _validated_epoch=epoch)
 
     def run(self, arguments, *, gradients=None):

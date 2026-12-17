@@ -455,10 +455,10 @@ void ti_get_kernel_argpack_info_ext(TiRuntime runtime,
   TI_CAPI_TRY_CATCH_END();
 }
 
-TiKernel ti_get_compute_graph_argpack_kernel_ext(
+static TiKernel graph_argument_kernel(
     TiRuntime runtime, TiComputeGraph graph, const char *name,
-    uint32_t *logical_argument) {
-  TI_CAPI_TRY_CATCH_BEGIN();
+    uint32_t *logical_argument, bool pack) {
+  using taichi::lang::aot::ArgKind;
   TI_CAPI_ARGUMENT_NULL_RV(runtime);
   TI_CAPI_ARGUMENT_NULL_RV(name);
   TI_CAPI_ARGUMENT_NULL_RV(logical_argument);
@@ -466,18 +466,42 @@ TiKernel ti_get_compute_graph_argpack_kernel_ext(
   std::lock_guard<std::recursive_mutex> lock(rt.submission_mutex());
   const auto &binding = rt.get_graph(graph);
   const auto symbol = binding.graph->args.find(name);
-  if (symbol == binding.graph->args.end() ||
-      symbol->second.tag != taichi::lang::aot::ArgKind::kArgPack)
-    throw MemoryBindingError("Graph argument is not a logical ArgPack");
+  if (symbol == binding.graph->args.end())
+    throw MemoryBindingError("Unknown Graph argument");
+  const auto tag = symbol->second.tag;
+  if (pack) {
+    if (tag != ArgKind::kArgPack)
+      throw MemoryBindingError("Graph argument is not a logical ArgPack");
+  } else if (tag != ArgKind::kScalar && tag != ArgKind::kMatrix &&
+             tag != ArgKind::kStruct) {
+    throw MemoryBindingError("Graph argument is not a value");
+  }
   for (const auto &dispatch : binding.graph->dispatches)
     for (uint32_t i = 0; i < dispatch.symbolic_args.size(); ++i)
       if (dispatch.symbolic_args[i].name == name) {
         const auto kernel = binding.owner->get_kernel_handle(dispatch.kernel_name);
-        rt.get_kernel_argpack_layout(kernel, i);
+        if (pack)
+          rt.get_kernel_argpack_layout(kernel, i);
         *logical_argument = i;
         return kernel;
       }
   throw MemoryBindingError("Graph argument has no kernel use");
+}
+
+TiKernel ti_get_compute_graph_argpack_kernel_ext(
+    TiRuntime runtime, TiComputeGraph graph, const char *name,
+    uint32_t *logical_argument) {
+  TI_CAPI_TRY_CATCH_BEGIN();
+  return graph_argument_kernel(runtime, graph, name, logical_argument, true);
+  TI_CAPI_TRY_CATCH_END();
+  return TI_NULL_HANDLE;
+}
+
+TiKernel ti_get_compute_graph_value_kernel_ext(
+    TiRuntime runtime, TiComputeGraph graph, const char *name,
+    uint32_t *logical_argument) {
+  TI_CAPI_TRY_CATCH_BEGIN();
+  return graph_argument_kernel(runtime, graph, name, logical_argument, false);
   TI_CAPI_TRY_CATCH_END();
   return TI_NULL_HANDLE;
 }

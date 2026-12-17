@@ -76,6 +76,34 @@ runtime 的 host 内存统计反映当前执行器，不计入独立 AOT owner �
 
 使用 `taichi_forge_runtime.aot.Runtime` 选择后端，通过 `runtime.load_module(path)` 加载 TCM。使用 `module.kernel(name)(*args)` 或 `module.graph(name)(args_by_name)` 提交入口。在需要结果时等待完成，保留所有在途调用所依赖的绑定资源。`runtime.ndarray(dtype, shape)` 分配设备数组，`write` 和 `read_into` 在连续 Host 缓冲与数组之间同步传输。CPU/CUDA 可在开发时选择 `Runtime(arch, debug=True)` 检查已有设备断言。[执行域与完成票据](cuda_execution_domains.zh.md)
 
+### 经典计算图的值与图像绑定
+
+用 `Module.add_graph()` 导出的图可在 `graph.run()` 和 `graph.bind()` 中按参数名传入矩阵、向量。
+例如 `graph.run({"r": ((0., -1.), (1., 0.)), "d": (2., 3.), "dst": dst})`。
+嵌套元组和列表须与导出形状一致。也可用 `graph.value("r", rotation)` 预编码矩阵。
+绑定时复制值，原地修改列表不会改变已绑定的计算。更换变换参数时重新绑定。
+
+采样纹理可用同一运行库的 `image/sampled` 资源。借用执行器时，
+`runtime.import_texture(texture)` 可直接绑定已有 JIT 纹理。更新同一张纹理的像素后，
+下一次调用可以复用原预绑定。保持源资源存活，按照所属执行器的顺序提交上传和采样。
+
+Vulkan 上，四成员、二维的 `TextureCollection` 需要在导出时声明
+`caps=["spirv_has_sampled_image_array_non_uniform_indexing", "max_sampled_texture_collection_size=4"]`。
+图记录维数与容量。绑定时按 `image_0` 到 `image_3` 指定同一运行库中的采样图像，
+顺序或成员改变时用新集合重新绑定。
+
+```python
+table = runtime.native_resource(
+    "image", "collection",
+    parameters={"dimensions": 2, "image_count": 4},
+    bindings={f"image_{i}": image for i, image in enumerate(images)},
+)
+graph = module.graph("draw")
+with graph.bind({"t": table, "dst": dst}).prepare() as draw:
+    draw.run()
+    runtime.wait()
+```
+
 ### Vulkan buffer 命令序列
 
 `Module.add_execution_plan()` 将 `ti.graph.VulkanBufferCommandRecording`
