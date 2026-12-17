@@ -1057,6 +1057,7 @@ struct VulkanCapabilities {
   std::uint32_t max_descriptor_set_update_after_bind_storage_buffers{0};
   bool conditional_rendering{false};
   bool buffer_device_address{false};
+  bool ray_tracing_disabled_by_config{false};
   bool acceleration_structure{false};
   bool opacity_micromap{false};
   bool ray_query{false};

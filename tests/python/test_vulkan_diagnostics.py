@@ -12,25 +12,69 @@ from taichi_forge.lang import impl
 from tests import test_utils
 
 
-@pytest.mark.parametrize("mask", ["", "-1", "99"])
+@pytest.mark.parametrize("mask", [None, "", "-1", "99"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_vulkan_compute_with_cuda_hidden(mask):
-    # Use a fresh process so no existing driver context or VkDevice can
-    # service the allocation. The NVIDIA ICD may load its own CUDA component
-    # during device creation even when Forge's CUDA backend is disabled.
+def test_explicit_vulkan_compute_without_ray_extensions(mask):
+    # Use fresh devices for both the installed Runtime and the frontend.
     probe = """
+import os
 import taichi_forge as ti
+from taichi_forge_runtime.aot import Runtime
+
+def check_caps(caps):
+    for name in ("spirv_has_ray_query", "vulkan_has_ray_tracing_pipeline", "vulkan_has_opacity_micromap"):
+        assert not caps.get(name, 0), name
+
+with Runtime("vulkan") as runtime:
+    check_caps(runtime.device_capabilities())
 ti.init(arch=ti.vulkan, enable_fallback=False, offline_cache=False)
 values = ti.ndarray(ti.i32, 4)
 values.fill(13)
 assert (values.to_numpy() == 13).all()
+os.environ["TI_VULKAN_DISABLE_RAY_TRACING"] = "0"
+assert ti.tools.vulkan_runtime_diagnostics()["device"]["ray_tracing_disabled_by_config"]
+with ti.aot.borrow_runtime() as runtime:
+    check_caps(runtime.device_capabilities())
 """
+    env = dict(os.environ, TI_ENABLE_CUDA="0", TI_VULKAN_DISABLE_RAY_TRACING="1")
+    if mask is None:
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = mask
     subprocess.run(
         [sys.executable, "-c", probe],
-        env=dict(os.environ, TI_ENABLE_CUDA="0", CUDA_VISIBLE_DEVICES=mask),
+        env=env,
         check=True,
         timeout=90,
     )
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_ray_policy_and_explicit_extension_conflicts(monkeypatch):
+    import ctypes as C
+    from taichi_forge_runtime.aot._c_api import Api
+
+    policy = "TI_VULKAN_DISABLE_RAY_TRACING"
+    device = ti.tools.vulkan_runtime_diagnostics()["device"]
+    assert device["ray_tracing_disabled_by_config"] is bool(int(os.getenv(policy, "0")))
+    monkeypatch.setenv(policy, "1")
+    api = Api()
+    create = api.library.ti_create_vulkan_runtime_ext
+    names = C.POINTER(C.c_char_p)
+    create.argtypes = [C.c_uint32, C.c_uint32, names, C.c_uint32, names]
+    create.restype = C.c_void_p
+    for extension in (b"VK_KHR_acceleration_structure", b"VK_KHR_ray_query",
+                      b"VK_KHR_ray_tracing_pipeline", b"VK_EXT_opacity_micromap"):
+        api.ti_set_last_error(0, None)
+        handle = create(1 << 22, 0, None, 1, (C.c_char_p * 1)(extension))
+        if handle:
+            api.ti_destroy_runtime(handle)
+            pytest.fail("An explicit extension bypassed the configured ray tracing policy")
+        message = C.create_string_buffer(1024)
+        size = C.c_uint64(len(message))
+        assert api.ti_get_last_error(C.byref(size), message) != 0
+        assert extension in message.value and policy.encode() in message.value
+    api.ti_set_last_error(0, None)
 
 
 @pytest.mark.parametrize("validate", [False, True])

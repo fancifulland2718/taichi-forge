@@ -1,8 +1,6 @@
 #include "taichi/rhi/vulkan/vulkan_device_creator.h"
 
 #include <algorithm>
-#include <charconv>
-#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -21,8 +19,6 @@ namespace taichi::lang {
 namespace vulkan {
 
 namespace {
-
-constexpr uint32_t kNvidiaVendorId = 0x10de;
 
 const std::vector<const char *> kValidationLayers = {
     "VK_LAYER_KHRONOS_validation",
@@ -234,26 +230,6 @@ auto device_preference(VkPhysicalDevice device) {
 }
 
 }  // namespace
-
-bool detail::masked_nvidia_ray_driver(VkDriverId driver,
-                                      const char *mask,
-                                      uint32_t nvidia_device_count) {
-  if (driver != VK_DRIVER_ID_NVIDIA_PROPRIETARY || !mask)
-    return false;
-  if (!*mask)
-    return true;
-
-  // A later invalid ordinal leaves earlier devices visible. Use the adapter
-  // count as a bound only, without mapping Vulkan indices to CUDA ordinals.
-  // GPU and MIG identifiers are opaque to the Vulkan backend.
-  const char *end = mask + std::strcspn(mask, ",");
-  int first = 0;
-  const auto parsed = std::from_chars(mask, end, first);
-  if (parsed.ptr == end && parsed.ec == std::errc::result_out_of_range)
-    return true;
-  return parsed.ec == std::errc{} && parsed.ptr == end &&
-         (first < 0 || static_cast<uint32_t>(first) >= nvidia_device_count);
-}
 
 uint32_t detail::select_instance_api_version(uint32_t requested_api_version,
                                              uint32_t loader_api_version) {
@@ -693,7 +669,6 @@ void VulkanDeviceCreator::pick_physical_device(
       vkGetPhysicalDeviceProperties(devices[i], &properties);
     }
 
-    nvidia_device_count_ += properties.vendorID == kNvidiaVendorId;
     char msg_buf[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
     RHI_DEBUG_SNPRINTF(msg_buf, sizeof(msg_buf), "Found Vulkan Device %d (%s)",
                        i, properties.deviceName);
@@ -905,33 +880,23 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
   const bool supports_as = vk_api_version >= VK_API_VERSION_1_2 &&
       has_device_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
       has_device_extension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
-  // With CUDA hidden, enabling AS can crash inside vkCreateDevice before it
-  // returns a VkResult (Windows 610.88, Linux 595.99.02). Identify the ICD,
-  // since translation layers can expose the same vendor ID. Never load CUDA.
-  const auto masked_ray_driver = [&] {
-    if (!supports_as || (!request_as && !explicit_as) ||
-        physical_device_properties.vendorID != kNvidiaVendorId ||
-        !ti_device_->vk_caps().physical_device_features2)
-      return false;
-    const char *mask = std::getenv("CUDA_VISIBLE_DEVICES");
-    if (!mask)
-      return false;
-    VkPhysicalDeviceDriverProperties driver{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-    VkPhysicalDeviceProperties2 properties{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-    properties.pNext = &driver;
-    query_physical_device_properties2(&properties);
-    return detail::masked_nvidia_ray_driver(driver.driverID, mask,
-                                            nvidia_device_count_);
-  }();
-  if (masked_ray_driver && explicit_as) {
-    throw std::runtime_error(
-        "NVIDIA Vulkan acceleration structures were explicitly requested "
-        "but CUDA_VISIBLE_DEVICES hides all CUDA devices");
+  // Capture the deployment's choice before vkCreateDevice. Explicit device
+  // extensions also have a generic enable path below, so resolve conflicts here.
+  device_evidence.ray_tracing_disabled_by_config =
+      get_environ_config("TI_VULKAN_DISABLE_RAY_TRACING", 0) != 0;
+  if (device_evidence.ray_tracing_disabled_by_config) {
+    for (const char *extension : {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+                                  VK_KHR_RAY_QUERY_EXTENSION_NAME,
+                                  VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
+                                  VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME}) {
+      if (extension_was_requested(extension))
+        throw std::invalid_argument(fmt::format(
+            "Explicit Vulkan extension {} conflicts with "
+            "TI_VULKAN_DISABLE_RAY_TRACING=1", extension));
+    }
   }
   const bool acceleration_structure_extensions_available =
-      supports_as && request_as && !masked_ray_driver;
+      supports_as && request_as && !device_evidence.ray_tracing_disabled_by_config;
   const bool ray_query_extension_available =
       acceleration_structure_extensions_available &&
       has_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&

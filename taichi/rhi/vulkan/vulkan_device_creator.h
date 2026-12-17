@@ -26,10 +26,6 @@ class VulkanDevice;
 
 namespace detail {
 
-bool masked_nvidia_ray_driver(VkDriverId driver,
-                              const char *mask,
-                              uint32_t nvidia_device_count);
-
 uint32_t select_instance_api_version(uint32_t requested_api_version,
                                      uint32_t loader_api_version);
 
@@ -138,7 +134,6 @@ class TI_DLL_EXPORT VulkanDeviceCreator {
   VkQueue graphics_queue_{VK_NULL_HANDLE};
 
   uint32_t instance_api_version_{VK_API_VERSION_1_0};
-  uint32_t nvidia_device_count_{0};
 
   std::unique_ptr<VulkanDevice> ti_device_{nullptr};
 
