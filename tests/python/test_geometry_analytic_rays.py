@@ -24,6 +24,48 @@ def test_round_rays_near_tangency():
             np.testing.assert_array_equal(hits([ox, oy, 0], [dx, dy, 0]).to_numpy(), [expected] * 3)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_round_rays_near_surface_windows():
+    _check_round_surface_windows()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=True, offline_cache=False)
+def test_round_rays_near_surface_windows_fast():
+    _check_round_surface_windows()
+
+
+def _check_round_surface_windows():
+    @ti.kernel
+    def query(x: ti.types.ndarray(ti.f32, 2), out: ti.types.ndarray(ti.f32, 2)):
+        for i in range(x.shape[0]):
+            o = ti.math.vec3(x[i, 0], x[i, 1], 0.)
+            d = ti.math.vec3(x[i, 2], x[i, 3], 0.)
+            r, lo, hi = x[i, 4], x[i, 5], x[i, 6]
+            a = ti.geometry.ray_sphere(o, d, r, lo, hi)
+            b = ti.geometry.ray_cylinder(o, d, r, 2*r, lo, hi)
+            c = ti.geometry.ray_capsule(o, d, r, 2*r, lo, hi)
+            e = ti.geometry.ray_ellipsoid(o, d, ti.math.vec3(r, r, 2*r), lo, hi)
+            for j in ti.static(range(4)):
+                hit = [a, b, c, e][j]
+                out[i, j] = ti.select(hit.valid, hit.t, ti.math.inf)
+
+    inputs, expected = [], []
+    for a, b in ((5, 0), (3, 4)):
+        for scale in (2.**-10, 1., 32., 2.**10):
+            for power in (8, 10, 12, 13, 14, 16, 18, 20):
+                h = 2.**-power
+                t = h*h / (1 + np.sqrt(1 - h*h))
+                for speed, lo, hi in ((1, 0, 1), (1, t/2, 2*t), (1, 0, t/2), (-1, 0, 1), (4, t/8, t/2)):
+                    inputs.append([(a+b*h)*scale, (b-a*h)*scale, -a*scale*speed, -b*scale*speed,
+                                   5*scale, lo, hi])
+                    expected.append(t/speed if lo <= t/speed <= hi else np.inf)
+    out = np.empty((len(inputs), 4), np.float32)
+    query(np.asarray(inputs, np.float32), out)
+    ref = np.repeat(np.array(expected)[:, None], 4, axis=1)
+    np.testing.assert_array_equal(np.isfinite(out), np.isfinite(ref))
+    np.testing.assert_allclose(out, ref, rtol=2e-6, atol=0)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_analytic_roots():
     v = ti.math.vec3

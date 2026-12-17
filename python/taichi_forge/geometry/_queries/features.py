@@ -31,32 +31,35 @@ def closest_segments(a, b, c, d):
     n = u.cross(v)
     area = n.dot(n)
     s, t = 0.0, 0.0
-    interior = False
-    # A contracted product difference can leave a roundoff-sized
-    # cross even for identical directions. Resolve the overlap before
-    # dividing by this residual (sin(angle) <= two f32 epsilons).
-    if area > (2.0**-46) * x * y:
-        s = r.cross(v).dot(n) / area
-        t = r.cross(u).dot(n) / area
-        interior = 0 <= s and s <= 1 and 0 <= t and t <= 1
-    elif x > 0 and y > 0:
-        start, end = u.dot(r) / x, u.dot(d - a) / x
-        lo, hi = _ti.max(0.0, _ti.min(start, end)), _ti.min(1.0, _ti.max(start, end))
-        if lo <= hi:
-            s = (lo + hi) * 0.5
+    if x > 0 and y > 0:
+        # A contracted product difference can leave a roundoff-sized cross
+        # even for identical directions (sin(angle) <= 2**-23).
+        resolved = area > (2.0**-46) * x * y
+        if not resolved:
+            # A small angle need not imply cancellation. Resolve the crossing
+            # if the component products are at most 64 times the cross in norm.
+            terms = abs(u.yzx * v.zxy) + abs(u.zxy * v.yzx)
+            resolved = area > (2.0**-12) * terms.norm_sqr()
+        if resolved:
+            s = r.cross(v).dot(n) / area
+            t = r.cross(u).dot(n) / area
+            if not (0 <= s and s <= 1 and 0 <= t and t <= 1):
+                # Clamp the first line parameter, then project onto CD.
+                # If t reaches an endpoint its projection fixes the final s.
+                # Comparing edge distances loses small differences under a common gap.
+                s = _ti.math.clamp(s, 0.0, 1.0)
+                t = _ti.math.clamp((s * u - r).dot(v) / y, 0.0, 1.0)
+                s = _ti.math.clamp((r + t * v).dot(u) / x, 0.0, 1.0)
+        else:
+            start, end = u.dot(r) / x, u.dot(d - a) / x
+            lo, hi = _ti.max(0.0, _ti.min(start, end)), _ti.min(1.0, _ti.max(start, end))
+            # For a disjoint pair clamping selects the nearest end of AB.
+            s = _ti.math.clamp((lo + hi) * 0.5, 0.0, 1.0)
             t = _ti.math.clamp((s * u - r).dot(v) / y, 0.0, 1.0)
-            interior = True
-    if not interior:
-        # A constrained minimum is on one of the four edges of the parameter square.
-        best = _ti.math.inf
-        for j in _ti.static(range(4)):
-            h = closest_point_segment([a, b, c, d][j], [c, c, a, a][j], [d, d, b, b][j])
-            if h.distance_squared < best:
-                best = h.distance_squared
-                if _ti.static(j < 2):
-                    s, t = _ti.cast(j, _ti.f32), h.t
-                else:
-                    s, t = h.t, _ti.cast(j - 2, _ti.f32)
+    elif x > 0:
+        s = _ti.math.clamp(u.dot(r) / x, 0.0, 1.0)
+    elif y > 0:
+        t = _ti.math.clamp(-v.dot(r) / y, 0.0, 1.0)
     first, second = a + s * u, c + t * v
     return _ti.Struct(first=first, second=second, s=s, t=t, distance_squared=(first - second).norm_sqr())
 

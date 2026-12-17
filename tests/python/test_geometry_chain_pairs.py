@@ -182,17 +182,20 @@ def test_reject_incomplete_batch():
 @test_utils.test(arch=ARCHS, fast_math=False)
 def test_parallel_midpoint_cannot_reject_contact():
     e = 2.0**-25
-    for y, z, r, expected, t in (
-        (2.0**-5 - e, 2.0**-5 + 3 * e, 2.0**-6, -e, 0.0),
-        (-e, 3 * e, 2.0**-28, -(2.0**-27), 0.25),
+    for b, c, d, r, expected, t, recheck in (
+        ([1, 0, 0], [0, 2.0**-5 - e, 0], [1, 2.0**-5 + 3 * e, 0], 2.0**-6, -e, 0.0, False),
+        ([1, 0, 0], [0, -e, 0], [1, 3 * e, 0], 2.0**-28, -(2.0**-27), 0.25, False),
+        # Here the two large cross products nearly cancel. Keep the wide
+        # recheck and the unresolved path when native f64 is unavailable.
+        ([8, 1, 0], [0, 2*e, 0], [8, 1-6*e, 0], 2.0**-28, -(2.0**-27), 0.25, True),
     ):
-        a = make([[0, 0, 0], [1, 0, 0], [0, y, 0], [1, z, 0]], [[0, 1], [2, 3]], [0, 1, 2], [r, r])
+        a = make([[0, 0, 0], b, c, d], [[0, 1], [2, 3]], [0, 1, 2], [r, r])
         a.update_all()
         for indexed in (False, True):
             q = ChainPairs(a, capacity=1, indexed=indexed)
             q.run()
             assert q.pairs.require() == 1 and q.direction[0] == 0
-            if q.wide:
+            if q.wide or not recheck:
                 assert q.reason[0] == KEEP
                 assert q.gap[0] == expected
                 np.testing.assert_array_equal(q.params[0], [t, t])
@@ -203,7 +206,10 @@ def test_parallel_midpoint_cannot_reject_contact():
         masked = ChainPairs(a, capacity=1)
         masked.wide = False
         masked.run()
-        assert masked.pairs.require() == 1 and masked.reason[0] == UNRESOLVED
+        assert masked.pairs.require() == 1 and masked.reason[0] == (UNRESOLVED if recheck else KEEP)
+        if not recheck:
+            np.testing.assert_array_equal(masked.params[0], [t, t])
+            assert masked.gap[0] == expected
         masked.apply(1.0)
         np.testing.assert_array_equal(a.out.to_numpy(), 0)
 

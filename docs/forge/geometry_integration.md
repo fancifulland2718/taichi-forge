@@ -119,9 +119,25 @@ Use the residual for a small gap. Reconstructing the witness by subtracting
 a large gap from the query can erase its coordinates. See the linear_contact
 and segment_contact examples.
 
+`closest_segments` returns a point and a parameter on each closed segment.
+A collapsed segment uses parameter zero. Parallel overlap selects its
+midpoint. For f32 directions with `sin(angle) <= 2**-23`, the
+query still resolves the crossing if the absolute cross-product terms,
+added componentwise, have norm less than 64 times the cross norm.
+Stronger cancellation keeps the parallel approximation. This limit concerns
+the location of the witnesses even when the distance is accurate.
+
 Round surface rays recompute the f32 cross product with split products near
 tangency. A zero discriminant counts as contact subject to the ray interval.
-The filter does not relax the sign test. For physical grid gradients,
+For origins near a surface (`abs(dot(o,o) - r²) <= r² / 256` in sphere
+coordinates), a separate f32 split recovers the small residual used in
+the near root. Ellipsoids reuse the original input in units of the first
+semi-axis. Both filters leave the closed ray interval and sign tests
+unchanged. The calculation assumes normal representable products, including
+the squared radius and ellipsoid axis ratios. Very small offsets can still
+be lost through rounding of input coordinates or unequal-axis rescaling.
+
+For physical grid gradients,
 `sample_grid(..., gradient=True)` interpolates edge differences using the
 same eight samples as the value. Validity remains component-specific.
 

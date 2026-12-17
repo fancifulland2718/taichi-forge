@@ -3,6 +3,39 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_resolved_shallow_segment_crossing():
+    @ti.kernel
+    def contact(x: ti.types.ndarray(ti.math.vec3, 2), y: ti.types.ndarray(ti.f32, 2)):
+        for i in range(x.shape[0]):
+            h = ti.geometry.closest_segments(x[i, 0], x[i, 1], x[i, 2], x[i, 3])
+            y[i, 0], y[i, 1] = h.s, h.t
+            y[i, 2], y[i, 3], y[i, 4] = h.first.x, h.second.x, h.distance_squared
+
+    inputs, expected = [], []
+    for h in (2.**-22, 2.**-23, 2.**-24, 2.**-28):
+        for t in (-0.25, 0., 0.25, 0.5, 0.75, 1., 1.25):
+            for z in (0., 0.5):
+                points = np.array([[0, 0, 0], [1, 0, 0], [0, -t*h, z], [1, (1-t)*h, z]], np.float32)
+                u = min(1., max(0., t))
+                for order in ([0, 1, 2, 3], [0, 1, 3, 2], [2, 3, 0, 1], [3, 2, 1, 0]):
+                    inputs.append(points[order])
+                    expected.append([u if order[0] % 2 == 0 else 1-u, u if order[2] % 2 == 0 else 1-u,
+                                     u, u, ((u-t)*h)**2 + z*z])
+    for ends, result in (
+        ((1, 1, 0, 4), (0, 0.25, 1, 1, 0)),
+        ((0, 4, 1, 1), (0.25, 0, 1, 1, 0)),
+        ((1, 1, 4, 4), (0, 0, 1, 4, 9)),
+        ((0, 1, 4, 2), (1, 1, 1, 2, 1)),
+        ((4, 2, 0, 1), (1, 1, 2, 1, 1)),
+    ):
+        inputs.append([[x, 0., 0.] for x in ends])
+        expected.append(result)
+    out = np.empty((len(inputs), 5), np.float32)
+    contact(np.asarray(inputs, np.float32), out)
+    np.testing.assert_allclose(out, expected, rtol=2e-6, atol=0)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_closed_features():
     @ti.kernel

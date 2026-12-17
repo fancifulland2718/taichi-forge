@@ -83,13 +83,39 @@ def ray_box(o, d, half_extents, t_min, t_max):
 
 
 @_ti.func
-def _roots(o, d, r):
+def _surface_offset(o, r):
+    # Snap all four components to the same binary grid. Near the surface
+    # the leading squares and their sum fit exactly in the f32 significand.
+    step = _ti.bit_cast(_ti.bit_cast(_ti.f32(r), _ti.i32) & -8388608, _ti.f32) * (2.0**-10)
+    v = _ti.Vector([o[0], o[1], o[2], r])
+    high = _ti.round(v / step) * step
+    low = v - high
+    major = high.xyz.dot(high.xyz) - high.w * high.w
+    mixed = high.xyz.dot(low.xyz) - high.w * low.w
+    minor = low.xyz.dot(low.xyz) - low.w * low.w
+    # Keep reassociation from rebuilding dot(o, o) - r*r. The coarse
+    # term already has a zero low bit. The second cut costs at most one ULP.
+    major = _ti.bit_cast(_ti.bit_cast(major, _ti.i32) & -2, _ti.f32)
+    linear = _ti.bit_cast(_ti.bit_cast(major + 2 * mixed, _ti.i32) & -2, _ti.f32)
+    return linear + minor
+
+
+@_ti.func
+def _roots(o, d, r, source: _ti.template() = None, axes: _ti.template() = None):
     # a*t^2 + 2*b*t + c. Compute the discriminant from the
     # perpendicular offset and recover the smaller magnitude root by product.
     a, b, c = d.dot(d), o.dot(d), o.dot(o) - r * r
     radial, cross2 = a * r * r, o.cross(d).norm_sqr()
     det = radial - cross2
     if _ti.static(o.element_type() == _ti.f32 and d.element_type() == _ti.f32):
+        # A well-conditioned discriminant does not imply an accurate c.
+        if abs(c) <= (2.0**-8) * (r * r):
+            if _ti.static(axes is None):
+                c = _surface_offset(o, r)
+            else:
+                # Use the original coordinates before division by the axes.
+                scale = axes.x
+                c = _surface_offset(source * (scale / axes), scale) / (scale * scale)
         # Near tangency the cross-product error grows with the distance
         # along the ray. The filter only selects a compensated evaluation.
         bound = radial + cross2 + abs(b * r) * abs(d).max()
@@ -101,8 +127,8 @@ def _roots(o, d, r):
 
 
 @_ti.func
-def _round_hit(o, d, r, t_min, t_max):
-    a, b = _roots(o, d, r)
+def _round_hit(o, d, r, t_min, t_max, source: _ti.template() = None, axes: _ti.template() = None):
+    a, b = _roots(o, d, r, source, axes)
     t = _ti.select(a < t_min, b, a)
     valid = r > 0 and t_min <= t and t <= t_max and t < _ti.math.inf
     n = _ti.math.vec3(0.0)
@@ -121,7 +147,7 @@ def ray_ellipsoid(o, d, radii, t_min, t_max):
     """Positive semi-axes. Transform the normal by the inverse transpose."""
     valid = radii.min() > 0
     axes = _ti.select(valid, radii, 1.0)
-    h = _round_hit(o / axes, d / axes, 1.0, t_min, t_max)
+    h = _round_hit(o / axes, d / axes, 1.0, t_min, t_max, o, axes)
     return _hit(valid and h.valid, h.t, _unit(h.normal / axes))
 
 
