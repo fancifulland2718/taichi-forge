@@ -2,6 +2,7 @@ from taichi_forge.lang import ops
 from taichi_forge.lang.impl import static
 from taichi_forge.lang.kernel_impl import func
 from taichi_forge.lang.matrix import Vector
+from taichi_forge.types.annotations import template
 from taichi_forge.types.primitive_types import f32, f64, i32, i64
 
 from .mathimpl import dot, vec2
@@ -90,6 +91,23 @@ def cdiv(z1, z2):
 
 
 @func
+def _negative_imag(z):
+    if static(z.element_type() == f64):
+        return ops.bit_cast(z[1], i64) < 0
+    else:
+        return ops.bit_cast(ops.cast(z[1], f32), i32) < 0
+
+
+@func
+def _principal_arg(z, u):
+    # Some atan2 implementations lose the side of the cut at -0. Reflect
+    # both input and output so the derivative at positive real z survives.
+    negative = _negative_imag(z)
+    angle = ops.atan2(ops.select(negative, -u[1], u[1]), u[0])
+    return ops.select(negative, -angle, angle)
+
+
+@func
 def csqrt(z):
     """Returns the principal square root of the complex number represented by `z`.
 
@@ -118,15 +136,14 @@ def csqrt(z):
         u = z / scale
         # Compute the larger component without cancellation and recover
         # the smaller from 2 * real * imag = z.imag.
-        large = ops.sqrt(scale) * ops.sqrt(0.5 * (ops.sqrt(dot(u, u)) + abs(u[0])))
+        # At x == 0 use the derivative of the same branch as the result.
+        # abs(x) alone has a zero subgradient and loses d/dx on the imaginary axis.
+        neg_real = z[0] < 0
+        real_size = ops.select(neg_real, -u[0], u[0])
+        large = ops.sqrt(scale) * ops.sqrt(0.5 * (ops.sqrt(dot(u, u)) + real_size))
         small = z[1] / (2 * large)
-        if z[0] < 0:
-            negative = False
-            if static(z.element_type() == f64):
-                negative = ops.bit_cast(z[1], i64) < 0
-            else:
-                negative = ops.bit_cast(ops.cast(z[1], f32), i32) < 0
-            result = Vector([abs(small), ops.select(negative, -large, large)])
+        if neg_real:
+            result = Vector([abs(small), ops.select(_negative_imag(z), -large, large)])
         else:
             result = Vector([large, small])
     return result
@@ -154,28 +171,50 @@ def cinv(z):
 
 
 @func
-def cpow(z, n):
-    """Computes the power of a complex `z`: :math:`z^a`.
+def cpow(z, n: template()):
+    """Raises a complex `z` to a real power `n` using the principal argument.
 
     Args:
         z (:class:`~taichi_forge.math.vec2`): The base.
-        a (float): The exponent.
+        n (float): The exponent.
 
     Example::
 
         >>> @ti.kernel
         >>> def test():
         >>>     z = ti.math.vec2(1, 1)
-        >>>     w = ti.math.cpow(z)  # [-2, 2]
+        >>>     w = ti.math.cpow(z, 3)  # [-2, 2]
 
     Returns:
-        :class:`~taichi_forge.math.vec2`: The power :math:`z^a`.
+        The complex power. At zero, the first power preserves the identity
+        derivative. The previous zero result for nonpositive powers of zero
+        is retained as a convention.
     """
-    result = vec2(0.0)
-    if any(z):
-        r2 = dot(z, z)
-        a = ops.atan2(z[1], z[0]) * n
-        result = ops.pow(r2, n / 2.0) * vec2(ops.cos(a), ops.sin(a))
+    base = z if static(z.element_type() in (f32, f64)) else ops.cast(z, float)
+    # Fold literals at the call site. A variable exponent keeps the full
+    # polar expression and its derivative with respect to n for nonzero z.
+    if static(not ops.is_taichi_expr(n)):
+        if static(n == 1):
+            return base
+        if static(n == 0.5):
+            return csqrt(base)
+        if static(n == 2):
+            x, y = base
+            return Vector([x * x - y * y, 2 * (x * y)])
+
+    scale = abs(base).max()
+    result = Vector.zero(base.element_type(), 2)
+    if scale > 0:
+        if static(not ops.is_taichi_expr(n) and n == -1):
+            result = cinv(base)
+        else:
+            u = base / scale
+            # Even the modulus can exceed the range while its power fits.
+            radius = ops.exp(n * (ops.log(scale) + 0.5 * ops.log(dot(u, u))))
+            a = _principal_arg(base, u) * n
+            result = radius * Vector([ops.cos(a), ops.sin(a)])
+    elif n == 1:
+        result = base
 
     return result
 
@@ -227,7 +266,7 @@ def clog(z):
     scale = abs(z).max()
     u = z / ops.select(scale == 0, 1.0, scale)
     radius = ops.log(scale) + 0.5 * ops.log(dot(u, u))
-    return Vector([radius, ops.atan2(u[1], u[0])])
+    return Vector([radius, _principal_arg(z, u)])
 
 
 __all__ = ["cconj", "cdiv", "cexp", "cinv", "clog", "cmul", "cpow", "csqrt"]

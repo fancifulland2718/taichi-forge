@@ -224,3 +224,19 @@ On the negative real axis, the sign of the imaginary zero selects the side of
 the branch cut. For example, `tm.csqrt(tm.vec2(-4.0, 0.0))` gives `(0, 2)`,
 while `tm.csqrt(tm.vec2(-4.0, -0.0))` gives `(0, -2)`. At the origin, the
 real part is +0.0 and the imaginary zero retains its input sign.
+Away from the origin and the negative real axis, the forward and reverse
+derivatives follow the complex derivative `1 / (2 * sqrt(z))`. This includes
+the positive real axis and both halves of the imaginary axis.
+
+`tm.cpow(z, n)` accepts a real exponent, including a runtime scalar. The
+literal powers `1`, `2`, `0.5` and `-1` use the identity, complex square,
+principal square root and scaled reciprocal respectively for nonzero inputs.
+General powers use a scaled log modulus and the principal argument to avoid
+overflow or underflow from squaring the input. They require backend support
+for the corresponding floating-point logarithm and trigonometric functions.
+Integer vectors are converted to the configured floating-point type first.
+
+At the origin the first power keeps its identity derivative and the second
+power has zero derivative. For compatibility the value of zero raised to a
+nonpositive exponent remains zero. This convention gives no derivative
+guarantee at a singularity.
