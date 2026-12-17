@@ -15,7 +15,10 @@ assume normalized inputs. `from_matrix` requires a proper rotation.
 Explicit f64 input keeps double precision in `normalize` and `inverse`,
 including kernels with default f32. A zero quaternion or an inverse that
 overflows returns the identity placeholder and a false validity flag.
-The principal logarithm uses atan2 and a small-angle series. Opposite signs
+Near the identity, `exp` computes both quaternion factors as polynomials in
+the squared rotation angle. This preserves forward and reverse derivatives
+of the rotation at zero. The angle magnitude itself has no unique derivative
+there. The principal logarithm uses atan2 and a small-angle series. Opposite signs
 represent the same rotation. At exactly pi the first nonzero axis component
 is positive. The old homogeneous `rot_by_axis` retains the transposed
 rotation block for compatibility. The four matrix helpers rot_by_axis,

@@ -142,11 +142,15 @@ def from_matrix(m):
 def exp(v):
     """Rotation vector to unit quaternion."""
     a = v.dot(v)
+    # Differentiate both factors in squared angle at the identity. A
+    # separate cos(sqrt(a)/2) would backpropagate through sqrt(0).
+    c = 1.0 + a * (-1.0 / 8 + a / 384)
     s = 0.5 + a * (-1 / 48 + a / 3840)
     if a > 1e-4:
         r = ti.sqrt(a)
+        c = ti.cos(0.5 * r)
         s = ti.sin(0.5 * r) / r
-    return ti.Vector([ti.cos(0.5 * ti.sqrt(a)), s * v[0], s * v[1], s * v[2]])
+    return ti.Vector([c, s * v[0], s * v[1], s * v[2]])
 
 
 @pyfunc

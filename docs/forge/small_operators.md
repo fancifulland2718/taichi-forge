@@ -32,6 +32,12 @@ if these second-order terms matter.
 
 For batch scheduling use the existing prepared linear algebra plans.
 
+For 2×2 symmetric eigendecomposition and SVD, a diagonal matrix with distinct
+eigenvalues or distinct positive singular values retains the local rotation
+response to off-diagonal perturbations. Compare derivatives of the reconstructed
+matrix or of a direction projector to avoid dependence on vector signs.
+Repeated spectra do not define unique individual directions.
+
 `ti.math.stable.smooth_increment(x, h, epsilon)` computes the change
 of the augmented Euclidean norm, its linear term and its remainder.
 Use `norm, change = ti.math.stable.smooth_increment_with_norm(x, h, epsilon)`

@@ -224,13 +224,16 @@ def _eig2x2(A, dt):
 
 @func
 def _jacobi_tangent(a, d, b, dt):
-    # b is nonzero. Use the smaller ratio, so no square exceeds one.
+    # Use the smaller ratio, so no square exceeds one. Keep the
+    # identity rotation when both the gap and coupling vanish.
     delta = d * 0.5 - a * 0.5
     t = ops.cast(0, dt)
+    # At b = 0 with distinct diagonals this branch retains the derivative
+    # of the rotation tangent with respect to b.
     if abs(delta) > abs(b):
         r = b / delta
         t = r / (1 + ops.sqrt(1 + r * r))
-    else:
+    elif b != 0:
         r = delta / b
         t = ops.select(r < 0, -1, 1) / (abs(r) + ops.sqrt(1 + r * r))
     return t
@@ -238,9 +241,7 @@ def _jacobi_tangent(a, d, b, dt):
 
 @func
 def _symmetric_pair(a, d, b, dt):
-    t = ops.cast(0, dt)
-    if b != 0:
-        t = _jacobi_tangent(a, d, b, dt)
+    t = _jacobi_tangent(a, d, b, dt)
     c = 1 / ops.sqrt(1 + t * t)
     s = t * c
     first, second = a - t * b, d + t * b
@@ -265,7 +266,7 @@ def _sym_eig2x2(A, dt):
         eigenvalues (ti.Vector(2)): The eigenvalues. Each entry store one eigen value.
         eigenvectors (ti.Matrix(2, 2)): The eigenvectors. Each column stores one eigenvector.
     """
-    assert all(A == A.transpose()), "A needs to be symmetric"
+    assert (A == A.transpose()).all(), "A needs to be symmetric"
     B = ops.cast(A, dt)
     return _symmetric_pair(B[0, 0], B[1, 1], B[0, 1], dt)
 
@@ -339,7 +340,7 @@ def _sym_eig3x3(A, dt):
     off-diagonal entries are the residual in this basis, so the stopping
     test needs neither a second matrix product nor trigonometric functions.
     """
-    assert all(A == A.transpose()), "A needs to be symmetric"
+    assert (A == A.transpose()).all(), "A needs to be symmetric"
     B = ops.cast(A, dt)
     Q = Matrix.identity(dt, 3)
     eps = ops.cast(1.1920928955078125e-7, dt)
