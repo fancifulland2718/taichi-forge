@@ -16,8 +16,12 @@ def cook_image_to_bytes(img):
         img = img.to_numpy()
 
     if img.dtype in [np.uint16, np.uint32, np.uint64]:
-        img = (img // (np.iinfo(img.dtype).max // 256)).astype(np.uint8)
-    elif img.dtype in [np.float32, np.float64]:
+        # 255 divides 2**bits - 1 for each supported width. Divide first
+        # to get floor(value * 255 / max) without overflowing even uint64.
+        img = (img // (np.iinfo(img.dtype).max // 255)).astype(np.uint8)
+    elif img.dtype in [np.float16, np.float32, np.float64]:
+        if img.dtype == np.float16:
+            img = img.astype(np.float32)
         img = (np.clip(img, 0, 1) * 255.0).astype(np.uint8)
     elif img.dtype != np.uint8:
         raise ValueError(f"Data type {img.dtype} not supported in ti.tools.imwrite")
@@ -57,12 +61,14 @@ def imresize(img, w, h=None):
 
 
 def imwrite(img, filename):
-    """Save a field to a a specific file.
+    """Save a field or NumPy array as an 8-bit image.
 
     Args:
-        img (Union[ti.field, np.ndarray]): A field of shape `(height, width)` or `(height, width, 3)` or `(height, width, 4)`, \
-            if dtype is float-type (`ti.f16`, `ti.f32`, `np.float32` etc), **the value of each pixel should be float between \[0.0, 1.0\]**. Otherwise `ti.tools.imwrite` will first clip them into \[0.0, 1.0\]\
-                if dtype is int-type (`ti.u8`, `ti.u16`, `np.uint8` etc), , **the value of each pixel can be any valid integer in its own bounds**. These integers in this field will be scaled to \[0, 255\] by being divided over the upper bound of its basic type accordingly.
+        img (Union[ti.field, np.ndarray]): Grayscale, RGB or RGBA data with
+            width first and height second. Unsigned 8/16/32/64-bit channels
+            map to floor(value * 255 / dtype_max). Floating-point channels
+            are clipped to [0, 1], scaled by 255 and truncated. Half precision
+            is promoted to f32 before scaling.
         filename (str): The filename to save to.
     """
     img = cook_image_to_bytes(img)

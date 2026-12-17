@@ -67,8 +67,15 @@ def test_vulkan_raster_pass_executes_hardware_graphics_pipeline():
         graph = builder.compile()
         graph.run({})
         color = raster_pass.color_numpy()
+        same_frame_depth = raster_pass.depth_numpy()
+        with pytest.raises(RuntimeError, match="new execute"):
+            raster_pass.color_numpy()
+        with pytest.raises(RuntimeError, match="new execute"):
+            raster_pass.depth_numpy()
         recording.execute()
         depth = raster_pass.depth_numpy()
+        np.testing.assert_array_equal(raster_pass.color_numpy(), color)
+        np.testing.assert_array_equal(same_frame_depth, depth)
         assert color.shape[:2] == (64, 64)
         assert depth.shape == (64, 64)
         assert float(np.max(color[..., 0])) > 0.25

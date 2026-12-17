@@ -7,6 +7,40 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_texture_pil_upload_and_download():
+    Image = pytest.importorskip("PIL.Image")
+    width, height = 32, 16
+    y, x = np.indices((height, width))
+    pixels = np.stack([x * 8, y * 16, x + y, (x + y) % 2 * 255], axis=2).astype(np.uint8)
+    rgb = pixels[..., :3]
+
+    @ti.kernel
+    def sample(tex: ti.types.texture(2), dst: ti.types.ndarray(ti.f32, 3)):
+        for i, j in ti.ndrange(width, height):
+            value = tex.fetch(ti.Vector([i, j]), 0)
+            for k in ti.static(range(4)):
+                dst[i, j, k] = value[k]
+
+    for source in (rgb, pixels):
+        tex = ti.Texture(ti.Format.rgba8, (width, height))
+        tex.from_image(Image.fromarray(source))
+        actual = np.empty((width, height, 4), np.float32)
+        sample(tex, actual)
+        np.testing.assert_array_equal(np.rint(actual[..., :3] * 255), np.rot90(rgb))
+        np.testing.assert_array_equal(actual[..., 3], 1)
+        image = tex.to_image()
+        assert image.mode == "RGB" and image.size == (width, height)
+        np.testing.assert_array_equal(np.asarray(image), rgb)
+
+    # Test export independently using the raw x-contiguous upload path.
+    tex = ti.Texture(ti.Format.rgba8, (width, height))
+    src = ti.Vector.ndarray(4, ti.u8, shape=(width, height))
+    src.from_numpy(pixels[:, ::-1].copy().reshape(width, height, 4))
+    tex.from_ndarray(src)
+    np.testing.assert_array_equal(np.asarray(tex.to_image()), rgb)
+
+
 @pytest.mark.parametrize("source_kind", ["ndarray", "field"])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=True)
 def test_texture_upload_1d_reuses_live_graph(source_kind):

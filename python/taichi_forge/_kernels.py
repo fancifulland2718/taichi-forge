@@ -15,8 +15,6 @@ from taichi_forge.types import ndarray_type, texture_type, vector
 from taichi_forge.types.annotations import template
 from taichi_forge.types.primitive_types import f16, f32, f64, i32, u8, u32
 
-from taichi_forge.math import vec3
-
 
 _field_compact_static_kernel_cache = {}
 
@@ -726,22 +724,22 @@ def snode_deactivate_dynamic(b: template()):
 @kernel
 def load_texture_from_numpy(
     tex: texture_type.rw_texture(num_dimensions=2, fmt=Format.rgba8, lod=0),
-    img: ndarray_type.ndarray(dtype=vec3, ndim=2),
+    img: ndarray_type.ndarray(dtype=vector(3), ndim=2),
 ):
     for i, j in img:
         tex.store(
             vector(2, i32)([i, j]),
-            vector(4, f32)([img[i, j][0], img[i, j][1], img[i, j][2], 0]) / 255.0,
+            vector(4, f32)([img[i, j][0], img[i, j][1], img[i, j][2], 255]) / 255.0,
         )
 
 
 @kernel
 def save_texture_to_numpy(
     tex: texture_type.rw_texture(num_dimensions=2, fmt=Format.rgba8, lod=0),
-    img: ndarray_type.ndarray(dtype=vec3, ndim=2),
+    img: ndarray_type.ndarray(dtype=vector(3), ndim=2),
 ):
     for i, j in img:
-        img[i, j] = ops.round(tex.load(vector(2, i32)([i, j])).rgb * 255)
+        img[i, j] = ops.round(tex.load(vector(2, i32)([i, j])).rgb * 255, dtype=u8)
 
 
 # Odd-even merge sort

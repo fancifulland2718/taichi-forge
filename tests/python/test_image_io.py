@@ -9,6 +9,38 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.cpu)
+def test_png_unsigned_full_range(tmp_path):
+    for dtype in (np.uint16, np.uint32, np.uint64):
+        top = int(np.iinfo(dtype).max)
+        unit = top // 255
+        # Check both sides of every quantization boundary without using
+        # NumPy arithmetic at the source width for the reference.
+        values = [0] + [x for i in range(1, 256) for x in (i * unit - 1, i * unit)]
+        rgba = np.broadcast_to(np.array(values, dtype)[:, None, None], (len(values), 2, 4)).copy()
+        path = str(tmp_path / f"{dtype.__name__}.png")
+        ti.tools.imwrite(rgba, path)
+        expected = np.array([x * 255 // top for x in values], np.uint8)
+        np.testing.assert_array_equal(ti.tools.imread(path), np.broadcast_to(expected[:, None, None], rgba.shape))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_png_half_precision(tmp_path):
+    if ti.cfg.arch == ti.vulkan:
+        caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+        if not (caps.get("spirv_has_float16") and caps.get("spirv_has_int16_storage")):
+            pytest.skip("Vulkan field needs half-precision arithmetic and storage")
+    pixels = np.array([[-1, 0, 0.5, 0.75, 1, 2], [0, 0.25, 0.1, 0.2, 0.9, 1]], np.float16).T.copy()
+    field = ti.field(ti.f16, shape=pixels.shape)
+    field.from_numpy(pixels)
+    for channels in (1, 3, 4):
+        src = np.repeat(pixels[..., None], channels, axis=2)
+        ref = (np.clip(src.astype(np.float32), 0, 1) * 255).astype(np.uint8)
+        path = str(tmp_path / f"half-{channels}.png")
+        ti.tools.imwrite(field if channels == 1 else src, path)
+        np.testing.assert_array_equal(ti.tools.imread(path), ref)
+
+
 # jpg is also supported but hard to test here since it's lossy:
 @pytest.mark.parametrize("comp,ext", [(3, "bmp"), (1, "png"), (3, "png"), (4, "png")])
 @pytest.mark.parametrize("resx,resy", [(201, 173)])
@@ -61,16 +93,15 @@ def test_image_io_vector(resx, resy, comp, ext, dt):
 def test_image_io_uint(resx, resy, comp, ext, dt):
     shape = (resx, resy)
     np_type = to_numpy_type(dt)
-    # When saving to disk, pixel data will be truncated into 8 bits.
-    # Be careful here if you want lossless saving.
-    np_max = np.iinfo(np_type).max // 256
-    pixel = np.random.randint(256, size=(*shape, comp), dtype=np_type) * np_max
+    # Repeat each byte across the wider channel to encode exactly the
+    # same normalized intensity in both formats, including full white.
+    expected = np.random.randint(256, size=(*shape, comp), dtype=np.uint8)
+    pixel = expected.astype(np_type) * (np.iinfo(np_type).max // 255)
     pixel_t = ti.Vector.field(comp, dt, shape)
     pixel_t.from_numpy(pixel)
     fn = test_utils.make_temp_file(suffix="." + ext)
     ti.tools.imwrite(pixel_t, fn)
-    pixel_r = ti.tools.imread(fn).astype(np_type) * np_max
-    assert (pixel_r == pixel).all()
+    np.testing.assert_array_equal(ti.tools.imread(fn), expected)
     os.remove(fn)
 
 

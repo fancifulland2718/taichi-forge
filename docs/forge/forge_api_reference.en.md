@@ -271,17 +271,25 @@ graph = builder.compile()
 graph.run({"input": source, "output": destination})
 ```
 
-The recording declares an exact source READ and destination WRITE, retains
-runtime Texture leases through asynchronous submission, and orders preceding
-and following kernels without host readback. Aliasing, different formats or
-extents, depth/stencil images, stale runtimes, and non-Vulkan backends fail
-closed. It records the native Vulkan image-copy path, but Vulkan does not
-promise which physical engine executes a copy, so the catalog labels hardware
-acceleration `implementation_defined` rather than claiming a dedicated copy
-unit. `VulkanImageRegion` selects offset, extent and allocated mip level for
-copies and blits. Raw layout transitions are managed by the recording; array
-layers and depth/stencil transfers are not supported. No dependency or wheel
-variant is added.
+The recording declares a source READ and destination WRITE, retains Texture
+leases through submission, and orders adjacent kernels without host readback.
+Copies require matching color formats and region extents on the active Vulkan
+runtime. The physical copy engine is `implementation_defined`.
+
+For direct `ti.hardware.image.copy` and `blit`, source and destination can be
+the same texture when their `VulkanImageRegion` values select distinct allocated
+mip levels. For example, `ti.hardware.image.blit(tex, tex, destination_region=ti.hardware.image.VulkanImageRegion(mip_level=1), filter="linear")`
+scales level zero into level one on devices supporting linear blits for the
+format. The recording manages the layout and preserves other levels. Same-level
+self-transfers, array layers and depth/stencil transfers remain unsupported.
+Standalone AOT image transfer operations still require separate images.
+
+For a 2D RGBA8 texture, `from_image` converts a PIL image to RGB and uploads
+opaque alpha. Use `from_ndarray` to preserve a supplied alpha channel.
+`to_image` returns a PIL RGB image in the original orientation.
+`ti.tools.imwrite` scales unsigned channels to 8 bits by flooring
+`value * 255 / dtype_max`, including alpha. It promotes f16 to f32 before
+clipping and scaling.
 
 ### Dense storage and Vulkan image transfers
 
@@ -886,9 +894,10 @@ execution. Subsequent Graph kernels or low-level graphics can consume them
 without readback; references remain usable after `destroy()` until runtime
 reset. Depth is reverse-Z with clear value **0**, not world-space distance.
 Texture coordinates follow the regular Vulkan texture convention. Explicit
-`color_numpy()` / `depth_numpy()` preserve the prior width-first host layout
-and flip the y axis relative to raw Texture fetch; one execution permits one
-of these host observations. No HDR, picking ID, or automatic mip generation
+`color_numpy()` and `depth_numpy()` preserve the width-first host layout
+and flip the y axis relative to raw Texture fetch. Each can be called once
+per execution, in either order. Both read the same frame when called before
+the next execution. No HDR, picking ID, or automatic mip generation
 is implied. The memory report counts the two logical image allocations;
 GGUI draw buffers, driver alignment, and pipeline bytes remain unknown.
 This is a Python native executable and is not kernel-callable.

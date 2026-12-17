@@ -318,7 +318,10 @@ class Texture:
         return self.tex.device_allocation_ptr()
 
     def from_image(self, image):
-        """Loads a PIL image to texture. This method is only allowed a 2D texture with `ti.Format.rgba8`.
+        """Load a PIL image into a 2D RGBA8 texture.
+
+        The image is converted to RGB, discarding any source alpha. Uploaded
+        pixels are opaque. Use from_ndarray to upload explicit alpha values.
 
         Args:
             image (PIL.Image.Image): Source PIL image to load from.
@@ -350,7 +353,7 @@ class Texture:
         assert self.num_dims == 2
         from PIL import Image  # pylint: disable=import-outside-toplevel
 
-        res = np.zeros(self.shape + (3,), np.uint8)
+        res = np.empty(self.shape + (3,), np.uint8)
         from taichi_forge._kernels import (  # pylint: disable=import-outside-toplevel
             save_texture_to_numpy,
         )

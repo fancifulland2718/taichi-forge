@@ -6,6 +6,50 @@ from taichi_forge.graph._ir import GraphAccess
 from tests import test_utils
 
 
+@pytest.mark.parametrize(
+    "fmt,dtype,host,channels",
+    [(ti.Format.r32f, ti.f32, np.float32, 1), (ti.Format.rgba8, ti.u8, np.uint8, 4)],
+)
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_image_same_texture_distinct_mips(fmt, dtype, host, channels):
+    image = ti.hardware.image
+    region = image.VulkanImageRegion
+    tex = ti.Texture(fmt, (32, 16), mip_levels=3)
+    coarse = (np.arange(8 * 16 * channels).reshape(8, 16, channels) % 127).astype(host)
+    base = coarse.repeat(2, axis=0).repeat(2, axis=1)
+    sentinel = np.full((4, 8, channels), 33, host)
+
+    def upload(level, data):
+        buf = ti.ndarray(dtype, data.size)
+        buf.from_numpy(data.ravel())
+        image.copy_buffer_to_image(tex, buf, image_region=region(mip_level=level))
+        return buf
+
+    def check(level, expected):
+        buf = ti.ndarray(dtype, expected.size)
+        image.copy_image_to_buffer(buf, tex, image_region=region(mip_level=level))
+        np.testing.assert_array_equal(buf.to_numpy().reshape(expected.shape), expected)
+
+    inputs = [upload(0, base), upload(1, np.zeros_like(coarse)), upload(2, sentinel)]
+    image.copy(tex, tex, source_region=region(extent=(16, 8, 1)), destination_region=region(mip_level=1))
+    check(1, base[:8, :16])
+    check(0, base)
+    with pytest.raises(RuntimeError, match="must not alias"):
+        image.copy(tex, tex)
+    with pytest.raises(RuntimeError, match="must not alias"):
+        image.blit(tex, tex)
+    try:
+        image.blit(tex, tex, destination_region=region(mip_level=1), filter="linear")
+    except RuntimeError as exc:
+        if "unsupported for the selected format and filter" in str(exc):
+            pytest.skip("Vulkan device lacks linear blit support for the tested format")
+        raise
+    check(0, base)
+    check(1, coarse)
+    check(2, sentinel)
+    del inputs
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 @pytest.mark.parametrize("source_kind", ["scalar_field", "vector_array"])
 def test_buffer_image_dense_ranges_prepare_once_and_preserve_padding(

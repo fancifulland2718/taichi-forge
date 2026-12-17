@@ -258,8 +258,9 @@ class RasterPass:
 
     Draw declarations are persistent until :meth:`clear`. :meth:`record`
     freezes them into an immutable recording; :meth:`execute` records and
-    submits the current list. Color and depth readback are separate explicit
-    host operations and are never performed by execution itself.
+    submits the current list. Each execution allows one explicit color read
+    and one explicit depth read, in either order, until the next execution.
+    Execution alone performs no host readback.
     """
 
     def __init__(
@@ -342,7 +343,7 @@ class RasterPass:
         self._ambient = None
         self._point_lights = []
         self._draws = []
-        self._frame_available = False
+        self._color_available = self._depth_available = False
 
     @property
     def resolution(self):
@@ -431,29 +432,29 @@ class RasterPass:
         self._canvas.scene(self._scene)
         if not self._window.window._render_offscreen_frame():
             raise TaichiRuntimeError("Vulkan RasterPass submission was rejected")
-        self._frame_available = True
+        self._color_available = self._depth_available = True
 
     def color_numpy(self):
         self._validate_lifetime()
-        if not self._frame_available:
+        if not self._color_available:
             raise TaichiRuntimeError("RasterPass color readback requires a new execute()")
         try:
             from taichi_forge.hardware._raster_readback import color_numpy
 
             return color_numpy(self._color_texture)
         finally:
-            self._frame_available = False
+            self._color_available = False
 
     def depth_numpy(self):
         self._validate_lifetime()
-        if not self._frame_available:
+        if not self._depth_available:
             raise TaichiRuntimeError("RasterPass depth readback requires a new execute()")
         try:
             from taichi_forge.hardware._raster_readback import depth_numpy
 
             return depth_numpy(self._depth_texture)
         finally:
-            self._frame_available = False
+            self._depth_available = False
 
     def _validate_lifetime(self):
         if self._window is None or self._window.window is None:
@@ -505,7 +506,7 @@ class RasterPass:
             return None
         window = self._window
         self._window = None
-        self._frame_available = False
+        self._color_available = self._depth_available = False
         return window.destroy()
 
     def __enter__(self):

@@ -62,6 +62,25 @@ std::size_t texture_texel_bytes(Texture *texture) {
   return static_cast<std::size_t>(data_type_size(type)) * channels;
 }
 
+// Destination first, source last. The transfer regions select distinct mip
+// subresources. For one allocation use a single GENERAL layout (including
+// transfer reads and writes) instead of transitioning the whole image twice
+// to conflicting layouts. The normal shader-read boundary remains unchanged.
+std::vector<ComputeOpImageRef> transfer_images(DeviceAllocation destination,
+                                              DeviceAllocation source,
+                                              std::uint32_t destination_mip,
+                                              std::uint32_t source_mip) {
+  if (destination == source) {
+    TI_ERROR_IF(destination_mip == source_mip,
+                "Vulkan image transfer source and destination must not alias "
+                "the same mip level.");
+    return {{destination, ImageLayout::shader_read_write,
+             ImageLayout::shader_read}};
+  }
+  return {{destination, ImageLayout::transfer_dst, ImageLayout::shader_read},
+          {source, ImageLayout::transfer_src, ImageLayout::shader_read}};
+}
+
 BufferImageCopyParams make_buffer_image_params(
     std::uint32_t buffer_row_length,
     std::uint32_t buffer_image_height,
@@ -111,8 +130,6 @@ void Program::vulkan_copy_texture_region(
               "Vulkan texture copy requires the Vulkan backend.");
   validate_color_texture(this, source, "copy source");
   validate_color_texture(this, destination, "copy destination");
-  TI_ERROR_IF(destination == source,
-              "Vulkan texture copy source and destination must not alias.");
   TI_ERROR_IF(destination->get_buffer_format() != source->get_buffer_format(),
               "Vulkan texture copy requires identical source and destination "
               "formats.");
@@ -148,17 +165,16 @@ void Program::vulkan_copy_texture_region(
   params.source_base_layer = source_base_layer;
   params.destination_base_layer = destination_base_layer;
   params.layer_count = layer_count;
+  const auto images = transfer_images(destination_allocation, source_allocation,
+                                      destination_mip_level, source_mip_level);
   enqueue_compute_op_lambda(
       [destination_allocation, source_allocation,
+       dst = images.front().initial_layout, src = images.back().initial_layout,
        params](Device *, CommandList *commands) {
         commands->copy_image(destination_allocation, source_allocation,
-                             ImageLayout::transfer_dst,
-                             ImageLayout::transfer_src, params);
+                             dst, src, params);
       },
-      {{destination_allocation, ImageLayout::transfer_dst,
-        ImageLayout::shader_read},
-       {source_allocation, ImageLayout::transfer_src,
-        ImageLayout::shader_read}});
+      images);
   mark_runtime_submission_pending();
   pin_texture_launch_leases(leases);
 }
@@ -318,8 +334,6 @@ void Program::vulkan_blit_texture(
               "Vulkan image blit requires the Vulkan backend.");
   validate_color_texture(this, source, "blit source");
   validate_color_texture(this, destination, "blit destination");
-  TI_ERROR_IF(source == destination,
-              "Vulkan image blit source and destination must not alias.");
   TI_ERROR_IF(source->get_buffer_format() != destination->get_buffer_format(),
               "Vulkan image blit currently requires identical formats.");
   const auto source_offset = checked_image_coordinates(
@@ -365,17 +379,16 @@ void Program::vulkan_blit_texture(
   params.destination.base_layer = destination_base_layer;
   params.layer_count = layer_count;
   params.linear_filter = linear_filter;
+  const auto images = transfer_images(destination_allocation, source_allocation,
+                                      destination_mip_level, source_mip_level);
   enqueue_graphics_op_lambda(
       [destination_allocation, source_allocation,
+       dst = images.front().initial_layout, src = images.back().initial_layout,
        params](GraphicsDevice *, CommandList *commands) {
         commands->blit_image(destination_allocation, source_allocation,
-                             ImageLayout::transfer_dst,
-                             ImageLayout::transfer_src, params);
+                             dst, src, params);
       },
-      {{destination_allocation, ImageLayout::transfer_dst,
-        ImageLayout::shader_read},
-       {source_allocation, ImageLayout::transfer_src,
-        ImageLayout::shader_read}});
+      images);
   mark_runtime_submission_pending();
   pin_texture_launch_leases(leases);
 }

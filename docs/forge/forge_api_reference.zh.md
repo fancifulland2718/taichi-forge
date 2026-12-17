@@ -223,13 +223,20 @@ graph = builder.compile()
 graph.run({"input": source, "output": destination})
 ```
 
-recording 精确声明 source READ 与 destination WRITE，在异步 submission 期间持有 runtime
-Texture lease，并在不 readback host 的情况下与前后 kernel 排序。alias、format/extent
-不同、depth/stencil image、旧 runtime 与非 Vulkan backend 都 fail closed。它记录真实
-Vulkan image-copy path，但 Vulkan 不保证 copy 由哪一种物理 engine 执行，因此 catalog 将
-hardware acceleration 标为 `implementation_defined`，不声称专用 copy unit。
-`VulkanImageRegion` 可指定 copy/blit 的 offset、extent 与已分配 mip；layout transition
-由 recording 管理。目前不支持 array layer 和 depth/stencil transfer，不新增依赖或 wheel 变体。
+recording 声明源读取和目标写入，在异步提交期间持有纹理租约，无需主机读回即可与前后
+kernel 排序。复制要求当前 Vulkan 运行时内的颜色格式和区域尺寸匹配。实际执行复制的
+物理单元由驱动决定，目录中标为 `implementation_defined`。
+
+直接调用 `ti.hardware.image.copy` 或 `blit` 时，若 `VulkanImageRegion` 指定了不同的已分配
+mip 层，源和目标可以是同一张纹理。例如格式支持线性缩放时，可用
+`ti.hardware.image.blit(tex, tex, destination_region=ti.hardware.image.VulkanImageRegion(mip_level=1), filter="linear")`
+将第零层缩放到第一层。recording 管理图像布局，保留其他层内容。同一纹理同层操作、
+数组层和深度模板传输仍未支持。独立 AOT 图像传输仍要求源和目标为不同图像。
+
+二维 RGBA8 纹理的 `from_image` 将 PIL 图像转成 RGB，上传时透明度设为完全不透明。
+需要保留输入的 alpha 时可用 `from_ndarray`。`to_image` 返回原方向的 PIL RGB 图像。
+`ti.tools.imwrite` 将无符号通道按 `value * 255 / dtype_max` 向下取整映射到 8 位，
+alpha 采用相同规则。f16 输入先提升到 f32 再限幅、缩放。
 
 ### Dense storage 与 Vulkan 图像传输
 
@@ -701,7 +708,8 @@ recording 绑定同一 resource object，但 replay 会读取其最新内容。�
 不经 readback。`destroy()` 后持有的 Texture 引用仍有效，直到 runtime reset。
 depth 为 reverse-Z，清屏值 **0**，不是世界空间距离。Texture 沿用 Vulkan 坐标约定；
 显式 `color_numpy()` / `depth_numpy()` 保持原有 width-first host 布局，相对原始 Texture
-fetch 翻转 y 轴；一次 execution 允许其中一次 host observation。
+fetch 翻转 y 轴。每次执行后，两个方法可按任一顺序各调用一次。在下一次执行前
+读取的颜色和深度来自同一帧。
 不包含 HDR、picking ID 或自动生成 mip。显存报告统计两张图像的逻辑分配字节；GGUI draw
 buffer、驱动对齐与 pipeline 字节仍为 unknown。该对象是 Python native executable，不能在
 kernel 内调用。显式 root `GraphBuilder.append_native(..., admission="explicit")` 会把它记录为
