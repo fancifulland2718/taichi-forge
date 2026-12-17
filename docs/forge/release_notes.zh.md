@@ -43,6 +43,7 @@
 
 - [固定拓扑 BSR](physics_sparse_solver_selection.zh.md) 支持 2 至 12 阶方块。`SmallBlockInverseBuilder` 支持 1 至 12 阶 f32 块的部分主元、对角正则化和逐块状态。非对称可逆块可用作固定右预条件。五组分有限体积示例展示了如何在更新系数后复用 GMRES。CUDA 固定 BSR 构造需要提供 `cusparseCreateBsr` 的 cuSPARSE 12.6.3 或更高版本。
 - 新增工作组扫描、按整段或可写前缀预留设备队列、批量向量行打包与分组归约。改进 CUDA 归约与 Vulkan 扫描、基数排序和稀疏节点回收。Vulkan 根据设备子组能力选择可用路径。
+- 修正 Vulkan 前缀和与 Graph 基数排序对 32 线程子组的假设。缺少原生浮点原子加的 Vulkan 设备也可以在 GPU 上执行 f32 散射累加和分组求和。通用算法与独立 AOT 可用的路径详见[原生算法](native_algorithms.zh.md)。`GraphBuilder` 的 `reduce`、`segmented_scan`、`segmented_reduce` 和 `keyed_reduce` 专用执行方案仍限 CUDA。
 - Graph 与冻结计划保留数组签名、任务参数和资源生命周期。修复稀疏图复用、动态尺寸绑定及异步提交期间的资源回收。借用对象会保留必要的父资源。
 
 ### JIT、AOT 与独立部署

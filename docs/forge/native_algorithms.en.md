@@ -394,8 +394,10 @@ with exported kernels.
 
 `PrimitiveSequence.scatter_add()` and explicit `builtin/scatter_add` v1
 descriptions support CPU/CUDA/Vulkan packed scalar i32/u32/f32/i64/u64/f64
-arrays and scalar i32 indices. Vulkan requires the selected type's enabled
-atomic capability. Parameters are nonempty `size`, `dst_items`, `dtype`, and
+arrays and scalar i32 indices. Vulkan scatter-add and grouped sum use native
+f32 atomic add when available and otherwise use 32-bit integer compare-and-swap
+on the storage buffer. The 64-bit types still require matching atomic support.
+Parameters are nonempty `size`, `dst_items`, `dtype`, and
 optional positive `cpu_max_threads`; bindings are `src`, `indices`, `dst`.
 The input/index prefix and destination prefix may be shorter than their arrays.
 Duplicate targets accumulate into the existing destination; negative/out-of-range
@@ -466,8 +468,8 @@ zeroing them for empty input. Negative/out-of-range keys are ignored, tails outs
 the declared prefixes are preserved, and keys may change between replays. Both
 read ranges must be physically disjoint from the output. Preparation does not run
 the sum. CPU preserves producer partition settings, borrows the executor pool and
-retains partial storage. GPU uses the existing atomic sum; Vulkan requires the
-selected type's atomic capability. Integer addition wraps at the type width;
+retains partial storage. GPU uses atomic sums with the same Vulkan capabilities
+as scatter-add. Integer addition wraps at the type width;
 GPU floating-point ordering is not deterministic. CUDA ndarray segmented/two-level
 aliases retain their actual atomic implementation. Vulkan bucket strategies, CUDA
 segmented dense-field fallbacks, and tensor/strided/fused sequences are outside

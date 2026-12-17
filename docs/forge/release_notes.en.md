@@ -44,6 +44,7 @@ Forge 0.7.3 brings shared mesh, curve and differential geometry tools to simulat
 
 - [Fixed-pattern BSR](physics_sparse_solver_selection.en.md) supports square blocks of size 2–12. `SmallBlockInverseBuilder` supports partial pivoting, diagonal regularization and per-block status for f32 blocks of size 1–12. Invertible nonsymmetric blocks can serve as fixed right preconditioners. A five-species finite-volume example reuses GMRES across coefficient changes. CUDA fixed BSR construction requires cuSPARSE 12.6.3 or later with `cusparseCreateBsr`.
 - New operations cover workgroup scans, whole-run and partial-prefix reservations on device worklists, batched vector-row packing and grouped reductions. CUDA reductions and Vulkan scans, radix sorting and sparse node recycling have been updated. Vulkan selects eligible paths according to device subgroup capabilities.
+- Vulkan prefix sums and Graph radix sorting no longer assume 32-lane subgroups. Devices without native floating-point atomic add can also run f32 scatter-add and grouped sums on the GPU. See [native algorithms](native_algorithms.en.md) for ordinary and standalone AOT paths. Dedicated `GraphBuilder` recipes for `reduce`, `segmented_scan`, `segmented_reduce` and `keyed_reduce` still require CUDA.
 - Graphs and frozen plans track array signatures, task parameters and resource lifetimes. Fixes cover sparse Graph reuse, dynamic extent binding and retirement during asynchronous submission. Borrowed objects keep required parents alive.
 
 ### JIT, AOT and standalone deployment

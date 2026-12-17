@@ -1238,6 +1238,9 @@ static const uint32_t kScatterAddI32ByI32Spv[] =
 static const uint32_t kScatterAddF32ByI32Spv[] =
 #include "taichi/program/vulkan_sort_shaders/scatter_add_f32_by_i32.comp.spv.h"
     ;
+static const uint32_t kScatterAddF32ByI32CasSpv[] =
+#include "taichi/program/vulkan_sort_shaders/scatter_add_f32_by_i32_cas.comp.spv.h"
+    ;
 static const uint32_t kScatterAddU32ByI32Spv[] =
 #include "taichi/program/vulkan_sort_shaders/scatter_add_u32_by_i32.comp.spv.h"
     ;
@@ -1256,6 +1259,9 @@ static const uint32_t kScatterAddI32ByI32StridedSpv[] =
 static const uint32_t kScatterAddF32ByI32StridedSpv[] =
 #include "taichi/program/vulkan_sort_shaders/scatter_add_f32_by_i32_strided.comp.spv.h"
     ;
+static const uint32_t kScatterAddF32ByI32StridedCasSpv[] =
+#include "taichi/program/vulkan_sort_shaders/scatter_add_f32_by_i32_strided_cas.comp.spv.h"
+    ;
 static const uint32_t kScatterAddU32ByI32StridedSpv[] =
 #include "taichi/program/vulkan_sort_shaders/scatter_add_u32_by_i32_strided.comp.spv.h"
     ;
@@ -1273,6 +1279,9 @@ static const uint32_t kScatterAddI32ByI32PackedSpv[] =
     ;
 static const uint32_t kScatterAddF32ByI32PackedSpv[] =
 #include "taichi/program/vulkan_sort_shaders/scatter_add_f32_by_i32_packed.comp.spv.h"
+    ;
+static const uint32_t kScatterAddF32ByI32PackedCasSpv[] =
+#include "taichi/program/vulkan_sort_shaders/scatter_add_f32_by_i32_packed_cas.comp.spv.h"
     ;
 static const uint32_t kScatterAddU32ByI32PackedSpv[] =
 #include "taichi/program/vulkan_sort_shaders/scatter_add_u32_by_i32_packed.comp.spv.h"
@@ -1355,6 +1364,9 @@ static const uint32_t kGroupedReduceAtomicSumI32Spv[] =
 static const uint32_t kGroupedReduceAtomicSumF32Spv[] =
 #include "taichi/program/vulkan_sort_shaders/grouped_reduce_atomic_sum_f32.comp.spv.h"
     ;
+static const uint32_t kGroupedReduceAtomicSumF32CasSpv[] =
+#include "taichi/program/vulkan_sort_shaders/grouped_reduce_atomic_sum_f32_cas.comp.spv.h"
+    ;
 static const uint32_t kGroupedReduceAtomicSumU32Spv[] =
 #include "taichi/program/vulkan_sort_shaders/grouped_reduce_atomic_sum_u32.comp.spv.h"
     ;
@@ -1372,6 +1384,9 @@ static const uint32_t kGroupedReduceAtomicSumI32StridedSpv[] =
     ;
 static const uint32_t kGroupedReduceAtomicSumF32StridedSpv[] =
 #include "taichi/program/vulkan_sort_shaders/grouped_reduce_atomic_sum_f32_strided.comp.spv.h"
+    ;
+static const uint32_t kGroupedReduceAtomicSumF32StridedCasSpv[] =
+#include "taichi/program/vulkan_sort_shaders/grouped_reduce_atomic_sum_f32_strided_cas.comp.spv.h"
     ;
 static const uint32_t kGroupedReduceAtomicSumU32StridedSpv[] =
 #include "taichi/program/vulkan_sort_shaders/grouped_reduce_atomic_sum_u32_strided.comp.spv.h"
@@ -1631,6 +1646,18 @@ std::unique_ptr<Pipeline> create_pipeline(Device *device,
                                           const uint32_t (&spv)[N],
                                           const std::string &name) {
   return create_pipeline_from_spv(device, spv, sizeof(spv), name);
+}
+
+template <size_t N, size_t M>
+std::unique_ptr<Pipeline> create_f32_indexed_add_pipeline(
+    Device *device,
+    const uint32_t (&native)[N],
+    const uint32_t (&cas)[M],
+    const std::string &name) {
+  if (device->get_caps().get(DeviceCapability::spirv_has_atomic_float_add)) {
+    return create_pipeline(device, native, name);
+  }
+  return create_pipeline(device, cas, name + "_cas");
 }
 
 vulkan::PrimitiveSubgroups check_primitive_workgroup(Device *device,
@@ -6145,8 +6172,8 @@ struct VulkanIndexedCopyCache {
     }
     switch (value_type) {
       case 1:
-        scatter_add_strided[value_type] = create_pipeline(
-            device, kScatterAddF32ByI32StridedSpv,
+        scatter_add_strided[value_type] = create_f32_indexed_add_pipeline(
+            device, kScatterAddF32ByI32StridedSpv, kScatterAddF32ByI32StridedCasSpv,
             "vulkan_scatter_add_f32_by_i32_strided");
         return;
       case 2:
@@ -6183,8 +6210,8 @@ struct VulkanIndexedCopyCache {
     }
     switch (value_type) {
       case 1:
-        scatter_add_packed[value_type] = create_pipeline(
-            device, kScatterAddF32ByI32PackedSpv,
+        scatter_add_packed[value_type] = create_f32_indexed_add_pipeline(
+            device, kScatterAddF32ByI32PackedSpv, kScatterAddF32ByI32PackedCasSpv,
             "vulkan_scatter_add_f32_by_i32_packed");
         return;
       case 2:
@@ -6262,13 +6289,10 @@ struct VulkanIndexedCopyCache {
 
   Pipeline *scatter_add_pipeline(int value_type) {
     if (value_type == 1) {
-      if (device->get_caps().get(DeviceCapability::spirv_has_atomic_float_add) ==
-          0) {
-        return nullptr;
-      }
       if (!scatter_add_f32_by_i32) {
-        scatter_add_f32_by_i32 = create_pipeline(
-            device, kScatterAddF32ByI32Spv, "vulkan_scatter_add_f32_by_i32");
+        scatter_add_f32_by_i32 = create_f32_indexed_add_pipeline(
+            device, kScatterAddF32ByI32Spv, kScatterAddF32ByI32CasSpv,
+            "vulkan_scatter_add_f32_by_i32");
       }
       return scatter_add_f32_by_i32.get();
     }
@@ -6430,8 +6454,8 @@ struct VulkanGroupedAtomicCache {
   Pipeline *grouped_reduce_atomic_pipeline(int value_type) {
     if (value_type == 1) {
       if (!grouped_reduce_atomic_sum_f32) {
-        grouped_reduce_atomic_sum_f32 = create_pipeline(
-            device, kGroupedReduceAtomicSumF32Spv,
+        grouped_reduce_atomic_sum_f32 = create_f32_indexed_add_pipeline(
+            device, kGroupedReduceAtomicSumF32Spv, kGroupedReduceAtomicSumF32CasSpv,
             "vulkan_grouped_reduce_atomic_sum_f32");
       }
       return grouped_reduce_atomic_sum_f32.get();
@@ -6482,8 +6506,8 @@ struct VulkanGroupedAtomicCache {
     }
     switch (value_type) {
       case 1:
-        grouped_reduce_atomic_sum_strided[value_type] = create_pipeline(
-            device, kGroupedReduceAtomicSumF32StridedSpv,
+        grouped_reduce_atomic_sum_strided[value_type] = create_f32_indexed_add_pipeline(
+            device, kGroupedReduceAtomicSumF32StridedSpv, kGroupedReduceAtomicSumF32StridedCasSpv,
             "vulkan_grouped_reduce_atomic_sum_f32_strided");
         return;
       case 2:
@@ -10472,10 +10496,9 @@ class FixedVulkanPreparedOperation final : public NativeOperation {
 
 bool vulkan_scatter_add_type_available(const DeviceCapabilityConfig &caps,
                                        int type) {
-  if (type == 0 || type == 2)
+  // i32/u32 use core atomics. f32 also has a storage-buffer CAS implementation.
+  if (type >= 0 && type <= 2)
     return true;
-  if (type == 1)
-    return caps.get(DeviceCapability::spirv_has_atomic_float_add) != 0;
   if (type == 3 || type == 4)
     return caps.get(DeviceCapability::spirv_has_int64) &&
            caps.get(DeviceCapability::spirv_has_atomic_int64);
@@ -14587,28 +14610,7 @@ bool Program::vulkan_grouped_reduce_value_type_available(int value_type) const {
 
 bool Program::vulkan_grouped_reduce_atomic_value_type_available(
     int value_type) const {
-  if (compile_config().arch != Arch::vulkan) {
-    return false;
-  }
-  if (value_type == 0 || value_type == 2) {
-    return true;
-  }
-  if (value_type == 1) {
-    return const_cast<Program *>(this)
-               ->get_device_caps()
-               .get(DeviceCapability::spirv_has_atomic_float_add) != 0;
-  }
-  if (value_type == 3 || value_type == 4) {
-    const auto caps = const_cast<Program *>(this)->get_device_caps();
-    return caps.get(DeviceCapability::spirv_has_int64) != 0 &&
-           caps.get(DeviceCapability::spirv_has_atomic_int64) != 0;
-  }
-  if (value_type == 5) {
-    const auto caps = const_cast<Program *>(this)->get_device_caps();
-    return caps.get(DeviceCapability::spirv_has_float64) != 0 &&
-           caps.get(DeviceCapability::spirv_has_atomic_float64_add) != 0;
-  }
-  return false;
+  return vulkan_scatter_add_value_type_available(value_type);
 }
 
 std::size_t Program::vulkan_grouped_reduce_i32_atomic_ndarray(Ndarray *keys,

@@ -16548,8 +16548,8 @@ def experimental_grouped_reduce(
 
     Invalid negative or out-of-range keys are ignored; empty groups produce
     zero. Native ndarray paths support the standard scalar dtype set on CPU and
-    CUDA. Vulkan native atomics support i32/u32, f32/f64 when the device exposes
-    matching shader buffer float atomic add capabilities, and u64/i64 when the
+    CUDA. Vulkan supports i32/u32 and f32 (native add or storage-buffer CAS),
+    f64 with shader buffer float64 atomic add, and u64/i64 when the
     device exposes shader buffer int64 atomics; the explicit
     ``method="segmented"`` reuses the native bucket-builder payload path for the
     standard scalar dtype set behind shader capability gates. Field/SNode

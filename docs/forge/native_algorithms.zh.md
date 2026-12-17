@@ -301,7 +301,9 @@ CPU 每次写入前校验唯一性，但复用 owner 持有的存储；GPU 保�
 
 `PrimitiveSequence.scatter_add()` 与显式 `builtin/scatter_add` v1 描述支持
 CPU/CUDA/Vulkan 的 packed scalar i32/u32/f32/i64/u64/f64 数组和标量 i32 索引；
-Vulkan 须启用对应类型的原子操作能力。参数为非空 `size`、`dst_items`、`dtype`
+Vulkan 散射累加与分组求和优先使用原生 f32 原子加。设备缺少这条指令时，
+在存储缓冲区上使用 32 位整数比较交换。64 位类型仍需相应原子能力。
+参数为非空 `size`、`dst_items`、`dtype`
 及可选的正整数 `cpu_max_threads`，绑定名为 `src`、`indices`、`dst`。
 输入/索引前缀及目标前缀可短于实际数组。重复目标累加到目标原值，负数及越界索引
 忽略，未写尾部保留；输出访问区间须与两个读区间物理不重叠。重放间可改变索引。
@@ -354,7 +356,7 @@ i32/u32/f32/i64/u64/f64。参数为 `size`、非零 `num_groups`、`dtype` 和�
 空输入也写零；负数及越界 key 忽略，前缀以外的尾部保留。两个读区间须与输出区间
 物理不重叠，key 可在重放之间更新。准备不会执行求和。
 CPU 保留生产端分区配置，复用执行器线程池并持有 partial；GPU 使用既有原子 sum，
-Vulkan 需启用对应类型原子能力。整数按位宽模加，GPU 浮点累加顺序不保证确定性。
+Vulkan 与散射累加使用相同的原子能力。整数按位宽模加，GPU 浮点累加顺序不保证确定性。
 CUDA ndarray 的 segmented/two-level 别名沿用其真实原子实现；Vulkan bucket 策略、
 CUDA segmented dense-field fallback、tensor/strided/fused sequence 尚不属于这条导出路线，
 不会在导出时静默替换策略。纯原生包无需应用 shader 代码，消费端需提供

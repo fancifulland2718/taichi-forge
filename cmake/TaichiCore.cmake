@@ -281,6 +281,8 @@ if (TI_WITH_VULKAN)
         set(shader_dependencies "${TI_VULKAN_SORT_SHADER_SOURCE_DIR}/${source}")
         if ("${source}" MATCHES "^bucket_")
             list(APPEND shader_dependencies "${TI_VULKAN_SORT_SHADER_SOURCE_DIR}/bucket_params.glsl")
+        elseif("${source}" MATCHES "^(scatter_add_i32_by_i32|grouped_reduce_atomic_sum_i32)[.]comp$")
+            list(APPEND shader_dependencies "${TI_VULKAN_SORT_SHADER_SOURCE_DIR}/indexed_add.glsl")
         endif()
         if (TI_GLSLC_EXECUTABLE)
             add_custom_command(
@@ -483,6 +485,16 @@ if (TI_WITH_VULKAN)
             "scatter_add_${value_name}_by_i32_packed.comp.spv.h"
             "-DVALUE_KIND=${value_kind}" "-DPACKED_SOURCE=1")
     endforeach()
+    ti_vulkan_sort_shader(scatter_add_i32_by_i32.comp scatter_add_f32_by_i32_cas.comp.spv.h
+        "-DVALUE_KIND=1" "-DF32_CAS=1")
+    ti_vulkan_sort_shader(scatter_add_i32_by_i32.comp scatter_add_f32_by_i32_strided_cas.comp.spv.h
+        "-DVALUE_KIND=1" "-DF32_CAS=1" "-DSTRIDED_SOURCE=1")
+    ti_vulkan_sort_shader(scatter_add_i32_by_i32.comp scatter_add_f32_by_i32_packed_cas.comp.spv.h
+        "-DVALUE_KIND=1" "-DF32_CAS=1" "-DPACKED_SOURCE=1")
+    ti_vulkan_sort_shader(grouped_reduce_atomic_sum_i32.comp grouped_reduce_atomic_sum_f32_cas.comp.spv.h
+        "-DVALUE_KIND=1" "-DF32_CAS=1")
+    ti_vulkan_sort_shader(grouped_reduce_atomic_sum_i32.comp grouped_reduce_atomic_sum_f32_strided_cas.comp.spv.h
+        "-DVALUE_KIND=1" "-DF32_CAS=1" "-DSTRIDED_SOURCE=1")
     ti_vulkan_sort_shader(bucket_clear_i32.comp bucket_clear_i32.comp.spv.h)
     ti_vulkan_sort_shader(bucket_count_i32.comp bucket_count_i32.comp.spv.h)
     ti_vulkan_sort_shader(bucket_count_private_shared_i32.comp bucket_count_private_shared_i32.comp.spv.h)

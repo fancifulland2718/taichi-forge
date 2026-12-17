@@ -14,6 +14,28 @@ from tests import test_utils
 from tests.python.aot_scan_probe import reject
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_f32_indexed_add_contention_and_overwrite():
+    # f32 is available even without VK_EXT_shader_atomic_float. Exact binary
+    # fractions isolate dropped writes from order-dependent rounding.
+    n = 4099
+    keys = ti.ndarray(ti.i32, n)
+    values = ti.ndarray(ti.f32, n)
+    output = ti.ndarray(ti.f32, 3)
+    indices = np.zeros(n, np.int32)
+    indices[::17] = 2
+    indices[-2:] = (-1, 3)
+    keys.from_numpy(indices)
+    for weight in (0.25, -0.125):
+        values.fill(weight)
+        expected = np.bincount(indices[:-2], minlength=3).astype(np.float32) * weight
+        output.fill(7.0)
+        ti.algorithms.experimental_scatter_add(values, keys, output)
+        np.testing.assert_array_equal(output.to_numpy(), expected + 7.0)
+        ti.algorithms.experimental_grouped_reduce(keys, values, output)
+        np.testing.assert_array_equal(output.to_numpy(), expected)
+
+
 @test_utils.test(
     arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, cpu_max_num_threads=4
 )
