@@ -64,3 +64,37 @@ pipeline cache 与 kernel offline cache 独立：`offline_cache=False` 不会关
 独立临时文件及替换写入避免不同进程共用未写完的文件，也不在替换失败前删除旧缓存。
 诊断模式有验证和文件 I/O 开销，不用于性能计分；不据 shader 反推寄存器或 occupancy，
 也不将 compute pipeline 的覆盖扩展为 graphics/ray-tracing pipeline 覆盖。
+
+## Scalar math in Vulkan kernels / Vulkan 内核的标量数学
+
+Forge 0.7.3 checks the operand type when generating SPIR-V. The Vulkan device
+must provide `spirv_has_float64` for double precision. The table describes the
+operations Forge can emit through its current GLSL.std.450 path.
+
+Forge 0.7.3 在生成 SPIR-V 时检查操作数类型。双精度要求设备支持
+`spirv_has_float64`。下表列出当前 GLSL.std.450 路径可生成的指令。
+
+| Kernel functions / 内核函数 | f32 | f64 |
+| --- | --- | --- |
+| `ti.sqrt`, `ti.floor` | Supported / 支持 | Supported with device FP64 / 需要设备支持 |
+| `ti.sin`, `ti.cos`, `ti.tan`, `ti.asin`, `ti.acos`, `ti.atan2` | Supported / 支持 | Compile error / 编译时报错 |
+| `ti.exp`, `ti.log` | Supported / 支持 | Compile error / 编译时报错 |
+
+For example, `Vulkan GLSL.std.450 Atan2 does not support f64 operands`
+identifies a code generation limit. Forge keeps the requested precision.
+Use CPU or CUDA for the double-precision functions in the last two rows.
+An explicit cast to f32 is appropriate only after checking the input range
+and error budget. The 3×3 symmetric solver `ti.sym_eig` uses Jacobi rotations
+and no longer depends on these trigonometric functions.
+
+若看到 `Vulkan GLSL.std.450 Atan2 does not support f64 operands`，说明当前
+代码生成路径不支持该组合。Forge 不会自动降低精度。需要表中后两行函数的
+双精度结果时可选择 CPU 或 CUDA。显式转换到 f32 前应核对输入范围与误差预算。
+三阶实对称矩阵的 `ti.sym_eig` 使用 Jacobi 旋转，已消除对这些三角函数的依赖。
+
+`ti.math.clz(x)` counts leading zeros in the 32-bit representation of i32
+and u32 values. Zero returns 32. Any value with the high bit set returns 0.
+Vulkan uses `FindUMsb` for both input types.
+
+`ti.math.clz(x)` 计算 i32 和 u32 的 32 位位串中前导零的数量。零返回 32，
+最高位置位的输入返回 0。Vulkan 对两种输入均使用 `FindUMsb`。

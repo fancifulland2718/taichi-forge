@@ -4266,19 +4266,29 @@ class TaskCodegen : public IRVisitor {
     } else if (stmt->op_type == UnaryOpType::popcnt) {
       val = ir_->popcnt(operand_val);
     } else if (stmt->op_type == UnaryOpType::clz) {
-      uint32_t FindMSB_id = 74;
-      spirv::Value msb = ir_->call_glsl450(dst_type, FindMSB_id, operand_val);
-      spirv::Value bitcnt = ir_->int_immediate_number(ir_->i32_type(), 32);
-      spirv::Value one = ir_->int_immediate_number(ir_->i32_type(), 1);
-      val = ir_->sub(ir_->sub(bitcnt, msb), one);
+      TI_ERROR_IF(data_type_bits(src_dt) != 32,
+                  "Vulkan clz requires a 32-bit integer, got {}", src_dt->to_string());
+      // FindSMsb counts the leading sign run for negative inputs. FindUMsb
+      // treats both input types as bits and returns all ones for zero.
+      constexpr uint32_t find_u_msb = 75;
+      auto bits = is_signed(src_dt)
+                      ? ir_->make_value(spv::OpBitcast, ir_->u32_type(), operand_val)
+                      : operand_val;
+      auto msb = ir_->call_glsl450(ir_->u32_type(), find_u_msb, bits);
+      val = ir_->sub(ir_->uint_immediate_number(ir_->u32_type(), 31), msb);
+      if (is_signed(dst_dt)) {
+        val = ir_->make_value(spv::OpBitcast, dst_type, val);
+      }
     }
 #define UNARY_OP_TO_SPIRV(op, instruction, instruction_id, max_bits)           \
   else if (stmt->op_type == UnaryOpType::op) {                                 \
     const uint32_t instruction = instruction_id;                               \
     if (is_real(src_dt)) {                                                     \
       if (data_type_bits(src_dt) > max_bits) {                                 \
-        TI_ERROR("Instruction {}({}) does not {}bits operation", #instruction, \
-                 instruction_id, data_type_bits(src_dt));                      \
+        TI_ERROR("Vulkan GLSL.std.450 {} does not support f{} operands "       \
+                 "(maximum f{}). Use CPU/CUDA for full precision or "          \
+                 "explicitly convert to f{}.", #instruction,                   \
+                 data_type_bits(src_dt), max_bits, max_bits);                  \
       }                                                                        \
       val = ir_->call_glsl450(src_type, instruction, operand_val);             \
     } else {                                                                   \
@@ -4589,8 +4599,10 @@ class TaskCodegen : public IRVisitor {
     if (is_real(bin->element_type())) {                                        \
       if (data_type_bits(bin->element_type()) > max_bits) {                    \
         TI_ERROR(                                                              \
-            "[glsl450] the operand type of instruction {}({}) must <= {}bits", \
-            #instruction, instruction_id, max_bits);                           \
+            "Vulkan GLSL.std.450 {} does not support f{} operands "            \
+            "(maximum f{}). Use CPU/CUDA for full precision or explicitly "    \
+            "convert to f{}.", #instruction, data_type_bits(bin->element_type()), \
+            max_bits, max_bits);                                               \
       }                                                                        \
       bin_value =                                                              \
           ir_->call_glsl450(dst_type, instruction, lhs_value, rhs_value);      \

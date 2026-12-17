@@ -1226,10 +1226,7 @@ def clz(a):
     """Count the number of leading zeros for a 32bit integer"""
 
     def _clz(x):
-        for i in range(32):
-            if 2**i > x:
-                return 32 - i
-        return 0
+        return 32 - (int(x) & 0xFFFFFFFF).bit_length()
 
     return _unary_operation(_ti_core.expr_clz, _clz, a)
 

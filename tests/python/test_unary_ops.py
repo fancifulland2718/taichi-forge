@@ -57,6 +57,40 @@ def test_trig_f64(taichi_op, np_op):
     _test_op(ti.f64, taichi_op, np_op)
 
 
+@pytest.mark.parametrize("name", ("atan2", "sin", "cos", "tan", "asin", "acos", "exp", "log"))
+@test_utils.test(arch=ti.vulkan, fast_math=False, offline_cache=False)
+def test_vulkan_f64_transcendental_diagnostic(name):
+    if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
+        pytest.skip("Vulkan device lacks shaderFloat64")
+    op = getattr(ti, name)
+
+    @ti.kernel
+    def evaluate(x: ti.f64) -> ti.f64:
+        if ti.static(name == "atan2"):
+            return op(x, x)
+        else:
+            return op(x)
+
+    with pytest.raises(RuntimeError, match=rf"Vulkan GLSL\.std\.450 {name.capitalize()} .*f64.*f32"):
+        evaluate(0.5)
+
+
+@test_utils.test(arch=ti.vulkan, fast_math=False, offline_cache=False)
+def test_vulkan_f64_sqrt_floor_keep_input_precision():
+    if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
+        pytest.skip("Vulkan device lacks shaderFloat64")
+
+    @ti.kernel
+    def evaluate(x: ti.f64) -> ti.types.vector(2, ti.f64):
+        return ti.Vector([ti.sqrt(x), ti.floor(x)])
+
+    # A conversion to f32 would round this input to one and change both results.
+    x = 1.0 - 2.0**-40
+    root, whole = evaluate(x)
+    assert abs(root - np.sqrt(x)) < 1e-15
+    assert whole == 0.0
+
+
 @test_utils.test()
 def test_bit_not_invalid():
     @ti.kernel
@@ -132,7 +166,6 @@ def test_clz():
     def test_i32(x: ti.int32) -> ti.int32:
         return ti.math.clz(x)
 
-    # assert test_i32(0) == 32
     assert test_i32(1) == 31
     assert test_i32(2) == 30
     assert test_i32(3) == 30
@@ -140,6 +173,22 @@ def test_clz():
     assert test_i32(5) == 29
     assert test_i32(1023) == 22
     assert test_i32(1024) == 21
+
+
+@pytest.mark.parametrize("dtype", (ti.i32, ti.u32))
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_clz_bit_pattern(dtype):
+    @ti.kernel
+    def counts(x: dtype) -> ti.types.vector(2, dtype):
+        return ti.Vector([ti.math.clz(x), ti.math.popcnt(x)])
+
+    samples = (0, 1, 2, 3, 127, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFF81, 0xFFFFFFFC, 0xFFFFFFFE, 0xFFFFFFFF)
+    for bits in samples:
+        value = bits - (1 << 32) if dtype == ti.i32 and bits >= (1 << 31) else bits
+        leading, population = counts(value)
+        assert leading == 32 - bits.bit_length()
+        assert population == bits.bit_count()
+        assert ti.lang.ops.clz(value) == leading
 
 
 @test_utils.test(arch=[ti.metal])
