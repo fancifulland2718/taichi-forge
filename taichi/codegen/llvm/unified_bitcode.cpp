@@ -832,9 +832,11 @@ class UnitWriter final : public IRVisitor {
     } else if (s->op_type == UnaryOpType::logic_not) {
       values_[s] = b_.CreateIsNull(x);
     } else {
+      // Keep a multi-result operation in SSA form across the portable
+      // boundary. Its backend-private pointer has no portable pointee type.
       values_[s] = operation("unary." + unary_op_type_name(s->op_type) + "." +
                                  s->operand->ret_type->to_string(),
-                             type(s->ret_type), {x});
+                             type(s->ret_type.ptr_removed()), {x});
     }
   }
   void visit(BinaryOpStmt *s) override {

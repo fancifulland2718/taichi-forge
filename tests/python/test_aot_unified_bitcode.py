@@ -86,6 +86,53 @@ def test_unified_preserves_remainder_sign_and_unordered_comparison(tmp_path):
                 np.testing.assert_array_equal(np.frombuffer(arrays[5].read(), np.int32).reshape(5, 5), expected)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_unified_frexp_and_wide_popcnt(tmp_path):
+    from contextlib import ExitStack, closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    if ti.cfg.arch == ti.vulkan:
+        caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+        if not (caps.get("spirv_has_float64") and caps.get("spirv_has_int64")):
+            pytest.skip("This combined kernel requires shaderFloat64 and shaderInt64")
+
+    @ti.kernel
+    def split_bits(x: ti.types.ndarray(ti.f64, 1), mantissa: ti.types.ndarray(ti.f64, 1),
+                   result: ti.types.ndarray(ti.i32, 2)):
+        for i in x:
+            a, b = ti.frexp(x[i])
+            mantissa[i] = a
+            result[i, 0] = b
+            result[i, 1] = ti.math.popcnt(ti.bit_cast(x[i], ti.u64))
+
+    package = ti.aot.Module(artifact_format="unified-bc-library")
+    package.add_kernel(split_bits)
+    path = tmp_path / "split_bits.tcm"
+    package.archive(str(path))
+    arch = ti.lang.impl.current_cfg().arch.name
+    ti.reset()
+
+    values = np.array([0., 1.75, -0.125, 2.0**-600, np.finfo(np.float64).max])
+    with ExitStack() as stack:
+        runtime = stack.enter_context(Runtime(arch))
+        library = stack.enter_context(runtime.load_module(path))
+        arrays = [stack.enter_context(closing(runtime.ndarray(dtype, shape))) for dtype, shape in (
+            ("f64", values.shape), ("f64", values.shape), ("i32", (len(values), 2)),
+        )]
+        with library.kernel("split_bits").bind(*arrays).prepare(specialize=True) as prepared:
+            for shift in (0, 1):
+                x = np.roll(values, shift)
+                arrays[0].write(x.tobytes())
+                prepared.submit().wait()
+                m, e = np.frexp(x)
+                counts = [int(bits).bit_count() for bits in x.view(np.uint64)]
+                np.testing.assert_array_equal(np.frombuffer(arrays[1].read(), np.float64), m)
+                np.testing.assert_array_equal(np.frombuffer(arrays[2].read(), np.int32).reshape(-1, 2),
+                                              np.column_stack((e, counts)))
+
+
 def test_shared_array_contract_key_survives_producer_cache_round_trip():
     from taichi_forge.aot._component import _ComponentCode, _digest
 

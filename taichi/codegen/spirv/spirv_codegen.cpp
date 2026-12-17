@@ -4150,19 +4150,7 @@ class TaskCodegen : public IRVisitor {
     const auto src_dt = stmt->operand->element_type();
     const auto dst_dt = stmt->element_type();
     spirv::SType src_type = ir_->get_primitive_type(src_dt);
-    spirv::SType dst_type;
-    if (dst_dt.is_pointer()) {
-      auto stype = dst_dt.ptr_removed()->as<lang::StructType>();
-      std::vector<std::tuple<SType, std::string, size_t>> components;
-      for (int i = 0; i < stype->elements().size(); i++) {
-        components.push_back(
-            {ir_->get_primitive_type(stype->get_element_type({i})),
-             fmt::format("element{}", i), stype->get_element_offset({i})});
-      }
-      dst_type = ir_->create_struct_type(components);
-    } else {
-      dst_type = ir_->get_primitive_type(dst_dt);
-    }
+    auto dst_type = ir_->value_type(dst_dt.ptr_removed());
     spirv::Value operand_val = ir_->query_value(operand_name);
     spirv::Value val = spirv::Value();
 
@@ -4259,10 +4247,9 @@ class TaskCodegen : public IRVisitor {
         TI_NOT_IMPLEMENTED
       }
     } else if (stmt->op_type == UnaryOpType::frexp) {
-      // FrexpStruct is the same type of the first member.
-      val = ir_->alloca_variable(dst_type);
-      auto v = ir_->call_glsl450(dst_type, 52, operand_val);
-      ir_->store_variable(val, v);
+      // FrexpStruct is an SSA composite, with no storage-buffer offsets.
+      constexpr uint32_t frexp_struct = 52;
+      val = ir_->call_glsl450(dst_type, frexp_struct, operand_val);
     } else if (stmt->op_type == UnaryOpType::popcnt) {
       val = ir_->popcnt(operand_val);
     } else if (stmt->op_type == UnaryOpType::clz) {

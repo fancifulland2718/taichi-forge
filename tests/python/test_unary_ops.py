@@ -111,7 +111,7 @@ def test_logic_not_invalid():
         test(1.0)
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan, ti.opengl, ti.metal])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan, ti.opengl, ti.metal])
 def test_frexp():
     @ti.kernel
     def get_frac(x: ti.f32) -> ti.f32:
@@ -128,6 +128,44 @@ def test_frexp():
     assert get_exp(1.4) == 1
 
 
+@pytest.mark.parametrize("dtype,numpy_type", [(ti.f32, np.float32), (ti.f64, np.float64)])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_frexp_pair(dtype, numpy_type):
+    if ti.cfg.arch == ti.vulkan and dtype == ti.f64:
+        if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
+            pytest.skip("Vulkan device lacks shaderFloat64")
+
+    @ti.kernel
+    def split(values: ti.types.ndarray(dtype, 1), mantissa: ti.types.ndarray(dtype, 1),
+              exponent: ti.types.ndarray(ti.i32, 1)):
+        for i in values:
+            a, b = ti.frexp(values[i])
+            mantissa[i], exponent[i] = a, b
+
+    limits = np.finfo(numpy_type)
+    x = np.array([0., 1., -1., -0.125, 1.75, -limits.tiny, limits.max], numpy_type)
+    m = np.zeros_like(x)
+    e = np.zeros(len(x), np.int32)
+    split(x, m, e)
+    ref_m, ref_e = np.frexp(x)
+    np.testing.assert_array_equal(m, ref_m)
+    np.testing.assert_array_equal(e, ref_e)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
+def test_frexp_evaluates_input_once():
+    counter = ti.field(ti.i32, shape=())
+
+    @ti.kernel
+    def split() -> ti.f32:
+        a, b = ti.frexp(ti.f32(ti.atomic_add(counter[None], 1)))
+        return a + b
+
+    counter[None] = 3
+    assert split() == 2.75
+    assert counter[None] == 4
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
 def test_popcnt():
     @ti.kernel
@@ -135,29 +173,39 @@ def test_popcnt():
         return ti.math.popcnt(x)
 
     @ti.kernel
-    def test_i64(x: ti.int64) -> ti.int32:
+    def test_u32(x: ti.uint32) -> ti.int32:
         return ti.math.popcnt(x)
 
+    assert test_i32(100) == 3
+    assert test_i32(1000) == 6
+    assert test_i32(10000) == 5
+    assert test_u32(100) == 3
+    assert test_u32(1000) == 6
+    assert test_u32(10000) == 5
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
+def test_popcnt_wide():
+    if ti.cfg.arch == ti.vulkan and not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_int64"):
+        pytest.skip("Vulkan device lacks shaderInt64")
+
     @ti.kernel
-    def test_u32(x: ti.uint32) -> ti.int32:
+    def test_i64(x: ti.int64) -> ti.int32:
         return ti.math.popcnt(x)
 
     @ti.kernel
     def test_u64(x: ti.uint64) -> ti.int32:
         return ti.math.popcnt(x)
 
-    assert test_i32(100) == 3
-    assert test_i32(1000) == 6
-    assert test_i32(10000) == 5
     assert test_i64(100) == 3
     assert test_i64(1000) == 6
     assert test_i64(10000) == 5
-    assert test_u32(100) == 3
-    assert test_u32(1000) == 6
-    assert test_u32(10000) == 5
     assert test_u64(100) == 3
     assert test_u64(1000) == 6
-    assert test_i64(10000) == 5
+    assert test_u64(10000) == 5
+    for bits in (0, 1 << 32, 1 << 63, 0x8123456789ABCDEF, (1 << 64) - 1):
+        signed = bits - (1 << 64) if bits >= 1 << 63 else bits
+        assert test_i64(signed) == test_u64(bits) == bits.bit_count()
 
 
 @test_utils.test(arch=[ti.cpu, ti.metal, ti.cuda, ti.vulkan])
@@ -192,7 +240,7 @@ def test_clz_bit_pattern(dtype):
 
 
 @test_utils.test(arch=[ti.metal])
-def test_popcnt():
+def test_popcnt_metal():
     @ti.kernel
     def test_i32(x: ti.int32) -> ti.int32:
         return ti.math.popcnt(x)

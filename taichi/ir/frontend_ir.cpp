@@ -1,6 +1,7 @@
 #include "taichi/ir/frontend_ir.h"
 
 #include "taichi/ir/expression_printer.h"
+#include "taichi/ir/frexp_type.h"
 #include "taichi/ir/statements.h"
 #include "taichi/program/program.h"
 #include "taichi/program/texture.h"
@@ -312,17 +313,9 @@ void UnaryOpExpression::type_check(const CompileConfig *config) {
   }
 
   if (type == UnaryOpType::frexp) {
-    std::vector<AbstractDictionaryMember> elements;
     TI_ASSERT(operand_primitive_type->is_primitive(PrimitiveTypeID::f32) ||
               operand_primitive_type->is_primitive(PrimitiveTypeID::f64));
-    elements.push_back({operand_primitive_type, "mantissa", 0});
-    elements.push_back(
-        {taichi::lang::TypeFactory::get_instance().get_primitive_int_type(
-             32, /*is_signed=*/true),
-         "exponent", (size_t)data_type_size(operand_primitive_type)});
-    ret_type =
-        taichi::lang::TypeFactory::get_instance().get_struct_type(elements);
-    ret_type.set_is_pointer(true);
+    ret_type = frexp_result_type(operand_primitive_type);
     return;
   }
 
@@ -1622,9 +1615,13 @@ void GetElementExpression::type_check(const CompileConfig *config) {
 }
 
 void GetElementExpression::flatten(FlattenContext *ctx) {
-  const bool src_is_lvalue = src->is_lvalue();
-  auto src_stmt =
-      src_is_lvalue ? flatten_lvalue(src, ctx) : flatten_rvalue(src, ctx);
+  // Read a local tuple as a whole so immutable-local forwarding can reuse
+  // its single producer. A field of that value is not a local allocation.
+  auto src_stmt = src->is_lvalue() && !src.is<IdExpression>()
+                      ? flatten_lvalue(src, ctx)
+                      : flatten_rvalue(src, ctx);
+  const bool src_is_lvalue =
+      src->is_lvalue() && !src_stmt->is<LocalLoadStmt>();
   ctx->push_back<GetElementStmt>(src_stmt, index, dbg_info, src_is_lvalue);
   stmt = ctx->back_stmt();
   stmt->ret_type = ret_type;

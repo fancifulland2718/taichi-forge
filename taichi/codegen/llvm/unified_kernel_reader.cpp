@@ -23,6 +23,7 @@
 #include "llvm/Support/MemoryBufferRef.h"
 
 #include "taichi/aot/module_loader.h"
+#include "taichi/ir/frexp_type.h"
 #include "taichi/ir/statements.h"
 #include "taichi/codegen/spirv/kernel_utils.h"
 #include "taichi/ir/type_system.h"
@@ -983,7 +984,12 @@ class KernelReader {
 #undef PER_BINARY_OP
     }
     if (name.consume_front("forge.unary.")) {
-      const auto op = name.split('.').first;
+      const auto [op, signature] = name.split('.');
+      if (op == "frexp") {
+        auto *pair = block.push_back<UnaryOpStmt>(UnaryOpType::frexp, arg(0));
+        pair->ret_type = frexp_result_type(port_type(signature.split('.').first));
+        return pair;
+      }
 #define PER_UNARY_OP(x) if (op == #x) return block.push_back<UnaryOpStmt>(UnaryOpType::x, arg(0));
 #include "taichi/inc/unary_op.inc.h"
 #undef PER_UNARY_OP

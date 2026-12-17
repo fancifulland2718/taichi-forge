@@ -1958,6 +1958,17 @@ Value IRBuilder::get_subgroup_size() {
 
 Value IRBuilder::popcnt(Value x) {
   TI_ASSERT(is_integral(x.stype.dt));
+  // Core Vulkan requires a 32-bit base for OpBitCount. Count both halves
+  // without requiring an optional feature or changing the result type.
+  if (data_type_bits(x.stype.dt) == 64) {
+    auto shifted = make_value(spv::OpShiftRightLogical, x.stype, x,
+                              uint_immediate_number(t_uint32_, 32));
+    auto word_count = [&](Value bits) {
+      auto word = make_value(spv::OpUConvert, t_uint32_, bits);
+      return make_value(spv::OpBitCount, t_uint32_, word);
+    };
+    return cast(x.stype, add(word_count(x), word_count(shifted)));
+  }
   return make_value(spv::OpBitCount, x.stype, x);
 }
 

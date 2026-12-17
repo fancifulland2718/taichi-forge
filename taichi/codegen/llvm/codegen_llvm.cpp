@@ -345,6 +345,13 @@ void TaskCodeGenLLVM::emit_extra_unary(UnaryOpStmt *stmt) {
     llvm_val[stmt] =
         builder->CreateIntrinsic(llvm::Intrinsic::sqrt, {input_type}, {input});
   }
+  else if (op == UnaryOpType::frexp) {
+    auto *pair = builder->CreateIntrinsic(
+        llvm::Intrinsic::frexp, {input_type, builder->getInt32Ty()}, {input});
+    auto *storage = builder->CreateAlloca(pair->getType());
+    builder->CreateStore(pair, storage);
+    llvm_val[stmt] = storage;
+  }
   else if (op == UnaryOpType::popcnt) {
     llvm_val[stmt] =
         builder->CreateIntrinsic(llvm::Intrinsic::ctpop, {input_type}, {input});
