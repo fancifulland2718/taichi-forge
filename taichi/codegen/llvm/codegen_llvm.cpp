@@ -1,6 +1,7 @@
 #include "taichi/codegen/llvm/codegen_llvm.h"
 
 #include <algorithm>
+#include <exception>
 
 #ifdef TI_WITH_LLVM
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -65,22 +66,27 @@ FunctionCreationGuard::FunctionCreationGuard(
 }
 
 FunctionCreationGuard::~FunctionCreationGuard() {
-  if (!mb->returned) {
-    mb->builder->CreateBr(final);
+  // A failed lowering can leave unfinished blocks. Restore the caller's
+  // insertion point without emitting more IR or hiding the original error.
+  const bool completed = std::uncaught_exceptions() == 0;
+  if (completed) {
+    if (!mb->returned) {
+      mb->builder->CreateBr(final);
+    }
+    mb->builder->SetInsertPoint(final);
+    mb->builder->CreateRetVoid();
+    mb->builder->SetInsertPoint(allocas);
+    mb->builder->CreateBr(entry);
   }
-  mb->builder->SetInsertPoint(final);
-  mb->builder->CreateRetVoid();
   mb->returned = false;
-
-  mb->builder->SetInsertPoint(allocas);
-  mb->builder->CreateBr(entry);
-
   mb->entry_block = old_entry;
   mb->final_block = old_final;
   mb->func = old_func;
   mb->builder->restoreIP(ip);
 
-  TI_ASSERT(!llvm::verifyFunction(*body, &llvm::errs()));
+  if (completed) {
+    TI_ASSERT(!llvm::verifyFunction(*body, &llvm::errs()));
+  }
 }
 
 namespace {

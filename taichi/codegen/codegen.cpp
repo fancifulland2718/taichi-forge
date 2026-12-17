@@ -3,6 +3,8 @@
 #include "codegen.h"
 
 #include <algorithm>
+#include <exception>
+#include <mutex>
 
 #if defined(TI_WITH_LLVM)
 #include "taichi/codegen/cpu/codegen_cpu.h"
@@ -92,6 +94,15 @@ LLVMCompiledKernel KernelCodeGen::compile_kernel_to_module(
 
   auto &offloads = block->statements;
   std::vector<std::unique_ptr<LLVMCompiledTask>> data(offloads.size());
+  auto compile_offload = [&](int i) {
+    auto offload = irpass::analysis::clone(offloads[i].get());
+    irpass::re_id(offload.get());
+
+    Block blk;
+    blk.insert(std::move(offload));
+    auto new_data = this->compile_task(i, compile_config_, nullptr, &blk);
+    data[i] = std::make_unique<LLVMCompiledTask>(std::move(new_data));
+  };
 
   // P-Compile-4: 单 offload kernel 直接 inline 编译，跳过 compilation_workers 入队 /
   // flush 的线程池开销。这类 kernel 占常见用例的多数（单层 range_for / 顺序 kernel），
@@ -110,31 +121,38 @@ LLVMCompiledKernel KernelCodeGen::compile_kernel_to_module(
   if (serial_offloads) {
     TI_COMPILE_PROFILER("cpp.compile.llvm.tasks.serial");
     for (int i = 0; i < (int)offloads.size(); i++) {
-      auto offload = irpass::analysis::clone(offloads[i].get());
-      irpass::re_id(offload.get());
-
-      Block blk;
-      blk.insert(std::move(offload));
-      auto new_data = this->compile_task(i, compile_config_, nullptr, &blk);
-      data[i] = std::make_unique<LLVMCompiledTask>(std::move(new_data));
+      compile_offload(i);
     }
   } else {
     TI_COMPILE_PROFILER("cpp.compile.llvm.tasks.parallel");
-    for (int i = 0; i < (int)offloads.size(); i++) {
-      auto compile_func = [&, i] {
-        auto offload = irpass::analysis::clone(offloads[i].get());
-        irpass::re_id(offload.get());
-
-        Block blk;
-        blk.insert(std::move(offload));
-        auto new_data = this->compile_task(i, compile_config_, nullptr, &blk);
-        data[i] = std::make_unique<LLVMCompiledTask>(std::move(new_data));
-      };
-      worker.enqueue(compile_func);
+    // The pool is shared. Keep failures local to this kernel and let all
+    // submitted tasks finish before unwinding their captured stack storage.
+    std::mutex error_mutex;
+    std::exception_ptr first_error;
+    try {
+      for (int i = 0; i < (int)offloads.size(); i++) {
+        worker.enqueue([&, i] {
+          try {
+            compile_offload(i);
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!first_error) {
+              first_error = std::current_exception();
+            }
+          }
+        });
+      }
+    } catch (...) {
+      // Enqueue itself may fail after earlier offloads were accepted.
+      worker.flush();
+      throw;
     }
     {
       TI_COMPILE_PROFILER("cpp.compile.llvm.tasks.wait");
       worker.flush();
+    }
+    if (first_error) {
+      std::rethrow_exception(first_error);
     }
   }
 
