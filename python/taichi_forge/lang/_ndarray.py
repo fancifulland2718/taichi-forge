@@ -1,3 +1,5 @@
+import numbers
+import operator
 import threading
 
 import numpy as np
@@ -722,6 +724,26 @@ class Ndarray:
         return key
 
     @python_scope
+    def _write_element(self, key, value):
+        # Materialize aliases and validate every component before one AoS upload.
+        # A mixed list of small integers and uint64 may infer a lossy float64.
+        self._initialize_host_accessor()
+        dtype = np.dtype(to_numpy_type(self.dtype))
+        values = np.asarray(value, dtype=object)
+        # Explicit float conversion also rejects None instead of storing NaN.
+        convert = operator.index if dtype.kind in "iu" else float
+        packed = np.fromiter(map(convert, values.flat), dtype=dtype, count=values.size).reshape(values.shape)
+        expected = self.element_shape
+        if len(expected) == 2 and expected[1] == 1 and packed.shape == expected[:1]:
+            packed = packed.reshape(expected)
+        if packed.shape != expected:
+            raise ValueError(f"Expected ndarray element shape {expected}, got {packed.shape}")
+        indices = () if key is None else (key,) if isinstance(key, numbers.Number) else tuple(key)
+        if len(indices) != len(self.shape):
+            raise TaichiIndexError(f"{len(self.shape)}d ndarray indexed with {len(indices)}d indices: {key}")
+        self.arr._write_element(indices, packed)
+
+    @python_scope
     def _initialize_host_accessor(self):
         self._check_runtime()
         if self.host_accessor:
@@ -1313,13 +1335,16 @@ class NdarrayHostAccessor:
                 def getter(*key):
                     return ndarray.read_int(key)
 
+                def setter(value, *key):
+                    ndarray.write_int(key, value)
+
             else:
 
                 def getter(*key):
                     return ndarray.read_uint(key)
 
-            def setter(value, *key):
-                ndarray.write_int(key, value)
+                def setter(value, *key):
+                    ndarray.write_uint(key, operator.index(value))
 
         self.getter = getter
         self.setter = setter

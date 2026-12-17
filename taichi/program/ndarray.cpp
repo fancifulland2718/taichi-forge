@@ -241,12 +241,31 @@ void Ndarray::write(const std::vector<int> &I, TypedConstant val) const {
     val.value_bits = float16;
   }
 
-  size_t index = flatten_index(total_shape_, I);
-  size_t size_ = data_type_size(get_element_data_type());
+  const size_t bytes = data_type_size(get_element_data_type());
+  write_bytes(flatten_index(total_shape_, I) * bytes, &val.value_bits, bytes);
+}
+
+void Ndarray::write_element(const std::vector<int> &indices,
+                            const void *data,
+                            std::size_t bytes) const {
+  TI_ERROR_IF(layout != ExternalArrayLayout::kAOS || !data ||
+                  bytes != element_size_ || indices.size() != shape.size(),
+              "Expected one complete packed ndarray element");
+  for (size_t i = 0; i < indices.size(); ++i) {
+    TI_ERROR_IF(indices[i] < 0 || indices[i] >= shape[i],
+                "Ndarray index {} outside dimension {} of size {}",
+                indices[i], i, shape[i]);
+  }
+  write_bytes(flatten_index(shape, indices) * bytes, data, bytes);
+}
+
+void Ndarray::write_bytes(std::size_t offset,
+                          const void *data,
+                          std::size_t bytes) const {
   taichi::lang::Device::AllocParams alloc_params;
   alloc_params.host_write = true;
   alloc_params.host_read = false;
-  alloc_params.size = size_;
+  alloc_params.size = bytes;
   alloc_params.usage = AllocUsage::Storage;
   auto [staging_buf_, res] =
       this->ndarray_alloc_.device->allocate_memory_unique(alloc_params);
@@ -257,22 +276,22 @@ void Ndarray::write(const std::vector<int> &I, TypedConstant val) const {
                 *staging_buf_, (void **)&device_arr_ptr) == RhiResult::success);
 
   TI_ASSERT(device_arr_ptr);
-  std::memcpy(device_arr_ptr, &val.value_bits, size_);
+  std::memcpy(device_arr_ptr, data, bytes);
 
   staging_buf_->device->unmap(*staging_buf_);
-  const DevicePtr dst = ndarray_alloc_.get_ptr(index * size_);
+  const DevicePtr dst = ndarray_alloc_.get_ptr(offset);
   const DevicePtr src = staging_buf_->get_ptr();
   if (prog_->compile_config().arch == Arch::vulkan) {
     // Record after pending kernels and copies before making this host write
     // visible. An immediate RHI submission could overtake the open list.
     prog_->enqueue_compute_op_lambda(
-        [dst, src, size_](Device *, CommandList *cmd) {
-          cmd->buffer_copy(dst, src, size_);
-          cmd->buffer_barrier(dst, size_);
+        [dst, src, bytes](Device *, CommandList *cmd) {
+          cmd->buffer_copy(dst, src, bytes);
+          cmd->buffer_barrier(dst, bytes);
         },
         {});
   } else {
-    staging_buf_->device->memcpy_internal(dst, src, size_);
+    staging_buf_->device->memcpy_internal(dst, src, bytes);
   }
 
   prog_->synchronize();
@@ -291,6 +310,10 @@ float64 Ndarray::read_float(const std::vector<int> &i) {
 }
 
 void Ndarray::write_int(const std::vector<int> &i, int64 val) {
+  write(i, TypedConstant(get_element_data_type(), val));
+}
+
+void Ndarray::write_uint(const std::vector<int> &i, uint64 val) {
   write(i, TypedConstant(get_element_data_type(), val));
 }
 

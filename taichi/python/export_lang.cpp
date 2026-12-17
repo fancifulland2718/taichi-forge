@@ -6303,7 +6303,15 @@ void export_lang(py::module &m) {
       .def("read_uint", &Ndarray::read_uint)
       .def("read_float", &Ndarray::read_float)
       .def("write_int", &Ndarray::write_int)
+      .def("write_uint", &Ndarray::write_uint)
       .def("write_float", &Ndarray::write_float)
+      .def("_write_element",
+           [](const Ndarray &array, const std::vector<int> &indices,
+              const py::array &value) {
+             if (!(value.flags() & py::array::c_style))
+               throw py::value_error("Expected a contiguous packed element");
+             array.write_element(indices, value.data(), value.nbytes());
+           })
       .def("total_shape", &Ndarray::total_shape)
       .def("element_shape", &Ndarray::get_element_shape)
       .def("element_data_type", &Ndarray::get_element_data_type)

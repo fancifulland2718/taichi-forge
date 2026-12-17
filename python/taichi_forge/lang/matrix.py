@@ -2007,11 +2007,7 @@ class MatrixNdarray(Ndarray):
     def __setitem__(self, key, value):
         if not isinstance(value, (list, tuple)):
             value = list(value)
-        if not isinstance(value[0], (list, tuple)):
-            value = [[i] for i in value]
-        for i in range(self.n):
-            for j in range(self.m):
-                self[key][i, j] = value[i][j]
+        self._write_element(key, value)
 
     @python_scope
     def __getitem__(self, key):
@@ -2123,8 +2119,7 @@ class VectorNdarray(Ndarray):
     def __setitem__(self, key, value):
         if not isinstance(value, (list, tuple)):
             value = list(value)
-        for i in range(self.n):
-            self[key][i] = value[i]
+        self._write_element(key, value)
 
     @python_scope
     def __getitem__(self, key):

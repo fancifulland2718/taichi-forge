@@ -2805,6 +2805,84 @@ def test_real_func_write_ndarray_cfg():
     foo(a)
     assert (a[0] == vec3(3)).all()
 
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unsigned_host_writes_preserve_all_bits_and_neighbors():
+    values = [2**63 - 1, 2**63, 2**64 - 1]
+    scalar = ti.ndarray(ti.u64, shape=3)
+    for convert in (int, np.uint64):
+        for index, value in enumerate(values):
+            scalar[index] = convert(value)
+            assert int(scalar[index]) == value
+        np.testing.assert_array_equal(scalar.to_numpy(), np.array(values, np.uint64))
+    for array, shape in ((ti.Vector.ndarray(2, ti.u64, 3), (2,)),
+                         (ti.Matrix.ndarray(2, 2, ti.u64, 3), (2, 2))):
+        expected = np.full((3, *shape), 5, np.uint64)
+        array.from_numpy(expected)
+        for value in values:
+            element = np.full(shape, 7, np.uint64)
+            element.flat[-1] = value
+            for source in (element.tolist(), element):
+                array[1] = source
+                expected[1] = element
+                np.testing.assert_array_equal(array.to_numpy(), expected)
+        array[2] = array[1]
+        expected[2] = expected[1]
+        np.testing.assert_array_equal(array.to_numpy(), expected)
+        with pytest.raises(ValueError, match="element shape"):
+            array[1] = [9]
+        np.testing.assert_array_equal(array.to_numpy(), expected)
+        for invalid in (-1, 2**64, None):
+            bad = np.full(shape, 9, object)
+            bad.flat[-1] = invalid
+            with pytest.raises((TypeError, OverflowError, ValueError)):
+                array[1] = bad.tolist()
+            np.testing.assert_array_equal(array.to_numpy(), expected)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_packed_column_write_converts_before_upload():
+    array = ti.Matrix.ndarray(2, 1, ti.f32, (1, 2))
+    array[0, 1] = [1.5, -2.5]
+    with pytest.raises(TypeError):
+        array[0, 1] = [[9.0], [None]]
+    np.testing.assert_array_equal(array.to_numpy()[0, 1], [[1.5], [-2.5]])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_numpy_disjoint_writes_and_partial_aliases():
+    @ti.kernel
+    def write(a: ti.types.ndarray(ti.i32, 1), b: ti.types.ndarray(ti.i32, 1)):
+        a[0] = 11
+        b[1] = 22
+
+    @ti.kernel
+    def read_after_write(src: ti.types.ndarray(ti.i32, 1), dst: ti.types.ndarray(ti.i32, 1)):
+        dst[0] = 17
+        dst[1] = src[0] + 1
+
+    data = np.zeros(4, np.int32)
+    write(data, data.view())
+    np.testing.assert_array_equal(data, [11, 22, 0, 0])
+    readonly = data.view()
+    readonly.flags.writeable = False
+    read_after_write(readonly, data)
+    np.testing.assert_array_equal(data, [17, 18, 0, 0])
+    for reverse in (False, True):
+        data.fill(0)
+        args = (data[:2], data[2:])
+        write(*(args[::-1] if reverse else args))
+        np.testing.assert_array_equal(data, [0, 22, 11, 0] if reverse else [11, 0, 0, 22])
+        if ti.cfg.arch != ti.cpu:
+            data.fill(0)
+            # A shift of two keeps both physical writes distinct in either order.
+            partial = np.zeros(5, np.int32)
+            args = (partial[:3], partial[2:])
+            with pytest.raises(TaichiRuntimeError, match="incompatible GPU staging"):
+                write(*(args[::-1] if reverse else args))
+            assert not partial.any()
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], compile_tier="full", offline_cache=False)
 def test_ndarray_alias_reads_and_numpy_transfers():
     @ti.kernel

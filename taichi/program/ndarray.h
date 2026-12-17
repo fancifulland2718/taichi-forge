@@ -99,7 +99,11 @@ class TI_DLL_EXPORT Ndarray {
   uint64 read_uint(const std::vector<int> &i);
   float64 read_float(const std::vector<int> &i);
   void write_int(const std::vector<int> &i, int64 val);
+  void write_uint(const std::vector<int> &i, uint64 val);
   void write_float(const std::vector<int> &i, float64 val);
+  void write_element(const std::vector<int> &indices,
+                     const void *data,
+                     std::size_t bytes) const;
 
   const std::vector<int> &total_shape() const {
     return total_shape_;
@@ -108,6 +112,7 @@ class TI_DLL_EXPORT Ndarray {
 
  private:
   friend class Program;
+  void write_bytes(std::size_t offset, const void *data, std::size_t bytes) const;
   void bind_runtime_resource_handle(RuntimeResourceHandle handle) noexcept {
     runtime_resource_handle_ = handle;
   }
