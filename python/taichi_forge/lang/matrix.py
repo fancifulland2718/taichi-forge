@@ -29,6 +29,7 @@ from taichi_forge.lang.field import (
     _dense_native_method_descriptor,
     _dense_native_copy_ad_required,
     _dense_native_packed_plan,
+    _native_fill_supported,
     _try_copy_dense_packed,
     _try_fill_dense_packed,
 )
@@ -1215,7 +1216,8 @@ class MatrixField(Field):
             val (Union[Number, Expr, List, Tuple, Matrix]): Values to fill,
                 should have consistent dimension consistent with `self`.
         """
-        if isinstance(val, numbers.Number) or (isinstance(val, expr.Expr) and not val.is_tensor()):
+        scalar = val if isinstance(val, numbers.Number) else None
+        if scalar is not None or (isinstance(val, expr.Expr) and not val.is_tensor()):
             if self.ndim == 2:
                 val = tuple(tuple(val for _ in range(self.m)) for _ in range(self.n))
             else:
@@ -1235,6 +1237,10 @@ class MatrixField(Field):
                 assert len(val[0]) == self.m
         if in_python_scope():
             if self._try_native_dense_fill(val):
+                return
+            from taichi_forge.lang._field_fill import try_wide_fill  # pylint: disable=C0415
+
+            if try_wide_fill(self, scalar if scalar is not None else val):
                 return
             from taichi_forge._kernels import field_fill_python_scope  # pylint: disable=C0415
 
@@ -1298,7 +1304,8 @@ class MatrixField(Field):
     def _try_native_dense_fill(self, val):
         if len(self.shape) == 0:
             return False
-        if _dense_host_copy_value_type(self.dtype) is None:
+        value_type = _dense_host_copy_value_type(self.dtype)
+        if value_type is None:
             return False
         if self._try_native_dense_packed_fill(val):
             return True
@@ -1307,7 +1314,8 @@ class MatrixField(Field):
             js = (0,) if self.ndim == 1 else range(self.m)
             for j in js:
                 component_val = val[i] if self.ndim == 1 else val[i][j]
-                if _dense_fill_value_bits(self.dtype, component_val) is None:
+                bits = _dense_fill_value_bits(self.dtype, component_val)
+                if bits is None or not _native_fill_supported(value_type, bits):
                     return False
                 components.append((self.get_scalar_field(i, j), component_val))
         for scalar_field, component_val in components:

@@ -198,11 +198,15 @@ def _dense_native_packed_plan(components, value_type):
     return components[0], value_type, n, lane_count
 
 
+def _native_fill_supported(value_type, value_bits):
+    # Both GPU backends implement nonzero native fills as 32-bit patterns.
+    return (value_bits == 0 or value_type <= 2
+            or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan))
+
+
 def _try_fill_dense_packed(plan, value_bits):
     first_component, value_type, n, lane_count = plan
-    from taichi_forge.lang.misc import cuda, vulkan  # pylint: disable=C0415
-
-    if value_bits != 0 and value_type > 2 and impl.current_cfg().arch in (cuda, vulkan):
+    if not _native_fill_supported(value_type, value_bits):
         return False
     prog = impl.get_runtime().prog
     method = _dense_native_method_descriptor(prog, "fill_dense_field_packed")
@@ -590,6 +594,10 @@ class ScalarField(Field):
             self._check_runtime()
             if self._try_native_dense_fill(val):
                 return
+            from taichi_forge.lang._field_fill import try_wide_fill  # pylint: disable=C0415
+
+            if try_wide_fill(self, val):
+                return
             from taichi_forge._kernels import fill_field  # pylint: disable=C0415
 
             fill_field(self, val)
@@ -752,7 +760,7 @@ class ScalarField(Field):
         if value_type is None:
             return False
         value_bits = _dense_fill_value_bits(self.dtype, val)
-        if value_bits is None:
+        if value_bits is None or not _native_fill_supported(value_type, value_bits):
             return False
         if not _dense_native_field_layout_supported(self):
             return False
