@@ -10,12 +10,13 @@ from math import prod
 import numpy as np
 import taichi_forge.types.primitive_types as types
 from taichi_forge.lang import impl
+from taichi_forge.lang.argpack import ArgPack
 from taichi_forge.lang.enums import AutodiffMode, SNodeGradType
 from taichi_forge.lang.expr import Expr
 from taichi_forge.lang.field import Field, ScalarField
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.lang._ndarray import Ndarray
-from taichi_forge.lang.kernel_impl import kernel
+from taichi_forge.lang.kernel_impl import Kernel, kernel
 from taichi_forge.lang.snode import SNode
 from taichi_forge.lang.util import to_numpy_type
 from taichi_forge.types import ndarray, template
@@ -167,7 +168,10 @@ class Tape:
 
         Args:
             loss(:class:`~taichi_forge.lang.expr.Expr`): The loss field, which shape should be ().
-            clear_gradients(Bool): Before `with` body start, clear all gradients or not.
+            clear_gradients(bool): For a Taichi loss, clear Field gradients at
+                entry and the gradients of recorded Taichi ndarray arguments
+                once before backward. False preserves cross-Tape accumulation.
+                The loss gradient is always seeded with one.
             validation(Bool): Check whether the code inside the context manager is autodiff valid, e.g., agree with the global data access rule.
             grad_check(List[Field]): List of fields that need to check gradients.
 
@@ -238,12 +242,6 @@ class Tape:
                     "Gradients of loss are not allocated, please use ti.field(..., needs_grad=True)"
                     " for all fields that are required by autodiff."
                 )
-            if self.clear_gradients:
-                clear_all_gradients()
-            if self.validation:
-                clear_all_gradients(gradient_type=SNodeGradType.ADJOINT_CHECKBIT)
-
-            self.loss.fill(0.0)
         elif isinstance(self.loss, Ndarray):
             if self.loss._get_nelement() != 1:
                 raise RuntimeError("The loss of `Tape` must be an ndarray with only one element")
@@ -251,6 +249,13 @@ class Tape:
                 raise RuntimeError(
                     "Gradients of loss are not allocated, please set needs_grad=True for all ndarrays that are required by autodiff."
                 )
+
+        if isinstance(self.loss, (Field, Ndarray)):
+            # Closed-over Fields may contribute to either kind of loss.
+            if self.clear_gradients:
+                clear_all_gradients()
+            if self.validation:
+                clear_all_gradients(gradient_type=SNodeGradType.ADJOINT_CHECKBIT)
             self.loss.fill(0.0)
         else:
             import torch  # pylint: disable=C0415
@@ -317,19 +322,53 @@ class Tape:
             if mode is not None:
                 func.autodiff_mode = mode
 
+    @staticmethod
+    def _clear_ndarray_arg(arg, seen, annotation=None):
+        if isinstance(arg, Ndarray):
+            if isinstance(annotation, ndarray) and annotation.needs_grad is False:
+                return
+            grad = arg.grad
+            if grad is not None and id(grad) not in seen:
+                seen.add(id(grad))
+                grad.fill(0)
+        elif isinstance(arg, ArgPack):
+            for member, anno in zip(arg._members, arg._annotations):
+                Tape._clear_ndarray_arg(member, seen, anno)
+        elif isinstance(arg, (tuple, list, dict)):
+            if id(arg) in seen:
+                return
+            seen.add(id(arg))
+            for member in arg.values() if isinstance(arg, dict) else arg:
+                Tape._clear_ndarray_arg(member, seen)
+
+    def _clear_recorded_ndarray_gradients(self):
+        # Run outside recording: a fill may itself launch a kernel. Ignore
+        # unrelated live arrays and the loss adjoint overwritten by the seed.
+        seen = {id(self.loss.grad)}
+        for (func, args), kwargs, mode in zip(self.calls, self._call_kwargs, self.modes):
+            if mode is None:  # NativePrimitiveADRecord binds its own operands.
+                args, kwargs = func.args, func.kwargs
+            elif isinstance(func, Kernel):
+                for arg, param in zip(args, func.arguments):
+                    if isinstance(arg, (Ndarray, ArgPack)):
+                        self._clear_ndarray_arg(arg, seen, param.annotation)
+                continue
+            elif getattr(func, "_no_grad", False):
+                continue
+            for arg in args:
+                self._clear_ndarray_arg(arg, seen)
+            if kwargs:
+                self._clear_ndarray_arg(kwargs, seen)
+
     def grad(self):
         assert self.entered, "Before evaluating gradients tape must be entered."
         assert not self.gradient_evaluated, "Gradients of grad can be evaluated only once."
 
         # Set grad for loss
         if isinstance(self.loss, (Field, Ndarray)):
+            if self.clear_gradients:
+                self._clear_recorded_ndarray_gradients()
             self.loss.grad.fill(1.0)
-            from taichi_forge.lang.misc import vulkan  # pylint: disable=C0415
-
-            if impl.current_cfg().arch == vulkan:
-                from taichi_forge.lang.runtime_ops import sync  # pylint: disable=C0415
-
-                sync()
         else:
             import torch  # pylint: disable=C0415
 
@@ -369,17 +408,12 @@ def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):
 
     arch = impl.current_cfg().arch
     vulkan_batch_method_name = "vulkan_zero_dense_fields" if arch == vulkan else None
-    used_vulkan_native_clear = False
 
     def try_dense_native_clear_field(field):
-        nonlocal used_vulkan_native_clear
         try:
-            cleared = field._try_native_dense_fill(0)
+            return field._try_native_dense_fill(0)
         except RuntimeError:
             return False
-        if cleared and arch == vulkan:
-            used_vulkan_native_clear = True
-        return cleared
 
     def try_dense_native_clear_expr(expr):
         return try_dense_native_clear_field(ScalarField(Expr(expr)))
@@ -445,7 +479,6 @@ def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):
         return fields[0], value_type, n, lane_count
 
     def try_dense_native_clear_packed_node(node):
-        nonlocal used_vulkan_native_clear
         clear_info = dense_packed_clear_info(node)
         if clear_info is None:
             return False
@@ -458,8 +491,6 @@ def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):
             method(prog, field.snode.ptr, value_type, 0, n, lane_count)
         except RuntimeError:
             return False
-        if arch == vulkan:
-            used_vulkan_native_clear = True
         return True
 
     def dense_clear_info(ch):
@@ -482,7 +513,6 @@ def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):
         return field, field.snode.ptr, value_type, n, ch.get_expr()
 
     def try_vulkan_native_clear_batch(jobs):
-        nonlocal used_vulkan_native_clear
         if not jobs:
             return True
         method = getattr(impl.get_runtime().prog, vulkan_batch_method_name, None)
@@ -496,7 +526,6 @@ def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):
             )
         except RuntimeError:
             return False
-        used_vulkan_native_clear = True
         return True
 
     def try_vulkan_native_clear_jobs(jobs):
@@ -543,11 +572,6 @@ def clear_all_gradients(gradient_type=SNodeGradType.ADJOINT):
 
     for root_fb in _snode.FieldsBuilder._finalized_roots():
         visit(root_fb)
-
-    if used_vulkan_native_clear:
-        from taichi_forge.lang.runtime_ops import sync  # pylint: disable=C0415
-
-        sync()
 
 
 def grad_replaced(func):
@@ -656,6 +680,7 @@ def no_grad(func):
         >>>     multiply(a)"""
 
     decorated = grad_replaced(func)
+    decorated._no_grad = True
 
     def placeholder(*args, **kwargs):
         return

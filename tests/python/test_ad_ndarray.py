@@ -1,3 +1,4 @@
+import numpy as np
 import taichi_forge as ti
 
 import pytest
@@ -1218,8 +1219,7 @@ def test_ad_multiple_tapes():
         assert a.grad[i][0] == 2
         assert a.grad[i][1] == 3
 
-    # second run
-    a.grad.fill(0)
+    # A new tape must clear the vector input without a manual fill.
     with ti.ad.Tape(loss=p):
         compute_sum(a, p)
 
@@ -1228,6 +1228,108 @@ def test_ad_multiple_tapes():
     for i in range(N):
         assert a.grad[i][0] == 2
         assert a.grad[i][1] == 3
+
+
+@test_utils.test(arch=archs_support_ndarray_ad)
+def test_tape_clears_mixed_storage_without_host_transfer():
+    a = ti.field(ti.f32, shape=(), needs_grad=True)
+    b = ti.field(ti.f32, shape=(), needs_grad=True)
+    x = ti.ndarray(ti.f32, shape=1, needs_grad=True)
+    y = ti.ndarray(ti.f32, shape=1, needs_grad=True)
+
+    @ti.kernel
+    def ff():
+        b[None] = a[None] * a[None]
+
+    @ti.kernel
+    def fa(dst: ti.types.ndarray(ti.f32, 1)):
+        dst[0] = a[None] * a[None]
+
+    @ti.kernel
+    def af(src: ti.types.ndarray(ti.f32, 1)):
+        b[None] = src[0] * src[0]
+
+    @ti.kernel
+    def aa(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        dst[0] = src[0] * src[0]
+
+    stats = ti.lang.impl.get_runtime().prog._runtime_statistics_snapshot
+    for src, loss, call, args in ((a, b, ff, ()), (a, y, fa, (y,)), (x, b, af, (x,)), (x, y, aa, (x, y))):
+        for options in ({}, {"clear_gradients": True}, {"clear_gradients": False}):
+            src.grad.fill(0)
+            expected = 0
+            for i, value in enumerate((3, -2, 1)):
+                src.fill(value)
+                before = stats()
+                with ti.ad.Tape(loss, **options):
+                    call(*args)
+                after = stats()
+                if i:
+                    assert after["synchronization"]["program_syncs"] == before["synchronization"]["program_syncs"]
+                    for key in ("device_to_host_bytes", "host_to_device_bytes"):
+                        assert after["transfer"][key] == before["transfer"][key]
+                expected = 2 * value + (0 if options.get("clear_gradients", True) else expected)
+                assert loss.to_numpy().item() == value * value
+                assert src.grad.to_numpy().item() == expected
+
+
+@test_utils.test(arch=archs_support_ndarray_ad)
+def test_tape_resets_each_recorded_adjoint_once(monkeypatch):
+    x, mid, loss, other = [ti.ndarray(ti.f32, shape=1, needs_grad=True) for _ in range(4)]
+    other.grad.fill(17)
+
+    @ti.kernel
+    def square(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        dst[0] = src[0] * src[0]
+
+    @ti.kernel
+    def add(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        dst[0] += src[0]
+
+    @ti.kernel
+    def detached(src: ti.types.ndarray(needs_grad=False), dst: ti.types.ndarray()):
+        dst[0] += src[0]
+
+    @ti.ad.no_grad
+    def ignored(src, dst):
+        add(src, dst)
+
+    @ti.ad.grad_replaced
+    def custom(*, pair):
+        square(*pair)
+
+    @ti.ad.grad_for(custom)
+    def custom_grad(*, pair):
+        square.grad(*pair)
+
+    from unittest.mock import Mock
+
+    count = Mock(wraps=mid.grad.fill)
+    monkeypatch.setattr(mid.grad, "fill", count)
+    for i, value in enumerate((3, -2, 1), 1):
+        x.fill(value)
+        mid.grad.fill(19)
+        with ti.ad.Tape(loss):
+            detached(other, loss)
+            ignored(other, loss)
+            custom(pair=(x, mid))
+            for _ in range(3):
+                add(mid, loss)
+        assert count.call_count == 2 * i  # test prefill and exactly one reset
+        assert loss.to_numpy().item() == 3 * value * value
+        assert x.grad.to_numpy().item() == 6 * value
+        assert other.grad.to_numpy().item() == 17
+
+
+@test_utils.test(arch=archs_support_ndarray_ad)
+def test_tape_clears_native_ndarray_operands():
+    x = ti.ndarray(ti.f32, shape=3, needs_grad=True)
+    loss = ti.ndarray(ti.f32, shape=1, needs_grad=True)
+    x.fill(2.0)
+    for _ in range(2):
+        with ti.ad.Tape(loss):
+            ti.algorithms.experimental_reduce(x, loss, op="sum")
+        np.testing.assert_array_equal(x.grad.to_numpy(), np.ones(3, np.float32))
 
 
 @test_utils.test(arch=archs_support_ndarray_ad)
