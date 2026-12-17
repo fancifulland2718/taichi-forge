@@ -5,12 +5,14 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
 import taichi_forge as ti
 from tests import test_utils
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_standalone_vulkan_reuses_unified_code_by_default(tmp_path):
+@pytest.mark.parametrize("specialize", [True, False])
+def test_standalone_vulkan_reuses_unified_code_by_default(tmp_path, specialize):
     @ti.kernel
     def fill(data: ti.types.ndarray(ti.i32, 1), bias: ti.i32):
         for i in range(data.shape[0]):
@@ -32,7 +34,7 @@ def test_standalone_vulkan_reuses_unified_code_by_default(tmp_path):
         with Runtime("vulkan") as runtime, runtime.load_module(path) as library:
             with closing(runtime.ndarray("i32", (4,))) as data:
                 bound = library.kernel("fill").bind(data, Scalar("i32", bias))
-                with bound.prepare(specialize=True) as ready:
+                with bound.prepare(specialize=sys.argv[3] == "True") as ready:
                     ready.submit().wait()
                 assert array("i", data.read()).tolist() == [bias + i + 4 for i in range(4)]
         assert not {"taichi", "taichi_forge"}.intersection(sys.modules)
@@ -48,12 +50,17 @@ def test_standalone_vulkan_reuses_unified_code_by_default(tmp_path):
             env.pop("TI_OFFLINE_CACHE", None)
         else:
             env["TI_OFFLINE_CACHE"] = enabled
-        result = subprocess.run([sys.executable, "-c", consumer, str(archive), str(bias)],
+        result = subprocess.run([sys.executable, "-c", consumer, str(archive), str(bias), str(specialize)],
                                 env=env, capture_output=True, text=True, timeout=90)
         assert result.returncode == 0, result.stdout + result.stderr
         with trace.with_suffix(".csv").open(encoding="utf8", newline="") as stream:
-            return sum(int(row["calls"]) for row in csv.DictReader(stream)
-                       if row["path"].split("/")[-1] == "cpp.compile.kernel")
+            rows = list(csv.DictReader(stream))
+        def count(stage):
+            return sum(int(row["calls"]) for row in rows if row["path"].split("/")[-1] == stage)
+
+        assert count("cpp.unified.prepare.inspect_arguments") == 1
+        assert count("cpp.unified.prepare.read_kernel") == count("cpp.compile.kernel")
+        return count("cpp.compile.kernel")
 
     assert consume(1) == 1
     artifact, = cache.rglob("*.tic")

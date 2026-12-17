@@ -3,7 +3,9 @@
 #include <map>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "taichi/common/platform_macros.h"
@@ -16,6 +18,26 @@ struct DeviceCapabilityConfig;
 namespace LLVM {
 using UnifiedUnitLoader = std::function<std::string(const std::string &)>;
 enum class ExactProductMode { off, terminal, include_ordered_sums };
+
+// Typed accesses visible at the portable call boundary. A helper describes
+// its own frame slots; callers map them back to their input descriptors.
+struct UnifiedArgumentReads {
+  struct Array {
+    std::set<int> axes;
+    // rank, gradient, accepts runtime strides
+    std::set<std::tuple<int, bool, bool>> addresses;
+  };
+  // Keep the full dependency collector authoritative for internal calls.
+  bool prove_strides{true};
+  std::set<int> scalars;
+  std::map<int, Array> arrays;
+};
+
+bool inspect_unified_arguments(
+    const std::string &name, const std::string &bitcode,
+    const DeviceCapabilityConfig &caps, const UnifiedUnitLoader &load_helper,
+    const std::map<std::string, std::string> &bindings,
+    UnifiedArgumentReads &reads);
 
 // Describe the source and ABI for a cache lookup after the module has verified
 // the root and its helper closure. A miss must compile the numerical definition.

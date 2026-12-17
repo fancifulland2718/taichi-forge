@@ -105,6 +105,8 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 
 独立 Runtime 在 Vulkan 上默认使用 Forge 离线缓存。运行前可用 `TI_OFFLINE_CACHE_FILE_PATH` 指定本机缓存目录，或用 `TI_OFFLINE_CACHE=0` 关闭。借用 Runtime 时沿用已初始化的 Program 设置。只有具备持久身份的内核能跨进程复用设备代码。更换数组、重新绑定偏移或重建图时仍会准备当前实例。
 
+对于不可变包中不依赖 SNode 存储、没有缺省资源的 Vulkan 入口，Prepare 可以沿选定的辅助函数调用关系汇总形状、布局和步幅访问。每次加载仍核验根与所用辅助函数的内容。可直接确定访问关系时，先查询已有设备代码，未命中才内联并恢复数值 IR。无法解析的转发或裸指针访问继续使用完整读取路径。
+
 多源码根、目标设备能力及增量导出的细节见[生产与消费](#生产与消费)。
 
 ## 生产与消费

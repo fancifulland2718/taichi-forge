@@ -451,11 +451,11 @@ def fill(data: ti.types.ndarray(ti.i32, 1), bias: ti.i32):
                 offline_cache_file_path=cache)
         with ti.aot.borrow_runtime() as runtime, load_package(runtime, directory) as package:
             data = runtime.ndarray("i32", (size,))
-            bound = package._module.kernel(symbol).bind(data, bias)
             frontend = ti.lang.impl.get_runtime()
             frontend.set_kernel_executable_lifecycle_telemetry_enabled(True)
             frontend.debug_kernel_executable_lifecycle_stats(True)
             core.set_compile_profile_runtime_enabled(True)
+            bound = package._module.kernel(symbol).bind(data, bias)
             with bound.prepare(specialize=True) as prepared:
                 prepared.submit().wait()
             core.set_compile_profile_runtime_enabled(False)
@@ -2159,7 +2159,7 @@ class Model:
                 assert model.host_value == (2 if label == "initial" else 17)
 
 
-@test_utils.test(arch=ti.cpu, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.vulkan], offline_cache=False)
 def test_unified_lookup_rejects_changed_helper(tmp_path):
     import pytest
     from taichi_forge_runtime.aot import AotError
@@ -3150,3 +3150,43 @@ def test_unified_vulkan_projects_layout_per_control_flow(tmp_path):
                     expected = np.zeros((2, width), np.int32)
                     expected[1, :2] = delta
                     np.testing.assert_array_equal(data.to_numpy(), expected)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_unified_vulkan_inspects_nested_descriptor_forwarding(tmp_path):
+    from contextlib import closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.real_func
+    def fetch(values: ti.types.ndarray(ti.i32, 2)) -> ti.i32:
+        return values[1, 0] + values.shape[1]
+
+    @ti.real_func
+    def pair(second: ti.types.ndarray(ti.i32, 2), first: ti.types.ndarray(ti.i32, 2)) -> ti.i32:
+        return fetch(first) * 100 + fetch(second)
+
+    @ti.kernel
+    def step(x: ti.types.ndarray(ti.i32, 2), y: ti.types.ndarray(ti.i32, 2), out: ti.types.ndarray(ti.i32, 1)):
+        out[0] = pair(y, x)
+        out[1] = pair(x, x)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "forwarded.tcm"
+    module.archive(str(archive))
+    ti.reset()
+    with Runtime("vulkan") as runtime, runtime.load_module(archive) as loaded:
+        with ti.compile_profile() as profile:
+            kernel = loaded.kernel("step")
+        stages = {row["path"].split("/")[-1] for row in profile.records(include_python=False)}
+        assert "cpp.unified.prepare.inspect_arguments" in stages
+        assert "cpp.unified.prepare.read_kernel" not in stages
+        for a, b in ((3, 2), (3, 5), (2, 3)):
+            with closing(runtime.ndarray("i32", (2, a))) as x, closing(runtime.ndarray("i32", (2, b))) as y:
+                with closing(runtime.ndarray("i32", (2,))) as out:
+                    x.from_numpy(np.arange(2 * a, dtype=np.int32).reshape(2, a))
+                    y.from_numpy(np.arange(2 * b, dtype=np.int32).reshape(2, b) + 7)
+                    with kernel.bind(x, y, out).prepare(specialize=True) as ready:
+                        ready.submit().wait()
+                    np.testing.assert_array_equal(out.to_numpy(), [200 * a + 2 * b + 7, 202 * a])

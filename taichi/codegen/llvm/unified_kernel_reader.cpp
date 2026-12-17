@@ -220,14 +220,131 @@ bool fold_device_query(llvm::Function &fn, llvm::StringRef name, Evaluate evalua
   return !calls.empty();
 }
 
+// UnitWriter passes one private input record per helper call. Follow just
+// descriptor transfers, leaving ordinary calculations and the results frame
+// alone. A different forwarding convention uses the normal IR reader.
+using ArrayReads = std::map<int, UnifiedArgumentReads::Array>;
+using ReadTable = std::unordered_map<llvm::Function *, ArrayReads>;
+
+std::pair<llvm::Value *, int> frame_slot(llvm::Value *address) {
+  auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(address);
+  if (!gep)
+    return {address, 0};
+  if (gep->getNumIndices() != 2 || !gep->hasAllConstantIndices() ||
+      !llvm::cast<llvm::ConstantInt>(gep->getOperand(1))->isZero())
+    return {nullptr, -1};
+  return {gep->getPointerOperand(), literal(gep->getOperand(2))};
+}
+
+int descriptor_origin(llvm::Value *value, llvm::Function &fn) {
+  if (auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
+    auto *port = call->getCalledFunction();
+    if (fn.arg_size() == 1 && port && port->getName().starts_with("forge.arg.address.") &&
+        call->arg_size() == 3)
+      return literal(call->getArgOperand(2));
+  } else if (auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+    auto [frame, slot] = frame_slot(load->getPointerOperand());
+    if (fn.arg_size() == 3 && frame == fn.getArg(1))
+      return slot;
+  }
+  return -1;
+}
+
+bool collect_argument_reads(llvm::Function &fn, ReadTable &table,
+                            UnifiedArgumentReads &summary) {
+  auto &arrays = table[&fn];
+  std::map<std::pair<llvm::Value *, int>, llvm::Value *> descriptors;
+  for (auto &bb : fn) {
+    for (auto &inst : bb) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        auto *value = store->getValueOperand();
+        if (value->getType()->isPointerTy()) {
+          const auto field = frame_slot(store->getPointerOperand());
+          if (!descriptors.emplace(field, value).second)
+            return false;
+        }
+        continue;
+      }
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (!call)
+        continue;
+      auto *target = call->getCalledFunction();
+      if (!target)
+        return false;
+      const auto port = target->getName();
+      if (port.starts_with("forge.arg.i32.")) {
+        if (call->arg_size() != 3)
+          return false;
+        if (!call->use_empty())
+          summary.scalars.insert(literal(call->getArgOperand(2)));
+      } else if (port.starts_with("forge.array.address.") ||
+                 port.starts_with("forge.array.extent.")) {
+        // Frame forwarding can leave unused descriptor unpack operations.
+        if (call->use_empty())
+          continue;
+        if (call->arg_size() < 2)
+          return false;
+        const int slot = descriptor_origin(call->getArgOperand(0), fn);
+        if (slot < 0)
+          return false;
+        const int dimension = literal(call->getArgOperand(1));
+        if (port.starts_with("forge.array.extent.")) {
+          arrays[slot].axes.insert(dimension);
+        } else {
+          if (call->arg_size() < 8)
+            return false;
+          auto *stride = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(5));
+          if (!stride)
+            return false;
+          const bool affine = stride->isZero() && literal(call->getArgOperand(6));
+          arrays[slot].addresses.emplace(dimension, bool(literal(call->getArgOperand(2))), affine);
+        }
+      } else if (port.starts_with("forge.fn.")) {
+        auto found = table.find(target);
+        if (found == table.end() || call->arg_size() != 3)
+          return false;
+        auto *frame = call->getArgOperand(1);
+        for (const auto &[member, usage] : found->second) {
+          const auto source = descriptors.find({frame, member});
+          if (source == descriptors.end())
+            return false;
+          const int slot = descriptor_origin(source->second, fn);
+          if (slot < 0)
+            return false;
+          auto &dst = arrays[slot];
+          dst.axes.insert(usage.axes.begin(), usage.axes.end());
+          dst.addresses.insert(usage.addresses.begin(), usage.addresses.end());
+        }
+      } else if (port.starts_with("forge.array.base.")) {
+        if (!call->use_empty())
+          return false;  // A live raw pointer requires escape analysis.
+      } else if (port.starts_with("forge.builtin.")) {
+        // Vulkan barriers and lane IDs consume no descriptor. A CUDA
+        // shuffle can occur behind a model-dependent branch. The actual
+        // bound reader still rejects it if that branch survives.
+        summary.prove_strides = false;
+        const auto op = port.drop_front(sizeof("forge.builtin.") - 1).split('.').first;
+        if (op != "workgroupBarrier" && op != "workgroupMemoryBarrier" &&
+            op != "localInvocationId" && op != "vkGlobalThreadIdx" &&
+            !op.starts_with("cuda_shfl_"))
+          return false;
+      }
+    }
+  }
+  return true;
+}
+
 // Resolve only the selected root's callees. Every unit is verified once for
 // this materialization. Expand callees after their own dependencies so nested
 // calls do not cause repeated reads.
-void import_helpers(llvm::Module &module, llvm::Function &entry,
+bool import_helpers(llvm::Module &module, llvm::Function &entry,
                     const UnifiedUnitLoader &loader, Arch arch,
                     const DeviceCapabilityConfig &caps,
-                    const std::map<std::string, std::string> &bindings) {
+                    const std::map<std::string, std::string> &bindings,
+                    UnifiedArgumentReads *summary = nullptr) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.import_helpers");
+  ReadTable summaries;
+  bool resolved = true;
   std::unordered_set<std::string> active;
   llvm::Linker linker(module);
   std::function<void(llvm::Function &)> visit = [&](llvm::Function &fn) {
@@ -288,13 +405,22 @@ void import_helpers(llvm::Module &module, llvm::Function &entry,
         active.insert(name);
         visit(*target);
         active.erase(name);
+        if (!resolved)
+          return;
       }
+      if (summary)
+        continue;
       llvm::InlineFunctionInfo info;
       auto result = llvm::InlineFunction(*call, info, false, nullptr, false);
       TI_ERROR_IF(!result.isSuccess(), "Cannot inline unified LLVM helper {}", name);
     }
+    if (summary && resolved)
+      resolved = collect_argument_reads(fn, summaries, *summary);
   };
   visit(entry);
+  if (summary && resolved)
+    summary->arrays = std::move(summaries.at(&entry));
+  return resolved;
 }
 
 bool local_address(Stmt *address) {
@@ -1447,7 +1573,38 @@ class KernelReader {
     }
   }
 };
+
+std::unique_ptr<llvm::Module> parse_unified_root(
+    llvm::LLVMContext &context, const std::string &name, const std::string &bitcode) {
+  auto module = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bitcode, name), context);
+  if (!module)
+    throw aot::ArtifactLoadError(
+        fmt::format("Cannot decode unified LLVM kernel {}: {}", name,
+                    llvm::toString(module.takeError())));
+  auto *entry = (*module)->getFunction("entry");
+  if (!entry || entry->isDeclaration())
+    throw aot::ArtifactLoadError(
+        "Unified LLVM kernel has no entry definition: " + name);
+  if (entry->arg_size() != 1 || !entry->getReturnType()->isVoidTy())
+    throw aot::ArtifactLoadError(
+        "Unified LLVM kernel entry must take one argument and return void: " +
+        name);
+  verify_unified_unit(**module, name);
+  return std::move(*module);
+}
 }  // namespace
+
+bool inspect_unified_arguments(
+    const std::string &name, const std::string &bitcode,
+    const DeviceCapabilityConfig &caps, const UnifiedUnitLoader &load_helper,
+    const std::map<std::string, std::string> &bindings,
+    UnifiedArgumentReads &reads) {
+  TI_COMPILE_PROFILER("cpp.unified.prepare.inspect_arguments");
+  llvm::LLVMContext context;
+  auto module = parse_unified_root(context, name, bitcode);
+  return import_helpers(*module, *module->getFunction("entry"), load_helper,
+                        Arch::vulkan, caps, bindings, &reads);
+}
 
 std::unique_ptr<Kernel> declare_unified_kernel(
     Program &program, const std::string &name, const std::string &root_digest,
@@ -1515,20 +1672,8 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
     const std::map<std::string, std::string> &bindings, ExactProductMode products) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.read_kernel");
   llvm::LLVMContext context;
-  auto module = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bitcode, name), context);
-  if (!module)
-    throw aot::ArtifactLoadError(
-        fmt::format("Cannot decode unified LLVM kernel {}: {}", name,
-                    llvm::toString(module.takeError())));
-  auto *entry = (*module)->getFunction("entry");
-  if (!entry || entry->isDeclaration())
-    throw aot::ArtifactLoadError(
-        "Unified LLVM kernel has no entry definition: " + name);
-  if (entry->arg_size() != 1 || !entry->getReturnType()->isVoidTy())
-    throw aot::ArtifactLoadError(
-        "Unified LLVM kernel entry must take one argument and return void: " +
-        name);
-  verify_unified_unit(**module, name);
+  auto module = parse_unified_root(context, name, bitcode);
+  auto *entry = module->getFunction("entry");
   std::string identity = source_identity.empty() ? aot_artifact_sha256(bitcode) : source_identity;
   if (products != ExactProductMode::off)
     identity += "|cuda-exact-products-v1";
@@ -1538,7 +1683,7 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
   substitute_bound_arguments(*entry, *kernel, constant_int_args);
   if (!constant_int_args.empty())
     fold_empty_ranges(*entry);
-  import_helpers(**module, *entry, load_helper, arch, device_caps, bindings);
+  import_helpers(*module, *entry, load_helper, arch, device_caps, bindings);
   // A helper can contain a folded break or continue. Remove impossible
   // edges before computing loop exits and branch convergence.
   for (auto &bb : *entry)

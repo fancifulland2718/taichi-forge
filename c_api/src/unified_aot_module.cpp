@@ -740,10 +740,23 @@ class UnifiedModule final : public aot::Module {
     auto &program = runtime_.get_unified_compiler();
     auto signature = directory_.signature(name);
     const auto &caps = runtime_.get().get_caps();
-    auto kernel = LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
-        signature, {}, caps, [this](const std::string &hash) { return directory_.unit(hash); },
-        storage(name), directory_.absent_inputs(name), nullptr, directory_.identity(name),
-        directory_.bindings(name), library_->product_mode(cfg));
+    const auto trees = storage(name);
+    const auto &absent = directory_.absent_inputs(name);
+    auto read_source = [&] {
+      return LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
+          signature, {}, caps, [this](const std::string &hash) { return directory_.unit(hash); },
+          trees, absent, nullptr, directory_.identity(name),
+          directory_.bindings(name), library_->product_mode(cfg));
+    };
+    // Direct calls use the verified generic interface as well. A different
+    // cache key retains its dynamic arguments instead of a bound fact set.
+    if (arch() == Arch::vulkan && trees.empty() && directory_.is_immutable() &&
+        absent.empty() && cfg.offline_cache && !cfg.print_ir) {
+      auto kernel = LLVM::declare_unified_kernel(program, name, directory_.identity(name),
+                                                 signature, {}, caps, trees);
+      return program.compile_kernel_execution_handle(cfg, caps, *kernel, read_source);
+    }
+    auto kernel = read_source();
     return program.compile_kernel_execution_handle(cfg, caps, *kernel);
   }
 
@@ -803,11 +816,8 @@ class UnifiedModule final : public aot::Module {
 #endif
 
   std::unique_ptr<aot::Kernel> deferred(const std::string &name, Kernel &kernel,
-                                        const CompileConfig &cfg) {
+                                        const CompileConfig &cfg, ArrayPaths proven) {
     const auto &caps = runtime_.get().get_caps();
-    // The unbound reader has inlined the selected helper graph. Reuse
-    // its typed accesses before the temporary IR is retired.
-    auto proven = irpass::analysis::gather_kernel_runtime_dependencies(*kernel.ir).runtime_affine_arrays;
     auto load_layouts = [this, name, cfg] {
       auto &program = runtime_.get_unified_compiler();
       const auto &target_caps = runtime_.get().get_caps();
@@ -888,25 +898,19 @@ class UnifiedModule final : public aot::Module {
           absent, unbound ? &needs_bound_device : nullptr, directory_.identity(name),
           directory_.bindings(name), library_->product_mode(cfg));
     };
-    // A bound call has already read and verified the generic root and its
-    // reachable helpers in this module. The snapshot is immutable. Keep the
-    // specialized availability proof on the eager path for absent resources.
+    const bool immutable_vulkan = arch() == Arch::vulkan &&
+        directory_.is_immutable() && absent.empty() && !cfg.print_ir;
     std::function<std::unique_ptr<Kernel>()> restore_source;
-    if (!unbound && arch() == Arch::vulkan && cfg.offline_cache &&
-        directory_.is_immutable() && absent.empty() && !cfg.print_ir)
+    if (!unbound && immutable_vulkan && cfg.offline_cache)
       restore_source = read_source;
-    auto kernel = restore_source ? LLVM::declare_unified_kernel(
-                                      program, name, directory_.identity(name), signature, facts, caps, trees)
-                                 : read_source();
+    auto declare = [&] {
+      return LLVM::declare_unified_kernel(program, name, directory_.identity(name),
+                                          signature, facts, caps, trees);
+    };
+    std::unique_ptr<Kernel> kernel;
     if (unbound) {
-      // Shape descriptors are bound for every ndarray. Only a value actually
-      // read by this body or an imported helper can change the selected code.
       auto &reads = specialization_reads_[name];
       auto &layout_reads = layout_reads_[name];
-      const auto dispatch_extents = arch_is_cpu(arch()) && !needs_bound_device && absent.empty()
-                                        ? cpu_dispatch_extents(kernel->ir->as<Block>())
-                                        : std::set<Stmt *>{};
-      std::set<std::vector<int>> dispatch_paths, other_extents;
       const bool descriptor_offsets = arch() == Arch::vulkan &&
           !caps.get(DeviceCapability::spirv_has_physical_storage_buffer);
       auto note_descriptor = [&](const std::vector<int> &path, bool gradient) {
@@ -919,6 +923,66 @@ class UnifiedModule final : public aot::Module {
                                     TypeFactory::DATA_PTR_POS_IN_NDARRAY);
         descriptor_reads_[name].insert(std::move(member));
       };
+      auto note_layout = [&](const std::vector<int> &id, int rank, bool affine) {
+        if (rank <= 0)
+          return;
+        auto path = id;
+        path.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
+        path.push_back(0);
+        for (int axis = 1; axis < rank; ++axis) {
+          path.back() = axis;
+          layout_reads.insert(path);
+        }
+        if (affine) {
+          path.back() = TypeFactory::affine_mode_pos_in_ndarray(rank);
+          layout_reads.insert(path);
+          for (int axis = 0; axis < rank; ++axis) {
+            path.back() = TypeFactory::stride_pos_in_ndarray(rank, axis);
+            layout_reads.insert(path);
+          }
+        }
+      };
+      // A verified immutable closure can describe an unbound call without
+      // building the full numerical IR. Materialize only on a target miss.
+      if (immutable_vulkan && trees.empty()) {
+        LLVM::UnifiedArgumentReads ports;
+        if (LLVM::inspect_unified_arguments(name, directory_.root_unit(digest), caps,
+                [this](const std::string &hash) { return directory_.unit(hash); },
+                directory_.bindings(name), ports)) {
+          auto declaration = declare();
+          ArrayPaths proven;
+          for (int slot : ports.scalars)
+            reads.insert({slot});
+          for (const auto &[slot, array] : ports.arrays) {
+            const auto it = declaration->nested_parameters.find({slot});
+            TI_ERROR_IF(it == declaration->nested_parameters.end(),
+                        "Invalid unified array argument");
+            if (it->second.ptype != ParameterType::kNdarray)
+              continue;
+            const int rank = it->second.total_dim - it->second.element_shape.size();
+            for (int axis : array.axes) {
+              TI_ERROR_IF(axis < 0 || axis >= rank, "Invalid unified array axis");
+              reads.insert({slot, TypeFactory::SHAPE_POS_IN_NDARRAY, axis});
+            }
+            bool supported = ports.prove_strides;
+            for (const auto &[ndim, grad, affine] : array.addresses) {
+              TI_ERROR_IF(ndim != rank, "Invalid unified array rank");
+              note_descriptor({slot}, grad);
+              note_layout({slot}, ndim, affine);
+              supported &= affine;
+            }
+            if (supported)
+              proven.push_back({slot});
+          }
+          return deferred(name, *declaration, cfg, std::move(proven));
+        }
+      }
+
+      kernel = read_source();
+      const auto dispatch_extents = arch_is_cpu(arch()) && !needs_bound_device && absent.empty()
+                                        ? cpu_dispatch_extents(kernel->ir->as<Block>())
+                                        : std::set<Stmt *>{};
+      std::set<std::vector<int>> dispatch_paths, other_extents;
       irpass::analysis::gather_statements(kernel->ir.get(), [&](Stmt *stmt) {
         if (auto *arg = stmt->cast<ArgLoadStmt>()) {
           if (!arg->is_ptr && arg->ret_type == PrimitiveType::i32) {
@@ -937,24 +1001,9 @@ class UnifiedModule final : public aot::Module {
           // Array addressing introduces descriptor loads in target codegen,
           // after the portable IR's explicit argument loads were specialized.
           auto *base = ptr->base_ptr->cast<ArgLoadStmt>();
-          if (base)
+          if (base) {
             note_descriptor(base->arg_id, ptr->is_grad);
-          if (base && ptr->ndim > 0) {
-            auto path = base->arg_id;
-            path.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
-            path.push_back(0);
-            for (int axis = 1; axis < ptr->ndim; ++axis) {
-              path.back() = axis;
-              layout_reads.insert(path);
-            }
-            if (ptr->runtime_affine && ptr->byte_stride == 0) {
-              path.back() = TypeFactory::affine_mode_pos_in_ndarray(ptr->ndim);
-              layout_reads.insert(path);
-              for (int axis = 0; axis < ptr->ndim; ++axis) {
-                path.back() = TypeFactory::stride_pos_in_ndarray(ptr->ndim, axis);
-                layout_reads.insert(path);
-              }
-            }
+            note_layout(base->arg_id, ptr->ndim, ptr->runtime_affine && ptr->byte_stride == 0);
           }
         } else if (auto *base = stmt->cast<ExternalTensorBasePtrStmt>()) {
           note_descriptor(base->arg_id, base->is_grad);
@@ -984,7 +1033,10 @@ class UnifiedModule final : public aot::Module {
         if (!other_extents.count(path))
           first_dispatch_counts_[name].try_emplace(path);
       if (needs_bound_device || !reads.empty() || !layout_reads.empty() || descriptor_reads_.count(name))
-        return deferred(name, *kernel, cfg);
+        return deferred(name, *kernel, cfg,
+                        irpass::analysis::gather_kernel_runtime_dependencies(*kernel->ir).runtime_affine_arrays);
+    } else {
+      kernel = restore_source ? declare() : read_source();
     }
     auto execution = program.compile_kernel_execution_handle(cfg, caps, *kernel, restore_source);
     if (launcher_) {

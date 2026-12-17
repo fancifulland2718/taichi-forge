@@ -105,6 +105,8 @@ Unified libraries specialize on array dimensions the kernel reads and on support
 
 The standalone Vulkan Runtime uses the Forge offline cache by default. Set `TI_OFFLINE_CACHE_FILE_PATH` to choose a local directory or `TI_OFFLINE_CACHE=0` to disable it before launching the process. A borrowed Runtime follows the existing Program configuration. Only kernels with a persistent identity can reuse device code across processes. Array bindings, offsets and graphs still belong to the current instance.
 
+For Vulkan entries in immutable archives without SNode storage or absent resources, Prepare can summarize shape, layout and stride accesses along the selected helper calls. Loading still verifies the root and the helpers it uses. When the accesses are resolved, the compiler can look up device code before inlining helpers and rebuilding numerical IR. Unresolved forwarding and raw pointer access use the full reader.
+
 See [Producing and consuming a package](#producing-and-consuming-a-package) for multiple source roots, target capabilities and incremental build details.
 
 ## Producing and consuming a package
