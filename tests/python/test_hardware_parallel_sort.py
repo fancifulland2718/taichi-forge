@@ -24,18 +24,23 @@ def _compiler():
 def test_parallel_sort_exact_capacity_and_stable_duplicate_payload(with_payload, fused):
     compiler = _compiler()
     # Both sides of the shader block boundary and a middle-scale partial block.
-    for n in (1, 511, 513, 131072, 131073, 262147):
+    for n in (1, 511, 512, 513, 131072, 131073, 262147):
         keys = ti.ndarray(ti.u32, shape=n)
         values = ti.ndarray(ti.u32, shape=n) if with_payload else None
         with ti.hardware.sort.VulkanParallelSortPlan(
             keys, values, compiler_path=compiler, fuse_prefix=fused
         ) as plan:
             rng = np.random.default_rng(956)
-            for source in (
+            sources = (
                 rng.integers(0, 16, n, dtype=np.uint32),
                 rng.integers(0, 2**32, n, dtype=np.uint32),
-            ):
+            )
+            for source in sources:
                 source[0] = 0xFFFFFFFF
+            if n == 512:
+                # One complete block, including bins split across 8-lane waves.
+                sources += tuple(np.arange(n, dtype=np.uint32) % m for m in (8, 16))
+            for source in sources:
                 keys.from_numpy(source)
                 if with_payload:
                     values.from_numpy(np.arange(n, dtype=np.uint32))

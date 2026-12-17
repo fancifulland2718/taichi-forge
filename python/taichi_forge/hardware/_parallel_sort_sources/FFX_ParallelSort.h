@@ -169,7 +169,6 @@
 		uint waveReduced = WaveActiveSum(localSum);
 
 		// First lane in a wave writes out wave reduction to LDS (this accounts for num waves per group greater than HW wave size)
-		// Note that some hardware with very small HW wave sizes (i.e. <= 8) may exhibit issues with this algorithm, and have not been tested.
 		uint waveID = localID / WaveGetLaneCount();
 		if (WaveIsFirstLane())
 			gs_FFX_PARALLELSORT_LDSSums[waveID] = waveReduced;
@@ -177,9 +176,16 @@
 		// Wait for everyone to catch up
 		GroupMemoryBarrierWithGroupSync();
 
-		// First wave worth of threads sum up wave reductions
+		// A narrow wave cannot cover all partial sums in one pass.
 		if (!waveID)
-			waveReduced = WaveActiveSum( (localID < FFX_PARALLELSORT_THREADGROUP_SIZE / WaveGetLaneCount()) ? gs_FFX_PARALLELSORT_LDSSums[localID] : 0);
+		{
+			uint waveCount = FFX_PARALLELSORT_THREADGROUP_SIZE / WaveGetLaneCount();
+			uint subtotal = localID < waveCount ? gs_FFX_PARALLELSORT_LDSSums[localID] : 0;
+			if (waveCount > WaveGetLaneCount())
+				for (uint i = localID + WaveGetLaneCount(); i < waveCount; i += WaveGetLaneCount())
+					subtotal += gs_FFX_PARALLELSORT_LDSSums[i];
+			waveReduced = WaveActiveSum(subtotal);
+		}
 
 		// Returned the reduced sum
 		return waveReduced;
@@ -201,15 +207,27 @@
 		// Wait for everyone to catch up
 		GroupMemoryBarrierWithGroupSync();
 
-		// First wave prefixes partial sums
-		if (!waveID)
-			gs_FFX_PARALLELSORT_LDSSums[localID] = WavePrefixSum(gs_FFX_PARALLELSORT_LDSSums[localID]);
+		// With more partials than lanes, read earlier waves' totals in
+		// place. All readers finish before the caller reuses this LDS.
+		uint waveCount = FFX_PARALLELSORT_THREADGROUP_SIZE / WaveGetLaneCount();
+		bool narrow = waveCount > WaveGetLaneCount();
+		if (narrow)
+		{
+			for (uint i = 0; i < waveID; ++i)
+				wavePrefixed += gs_FFX_PARALLELSORT_LDSSums[i];
+		}
+		else if (!waveID)
+		{
+			uint partial = localID < waveCount ? gs_FFX_PARALLELSORT_LDSSums[localID] : 0;
+			gs_FFX_PARALLELSORT_LDSSums[localID] = WavePrefixSum(partial);
+		}
 
 		// Wait for everyone to catch up
 		GroupMemoryBarrierWithGroupSync();
 
 		// Add the partial sums back to each wave prefix
-		wavePrefixed += gs_FFX_PARALLELSORT_LDSSums[waveID];
+		if (!narrow)
+			wavePrefixed += gs_FFX_PARALLELSORT_LDSSums[waveID];
 
 		return wavePrefixed;
 	}
@@ -434,6 +452,13 @@
 
 				// Prefix histogram
 				uint histogramPrefixSum = WavePrefixSum(localID < FFX_PARALLELSORT_SORT_BIN_COUNT ? gs_FFX_PARALLELSORT_LocalHistogram[localID] : 0);
+				if (WaveGetLaneCount() < FFX_PARALLELSORT_SORT_BIN_COUNT && localID < FFX_PARALLELSORT_SORT_BIN_COUNT)
+				{
+					// Include bins in preceding waves, not the current wave twice.
+					uint firstBin = localID - WaveGetLaneIndex();
+					for (uint bin = 0; bin < firstBin; ++bin)
+						histogramPrefixSum += gs_FFX_PARALLELSORT_LocalHistogram[bin];
+				}
 
 				// Broadcast prefix-sum via LDS
 				if (localID < FFX_PARALLELSORT_SORT_BIN_COUNT)
