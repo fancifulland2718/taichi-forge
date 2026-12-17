@@ -83,7 +83,34 @@ def test_c_style_mod(a, b):
 
 
 def _c_mod(a, b):
-    return a - b * int(float(a) / b)
+    return (1 if a >= 0 else -1) * (abs(a) % abs(b))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_signed_raw_divmod_host_static_and_runtime():
+    if ti.cfg.arch == ti.vulkan and not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_int64"):
+        pytest.skip("Vulkan device lacks shaderInt64")
+
+    @ti.kernel
+    def evaluate(x: ti.template(), y: ti.template(), a: ti.i64, b: ti.i64) -> ti.types.vector(4, ti.i64):
+        return ti.Vector([
+            ti.i64(ti.static(ti.raw_div(x, y))),
+            ti.i64(ti.static(ti.raw_mod(x, y))),
+            ti.raw_div(a, b),
+            ti.raw_mod(a, b),
+        ])
+
+    for x in (4, -4, 2**60 + 1, -(2**60 + 1)):
+        for y in (3, -3):
+            r = _c_mod(x, y)
+            q = (x - r) // y
+            assert (ti.raw_div(x, y), ti.raw_mod(x, y)) == (q, r)
+            assert ti.raw_mod(np.int64(x), np.int64(y)) == r
+            assert evaluate(x, y, x, y).to_list() == [q, r, q, r]
+
+    assert ti.raw_div(5.0, 2) == 2.5
+    assert ti.raw_mod(-(2**63), 3) == -2
+    np.testing.assert_array_equal(ti.raw_div(np.array([-4, -6, 4]), 3), [-1, -2, 1])
 
 
 @pytest.mark.parametrize("dtype,host_type", [(ti.u32, np.uint32), (ti.u64, np.uint64)])

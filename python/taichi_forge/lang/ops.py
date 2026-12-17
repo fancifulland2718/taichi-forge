@@ -896,15 +896,24 @@ def atan2(x1, x2):
     return _binary_operation(_ti_core.expr_atan2, np.arctan2, x1, x2)
 
 
+def _trunc_div(a, b):
+    a, b = int(a), int(b)
+    magnitude = builtins.abs(a) // builtins.abs(b)
+    return -magnitude if (a < 0) != (b < 0) else magnitude
+
+
 def raw_div(x1, x2):
-    """Return `x1 // x2` if both `x1`, `x2` are integers, otherwise return `x1/x2`.
+    """Divide element-wise, truncating integer quotients toward zero.
+
+    For integer operands the quotient pairs with `raw_mod`. Use `//` for
+    floor division.
 
     Args:
         x1 (Union[:mod:`~taichi_forge.types.primitive_types`, :class:`~taichi_forge.Matrix`]): Dividend.
         x2 (Union[:mod:`~taichi_forge.types.primitive_types`, :class:`~taichi_forge.Matrix`]): Divisor.
 
     Returns:
-        Return `x1 // x2` if both `x1`, `x2` are integers, otherwise return `x1/x2`.
+        The truncated integer quotient, or the floating-point quotient.
 
     Example::
 
@@ -918,8 +927,12 @@ def raw_div(x1, x2):
     """
 
     def c_div(a, b):
-        if isinstance(a, int) and isinstance(b, int):
-            return a // b
+        if isinstance(a, (int, np.integer)) and isinstance(b, (int, np.integer)):
+            return _trunc_div(a, b)
+        if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+            if np.issubdtype(np.result_type(a, b), np.integer):
+                q, r = np.divmod(a, b)
+                return q + ((q < 0) & (r != 0))
         return a / b
 
     return _binary_operation(_ti_core.expr_div, c_div, x1, x2)
@@ -927,7 +940,8 @@ def raw_div(x1, x2):
 
 def raw_mod(x1, x2):
     """Return the remainder of `x1/x2`, element-wise.
-    This is the C-style `mod` function.
+    The remainder has the dividend's sign or is zero. Integer operands
+    satisfy `x1 == raw_div(x1, x2) * x2 + raw_mod(x1, x2)`.
 
     Args:
         x1 (Union[:mod:`~taichi_forge.types.primitive_types`, :class:`~taichi_forge.Matrix`]): \
@@ -947,6 +961,10 @@ def raw_mod(x1, x2):
     """
 
     def c_mod(x, y):
+        if isinstance(x, (int, np.integer)) and isinstance(y, (int, np.integer)):
+            return int(x) - int(y) * _trunc_div(x, y)
+        if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
+            return np.fmod(x, y)
         return x - y * int(float(x) / y)
 
     return _binary_operation(_ti_core.expr_mod, c_mod, x1, x2)
