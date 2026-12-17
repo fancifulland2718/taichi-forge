@@ -191,6 +191,15 @@ def _run_sort_struct_tensor_member_host_case(method, workspace=None):
     return workspace
 
 
+@pytest.mark.parametrize("method", ["auto", "host_stable"])
+@pytest.mark.parametrize("checks", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.vulkan], offline_cache=False, fast_math=False)
+def test_short_signed_sort_direct_readback(method, checks):
+    from tests.python.short_sort_readback_probe import exercise
+
+    exercise(method, checks=checks)
+
+
 @test_utils.test(arch=[ti.cpu])
 def test_sort_entrypoint_auto_sorts_dense_field():
     keys = ti.field(ti.i32, 8)
