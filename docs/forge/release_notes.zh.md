@@ -8,7 +8,7 @@
 
 | 版本 | 主要内容 |
 | --- | --- |
-| [0.7.3](#073) | 三维曲线与曲面微分、块预条件、Graph 诊断与 AOT 重新绑定 |
+| [0.7.3](#073) | 几何微分、稀疏求解、GPU 算法、执行诊断、JIT 复用与 AOT 增量构建 |
 | [0.7.2](#072) | AOT 局部重建、JIT 与数组修复、数值算法、自动微分及 Vulkan 图形 |
 | [0.7.1](#071) | 按定义导出的通用 AOT 库、消费端特化、增量构建及 JIT 修复 |
 | [0.7.0](#070) | 编译改进、AOT 覆盖与后端/自动微分修复 |
@@ -28,31 +28,42 @@
 
 <a id="073"></a>
 
-## 0.7.3（候选版）
+## 0.7.3
 
-### 曲线与曲面
+从 0.7.2 升级后，仿真和渲染可以共用一套网格、曲线与局部微分工具。统一 AOT 库把更多选择留到应用准备模型时处理，修改一个函数也更容易复用已有编译结果。新增的执行诊断可以分别观察主机提交、Graph 重放和设备任务。
 
-- [`ti.geometry.curve`](geometry_integration.md#discrete-curves) 支持有向线段、复用已有切向计算转角，以及模长等于转角弧度值的向量。直线处无符号角不可微，转角向量仍有确定的微分。计算正向或反向微分前，请检查向量自身的 `smooth` 标志。原有 `ti.geometry.turning_angle` 入口继续可用。
-- [`hinge` 与 `dihedral_angle`](geometry_integration.md#local-geometry) 分别采用壳体和链的顶点顺序，均可配合 `hinge_jvp` 和 `hinge_vjp`。请分别检查原始角与相对角的有效标志。`principal_stretches` 通过面积与最大主伸长恢复较小主伸长。
-- 固定绕向圆柱路径和正向镜头投影已公开，并保留实验路径下的别名。反投影、滑动、`shell.HingeTable`、`Tri3`、`WorldSurface` 和 `SphereBlocks` 仍属[实验能力](geometry_experimental.zh.md)。
+### 几何、网格与数值计算
 
-### 求解器与执行
+- **网格与空间查询**　[`ti.geometry`](geometry_integration.md) 统一了 Mesh、单元连接关系和位置绑定，保留 `ti.Mesh`。重排字段的批量传输保持逻辑顶点顺序。固定拓扑可复用表面提取、三角形绑定、材料点插值与载荷回写。最近点、有限射线和遮挡查询可使用 Morton BVH。移动顶点后应更新包围盒。
+- **曲线与曲面微分**　[`ti.geometry.curve`](geometry_integration.md#discrete-curves) 支持三维线段、转角向量及其正反向微分。直线上的转角向量可微，无符号角在该点没有唯一导数。`turning_angle` 仍可用。[有向二面角](geometry_integration.md#local-geometry)区分原始角和相对角的分支，主伸长通过面积与较大伸长恢复较小值。
+- **投影与采样**　新增固定绕向圆柱路径、正向镜头畸变投影、透视修正、盒区间、规则网格射线及三线性采样工具。局部投影可以显式选择双精度。反投影、滑动、Tri3 和铰链缓存、多世界表面仍属[实验接口](geometry_experimental.zh.md)。地形、凸分解和连续碰撞研究包含内部原型，支持范围见[几何指南](geometry_integration.md#other-opt-in-functions)。
+- **数学工具**　[旋转与位姿](rotation.md)、[小矩阵运算](small_operators.md)和稳定增量可直接在内核中复用，包括标量在前的四元数、固定阶分解与求解、带符号 SVD、二次方程求根、范数和行列式的微小变化。
 
-- 固定拓扑 BSR 支持 2 至 12 的所有方块阶数。原生 SpMV 和 SPD Cholesky 块 Jacobi 沿用各后端的数据类型约束。CUDA 构造固定 BSR 矩阵仍要求 cuSPARSE 12.6.3 或更新版本并提供 `cusparseCreateBsr`。
-- `SmallBlockInverseBuilder` 支持 1 至 12 阶 f32 块，提供部分主元、对角正则化和设备端逐块状态。一般非对称可逆块可以通过 `inverse_block_diagonal(..., assume_nonsingular=True)` 构造固定右预条件。新增五组分有限体积示例，展示如何更新矩阵和预条件数值并复用 GMRES。[求解器使用指南](physics_sparse_solver_selection.zh.md)
-- 如需指定 cuBLAS 或 cuSPARSE，可在启动 Python 前把 `TI_CUBLAS_LIBRARY_PATH` 或 `TI_CUSPARSE_LIBRARY_PATH` 设为具体库文件。显式加载失败时会给出相应文件名。CUDA 对同步 warp 指令的最低 PTX 版本已覆盖 `activemask`。
-- [执行诊断](execution_diagnostics.zh.md)可分别观察主机提交、Graph 重放和设备任务耗时。遇到故障时请在重置 Runtime 前收集报告。完成票据可以标识提交，仅凭票据无法定位出错指令。
-- AOT 导出保留固定布局中的静态排除条件，支持独立 owner 序列的重新绑定。已独立导出的成员函数修改算式后，可沿用记录的类型接口重建函数体。
-- 指定 `source_root` 和目录缓存后，[统一 AOT 导出](package_aot.zh.md)默认先尝试局部重建。只改算式时，可单独更新符合条件的函数实现。返回结构或资源绑定改变时会重新检查相关入口。用 `TI_AOT_BUILD_LOG=1` 查看实际范围。
-- 普通 JIT 在单次内核编译中默认[复用符合条件的标量函数前端 IR](cache_compile.zh.md)。可通过 `ti.init(inline_ir_cache=False)` 关闭。
-- Vulkan Prepare 根据选定任务实际读取的数组形状和布局复用代码。独立 Runtime 默认启用离线缓存，可用 `TI_OFFLINE_CACHE_FILE_PATH` 选择目录，或用 `TI_OFFLINE_CACHE=0` 关闭。复用设备代码后仍需绑定当前实例的数组和图资源。
-- Windows 已验证 x64 和 RTX 5090 的 CUDA/Vulkan。8×8 和 9×9 块逆也已在 AMD Radeon 核显（设备 ID 0x13c0，驱动 32.0.21045.16010）上通过实测，包括 Vulkan 专用包和统一 LLVM 包的 AOT 特化调用。
+### 稀疏求解、并行算法与 Graph
+
+- [固定拓扑 BSR](physics_sparse_solver_selection.zh.md) 支持 2 至 12 阶方块。`SmallBlockInverseBuilder` 支持 1 至 12 阶 f32 块的部分主元、对角正则化和逐块状态。非对称可逆块可用作固定右预条件。五组分有限体积示例展示了如何在更新系数后复用 GMRES。CUDA 固定 BSR 构造需要提供 `cusparseCreateBsr` 的 cuSPARSE 12.6.3 或更高版本。
+- 新增工作组扫描、按整段或可写前缀预留设备队列、批量向量行打包与分组归约。改进 CUDA 归约与 Vulkan 扫描、基数排序和稀疏节点回收。Vulkan 根据设备子组能力选择可用路径。
+- Graph 与冻结计划保留数组签名、任务参数和资源生命周期。修复稀疏图复用、动态尺寸绑定及异步提交期间的资源回收。借用对象会保留必要的父资源。
+
+### JIT、AOT 与独立部署
+
+- 普通 JIT 默认在单次内核编译中[复用符合条件的标量函数前端 IR](cache_compile.zh.md)。可用 `ti.init(inline_ir_cache=False)` 关闭。修复 Python 3.14 断言消息、默认整数宽度下的张量索引、临时视图和共享数组读写。等价的 NumPy 视图可共用 GPU 传输。CPU 会拒绝需要独立暂存却互相重叠的绑定。
+- [统一 AOT 导出](package_aot.zh.md)按所属类与模块追踪导入的函数、内核和静态依赖。支持独立资源序列重新绑定、继承的配置、缺省参数和条件布局。模型尺寸与可延迟的静态选择在 Prepare 时确定，减少导出阶段的重复变体。
+- 指定 `source_root` 与目录缓存时，导出默认先尝试局部重建。只改算式时可单独替换符合条件的函数实现，隔离子包的模块增删也可局部重链接。返回结构或资源绑定改变时会重新检查相关入口。用 `TI_AOT_BUILD_LOG=1` 查看实际范围。
+- Prepare 根据各参数的步幅、实际读取的形状和选定标量准备代码。Vulkan 可复用所选任务不受布局变化影响的着色器。独立 Vulkan Runtime 默认启用离线缓存，可用 `TI_OFFLINE_CACHE_FILE_PATH` 指定目录，或用 `TI_OFFLINE_CACHE=0` 关闭。每个实例仍独立绑定数组和图资源。
+
+### 后端可靠性与诊断
+
+- 修复 Vulkan 同一线程对字段先写后读的可见性、64 位原子访问对齐、稀疏节点查询及部分 Radeon 小块逆管线问题。改进 CUDA 同步 warp 指令的 PTX 目标选择。可通过 `TI_CUBLAS_LIBRARY_PATH` 和 `TI_CUSPARSE_LIBRARY_PATH` 选择库文件。
+- [执行诊断](execution_diagnostics.zh.md)关联提交、完成票据和任务，报告首次故障、采样范围与覆盖缺口。改进 CUDA 事件复用和 Vulkan 时间戳批处理。JIT、独立 AOT、CLI 与 C API 提供更具体的参数、驱动、编译、传输和归档错误。重置 Runtime 前请先保存诊断报告。
 
 ### 从 0.7.2 升级
 
-一起安装[配套的前端与 Runtime](install_release.zh.md)。若 Vulkan AOT 内核在同一次调用的同一线程内先写后读同一字段，请重新导出。首次运行预留编译缓存重建时间。
+[安装配套的前端与 Runtime](install_release.zh.md#published)，然后重启 Python。若曾安装同版本开发包，请用正式文件重新安装。若 Vulkan AOT 内核在同一次调用中由同一线程先写后读同一字段，请重新导出。首次运行请预留缓存重建时间。
 
 本版使用私有 ABI **226**，持久执行计划为 **29**，编译缓存 schema 为 **108**（CPU 为 **111**），GFX metadata 为 **24**。
+
+[五个可运行示例](showcase.zh.md) · [完整版本差异](https://github.com/fancifulland2718/taichi-forge/compare/forge-v0.7.2...forge-v0.7.3)
 
 <a id="072"></a>
 

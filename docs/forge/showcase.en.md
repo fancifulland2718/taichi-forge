@@ -2,7 +2,7 @@
 
 [中文](showcase.zh.md) · [Back to the README](../../README.md)
 
-[Install the matched 0.7.3 candidate frontend and Runtime](install_release.en.md#candidate), then run `python -m pip install Pillow`. Run each script from the repository root. The examples live in the source tree.
+[Install the matched 0.7.3 frontend and Runtime](install_release.en.md#published), then run `python -m pip install Pillow`. Run each script from the repository root. The examples live in the source tree.
 
 The commands below run checks and save a single PNG without opening a window. The default styles match the README. Use [the recording commands](#record) for the full animations. The figures below come from a Windows run on an RTX 5090. Each script disables automatic backend fallback.
 

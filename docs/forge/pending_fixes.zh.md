@@ -4,6 +4,10 @@
 
 以下条目列出各项修复所属的版本，并保留当时的验证记录。
 
+## 0.7.3 的编译与执行修复
+
+[0.7.3 升级说明](release_notes.zh.md#073)涵盖重叠数组、Vulkan 字段读写、稀疏节点、GPU 算法、Graph 生命周期与统一 AOT 的修复。发生设备错误时，先保存[执行诊断](execution_diagnostics.zh.md)，再重置 Runtime。
+
 ## 0.7.2 的 Python 与数组修复
 
 FG-PYAPI-01（已确认影响 PyPI 0.7.1 与 `c1d7167a5e84` 开发源码）：
@@ -136,4 +140,4 @@ GP-AOT-01/02 继续归属 GeoPhys 接入工作，不列为 Forge 缺陷。
 
 ## 已发布修复
 
-[0.7.2 发布说明](release_notes.zh.md#072) · [0.7.1 发布说明](release_notes.zh.md#071)
+[0.7.3 发布说明](release_notes.zh.md#073) · [0.7.2 发布说明](release_notes.zh.md#072) · [0.7.1 发布说明](release_notes.zh.md#071)

@@ -2,11 +2,11 @@
 
 [English](reference.en.md) · [文档入口](index.zh.md) · [完整变更](release_notes.zh.md)
 
-本文面向 `master` 上的 0.7.3 候选版，具体类型、布局和生命周期以链接中的 API 合同为准。
+本文面向 Taichi Forge 0.7.3，具体类型、布局和生命周期以链接中的 API 合同为准。
 
 ## 安装与配套
 
-选择[本地 0.7.3 配套包](install_release.zh.md#candidate)或[已发布的正式版](install_release.zh.md#published)。
+[安装配套的 0.7.3 前端与 Runtime](install_release.zh.md#published)。
 导入使用 `import taichi_forge as ti`。先核对 `ti.__version__`、`ti.__file__`，再运行
 `python -m pip check`。源码构建见[构建说明](build_wheels.zh.md)。
 

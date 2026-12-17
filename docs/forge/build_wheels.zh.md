@@ -1,6 +1,6 @@
 # 构建 Forge wheel
 
-> 本文介绍 0.7.3 候选版的源码构建。已有 wheel 时请参考
+> 本文介绍 0.7.3的源码构建。已有 wheel 时请参考
 > [安装指引](install_release.zh.md)和[版本配套说明](release_notes.zh.md#073)。
 
 本文对齐 `.github/workflows/publish_runtime_pypi.yml` 和

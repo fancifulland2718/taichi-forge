@@ -6,13 +6,13 @@
 
 ## 版本与安装
 
-**`master` 上的 0.7.3 候选版**　可试用[离散曲线](geometry_integration.md#discrete-curves)、[曲面局部几何](geometry_integration.md#local-geometry)、[块预条件](physics_sparse_solver_selection.zh.md)和[执行诊断](execution_diagnostics.zh.md)。
-[安装候选版](install_release.zh.md#candidate) · [版本变化与 AOT 配套](release_notes.zh.md#073)
+**Taichi Forge 0.7.3**　可试用[离散曲线](geometry_integration.md#discrete-curves)、[曲面局部几何](geometry_integration.md#local-geometry)、[块预条件](physics_sparse_solver_selection.zh.md)和[执行诊断](execution_diagnostics.zh.md)。
+[安装 0.7.3](install_release.zh.md#published) · [版本变化与 AOT 配套](release_notes.zh.md#073)
 
 **正式版**　使用下方命令从 PyPI 安装，或选择 [GitHub 发行包](install_release.zh.md#published)。历史版本见[发布说明](release_notes.zh.md)和[修复记录](pending_fixes.zh.md)。
 
 ```bash
-python -m pip install --upgrade taichi-forge
+python -m pip install --upgrade taichi-forge==0.7.3
 python -c "import taichi_forge as ti; print(ti.__version__); print(ti.__file__)"
 ```
 

@@ -16,20 +16,21 @@ native 算法及可选硬件 provider。
 
 [查看五个示例的源码与运行方法](docs/forge/showcase.zh.md)
 
-## 0.7.3 候选版更新
+## 0.7.3 更新
 
 - **几何计算**　[三维离散曲线](docs/forge/geometry_integration.md#discrete-curves)的转角向量在直线处仍可求导。kernel 也可直接计算[有向二面角和主伸长](docs/forge/geometry_integration.md#local-geometry)。
 - **稀疏求解**　[固定拓扑 BSR](docs/forge/physics_sparse_solver_selection.zh.md) 支持 2 至 12 阶方块，可为非对称可逆块构造右预条件。
+- **编译复用**　[统一 AOT 库](docs/forge/package_aot.zh.md)默认尝试局部重建，JIT 可复用标量函数前端 IR，独立 Vulkan Runtime 可跨进程复用设备代码。
 - **部署与诊断**　AOT 导出支持重新绑定独立的资源所有者，可[跟踪 Graph 提交与设备任务](docs/forge/execution_diagnostics.zh.md)。
 
-[0.7.3 版本变化与升级指引](docs/forge/release_notes.zh.md#073) · [安装本地候选包](docs/forge/install_release.zh.md#candidate)
+[0.7.3 版本变化与升级指引](docs/forge/release_notes.zh.md#073) · [安装 0.7.3](docs/forge/install_release.zh.md#published)
 
 ## 安装
 
-最新正式版可通过 PyPI 或 [GitHub 发行包](docs/forge/install_release.zh.md#published)安装。试用 0.7.3 候选版需要配套的本地前端与 Runtime。
+通过 PyPI 或 [GitHub 发行包](docs/forge/install_release.zh.md#published)安装。pip 会选择配套的 Runtime。
 
 ```bash
-python -m pip install --upgrade taichi-forge
+python -m pip install --upgrade taichi-forge==0.7.3
 ```
 
 ```python
@@ -69,7 +70,7 @@ HIP runtime、AMD 驱动与 linker，参见 [ROCm 配置与支持边界](docs/fo
 Taichi 1.7.4 是公共编程模型的兼容参考；Forge 使用独立版本线。
 受支持的源码兼容 API 不代表私有实现、二进制 ABI、后端覆盖或性能完全相同。
 
-`master` 文档面向 **Taichi Forge 0.7.3 候选版**。使用正式版时，请查阅对应[发行标签](https://github.com/fancifulland2718/taichi-forge/releases)下的文档。
+`master` 文档面向 **Taichi Forge 0.7.3**。使用正式版时，请查阅对应[发行标签](https://github.com/fancifulland2718/taichi-forge/releases)下的文档。
 
 能力发现、显式执行、Graph recording、完整 recipe 搜索是不同支持层级，
 需要逐项核对 dtype/layout、设备和生命周期要求。搜索使用维护版 CompileIQ fork；

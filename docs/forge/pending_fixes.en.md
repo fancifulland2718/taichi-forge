@@ -4,6 +4,10 @@
 
 The entries below identify the affected releases and preserve the original validation records.
 
+## Compilation and execution fixes in 0.7.3
+
+The [0.7.3 upgrade notes](release_notes.en.md#073) cover overlapping arrays, Vulkan field accesses, sparse nodes, GPU primitives, Graph lifetimes and unified AOT fixes. Collect [execution diagnostics](execution_diagnostics.en.md) before resetting the Runtime after a device error.
+
 ## Python and array fixes in 0.7.2
 
 FG-PYAPI-01 (affected: PyPI 0.7.1 and development source at `c1d7167a5e84`):
@@ -167,4 +171,4 @@ GP-AOT-01/02 remain GeoPhys integration work and are not Forge defects.
 
 ## Released fixes
 
-[0.7.2 release notes](release_notes.en.md#072) · [0.7.1 release notes](release_notes.en.md#071)
+[0.7.3 release notes](release_notes.en.md#073) · [0.7.2 release notes](release_notes.en.md#072) · [0.7.1 release notes](release_notes.en.md#071)

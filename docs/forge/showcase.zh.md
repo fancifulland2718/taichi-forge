@@ -2,7 +2,7 @@
 
 [English](showcase.en.md) · [返回首页](../../README.zh-CN.md)
 
-先[安装配套的 0.7.3 候选版前端和 Runtime](install_release.zh.md#candidate)，再运行 `python -m pip install Pillow`。示例随源码提供，请在仓库根目录执行命令。
+先[安装配套的 0.7.3 前端和 Runtime](install_release.zh.md#published)，再运行 `python -m pip install Pillow`。示例随源码提供，请在仓库根目录执行命令。
 
 每节的 `--check` 命令会执行数值检查并保存一张 PNG，无需打开窗口。默认风格与首页一致。要生成完整动画，请用[录制命令](#record)。以下数据来自装有 RTX 5090 的 Windows 机器。脚本均关闭后端自动回退。
 

@@ -1,6 +1,6 @@
 # Building Forge Wheels
 
-> This guide covers source builds of the 0.7.3 candidate. For prebuilt wheels, see
+> This guide covers source builds of 0.7.3. For prebuilt wheels, see
 > [installation](install_release.en.md) and [version compatibility](release_notes.en.md#073).
 
 This document mirrors the public wheel build path used by

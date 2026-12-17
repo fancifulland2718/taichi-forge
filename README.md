@@ -21,20 +21,21 @@ execution, reusable Graphs, native algorithms and optional hardware providers.
 
 [Explore the five demos and run them locally](docs/forge/showcase.en.md)
 
-## What's new in the 0.7.3 candidate
+## What's new in 0.7.3
 
 - **Geometry.** Compute [turns on 3D curves](docs/forge/geometry_integration.md#discrete-curves) with a vector derivative that stays defined at a straight segment. Use [signed dihedrals and principal stretches](docs/forge/geometry_integration.md#local-geometry) directly in kernels.
 - **Sparse solvers.** Use [fixed-pattern BSR](docs/forge/physics_sparse_solver_selection.en.md) with square blocks of size 2–12 and build right preconditioners for invertible nonsymmetric blocks.
+- **Compilation.** [Unified AOT libraries](docs/forge/package_aot.en.md) try local rebuilds by default. JIT can reuse scalar function IR, and standalone Vulkan can reuse device code across processes.
 - **Deployment and diagnostics.** Rebind independent owners in AOT exports and [trace Graph submissions and device tasks](docs/forge/execution_diagnostics.en.md).
 
-[0.7.3 changes and upgrade guidance](docs/forge/release_notes.en.md#073) · [Install a local candidate](docs/forge/install_release.en.md#candidate)
+[0.7.3 changes and upgrade guidance](docs/forge/release_notes.en.md#073) · [Install 0.7.3](docs/forge/install_release.en.md#published)
 
 ## Install
 
-For the latest published version, use PyPI or the [GitHub release wheels](docs/forge/install_release.en.md#published). The 0.7.3 candidate requires a matched local frontend and Runtime.
+Install the frontend from PyPI or use the [GitHub release wheels](docs/forge/install_release.en.md#published). Pip selects the matching Runtime.
 
 ```bash
-python -m pip install --upgrade taichi-forge
+python -m pip install --upgrade taichi-forge==0.7.3
 ```
 
 ```python
@@ -79,7 +80,7 @@ Taichi 1.7.4 is the public programming-model reference; Forge has an independent
 release track. Supported source-compatible APIs do not imply identical private
 implementation, binary ABI, backend coverage or performance.
 
-The documentation on `master` covers **Taichi Forge 0.7.3 (candidate)**.
+The documentation on `master` covers **Taichi Forge 0.7.3**.
 For a released wheel, use the documentation at its [release tag](https://github.com/fancifulland2718/taichi-forge/releases).
 
 Capability discovery, explicit execution, Graph recording and complete-recipe

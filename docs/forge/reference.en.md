@@ -2,13 +2,12 @@
 
 [中文](reference.zh.md) · [Documentation](index.en.md) · [Full changes](release_notes.en.md)
 
-This page covers the 0.7.3 candidate on `master`. The linked API contracts define
+This page covers Taichi Forge 0.7.3. The linked API contracts define
 the types, layouts and lifetimes supported by each operation.
 
 ## Installation and compatibility
 
-Choose the [local 0.7.3 pair](install_release.en.md#candidate) or the
-[published wheels](install_release.en.md#published). Use `import taichi_forge as ti`, check
+[Install the 0.7.3 frontend and Runtime](install_release.en.md#published). Use `import taichi_forge as ti`, check
 `ti.__version__` and `ti.__file__`, then run `python -m pip check`.
 For source builds, see the [build guide](build_wheels.en.md).
 

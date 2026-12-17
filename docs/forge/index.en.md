@@ -6,13 +6,13 @@ The [0.7.3 concise reference](reference.en.md) covers installation, JIT, Graph a
 
 ## Versions and installation
 
-**0.7.3 candidate on `master`.** Try [discrete curves](geometry_integration.md#discrete-curves), [local surface geometry](geometry_integration.md#local-geometry), [block preconditioning](physics_sparse_solver_selection.en.md) and [execution diagnostics](execution_diagnostics.en.md).
-[Install the candidate](install_release.en.md#candidate) · [Changes and AOT compatibility](release_notes.en.md#073)
+**Taichi Forge 0.7.3.** Try [discrete curves](geometry_integration.md#discrete-curves), [local surface geometry](geometry_integration.md#local-geometry), [block preconditioning](physics_sparse_solver_selection.en.md) and [execution diagnostics](execution_diagnostics.en.md).
+[Install 0.7.3](install_release.en.md#published) · [Changes and AOT compatibility](release_notes.en.md#073)
 
 **Published version.** Install from PyPI below or use the [GitHub release wheels](install_release.en.md#published). See [release notes](release_notes.en.md) and [fix records](pending_fixes.en.md) for previous versions.
 
 ```bash
-python -m pip install --upgrade taichi-forge
+python -m pip install --upgrade taichi-forge==0.7.3
 python -c "import taichi_forge as ti; print(ti.__version__); print(ti.__file__)"
 ```
 

@@ -9,7 +9,7 @@ Use the documentation at your release tag for version-specific API details.
 
 | Version | Main additions |
 | --- | --- |
-| [0.7.3](#073) | 3D curve and surface differentials, block preconditioning, Graph diagnostics and AOT rebinding |
+| [0.7.3](#073) | Geometry, sparse solvers, GPU algorithms, execution diagnostics, JIT reuse and incremental AOT |
 | [0.7.2](#072) | Selective AOT rebuilds, JIT and array fixes, numerical algorithms, autodiff and Vulkan graphics |
 | [0.7.1](#071) | Portable definition-based AOT libraries, consumer specialization, incremental builds and JIT fixes |
 | [0.7.0](#070) | Compilation improvements, AOT coverage and backend/autodiff fixes |
@@ -29,31 +29,42 @@ Use the documentation at your release tag for version-specific API details.
 
 <a id="073"></a>
 
-## 0.7.3 (candidate)
+## 0.7.3
 
-### Curves and surfaces
+Forge 0.7.3 brings shared mesh, curve and differential geometry tools to simulation and rendering. Unified AOT libraries can leave more choices to model preparation and reuse compiled code after local edits. Execution diagnostics distinguish host submission, Graph replay and device work.
 
-- [`ti.geometry.curve`](geometry_integration.md#discrete-curves) provides oriented segments, turns from cached tangents and a vector whose magnitude equals the turning angle in radians. At a straight turn the vector has a well-defined differential even though the unsigned angle does not. Check the vector's own `smooth` flag before either a forward or reverse product. The existing `ti.geometry.turning_angle` entry point remains available.
-- [`hinge` and `dihedral_angle`](geometry_integration.md#local-geometry) use shell and chain vertex order respectively. Both support `hinge_jvp` and `hinge_vjp`. Check the raw and relative angle flags separately. `principal_stretches` recovers the smaller stretch from the area and the larger stretch.
-- Fixed-side cylinder paths and forward camera projection are public and retain their experimental aliases. Inverse projection, sliding, `shell.HingeTable`, `Tri3`, `WorldSurface` and `SphereBlocks` remain [experimental](geometry_integration.md#experimental-geometry-inventory).
+### Geometry, meshes and numerics
 
-### Solvers and execution
+- **Meshes and spatial queries.** [`ti.geometry`](geometry_integration.md) brings together Mesh, cell connectivity and position bindings while retaining `ti.Mesh`. Bulk transfers of reordered fields preserve logical vertex order. Fixed topologies can reuse surface extraction, triangle bindings, material interpolation and load transfer. Closest-point, finite ray and occlusion queries can use a Morton BVH. Refit the bounds after moving vertices.
+- **Curve and surface differentials.** [`ti.geometry.curve`](geometry_integration.md#discrete-curves) provides oriented 3D segments, turning vectors and their forward and reverse products. At a straight segment the vector remains differentiable although the unsigned angle has no unique derivative. `turning_angle` remains available. [Signed dihedrals](geometry_integration.md#local-geometry) distinguish raw and relative angle branches. Principal stretches recover the smaller stretch from the area and the larger stretch.
+- **Projection and sampling.** New tools cover fixed-side cylinder paths, forward lens distortion, perspective correction, box intervals, grid rays and trilinear interpolation. Local projections can explicitly select double precision. Inverse projection, sliding, Tri3 and hinge caches, and world surfaces remain [experimental](geometry_integration.md#experimental-geometry-inventory). Terrain, convex decomposition and continuous collision research includes internal prototypes. See the [geometry guide](geometry_integration.md#other-opt-in-functions) for scope.
+- **Numerical tools.** Kernels can reuse [rotations and poses](rotation.md), [small matrix operators](small_operators.md) and stable increments. These include scalar-first quaternions, fixed-size factorizations and solves, signed SVD, quadratic roots and small changes to norms and determinants.
 
-- Fixed-pattern BSR supports every square block size from 2 through 12. Native SpMV and SPD Cholesky block-Jacobi retain their dtype and backend contracts. CUDA fixed BSR matrix construction still requires cuSPARSE 12.6.3 or later with `cusparseCreateBsr`.
-- `SmallBlockInverseBuilder` builds f32 inverses from size 1 through 12, with partial pivoting, diagonal regularization and a per-block device status. For nonsymmetric invertible blocks, `inverse_block_diagonal(..., assume_nonsingular=True)` supplies a fixed right preconditioner without asserting SPD. A five-species finite-volume example updates matrix and preconditioner values while reusing GMRES. [Solver guide](physics_sparse_solver_selection.en.md)
-- Set `TI_CUBLAS_LIBRARY_PATH` or `TI_CUSPARSE_LIBRARY_PATH` to a specific library file before starting Python to override discovery. An explicit load failure identifies the requested library. The CUDA PTX target floor for synchronized warp code now accounts for `activemask`.
-- [Execution diagnostics](execution_diagnostics.en.md) separate host submissions, Graph replays and device task timings. When investigating a failure, collect the diagnostic report before resetting the runtime. A ticket identifies a submission and cannot by itself locate a faulting instruction.
-- The AOT exporter preserves static exclusions in fixed layouts, supports rebinding independent owner sequences, and can rebuild outlined method bodies from recorded typed interfaces after arithmetic edits.
-- With `source_root` and a directory cache, [unified AOT exports](package_aot.en.md) now try a local rebuild first. An arithmetic edit can replace an eligible function implementation on its own. Changes to return structure or resource bindings trigger checks of affected entries. Set `TI_AOT_BUILD_LOG=1` to inspect the scope.
-- Ordinary JIT now [reuses eligible scalar function IR](cache_compile.en.md#inline-function-ir-reuse) within one frontend kernel compilation. Use `ti.init(inline_ir_cache=False)` to opt out.
-- Vulkan preparation reuses code according to the array shapes and layouts read by the selected tasks. The standalone Runtime enables offline caching by default. Set `TI_OFFLINE_CACHE_FILE_PATH` to choose the directory or `TI_OFFLINE_CACHE=0` to disable it. Each instance still binds its own arrays and graph resources.
-- Windows qualification covers x64 and RTX 5090 CUDA/Vulkan. The 8×8 and 9×9 block inverses also run on the tested integrated AMD Radeon (device ID 0x13c0, driver 32.0.21045.16010), including prepared calls from both Vulkan and unified LLVM AOT modules.
+### Sparse solvers, parallel algorithms and Graphs
+
+- [Fixed-pattern BSR](physics_sparse_solver_selection.en.md) supports square blocks of size 2–12. `SmallBlockInverseBuilder` supports partial pivoting, diagonal regularization and per-block status for f32 blocks of size 1–12. Invertible nonsymmetric blocks can serve as fixed right preconditioners. A five-species finite-volume example reuses GMRES across coefficient changes. CUDA fixed BSR construction requires cuSPARSE 12.6.3 or later with `cusparseCreateBsr`.
+- New operations cover workgroup scans, whole-run and partial-prefix reservations on device worklists, batched vector-row packing and grouped reductions. CUDA reductions and Vulkan scans, radix sorting and sparse node recycling have been updated. Vulkan selects eligible paths according to device subgroup capabilities.
+- Graphs and frozen plans track array signatures, task parameters and resource lifetimes. Fixes cover sparse Graph reuse, dynamic extent binding and retirement during asynchronous submission. Borrowed objects keep required parents alive.
+
+### JIT, AOT and standalone deployment
+
+- Ordinary JIT now [reuses eligible scalar function IR](cache_compile.en.md#inline-function-ir-reuse) within one frontend kernel compilation. Use `ti.init(inline_ir_cache=False)` to opt out. Fixes cover Python 3.14 assertion messages, tensor indexing under different integer widths, temporary views and reads through aliased arrays. Equivalent NumPy views can share GPU transfers. CPU bindings that overlap but require independent staging are rejected.
+- [Unified AOT exports](package_aot.en.md) resolve imported functions, kernels and static dependencies by class and module. They support rebinding independent owner sequences, inherited configuration, omitted arguments and conditional layouts. Prepare resolves model sizes and eligible static choices, reducing redundant variants during export.
+- With `source_root` and a directory cache, exports try a local rebuild first. Arithmetic edits can replace eligible function implementations in isolation. Adding or removing modules in an isolated subpackage can trigger a local relink. Changes to return structure or resource bindings revisit affected entries. Set `TI_AOT_BUILD_LOG=1` to inspect the scope.
+- Prepare considers each argument's strides, the shape values actually read and selected scalars. Vulkan can reuse shaders across layout changes that leave selected tasks unaffected. The standalone Vulkan Runtime enables offline caching by default. Set `TI_OFFLINE_CACHE_FILE_PATH` to choose a directory or `TI_OFFLINE_CACHE=0` to disable caching. Each instance still binds its own arrays and Graph resources.
+
+### Backend reliability and diagnostics
+
+- Vulkan fixes cover same-thread field read-after-write visibility, alignment of 64-bit atomic accesses, sparse node queries and small block inverse pipelines on affected Radeon devices. CUDA PTX target selection accounts for synchronized warp instructions. Use `TI_CUBLAS_LIBRARY_PATH` and `TI_CUSPARSE_LIBRARY_PATH` to select specific libraries.
+- [Execution diagnostics](execution_diagnostics.en.md) correlate submissions, completion tickets and tasks. Reports include the first observed fault, sampling intervals and coverage gaps. Profiling reuses CUDA events and batches Vulkan timestamps. JIT, standalone AOT, the CLI and C API provide more context for argument, driver, compilation, transfer and archive errors. Collect the diagnostic report before resetting the Runtime.
 
 ### Upgrading from 0.7.2
 
-Install the [matching frontend and Runtime](install_release.en.md) together. Re-export Vulkan AOT kernels if a thread writes and then reads the same field within one invocation. Allow the compilation cache to rebuild on first use.
+[Install the matching frontend and Runtime](install_release.en.md#published) and restart Python. Replace same-version development builds with the release files. Re-export Vulkan AOT kernels if a thread writes and then reads the same field within one invocation. Allow time for caches to rebuild on first use.
 
-The private ABI is **226**. The runtime supports execution-plan version **29**, compiled-cache schema **108** (CPU **111**) and GFX metadata **24**.
+The private ABI is **226**, persistent execution-plan version **29**, compiled-cache schema **108** (CPU **111**) and GFX metadata **24**.
+
+[Five runnable examples](showcase.en.md) · [Full comparison](https://github.com/fancifulland2718/taichi-forge/compare/forge-v0.7.2...forge-v0.7.3)
 
 <a id="072"></a>
 
