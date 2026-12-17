@@ -30,6 +30,18 @@ def dot_kernel(solver_dtype):
 
 
 @lru_cache(maxsize=2)
+def scaled_dot_kernel(solver_dtype):
+    @ti.kernel
+    def scaled_dot(p: ti.template(), q: ti.template(), scale: solver_dtype) -> solver_dtype:
+        result = solver_dtype(0.0)
+        for I in ti.grouped(p):
+            result += (p[I] / scale) * (q[I] / scale)
+        return result
+
+    return scaled_dot
+
+
+@lru_cache(maxsize=2)
 def cg_kernels(solver_dtype):
     @ti.kernel
     def init(

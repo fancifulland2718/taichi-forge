@@ -11,6 +11,7 @@ from taichi_forge.linalg._field_krylov_kernels import (
     cg_kernels,
     clear_scratch,
     dot_kernel,
+    scaled_dot_kernel,
 )
 
 import taichi_forge as ti
@@ -52,6 +53,64 @@ def _residual_norm(residual_squared):
     if not math.isfinite(residual_squared) or residual_squared < 0.0:
         return None
     return math.sqrt(residual_squared)
+
+
+def _step_size(numerator, denominator, left, right, dtype, quiet):
+    if denominator and math.isfinite(denominator):
+        return numerator / denominator
+
+    # A representable numerator can accompany an underflowed denominator,
+    # e.g. s**2 / s**3. Rescale both dot operands only on that exceptional
+    # path. This also distinguishes genuine orthogonality from underflow.
+    scale = math.sqrt(abs(numerator))
+    normalized = scaled_dot_kernel(dtype)(left, right, scale)
+    if not normalized or not math.isfinite(normalized):
+        if not quiet:
+            print(">>> Breakdown: step denominator is zero or non-finite after scaling.")
+        return None
+    if not quiet:
+        print(">>> Recovered step denominator by rescaling the dot product.")
+    return math.copysign(1.0, numerator) / normalized
+
+
+def _verified_field_solve(start, iterate, r, dtype, tol, maxiter, quiet):
+    # Keep the usual single reduction. Scale only when the squared norm
+    # cannot resolve the requested tolerance in the working precision.
+    small = 2.0 ** (-63 if dtype == ti.f32 else -511)
+    large = 1.0 / small
+    low_tolerance = tol < small * math.sqrt(math.prod(r.shape))
+
+    def solve():
+        remaining = maxiter
+        previous = math.inf
+        while True:
+            # Initial check and candidate verification share the same matvec,
+            # scratch fields, and prepared reduction kernels.
+            squared, rho = start()
+            norm = _residual_norm(squared)
+            if (low_tolerance and squared < small * small) or (tol >= large and norm is None):
+                # Center the affected exponent range before squaring. Scaling
+                # only by sqrt(max) can still overflow near the dtype limit.
+                shift = 96 if dtype == ti.f32 else 768
+                scale = 2.0 ** (-shift if squared < small * small else shift)
+                scaled = _residual_norm(scaled_dot_kernel(dtype)(r, r, scale))
+                norm = None if scaled is None else scaled * scale
+            if not quiet:
+                print(f">>> True residual after {maxiter - remaining} iterations = {norm!r}")
+            if norm is not None and norm <= tol:
+                return True
+            if norm is None or not remaining or not squared or not math.isfinite(squared) or norm >= previous:
+                return False
+
+            # If the recurrence was overoptimistic, start a correction only
+            # while the verified residual decreases and there is budget left.
+            previous = norm
+            used = iterate(remaining, squared, rho)
+            if not used:
+                return False
+            remaining -= used
+
+    return solve
 
 
 @ti.data_oriented
@@ -188,47 +247,30 @@ def prepare_matrix_free_cg(A, b, x, tol=1e-6, maxiter=5000, quiet=True):
     init, update_solution, update_p = cg_kernels(solver_dtype)
     dense_x, same_domain = _solution_domains(x)
 
-    def solve():
-        succeeded = True
+    def start():
         A._matvec(x, Ax)
         init(x, b, Ax, r, p, Ap)
-        initial_rTr = reduce(r, r)
-        initial_residual_norm = _residual_norm(initial_rTr)
-        if not quiet:
-            print(f">>> Initial residual = {initial_residual_norm!r}")
-        old_rTr = initial_rTr
-        new_rTr = initial_rTr
-        if initial_residual_norm is not None and initial_residual_norm > tol:
-            # -- Main loop --
-            for i in range(maxiter):
-                A._matvec(p, Ap)  # compute Ap = A x p
-                pAp = reduce(p, Ap)
-                alpha = old_rTr / pAp
-                new_rTr = update_solution(x, p, r, Ap, alpha, same_domain)
-                new_residual_norm = _residual_norm(new_rTr)
-                if new_residual_norm is None or new_residual_norm <= tol:
-                    if not quiet:
-                        if new_residual_norm is not None:
-                            print(">>> Conjugate Gradient method converged.")
-                            print(f">>> #iterations {i}")
-                    break
-                update_p(p, r, new_rTr / old_rTr)
-                old_rTr = new_rTr
-                if not quiet:
-                    print(
-                        f">>> Iter = {i+1:4}, Residual = "
-                        f"{new_residual_norm:e}"
-                    )
-        final_residual_norm = _residual_norm(new_rTr)
-        if final_residual_norm is None or final_residual_norm > tol:
+        return reduce(r, r), None
+
+    def iterate(limit, old_rTr, _rho):
+        for i in range(limit):
+            A._matvec(p, Ap)
+            alpha = _step_size(old_rTr, reduce(p, Ap), p, Ap, solver_dtype, quiet)
+            if alpha is None or not math.isfinite(alpha):
+                return 0
+            new_rTr = update_solution(x, p, r, Ap, alpha, same_domain)
+            norm = _residual_norm(new_rTr)
             if not quiet:
-                print(
-                    ">>> Conjugate Gradient method failed to converge in "
-                    f"{maxiter} iterations: Residual = "
-                    f"{final_residual_norm!r}"
-                )
-            succeeded = False
-        return succeeded
+                print(f">>> Iter = {i+1:4}, Estimated residual = {norm!r}")
+            if norm is None or norm <= tol or i + 1 == limit:
+                return i + 1
+            beta = new_rTr / old_rTr
+            if not math.isfinite(beta):
+                return 0
+            update_p(p, r, beta)
+            old_rTr = new_rTr
+
+    solve = _verified_field_solve(start, iterate, r, solver_dtype, tol, maxiter, quiet)
 
     return _PreparedFieldSolve(vector_fields_builder, _with_sparse_reset(dense_x, (p, r, Ap, Ax), solve), lifetimes)
 
@@ -279,71 +321,66 @@ def prepare_matrix_free_bicgstab(A, b, x, tol=1e-6, maxiter=5000, quiet=True):
     update_solution = bicgstab_solution_kernel(solver_dtype, pair_dots)
     dense_x, same_domain = _solution_domains(x)
 
-    def solve():
-        succeeded = True
+    def start():
         A._matvec(x, Ax)
         init(x, b, Ax, r, r_tld, p, p_hat, Ap, t)
         if pair_dots and maxiter:
-            initial_rTr, rho = map(float, squared_norm_and_dot(r, r_tld))
-        else:
-            initial_rTr = reduce(r, r)
-        initial_residual_norm = _residual_norm(initial_rTr)
-        rTr = initial_rTr
-        rho_1 = alpha = omega = 1.0
-        if not quiet:
-            print(f">>> Initial residual = {initial_residual_norm!r}")
-        if initial_residual_norm is not None and initial_residual_norm > tol:
-            for i in range(maxiter):
-                if not pair_dots:
-                    rho = reduce(r, r_tld)
-                if rho == 0.0:
-                    if not quiet:
-                        print(">>> BICGSTAB failed because r@r_tld = 0.")
-                    succeeded = False
-                    break
-                if i:
-                    update_p(p, r, Ap, p_hat, (rho / rho_1) * (alpha / omega), omega)
-                A._matvec(p, Ap)
-                alpha_lower = reduce(r_tld, Ap)
-                # Preserve coefficient storage precision before the next host recurrence.
-                alpha = float(coefficient_type(rho / alpha_lower))
-                update_s(s, r, Ap, s_hat, alpha)
-                A._matvec(s_hat, t)
-                if pair_dots:
-                    omega_lower, omega_upper = map(float, squared_norm_and_dot(t, s))
-                else:
-                    omega_upper = reduce(t, s)
-                    omega_lower = reduce(t, t)
-                omega = float(coefficient_type(omega_upper / (1e-16 if omega_lower == 0.0 else omega_lower)))
-                residual = update_solution(x, p_hat, s_hat, r, s, t, r_tld, alpha, omega, same_domain)
-                rho_1 = rho
-                if pair_dots:
-                    rTr, rho = map(float, residual)
-                else:
-                    rTr = residual
-                residual_norm = _residual_norm(rTr)
+            return map(float, squared_norm_and_dot(r, r_tld))
+        return reduce(r, r), None
+
+    def iterate(limit, squared, rho):
+        if limit < maxiter:
+            # A small correction can be orthogonal to the original b. Use
+            # the fresh residual as shadow on restart, without a host read.
+            r_tld.copy_from(r)
+            rho = squared
+        for i in range(limit):
+            if not pair_dots and (i or rho is None):
+                rho = reduce(r, r_tld)
+            if not rho or not math.isfinite(rho):
                 if not quiet:
-                    print(
-                        f">>> Iter = {i+1:4}, Residual = "
-                        f"{residual_norm!r}"
-                    )
-                if residual_norm is None or residual_norm <= tol:
-                    if not quiet:
-                        if residual_norm is not None:
-                            print(
-                                ">>> BICGSTAB method converged at "
-                                f"#iterations {i}"
-                            )
-                    break
-        final_residual_norm = _residual_norm(rTr)
-        if final_residual_norm is None or final_residual_norm > tol:
+                    print(">>> BICGSTAB breakdown: invalid shadow dot product.")
+                return 0
+            if i:
+                beta = (rho / rho_1) * (alpha / omega)
+                if not math.isfinite(beta):
+                    return 0
+                update_p(p, r, Ap, p_hat, beta, omega)
+            A._matvec(p, Ap)
+            step = _step_size(rho, reduce(r_tld, Ap), r_tld, Ap, solver_dtype, quiet)
+            if step is None:
+                return 0
+            # Preserve coefficient precision for both the kernel and recurrence.
+            alpha = float(coefficient_type(step))
+            if not math.isfinite(alpha):
+                return 0
+            update_s(s, r, Ap, s_hat, alpha)
+            A._matvec(s_hat, t)
+            if pair_dots:
+                omega_lower, omega_upper = map(float, squared_norm_and_dot(t, s))
+            else:
+                omega_upper = reduce(t, s)
+                omega_lower = reduce(t, t)
+            if not math.isfinite(omega_lower) or not math.isfinite(omega_upper):
+                return 0
+            # t can vanish on an exact alpha step. Commit that step alone and
+            # verify the actual residual before declaring convergence.
+            omega = float(coefficient_type(omega_upper / omega_lower)) if omega_lower else 0.0
+            if not math.isfinite(omega):
+                return 0
+            residual = update_solution(x, p_hat, s_hat, r, s, t, r_tld, alpha, omega, same_domain)
+            rho_1 = rho
+            if pair_dots:
+                rTr, rho = map(float, residual)
+            else:
+                rTr = residual
+            norm = _residual_norm(rTr)
             if not quiet:
-                print(
-                    f">>> BICGSTAB failed to converge in {maxiter} "
-                    f"iterations: Residual = {final_residual_norm!r}"
-                )
-            succeeded = False
-        return succeeded
+                print(f">>> Iter = {i+1:4}, Estimated residual = {norm!r}")
+            if norm is None or norm <= tol or not omega or i + 1 == limit:
+                return i + 1
+
+    solve = _verified_field_solve(start, iterate, r, solver_dtype, tol, maxiter, quiet)
 
     scratch = (p, p_hat, r, r_tld, s, s_hat, t, Ap, Ax)
     return _PreparedFieldSolve(vector_fields_builder, _with_sparse_reset(dense_x, scratch, solve), lifetimes)
