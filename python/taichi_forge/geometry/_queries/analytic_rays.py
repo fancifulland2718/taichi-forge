@@ -2,6 +2,7 @@
 
 import taichi_forge as _ti
 from .shapes import _unit
+from .triangle import _cross_parts, _split
 
 
 @_ti.func
@@ -86,7 +87,16 @@ def _roots(o, d, r):
     # a*t^2 + 2*b*t + c. Compute the discriminant from the
     # perpendicular offset and recover the smaller magnitude root by product.
     a, b, c = d.dot(d), o.dot(d), o.dot(o) - r * r
-    det = a * r * r - o.cross(d).norm_sqr()
+    radial, cross2 = a * r * r, o.cross(d).norm_sqr()
+    det = radial - cross2
+    if _ti.static(o.element_type() == _ti.f32 and d.element_type() == _ti.f32):
+        # Near tangency the cross-product error grows with the distance
+        # along the ray. The filter only selects a compensated evaluation.
+        bound = radial + cross2 + abs(b * r) * abs(d).max()
+        if abs(det) <= 1.5e-6 * bound:
+            oh, ol = _split(o)
+            dh, dl = _split(d)
+            det = radial - _cross_parts(oh, ol, dh, dl).norm_sqr()
     return _ti.math.stable.quadratic(a, b, c, det)
 
 

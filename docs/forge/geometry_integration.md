@@ -112,11 +112,18 @@ and output precision, including points and squared distances. An explicit
 f64 request requires device support. It cannot recover discarded input bits.
 
 Both return `point`, `delta` (query minus projection) and `distance_squared`.
-Triangles add input-order `weights`, segments add `t`. For f64 interior
-triangles the normal residual and local witness are evaluated independently.
+Triangles add input-order `weights`, segments add `t`. Interior triangle
+distances use the normal residual before rounding the world-space witness.
+The f64 path also constructs its witness independently in local coordinates.
 Use the residual for a small gap. Reconstructing the witness by subtracting
 a large gap from the query can erase its coordinates. See the linear_contact
 and segment_contact examples.
+
+Round surface rays recompute the f32 cross product with split products near
+tangency. A zero discriminant counts as contact subject to the ray interval.
+The filter does not relax the sign test. For physical grid gradients,
+`sample_grid(..., gradient=True)` interpolates edge differences using the
+same eight samples as the value. Validity remains component-specific.
 
 ### Spatial traversal
 

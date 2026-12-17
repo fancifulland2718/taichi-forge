@@ -97,7 +97,7 @@ def triangle_plane_coordinates(p, a, b, c):
 def closest_point_triangle(p, a, b, c, precision: _ti.template() = "f32"):
     """Point, input-order weights, residual delta and squared distance.
 
-    Select f32 (default) or native f64 at compile time. The f64 interior
+    Select f32 (default) or native f64 at compile time. The interior
     residual is computed directly along the normal. In the f32 path:
 
     Rotate the origin opposite a longest edge to minimize the product
@@ -112,7 +112,7 @@ def closest_point_triangle(p, a, b, c, precision: _ti.template() = "f32"):
         q, _risk = _project_triangle(
             x, _ti.cast(a, _ti.f32), _ti.cast(b, _ti.f32), _ti.cast(c, _ti.f32), False
         )
-        return _ti.Struct(point=q.point, weights=q.weights, delta=x - q.point, distance_squared=q.distance_squared)
+        return q
 
 
 @_ti.func
@@ -146,6 +146,7 @@ def _project_triangle(p, a, b, c, filtered: _ti.template()):
             w = _cross_parts(eh, el, rh, rl).dot(n) / area2
     weights = _ti.Vector([0.0, 0.0, 0.0])
     point = origin
+    delta = _ti.math.vec3(0.0)
     inside = False
     if not hard and area2 > 0.0:
         # Remove the component along the longer basis vector before
@@ -170,7 +171,14 @@ def _project_triangle(p, a, b, c, filtered: _ti.template()):
             residual = r
             if hard:
                 residual = r - v * e - w * f
-            point = p - n * (residual.dot(n) / area2)
+            if _ti.static(filtered):
+                point = p - n * (residual.dot(n) / area2)
+            else:
+                # Scale before the dot product and keep the gap separate
+                # from the rounded world-space witness.
+                normal = n / abs(n).max()
+                delta = normal * (residual.dot(normal) / normal.norm_sqr())
+                point = p - delta
             inside = True
     if not inside:
         point, weights = _edges(p, a, b, c)
@@ -178,7 +186,12 @@ def _project_triangle(p, a, b, c, filtered: _ti.template()):
     # projections on a coordinate plane and rounded segment endpoints.
     lo, hi = _ti.min(a, b, c), _ti.max(a, b, c)
     point = _ti.min(hi, _ti.max(lo, point))
-    return _ti.Struct(point=point, weights=weights, distance_squared=(p - point).norm_sqr()), risk
+    if _ti.static(filtered):
+        return _ti.Struct(point=point, weights=weights, distance_squared=(p - point).norm_sqr()), risk
+    else:
+        if not inside:
+            delta = p - point
+        return _ti.Struct(point=point, weights=weights, delta=delta, distance_squared=delta.norm_sqr()), risk
 
 
 @_ti.func

@@ -129,6 +129,7 @@ def sample_grid(
     grad = ti.math.vec3(0)
     usable = ti.math.ivec3(ti.cast(good, ti.i32))
     if good:
+        corners = ti.Vector.zero(ti.f32, 8) if ti.static(gradient) else 0
         for i, j, k in ti.static(ti.ndrange(2, 2, 2)):
             offset = ti.math.ivec3(i, j, k)
             idx = stencil.base + offset
@@ -145,12 +146,18 @@ def sample_grid(
                     good = False
             value += factors[0] * factors[1] * factors[2] * v
             if ti.static(gradient):
+                # Lexicographic traversal has already loaded the low end
+                # of every edge ending at this corner. Subtract before
+                # interpolating so a common offset cannot swamp the slope.
+                slot = ti.static(4 * i + 2 * j + k)
+                corners[slot] = v
                 for a in ti.static(range(3)):
                     b, c = factors[(a + 1) % 3], factors[(a + 2) % 3]
                     if stencil.outside[a] == 0:
                         if not known and b > 0.0 and c > 0.0:
                             usable[a] = 0
-                        grad[a] += (2 * offset[a] - 1) * b * c * v
+                        if ti.static((i, j, k)[a]):
+                            grad[a] += b * c * (v - corners[slot - (4 >> a)])
     good = good and _finite(value)
     value = ti.select(good, value, fill)
     if ti.static(gradient):
