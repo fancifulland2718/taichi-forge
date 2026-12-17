@@ -1267,6 +1267,24 @@ CompiledTaichiKernel::CompiledTaichiKernel(const Params &ti_params)
     pipelines_.emplace_back(create_task_pipeline(
         *ti_params.device, source_desc, ti_kernel_attribs_, i, ti_params.backend_cache));
   }
+#ifdef TI_WITH_VULKAN
+  // Optimization can retire an SSBO after task metadata has been collected.
+  // Match the final reflected layout once, including private views of shared
+  // code. Preserve binding numbers, non-descriptor arguments and the source ABI.
+  for (size_t i = 0; i < pipelines_.size(); ++i) {
+    auto *pipeline = dynamic_cast<vulkan::VulkanPipeline *>(pipelines_[i].get());
+    if (!pipeline)
+      continue;
+    const auto &sets = pipeline->get_resource_set_templates();
+    const auto set = sets.find(0);
+    auto &plans = buffer_binding_plans_[i];
+    plans.erase(std::remove_if(plans.begin(), plans.end(), [&](const auto &p) {
+                  return p.binding >= 0 &&
+                         (set == sets.end() ||
+                          !set->second.get_bindings().count(p.binding));
+                }), plans.end());
+  }
+#endif
 }
 
 const TaichiKernelAttributes &CompiledTaichiKernel::ti_kernel_attribs() const {

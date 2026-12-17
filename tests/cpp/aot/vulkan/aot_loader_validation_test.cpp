@@ -127,6 +127,47 @@ TEST(GfxAotValidation, ExposesRequiredCapabilities) {
             1);
 }
 
+TEST(GfxAotValidation, RetiredStorageBindingPreservesSparseSlots) {
+  if (!vulkan::is_vulkan_api_available())
+    GTEST_SKIP();
+  vulkan::VulkanDeviceCreator creator(vulkan::VulkanDeviceCreator::Params{});
+  gfx::GfxRuntime::RegisterParams reg;
+  reg.kernel_attribs.name = "pruned_storage";
+  auto &task = reg.kernel_attribs.tasks_attribs.emplace_back();
+  task.name = "pruned_task";
+  task.task_type = OffloadedTaskType::serial;
+  task.advisory_total_num_threads = task.advisory_num_threads_per_group = 1;
+  using Type = spirv::TaskAttributes::BufferType;
+  task.buffer_binds = {{Type::GlobalTmps, 5}, {Type::GlobalTmps, 6},
+                       {Type::GlobalTmps, 7}};
+  DeviceCapabilityConfig caps;
+  caps.set(DeviceCapability::spirv_version, 0x10300);
+  spirv::IRBuilder ir(Arch::vulkan, &caps);
+  ir.init_header();
+  ir.buffer_argument(ir.u32_type(), 0, 5, "first");
+  ir.buffer_argument(ir.u32_type(), 0, 7, "last");
+  const auto fn = ir.new_function();
+  ir.start_function(fn);
+  ir.make_inst(spv::OpReturn);
+  ir.make_inst(spv::OpFunctionEnd);
+  ir.commit_kernel_function(fn, "main", {}, {1, 1, 1});
+  reg.task_spirv_source_codes.push_back(ir.finalize());
+  gfx::CompiledTaichiKernel::Params p;
+  p.device = creator.device();
+  p.ti_kernel_attribs = &reg.kernel_attribs;
+  p.spirv_bins = &reg.task_spirv_source_codes;
+  gfx::CompiledTaichiKernel kernel(p);
+  p.shared_code = &kernel;
+  gfx::CompiledTaichiKernel view(p);
+  for (auto *k : {&kernel, &view}) {
+    const auto &plan = k->buffer_binding_plan(0);
+    ASSERT_EQ(plan.size(), 2);
+    EXPECT_EQ(plan[0].binding, 5);
+    EXPECT_EQ(plan[1].binding, 7);
+    EXPECT_EQ(k->ti_kernel_attribs().tasks_attribs[0].buffer_binds.size(), 3);
+  }
+}
+
 TEST(GfxAotValidation, StorageLimitPreservesFirstFailureAtThirdTask) {
   if (!vulkan::is_vulkan_api_available())
     GTEST_SKIP();
