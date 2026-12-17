@@ -11,6 +11,16 @@ execution, reusable Graphs, native algorithms and optional hardware providers.
 [![Python](https://img.shields.io/pypi/pyversions/taichi-forge.svg)](https://pypi.org/project/taichi-forge/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
+<p align="center">
+  <a href="docs/forge/showcase.en.md#two-views" title="Two Views"><img width="98%" src="docs/forge/media/two-views.webp" alt="One sculpture of gold and red wires spells TAICHI and FORGE from two angles"></a><br>
+  <a href="docs/forge/showcase.en.md#taichi-splash" title="Taichi Splash"><img width="24%" src="docs/forge/media/taichi-splash.webp" alt="A black and white yin-yang disk splashes over a sphere, stretching the ink boundary"></a>
+  <a href="docs/forge/showcase.en.md#paper-tide" title="Paper Tide"><img width="24%" src="docs/forge/media/paper-tide.webp" alt="Three red and gold folding fans open in turn above a reflective surface"></a>
+  <a href="docs/forge/showcase.en.md#vortex-dye" title="Vortex Dye"><img width="24%" src="docs/forge/media/vortex-dye.webp" alt="Five dyes form winding ribbons in an alternating shear flow"></a>
+  <a href="docs/forge/showcase.en.md#frost-atlas" title="Frost Atlas"><img width="24%" src="docs/forge/media/frost-atlas.webp" alt="Four ice crystals branch across a blue and violet background"></a>
+</p>
+
+[Explore the five demos and run them locally](docs/forge/showcase.en.md)
+
 ## What's new in the 0.7.3 candidate
 
 - **Geometry.** Compute [turns on 3D curves](docs/forge/geometry_integration.md#discrete-curves) with a vector derivative that stays defined at a straight segment. Use [signed dihedrals and principal stretches](docs/forge/geometry_integration.md#local-geometry) directly in kernels.

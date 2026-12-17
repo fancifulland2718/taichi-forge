@@ -6,6 +6,16 @@ Taichi Forge 是面向仿真与渲染的社区维护版 [Taichi](https://github.
 通过嵌入 Python 的语言编写 kernel，使用 CPU、CUDA、Vulkan 或基础 ROCm/HIP 后端、可复用 Graph、
 native 算法及可选硬件 provider。
 
+<p align="center">
+  <a href="docs/forge/showcase.zh.md#two-views" title="一物两影"><img width="98%" src="docs/forge/media/two-views.webp" alt="同一组漆金线材从两个方向分别拼出 TAICHI 和 FORGE"></a><br>
+  <a href="docs/forge/showcase.zh.md#taichi-splash" title="太极飞溅"><img width="24%" src="docs/forge/media/taichi-splash.webp" alt="黑白太极液滴撞上球体，墨色分界随液膜翻卷"></a>
+  <a href="docs/forge/showcase.zh.md#paper-tide" title="纸潮"><img width="24%" src="docs/forge/media/paper-tide.webp" alt="三把漆金折扇依次舒展，扇骨和倒影随之移动"></a>
+  <a href="docs/forge/showcase.zh.md#vortex-dye" title="五色涡染"><img width="24%" src="docs/forge/media/vortex-dye.webp" alt="五色染料在交替剪切流中卷成细丝"></a>
+  <a href="docs/forge/showcase.zh.md#frost-atlas" title="霜羽"><img width="24%" src="docs/forge/media/frost-atlas.webp" alt="四个晶核在蓝紫色背景上长出羽状分枝"></a>
+</p>
+
+[查看五个示例的源码与运行方法](docs/forge/showcase.zh.md)
+
 ## 0.7.3 候选版更新
 
 - **几何计算**　[三维离散曲线](docs/forge/geometry_integration.md#discrete-curves)的转角向量在直线处仍可求导。kernel 也可直接计算[有向二面角和主伸长](docs/forge/geometry_integration.md#local-geometry)。
