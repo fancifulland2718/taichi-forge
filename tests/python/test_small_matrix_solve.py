@@ -121,6 +121,21 @@ def test_singular_large_solve_debug_assertion():
         run()
 
 
+@pytest.mark.parametrize("dtype", [ti.f32, ti.f64])
+@test_utils.test(arch=ti.cpu, debug=True, fast_math=False, offline_cache=False)
+def test_two_by_two_singular_pivot_warning(dtype, capfd):
+    @ti.kernel
+    def run(a: dtype, b: dtype, c: dtype, d: dtype) -> ti.types.vector(2, dtype):
+        return ti.solve(ti.Matrix([[a, b], [c, d]]), ti.Vector([1, 1]), dtype)
+
+    for matrix, pivot in [((0, 1, 0, 1), "First"), ((1, 0, 0, 0), "Last"), ((1, 1, 1, 1), "Last")]:
+        np.testing.assert_array_equal(run(*matrix).to_numpy(), [0, 0])
+        assert f"Matrix is singular in linear solve. {pivot} pivot is zero" in capfd.readouterr().out
+    # The warning must leave the runtime usable, including a required row swap.
+    np.testing.assert_array_equal(run(0, 1, 1, 0).to_numpy(), [1, 1])
+    assert "singular" not in capfd.readouterr().out
+
+
 @pytest.mark.parametrize("n", [3, 9])
 @test_utils.test(arch=ti.cpu)
 def test_host_inverse_preserves_input_and_pivots(n):

@@ -31,7 +31,10 @@ def solve_block(a: ti.types.matrix(9, 9, ti.f64),
   static expansion. They stay serial within each thread and can be called inside
   an outer parallel loop. Inverse processes all identity columns in one elimination.
 - Inputs must be finite and nonsingular. No regularization or fixed pivot epsilon
-  is applied. A zero pivot asserts in debug mode. New paths return NaNs in non-debug
+  is applied. In debug mode a 2×2 `ti.solve` prints a warning identifying a zero
+  first or last pivot and continues with a zero placeholder. The placeholder
+  does not indicate success. Other sizes assert in debug mode on a zero pivot.
+  New paths return NaNs in non-debug
   mode with `fast_math=False`; fast math gives no singular-result guarantee.
   The new Python-scope inverse path raises an assertion.
 - Qualification covers primal numerical solves, not AD through new dimensions,

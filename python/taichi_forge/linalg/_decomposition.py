@@ -114,7 +114,20 @@ def _svd3d_result(dt: template(), entries: template()):
     return U, sigma, V
 
 
-def _svd3d(A, dt, iters=None):
+@func
+def _svd3d(A, dt: template(), iters: template() = None):
+    # The intrinsic uses absolute cutoffs. Scaling keeps the rotation
+    # invariant and preserves the signed 3D singular-value convention.
+    B = ops.cast(A, dt)
+    scale = abs(B).max()
+    divisor = ops.select(scale == 0, ops.cast(1, dt), scale)
+    U, sigma, V = _svd3d_unit(B / divisor, dt, iters)
+    for i in static(range(3)):
+        sigma[i, i] *= scale
+    return U, sigma, V
+
+
+def _svd3d_unit(A, dt, iters):
     """Perform singular value decomposition (A=USV^T) for 3x3 matrix.
 
     Mathematical concept refers to https://en.wikipedia.org/wiki/Singular_value_decomposition.

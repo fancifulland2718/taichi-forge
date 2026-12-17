@@ -128,3 +128,43 @@ def test_two_by_two_svd_scale_and_rank(dt, host):
         assert np.max(np.abs(q.transpose(0, 2, 1) @ q - np.eye(2))) < tol
     reconstructed = (u * s[:, None, :]) @ v.transpose(0, 2, 1)
     assert np.max(np.abs(reconstructed - a) / scale[:, None, None]) < tol
+
+
+@pytest.mark.parametrize("dt,host", _DTYPES)
+@test_utils.test(**_ARCH)
+def test_three_by_three_svd_and_polar_scale(dt, host):
+    @ti.kernel
+    def decompose(a: ti.types.ndarray(dt, 3), out: ti.types.ndarray(dt, 4)):
+        for i in range(a.shape[0]):
+            m = ti.Matrix([[a[i, j, k] for k in ti.static(range(3))] for j in ti.static(range(3))])
+            u, s, v = ti.svd(m, dt)
+            r, p = ti.polar_decompose(m, dt)
+            for j, k in ti.static(ti.ndrange(3, 3)):
+                out[i, 0, j, k] = u[j, k]
+                out[i, 1, j, k] = s[j, k]
+                out[i, 2, j, k] = v[j, k]
+                out[i, 3, j, k] = r[j, k]
+                out[i, 4, j, k] = p[j, k]
+
+    rotation = np.roll(np.eye(3), 1, axis=1)
+    limit = 80 if host == np.float32 else 600
+    scales = np.exp2([-limit, -20, 0, limit])
+    bases = [rotation, np.diag([1, 2, -3]), np.array([[1, 0, .5], [.25, 1, 0], [0, .25, 1]])]
+    a = np.array([base * s for base in bases for s in scales] + [np.zeros((3, 3))], host)
+    out = np.empty((len(a), 5, 3, 3), dtype=host)
+    decompose(a, out)
+    assert np.isfinite(out).all()
+    u, s, v, r, p = out.astype(np.float64).swapaxes(0, 1)
+    scale = np.abs(a).max(axis=(1, 2)).astype(np.float64)
+    scale[scale == 0] = 1
+    ref = a / scale[:, None, None]
+    s, p = s / scale[:, None, None], p / scale[:, None, None]
+    # 3D signed SVD keeps rotations proper and may encode reflection in S.
+    tol = 2e-5 if host == np.float32 else 1e-6
+    for q in (u, v, r):
+        assert np.max(np.abs(q.transpose(0, 2, 1) @ q - np.eye(3))) < tol
+    assert np.max(np.abs(u @ s @ v.transpose(0, 2, 1) - ref)) < tol
+    assert np.max(np.abs(r @ p - ref)) < tol
+    assert np.max(np.abs(r[:len(scales)] - rotation)) < tol
+    singular = np.sort(np.abs(np.diagonal(s, axis1=1, axis2=2)), axis=1)[:, ::-1]
+    np.testing.assert_allclose(singular, np.linalg.svd(ref, compute_uv=False), atol=tol)

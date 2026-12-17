@@ -77,11 +77,20 @@ def _gauss_elimination_2x2(Ab, dt):
         Ab[0, 0], Ab[1, 0] = Ab[1, 0], Ab[0, 0]
         Ab[0, 1], Ab[1, 1] = Ab[1, 1], Ab[0, 1]
         Ab[0, 2], Ab[1, 2] = Ab[1, 2], Ab[0, 2]
-    assert Ab[0, 0] != 0.0, "Matrix is singular in linear solve."
+    if static(impl.current_cfg().debug):
+        if Ab[0, 0] == 0.0:
+            print("Warning: Matrix is singular in linear solve. First pivot is zero. Returning a zero placeholder.")
+            Ab[0, 0], Ab[1, 1] = 1.0, 1.0
+            Ab[0, 2], Ab[1, 2] = 0.0, 0.0
     scale = Ab[1, 0] / Ab[0, 0]
     Ab[1, 0] = 0.0
     for k in static(range(1, 3)):
         Ab[1, k] -= Ab[0, k] * scale
+    if static(impl.current_cfg().debug):
+        if Ab[1, 1] == 0.0:
+            print("Warning: Matrix is singular in linear solve. Last pivot is zero. Returning a zero placeholder.")
+            Ab[1, 1] = 1.0
+            Ab[0, 2], Ab[1, 2] = 0.0, 0.0
     x = Vector.zero(dt, 2)
     # Back substitution
     x[1] = Ab[1, 2] / Ab[1, 1]
@@ -138,8 +147,9 @@ def solve(A, b, dt=None):
     """Solve a nonsingular fixed-size square system using pivoted elimination.
 
     Dimensions other than 2 and 3 use serial runtime loops, without cubic static
-    expansion or a fixed upper dimension limit. Use f32 or f64. A zero pivot
-    raises an assertion in debug mode; the runtime-loop path returns NaNs in
+    expansion or a fixed upper dimension limit. Use f32 or f64. In debug mode
+    a zero pivot warns and returns a zero placeholder for 2x2 systems and
+    asserts for other sizes. The runtime-loop path returns NaNs in
     non-debug mode with fast_math=False. No regularization is applied.
 
     Args:
