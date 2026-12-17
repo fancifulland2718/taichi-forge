@@ -27,7 +27,7 @@ def cmul(z1, z2):
         >>>     ti.math.cmul(z1, z2)  # [-1, 1]
 
     Returns:
-        :class:`~taichi_forge.math.vec2`: the complex multiplication `z1 * z2`.
+        The complex product in a `vec2` with the configured default floating precision.
     """
     x1, y1 = z1[0], z1[1]
     x2, y2 = z2[0], z2[1]
@@ -44,7 +44,7 @@ def cconj(z):
         z (:class:`~taichi_forge.math.vec2`): The input.
 
     Returns:
-       :class:`~taichi_forge.math.vec2`: The complex conjugate of `z`.
+       The conjugate in a `vec2` with the configured default floating precision.
     """
     return vec2(z[0], -z[1])
 
@@ -77,7 +77,8 @@ def cdiv(z1, z2):
         >>>     ti.math.cdiv(z1, z2)  # [1, -1]
 
     Returns:
-        :class:`~taichi_forge.math.vec2`: the complex division of `z1 / z2`.
+        The quotient in a vector with the promoted arithmetic precision.
+        Two f64 inputs retain f64 even with the default precision set to f32.
     """
     inverse, scale = _scaled_reciprocal(z2)
     # Divide large operands before forming products. For a small divisor,

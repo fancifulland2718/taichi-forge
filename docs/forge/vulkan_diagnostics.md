@@ -140,15 +140,31 @@ rounding mode. This does not select a rounding mode, change denormal
 handling or guarantee NaN payloads. With fast math enabled, a driver may
 combine the conversions under the [Vulkan expression evaluation rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#spirvenv-precision-operation).
 
-The strict path protects only the adjacent conversion pair. It negates
-the rounded value before exact widening and reverses the sign afterwards.
+The strict path covers adjacent casts and widening from local storage,
+including a scalar lane of a vector. It negates the narrow value before
+exact widening and reverses the sign afterwards.
 The two arithmetic instructions carry [NoContraction](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#_a_id_decoration_a_decoration).
 No intermediate buffer or synchronization is needed. Updating Forge changes
 the offline cache key for Vulkan kernels with fast math disabled. Regenerate
 precompiled shaders if they rely on the intermediate rounding.
 
-关闭 `fast_math` 时，Vulkan 内核中先窄化再直接转回原浮点类型的表达式保留
-中间精度。相同设备和舍入模式下，结果应与先存入窄类型数组再扩宽一致。
+关闭 `fast_math` 时，Vulkan 内核保护连续窄化再扩宽以及从局部变量或向量分量
+扩宽的中间精度。相同设备和舍入模式下，结果应与先存入窄类型数组再扩宽一致。
 此约定不指定设备舍入模式、次正规数处理或 NaN 载荷。默认快速数学配置仍允许
 驱动合并转换。升级后，关闭快速数学的 Vulkan 内核会使用新的离线缓存键。
 依赖该行为的旧着色器需要重新导出。
+
+### Floating powers on Vulkan / Vulkan 浮点幂
+
+For negative bases, use an integer exponent when its value comes from a
+field or a kernel argument. A floating exponent known to be an integer at
+code generation time, such as `ti.pow(x, -2.0)`, also works for f32.
+Small constant powers use multiplication and reciprocal. Larger f32 powers
+use the magnitude and the known parity. A runtime floating exponent still
+requires a positive base. A derivative with respect to a real exponent
+requires a positive base even at integer values.
+
+负底数的动态幂请用整数指数。对于 f32，代码生成时可识别的整数值浮点常量
+（如 `-2.0`）也支持负底数。小整数次幂使用乘法和倒数，较大整数次幂按绝对值
+和已知奇偶性求值。运行时浮点指数要求正底数。即使指数恰为整数，对实数指数
+求导也要求正底数。

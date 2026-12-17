@@ -6,6 +6,43 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.vulkan, fast_math=False, offline_cache=False)
+def test_large_integral_float_power_parity():
+    @ti.kernel
+    def large(x: ti.f32) -> ti.types.vector(4, ti.f32):
+        return ti.Vector([x ** 65.0, x ** 66.0, x ** -65.0, x ** -66.0])
+
+    np.testing.assert_array_equal(large(-1.0).to_numpy(), [-1, 1, -1, 1])
+    np.testing.assert_array_equal(large(1.0).to_numpy(), [1, 1, 1, 1])
+
+
+@pytest.mark.parametrize("advanced", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_integral_float_power_at_negative_bases(advanced):
+    ti.cfg.advanced_optimization = advanced
+    values = np.array([-0.25, -2.0, -0.5, 0.5, 0.25], np.float32)
+    x = ti.field(ti.f32, shape=5, needs_grad=True, needs_dual=True)
+    y = ti.field(ti.f32, shape=5, needs_grad=True, needs_dual=True)
+
+    @ti.kernel
+    def power(n: ti.template()):
+        for i in x:
+            y[i] = ti.pow(x[i], n)
+
+    x.from_numpy(values)
+    for n in (-2.0, 3.0, 0.0, 1.0):
+        x.grad.fill(0)
+        y.grad.fill(1)
+        power(n)
+        power.grad(n)
+        expected = n * values ** (n - 1)
+        np.testing.assert_array_equal(y.to_numpy(), values**n)
+        np.testing.assert_array_equal(x.grad.to_numpy(), expected)
+        with ti.ad.FwdMode(loss=y, param=x, seed=[1.0] * len(values)):
+            power(n)
+        np.testing.assert_array_equal(y.dual.to_numpy(), expected)
+
+
 @pytest.mark.parametrize("advanced", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_conditional_integer_power_base_gradients(advanced):

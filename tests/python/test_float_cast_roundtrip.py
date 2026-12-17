@@ -55,6 +55,43 @@ def test_float_cast_roundtrip(wide, narrow, big, small, p):
     np.testing.assert_array_equal(np.signbit(out[:, 0]), np.signbit(out[:, 2]))
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_fp=ti.f32, fast_math=False, offline_cache=False)
+def test_vector_component_roundtrip(tmp_path):
+    if ti.cfg.arch == ti.vulkan and not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
+        pytest.skip("Vulkan requires shaderFloat64")
+
+    @ti.kernel
+    def convert(a: ti.types.ndarray(ti.f64, 1), out: ti.types.ndarray(ti.f64, 2), mid: ti.types.ndarray(ti.f32, 2)):
+        for i in range(a.shape[0]):
+            v = ti.Vector([a[i], ti.f64(0.0)])
+            one = ti.Vector([ti.f64(1.0), ti.f64(0.0)])
+            narrow = ti.Vector([a[i], 0.0], dt=ti.f32)
+            lanes = (narrow[0], ti.math.cconj(v)[0], ti.math.cmul(v, one)[0])
+            for j in ti.static(range(3)):
+                t = lanes[j]
+                mid[i, j] = t
+                out[i, j] = ti.cast(t, ti.f64)
+                out[i, j + 3] = t
+            out[i, 6] = ti.math.cdiv(v, one)[0]
+
+    a = np.array([0.0, 1.0, 1.0 + 2.0**-34, -2.0 - 2.0**-30, 0.5 + 2.0**-40], np.float64)
+    out, mid = np.zeros((len(a), 7), np.float64), np.zeros((len(a), 3), np.float32)
+    convert(a, out, mid)
+    np.testing.assert_array_equal(mid, np.repeat(a.astype(np.float32)[:, None], 3, axis=1))
+    np.testing.assert_array_equal(out[:, :3], mid)
+    np.testing.assert_array_equal(out[:, 3:6], mid)
+    np.testing.assert_array_equal(out[:, 6], a)
+    if ti.cfg.arch == ti.vulkan and shutil.which("spirv-dis"):
+        directory = tmp_path / "lanes"
+        info = ti.tools.export_vulkan_kernel(
+            convert, a, out, mid, directory=directory, validate=bool(shutil.which("spirv-val"))
+        )
+        asm = "\n".join(
+            subprocess.check_output(["spirv-dis", str(directory / s["file"])], text=True) for s in info["shaders"]
+        )
+        assert "NoContraction" in asm
+
+
 def _check_vulkan_conversions(tmp_path, strict):
     if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
         pytest.skip("Vulkan requires f64")

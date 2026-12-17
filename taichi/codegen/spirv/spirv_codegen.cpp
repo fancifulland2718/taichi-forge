@@ -9,6 +9,7 @@
 #include <future>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
@@ -4217,12 +4218,14 @@ class TaskCodegen : public IRVisitor {
         TI_NOT_IMPLEMENTED
       }
     } else if (stmt->op_type == UnaryOpType::cast_value) {
-      const auto *prev = preserve_float_roundtrips_
-                             ? stmt->operand->cast<UnaryOpStmt>()
-                             : nullptr;
-      if (prev && prev->op_type == UnaryOpType::cast_value &&
-          prev->operand->element_type() == dst_dt && is_real(src_dt) &&
-          is_real(dst_dt) && data_type_bits(src_dt) < data_type_bits(dst_dt)) {
+      const auto *prev = stmt->operand->cast<UnaryOpStmt>();
+      // A vector constructor can separate the casts by a store and load of
+      // a local lane. A driver can forward that store during optimization.
+      if (preserve_float_roundtrips_ && is_real(src_dt) && is_real(dst_dt) &&
+          data_type_bits(src_dt) < data_type_bits(dst_dt) &&
+          (stmt->operand->is<LocalLoadStmt>() ||
+           (prev && prev->op_type == UnaryOpType::cast_value &&
+            prev->operand->element_type() == dst_dt))) {
         // Some drivers fold consecutive FConvert instructions to the input.
         // Negating on both sides of the exact widening preserves the rounded
         // value and its zero sign. NoContraction belongs on arithmetic ops.
@@ -4488,6 +4491,45 @@ class TaskCodegen : public IRVisitor {
     return result;
   }
 
+  // Fast compilation can skip the algebraic power simplifier. GLSL Pow
+  // requires a nonnegative base even for an integral floating exponent.
+  bool emit_integral_power(BinaryOpStmt *bin,
+                           spirv::Value base,
+                           spirv::Value exponent,
+                           spirv::Value &out) {
+    const auto *literal = bin->rhs->cast<ConstStmt>();
+    if (!literal || !is_real(bin->element_type()))
+      return false;
+    const double n = literal->val.val_cast_to_float64();
+    if (!std::isfinite(n) || std::trunc(n) != n)
+      return false;
+    auto type = base.stype;
+    if (std::abs(n) > 64) {
+      // Bound shader size even for very large powers. The sign is known
+      // from the parity of the constant, with no runtime parity check.
+      if (data_type_bits(type.dt) > 32)
+        return false;
+      constexpr uint32_t kFAbs = 4, kPow = 26;
+      auto magnitude = ir_->call_glsl450(type, kFAbs, base);
+      out = ir_->call_glsl450(type, kPow, magnitude, exponent);
+      if (std::fmod(n, 2.0) != 0) {
+        auto negative = ir_->lt(base, ir_->get_zero(type));
+        out = ir_->select(negative, ir_->make_value(spv::OpFNegate, type, out), out);
+      }
+      return true;
+    }
+    auto one = ir_->float_immediate_number(type, 1.0);
+    auto factor = n < 0 ? ir_->div(one, base) : base;
+    out = one;
+    for (int bits = int(std::abs(n)); bits; bits >>= 1) {
+      if (bits & 1)
+        out = out.id == one.id ? factor : ir_->mul(out, factor);
+      if (bits > 1)
+        factor = ir_->mul(factor, factor);
+    }
+    return true;
+  }
+
   void visit(BinaryOpStmt *bin) override {
     const auto lhs_name = bin->lhs->raw_name();
     const auto rhs_name = bin->rhs->raw_name();
@@ -4616,6 +4658,10 @@ class TaskCodegen : public IRVisitor {
   }
 
     FLOAT_BINARY_OP_TO_SPIRV_FLOAT_FUNC(atan2, Atan2, 25, 32)
+    else if (op_type == BinaryOpType::pow &&
+             emit_integral_power(bin, lhs_value, rhs_value, bin_value)) {
+      // The result is ready for registration below.
+    }
     FLOAT_BINARY_OP_TO_SPIRV_FLOAT_FUNC(pow, Pow, 26, 32)
 #undef FLOAT_BINARY_OP_TO_SPIRV_FLOAT_FUNC
 
