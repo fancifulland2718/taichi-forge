@@ -20,7 +20,7 @@ from taichi_forge.lang.matrix_ops_utils import (
     square_matrix,
 )
 from taichi_forge.types.annotations import template
-from taichi_forge.types.primitive_types import i64, u64
+from taichi_forge.types.primitive_types import f32, f64, i64, u64
 
 
 @preconditions(arg_at(0, assert_tensor))
@@ -216,9 +216,26 @@ def norm_sqr(mat):
     return sum(mat * mat)
 
 
+@pyfunc
+def _scaled_norm(mat, eps, inverse: template()):
+    # In strict mode move extreme exponents by half the exponent range.
+    # Exact powers of two leave ordinary products and their derivatives
+    # unchanged. Include the additive squared-norm epsilon in the scale.
+    up = f64(static(2.0**512)) if static(mat.element_type() == f64) else f32(static(2.0**64))
+    down = f64(static(2.0**-512)) if static(mat.element_type() == f64) else f32(static(2.0**-64))
+    peak = ops_mod.max(abs(mat).max(), ops_mod.sqrt(abs(eps)))
+    small, large = peak < down * 256, peak > up / 256
+    factor = ops_mod.select(small, up, ops_mod.select(large, down, 1.0))
+    sq = norm_sqr(mat * factor) + (eps * factor) * factor
+    if static(inverse):
+        return ops_mod.rsqrt(sq) * factor
+    return ops_mod.sqrt(sq) * ops_mod.select(small, down, ops_mod.select(large, up, 1.0))
+
+
 @preconditions(arg_at(0, assert_tensor))
 @pyfunc
 def norm(mat, eps=0.0):
+    """Return sqrt(sum(mat * mat) + eps). Strict f32/f64 kernels rescale extreme magnitudes."""
     if static(impl.inside_kernel() and _ti_core.is_integral(mat.element_type())):
         # Keep norm_sqr's integer contract, but form floating norms in the
         # configured real precision before the first product.
@@ -228,14 +245,19 @@ def norm(mat, eps=0.0):
             scaled = ops_mod.cast(mat, float) * (1.0 / 256.0)
             return 256.0 * ops_mod.sqrt(norm_sqr(scaled) + eps * (1.0 / 65536.0))
         return ops_mod.sqrt(norm_sqr(ops_mod.cast(mat, float)) + eps)
+    if static(impl.inside_kernel() and not impl.current_cfg().fast_math and mat.element_type() in (f32, f64)):
+        return _scaled_norm(mat, eps, False)
     return ops_mod.sqrt(norm_sqr(mat) + eps)
 
 
 @preconditions(arg_at(0, assert_tensor))
 @pyfunc
 def norm_inv(mat, eps=0.0):
+    """Return the reciprocal norm with the same scaling policy as norm()."""
     if static(impl.inside_kernel() and _ti_core.is_integral(mat.element_type())):
         return 1.0 / norm(mat, eps)
+    if static(impl.inside_kernel() and not impl.current_cfg().fast_math and mat.element_type() in (f32, f64)):
+        return _scaled_norm(mat, eps, True)
     return ops_mod.rsqrt(norm_sqr(mat) + eps)
 
 

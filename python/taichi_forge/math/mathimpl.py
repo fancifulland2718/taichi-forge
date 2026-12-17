@@ -305,6 +305,10 @@ def normalize(v):
     """Calculates the unit vector in the same direction as the
     original vector `v`.
 
+    For f32/f64 kernels, use `fast_math=False` to protect the squared
+    length against overflow or underflow. Fast math keeps the direct
+    sum of squares. Zero-length vectors have no defined direction.
+
     It's equivalent to the `normalize` function is GLSL.
 
     Args:
@@ -390,6 +394,8 @@ def degrees(x):
         >>> ti.math.degrees(x)
         [-90.000000, 90.000000]
     """
+    if static(x.element_type() == f64):
+        return x * f64(static(180.0 / pi))
     return x * static(180.0 / pi)
 
 
@@ -409,6 +415,8 @@ def radians(x):
         >>> ti.math.radians(x) / pi
         [-0.500000, 0.250000, 0.500000]
     """
+    if static(x.element_type() == f64):
+        return x * f64(static(pi / 180.0))
     return x * static(pi / 180.0)
 
 
@@ -612,6 +620,10 @@ def eye(n: template()):
 @func
 def length(x):
     """Calculate the length of a vector.
+
+    In f32/f64 kernels `fast_math=False` rescales extreme magnitudes
+    before squaring. Fast math keeps the direct sum of squares, which
+    may overflow or underflow even for a representable length.
 
     This function is equivalent to the `length` function in GLSL.
     Args:
