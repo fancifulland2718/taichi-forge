@@ -1370,7 +1370,8 @@ scalar fields.
 Forward and reverse AD use zero derivatives for `floor`, `ceil`, and native
 `round`, and a unit derivative for `fract(x) = x - floor(x)`. These conventions
 extend to the jumps, where ordinary derivatives do not exist. Comparison and
-logical masks have zero tangents. Selected numeric values still propagate
+logical masks and integer bit views used to inspect a sign bit have zero
+tangents. Selected numeric values still propagate
 derivatives. Division reuses the primal quotient and `atan2` normalizes its
 arguments before differentiating. A zero divisor and `atan2(0, 0)` remain
 undefined.

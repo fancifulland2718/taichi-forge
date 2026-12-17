@@ -25,8 +25,10 @@ std::string autodiff_cache_key(const Kernel *kernel) {
     return "";
   auto mode = kernel->autodiff_mode;
   auto key = std::to_string(static_cast<std::size_t>(mode));
-  if (mode == AutodiffMode::kForward || mode == AutodiffMode::kReverse)
+  if (mode == AutodiffMode::kForward)
     key += ":scaled-gradients-v1";
+  if (mode == AutodiffMode::kReverse)
+    key += ":scaled-gradients-v2";
   return key;
 }
 

@@ -1013,6 +1013,16 @@ class ADTransform : public IRVisitor {
     return insert<BinaryOpStmt>(BinaryOpType::div, load(op1), load(op2));
   }
 
+  // Integer bit views (for example, a signed-zero test) are predicates,
+  // not differentiable conversions back to floating point.
+  static bool has_discrete_output(UnaryOpStmt *stmt) {
+    auto op = stmt->op_type;
+    return op == UnaryOpType::floor || op == UnaryOpType::ceil ||
+           op == UnaryOpType::round || op == UnaryOpType::logic_not ||
+           (op == UnaryOpType::cast_bits &&
+            is_integral(stmt->ret_type.get_element_type()));
+  }
+
   struct Atan2Terms {
     Stmt *y;
     Stmt *x;
@@ -1283,9 +1293,7 @@ class MakeAdjoint : public ADTransform {
   }
 
   void visit(UnaryOpStmt *stmt) override {
-    if (stmt->op_type == UnaryOpType::floor ||
-        stmt->op_type == UnaryOpType::ceil ||
-        stmt->op_type == UnaryOpType::round) {
+    if (has_discrete_output(stmt)) {
       // Piecewise constant. Use a zero derivative at jumps as well.
     } else if (stmt->op_type == UnaryOpType::neg) {
       accumulate(stmt->operand, negate(adjoint(stmt)));
@@ -1333,8 +1341,6 @@ class MakeAdjoint : public ADTransform {
           is_real(stmt->operand->ret_type.get_element_type())) {
         accumulate(stmt->operand, adjoint(stmt));
       }
-    } else if (stmt->op_type == UnaryOpType::logic_not) {
-      // do nothing
     } else {
       TI_P(unary_op_type_name(stmt->op_type));
       TI_NOT_IMPLEMENTED;
@@ -1414,30 +1420,53 @@ class MakeAdjoint : public ADTransform {
                                      load(adjoint(stmt))));
   }
 
+  // If both paths end by overwriting the same field element, consume its
+  // seed once before branching. This also keeps the load ordered before the
+  // clear on backends which merge identical stores in divergent branches.
+  Stmt *common_output_seed(IfStmt *branch) {
+    auto output = [](Block *arm) -> GlobalPtrStmt * {
+      if (!arm || arm->statements.empty())
+        return nullptr;
+      auto *store = arm->back()->cast<GlobalStoreStmt>();
+      return store ? store->dest->cast<GlobalPtrStmt>() : nullptr;
+    };
+    auto *a = output(branch->true_statements.get());
+    auto *b = output(branch->false_statements.get());
+    // Identical SSA indices are already in scope outside both arms.
+    if (!a || !b || a->snode != b->snode || a->indices != b->indices ||
+        !a->snode->has_adjoint())
+      return nullptr;
+    auto ptr = insert<GlobalPtrStmt>(a->snode->get_adjoint(), a->indices);
+    ptr->ret_type = a->ret_type;
+    auto seed = insert<GlobalLoadStmt>(ptr);
+    auto zero = insert_const_for_grad(ptr->ret_type.ptr_removed(), ptr, 0);
+    insert<GlobalStoreStmt>(ptr, zero);
+    return seed;
+  }
+
   void visit(IfStmt *if_stmt) override {
     auto new_if = Stmt::make_typed<IfStmt>(if_stmt->cond);
+    auto seed = common_output_seed(if_stmt);
+    auto reverse_arm = [&](Block *arm, Block *reverse) {
+      auto old_current_block = current_block;
+      current_block = reverse;
+      if (seed) {
+        auto *store = arm->back()->as<GlobalStoreStmt>();
+        accumulate(store->val, seed);
+        arm->erase(store);
+      }
+      for (int i = static_cast<int>(arm->statements.size()) - 1; i >= 0; i--)
+        arm->statements[i]->accept(this);
+      current_block = old_current_block;
+    };
     if (if_stmt->true_statements) {
       new_if->set_true_statements(std::make_unique<Block>());
-      auto old_current_block = current_block;
-
-      current_block = new_if->true_statements.get();
-      for (int i = if_stmt->true_statements->statements.size() - 1; i >= 0;
-           i--) {
-        if_stmt->true_statements->statements[i]->accept(this);
-      }
-
-      current_block = old_current_block;
+      reverse_arm(if_stmt->true_statements.get(), new_if->true_statements.get());
     }
     if (if_stmt->false_statements) {
       new_if->set_false_statements(std::make_unique<Block>());
-      auto old_current_block = current_block;
-
-      current_block = new_if->false_statements.get();
-      for (int i = if_stmt->false_statements->statements.size() - 1; i >= 0;
-           i--) {
-        if_stmt->false_statements->statements[i]->accept(this);
-      }
-      current_block = old_current_block;
+      reverse_arm(if_stmt->false_statements.get(),
+                  new_if->false_statements.get());
     }
     insert_grad_stmt(std::move(new_if));
   }
@@ -1959,9 +1988,7 @@ class MakeDual : public ADTransform {
   }
 
   void visit(UnaryOpStmt *stmt) override {
-    if (stmt->op_type == UnaryOpType::floor ||
-        stmt->op_type == UnaryOpType::ceil ||
-        stmt->op_type == UnaryOpType::round) {
+    if (has_discrete_output(stmt)) {
       // Match the reverse-mode convention, including at jumps.
     } else if (stmt->op_type == UnaryOpType::neg) {
       accumulate(stmt, negate(dual(stmt->operand)));
@@ -2009,8 +2036,6 @@ class MakeDual : public ADTransform {
           is_real(stmt->operand->ret_type.get_element_type())) {
         accumulate(stmt, dual(stmt->operand));
       }
-    } else if (stmt->op_type == UnaryOpType::logic_not) {
-      // do nothing
     } else {
       TI_P(unary_op_type_name(stmt->op_type));
       TI_NOT_IMPLEMENTED
