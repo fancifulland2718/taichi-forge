@@ -2493,13 +2493,16 @@ class PrimitiveSequence:
     def index_bounds_check(
         self, indices, upper, *, lower=0, method="auto", workspace=None
     ):
+        # Record the exact integer interval for both replay and AOT export.
+        from math import ceil
+
         if workspace is None:
             workspace = CheckWorkspace(max_items=_shape_numel(indices))
         return self._add_call(
             "check",
             index_bounds_check,
-            (indices, upper),
-            {"lower": lower, "method": method},
+            (indices, ceil(upper)),
+            {"lower": ceil(lower), "method": method},
             workspace,
         )
 
@@ -6500,6 +6503,7 @@ def all_finite(values, *, method="auto", workspace=None):
 
 
 def index_bounds_check(indices, upper, *, lower=0, method="auto", workspace=None):
+    """Count integers outside [lower, upper). Fractional endpoints retain their comparison semantics."""
     return _native_check_count(
         indices,
         check_op="index_oob",

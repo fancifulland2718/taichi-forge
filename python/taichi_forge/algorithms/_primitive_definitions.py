@@ -1,6 +1,7 @@
 """Cold native algorithm semantics, independent of execution and export owners."""
 
 from dataclasses import dataclass, field
+import math
 import struct
 
 from taichi_forge.types.primitive_types import f32, f64, i32, i64, u32, u64
@@ -82,8 +83,9 @@ class CheckDefinition:
     upper: int = 0
 
     def __post_init__(self):
-        object.__setattr__(self, "lower", int(self.lower))
-        object.__setattr__(self, "upper", int(self.upper))
+        # For integer i, lo <= i < hi iff ceil(lo) <= i < ceil(hi).
+        object.__setattr__(self, "lower", math.ceil(self.lower))
+        object.__setattr__(self, "upper", math.ceil(self.upper))
 
     @property
     def value_type(self):
