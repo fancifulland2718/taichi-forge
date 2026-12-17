@@ -59,6 +59,7 @@ _FEATURE_BITS = {
     "cuda_submission_parameters_integer": 41,
     "vulkan_submission_parameters_integer": 42,
     "cuda_submission_parameters_float": 43,
+    "vulkan_submission_parameters_float": 44,
 }
 
 

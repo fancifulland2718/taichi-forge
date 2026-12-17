@@ -37,13 +37,17 @@ def publish_floats(out: ti.types.ndarray(ti.u64, 2), index: ti.i32,
     out[index, 2] = ti.bit_cast(weight, ti.u64)
 
 
-@test_utils.test(arch=ti.cuda, offline_cache=False)
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
 def test_jit_aot_float_submission_abi_and_instances(tmp_path):
     import struct
     from contextlib import ExitStack
     from taichi_forge_runtime import runtime_contract_manifest
 
-    assert runtime_contract_manifest()["features"]["cuda_submission_parameters_float"]
+    backend = ti.lang.impl.current_cfg().arch.name
+    caps = ["spirv_has_int64", "spirv_has_float64"] if backend == "vulkan" else []
+    if caps and not all(ti.lang.impl.get_runtime().prog.get_device_caps().get(c) for c in caps):
+        pytest.skip("Vulkan bit-pattern check needs shaderInt64 and shaderFloat64")
+    assert runtime_contract_manifest()["features"][backend + "_submission_parameters_float"]
     builder = ti.graph.GraphBuilder()
     names = ("out", "index", "alpha", "guard", "weight")
     builder.dispatch(publish_floats,
@@ -53,7 +57,7 @@ def test_jit_aot_float_submission_abi_and_instances(tmp_path):
         ti.graph.Arg(ti.graph.ArgKind.SCALAR, "guard", ti.i32),
         ti.graph.Arg(ti.graph.ArgKind.SCALAR, "weight", ti.f64))
     source = builder.compile()
-    artifact = ti.aot.Module()
+    artifact = ti.aot.Module(caps=caps)
     artifact.add_kernel(publish_floats)
     artifact.add_execution_plan("publish", ExecutionPlan([
         dict(kind="kernel", entry="publish_floats", arguments=list(names))]))
@@ -70,9 +74,14 @@ def test_jit_aot_float_submission_abi_and_instances(tmp_path):
                                     12345, int.from_bytes(struct.pack('<d', weight), 'little'))
         np.testing.assert_array_equal(reference.to_numpy(), expected[lane])
     with ExitStack() as scope:
-        runtime = scope.enter_context(Runtime("cuda"))
+        runtime = scope.enter_context(Runtime(backend))
         module = scope.enter_context(runtime.load_module(tmp_path / "float"))
-        aot_domain = scope.enter_context(runtime.execution_domain(capacity=2))
+        try:
+            aot_domain = scope.enter_context(runtime.execution_domain(capacity=2))
+        except RuntimeError as exc:
+            if backend == "vulkan" and "No independent Vulkan compute queue" in str(exc):
+                pytest.skip(str(exc))
+            raise
         aot_out = runtime.ndarray("u64", (16, 3))
         jit_domain = scope.enter_context(ti.graph.execution_domain(capacity=2))
         jit_out = ti.ndarray(ti.u64, (16, 3))

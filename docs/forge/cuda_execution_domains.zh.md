@@ -312,8 +312,8 @@ ticket = step.submit(values={"epoch": epoch, "simulation_step": step_id,
 组件配置与资源维度仍保持固定。
 支持仅用于重放内核的 `i32/u32/i64/u64` scalar。选择路线前检查 runtime manifest 的
 `cuda_submission_parameters_integer` / `vulkan_submission_parameters_integer`；
-旧 `_u64` 能力项不能证明新增类型可用。CUDA 在 `cuda_submission_parameters_float`
-能力项存在时还支持 `f32/f64`；Vulkan 仍只支持上述整数。初始化阶段使用的 scalar、数组及更小
+旧 `_u64` 能力项不能证明新增类型可用。独立执行域在相应的 `cuda_submission_parameters_float`
+或 `vulkan_submission_parameters_float` 能力项存在时还支持 `f32/f64`。初始化阶段使用的 scalar、数组及更小
 类型在准备时拒绝。名称和数量由调用方声明，每次提交必须完整提供，整数值须在声明
 类型的范围内；不接受 bool。浮点值按声明精度编码，保留负零、无穷与 NaN；算法自身的
 有效值检查仍由调用方负责。特化 bitcode 时，可更新参数保持活值，布局事实与符合条件的

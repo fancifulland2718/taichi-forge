@@ -273,8 +273,9 @@ TI_DLL_EXPORT void TI_API_CALL
 ti_release_vulkan_execution_instance_ext(TiVulkanExecutionInstance instance);
 
 // Cold preparation of a qualified fixed plan. Call ti_initialize_prepared_ext
-// before submission. Mutable parameters are replay-only i32/u32/i64/u64
-// scalars; count=0 freezes every scalar. Commands, parameter pools and sampled
+// before submission. Mutable parameters are replay-only i32/u32/i64/u64/f32/f64
+// scalars. Pass their raw bits, zero extending 32-bit values. A count of zero
+// freezes every scalar. Commands, parameter pools and sampled
 // timestamps stay on the chosen queue. Private offscreen graphics requires a
 // graphics-capable queue family; live writable image, AS and shared sparse
 // contracts remain separate.

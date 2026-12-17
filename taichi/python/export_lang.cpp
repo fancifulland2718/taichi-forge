@@ -8704,6 +8704,8 @@ void export_lang(py::module &m) {
         bool(bitmap & kForgeVulkanSubmissionParameters);
     features["vulkan_submission_parameters_integer"] =
         bool(bitmap & kForgeVulkanSubmissionIntegerParameters);
+    features["vulkan_submission_parameters_float"] =
+        bool(bitmap & kForgeVulkanSubmissionFloatParameters);
     features["vulkan_completion_gpu_timing"] =
         bool(bitmap & kForgeVulkanCompletionGpuTiming);
     features["vulkan_execution_instance_retirement"] =

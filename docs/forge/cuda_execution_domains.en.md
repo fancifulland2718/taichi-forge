@@ -414,9 +414,10 @@ explicit operation arguments; component configuration and resource dimensions
 remain fixed. Replay-only `i32/u32/i64/u64` kernel scalars are supported. Check
 `cuda_submission_parameters_integer` / `vulkan_submission_parameters_integer`
 in the runtime contract manifest before selecting this route; the older `_u64`
-feature alone does not qualify the additional types. CUDA additionally supports
-`f32/f64` when `cuda_submission_parameters_float` is present. Vulkan retains its
-integer-only contract. Scalars also used in initialization, arrays and smaller types are rejected
+feature alone does not qualify the additional types. Independent domains also
+support `f32/f64` when the corresponding `cuda_submission_parameters_float` or
+`vulkan_submission_parameters_float` feature is present.
+Scalars also used in initialization, arrays and smaller types are rejected
 during preparation. Names and count are caller-defined. Every submit requires all
 declared values, within their declared integer range; bool is rejected. Floating
 values are encoded at their declared precision, including signed zero, infinity

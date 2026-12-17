@@ -1584,14 +1584,15 @@ static TiPreparedExecution prepare_execution_plan_impl(
          argument->second->value.scalar.type != TI_DATA_TYPE_I64 &&
          argument->second->value.scalar.type != TI_DATA_TYPE_U32 &&
          argument->second->value.scalar.type != TI_DATA_TYPE_I32 &&
-         !(rt.arch == taichi::Arch::cuda &&
+         !((rt.arch == taichi::Arch::cuda ||
+            (domain && rt.arch == taichi::Arch::vulkan)) &&
            (argument->second->value.scalar.type == TI_DATA_TYPE_F32 ||
             argument->second->value.scalar.type == TI_DATA_TYPE_F64))) ||
         !plan.replay_bindings.count(name) ||
         plan.initialization_bindings.count(name))
       throw MemoryBindingError(
           "Submission parameters require replay-only i32/u32/i64/u64 "
-          "scalars (also f32/f64 on CUDA): " +
+          "scalars (also f32/f64 on CUDA or an independent Vulkan domain): " +
           name);
   }
   std::unordered_set<std::string> patched_parameters;

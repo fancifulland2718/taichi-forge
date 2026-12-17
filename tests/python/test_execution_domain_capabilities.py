@@ -25,6 +25,7 @@ VULKAN_NAMES = (
     "vulkan_jit_graph_execution_domains",
     "vulkan_submission_parameters_u64",
     "vulkan_submission_parameters_integer",
+    "vulkan_submission_parameters_float",
     "vulkan_completion_gpu_timing",
     "vulkan_execution_instance_retirement",
     "vulkan_execution_domain_while",
