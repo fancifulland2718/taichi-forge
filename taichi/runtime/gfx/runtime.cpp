@@ -720,13 +720,21 @@ UPipeline create_task_pipeline(Device &device,
                                const TaichiKernelAttributes &kernel,
                                size_t task_index,
                                PipelineCache *cache) {
+  const auto &task_name = kernel.tasks_attribs[task_index].name;
+  const auto describe = [&](const char *reason) {
+    return fmt::format("kernel '{}', task {} ('{}'): {}", kernel.name,
+                       task_index, task_name, reason);
+  };
   try {
-    return create_compute_pipeline_checked(
-        device, source, kernel.tasks_attribs[task_index].name, cache);
+    return create_compute_pipeline_checked(device, source, task_name, cache);
   } catch (const BackendRuntimeError &error) {
-    throw BackendRuntimeError(error.backend(), error.backend_code(), error.operation(),
-                              fmt::format("kernel '{}', task {}: {}", kernel.name,
-                                          task_index, error.what()));
+    throw BackendRuntimeError(error.backend(), error.backend_code(),
+                              error.operation(), describe(error.what()));
+  } catch (const std::invalid_argument &error) {
+    // Reflection can reject a layout before the backend creates a pipeline.
+    throw std::invalid_argument(describe(error.what()));
+  } catch (const std::runtime_error &error) {
+    throw std::runtime_error(describe(error.what()));
   }
 }
 

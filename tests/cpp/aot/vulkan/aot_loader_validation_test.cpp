@@ -1,4 +1,9 @@
 #include "gtest/gtest.h"
+#include "taichi/codegen/spirv/spirv_ir_builder.h"
+#include "taichi/rhi/vulkan/vulkan_device.h"
+#include "taichi/rhi/vulkan/vulkan_device_creator.h"
+#include "taichi/rhi/vulkan/vulkan_loader.h"
+#include "taichi/runtime/gfx/aot_graph_data.h"
 #include "taichi/runtime/gfx/aot_metadata_rows.h"
 #include "taichi/runtime/gfx/aot_module_loader_impl.h"
 
@@ -84,6 +89,78 @@ TEST(GfxAotValidation, ExposesRequiredCapabilities) {
             0x10300);
   EXPECT_EQ(module->get_required_caps().get(DeviceCapability::spirv_has_int64),
             1);
+}
+
+TEST(GfxAotValidation, StorageLimitPreservesFirstFailureAtThirdTask) {
+  if (!vulkan::is_vulkan_api_available())
+    GTEST_SKIP();
+  vulkan::VulkanDeviceCreator creator(vulkan::VulkanDeviceCreator::Params{});
+  gfx::GfxRuntime::Params params;
+  params.device = creator.device();
+  gfx::GfxRuntime runtime(params);
+  gfx::GfxRuntime::RegisterParams reg;
+  reg.kernel_attribs.name = "reset_buffers";
+  DeviceCapabilityConfig caps;
+  caps.set(DeviceCapability::spirv_version, 0x10300);
+  for (int i = 0; i < 3; ++i) {
+    auto &task = reg.kernel_attribs.tasks_attribs.emplace_back();
+    task.name = "unified_fixture_" + std::to_string(i);
+    task.task_type = OffloadedTaskType::serial;
+    task.advisory_total_num_threads = task.advisory_num_threads_per_group = 1;
+    spirv::IRBuilder ir(Arch::vulkan, &caps);
+    ir.init_header();
+    if (i == 2) {
+      ir.buffer_argument(ir.u32_type(), 0, 0, "temporary");
+      task.buffer_binds = {{spirv::TaskAttributes::BufferType::GlobalTmps, 0}};
+    }
+    const auto fn = ir.new_function();
+    ir.start_function(fn);
+    ir.make_inst(spv::OpReturn);
+    ir.make_inst(spv::OpFunctionEnd);
+    ir.commit_kernel_function(fn, "main", {}, {1, 1, 1});
+    reg.task_spirv_source_codes.push_back(ir.finalize());
+  }
+
+  auto &limits = creator.device()->vk_caps();
+  const auto original = limits;
+  const auto kernels = runtime.debug_registered_kernel_count();
+  const auto pipelines = runtime.debug_unique_pipeline_count();
+  for (bool uab : {false, true}) {
+    if (uab && !original.descriptor_update_after_bind)
+      continue;
+    gfx::AotKernelRegistration registration;
+    // Only task 2 needs a descriptor. Reduce the effective limits on this
+    // private device for one request, then retry with normal device limits.
+    limits.descriptor_update_after_bind = uab;
+    limits.max_per_stage_descriptor_storage_buffers = 0;
+    if (uab)
+      limits.max_per_stage_descriptor_update_after_bind_storage_buffers = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      try {
+        registration.get(runtime, reg);
+        FAIL() << "A partially constructed kernel must not be published";
+      } catch (const std::invalid_argument &error) {
+        const std::string reason = error.what();
+        EXPECT_NE(
+            reason.find("kernel 'reset_buffers', task 2 ('unified_fixture_2')"),
+            std::string::npos)
+            << reason;
+        EXPECT_NE(reason.find("storage-buffer descriptors"), std::string::npos);
+        EXPECT_NE(reason.find(uab ? "total required=1, available=0"
+                                  : "ordinary required=1, available=0"),
+                  std::string::npos) << reason;
+        EXPECT_NE(reason.find(uab ? "update-after-bind count=1"
+                                  : "update-after-bind count=0"),
+                  std::string::npos) << reason;
+      }
+      limits = original;
+      EXPECT_EQ(runtime.debug_registered_kernel_count(), kernels);
+      EXPECT_EQ(runtime.debug_unique_pipeline_count(), pipelines);
+    }
+  }
+  gfx::AotKernelRegistration fresh;
+  EXPECT_NO_THROW(fresh.get(runtime, reg));
+  EXPECT_EQ(runtime.debug_registered_kernel_count(), kernels + 1);
 }
 
 TEST(GfxAotValidation, DescriptorOffsetsRequireVersionAndMatchingLayout) {

@@ -611,18 +611,28 @@ void VulkanPipeline::create_descriptor_set_layout(const Params &params) {
       }
     }
     const auto &limits = ti_device_.vk_caps();
+    const auto sampled_image_limit =
+        std::min({limits.max_per_stage_descriptor_sampled_images,
+                  limits.max_descriptor_set_sampled_images,
+                  limits.max_per_stage_descriptor_samplers,
+                  limits.max_descriptor_set_samplers});
     RHI_THROW_UNLESS(
-        stage_sampled_images <= limits.max_per_stage_descriptor_sampled_images &&
-            stage_sampled_images <= limits.max_descriptor_set_sampled_images &&
-            stage_sampled_images <= limits.max_per_stage_descriptor_samplers &&
-            stage_sampled_images <= limits.max_descriptor_set_samplers,
-        std::invalid_argument(
+        stage_sampled_images <= sampled_image_limit,
+        std::invalid_argument(fmt::format(
             "Shader combined image-sampler descriptors exceed Vulkan device "
-            "limits"));
+            "limits: required={}, available={} (sampled images per-stage={}, "
+            "layout={}, samplers per-stage={}, layout={})",
+            stage_sampled_images, sampled_image_limit,
+            limits.max_per_stage_descriptor_sampled_images,
+            limits.max_descriptor_set_sampled_images,
+            limits.max_per_stage_descriptor_samplers,
+            limits.max_descriptor_set_samplers)));
     RHI_THROW_UNLESS(
         stage_resources <= limits.max_per_stage_resources,
-        std::invalid_argument(
-            "Shader descriptor resources exceed the Vulkan per-stage limit"));
+        std::invalid_argument(fmt::format(
+            "Shader descriptor resources exceed the Vulkan per-stage limit: "
+            "required={}, available={}",
+            stage_resources, limits.max_per_stage_resources)));
 
     for (SpvReflectDescriptorSet *desc_set : desc_sets) {
       uint32_t set_index = desc_set->set;
@@ -802,21 +812,27 @@ void VulkanPipeline::create_descriptor_set_layout(const Params &params) {
     if (!update_after_bind)
       storage_without_update_after_bind += storage;
   }
+  const auto ordinary_stage = caps.max_per_stage_descriptor_storage_buffers;
+  const auto ordinary_set = caps.max_descriptor_set_storage_buffers;
+  const auto uab_stage =
+      caps.max_per_stage_descriptor_update_after_bind_storage_buffers;
+  const auto uab_set =
+      caps.max_descriptor_set_update_after_bind_storage_buffers;
+  const auto ordinary_limit = std::min(ordinary_stage, ordinary_set);
+  const auto total_limit = std::min(std::max(ordinary_stage, uab_stage),
+                                    std::max(ordinary_set, uab_set));
   RHI_THROW_UNLESS(
-      storage_without_update_after_bind <=
-              caps.max_per_stage_descriptor_storage_buffers &&
-          storage_without_update_after_bind <=
-              caps.max_descriptor_set_storage_buffers &&
-          storage_total <=
-              std::max(
-                  caps.max_per_stage_descriptor_storage_buffers,
-                  caps.max_per_stage_descriptor_update_after_bind_storage_buffers) &&
-          storage_total <=
-              std::max(
-                  caps.max_descriptor_set_storage_buffers,
-                  caps.max_descriptor_set_update_after_bind_storage_buffers),
-      std::invalid_argument(
-          "Merged storage-buffer descriptors exceed Vulkan device limits"));
+      storage_without_update_after_bind <= ordinary_limit &&
+          storage_total <= total_limit,
+      std::invalid_argument(fmt::format(
+          "Merged storage-buffer descriptors exceed Vulkan device limits: "
+          "ordinary required={}, available={} (per-stage={}, layout={}), "
+          "total required={}, available={} (update-after-bind count={}, "
+          "per-stage={}, layout={})",
+          storage_without_update_after_bind, ordinary_limit, ordinary_stage,
+          ordinary_set, storage_total, total_limit,
+          storage_total - storage_without_update_after_bind, uab_stage,
+          uab_set)));
 
   // A program can have no binding sets at all.
   if (set_templates_.size()) {
