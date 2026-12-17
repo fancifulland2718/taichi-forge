@@ -1,5 +1,8 @@
 from taichi_forge.lang import ops
+from taichi_forge.lang.impl import static
 from taichi_forge.lang.kernel_impl import func
+from taichi_forge.lang.matrix import Vector
+from taichi_forge.types.primitive_types import f32, f64, i32, i64
 
 from .mathimpl import dot, vec2
 
@@ -47,6 +50,14 @@ def cconj(z):
 
 
 @func
+def _scaled_reciprocal(z):
+    # For nonzero z the squared length of u lies in [1, 2].
+    scale = abs(z).max()
+    u = z / scale
+    return Vector([u[0], -u[1]]) / dot(u, u), scale
+
+
+@func
 def cdiv(z1, z2):
     """Performs complex division between two 2d vectors.
 
@@ -68,9 +79,13 @@ def cdiv(z1, z2):
     Returns:
         :class:`~taichi_forge.math.vec2`: the complex division of `z1 / z2`.
     """
-    x1, y1 = z1[0], z1[1]
-    x2, y2 = z2[0], z2[1]
-    return vec2(x1 * x2 + y1 * y2, -x1 * y2 + x2 * y1) / dot(z2, z2)
+    inverse, scale = _scaled_reciprocal(z2)
+    # Divide large operands before forming products. For a small divisor,
+    # avoid expanding the numerator past its range before cancellation.
+    divisor = ops.max(scale, ops.min(1.0, abs(z1).max()))
+    a, b = z1 / divisor
+    c, d = inverse
+    return Vector([a * c - b * d, a * d + b * c]) / (scale / divisor)
 
 
 @func
@@ -78,9 +93,8 @@ def csqrt(z):
     """Returns the complex square root of a 2d vector `z`, so that
     if `w^2=z`, then `w = csqrt(z)`.
 
-    Among the two square roots of `z`, if their real parts are non-zero,
-    the one with positive real part is returned. If both their real parts
-    are zero, the one with non-negative imaginary part is returned.
+    The principal square root has nonnegative real part. On the negative
+    real axis the sign of the imaginary zero selects the side of the cut.
 
     Args:
         z (:class:`~taichi_forge.math.vec2`): The input.
@@ -95,12 +109,23 @@ def csqrt(z):
     Returns:
         :class:`~taichi_forge.math.vec2`: The complex square root.
     """
-    result = vec2(0.0)
-    if any(z):
-        r = ops.sqrt(z.norm())
-        a = ops.atan2(z[1], z[0])
-        result = r * vec2(ops.cos(a / 2.0), ops.sin(a / 2.0))
-
+    scale = abs(z).max()
+    result = z * 0.0
+    if scale > 0:
+        u = z / scale
+        # Compute the larger component without cancellation and recover
+        # the smaller from 2 * real * imag = z.imag.
+        large = ops.sqrt(scale) * ops.sqrt(0.5 * (ops.sqrt(dot(u, u)) + abs(u[0])))
+        small = z[1] / (2 * large)
+        if z[0] < 0:
+            negative = False
+            if static(z.element_type() == f64):
+                negative = ops.bit_cast(z[1], i64) < 0
+            else:
+                negative = ops.bit_cast(ops.cast(z[1], f32), i32) < 0
+            result = Vector([abs(small), ops.select(negative, -large, large)])
+        else:
+            result = Vector([large, small])
     return result
 
 
@@ -121,7 +146,8 @@ def cinv(z):
     Returns:
         :class:`~taichi_forge.math.vec2`: The reciprocal of `z`.
     """
-    return cconj(z) / dot(z, z)
+    inverse, scale = _scaled_reciprocal(z)
+    return inverse / scale
 
 
 @func
@@ -179,8 +205,8 @@ def clog(z):
     """Returns the complex logarithm of `z`, so that if :math:`e^w = z`,
     then :math:`log(z) = w`.
 
-    `z` is a 2d vector treated as a complex number. The argument of :math:`w`
-    lies in the range (-pi, pi].
+    `z` is a 2d vector treated as a complex number. The imaginary part
+    lies in [-pi, pi], following the signed zero convention of atan2.
 
     Args:
         z (:class:`~taichi_forge.math.vec2`): The input.
@@ -195,9 +221,10 @@ def clog(z):
     Returns:
         :class:`~taichi_forge.math.vec2`: The logarithm of `z`.
     """
-    ang = ops.atan2(z[1], z[0])
-    r2 = dot(z, z)
-    return vec2(ops.log(r2) / 2.0, ang)
+    scale = abs(z).max()
+    u = z / ops.select(scale == 0, 1.0, scale)
+    radius = ops.log(scale) + 0.5 * ops.log(dot(u, u))
+    return Vector([radius, ops.atan2(u[1], u[0])])
 
 
 __all__ = ["cconj", "cdiv", "cexp", "cinv", "clog", "cmul", "cpow", "csqrt"]
