@@ -86,6 +86,7 @@ std::string vulkan_device_identity_json(const VulkanDevice &device) {
   JsonObject result;
   auto &r = result.inner;
   r["device_name"] = JsonValue(props.deviceName);
+  r["shared_atomic64_disabled"] = JsonValue(device.disable_shared_atomic64());
   r[VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME] =
       vulkan_atomic_float_diagnostics(device.vk_caps());
   r["selected_device_index"] =

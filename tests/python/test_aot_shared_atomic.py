@@ -86,6 +86,7 @@ def test_aot_shared_float_atomic_storage(tmp_path, dtype):
         )
         if any(not caps.get(cap, 0) for cap in base):
             pytest.skip("f64 shared CAS requires float64 and int64 atomics")
+        blocked = dtype == ti.f64 and ti.tools.vulkan_runtime_diagnostics()["device"]["shared_atomic64_disabled"]
         add = "spirv_has_shared_atomic_float_add" if dtype == ti.f32 else "spirv_has_shared_atomic_float64_add"
         minmax = "spirv_has_shared_atomic_float_minmax" if dtype == ti.f32 else "spirv_has_shared_atomic_float64_minmax"
         profiles = [base]
@@ -111,6 +112,10 @@ def test_aot_shared_float_atomic_storage(tmp_path, dtype):
                 runtime.load_module(artifact) as loaded,
                 closing(runtime.ndarray(str(dtype), [3])) as output,
             ):
+                if blocked:
+                    with pytest.raises(RuntimeError, match="Vulkan Workgroup 64-bit atomic"):
+                        loaded.kernel("reduce").prepare(output, Scalar(str(dtype), 1))
+                    continue
                 for scale in (1, 0, 2):
                     scalar = Scalar(str(dtype), scale)
                     with closing(loaded.kernel("reduce").prepare(output, scalar)) as call:

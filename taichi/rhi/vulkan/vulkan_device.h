@@ -1488,6 +1488,10 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
     return vk_device_properties_;
   }
 
+  bool disable_shared_atomic64() const {
+    return disable_shared_atomic64_;
+  }
+
   // Profiler support
   void profiler_reserve_samplers(size_t count) {
     std::lock_guard<std::mutex> lock(profiler_mutex_);
@@ -1552,6 +1556,7 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
   std::atomic<bool> graphics_quarantined_{false};
   VulkanCapabilities vk_caps_;
   VkPhysicalDeviceProperties vk_device_properties_;
+  bool disable_shared_atomic64_{false};
 
   VkInstance instance_{VK_NULL_HANDLE};
   vkapi::DeviceHandle device_;

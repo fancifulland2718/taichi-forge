@@ -29,6 +29,7 @@
 #include "taichi/rhi/vulkan/vulkan_present_policy.h"
 #include "taichi/system/profiler.h"
 #include "taichi/rhi/common/spirv_capability.h"
+#include "taichi/rhi/vulkan/vulkan_atomic_policy.h"
 #include "external/SPIRV-Headers/include/spirv/unified1/spirv.hpp"
 
 #include "spirv_reflect.h"
@@ -491,6 +492,18 @@ void VulkanPipeline::create_descriptor_set_layout(const Params &params) {
 
     validate_mesh_shader_limits(code_view.data, code_view.size, entry->id,
                                 code_view.stage, ti_device_.vk_caps());
+    if (ti_device_.disable_shared_atomic64() &&
+        code_view.stage == VK_SHADER_STAGE_COMPUTE_BIT) {
+      if (const char *op = shared_atomic64_opcode(
+              code_view.data, code_view.size / sizeof(uint32_t))) {
+        const auto &props = ti_device_.get_vk_physical_device_props();
+        throw std::runtime_error(fmt::format(
+            "Vulkan Workgroup 64-bit atomic Op{} disabled for '{}' on "
+            "{:04x}:{:04x} (driverVersion={}, TI_VULKAN_DISABLE_SHARED_ATOMIC64). "
+            "Use a non-atomic shared reduction or a supported buffer operation.",
+            op, name_, props.vendorID, props.deviceID, props.driverVersion));
+      }
+    }
 
     if (bind_point_ == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR ||
         bind_point_ == VK_PIPELINE_BIND_POINT_GRAPHICS) {
@@ -3044,6 +3057,12 @@ void VulkanDevice::init_vulkan_structs(Params &params) {
 
   device_.instance_functions().vkGetPhysicalDeviceProperties(
       physical_device_, &vk_device_properties_);
+  // LX PRO has reported silent FP64 errors and crashes on the shared U64
+  // CAS path. The package version is not a Vulkan driverVersion encoding.
+  const bool lx_pro = vk_device_properties_.vendorID == 0x4c54 &&
+                      vk_device_properties_.deviceID == 0x5004;
+  disable_shared_atomic64_ =
+      get_environ_config("TI_VULKAN_DISABLE_SHARED_ATOMIC64", lx_pro) != 0;
 }
 
 VulkanDevice::~VulkanDevice() {

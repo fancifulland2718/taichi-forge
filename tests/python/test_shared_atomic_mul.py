@@ -67,6 +67,10 @@ def test_shared_product_and_old_values(tmp_path, dtype, scalar):
             available = ti.lang.impl.get_runtime().prog.get_device_caps()
             if not all(available.get(name) for name in caps):
                 pytest.skip("Vulkan device lacks shared 64-bit CAS or required scalar types")
+            if ti.tools.vulkan_runtime_diagnostics()["device"]["shared_atomic64_disabled"]:
+                with pytest.raises(RuntimeError, match="Vulkan Workgroup 64-bit atomic"):
+                    multiply(state, factors, previous)
+                return
         module = ti.aot.Module(caps=caps)
         module.add_kernel(multiply)
         path = tmp_path / "shared-product.tcm"
