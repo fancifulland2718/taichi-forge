@@ -863,11 +863,14 @@ class UnitWriter final : public IRVisitor {
             fp ? b_.CreateFDiv(x, y)
                : (signed_int ? b_.CreateSDiv(x, y) : b_.CreateUDiv(x, y));
         break;
+      case BinaryOpType::mod:
+        values_[s] = signed_int ? b_.CreateSRem(x, y) : b_.CreateURem(x, y);
+        break;
       case BinaryOpType::cmp_eq:
         values_[s] = compare(P::FCMP_OEQ, P::ICMP_EQ, P::ICMP_EQ);
         break;
       case BinaryOpType::cmp_ne:
-        values_[s] = compare(P::FCMP_ONE, P::ICMP_NE, P::ICMP_NE);
+        values_[s] = compare(P::FCMP_UNE, P::ICMP_NE, P::ICMP_NE);
         break;
       case BinaryOpType::cmp_lt:
         values_[s] = compare(P::FCMP_OLT, P::ICMP_SLT, P::ICMP_ULT);

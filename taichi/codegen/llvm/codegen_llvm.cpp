@@ -929,8 +929,11 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
           builder->CreateUDiv(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
     }
   } else if (op == BinaryOpType::mod) {
-    llvm_val[stmt] =
-        builder->CreateSRem(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+    auto *lhs = llvm_val[stmt->lhs];
+    auto *rhs = llvm_val[stmt->rhs];
+    llvm_val[stmt] = is_signed(stmt->ret_type.get_element_type())
+                         ? builder->CreateSRem(lhs, rhs)
+                         : builder->CreateURem(lhs, rhs);
   } else if (op == BinaryOpType::logical_and) {
     auto *lhs = builder->CreateIsNotNull(llvm_val[stmt->lhs]);
     auto *rhs = builder->CreateIsNotNull(llvm_val[stmt->rhs]);
@@ -1108,7 +1111,7 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
       }
     } else if (op == BinaryOpType::cmp_ne) {
       if (is_real(input_type.get_element_type())) {
-        cmp = builder->CreateFCmpONE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+        cmp = builder->CreateFCmpUNE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
       } else {
         cmp = builder->CreateICmpNE(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
       }

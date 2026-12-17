@@ -39,6 +39,53 @@ def test_unified_cpu_export_without_standalone_runtime(tmp_path):
     assert output.to_numpy().tolist() == [3, 4, 5, 6]
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_unified_preserves_remainder_sign_and_unordered_comparison(tmp_path):
+    from contextlib import ExitStack, closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def evaluate(a: ti.types.ndarray(ti.u32, 1), b: ti.types.ndarray(ti.u32, 1),
+                 x: ti.types.ndarray(ti.f64, 1), y: ti.types.ndarray(ti.f64, 1),
+                 result: ti.types.ndarray(ti.u32, 1), flags: ti.types.ndarray(ti.i32, 2)):
+        for i in range(a.shape[0]):
+            result[i] = ti.raw_mod(a[i], b[i])
+            flags[i, 0] = ti.raw_mod(ti.i32(a[i]), 7)
+            flags[i, 1] = x[i] != y[i]
+            flags[i, 2] = x[i] != x[i]
+            flags[i, 3] = x[i] != 0.0
+            flags[i, 4] = ti.math.isinf(x[i])
+
+    package = ti.aot.Module(artifact_format="unified-bc-library")
+    package.add_kernel(evaluate)
+    path = tmp_path / "arithmetic.tcm"
+    package.archive(str(path))
+    arch = ti.lang.impl.current_cfg().arch.name
+    ti.reset()
+
+    maximum = 2**32 - 1
+    a = np.array([maximum, 1, maximum - 1, 2**31, 7], np.uint32)
+    b = np.array([7, maximum, 5, maximum, 3], np.uint32)
+    values = np.array([np.nan, 0.0, -np.inf, 1e300, 1.0], np.float64)
+    with ExitStack() as stack:
+        runtime = stack.enter_context(Runtime(arch))
+        library = stack.enter_context(runtime.load_module(path))
+        arrays = [stack.enter_context(closing(runtime.ndarray(dtype, shape))) for dtype, shape in (
+            ("u32", (5,)), ("u32", (5,)), ("f64", (5,)), ("f64", (5,)), ("u32", (5,)), ("i32", (5, 5)),
+        )]
+        with library.kernel("evaluate").bind(*arrays).prepare(specialize=True) as prepared:
+            for shift in (0, 1):
+                x, y = np.roll(values, shift), np.roll(values, shift + 1)
+                for target, data in zip(arrays, (a, b, x, y)):
+                    target.write(data.tobytes())
+                prepared.submit().wait()
+                np.testing.assert_array_equal(np.frombuffer(arrays[4].read(), np.uint32), a % b)
+                expected = np.column_stack((np.fmod(a.view(np.int32), 7), x != y, x != x, x != 0, np.isinf(x)))
+                np.testing.assert_array_equal(np.frombuffer(arrays[5].read(), np.int32).reshape(5, 5), expected)
+
+
 def test_shared_array_contract_key_survives_producer_cache_round_trip():
     from taichi_forge.aot._component import _ComponentCode, _digest
 

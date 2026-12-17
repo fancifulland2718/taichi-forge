@@ -1259,9 +1259,10 @@ class KernelReader {
           return block.push_back<UnaryOpStmt>(UnaryOpType::neg, converted);
         return converted;
       }
-      case I::UDiv: {
-        auto type = scalar_type(inst.getType(), false);
-        return block.push_back<BinaryOpStmt>(BinaryOpType::div, cast(block, arg(0), type),
+      case I::UDiv: case I::URem: case I::SRem: {
+        auto type = scalar_type(inst.getType(), inst.getOpcode() == I::SRem);
+        auto op = inst.getOpcode() == I::UDiv ? BinaryOpType::div : BinaryOpType::mod;
+        return block.push_back<BinaryOpStmt>(op, cast(block, arg(0), type),
                                              cast(block, arg(1), type));
       }
       case I::Add: case I::FAdd: return binary(BinaryOpType::add);
@@ -1288,7 +1289,10 @@ class KernelReader {
         using P = llvm::CmpInst;
         switch (llvm::cast<P>(inst).getPredicate()) {
           case P::ICMP_EQ: case P::FCMP_OEQ: return binary(BinaryOpType::cmp_eq);
-          case P::ICMP_NE: case P::FCMP_ONE: return binary(BinaryOpType::cmp_ne);
+          // Earlier Forge bitcode wrote ONE for !=. UNE also represents a
+          // float-to-bool conversion when its second operand is zero.
+          case P::ICMP_NE: case P::FCMP_ONE: case P::FCMP_UNE:
+            return binary(BinaryOpType::cmp_ne);
           case P::ICMP_SLT: case P::FCMP_OLT: return binary(BinaryOpType::cmp_lt);
           case P::ICMP_SLE: case P::FCMP_OLE: return binary(BinaryOpType::cmp_le);
           case P::ICMP_SGT: case P::FCMP_OGT: return binary(BinaryOpType::cmp_gt);
@@ -1301,10 +1305,6 @@ class KernelReader {
                       pred == P::ICMP_UGT ? BinaryOpType::cmp_gt : BinaryOpType::cmp_ge;
             return block.push_back<BinaryOpStmt>(op, cast(block, arg(0), type), cast(block, arg(1), type));
           }
-          case P::FCMP_UNE:
-            if (auto *zero = llvm::dyn_cast<llvm::Constant>(inst.getOperand(1)); zero && zero->isNullValue())
-              return cast(block, arg(0), scalar_type(inst.getType()));
-            break;
           default: break;
         }
         break;
