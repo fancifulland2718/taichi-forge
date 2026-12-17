@@ -28,7 +28,7 @@ from taichi_forge.lang.ops import (
     tanh,
 )
 from taichi_forge.types import matrix, template, vector
-from taichi_forge.types.primitive_types import f64, u32, u64
+from taichi_forge.types.primitive_types import f32, f64, u32, u64
 
 from .rotation import rot_by_axis, rot_yaw_pitch_roll, rotation2d, rotation3d
 
@@ -630,6 +630,15 @@ def inverse(mat):  # pylint: disable=R1710
 
 
 @func
+def _magnitude_and_infinity_bits(x):
+    # Dispatch on the expression's element type, including vector lanes.
+    # Widening f16 to f32 preserves its classification.
+    if static(x.element_type() == f64):
+        return ops.bit_cast(x, u64) & u64(0x7FFFFFFFFFFFFFFF), u64(0x7FF0000000000000)
+    return ops.bit_cast(ops.cast(x, f32), u32) & 0x7FFFFFFF, 0x7F800000
+
+
+@func
 def isinf(x):
     """Determines whether the parameter is positive or negative infinity, element-wise.
 
@@ -645,14 +654,8 @@ def isinf(x):
     Returns:
         For each element i of the result, returns 1 if x[i] is posititve or negative floating point infinity and 0 otherwise.
     """
-    ftype = impl.get_runtime().default_fp
-    fx = ops.cast(x, ftype)
-    if static(ftype == f64):
-        y = ops.bit_cast(fx, u64)
-        return (ops.cast(y >> 32, u32) & 0x7FFFFFFF) == 0x7FF00000 and (ops.cast(y, u32) == 0)
-
-    y = ops.bit_cast(fx, u32)
-    return (y & 0x7FFFFFFF) == 0x7F800000
+    magnitude, infinity = _magnitude_and_infinity_bits(x)
+    return magnitude == infinity
 
 
 @func
@@ -671,14 +674,8 @@ def isnan(x):
     Returns:
         For each element i of the result, returns 1 if x[i] is posititve or negative floating point NaN (Not a Number) and 0 otherwise.
     """
-    ftype = impl.get_runtime().default_fp
-    fx = ops.cast(x, ftype)
-    if static(ftype == f64):
-        y = ops.bit_cast(fx, u64)
-        return (ops.cast(y >> 32, u32) & 0x7FFFFFFF) + (ops.cast(y, u32) != 0) > 0x7FF00000
-
-    y = ops.bit_cast(fx, u32)
-    return (y & 0x7FFFFFFF) > 0x7F800000
+    magnitude, infinity = _magnitude_and_infinity_bits(x)
+    return magnitude > infinity
 
 
 @func

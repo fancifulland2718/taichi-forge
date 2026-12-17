@@ -1,5 +1,6 @@
 import errno
 
+import numpy as np
 import pytest
 
 import taichi_forge as ti
@@ -40,6 +41,38 @@ def check_epsilon_equal(mat_cal, mat_ref, epsilon) -> int:
 @test_utils.test()
 def test_inf_nan_f32(dt):
     _test_inf_nan(dt)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_fp=ti.f32, fast_math=False, offline_cache=False)
+def test_classify_mixed_precision_default_f32():
+    _classify_mixed_precision()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_fp=ti.f64, fast_math=False, offline_cache=False)
+def test_classify_mixed_precision_default_f64():
+    _classify_mixed_precision()
+
+
+def _classify_mixed_precision():
+    @ti.kernel
+    def classify(a: ti.types.ndarray(ti.f64, 1), b: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.i32, 2)):
+        for i in a:
+            v = ti.Vector([a[i], -a[i]])
+            out[i, 0] = isinf(a[i])
+            out[i, 1] = isnan(a[i])
+            out[i, 2] = isinf(b[i])
+            out[i, 3] = isnan(b[i])
+            out[i, 4] = isinf(v)[1]
+            out[i, 5] = isnan(v)[0]
+
+    low_payload_nan = np.array([0x7FF0000000000001], np.uint64).view(np.float64)[0]
+    positive = [np.finfo(np.float32).max, 2.0**128, 1e40, 1e100, 1e300, np.finfo(np.float64).max]
+    a = np.array([0, 1, -2, *positive, *(-x for x in positive), inf, -inf, nan, low_payload_nan], np.float64)
+    b = np.resize(np.array([inf, -inf, nan, 0, 1, np.finfo(np.float32).max], np.float32), a.shape)
+    out = np.empty((len(a), 6), np.int32)
+    classify(a, b, out)
+    expected = [np.isinf(a), np.isnan(a), np.isinf(b), np.isnan(b), np.isinf(a), np.isnan(a)]
+    np.testing.assert_array_equal(out, np.column_stack(expected))
 
 
 @test_utils.test()
