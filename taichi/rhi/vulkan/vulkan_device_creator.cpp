@@ -1,6 +1,8 @@
 #include "taichi/rhi/vulkan/vulkan_device_creator.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -19,6 +21,29 @@ namespace taichi::lang {
 namespace vulkan {
 
 namespace {
+
+constexpr uint32_t kNvidiaVendorId = 0x10de;
+
+// On Windows (observed on 610.88), enabling acceleration structures in
+// vkCreateDevice enters the NVIDIA driver's CUDA component. With no visible
+// ordinal it can crash before returning a VkResult. No CUDA probe is needed.
+bool masked_nvidia_ray_driver(uint32_t vendor, uint32_t nvidia_device_count) {
+#if defined(_WIN32)
+  if (vendor == kNvidiaVendorId) {
+    const char *mask = std::getenv("CUDA_VISIBLE_DEVICES");
+    if (mask && *mask) {
+      // Only a leading invalid ordinal hides the entire list. Do not map
+      // Vulkan indices to CUDA ordinals or interpret UUID selections.
+      const char *end = mask + std::strcspn(mask, ",");
+      int first = 0;
+      const auto parsed = std::from_chars(mask, end, first);
+      return parsed.ec == std::errc{} && parsed.ptr == end &&
+             (first < 0 || uint32_t(first) >= nvidia_device_count);
+    }
+  }
+#endif
+  return false;
+}
 
 const std::vector<const char *> kValidationLayers = {
     "VK_LAYER_KHRONOS_validation",
@@ -669,6 +694,7 @@ void VulkanDeviceCreator::pick_physical_device(
       vkGetPhysicalDeviceProperties(devices[i], &properties);
     }
 
+    nvidia_device_count_ += properties.vendorID == kNvidiaVendorId;
     char msg_buf[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
     RHI_DEBUG_SNPRINTF(msg_buf, sizeof(msg_buf), "Found Vulkan Device %d (%s)",
                        i, properties.deviceName);
@@ -872,7 +898,16 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       !manual_create ||
       (extension_was_requested(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
        extension_was_requested(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME));
+  const bool masked_ray_driver = masked_nvidia_ray_driver(
+      physical_device_properties.vendorID, nvidia_device_count_);
+  if (masked_ray_driver &&
+      extension_was_requested(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
+    throw std::runtime_error(
+        "The NVIDIA Vulkan driver cannot create the requested acceleration "
+        "structures with the current CUDA_VISIBLE_DEVICES mask");
+  }
   const bool acceleration_structure_extensions_available =
+      !masked_ray_driver &&
       vk_api_version >= VK_API_VERSION_1_2 &&
       acceleration_structure_extensions_requested &&
       has_device_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&

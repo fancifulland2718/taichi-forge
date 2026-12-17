@@ -134,6 +134,7 @@ class TI_DLL_EXPORT VulkanDeviceCreator {
   VkQueue graphics_queue_{VK_NULL_HANDLE};
 
   uint32_t instance_api_version_{VK_API_VERSION_1_0};
+  uint32_t nvidia_device_count_{0};
 
   std::unique_ptr<VulkanDevice> ti_device_{nullptr};
 

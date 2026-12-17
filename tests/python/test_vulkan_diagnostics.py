@@ -1,5 +1,8 @@
 import hashlib
 import json
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -7,6 +10,26 @@ import pytest
 import taichi_forge as ti
 from taichi_forge.lang import impl
 from tests import test_utils
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_compute_with_cuda_hidden():
+    # Use a fresh process so no existing driver context or VkDevice can
+    # service the allocation. The NVIDIA ICD may load its own CUDA component
+    # during device creation even when Forge's CUDA backend is disabled.
+    probe = """
+import taichi_forge as ti
+ti.init(arch=ti.vulkan, enable_fallback=False, offline_cache=False)
+values = ti.ndarray(ti.i32, 4)
+values.fill(13)
+assert (values.to_numpy() == 13).all()
+"""
+    subprocess.run(
+        [sys.executable, "-c", probe],
+        env=dict(os.environ, TI_ENABLE_CUDA="0", CUDA_VISIBLE_DEVICES="-1"),
+        check=True,
+        timeout=90,
+    )
 
 
 @pytest.mark.parametrize("validate", [False, True])

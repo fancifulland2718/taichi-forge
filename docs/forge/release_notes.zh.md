@@ -56,6 +56,7 @@
 
 ### 后端可靠性与诊断
 
+- Windows 上，部分 NVIDIA 驱动在创建 Vulkan 加速结构时会进入内部 CUDA 组件。若 `CUDA_VISIBLE_DEVICES` 以负数或超出已枚举 NVIDIA 设备范围的序号开头，Forge 会跳过自动启用硬件光追，保留所选 Vulkan 计算设备。显式请求该扩展会给出诊断。
 - 修复 Vulkan 同一线程对字段先写后读的可见性、64 位原子访问对齐、稀疏节点查询及部分 Radeon 小块逆管线问题。改进 CUDA 同步 warp 指令的 PTX 目标选择。可通过 `TI_CUBLAS_LIBRARY_PATH` 和 `TI_CUSPARSE_LIBRARY_PATH` 选择库文件。
 - [执行诊断](execution_diagnostics.zh.md)关联提交、完成票据和任务，报告首次故障、采样范围与覆盖缺口。改进 CUDA 事件复用和 Vulkan 时间戳批处理。JIT、独立 AOT、CLI 与 C API 提供更具体的参数、驱动、编译、传输和归档错误。重置 Runtime 前请先保存诊断报告。
 

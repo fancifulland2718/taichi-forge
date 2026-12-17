@@ -57,6 +57,7 @@ Forge 0.7.3 brings shared mesh, curve and differential geometry tools to simulat
 
 ### Backend reliability and diagnostics
 
+- Some Windows NVIDIA drivers enter an internal CUDA component when enabling Vulkan acceleration structures. If `CUDA_VISIBLE_DEVICES` starts with a negative ordinal or one outside the enumerated NVIDIA device count, Forge skips automatic hardware ray tracing and keeps the selected Vulkan compute device. Explicit requests for that extension report a diagnostic.
 - Vulkan fixes cover same-thread field read-after-write visibility, alignment of 64-bit atomic accesses, sparse node queries and small block inverse pipelines on affected Radeon devices. CUDA PTX target selection accounts for synchronized warp instructions. Use `TI_CUBLAS_LIBRARY_PATH` and `TI_CUSPARSE_LIBRARY_PATH` to select specific libraries.
 - [Execution diagnostics](execution_diagnostics.en.md) correlate submissions, completion tickets and tasks. Reports include the first observed fault, sampling intervals and coverage gaps. Profiling reuses CUDA events and batches Vulkan timestamps. JIT, standalone AOT, the CLI and C API provide more context for argument, driver, compilation, transfer and archive errors. Collect the diagnostic report before resetting the Runtime.
 
