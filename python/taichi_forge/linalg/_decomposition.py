@@ -87,34 +87,15 @@ def _svd2d(A, dt):
     Returns:
         Decomposed 2x2 matrices `U`, 'S' and `V`.
     """
-    R, S = _polar_decompose2d(A, dt)
-    c, s = ops.cast(0.0, dt), ops.cast(0.0, dt)
-    s1, s2 = ops.cast(0.0, dt), ops.cast(0.0, dt)
-    if abs(S[0, 1]) < 1e-5:
-        c, s = 1, 0
-        s1, s2 = S[0, 0], S[1, 1]
-    else:
-        tao = ops.cast(0.5, dt) * (S[0, 0] - S[1, 1])
-        w = ops.sqrt(tao**2 + S[0, 1] ** 2)
-        t = ops.cast(0.0, dt)
-        if tao > 0:
-            t = S[0, 1] / (tao + w)
-        else:
-            t = S[0, 1] / (tao - w)
-        c = 1 / ops.sqrt(t**2 + 1)
-        s = -t * c
-        s1 = c**2 * S[0, 0] - 2 * c * s * S[0, 1] + s**2 * S[1, 1]
-        s2 = s**2 * S[0, 0] + 2 * c * s * S[0, 1] + c**2 * S[1, 1]
-    V = Matrix.zero(dt, 2, 2)
-    if s1 < s2:
-        tmp = s1
-        s1 = s2
-        s2 = tmp
-        V = Matrix([[-s, c], [-c, -s]], dt=dt)
-    else:
-        V = Matrix([[c, s], [-s, c]], dt=dt)
-    U = R @ V
-    return U, Matrix([[s1, ops.cast(0, dt)], [ops.cast(0, dt), s2]], dt=dt), V
+    # Normalize before the quadratic products in the polar factorization.
+    scale = abs(A).max()
+    divisor = ops.select(scale == 0, ops.cast(1, dt), scale)
+    R, S = _polar_decompose2d(A / divisor, dt)
+    values, V = _symmetric_pair(S[0, 0], S[1, 1], S[0, 1], dt)
+    sigma = Matrix.zero(dt, 2, 2)
+    sigma[0, 0] = ops.max(values[0], 0) * scale
+    sigma[1, 1] = ops.max(values[1], 0) * scale
+    return R @ V, sigma, V
 
 
 @func
@@ -175,37 +156,69 @@ def _eig2x2(A, dt):
         eigenvalues (ti.Matrix(2, 2)): The eigenvalues in complex form. Each row stores one eigenvalue. The first number of the eigenvalue represents the real part and the second number represents the imaginary part.
         eigenvectors: (ti.Matrix(4, 2)): The eigenvectors in complex form. Each column stores one eigenvector. Each eigenvector consists of 2 entries, each of which is represented by two numbers for its real part and imaginary part.
     """
-    tr = A.trace()
-    det = A.determinant()
-    gap = tr**2 - 4 * det
-    lambda1 = Vector.zero(dt, 2)
-    lambda2 = Vector.zero(dt, 2)
-    v1 = Vector.zero(dt, 4)
-    v2 = Vector.zero(dt, 4)
-    if gap > 0:
-        lambda1 = Vector([tr + ops.sqrt(gap), 0.0], dt=dt) * 0.5
-        lambda2 = Vector([tr - ops.sqrt(gap), 0.0], dt=dt) * 0.5
-        A1 = A - lambda1[0] * Matrix.identity(dt, 2)
-        A2 = A - lambda2[0] * Matrix.identity(dt, 2)
-        if all(A1 == Matrix.zero(dt, 2, 2)) and all(A1 == Matrix.zero(dt, 2, 2)):
-            v1 = Vector([0.0, 0.0, 1.0, 0.0]).cast(dt)
-            v2 = Vector([1.0, 0.0, 0.0, 0.0]).cast(dt)
-        else:
-            v1 = Vector([A2[0, 0], 0.0, A2[1, 0], 0.0], dt=dt).normalized()
-            v2 = Vector([A1[0, 0], 0.0, A1[1, 0], 0.0], dt=dt).normalized()
+    B = ops.cast(A, dt)
+    a, b, c, d = B[0, 0], B[0, 1], B[1, 0], B[1, 1]
+    center, delta = a * 0.5 + d * 0.5, a * 0.5 - d * 0.5
+    # Form the discriminant around the center. An unrelated large trace
+    # must not erase the direction of a nearly repeated pair.
+    scale = ops.max(abs(delta), abs(b), abs(c))
+    values = Matrix([[center, 0], [center, 0]], dt=dt)
+    vectors = Matrix.zero(dt, 4, 2)
+    if scale == 0:
+        vectors[0, 0], vectors[2, 1] = 1, 1
     else:
-        lambda1 = Vector([tr, ops.sqrt(-gap)], dt=dt) * 0.5
-        lambda2 = Vector([tr, -ops.sqrt(-gap)], dt=dt) * 0.5
-        A1r = A - lambda1[0] * Matrix.identity(dt, 2)
-        A1i = -lambda1[1] * Matrix.identity(dt, 2)
-        A2r = A - lambda2[0] * Matrix.identity(dt, 2)
-        A2i = -lambda2[1] * Matrix.identity(dt, 2)
-        v1 = Vector([A2r[0, 0], A2i[0, 0], A2r[1, 0], A2i[1, 0]], dt=dt).normalized()
-        v2 = Vector([A1r[0, 0], A1i[0, 0], A1r[1, 0], A1i[1, 0]], dt=dt).normalized()
-    eigenvalues = Matrix.rows([lambda1, lambda2])
-    eigenvectors = Matrix.cols([v1, v2])
+        h, u, v = delta / scale, b / scale, c / scale
+        # The columns and the roots need different scales. For reciprocal
+        # off-diagonals, b*c can be one even when (b/scale)*(c/scale) vanishes.
+        radius = ops.max(abs(delta), ops.sqrt(abs(b)) * ops.sqrt(abs(c)))
+        divisor = ops.select(radius == 0, ops.cast(1, dt), radius)
+        z = delta / divisor
+        gap = z * z + (b / divisor) * (c / divisor)
+        root = radius * ops.sqrt(abs(gap))
+        real = ops.select(gap >= 0, root, ops.cast(0, dt))
+        imag = ops.select(gap < 0, root, ops.cast(0, dt))
+        dr, di = real / scale, imag / scale
+        for i in static(range(2)):
+            sign = 1 - 2 * i
+            values[i, 0] += sign * real
+            values[i, 1] = sign * imag
+            # Both columns of A - lambda_other I solve this eigenproblem.
+            # Choose the larger one, including for a defective double root.
+            left = Vector([h + sign * dr, sign * di, v, 0], dt=dt)
+            right = Vector([u, 0, -h + sign * dr, sign * di], dt=dt)
+            if right.norm_sqr() > left.norm_sqr():
+                left = right
+            vectors[:, i] = left.normalized()
+    return values, vectors
 
-    return eigenvalues, eigenvectors
+
+@func
+def _jacobi_tangent(a, d, b, dt):
+    # b is nonzero. Use the smaller ratio, so no square exceeds one.
+    delta = d * 0.5 - a * 0.5
+    t = ops.cast(0, dt)
+    if abs(delta) > abs(b):
+        r = b / delta
+        t = r / (1 + ops.sqrt(1 + r * r))
+    else:
+        r = delta / b
+        t = ops.select(r < 0, -1, 1) / (abs(r) + ops.sqrt(1 + r * r))
+    return t
+
+
+@func
+def _symmetric_pair(a, d, b, dt):
+    t = ops.cast(0, dt)
+    if b != 0:
+        t = _jacobi_tangent(a, d, b, dt)
+    c = 1 / ops.sqrt(1 + t * t)
+    s = t * c
+    first, second = a - t * b, d + t * b
+    vectors = Matrix([[c, s], [-s, c]], dt=dt)
+    if first < second:
+        first, second = second, first
+        vectors = Matrix([[s, -c], [c, s]], dt=dt)
+    return Vector([first, second], dt=dt), vectors
 
 
 @func
@@ -223,32 +236,13 @@ def _sym_eig2x2(A, dt):
         eigenvectors (ti.Matrix(2, 2)): The eigenvectors. Each column stores one eigenvector.
     """
     assert all(A == A.transpose()), "A needs to be symmetric"
-    tr = A.trace()
-    det = A.determinant()
-    gap = tr**2 - 4 * det
-    lambda1 = (tr + ops.sqrt(gap)) * 0.5
-    lambda2 = (tr - ops.sqrt(gap)) * 0.5
-    eigenvalues = Vector([lambda1, lambda2], dt=dt)
-
-    A1 = A - lambda1 * Matrix.identity(dt, 2)
-    A2 = A - lambda2 * Matrix.identity(dt, 2)
-    v1 = Vector.zero(dt, 2)
-    v2 = Vector.zero(dt, 2)
-    if all(A1 == Matrix.zero(dt, 2, 2)) and all(A1 == Matrix.zero(dt, 2, 2)):
-        v1 = Vector([0.0, 1.0]).cast(dt)
-        v2 = Vector([1.0, 0.0]).cast(dt)
-    else:
-        v1 = Vector([A2[0, 0], A2[1, 0]], dt=dt).normalized()
-        v2 = Vector([A1[0, 0], A1[1, 0]], dt=dt).normalized()
-    eigenvectors = Matrix.cols([v1, v2])
-    return eigenvalues, eigenvectors
+    B = ops.cast(A, dt)
+    return _symmetric_pair(B[0, 0], B[1, 1], B[0, 1], dt)
 
 
 @func
 def dsytrd3(A, Q, dt):
-    Q[0, 0] = 1.0
-    Q[1, 1] = 1.0
-    Q[2, 2] = 1.0
+    Q = Matrix.identity(dt, 3)
     e = Vector([0.0, 0.0, 0.0], dt=dt)
     u = Vector([0.0, 0.0, 0.0], dt=dt)
     q = Vector([0.0, 0.0, 0.0], dt=dt)
@@ -301,161 +295,48 @@ def dsytrd3(A, Q, dt):
 
 @func
 def dsyevq3(A, Q, w, dt):
-    w, e, Q = dsytrd3(A, Q, dt)
-    for l in range(0, 2):
-        nIter = 0
-        while True:
-            # Check for convergence and exit iteration loop if off-diagonal
-            # element e(l) is zero
-            m = 0
-            for i in range(l, 2):
-                m = i
-                g = ops.abs(w[m]) + ops.abs(w[m + 1])
-                if ops.abs(e[m]) + g == g:
-                    break
-            if m == l:
-                break
-
-            nIter += 1
-            assert nIter <= 30, "Timeout"
-
-            # Calculate g = d_m - k
-            g = (w[l + 1] - w[l]) / (e[l] + e[l])
-            r = ops.sqrt(g * g + 1.0)
-            if g > 0:
-                g = w[m] - w[l] + e[l] / (g + r)
-            else:
-                g = w[m] - w[l] + e[l] / (g - r)
-
-            s = c = 1.0
-            p = 0.0
-            i = m - 1
-            while i >= l:
-                f = s * e[i]
-                b = c * e[i]
-                if ops.abs(f) > ops.abs(g):
-                    c = g / f
-                    r = ops.sqrt(c * c + 1.0)
-                    e[i + 1] = f * r
-                    s = 1.0 / r
-                    c *= s
-                else:
-                    s = f / g
-                    r = ops.sqrt(s * s + 1.0)
-                    e[i + 1] = g * r
-                    c = 1.0 / r
-                    s *= c
-
-                g = w[i + 1] - p
-                r = (w[i] - g) * s + 2.0 * c * b
-                p = s * r
-                w[i + 1] = g + p
-                g = c * r - b
-
-                for k in range(0, 3):
-                    t = Q[k, i + 1]
-                    Q[k, i + 1] = s * Q[k, i] + c * t
-                    Q[k, i] = c * Q[k, i] - s * t
-
-                i -= 1
-            w[l] -= p
-            e[l] = g
-            e[m] = 0.0
-    return Q, w
+    # Compatibility entry for callers of the old fallback. Its workspace
+    # arguments can contain partially written candidate vectors.
+    values, vectors = _sym_eig3x3(A, dt)
+    return vectors, values
 
 
 @func
 def _sym_eig3x3(A, dt):
-    """Compute the eigenvalues and right eigenvectors (Av=lambda v) of a 3x3 real symmetric matrix using Cardano's method.
+    """Cyclic Jacobi eigensystem, sorted by ascending eigenvalue.
 
-    Mathematical concept refers to https://www.mpi-hd.mpg.de/personalhomes/globes/3x3/.
-
-    Args:
-        A (ti.Matrix(3, 3)): input 3x3 symmetric matrix `A`.
-        dt (DataType): date type of elements in matrix `A`, typically accepts ti.f32 or ti.f64.
-
-    Returns:
-        eigenvalues (ti.Vector(3)): The eigenvalues. Each entry store one eigen value.
-        eigenvectors (ti.Matrix(3, 3)): The eigenvectors. Each column stores one eigenvector.
+    Accumulate the rotations into an independent orthonormal basis. The
+    off-diagonal entries are the residual in this basis, so the stopping
+    test needs neither a second matrix product nor trigonometric functions.
     """
     assert all(A == A.transpose()), "A needs to be symmetric"
-    M_SQRT3 = 1.73205080756887729352744634151
-    DBL_EPSILON = 2.2204460492503131e-16
-    m = A.trace()
-    dd = A[0, 1] * A[0, 1]
-    ee = A[1, 2] * A[1, 2]
-    ff = A[0, 2] * A[0, 2]
-    c1 = A[0, 0] * A[1, 1] + A[0, 0] * A[2, 2] + A[1, 1] * A[2, 2] - (dd + ee + ff)
-    c0 = A[2, 2] * dd + A[0, 0] * ee + A[1, 1] * ff - A[0, 0] * A[1, 1] * A[2, 2] - 2.0 * A[0, 2] * A[0, 1] * A[1, 2]
-
-    p = m * m - 3.0 * c1
-    q = m * (p - 1.5 * c1) - 13.5 * c0
-    sqrt_p = ops.sqrt(ops.abs(p))
-    phi = 27.0 * (0.25 * c1 * c1 * (p - c1) + c0 * (q + 6.75 * c0))
-    phi = (1.0 / 3.0) * ops.atan2(ops.sqrt(ops.abs(phi)), q)
-
-    c = sqrt_p * ops.cos(phi)
-    s = (1.0 / M_SQRT3) * sqrt_p * ops.sin(phi)
-    eigenvalues = Vector([0.0, 0.0, 0.0], dt=dt)
-    eigenvalues_final = Vector([0.0, 0.0, 0.0], dt=dt)
-    eigenvalues[1] = (1.0 / 3.0) * (m - c)
-    eigenvalues[2] = eigenvalues[1] + s
-    eigenvalues[0] = eigenvalues[1] + c
-    eigenvalues[1] = eigenvalues[1] - s
-
-    t = ops.abs(eigenvalues[0])
-    u = ops.abs(eigenvalues[1])
-    if u > t:
-        t = u
-    u = ops.abs(eigenvalues[2])
-    if u > t:
-        t = u
-    if t < 1.0:
-        u = t
-    else:
-        u = t * t
-    error = 256.0 * DBL_EPSILON * u * u
-    Q = Matrix.zero(dt, 3, 3)
-    Q_final = Matrix.zero(dt, 3, 3)
-    Q[0, 1] = A[0, 1] * A[1, 2] - A[0, 2] * A[1, 1]
-    Q[1, 1] = A[0, 2] * A[0, 1] - A[1, 2] * A[0, 0]
-    Q[2, 1] = A[0, 1] * A[0, 1]
-
-    Q[0, 0] = Q[0, 1] + A[0, 2] * eigenvalues[0]
-    Q[1, 0] = Q[1, 1] + A[1, 2] * eigenvalues[0]
-    Q[2, 0] = (A[0, 0] - eigenvalues[0]) * (A[1, 1] - eigenvalues[0]) - Q[2, 1]
-    norm = Q[0, 0] * Q[0, 0] + Q[1, 0] * Q[1, 0] + Q[2, 0] * Q[2, 0]
-    early_ret = 0
-    if norm <= error:
-        Q_final, eigenvalues_final = dsyevq3(A, Q, eigenvalues, dt)
-        early_ret = 1
-    else:
-        norm = ops.sqrt(1.0 / norm)
-        Q[0, 0] *= norm
-        Q[1, 0] *= norm
-        Q[2, 0] *= norm
-
-    if not early_ret:
-        Q[0, 1] = Q[0, 1] + A[0, 2] * eigenvalues[1]
-        Q[1, 1] = Q[1, 1] + A[1, 2] * eigenvalues[1]
-        Q[2, 1] = (A[0, 0] - eigenvalues[1]) * (A[1, 1] - eigenvalues[1]) - Q[2, 1]
-        norm = Q[0, 1] * Q[0, 1] + Q[1, 1] * Q[1, 1] + Q[2, 1] * Q[2, 1]
-        if norm <= error:
-            Q_final, eigenvalues_final = dsyevq3(A, Q, eigenvalues, dt)
-            early_ret = 1
-        else:
-            norm = ops.sqrt(1.0 / norm)
-            Q[0, 1] *= norm
-            Q[1, 1] *= norm
-            Q[2, 1] *= norm
-
-        Q[0, 2] = Q[1, 0] * Q[2, 1] - Q[2, 0] * Q[1, 1]
-        Q[1, 2] = Q[2, 0] * Q[0, 1] - Q[0, 0] * Q[2, 1]
-        Q[2, 2] = Q[0, 0] * Q[1, 1] - Q[1, 0] * Q[0, 1]
-
-    if early_ret:
-        Q = Q_final
-        eigenvalues = eigenvalues_final
+    B = ops.cast(A, dt)
+    Q = Matrix.identity(dt, 3)
+    eps = ops.cast(1.1920928955078125e-7, dt)
+    if static(dt == f64):
+        eps = ops.cast(2.220446049250313e-16, dt)
+    sweep = 0
+    while sweep < 8:
+        changed = 0
+        for p, q, k in static(((0, 1, 2), (0, 2, 1), (1, 2, 0))):
+            a, d, b = B[p, p], B[q, q], B[p, q]
+            if abs(b) > eps * ops.max(abs(a), abs(d)):
+                changed = 1
+                t = _jacobi_tangent(a, d, b, dt)
+                c = 1 / ops.sqrt(1 + t * t)
+                s = t * c
+                B[p, p], B[q, q] = a - t * b, d + t * b
+                B[p, q], B[q, p] = 0, 0
+                x, y = B[k, p], B[k, q]
+                B[k, p], B[k, q] = c * x - s * y, s * x + c * y
+                B[p, k], B[q, k] = B[k, p], B[k, q]
+                for i in static(range(3)):
+                    x, y = Q[i, p], Q[i, q]
+                    Q[i, p], Q[i, q] = c * x - s * y, s * x + c * y
+        if changed == 0:
+            break
+        sweep += 1
+    eigenvalues = Vector([B[0, 0], B[1, 1], B[2, 2]], dt=dt)
 
     if eigenvalues[1] < eigenvalues[0]:
         tmp = eigenvalues[0]
