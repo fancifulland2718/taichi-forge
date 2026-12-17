@@ -274,13 +274,15 @@ def rebuild(work, request, recovery):
                 # The root planner also checks retained device callers and
                 # rejected configurations before starting the compiler.
                 public = old.manifest["module_roots"]
-                if len(public) > 1:
-                    structural = _root_update.independent_root(public, old.manifest["dependencies"], changed_modules)
+                structural = _root_update.isolated_scope(public, old.manifest["dependencies"], changed_modules)
                 if not structural:
                     raise ValueError(str(error)) from error  # No wider isolated root.
                 if log:
-                    log.write(f"{error}; rebuilding public root {structural}")
+                    log.write(f"{error}; rebuilding source scope {structural}")
         if structural:
+            if isinstance(structural, list):
+                structural = _root_update.module_scope(source, old.manifest["dependencies"], structural)
+
             def in_scope(name):
                 return _root_update.belongs(name, structural)
 
@@ -290,7 +292,7 @@ def rebuild(work, request, recovery):
             selection["retained_functions"] = old.manifest.get("function_entries", {})
             selection["package_roots"] = old.manifest["module_roots"]
             selection["source_root"] = str(source)
-            roots = [structural]
+            roots = structural if isinstance(structural, list) else [structural]
             modules = [m for m in report["visited"] if _root_update.belongs(m, structural)]
             actions = None  # Include inherited and newly declared definitions.
         elif dispatch:
@@ -570,7 +572,7 @@ def rebuild(work, request, recovery):
     committed = _commit_declarations(before, current, mapping, removed, added)
     records.write_bytes(encoded(committed))
     excluded = set(partial_state.get("value_exclusions", ()))
-    state["value_types"] = {name: variants for name, variants in getattr(part, "linked_value_types", {}).items()
+    state["value_types"] = {name: variants for name, variants in getattr(part, "linked_value_types", table).items()
                             if (name in table or name in part.first_value_uses) and name not in excluded}
     # Only the last transition is retained. The next build collects rows for
     # its live captures again, dropping any obsolete rows from this transition.
@@ -579,7 +581,9 @@ def rebuild(work, request, recovery):
     # emitted by this partial action cover only its imports. Keep the complete
     # baseline catalogs; newly captured root call offsets live in declarations.
     selection = {"rebuilt_kernel": kernels[0]} if len(kernels) == 1 else {"rebuilt_kernels": kernels}
-    if structural:
+    if isinstance(structural, list):
+        selection = {"rebuilt_modules": structural}
+    elif structural:
         selection = {"rebuilt_public_root": structural}
     elif helpers:
         selection = dict(rebuilt_helpers=helpers, rebuilt_kernels=all_actions)

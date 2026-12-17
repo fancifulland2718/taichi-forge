@@ -6,9 +6,11 @@ import time
 
 
 def build_environment():
-    # Enabling the reporter must not invalidate an otherwise identical recipe.
+    # A log setting or per-invocation trace ID changes between identical
+    # builds. Keep compiler options and application variables in the key.
     environment = dict(os.environ)
     environment.pop("TI_AOT_BUILD_LOG", None)
+    environment.pop("CODEX_TOOL_CALL_ID", None)
     return environment
 
 

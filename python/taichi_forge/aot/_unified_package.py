@@ -300,7 +300,7 @@ def _worker(request):
             module = directory / "module"
             rows = json.loads((module / "unified_llvm.json").read_bytes())
             roots = {row["key"]: row["value"] for row in rows}
-            if not roots or len(roots) != len(rows):
+            if len(roots) != len(rows) or (not roots and (selection is None or manifest["entries"])):
                 raise ValueError("Invalid unified LLVM entry table")
             _write_library(archive, baseline, roots, _module_members(module, manifest, documents),
                            directory.parent / "bodies", manifest, value_routes=value_routes)

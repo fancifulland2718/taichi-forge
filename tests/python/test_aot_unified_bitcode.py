@@ -3072,6 +3072,83 @@ def scheduled(data: ti.types.ndarray(dtype=ti.i32, ndim=1)):
                 np.testing.assert_array_equal(np.frombuffer(data.read(), np.int32)[:3], [23, 8, 7])
 
 
+def test_unified_shared_modules_relink_consumers_across_roots(tmp_path, monkeypatch):
+    """An imported Final has no device-call edge. Keep its reader and skip Host-only imports."""
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    head = "import taichi_forge as ti\nfrom typing import Final\n"
+    kernel = "@ti.kernel\ndef run(x: ti.i32) -> ti.i32:\n    return x + 2\n"
+    shared = src / "scope_lib.py"
+    other = src / "scope_host.py"
+    original = head + "OFFSET: Final[int] = 5\n" + kernel
+    shared.write_text(original, encoding="utf8")
+    other.write_text("def read(): return 1\n", encoding="utf8")
+    (src / "scope_bridge.py").write_text("from scope_lib import OFFSET as BIAS\n", encoding="utf8")
+    (src / "scope_reader.py").write_text(
+        head + "from scope_bridge import BIAS\nBIAS: Final[int]\n" + kernel.replace("+ 2", "+ BIAS"),
+        encoding="utf8",
+    )
+    (src / "scope_first.py").write_text(
+        "import scope_lib, scope_reader\n" + head + kernel.replace("+ 2", "+ 9"), encoding="utf8"
+    )
+    (src / "scope_second.py").write_text(
+        "import scope_host\n" + head + kernel.replace("+ 2", "+ 4"), encoding="utf8"
+    )
+    ti.init(arch=ti.cpu, enable_fallback=False, offline_cache=False)
+
+    def export(tag, directory=cache):
+        monkeypatch.setenv("CODEX_TOOL_CALL_ID", tag)
+        roots = [importlib.import_module(name) for name in ("scope_first", "scope_second")]
+        try:
+            ti.aot.export_package(
+                roots, tmp_path / tag, source_root=src, arch=["x64"], files_only=True,
+                build_cache=directory, artifact_format="unified-bc-library",
+            )
+        finally:
+            for path in src.glob("*.py"):
+                sys.modules.pop(path.stem, None)
+        return json.loads((directory / "unified/latest.json").read_bytes())["produce"]
+
+    try:
+        export("baseline")
+        other.write_text("def read(): return 4\n", encoding="utf8")
+        host = export("host_only")
+        assert host["rebuilt_modules"] == ["scope_host"]
+        assert host["unified_root_emissions"] == 0
+        assert (tmp_path / "host_only/code.tcm").read_bytes() == (tmp_path / "baseline/code.tcm").read_bytes()
+        shared.write_text(
+            head + "OFFSET: Final[int] = 7\n@ti.func\ndef triple(x: ti.i32) -> ti.i32:\n    return 3*x\n"
+            + kernel.replace("x + 2", "triple(x)"), encoding="utf8",
+        )
+        other.write_text("def read(): return 7\n", encoding="utf8")
+        selected = ["scope_host", "scope_lib", "scope_reader"]
+        assert export("changed")["rebuilt_modules"] == selected
+        export("reference", tmp_path / "clean")
+        shared.write_text(original, encoding="utf8")
+        other.write_text("def read(): return 1\n", encoding="utf8")
+        assert export("reverted")["rebuilt_modules"] == selected
+        for left, right in (("changed", "reference"), ("reverted", "baseline")):
+            for name in ("package.json", "code.tcm"):
+                assert (tmp_path / left / name).read_bytes() == (tmp_path / right / name).read_bytes()
+    finally:
+        ti.reset()
+
+    with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "host_only") as package:
+        assert package.module("scope_host").read() == 4
+        assert package.module("scope_reader").run(3) == 8
+
+    with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "changed") as package:
+        assert package.module("scope_lib").run(3) == 9
+        assert package.module("scope_reader").run(3) == 10
+        assert package.module("scope_host").read() == 7
+        assert package.module("scope_first").run(3) == 12
+        assert package.module("scope_second").run(3) == 7
+
+
 def test_unified_source_cache_selects_new_sibling_and_reuses_result(tmp_path, monkeypatch):
     """A directory cache and the implicit cache should both reach the local linker."""
     from taichi_forge_runtime.aot import Runtime, load_package

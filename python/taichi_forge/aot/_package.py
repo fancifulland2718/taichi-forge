@@ -3629,7 +3629,9 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     from ._package_native_storage import public_groups
     public_groups(module, manifest)
 
-    if not manifest["entries"]:
+    # A private module replacement may only project Host sources. Its
+    # retained numerical entries live in the complete baseline.
+    if not manifest["entries"] and (numerical_slice is None or numerical_slice.definitions is not None):
         raise PackageExportError("Package contains no supported decorated kernels")
     if projection is not None:
         if any(hashlib.sha256(path.read_text(encoding="utf8").encode("utf8")).hexdigest() != manifest["sources"][name]

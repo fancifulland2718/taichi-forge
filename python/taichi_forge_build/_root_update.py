@@ -1,4 +1,5 @@
-"""Relink the complete contribution of an isolated source root into a unified package."""
+"""Relink a source subtree or a closed set of existing modules into a unified package."""
+import ast
 import json
 import re
 import shutil
@@ -7,6 +8,8 @@ from taichi_forge_runtime.aot._package_manifest import entry_headers, with_entry
 
 
 def belongs(name, root):
+    if isinstance(root, list):
+        return any(name == module or name.startswith(module + ".") for module in root)
     return name == root or name.startswith(root + ".")
 
 
@@ -26,7 +29,7 @@ def independent_root(roots, discovery, changes):
 
 
 def isolated_scope(roots, discovery, changes):
-    """A package already exported in full can own an independent subtree."""
+    """Prefer a self-contained subtree, otherwise check the actual compiled users."""
     exported = set(discovery["roots"])
     prefix = next(iter(changes))
     while prefix:
@@ -38,7 +41,70 @@ def isolated_scope(roots, discovery, changes):
                 and independent_root([prefix], discovery, changes)):
             return prefix
         prefix = prefix.rpartition(".")[0]
-    return independent_root(roots, discovery, changes)
+    root = independent_root(roots, discovery, changes)
+    if root:
+        return root
+    # A shared Python import need not be a compiled dependency. Existing
+    # leaf modules can be replaced together if the capture graph is closed.
+    files = discovery["missing_modules"]
+    if all(m in files and not files[m]["path"].endswith("/__init__.py") for m in changes):
+        return sorted(changes)
+
+
+def module_scope(source, discovery, changed):
+    """Include readers of imported constants and bases absent from device call records."""
+    # Import edges already identify the source line. Only inspect importers on
+    # the affected path. Host-only calls will resolve against the new Host file.
+    incoming = {}
+    for edge in discovery["import_edges"]:
+        if edge["importer"] and edge["kind"] != "package_initializer":
+            incoming.setdefault(edge["module"], []).append((edge["importer"], edge["line"]))
+
+    def bindings(module):
+        tree = ast.parse((source / discovery["missing_modules"][module]["path"]).read_bytes())
+        imports, reads = {}, set()
+        pending = [tree]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                imports[node.lineno] = node
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                reads.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.decorator_list:
+                continue
+            pending.extend(ast.iter_child_nodes(node))
+        return imports, reads
+
+    modules = set(changed)
+    pending = [(m, None) for m in changed]
+    visited, facts = set(), {}
+    while pending:
+        module, member = pending.pop()
+        if (module, member) in visited:
+            continue
+        visited.add((module, member))
+        for caller, line in incoming.get(module, ()):
+            if caller in modules:
+                continue
+            if caller not in facts:
+                facts[caller] = bindings(caller)
+            imports, reads = facts[caller]
+            stmt = imports.get(line)
+            if stmt is None:
+                continue
+            for alias in stmt.names:
+                if isinstance(stmt, ast.ImportFrom) and member and alias.name not in (member, "*"):
+                    continue
+                name = alias.asname or alias.name.partition(".")[0]
+                if name == "*" or name in reads:
+                    if discovery["missing_modules"][caller]["path"].endswith("/__init__.py"):
+                        raise ValueError("Changed declaration consumed by a package initializer")
+                    modules.add(caller)
+                    pending.append((caller, None))
+                    break
+                # An otherwise unused import can re-export the same binding.
+                pending.append((caller, name))
+    return sorted(modules)
 
 
 def discover(source, cache, manifest, root):
@@ -49,12 +115,17 @@ def discover(source, cache, manifest, root):
                  if k.partition(".")[0] not in {"taichi", "taichi_forge", "taichi_forge_runtime"}}
     prior = manifest["dependencies"]
     roots = prior["roots"]
-    if prior["missing_modules"][root]["path"].endswith("/__init__.py"):
+    if isinstance(root, str) and prior["missing_modules"][root]["path"].endswith("/__init__.py"):
         roots = sorted({n for n in roots if not belongs(n, root)} |
                        {n for n in available if belongs(n, root)})
     with PreflightIndex(cache, inventory.__file__) as index:
         report = inventory.audit_source_imports(available, roots=roots, include_type_checking=False,
                                                 import_index=index)
+
+    if isinstance(root, list):
+        if report["unresolved_local_imports"] or set(report["visited"]) != set(prior["visited"]):
+            raise ValueError("Changed shared module inventory")
+        return report
 
     def shared_imports(graph):
         return {row["module"] for row in graph["import_edges"] if row["importer"]
@@ -103,7 +174,8 @@ def _check_shared_tables(manifest, root):
     # These objects are collected by shared context and native storage builders.
     # Their ownership need not coincide with the defining Python module.
     for table in ("device_resources", "native_storage_groups", "host_contexts"):
-        if ('"' + root + '.') in json.dumps(manifest.get(table, {})):
+        data = json.dumps(manifest.get(table, {}))
+        if any(('"' + name + '.') in data for name in (root if isinstance(root, list) else [root])):
             raise ValueError("Public root uses package-wide " + table)
 
 
@@ -267,14 +339,22 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
             # Both producer loops visit modules in sorted module order. Preserve
             # the original order of declarations *within* the contributing module.
             module = (lambda row: row.get("module") or row["definition"]) if table in ("declaration_factories", "producer_only") else (lambda name: name)
-            before = [r for r in prior.get(table, ()) if not owns(module(r))]
-            after = [r for r in new.get(table, ()) if owns(module(r))]
-            # A package subtree is contiguous in source order.
-            old_rows = prior.get(table, ())
-            pos = next((i for i, r in enumerate(old_rows) if owns(module(r))), None)
-            if pos is None:
-                pos = next((i for i, r in enumerate(before) if module(r) > root), len(before))
-            m[table] = before[:pos] + after + before[pos:]
+            # Separate leaves can straddle retained declarations. Replace each
+            # contribution in place, never sort methods by qualified name.
+            rows = list(prior.get(table, ()))
+            for scope in root if isinstance(root, list) else (root,):
+                after = [r for r in new.get(table, ()) if belongs(module(r), scope)]
+                positions = [i for i, r in enumerate(rows) if belongs(module(r), scope)]
+                if len(positions) == len(after):
+                    for i, row in zip(positions, after):
+                        rows[i] = row
+                elif positions:
+                    rows = [r for r in rows if not belongs(module(r), scope)]
+                    rows[positions[0]:positions[0]] = after
+                else:
+                    pos = next((i for i, r in enumerate(rows) if module(r) > scope), len(rows))
+                    rows[pos:pos] = after
+            m[table] = rows
     _check_shared_tables(new, root)
     for table in ("device_resources", "native_storage_groups", "host_contexts"):
         for key, value in new.get(table, {}).items():
@@ -314,6 +394,14 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
             raise ValueError("Out-of-tree package member")
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
+
+    if not m["entries"]:
+        raise ValueError("Update removed all public kernels")
+    if not removed and not part.index["entries"]:
+        # A pure Host projection leaves all numerical units and their
+        # implementations intact. No archive decode or recompression.
+        shutil.copyfile(old.path / "code.tcm", out / "code.tcm")
+        return write_linked_manifest(old.document, m, out), removed
 
     roots = dict(sorted(_replace(old.index["entries"], part.index["entries"], removed, added).items()))
     if any(old.index["entries"].get(k) != v for k, v in part.index["entries"].items() if k not in added):
