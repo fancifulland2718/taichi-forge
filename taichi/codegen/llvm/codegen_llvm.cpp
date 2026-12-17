@@ -842,6 +842,18 @@ void TaskCodeGenLLVM::visit(UnaryOpStmt *stmt) {
         tlctx->get_constant(stmt->ret_type, 1.0), intermediate);
   } else if (op == UnaryOpType::bit_not) {
     llvm_val[stmt] = builder->CreateNot(input);
+  } else if (op == UnaryOpType::abs &&
+             (input_type->getScalarType()->isIntegerTy(8) ||
+              input_type->getScalarType()->isIntegerTy(16))) {
+    // Keep narrow integers in their original type on all LLVM targets.
+    // Plain negation wraps INT_MIN to itself; adding nsw would yield poison.
+    if (is_signed(stmt->operand->ret_type.get_element_type())) {
+      auto *zero = llvm::Constant::getNullValue(input_type);
+      llvm_val[stmt] = builder->CreateSelect(
+          builder->CreateICmpSLT(input, zero), builder->CreateNeg(input), input);
+    } else {
+      llvm_val[stmt] = input;
+    }
   } else if (op == UnaryOpType::neg) {
     if (is_real(stmt->operand->ret_type)) {
       llvm_val[stmt] = builder->CreateFNeg(input, "neg");
@@ -991,6 +1003,18 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
       llvm_val[stmt] =
           builder->CreateLShr(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
     }
+  } else if ((op == BinaryOpType::min || op == BinaryOpType::max) &&
+             (ret_type.get_element_type() == PrimitiveType::i8 ||
+              ret_type.get_element_type() == PrimitiveType::u8)) {
+    // LLVM i8 is signless. Use the promoted Taichi type for the comparison.
+    auto *lhs = llvm_val[stmt->lhs];
+    auto *rhs = llvm_val[stmt->rhs];
+    auto *less = is_signed(ret_type.get_element_type())
+                     ? builder->CreateICmpSLT(lhs, rhs)
+                     : builder->CreateICmpULT(lhs, rhs);
+    llvm_val[stmt] = op == BinaryOpType::min
+                         ? builder->CreateSelect(less, lhs, rhs)
+                         : builder->CreateSelect(less, rhs, lhs);
   } else if (op == BinaryOpType::max) {
 #define BINARYOP_MAX(x)                                            \
   else if (ret_type->is_primitive(PrimitiveTypeID::x)) {           \
