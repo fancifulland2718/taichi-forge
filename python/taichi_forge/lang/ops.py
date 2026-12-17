@@ -360,15 +360,46 @@ def _round(x):
     return _unary_operation(_ti_core.expr_round, np.round, x)
 
 
-def round(x, dtype=None):  # pylint: disable=redefined-builtin
+def _round_explicit(x, mode):
+    def numpy_round(value):
+        if mode == "half_even":
+            return np.rint(value)
+        fraction, whole = np.modf(np.abs(value))
+        return np.copysign(whole + (fraction >= 0.5), value)
+
+    def expr_round(ptr):
+        # Work on magnitudes so the float immediately below 0.5 stays distinct
+        # from a tie on both sides of zero. Adding 0.5 first can lose that bit.
+        value = expr.Expr(ptr)
+        negative = value < 0
+        magnitude = select(negative, -value, value)
+        whole = _floor(magnitude)
+        fraction = magnitude - whole
+        if mode == "half_even":
+            # Floating-point parity also works outside the integer cast range.
+            odd = _floor(whole * 0.5) * 2 != whole
+            increment = (fraction > 0.5) | ((fraction == 0.5) & odd)
+        else:
+            increment = fraction >= 0.5
+        rounded = select(increment, whole + 1, whole)
+        return select(negative, -rounded, rounded).ptr
+
+    return _unary_operation(expr_round, numpy_round, x)
+
+
+def round(x, dtype=None, *, mode="native"):  # pylint: disable=redefined-builtin
     """Round to the nearest integer, element-wise.
 
     Args:
         x (Union[:mod:`~taichi_forge.types.primitive_types`, :class:`~taichi_forge.Matrix`]): \
             A scalar or a matrix.
 
-        dtype: (:mod:`~taichi_forge.types.primitive_types`): the returned type, default to `None`. If \
-            set to `None` the retuned value will have the same type with `x`.
+        dtype: Optional result type. Conversion takes place after rounding.
+        mode: Compile-time tie rule. The default ``"native"`` keeps the backend
+            instruction, whose choice at half integers can vary across devices.
+            For finite f32 and f64 inputs, ``"half_even"`` selects the even
+            neighbor and ``"half_away"`` selects the neighbor farther from zero.
+            An integer result must be representable in the requested type.
 
     Returns:
         The nearest integer of `x`, with return value type `dtype`.
@@ -377,11 +408,18 @@ def round(x, dtype=None):  # pylint: disable=redefined-builtin
 
         >>> @ti.kernel
         >>> def test():
-        >>>     x = ti.Vector([-1.5, 1.2, 2.7])
-        >>>     print(ti.round(x))
+        >>>     x = ti.Vector([-2.5, 1.2, 2.7])
+        >>>     print(ti.round(x, mode="half_even"))
+        >>>     print(ti.round(x, mode="half_away"))
         [-2., 1., 3.]
+        [-3., 1., 3.]
     """
-    result = _round(x)
+    if mode == "native":
+        result = _round(x)
+    elif mode in ("half_even", "half_away"):
+        result = _round_explicit(x, mode)
+    else:
+        raise ValueError('ti.round mode must be "native", "half_even" or "half_away"')
     if dtype is not None:
         result = cast(result, dtype)
     return result
