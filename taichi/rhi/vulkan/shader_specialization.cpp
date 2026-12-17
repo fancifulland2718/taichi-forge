@@ -125,11 +125,10 @@ std::vector<uint32_t> specialize_spirv_shader(
   return output;
 }
 
-namespace {
 std::vector<uint32_t> bind_spirv_arguments(
     const std::vector<uint32_t> &code, uint32_t argument_binding,
     const std::vector<ShaderArgumentConstant> &values, size_t *folded,
-    bool layout_words_only) {
+    bool layout_words_only, std::set<uint32_t> *read_offsets) {
   if (folded)
     *folded = 0;
   if (values.empty())
@@ -171,7 +170,19 @@ std::vector<uint32_t> bind_spirv_arguments(
     }
   }
   uint32_t argument = 0;
+  bool fixed_branch = false;
   for (auto &instruction : context->module()->types_values()) {
+    // Fast-tier code can retain an OpBranchConditional on a literal after
+    // binding a portable control argument. Ignore the unreachable arm before
+    // collecting offsets. Ordinary dynamic branches still need both layouts.
+    if (layout_words_only && !fixed_branch &&
+        (instruction.opcode() == spv::Op::OpConstantTrue ||
+         instruction.opcode() == spv::Op::OpConstantFalse)) {
+      fixed_branch = !context->get_def_use_mgr()->WhileEachUser(
+          instruction.result_id(), [](spvtools::opt::Instruction *user) {
+            return user->opcode() != spv::Op::OpBranchConditional;
+          });
+    }
     if (instruction.opcode() != spv::Op::OpVariable ||
         instruction.GetSingleWordInOperand(0) != uint32_t(spv::StorageClass::Uniform))
       continue;
@@ -185,6 +196,12 @@ std::vector<uint32_t> bind_spirv_arguments(
   }
   if (!argument)
     return code;
+  if (fixed_branch) {
+    TI_COMPILE_PROFILER("cpp.vulkan.prepare.prune_literal_branches");
+    passes.AddPass<spvtools::opt::DeadBranchElimPass>();
+    if (passes.Run(context.get()) == spvtools::opt::Pass::Status::Failure)
+      throw std::invalid_argument("Cannot prune bound SPIR-V branches: " + diagnostic);
+  }
   std::map<uint32_t, ShaderArgumentConstant> constants;
   for (const auto &value : values)
     constants.emplace(value.offset, value);
@@ -213,11 +230,13 @@ std::vector<uint32_t> bind_spirv_arguments(
         // Loads with explicit memory operands retain their access semantics.
         if (user->NumInOperands() != 1 || user->type_id() != base.type)
           return;
-        const auto value = constants.find(base.offset);
-        if (value == constants.end())
-          return;
         auto *type = defs->GetDef(base.type);
-        if (type && type->opcode() == spv::Op::OpTypeInt &&
+        if (!type || type->opcode() != spv::Op::OpTypeInt)
+          return;
+        if (read_offsets)
+          read_offsets->insert(base.offset);
+        const auto value = constants.find(base.offset);
+        if (value != constants.end() &&
             type->GetSingleWordInOperand(0) == value->second.bits)
           loads.emplace_back(user, value->second);
         return;
@@ -333,18 +352,17 @@ std::vector<uint32_t> bind_spirv_arguments(
   context->module()->ToBinary(&output, true);
   return output;
 }
-}  // namespace
 
 std::vector<uint32_t> specialize_spirv_arguments(
     const std::vector<uint32_t> &code, uint32_t argument_binding,
     const std::vector<ShaderArgumentConstant> &values, size_t *folded) {
-  return bind_spirv_arguments(code, argument_binding, values, folded, false);
+  return bind_spirv_arguments(code, argument_binding, values, folded, false, nullptr);
 }
 
 std::vector<uint32_t> bind_spirv_layout_words(
     const std::vector<uint32_t> &code, uint32_t argument_binding,
     const std::vector<ShaderArgumentConstant> &values, size_t *folded) {
-  return bind_spirv_arguments(code, argument_binding, values, folded, true);
+  return bind_spirv_arguments(code, argument_binding, values, folded, true, nullptr);
 }
 
 }  // namespace taichi::lang::vulkan

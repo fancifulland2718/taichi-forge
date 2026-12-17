@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <set>
 
 #include "taichi/aot/graph_data.h"
 #include "taichi/ir/type_utils.h"
@@ -42,11 +43,13 @@ inline ArgumentConstant read_specialization_constant(
 // and explicitly selected integer scalars qualify, never pointers or contents.
 inline ArgumentConstants specialization_constants(
     const Kernel &kernel, LaunchContextBuilder &context,
-    const std::vector<uint32_t> &constant_args) {
+    const std::vector<uint32_t> &constant_args,
+    const std::set<uint32_t> *read_offsets = nullptr) {
   ArgumentConstants constants;
   auto add = [&](const std::vector<int> &path, unsigned bits) {
     const int offset = kernel.args_type->get_element_offset(path);
-    constants.emplace(offset, read_specialization_constant(kernel, context, offset, bits));
+    if (!read_offsets || read_offsets->count(offset))
+      constants.emplace(offset, read_specialization_constant(kernel, context, offset, bits));
   };
   for (const auto &[path, parameter] : kernel.nested_parameters) {
     if (parameter.ptype != ParameterType::kNdarray)

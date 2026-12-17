@@ -101,6 +101,8 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 
 These calls prepare eligible entries automatically. Prepare binds instance resources, specializes supported dimensions and layouts, and materializes executable code. Perform submits the work with current argument values and array contents. Measure first use, including prepare, separately from warm calls to completion. Producer export time belongs to the build.
 
+Unified libraries specialize on array dimensions the kernel reads and on supported integer scalars explicitly selected for binding. Vulkan reuses code according to the layout words read across the specialized tasks. For example, changing the row width of an array used only in a removed branch can reuse the prepared code. Bind the full signature for each call. Storage and graph resources remain instance-specific.
+
 See [Producing and consuming a package](#producing-and-consuming-a-package) for multiple source roots, target capabilities and incremental build details.
 
 ## Producing and consuming a package

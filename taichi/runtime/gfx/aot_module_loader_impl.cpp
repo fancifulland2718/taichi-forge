@@ -20,6 +20,7 @@
 #include "taichi/aot/graph_data.h"
 #include "taichi/aot/graph_artifact.h"
 #include "taichi/aot/specialization.h"
+#include "taichi/system/profiler.h"
 #include "taichi/aot/word_plane_storage.h"
 #include "taichi/rhi/vulkan/shader_specialization.h"
 #include "taichi/codegen/spirv/array_layout_abi.h"
@@ -31,19 +32,28 @@ size_t specialize_task_arguments(
     GfxRuntime::RegisterParams &params,
     const std::vector<vulkan::ShaderArgumentConstant> &values,
     size_t max_workers,
-    bool layout_words_only) {
+    bool layout_words_only, std::set<uint32_t> *read_offsets) {
   if (values.empty())
     return 0;
+  TI_COMPILE_PROFILER("cpp.vulkan.prepare.bind_task_arguments");
   const auto &tasks = params.kernel_attribs.tasks_attribs;
   auto &codes = params.task_spirv_source_codes;
+  // Keep per-task results private while independent shaders are optimized.
+  std::vector<std::set<uint32_t>> reads(read_offsets ? tasks.size() : 0);
+  auto finish = [&](size_t total) {
+    if (read_offsets)
+      for (auto &task : reads)
+        read_offsets->merge(task);
+    return total;
+  };
   auto run_task = [&](size_t i) {
     size_t folded = 0;
     for (const auto &bind : tasks[i].buffer_binds) {
       if (bind.buffer.type == TaskAttributes::BufferType::Args && bind.binding >= 0) {
         size_t count = 0;
-        const auto bind_arguments = layout_words_only ? vulkan::bind_spirv_layout_words
-                                                     : vulkan::specialize_spirv_arguments;
-        codes[i] = bind_arguments(codes[i], bind.binding, values, &count);
+        codes[i] = vulkan::bind_spirv_arguments(
+            codes[i], bind.binding, values, &count, layout_words_only,
+            read_offsets ? &reads[i] : nullptr);
         folded += count;
       }
     }
@@ -69,7 +79,7 @@ size_t specialize_task_arguments(
   if (workers < 2) {
     for (size_t i = 0; i < tasks.size(); ++i)
       folded += run_task(i);
-    return folded;
+    return finish(folded);
   }
   // Start the longest jobs first. Each task owns its original output slot,
   // and registration sees the results only after every worker succeeds.
@@ -94,7 +104,7 @@ size_t specialize_task_arguments(
   folded = run();
   for (auto &worker : work)
     folded += worker.get();
-  return folded;
+  return finish(folded);
 }
 #endif
 
@@ -756,7 +766,10 @@ class AotModuleImpl : public aot::Module {
                     &source->runtime() != runtime_ || !source->device_range_tasks().empty() ||
                     !kernel_indices_.count(kernel.name),
                 "Prepared specialization requires an ordinary Vulkan kernel");
-    auto constants = aot::specialization_constants(kernel, context, constant_args);
+    const auto index = kernel_indices_.at(kernel.name);
+    const auto reads = shader_reads_.find(index);
+    const auto *offsets = reads == shader_reads_.end() ? nullptr : &reads->second;
+    auto constants = aot::specialization_constants(kernel, context, constant_args, offsets);
     const auto &source_params = source->params();
     const auto &abi = source_params.kernel_attribs.ctx_attribs;
     // In the descriptor ABI the pointer slot carries the byte displacement
@@ -769,9 +782,12 @@ class AotModuleImpl : public aot::Module {
         auto member = path;
         member.push_back(TypeFactory::DATA_PTR_POS_IN_NDARRAY);
         auto add_bias = [&] {
+          const auto offset = abi.args_type()->get_element_offset(member);
+          if (offsets && !offsets->count(offset))
+            return;
           const auto bias = descriptor_array_byte_bias(
               limits, context.find_resolved_dense_storage_buffer(member));
-          constants.emplace(abi.args_type()->get_element_offset(member),
+          constants.emplace(offset,
                             aot::ArgumentConstant{32, bias});
         };
         add_bias();
@@ -781,19 +797,24 @@ class AotModuleImpl : public aot::Module {
         }
       }
     }
-    const auto index = kernel_indices_.at(kernel.name);
-    const auto code_key = aot::specialization_key(std::to_string(index), constants);
-    // Code is shared, while independent SNode instances retain their own
-    // resource view. The resource-view cache never rewrites module bindings.
-    std::string key = code_key;
-    for (auto root : source_params.root_buffer_bindings)
-      key += fmt::format("|r:{}", root);
-    key += fmt::format("|d:{}", source_params.sparse_diagnostic_domain);
-    auto found = specialized_kernels_.find(key);
+    if (constants.empty())
+      return &kernel;
+    std::string code_key, key;
+    auto select = [&] {
+      code_key = aot::specialization_key(std::to_string(index), constants);
+      // Independent SNode instances share code but retain their resource view.
+      key = code_key;
+      for (auto root : source_params.root_buffer_bindings)
+        key += fmt::format("|r:{}", root);
+      key += fmt::format("|d:{}", source_params.sparse_diagnostic_domain);
+    };
+    if (offsets)
+      select();
+    auto found = offsets ? specialized_kernels_.find(key) : specialized_kernels_.end();
     if (found != specialized_kernels_.end())
       return found->second.get();
     auto params = source_params;
-    const auto shared = specialized_code_.find(code_key);
+    const auto shared = offsets ? specialized_code_.find(code_key) : specialized_code_.end();
     std::unique_ptr<KernelImpl> result;
     if (shared != specialized_code_.end()) {
       const auto handle = runtime_->register_taichi_kernel_resource_view(params, shared->second);
@@ -804,7 +825,17 @@ class AotModuleImpl : public aot::Module {
       std::vector<vulkan::ShaderArgumentConstant> values;
       for (const auto &[offset, value] : constants)
         values.push_back({static_cast<uint32_t>(offset), value.bits, value.value});
-      const auto folded = specialize_task_arguments(params, values, prepare_compile_threads_);
+      std::set<uint32_t> used;
+      const auto folded = specialize_task_arguments(
+          params, values, prepare_compile_threads_, false, offsets ? nullptr : &used);
+      if (!offsets) {
+        for (auto it = constants.begin(); it != constants.end();)
+          it = used.count(it->first) ? std::next(it) : constants.erase(it);
+        shader_reads_.emplace(index, std::move(used));
+        if (constants.empty())
+          return &kernel;
+        select();
+      }
       TI_DEBUG("Prepared Vulkan specialization {} folded {} ABI loads", kernel.name, folded);
       result = std::make_unique<KernelImpl>(runtime_, std::move(params));
       specialized_code_.emplace(code_key, result->handle());
@@ -1148,6 +1179,7 @@ class AotModuleImpl : public aot::Module {
   std::vector<std::string> shader_errors_;
   std::unordered_map<std::string, size_t> kernel_indices_;
   std::unordered_map<size_t, std::shared_ptr<AotKernelRegistration>> registered_kernels_;
+  std::unordered_map<size_t, std::set<uint32_t>> shader_reads_;
   std::unordered_map<std::string, GfxRuntime::KernelHandle> specialized_code_;
   std::unordered_map<std::string, std::unique_ptr<KernelImpl>> specialized_kernels_;
   std::vector<int> root_bindings_;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <any>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,8 @@ size_t specialize_task_arguments(
     GfxRuntime::RegisterParams &params,
     const std::vector<vulkan::ShaderArgumentConstant> &values,
     size_t max_workers,
-    bool layout_words_only = false);
+    bool layout_words_only = false,
+    std::set<uint32_t> *read_offsets = nullptr);
 #endif
 
 struct TI_DLL_EXPORT AotModuleParams {

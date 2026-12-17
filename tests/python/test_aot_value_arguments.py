@@ -545,3 +545,43 @@ def test_full_aot_reads_writes_through_aliased_arguments(tmp_path):
                 prepared.run()
             assert np.frombuffer(out.read(), np.int32)[0] == 7
             assert np.frombuffer(a.read(), np.int32)[3] == 7
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_prepared_vulkan_reuses_only_unread_argument_words(tmp_path):
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.kernel
+    def update(x: ti.types.ndarray(ti.i32, 2), y: ti.types.ndarray(ti.i32, 2), delta: ti.i32):
+        for j in range(2):
+            x[1, j] += delta
+        for j in range(2):
+            y[1, j] += x[1, j] * 2
+
+    archive = tmp_path / "layouts.tcm"
+    module = ti.aot.Module()
+    module.add_kernel(update)
+    module.archive(str(archive))
+    ti.reset()
+    with Runtime("vulkan") as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("update")
+        # The first call leaves delta dynamic. Both tasks' row pitches must
+        # remain live even if we bind delta explicitly on a later call.
+        cases = ((2, 3, 3, 2, (), True), (5, 3, 3, 4, (), False),
+                 (2, 3, 3, 4, (2,), True), (4, 3, 3, 5, (2,), True),
+                 (3, 3, 4, 5, (2,), True), (2, 4, 4, 5, (2,), True),
+                 (4, 3, 3, 4, (2,), False))
+        for rows, a, b, delta, fixed, miss in cases:
+            with closing(runtime.ndarray("i32", (rows, a))) as x, closing(runtime.ndarray("i32", (rows, b))) as y:
+                x.fill(0)
+                y.fill(0)
+                bound = kernel.bind(x, y, Scalar("i32", delta))
+                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=fixed) as call:
+                    call.submit().wait()
+                actual = any(row["path"].endswith("cpp.vulkan.prepare.bind_task_arguments")
+                             for row in profile.records(include_python=False))
+                assert actual == miss, (rows, a, b, delta, fixed)
+                for data, width, value in ((x, a, delta), (y, b, delta * 2)):
+                    expected = np.zeros((rows, width), np.int32)
+                    expected[1, :2] = value
+                    np.testing.assert_array_equal(data.to_numpy(), expected)

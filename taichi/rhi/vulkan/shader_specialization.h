@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,8 +29,13 @@ TI_DLL_EXPORT std::vector<uint32_t> specialize_spirv_arguments(
     const std::vector<uint32_t> &code, uint32_t argument_binding,
     const std::vector<ShaderArgumentConstant> &values, size_t *folded = nullptr);
 
-// Unified code has already specialized user control flow in the portable IR.
-// A single generated task only needs its immutable addressing words bound.
+// Report the integer loads that can be bound in this shader independently
+// of which values the caller elected to fix on the first invocation.
+std::vector<uint32_t> bind_spirv_arguments(
+    const std::vector<uint32_t> &code, uint32_t argument_binding,
+    const std::vector<ShaderArgumentConstant> &values, size_t *folded,
+    bool layout_words_only, std::set<uint32_t> *read_offsets);
+
 std::vector<uint32_t> bind_spirv_layout_words(
     const std::vector<uint32_t> &code, uint32_t argument_binding,
     const std::vector<ShaderArgumentConstant> &values, size_t *folded);

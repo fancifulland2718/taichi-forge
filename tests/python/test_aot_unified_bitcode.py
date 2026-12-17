@@ -3110,3 +3110,43 @@ def test_unified_reads_only_selected_scalars_and_used_extents(tmp_path):
                 if not miss:
                     with pytest.raises(AotError, match="integer scalar"):
                         bound.prepare(specialize=True, constant_args=(3,))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_unified_vulkan_projects_layout_per_control_flow(tmp_path):
+    from contextlib import closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.kernel
+    def choose(x: ti.types.ndarray(ti.i32, 2), y: ti.types.ndarray(ti.i32, 2), branch: ti.i32):
+        for j in range(2):
+            if branch != 0:
+                x[1, j] += 1
+            else:
+                y[1, j] += 2
+
+    archive = tmp_path / "choose.tcm"
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(choose)
+    module.archive(str(archive))
+    ti.reset()
+    with Runtime("vulkan") as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("choose")
+        # The prepared branch fixes which row pitch is embedded in the shader.
+        for branch, a, b, miss in ((1, 3, 2, True), (1, 3, 5, False), (1, 5, 5, True),
+                                   (0, 3, 5, True), (0, 5, 5, False), (0, 5, 2, True),
+                                   (1, 3, 2, False)):
+            with closing(runtime.ndarray("i32", (2, a))) as x, closing(runtime.ndarray("i32", (2, b))) as y:
+                x.fill(0)
+                y.fill(0)
+                bound = kernel.bind(x, y, Scalar("i32", branch))
+                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(2,)) as call:
+                    call.submit().wait()
+                actual = any(row["path"].endswith("cpp.unified.prepare.compile")
+                             for row in profile.records(include_python=False))
+                assert actual == miss, (branch, a, b)
+                for data, width, delta in ((x, a, branch), (y, b, (1 - branch) * 2)):
+                    expected = np.zeros((2, width), np.int32)
+                    expected[1, :2] = delta
+                    np.testing.assert_array_equal(data.to_numpy(), expected)

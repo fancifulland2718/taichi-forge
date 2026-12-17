@@ -370,6 +370,14 @@ class SelectedDirectory final : public VirtualDir {
 using Facts = std::map<std::vector<int>, int>;
 using LayoutWords = std::map<uint32_t, uint32_t>;
 
+// A control-flow specialization produces one shader interface. Only the
+// layout words that its tasks actually bind distinguish subsequent variants.
+struct LayoutVariants {
+  std::vector<uint32_t> words;
+  std::vector<std::pair<uint32_t, std::vector<int>>> descriptors;
+  std::map<LayoutWords, std::unique_ptr<aot::Kernel>> kernels;
+};
+
 // Only an outer parallel loop with a single use of the descriptor extent can
 // share code across work counts. Other uses (inner loops, indexing, device
 // configuration or control flow) still participate in specialization.
@@ -560,28 +568,6 @@ class UnifiedModule final : public aot::Module {
       if (path.size() > 1)
         bind(path);
     }
-    LayoutWords layout;
-    for (const auto &path : layout_reads_[kernel.name]) {
-      const auto offset = kernel.args_type->get_element_offset(path);
-      // These paths came from the target's typed array addressing operations.
-      // Descriptor words are present for compact and explicit-stride views.
-      TI_ERROR_IF(kernel.args_type->get_element_type(path) != PrimitiveType::i32 ||
-                      offset < 0 || size_t(offset) + sizeof(uint32_t) > kernel.args_size,
-                  "Invalid unified LLVM array layout member");
-      uint32_t word;
-      std::memcpy(&word, static_cast<const char *>(context.get_context().arg_buffer) + offset, sizeof(word));
-      layout.emplace(offset, word);
-    }
-#ifdef TI_WITH_VULKAN
-    if (const auto it = descriptor_reads_.find(kernel.name); it != descriptor_reads_.end()) {
-      const auto limits = runtime_.get().get_storage_buffer_binding_limits();
-      for (const auto &member : it->second) {
-        const auto bias = gfx::descriptor_array_byte_bias(
-            limits, context.find_resolved_dense_storage_buffer(member));
-        layout.emplace(kernel.args_type->get_element_offset(member), bias);
-      }
-    }
-#endif
     if (auto found = first_dispatch_counts_.find(kernel.name); found != first_dispatch_counts_.end()) {
       // Keep the first fixed launch just as before. When the caller also uses
       // other lengths, one dynamic CPU loop serves all of those bindings.
@@ -595,15 +581,62 @@ class UnifiedModule final : public aot::Module {
           facts.erase(value);
       }
     }
-    if (facts.empty() && layout.empty())
+    const auto &paths = layout_reads_.at(kernel.name);
+    const auto descriptors = descriptor_reads_.find(kernel.name);
+    if (facts.empty() && paths.empty() && descriptors == descriptor_reads_.end())
       return &kernel;
-    auto key = std::make_tuple(kernel.name, facts, layout);
-    auto found = specialized_.find(key);
-    if (found != specialized_.end())
+    auto &variants = specialized_[{kernel.name, facts}];
+    const bool first = variants.kernels.empty();
+    LayoutWords layout;
+#ifdef TI_WITH_VULKAN
+    if (first) {
+      // Resolve locations against the consumer ABI once, after the generic
+      // callable has been created. A failed preparation may be retried.
+      variants.words.clear();
+      variants.descriptors.clear();
+      for (const auto &path : paths) {
+        const auto offset = kernel.args_type->get_element_offset(path);
+        TI_ERROR_IF(kernel.args_type->get_element_type(path) != PrimitiveType::i32 ||
+                        offset < 0 || size_t(offset) + sizeof(uint32_t) > kernel.args_size,
+                    "Invalid unified LLVM array layout member");
+        variants.words.push_back(offset);
+      }
+      if (descriptors != descriptor_reads_.end())
+        for (const auto &member : descriptors->second)
+          variants.descriptors.emplace_back(kernel.args_type->get_element_offset(member), member);
+    }
+    const auto *buffer = static_cast<const char *>(context.get_context().arg_buffer);
+    for (uint32_t offset : variants.words) {
+      uint32_t word;
+      std::memcpy(&word, buffer + offset, sizeof(word));
+      layout.emplace(offset, word);
+    }
+    if (!variants.descriptors.empty()) {
+      const auto limits = runtime_.get().get_storage_buffer_binding_limits();
+      for (const auto &[offset, member] : variants.descriptors)
+        layout.emplace(offset, gfx::descriptor_array_byte_bias(
+            limits, context.find_resolved_dense_storage_buffer(member)));
+    }
+#endif
+    auto found = variants.kernels.find(layout);
+    if (found != variants.kernels.end())
       return found->second.get();
-    auto result = compile(kernel.name, facts, layout);
+    std::set<uint32_t> used;
+    auto result = compile(kernel.name, facts, layout, first ? &used : nullptr);
+    if (first && !layout.empty()) {
+      // The existing SPIR-V binding pass reports the union across tasks.
+      // Unfolded loads still read the invocation buffer at launch.
+      auto &words = variants.words;
+      words.erase(std::remove_if(words.begin(), words.end(),
+                                 [&](uint32_t off) { return !used.count(off); }), words.end());
+      auto &biases = variants.descriptors;
+      biases.erase(std::remove_if(biases.begin(), biases.end(),
+                                  [&](const auto &item) { return !used.count(item.first); }), biases.end());
+      for (auto it = layout.begin(); it != layout.end();)
+        it = used.count(it->first) ? std::next(it) : layout.erase(it);
+    }
     static_cast<CallableBase &>(*result) = static_cast<const CallableBase &>(kernel);
-    return specialized_.emplace(std::move(key), std::move(result)).first->second.get();
+    return variants.kernels.emplace(std::move(layout), std::move(result)).first->second.get();
   }
  protected:
   const VirtualDir *data_source() const override { return &directory_; }
@@ -817,7 +850,8 @@ class UnifiedModule final : public aot::Module {
   }
 
   std::unique_ptr<aot::Kernel> compile(const std::string &name, const Facts &facts,
-                                       const LayoutWords &layout = {}) {
+                                       const LayoutWords &layout = {},
+                                       std::set<uint32_t> *layout_offsets = nullptr) {
     TI_COMPILE_PROFILER("cpp.unified.prepare.compile");
     auto &program = runtime_.get_unified_compiler();
     auto signature = directory_.signature(name);
@@ -968,7 +1002,7 @@ class UnifiedModule final : public aot::Module {
       for (const auto &[offset, word] : layout)
         values.push_back({offset, 32, word});
       const auto folded = gfx::specialize_task_arguments(params, values, std::max(1, cfg.num_compile_threads),
-                                                         /*layout_words_only=*/true);
+                                                         /*layout_words_only=*/true, layout_offsets);
       TI_DEBUG("Unified Vulkan specialization {} folded {} ABI loads for {} layout words",
                name, folded, values.size());
     }
@@ -998,7 +1032,7 @@ class UnifiedModule final : public aot::Module {
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;
   std::map<std::string, std::set<std::vector<int>>> layout_reads_;
   std::map<std::string, std::set<std::vector<int>>> descriptor_reads_;
-  std::map<std::tuple<std::string, Facts, LayoutWords>, std::unique_ptr<aot::Kernel>> specialized_;
+  std::map<std::pair<std::string, Facts>, LayoutVariants> specialized_;
 #ifdef TI_WITH_VULKAN
   std::map<int, int> diagnostic_domains_;
   std::vector<std::shared_ptr<gfx::AotKernelRegistration>> registrations_;
