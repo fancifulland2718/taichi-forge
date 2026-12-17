@@ -9,6 +9,27 @@ from tests import test_utils
 
 @pytest.mark.parametrize("dtype,host", [(ti.f32, np.float32), (ti.f64, np.float64)])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_csqrt_signed_zeros_and_branch_cut(dtype, host):
+    @ti.kernel
+    def evaluate(x: ti.types.ndarray(dtype, 2), out: ti.types.ndarray(dtype, 2)):
+        for i in range(x.shape[0]):
+            root = ti.math.csqrt(ti.Vector([x[i, 0], x[i, 1]]))
+            out[i, 0], out[i, 1] = root[0], root[1]
+
+    real = (-16, -4, -1, -0.25, 0.25, 1, 4, 16)
+    values = [(x, y) for x in real for y in (0.0, -0.0, 0.125, -0.125)]
+    values += [(x, y) for x in (0.0, -0.0) for y in (0.0, -0.0)]
+    inputs = np.asarray(values, dtype=host)
+    out = np.empty_like(inputs)
+    evaluate(inputs, out)
+    roots = [cmath.sqrt(complex(x, y)) for x, y in inputs]
+    expected = np.array([(w.real, w.imag) for w in roots], dtype=host)
+    np.testing.assert_allclose(out, expected, rtol=8 * np.finfo(host).eps, atol=0)
+    np.testing.assert_array_equal(np.signbit(out), np.signbit(expected))
+
+
+@pytest.mark.parametrize("dtype,host", [(ti.f32, np.float32), (ti.f64, np.float64)])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_scaled_complex_arithmetic(dtype, host):
     # Vulkan has no FP64 log or atan2. The algebraic operations do not need them.
     with_log = dtype == ti.f32 or ti.cfg.arch != ti.vulkan

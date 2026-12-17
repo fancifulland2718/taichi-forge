@@ -182,3 +182,9 @@ def test():
     z = tm.clog(x)     # complex number (0.346574 + 0.785398j)
     w = tm.cexp(x)     # complex number (1.468694 + 2.287355j)
 ```
+
+`tm.csqrt(z)` returns the principal square root. Its real part is nonnegative.
+On the negative real axis, the sign of the imaginary zero selects the side of
+the branch cut. For example, `tm.csqrt(tm.vec2(-4.0, 0.0))` gives `(0, 2)`,
+while `tm.csqrt(tm.vec2(-4.0, -0.0))` gives `(0, -2)`. At the origin, the
+real part is +0.0 and the imaginary zero retains its input sign.

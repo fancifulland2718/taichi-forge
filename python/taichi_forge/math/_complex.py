@@ -90,11 +90,12 @@ def cdiv(z1, z2):
 
 @func
 def csqrt(z):
-    """Returns the complex square root of a 2d vector `z`, so that
-    if `w^2=z`, then `w = csqrt(z)`.
+    """Returns the principal square root of the complex number represented by `z`.
 
-    The principal square root has nonnegative real part. On the negative
-    real axis the sign of the imaginary zero selects the side of the cut.
+    The real part is nonnegative. On the negative real axis, an imaginary
+    part of +0.0 selects the positive imaginary root and -0.0 selects the
+    negative one. At the origin the result has real part +0.0 and keeps
+    the sign of the imaginary zero.
 
     Args:
         z (:class:`~taichi_forge.math.vec2`): The input.
@@ -103,14 +104,15 @@ def csqrt(z):
 
         >>> @ti.kernel
         >>> def test():
-        >>>     z = ti.math.vec2(-1, 0)
-        >>>     w = ti.math.csqrt(z)  # [0, 1]
+        >>>     above = ti.math.csqrt(ti.math.vec2(-4.0, 0.0))   # [0, 2]
+        >>>     below = ti.math.csqrt(ti.math.vec2(-4.0, -0.0))  # [0, -2]
 
     Returns:
         :class:`~taichi_forge.math.vec2`: The complex square root.
     """
-    scale = abs(z).max()
-    result = z * 0.0
+    magnitude = abs(z)
+    scale = magnitude.max()
+    result = Vector([magnitude[0] * 0.0, z[1]])
     if scale > 0:
         u = z / scale
         # Compute the larger component without cancellation and recover
