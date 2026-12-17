@@ -4838,6 +4838,19 @@ class TaskCodegen : public IRVisitor {
         const auto *dynamic = atomic->dest->cast<DynamicSharedPtrStmt>();
         if (alloca || dynamic) {
           const auto dt = atomic->dest->element_type().ptr_removed();
+          if (atomic->op_type == AtomicOpType::mul && is_integral(dt)) {
+            const auto bits = data_type_bits(dt);
+            TI_ERROR_IF(bits != 32 && bits != 64,
+                        "Vulkan Workgroup atomic_mul({}) requires a 32-bit "
+                        "or 64-bit integer",
+                        dt->to_string());
+            TI_ERROR_IF(
+                bits == 64 &&
+                    (!caps_->get(DeviceCapability::spirv_has_int64) ||
+                     !caps_->get(DeviceCapability::spirv_has_shared_atomic_int64)),
+                "Vulkan Workgroup atomic_mul({}) requires spirv_has_int64 "
+                "and spirv_has_shared_atomic_int64", dt->to_string());
+          }
           if ((dt == PrimitiveType::f32 || dt == PrimitiveType::f64) &&
               !has_native_float_atomic(atomic->op_type, dt, true)) {
             // One allocation must use one physical element type. If any operation
@@ -5391,14 +5404,13 @@ class TaskCodegen : public IRVisitor {
         "atomic-float feature.",
         atomic_op_type_name(stmt->op_type));
 
-    if (use_native_float_atomic) {
-      addr_ptr = dest_is_ptr ? dest_val : at_buffer(stmt->dest, dt);
-    } else if (is_real(dt)) {
-      addr_ptr = dest_is_ptr
-                     ? dest_val
-                     : at_buffer(stmt->dest, ir_->get_taichi_uint_type(dt));
+    if (dest_is_ptr) {
+      addr_ptr = dest_val;
     } else {
-      addr_ptr = dest_is_ptr ? dest_val : at_buffer(stmt->dest, dt);
+      const bool use_cas = (is_real(dt) && !use_native_float_atomic) ||
+                           stmt->op_type == AtomicOpType::mul;
+      const auto storage_type = use_cas ? ir_->get_taichi_uint_type(dt) : dt;
+      addr_ptr = at_buffer(stmt->dest, storage_type, dest_val);
     }
 
     if (!use_native_float_atomic && !use_subgroup_reduction &&
@@ -5444,7 +5456,6 @@ class TaskCodegen : public IRVisitor {
         op = spv::OpAtomicISub;
         use_native_atomics = true;
       } else if (stmt->op_type == AtomicOpType::mul) {
-        addr_ptr = at_buffer(stmt->dest, ir_->get_taichi_uint_type(dt));
         val = ir_->integer_atomic(stmt->op_type, addr_ptr, data, dt);
         use_native_atomics = false;
       } else if (stmt->op_type == AtomicOpType::min) {

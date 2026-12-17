@@ -112,6 +112,7 @@ BinaryOpType atomic_to_binary_op_type(AtomicOpType type) {
     return BinaryOpType::i;
 
     REGISTER_TYPE(add);
+    REGISTER_TYPE(mul);
     REGISTER_TYPE(sub);
     REGISTER_TYPE(max);
     REGISTER_TYPE(min);

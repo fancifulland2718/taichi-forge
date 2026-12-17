@@ -2312,7 +2312,15 @@ Value IRBuilder::atomic_operation(Value addr_ptr,
         addr_ptr.stype.storage_class == spv::StorageClassWorkgroup);
   }
   SType out_type = get_primitive_type(dt);
-  SType res_type = get_primitive_uint_type(dt);
+  // Workgroup integer pointers retain their signedness. CAS operands and
+  // results must have the pointer's physical element type.
+  SType res_type = addr_ptr.stype.element_type_id == out_type.id
+                       ? out_type
+                       : get_primitive_uint_type(dt);
+  const auto as_type = [&](const SType &type, const Value &value) {
+    return value.stype.id == type.id ? value
+                                     : make_value(spv::OpBitcast, type, value);
+  };
   Value ret_val_int = alloca_variable(res_type);
 
   // do-while
@@ -2334,9 +2342,9 @@ Value IRBuilder::atomic_operation(Value addr_ptr,
     Value old_val = make_value(spv::OpAtomicLoad, res_type, addr_ptr,
                                const_i32_one_, const_i32_zero_);
     // int new = dataTypeBitsToInt(atomic_op(intBitsToDataType(old), data));
-    Value old_data_value = make_value(spv::OpBitcast, out_type, old_val);
+    Value old_data_value = as_type(out_type, old_val);
     Value new_data_value = op(old_data_value, data);
-    Value new_val = make_value(spv::OpBitcast, res_type, new_data_value);
+    Value new_val = as_type(res_type, new_data_value);
     // int loaded = atomicCompSwap(vals[0], old, new);
     /*
     * Don't need this part, theoretically
@@ -2371,8 +2379,7 @@ Value IRBuilder::atomic_operation(Value addr_ptr,
   }
   start_label(exit);
 
-  return make_value(spv::OpBitcast, out_type,
-                    load_variable(ret_val_int, res_type));
+  return as_type(out_type, load_variable(ret_val_int, res_type));
 }
 
 Value IRBuilder::rand_u32(Value global_tmp_) {
