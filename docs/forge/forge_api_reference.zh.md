@@ -1108,6 +1108,12 @@ forward dual。实数外部数组的可写中间量仍不支持前向 AD，应�
 
 ### 自动微分阶数边界
 
+一阶前向和反向微分对 `floor`、`ceil`、原生 `round` 采用零导数，
+对 `fract(x) = x - floor(x)` 采用单位导数。跳变点也使用这一计算约定，
+该处不存在普通导数。比较和逻辑掩码不传递切向量，选中分支的数值仍可求导。
+除法导数复用原商，`atan2` 按输入最大绝对值缩放后求导。分母为零及
+`atan2(0, 0)` 没有定义。
+
 Forge 当前支持通过 `ti.ad.Tape()` 或手工 `kernel.grad()` 执行一阶 reverse AD，并支持
 通过 `ti.ad.FwdMode()` 执行一阶 forward AD；CPU、CUDA、Vulkan 上的一阶 forward/reverse
 结果均通过有限差分回归验证。

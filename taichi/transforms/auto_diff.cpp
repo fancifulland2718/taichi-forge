@@ -1013,6 +1013,24 @@ class ADTransform : public IRVisitor {
     return insert<BinaryOpStmt>(BinaryOpType::div, load(op1), load(op2));
   }
 
+  struct Atan2Terms {
+    Stmt *y;
+    Stmt *x;
+    Stmt *norm_squared;
+    Stmt *scale;
+  };
+
+  Atan2Terms atan2_terms(BinaryOpStmt *bin) {
+    // Normalize before squaring. Keep the scale out of the denominator
+    // product so the derivative remains representable near either limit.
+    auto ay = insert<UnaryOpStmt>(UnaryOpType::abs, load(bin->lhs));
+    auto ax = insert<UnaryOpStmt>(UnaryOpType::abs, load(bin->rhs));
+    auto scale = insert<BinaryOpStmt>(BinaryOpType::max, ay, ax);
+    auto y = div(bin->lhs, scale);
+    auto x = div(bin->rhs, scale);
+    return {y, x, add(sqr(y), sqr(x)), scale};
+  }
+
   Stmt *sel(Stmt *op1, Stmt *op2, Stmt *op3) {
     return insert<TernaryOpStmt>(TernaryOpType::select, load(op1), load(op2),
                                  load(op3));
@@ -1266,8 +1284,9 @@ class MakeAdjoint : public ADTransform {
 
   void visit(UnaryOpStmt *stmt) override {
     if (stmt->op_type == UnaryOpType::floor ||
-        stmt->op_type == UnaryOpType::ceil) {
-      // do nothing
+        stmt->op_type == UnaryOpType::ceil ||
+        stmt->op_type == UnaryOpType::round) {
+      // Piecewise constant. Use a zero derivative at jumps as well.
     } else if (stmt->op_type == UnaryOpType::neg) {
       accumulate(stmt->operand, negate(adjoint(stmt)));
     } else if (stmt->op_type == UnaryOpType::abs) {
@@ -1336,13 +1355,14 @@ class MakeAdjoint : public ADTransform {
     } else if (bin->op_type == BinaryOpType::mod) {
       // Do nothing
     } else if (bin->op_type == BinaryOpType::div) {
-      accumulate(bin->lhs, div(adjoint(bin), bin->rhs));
-      accumulate(bin->rhs, negate(div(mul(adjoint(bin), bin->lhs),
-                                      mul(bin->rhs, bin->rhs))));
+      auto grad = div(adjoint(bin), bin->rhs);
+      accumulate(bin->lhs, grad);
+      accumulate(bin->rhs, negate(mul(grad, bin)));
     } else if (bin->op_type == BinaryOpType::atan2) {
-      auto numerator = add(sqr(bin->lhs), sqr(bin->rhs));
-      accumulate(bin->lhs, div(mul(adjoint(bin), bin->rhs), numerator));
-      accumulate(bin->rhs, negate(div(mul(adjoint(bin), bin->lhs), numerator)));
+      auto t = atan2_terms(bin);
+      auto grad = div(div(adjoint(bin), t.norm_squared), t.scale);
+      accumulate(bin->lhs, mul(grad, t.x));
+      accumulate(bin->rhs, negate(mul(grad, t.y)));
     } else if (bin->op_type == BinaryOpType::pow) {
       // d (x ^ y) = x ^ (y-1) * (y * dx + log(x) * x * dy)
       // Preserve integer exponents through the derivative. Promoting y-1 to
@@ -1939,7 +1959,11 @@ class MakeDual : public ADTransform {
   }
 
   void visit(UnaryOpStmt *stmt) override {
-    if (stmt->op_type == UnaryOpType::neg) {
+    if (stmt->op_type == UnaryOpType::floor ||
+        stmt->op_type == UnaryOpType::ceil ||
+        stmt->op_type == UnaryOpType::round) {
+      // Match the reverse-mode convention, including at jumps.
+    } else if (stmt->op_type == UnaryOpType::neg) {
       accumulate(stmt, negate(dual(stmt->operand)));
     } else if (stmt->op_type == UnaryOpType::abs) {
       accumulate(stmt, mul(sgn(stmt->operand), dual(stmt->operand)));
@@ -2007,13 +2031,13 @@ class MakeDual : public ADTransform {
     } else if (bin->op_type == BinaryOpType::mod) {
       // Do nothing
     } else if (bin->op_type == BinaryOpType::div) {
+      // Reuse the primal quotient instead of forming b*b or a*db.
       accumulate(bin, div(dual(bin->lhs), bin->rhs));
-      accumulate(bin, negate(div(mul(dual(bin->rhs), bin->lhs),
-                                 mul(bin->rhs, bin->rhs))));
+      accumulate(bin, negate(mul(bin, div(dual(bin->rhs), bin->rhs))));
     } else if (bin->op_type == BinaryOpType::atan2) {
-      auto numerator = add(sqr(bin->lhs), sqr(bin->rhs));
-      accumulate(bin, div(mul(bin->rhs, dual(bin->lhs)), numerator));
-      accumulate(bin, negate(div(mul(bin->lhs, dual(bin->rhs)), numerator)));
+      auto t = atan2_terms(bin);
+      auto cross = sub(mul(t.x, dual(bin->lhs)), mul(t.y, dual(bin->rhs)));
+      accumulate(bin, div(div(cross, t.norm_squared), t.scale));
     } else if (bin->op_type == BinaryOpType::pow) {
       // d (x ^ y) = x ^ (y-1) * (y * dx + log(x) * x * dy)
       // A constant exponent has no tangent. Do not evaluate its logarithmic
@@ -2070,7 +2094,8 @@ class MakeDual : public ADTransform {
       accumulate(bin, sel(cmp, zero, dual(bin->rhs)));
     } else if (bin->op_type == BinaryOpType::floordiv) {
       // do nothing
-    } else if (is_comparison(bin->op_type) || is_bit_op(bin->op_type)) {
+    } else if (is_comparison(bin->op_type) || is_bit_op(bin->op_type) ||
+               binary_is_logical(bin->op_type)) {
       // do nothing
     } else {
       TI_WARN("gradient of binary op {}\n{}", binary_op_type_name(bin->op_type),

@@ -20,6 +20,16 @@
 namespace taichi::lang {
 
 namespace {
+std::string autodiff_cache_key(const Kernel *kernel) {
+  if (!kernel)
+    return "";
+  auto mode = kernel->autodiff_mode;
+  auto key = std::to_string(static_cast<std::size_t>(mode));
+  if (mode == AutodiffMode::kForward || mode == AutodiffMode::kReverse)
+    key += ":scaled-gradients-v1";
+  return key;
+}
+
 template <typename T>
 bool same_cache_field(const T &a, const T &b) {
   if constexpr (std::is_floating_point_v<T>) {
@@ -211,8 +221,7 @@ std::string get_hashed_offline_cache_key_impl(
 
   auto compile_config_key = get_offline_cache_key_of_compile_config(config);
   auto device_caps_key = get_offline_cache_key_of_device_caps(caps);
-  std::string autodiff_mode =
-      std::to_string(static_cast<std::size_t>(kernel->autodiff_mode));
+  auto autodiff_mode = autodiff_cache_key(kernel);
   const std::string optimization_spec =
       include_optimization_spec && kernel
           ? kernel->optimization_spec_cache_key()
@@ -253,9 +262,7 @@ std::string get_hashed_offline_cache_key_context_impl(
 
   auto compile_config_key = get_offline_cache_key_of_compile_config(config);
   auto device_caps_key = get_offline_cache_key_of_device_caps(caps);
-  std::string autodiff_mode =
-      kernel ? std::to_string(static_cast<std::size_t>(kernel->autodiff_mode))
-             : "";
+  auto autodiff_mode = autodiff_cache_key(kernel);
   const std::string optimization_spec =
       include_optimization_spec && kernel
           ? kernel->optimization_spec_cache_key()

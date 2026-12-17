@@ -1367,6 +1367,14 @@ scalar fields.
 
 ### Automatic-differentiation order boundary
 
+Forward and reverse AD use zero derivatives for `floor`, `ceil`, and native
+`round`, and a unit derivative for `fract(x) = x - floor(x)`. These conventions
+extend to the jumps, where ordinary derivatives do not exist. Comparison and
+logical masks have zero tangents. Selected numeric values still propagate
+derivatives. Division reuses the primal quotient and `atan2` normalizes its
+arguments before differentiating. A zero divisor and `atan2(0, 0)` remain
+undefined.
+
 Forge currently supports first-order reverse AD through `ti.ad.Tape()` or a
 manual `kernel.grad()` call, and first-order forward AD through
 `ti.ad.FwdMode()`. First-order forward and reverse results are regression-tested
