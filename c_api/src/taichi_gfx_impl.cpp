@@ -1,4 +1,8 @@
 #include "taichi_gfx_impl.h"
+#include "taichi/common/json_serde.h"
+#ifdef TI_WITH_VULKAN
+#include "taichi/rhi/vulkan/vulkan_pipeline_diagnostics.h"
+#endif
 #ifdef TI_WITH_LLVM
 #include "unified_aot_module.h"
 #include "taichi/runtime/llvm/kernel_launcher.h"
@@ -35,6 +39,38 @@ GfxRuntime::allocate_dense_snode_storage(std::size_t size) {
           std::shared_ptr<DeviceAllocationGuard>(std::move(buffer))};
 }
 
+namespace {
+std::string capability_mismatch(
+    taichi::Arch arch,
+    const taichi::lang::Device &device,
+    const taichi::lang::DeviceCapabilityConfig &required) {
+  using namespace liong::json;
+  JsonObject report, requirements, enabled;
+  JsonArray missing;
+  for (const auto &[cap, level] : required.devcaps) {
+    const auto name = taichi::lang::to_string(cap);
+    const auto available = device.get_caps().get(cap);
+    requirements.inner[name] = JsonValue(level);
+    enabled.inner[name] = JsonValue(available);
+    if (available < level) {
+      missing.inner.emplace_back(name);
+    }
+  }
+  report.inner["required"] = JsonValue(std::move(requirements));
+  report.inner["enabled"] = JsonValue(std::move(enabled));
+  report.inner["missing"] = JsonValue(std::move(missing));
+#ifdef TI_WITH_VULKAN
+  if (arch == taichi::Arch::vulkan) {
+    using namespace taichi::lang::vulkan;
+    const auto &vk = static_cast<const VulkanDevice &>(device);
+    report.inner[VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME] =
+        vulkan_atomic_float_diagnostics(vk.vk_caps());
+  }
+#endif
+  return liong::json::print(JsonValue(std::move(report)));
+}
+}  // namespace
+
 Error GfxRuntime::create_aot_module(
     std::shared_ptr<const taichi::io::VirtualDir> dir,
     TiAotModule &out) {
@@ -63,7 +99,8 @@ Error GfxRuntime::create_aot_module(
     uint32_t required_version = pair.second;
     if (current_version < required_version) {
       return Error(TI_ERROR_INCOMPATIBLE_MODULE,
-                   taichi::lang::to_string(pair.first).c_str());
+                   capability_mismatch(arch, *params.runtime->get_ti_device(),
+                                       required_devcaps));
     }
   }
 

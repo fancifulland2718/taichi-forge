@@ -870,11 +870,15 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
 
   uint32_t extension_count = 0;
   // FIXME: (penguinliong) This was NOT called when `manual_create` is true.
-  vkEnumerateDeviceExtensionProperties(physical_device_, nullptr,
-                                       &extension_count, nullptr);
+  const auto count_result = vkEnumerateDeviceExtensionProperties(
+      physical_device_, nullptr, &extension_count, nullptr);
   std::vector<VkExtensionProperties> extension_properties(extension_count);
-  vkEnumerateDeviceExtensionProperties(
+  const auto enumeration_result = vkEnumerateDeviceExtensionProperties(
       physical_device_, nullptr, &extension_count, extension_properties.data());
+  auto &device_evidence = ti_device_->vk_caps();
+  if (count_result == VK_SUCCESS && enumeration_result == VK_SUCCESS) {
+    device_evidence.atomic_float_enumerated = false;
+  }
 
   const auto has_device_extension = [&](const char *extension_name) {
     return std::any_of(
@@ -1004,6 +1008,7 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       has_swapchain = true;
       enabled_extensions.push_back(ext.extensionName);
     } else if (name == VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) {
+      device_evidence.atomic_float_enumerated = true;
       enabled_extensions.push_back(ext.extensionName);
     } else if (name == VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME) {
       enabled_extensions.push_back(ext.extensionName);
@@ -1236,6 +1241,10 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
   create_info.pEnabledFeatures = &device_features;
   create_info.enabledExtensionCount = enabled_extensions.size();
   create_info.ppEnabledExtensionNames = enabled_extensions.data();
+  device_evidence.atomic_float_enabled = std::any_of(
+      enabled_extensions.begin(), enabled_extensions.end(), [](const char *ext) {
+        return std::strcmp(ext, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) == 0;
+      });
 
   void **pNextEnd = (void **)&create_info.pNext;
   VkPhysicalDeviceVulkan12Features core12_features{
@@ -1361,9 +1370,13 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
     }
 
     // Atomic float
-    if (CHECK_EXTENSION(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME)) {
+    if (*device_evidence.atomic_float_enabled) {
       features2.pNext = &shader_atomic_float_feature;
       query_physical_device_features2(&features2);
+      device_evidence.buffer_float32_atomic_add_feature =
+          bool(shader_atomic_float_feature.shaderBufferFloat32AtomicAdd);
+      device_evidence.shared_float32_atomic_add_feature =
+          bool(shader_atomic_float_feature.shaderSharedFloat32AtomicAdd);
       if (shader_atomic_float_feature.shaderBufferFloat32AtomicAdd) {
         caps.set(DeviceCapability::spirv_has_atomic_float_add, true);
       }

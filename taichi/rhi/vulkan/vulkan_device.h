@@ -1089,6 +1089,13 @@ struct VulkanCapabilities {
   VkShaderStageFlags cooperative_matrix_supported_stages{0};
   std::vector<VulkanCooperativeMatrixProperty> cooperative_matrix_properties;
 
+  // Device creation evidence. Imported VkDevices do not expose their feature
+  // chain, and unadvertised extension features must not be queried.
+  std::optional<bool> atomic_float_enumerated;
+  std::optional<bool> atomic_float_enabled;
+  std::optional<bool> buffer_float32_atomic_add_feature;
+  std::optional<bool> shared_float32_atomic_add_feature;
+
   bool cooperative_matrix_f16_f32_valid(uint32_t m,
                                         uint32_t n,
                                         uint32_t k,

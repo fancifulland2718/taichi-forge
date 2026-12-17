@@ -37,6 +37,52 @@ def test_aot_device_capabilities_snapshot_and_retirement():
 
 
 @test_utils.test(arch=[ti.vulkan], offline_cache=False)
+def test_vulkan_aot_reports_all_missing_capabilities_before_loading(tmp_path):
+    from taichi_forge_runtime.aot import AotError
+
+    @ti.kernel
+    def identity(x: ti.i32) -> ti.i32:
+        return x
+
+    module = ti.aot.Module(caps=[])
+    module.add_kernel(identity)
+    module.save(str(tmp_path))
+    path = tmp_path / "metadata.json"
+    original = path.read_bytes()
+    metadata = json.loads(original)
+    caps = ("spirv_has_atomic_float_add", "spirv_has_shared_atomic_float_add")
+    # Require impossible levels for both booleans, including on native GPUs.
+    required = {item["key"]: item["value"] for item in metadata["required_caps"]}
+    required.update(dict.fromkeys(caps, 2))
+    metadata["required_caps"] = [dict(key=key, value=value) for key, value in required.items()]
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    with ti.aot.borrow_runtime() as runtime:
+        with pytest.raises(AotError) as error:
+            runtime.load_module(tmp_path)
+        assert error.value.code == -10  # TI_ERROR_INCOMPATIBLE_MODULE
+        message = str(error.value)
+        report, _ = json.JSONDecoder().raw_decode(message[message.index("{") :])
+        current = runtime.device_capabilities()
+        assert report["required"] == required
+        assert report["enabled"] == {name: current.get(name, 0) for name in required}
+        assert set(report["missing"]) == set(caps)
+        extension = "VK_EXT_shader_atomic_float"
+        atomic = report[extension]
+        assert atomic == ti.tools.vulkan_runtime_diagnostics()["device"][extension]
+        assert isinstance(atomic["enumerated"], bool)
+        assert isinstance(atomic["enabled"], bool)
+        if atomic["enabled"]:
+            assert atomic["enumerated"]
+        for name, cap in zip(("shaderBufferFloat32AtomicAdd", "shaderSharedFloat32AtomicAdd"), caps):
+            if not atomic["enumerated"]:
+                assert atomic["physical"][name] is None
+            assert atomic["logical"][name] is bool(current.get(cap, 0))
+        path.write_bytes(original)
+        with runtime.load_module(tmp_path):
+            pass
+
+
+@test_utils.test(arch=[ti.vulkan], offline_cache=False)
 def test_aot_float_atomic_target_preserves_fallback_and_native_codegen(tmp_path):
     @ti.kernel
     def scatter(values: ti.types.ndarray(ti.f32, 1), sums: ti.types.ndarray(ti.f32, 1)):

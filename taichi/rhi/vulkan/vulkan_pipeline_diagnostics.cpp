@@ -40,6 +40,30 @@ void write_file(const std::filesystem::path &path,
 }
 }  // namespace
 
+liong::json::JsonValue vulkan_atomic_float_diagnostics(
+    const VulkanCapabilities &caps) {
+  auto observed = [](std::optional<bool> value) {
+    return value ? JsonValue(*value) : JsonValue(nullptr);
+  };
+  JsonObject result, physical, logical;
+  result.inner["enumerated"] = observed(caps.atomic_float_enumerated);
+  result.inner["enabled"] = observed(caps.atomic_float_enabled);
+  // Forge passes the queried feature struct unchanged to vkCreateDevice.
+  // A skipped query enables no feature. Imported devices remain unknown.
+  auto add = [&](const char *name, std::optional<bool> feature) {
+    physical.inner[name] = observed(feature);
+    logical.inner[name] = caps.atomic_float_enabled
+                              ? JsonValue(*caps.atomic_float_enabled &&
+                                          feature.value_or(false))
+                              : JsonValue(nullptr);
+  };
+  add("shaderBufferFloat32AtomicAdd", caps.buffer_float32_atomic_add_feature);
+  add("shaderSharedFloat32AtomicAdd", caps.shared_float32_atomic_add_feature);
+  result.inner["physical"] = JsonValue(std::move(physical));
+  result.inner["logical"] = JsonValue(std::move(logical));
+  return JsonValue(std::move(result));
+}
+
 std::string vulkan_device_identity_json(const VulkanDevice &device) {
   const auto &props = device.get_vk_physical_device_props();
   VkPhysicalDeviceIDProperties ids{
@@ -62,6 +86,8 @@ std::string vulkan_device_identity_json(const VulkanDevice &device) {
   JsonObject result;
   auto &r = result.inner;
   r["device_name"] = JsonValue(props.deviceName);
+  r[VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME] =
+      vulkan_atomic_float_diagnostics(device.vk_caps());
   r["selected_device_index"] =
       JsonValue(device.vk_caps().selected_device_index);
   r["selection_reason"] = JsonValue(device.vk_caps().selection_reason);

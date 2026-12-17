@@ -3,6 +3,7 @@
 #include "taichi/rhi/vulkan/vulkan_device.h"
 #include "taichi/rhi/vulkan/vulkan_device_creator.h"
 #include "taichi/rhi/vulkan/vulkan_loader.h"
+#include "taichi/rhi/vulkan/vulkan_pipeline_diagnostics.h"
 #include "taichi/runtime/gfx/aot_graph_data.h"
 #include "taichi/runtime/gfx/aot_metadata_rows.h"
 #include "taichi/runtime/gfx/aot_module_loader_impl.h"
@@ -80,6 +81,41 @@ class MemoryAotDir : public io::VirtualDir {
                                 Arch::vulkan);
   }
 };
+
+TEST(GfxAotValidation, UnqueriedAtomicFeaturesStayUnknown) {
+  vulkan::VulkanCapabilities caps{};
+  const auto imported = vulkan::vulkan_atomic_float_diagnostics(caps);
+  EXPECT_TRUE(imported["enumerated"].is_null());
+  EXPECT_TRUE(imported["enabled"].is_null());
+  EXPECT_TRUE(imported["logical"]["shaderBufferFloat32AtomicAdd"].is_null());
+
+  caps.atomic_float_enumerated = false;
+  caps.atomic_float_enabled = false;
+  const auto absent = vulkan::vulkan_atomic_float_diagnostics(caps);
+  EXPECT_FALSE(bool(absent["enumerated"]));
+  EXPECT_FALSE(bool(absent["enabled"]));
+  for (auto key :
+       {"shaderBufferFloat32AtomicAdd", "shaderSharedFloat32AtomicAdd"}) {
+    EXPECT_TRUE(absent["physical"][key].is_null());
+    EXPECT_FALSE(bool(absent["logical"][key]));
+  }
+}
+
+TEST(GfxAotValidation, AtomicFeatureBitsAreIndependentOfExtensionEnablement) {
+  vulkan::VulkanCapabilities caps{};
+  caps.atomic_float_enumerated = true;
+  caps.atomic_float_enabled = false;
+  caps.buffer_float32_atomic_add_feature = true;
+  caps.shared_float32_atomic_add_feature = false;
+  const auto disabled = vulkan::vulkan_atomic_float_diagnostics(caps);
+  EXPECT_TRUE(bool(disabled["physical"]["shaderBufferFloat32AtomicAdd"]));
+  EXPECT_FALSE(bool(disabled["logical"]["shaderBufferFloat32AtomicAdd"]));
+  caps.atomic_float_enabled = true;
+  const auto enabled = vulkan::vulkan_atomic_float_diagnostics(caps);
+  EXPECT_TRUE(bool(enabled["logical"]["shaderBufferFloat32AtomicAdd"]));
+  EXPECT_FALSE(bool(enabled["physical"]["shaderSharedFloat32AtomicAdd"]));
+  EXPECT_FALSE(bool(enabled["logical"]["shaderSharedFloat32AtomicAdd"]));
+}
 
 TEST(GfxAotValidation, ExposesRequiredCapabilities) {
   MemoryAotDir dir;

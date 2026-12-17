@@ -2,6 +2,10 @@
 
 #include "taichi/rhi/vulkan/vulkan_device.h"
 
+namespace liong::json {
+struct JsonValue;
+}
+
 namespace taichi::lang::vulkan {
 
 // Opt-in diagnostic state lives on the construction stack, not in the pipeline
@@ -19,5 +23,7 @@ class VulkanPipelineDiagnostics {
 };
 
 std::string vulkan_device_identity_json(const VulkanDevice &device);
+liong::json::JsonValue vulkan_atomic_float_diagnostics(
+    const VulkanCapabilities &caps);
 
 }  // namespace taichi::lang::vulkan
