@@ -67,5 +67,11 @@ def test_scaled_orthogonal_step(dt, exponents):
         x = 2.0**-160
         np.testing.assert_array_equal(change(x, 1, 0).to_numpy(), [x, 1, 1, 0, 1, 0, 1])
     np.testing.assert_array_equal(change(0, 1, 0).to_numpy(), [0, 1, 0, 0, 1, 0, 0])
-    np.testing.assert_allclose(change(.75, .25, 0).to_numpy(), [.75, .25, .25, 0, .25, 0, 1],
-                               rtol=1e-15 if dt == ti.f64 else 1e-6, atol=0)
+    eps = np.finfo(np.float64 if dt == ti.f64 else np.float32).eps
+    parallel = change(.75, .25, 0).to_numpy()
+    np.testing.assert_allclose(parallel[[0, 1, 2, 4, 6]], [.75, .25, .25, .25, 1], rtol=8*eps, atol=0)
+    # A rounded normalization and projection can leave a few eps * |step|
+    # in the orthogonal component. Only its square enters the remainder,
+    # whose denominator for this step is 2 * |x + step| = 2.
+    remainder = parallel[[3, 5]]
+    assert np.all((0 <= remainder) & (remainder <= (4 * eps * .25)**2 / 2))
