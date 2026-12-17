@@ -167,53 +167,38 @@ def test_rotation2d():
     assert error == 0
 
 
-@test_utils.test(debug=True)
-@ti.kernel
+@test_utils.test(debug=True, fast_math=False, offline_cache=False)
 def test_rotation3d():
-    error = 0
+    @ti.kernel
+    def matrices(angles: ti.types.ndarray(ti.f32, 2), result: ti.types.ndarray(ti.f32, 4)):
+        for i in range(angles.shape[0]):
+            x, y, z = angles[i, 0], angles[i, 1], angles[i, 2]
+            m = ti.math.rotation3d(x, y, z)
+            e = ti.math.rot_yaw_pitch_roll(y, x, z)
+            composed = (
+                ti.math.rot_by_axis(ti.math.vec3(0, 0, 1), z)
+                @ ti.math.rot_by_axis(ti.math.vec3(1, 0, 0), x)
+                @ ti.math.rot_by_axis(ti.math.vec3(0, 1, 0), y)
+            )
+            for j, k in ti.static(ti.ndrange(4, 4)):
+                result[i, 0, j, k], result[i, 1, j, k] = m[j, k], e[j, k]
+                result[i, 2, j, k] = composed[j, k]
 
-    first = 1.046
-    second = 0.52
-    third = -0.785
-    axisX = ti.math.vec3(1.0, 0.0, 0.0)
-    axisY = ti.math.vec3(0.0, 1.0, 0.0)
-    axisZ = ti.math.vec3(0.0, 0.0, 1.0)
-
-    rotationEuler = ti.math.rot_yaw_pitch_roll(first, second, third)
-    rotationInvertedY = (
-        ti.math.rot_by_axis(axisZ, third) @ ti.math.rot_by_axis(axisX, second) @ ti.math.rot_by_axis(axisY, -first)
-    )
-    rotationDumb = ti.Matrix.zero(ti.f32, 4, 4)
-    rotationDumb = ti.math.rot_by_axis(axisY, first) @ rotationDumb
-    rotationDumb = ti.math.rot_by_axis(axisX, second) @ rotationDumb
-    rotationDumb = ti.math.rot_by_axis(axisZ, third) @ rotationDumb
-    rotationTest = ti.math.rotation3d(second, third, first)
-
-    dif0 = rotationEuler - rotationDumb
-    dif1 = rotationEuler - rotationInvertedY
-
-    difRef0 = ti.math.mat4(
-        [
-            [0.05048351, -0.61339645, -0.78816002, 0.0],
-            [0.65833154, 0.61388511, -0.4355969, 0.0],
-            [0.75103329, -0.49688014, 0.4348093, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ]
-    )
-    difRef1 = ti.math.mat4(
-        [
-            [-0.60788802, 0.0, -1.22438441, 0.0],
-            [0.60837229, 0.0, -1.22340979, 0.0],
-            [1.50206658, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0],
-        ]
-    )
-
-    error += check_epsilon_equal(dif0, difRef0, 0.00001)
-    error += check_epsilon_equal(dif1, difRef1, 0.00001)
-    error += check_epsilon_equal(rotationEuler, rotationTest, 0.00001)
-
-    assert error == 0
+    angles = [angle * axis for axis in np.eye(3) for angle in (0, 0.33, -0.8, np.pi / 2, np.pi)]
+    angles = np.asarray([*angles, (0.52, -0.785, 1.046), (-1.1, 0.3, 0.4)], dtype=np.float32)
+    result = np.empty((len(angles), 3, 4, 4), np.float32)
+    matrices(angles, result)
+    for (x, y, z), (m, e, composed) in zip(angles.astype(np.float64), result):
+        # rot_by_axis follows the transpose of the active rotation convention.
+        s, c = np.sin, np.cos
+        rx = np.array([[1, 0, 0], [0, c(x), s(x)], [0, -s(x), c(x)]])
+        ry = np.array([[c(y), 0, -s(y)], [0, 1, 0], [s(y), 0, c(y)]])
+        rz = np.array([[c(z), s(z), 0], [-s(z), c(z), 0], [0, 0, 1]])
+        reference = np.eye(4)
+        reference[:3, :3] = rz @ rx @ ry
+        np.testing.assert_allclose(m, reference, atol=2e-6)
+        np.testing.assert_allclose(e, reference, atol=2e-6)
+        np.testing.assert_allclose(composed, reference, atol=2e-6)
 
 
 @test_utils.test(require=ti.extension.data64, default_ip=ti.i64, debug=True)

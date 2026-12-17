@@ -275,7 +275,10 @@ def rotation2d(ang):
 
 @ti.func
 def rotation3d(ang_x, ang_y, ang_z):
-    """Returns a 4x4 homogeneous rotation matrix representing the 3d rotation with Euler angles (rotate with Y axis first, X axis second, Z axis third).
+    """Returns a 4x4 homogeneous rotation matrix for X, Y and Z angles.
+
+    With the same axis convention as `rot_by_axis`, the product is
+    `Rz(ang_z) @ Rx(ang_x) @ Ry(ang_y)`. It applies Y, X, then Z to a column vector.
 
     Args:
         ang_x (float): angle in radians unit around X axis
@@ -286,9 +289,9 @@ def rotation3d(ang_x, ang_y, ang_z):
     Example:
 
         >>> ti.math.rotation3d(0.52, -0.785, 1.046)
-        [[ 0.05048351 -0.61339645 -0.78816002  0.        ]
-        [ 0.65833154  0.61388511 -0.4355969   0.        ]
-        [ 0.75103329 -0.49688014  0.4348093   0.        ]
+        [[ 0.05048351  0.75103329  0.65833154  0.        ]
+        [-0.78816002  0.4348093  -0.4355969   0.        ]
+        [-0.61339645 -0.49688014  0.61388511  0.        ]
         [ 0.          0.          0.          1.        ]]
     """
-    return rot_yaw_pitch_roll(ang_z, ang_x, ang_y)
+    return rot_yaw_pitch_roll(ang_y, ang_x, ang_z)
