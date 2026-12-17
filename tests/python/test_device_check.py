@@ -437,7 +437,7 @@ def test_native_device_check_metric_primitive_sequence_graph_replay():
     )
 
 
-@test_utils.test(arch=[ti.cpu, ti.cuda])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
 def test_native_device_metric_f64():
     _skip_if_native_metric_unavailable(value_type=5)
     values = ti.ndarray(ti.f64, shape=4)
@@ -454,7 +454,7 @@ def test_native_device_metric_f64():
     ).to_float() == pytest.approx(2.5)
 
 
-@test_utils.test(arch=[ti.cpu, ti.cuda])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
 def test_native_device_metric_mixed_dense_array_f64():
     _skip_if_native_metric_unavailable(value_type=5)
     dense = ti.field(ti.f64, shape=4)
@@ -466,6 +466,36 @@ def test_native_device_metric_mixed_dense_array_f64():
     assert ti.algorithms.max_abs_delta(
         dense, ref, workspace=workspace
     ).to_float() == pytest.approx(2.5)
+
+
+@test_utils.test(arch=[ti.vulkan])
+def test_native_vulkan_metric_f64():
+    _skip_if_native_metric_unavailable(value_type=5)
+    for n in (1, 31, 32, 33, 64, 65539):
+        x = np.arange(n, dtype=np.float64) % 64 - 32
+        x[-1] = -32.0 - 2.0**-38
+        a = ti.ndarray(ti.f64, shape=n)
+        b = ti.ndarray(ti.f64, shape=n)
+        a.from_numpy(x)
+        b.from_numpy(np.ones_like(x))
+        workspace = ti.algorithms.MetricWorkspace(max_items=n)
+        for method in ("auto", "vulkan_native"):
+            maximum = ti.algorithms.max_abs(a, method=method, workspace=workspace)
+            assert maximum.to_float() == -x[-1]
+            result = ti.algorithms.max_abs_delta(a, b, method=method, workspace=workspace)
+            assert result.to_float() == 1.0 - x[-1]
+        if n == 65539:
+            builder = ti.graph.GraphBuilder()
+            builder.append_native(result)
+            graph = builder.compile()
+            for value in (35.0 + 2.0**-38, np.nan, -np.inf, 1.0):
+                x.fill(1.0)
+                x[-2] = value
+                a.from_numpy(x)
+                graph.run({})
+                expected = abs(value - 1.0) if np.isfinite(value) else np.inf
+                assert result.to_float() == expected
+            graph.close()
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])

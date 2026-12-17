@@ -1880,15 +1880,15 @@ Result 对象：
   `OverflowError`，`to_bool()` 与 `ok()` 仍能做零/非零判断；不限制总输入规模。
 - native route 覆盖 dense ndarray、dense field 和已支持的 StructNdarray member
   view。非 dense / sparse SNode tree 不是 native check 目标。
-- Vulkan metric fast path 当前优先覆盖 `f32`；不支持的 `f64` metric 路线会根据
-  method 选择 fallback 或拒绝。
+- Vulkan 的 `max_abs` 和 `max_abs_delta` 支持 `f32`，启用 shaderFloat64 时也支持
+  `f64`。双精度路线无需 64 位原子操作。
 
 同一组检查函数也可从 `ti.algorithms.check` 访问。
 
 `PrimitiveSequence` 与结果对象的 Graph 节点可导出到 AOT，使用统一的
 `builtin/check_count` / `builtin/metric_reduce` v1 路线。当前导出限定 packed
-scalar，保留设备计数而不转成 Boolean；CPU/CUDA metric 支持 f32/f64，Vulkan
-支持 f32。输出可私有重建或显式命名，准备不执行诊断；详见
+scalar，保留设备计数而不转成 Boolean。三端 metric 均支持 f32/f64，Vulkan
+的 f64 要求 shaderFloat64。输出可私有重建或显式命名，准备不执行诊断。详见
 [原生算法的 AOT 合同](native_algorithms.zh.md)。
 
 ### Workspaces

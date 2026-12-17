@@ -827,6 +827,9 @@ static const uint32_t kCheckCountF64Spv[] =
 static const uint32_t kMetricReduceF32Spv[] =
 #include "taichi/program/vulkan_sort_shaders/metric_reduce_f32.comp.spv.h"
     ;
+static const uint32_t kMetricReduceF64Spv[] =
+#include "taichi/program/vulkan_sort_shaders/metric_reduce_f64.comp.spv.h"
+    ;
 static const uint32_t kSparseAxpyF32Spv[] =
 #include "taichi/program/vulkan_sort_shaders/sparse_axpy_f32.comp.spv.h"
     ;
@@ -4489,12 +4492,21 @@ struct VulkanMetricReduceCache {
   Device *device{nullptr};
   size_t cached_bytes{0};
   std::unique_ptr<Pipeline> metric_reduce_f32;
+  std::unique_ptr<Pipeline> metric_reduce_f64;
+  static constexpr uint32_t max_partial_count = 1024;
+  DeviceAllocation partial{kDeviceNullAllocation};
+  VulkanResourceSetReplayRing<3> final_bindings;
   VulkanResourceSetReplayRing<3> bindings;
   VulkanCommandReplayCache command_replay;
 
   void clear_allocs() {
     bindings.reset();
+    final_bindings.reset();
     command_replay.reset();
+    if (partial != kDeviceNullAllocation) {
+      device->dealloc_memory(partial);
+      partial = kDeviceNullAllocation;
+    }
     cached_bytes = 0;
   }
 
@@ -4508,6 +4520,7 @@ struct VulkanMetricReduceCache {
 
   void reset_pipelines() {
     metric_reduce_f32.reset();
+    metric_reduce_f64.reset();
     clear_allocs();
   }
 
@@ -4523,8 +4536,13 @@ struct VulkanMetricReduceCache {
 
   Pipeline *pipeline_for(Device *dev, int value_type) {
     ensure_device(dev);
-    TI_ERROR_IF(value_type != 1,
-                "Vulkan native metric_reduce currently supports only f32.");
+    if (value_type == 5) {
+      if (!metric_reduce_f64)
+        metric_reduce_f64 = create_pipeline_from_spv(
+            dev, kMetricReduceF64Spv, sizeof(kMetricReduceF64Spv),
+            "vulkan_metric_reduce_f64");
+      return metric_reduce_f64.get();
+    }
     if (!metric_reduce_f32) {
       metric_reduce_f32 = create_pipeline_from_spv(
           dev, kMetricReduceF32Spv, sizeof(kMetricReduceF32Spv),
@@ -8324,7 +8342,11 @@ bool Program::vulkan_metric_reduce_available() const {
 }
 
 bool Program::vulkan_metric_reduce_value_type_available(int value_type) const {
-  return compile_config().arch == Arch::vulkan && value_type == 1;
+  if (compile_config().arch != Arch::vulkan)
+    return false;
+  return value_type == 1 ||
+         (value_type == 5 && const_cast<Program *>(this)->get_device_caps().get(
+                                 DeviceCapability::spirv_has_float64));
 }
 
 bool Program::vulkan_sparse_algebra_available() const {
@@ -10158,7 +10180,7 @@ std::size_t vulkan_metric_reduce_storage_impl(Program *program,
                                              program->profiler != nullptr,
                                              prepared.record))
     program->enqueue_compute_op_lambda(prepared.record, {});
-  return 0;
+  return cache.allocated_bytes();
 }
 
 std::size_t vulkan_metric_reduce_ndarray_impl(Program *program,
@@ -10182,7 +10204,7 @@ std::size_t vulkan_metric_reduce_ndarray_impl(Program *program,
               "Vulkan native metric_reduce output must contain at least one "
               "item.");
   TI_ERROR_IF(!program->vulkan_metric_reduce_value_type_available(value_type),
-              "Vulkan native metric_reduce currently supports only f32.");
+              "Vulkan native metric_reduce requires f32 or supported f64.");
   TI_ERROR_IF(metric_op < 0 || metric_op > 1,
               "Vulkan native metric_reduce received an unsupported metric op.");
   TI_ERROR_IF(metric_op == 1 && !other,
@@ -10362,61 +10384,108 @@ VulkanPreparedCommand prepare_vulkan_metric(
     int value_type,
     int metric_op,
     uint64_t items_per_group) {
-  TI_ERROR_IF(value_type != 1 || metric_op < 0 || metric_op > 1,
-              "Vulkan metric_reduce requires f32 and a supported operation.");
+  const bool wide = value_type == 5;
+  TI_ERROR_IF(
+      (value_type != 1 && !wide) || metric_op < 0 || metric_op > 1 ||
+          (wide && !device->get_caps().get(DeviceCapability::spirv_has_float64)),
+      "Vulkan metric_reduce requires f32 or supported f64 and a valid operation.");
   TI_ERROR_IF(n > UINT32_MAX,
               "Vulkan metric_reduce exceeds its uint32 count ABI.");
   if (metric_op == 0)
     other = values;  // The shader does not read rhs for max_abs.
   cache.ensure_device(device);
+  const auto width = vulkan_transform_value_size(value_type);
+  auto groups = vulkan_diagnostic_groups(n, items_per_group);
+  if (wide)
+    groups = std::min(groups, VulkanMetricReduceCache::max_partial_count);
   const auto destination =
-      vulkan_indexed_buffer_view(device, output, 1, 4, 4, 4);
+      vulkan_indexed_buffer_view(device, output, 1, width, width, width);
+  auto first_output = destination;
+  ShaderResourceSet *finish = nullptr;
+  if (wide && groups > 1) {
+    // A bounded, cache-owned scratch allocation avoids resize waits and
+    // supports the same two dispatches during fixed Graph replay.
+    if (cache.partial == kDeviceNullAllocation) {
+      Device::AllocParams alloc;
+      alloc.size = VulkanMetricReduceCache::max_partial_count * width;
+      alloc.usage = AllocUsage::Storage;
+      TI_ERROR_IF(
+          device->allocate_memory(alloc, &cache.partial) != RhiResult::success,
+          "Failed to allocate Vulkan f64 metric scratch.");
+      cache.cached_bytes = alloc.size;
+    }
+    first_output = vulkan_indexed_buffer_view(
+        device, cache.partial.get_ptr(), groups, width, width, width);
+    const auto scratch = rw_buffer_request(cache.partial, 0, first_output.bytes);
+    const auto result = rw_buffer_request(
+        destination.binding, destination.binding.offset, destination.bytes);
+    finish = cache.final_bindings
+                 .bind(program, device, {scratch, scratch, result})
+                 .bindings;
+  }
   VulkanIndexedBufferView source{kDeviceNullPtr, 0, 0},
       rhs{kDeviceNullPtr, 0, 0};
   Pipeline *pipeline = nullptr;
   ShaderResourceSet *bindings = nullptr;
   if (n) {
-    source = vulkan_indexed_buffer_view(device, values.pointer, n, 4,
-                                        values.stride, 4);
-    rhs = vulkan_indexed_buffer_view(device, other.pointer, n, 4, other.stride,
-                                     4);
+    source = vulkan_indexed_buffer_view(device, values.pointer, n, width,
+                                        values.stride, width);
+    rhs = vulkan_indexed_buffer_view(device, other.pointer, n, width, other.stride,
+                                     width);
     pipeline = cache.pipeline_for(device, value_type);
     bindings =
         cache
             .bind_resource_set(program, source.binding, source.binding.offset,
                                source.bytes, rhs.binding, rhs.binding.offset,
-                               rhs.bytes, destination.binding,
-                               destination.binding.offset, destination.bytes)
+                               rhs.bytes, first_output.binding,
+                               first_output.binding.offset, first_output.bytes)
             .bindings;
   }
-  const auto groups = vulkan_diagnostic_groups(n, items_per_group);
   const std::array<uint32_t, 8> params{
       static_cast<uint32_t>(metric_op),
       static_cast<uint32_t>(n),
       source.offset,
-      n ? static_cast<uint32_t>(values.stride / 4) : 0,
+      n ? static_cast<uint32_t>(values.stride / width) : 0,
       rhs.offset,
-      n ? static_cast<uint32_t>(other.stride / 4) : 0,
-      destination.offset,
+      n ? static_cast<uint32_t>(other.stride / width) : 0,
+      first_output.offset,
       0};
   const bool profile = program && program->profiler;
   auto record = [output, pipeline, bindings, params, groups, metric_op, profile,
-                 destination](Device *, CommandList *commands) {
-    commands->buffer_fill(output, sizeof(float), 0);
-    commands->buffer_barrier(output, sizeof(float));
+                 destination, first_output, finish, width, wide](
+                    Device *, CommandList *commands) {
+    if (!wide || !groups) {
+      commands->buffer_fill(output, width, 0);
+      commands->buffer_barrier(output, width);
+    }
     if (groups) {
       dispatch_pipeline_with_push_constants(
           commands, pipeline, bindings, params.data(), sizeof(params), groups,
           1, 1,
           profile
-              ? (metric_op ? "vulkan_max_abs_delta_f32" : "vulkan_max_abs_f32")
+              ? (wide ? (metric_op ? "vulkan_max_abs_delta_f64" : "vulkan_max_abs_f64")
+                      : (metric_op ? "vulkan_max_abs_delta_f32" : "vulkan_max_abs_f32"))
               : nullptr);
+      if (finish) {
+        commands->buffer_barrier(first_output.binding, first_output.bytes);
+        const std::array<uint32_t, 8> last{
+            0, groups, first_output.offset, 1, 0, 1, destination.offset, 0};
+        dispatch_pipeline_with_push_constants(
+            commands, pipeline, finish, last.data(), sizeof(last), 1, 1, 1,
+            profile ? "vulkan_metric_final_f64" : nullptr);
+        commands->buffer_barrier(first_output.binding, first_output.bytes);
+      }
       commands->buffer_barrier(destination.binding, destination.bytes);
     }
   };
   VulkanCommandReplayKey key;
   key.push(0x10091);
   key.push(groups);
+  if (finish) {
+    key.push_ptr(finish);
+    push_vulkan_command_key_range(key, first_output.binding,
+                                  first_output.binding.offset, first_output.bytes);
+  }
   for (const auto &view : {source, rhs, destination})
     push_vulkan_command_key_range(key, view.binding, view.binding.offset,
                                   view.bytes);
@@ -10432,11 +10501,12 @@ std::vector<DeviceAllocation> qualify_vulkan_diagnostic_storage(
     DevicePtr output,
     size_t n,
     size_t width,
-    std::initializer_list<gfx::VulkanDiagnosticInput> inputs) {
+    std::initializer_list<gfx::VulkanDiagnosticInput> inputs,
+    size_t output_width = sizeof(int32_t)) {
   TI_ERROR_IF(output.device != &device,
               "Vulkan diagnostic output has a different owner.");
   validate_native_shader_storage(Arch::vulkan, output);
-  const auto write = resolve_native_storage_range(Arch::vulkan, output, 4);
+  const auto write = resolve_native_storage_range(Arch::vulkan, output, output_width);
   std::vector<DeviceAllocation> buffers{output};
   std::vector<NativeStorageRange> reads;
   if (n) {
@@ -10467,6 +10537,10 @@ class FixedVulkanPreparedOperation final : public NativeOperation {
                         Prepare prepare)
       : device_(device), buffers_(std::move(buffers)) {
     prepared_ = prepare(cache_);
+    if constexpr (std::is_same_v<Cache, VulkanMetricReduceCache>) {
+      if (cache_.partial != kDeviceNullAllocation)
+        buffers_.push_back(cache_.partial);
+    }
   }
   Arch arch() const override {
     return Arch::vulkan;
@@ -10475,6 +10549,8 @@ class FixedVulkanPreparedOperation final : public NativeOperation {
     return device_;
   }
   size_t workspace_bytes() const override {
+    if constexpr (std::is_same_v<Cache, VulkanMetricReduceCache>)
+      return cache_.allocated_bytes();
     return 0;
   }
   void record_vulkan(Device *device, CommandList *commands) override {
@@ -12170,8 +12246,9 @@ std::shared_ptr<NativeOperation> prepare_vulkan_metric_operation(
     int value_type,
     int metric_op,
     uint64_t items_per_group) {
+  const auto width = vulkan_transform_value_size(value_type);
   auto buffers = qualify_vulkan_diagnostic_storage(
-      device, output, count, 4, {values, metric_op ? other : values});
+      device, output, count, width, {values, metric_op ? other : values}, width);
   return std::make_shared<FixedVulkanPreparedOperation<VulkanMetricReduceCache>>(
       device, std::move(buffers), [&](VulkanMetricReduceCache &cache) {
         return prepare_vulkan_metric(nullptr, &device, cache, values, other,

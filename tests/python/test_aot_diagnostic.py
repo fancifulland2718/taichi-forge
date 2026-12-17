@@ -33,7 +33,10 @@ def test_diagnostic_sequence_and_selected_nodes_runtime_only(tmp_path):
         ("max_abs", "f32", False),
         ("max_abs_delta", "f32", True),
     ]
-    if arch != ti.vulkan:
+    if (
+        arch != ti.vulkan
+        or ti.lang.impl.get_runtime().prog.vulkan_metric_reduce_value_type_available(5)
+    ):
         configurations.append(("max_abs_delta", "f64", False))
     cases = []
     for function, dtype, selected in configurations:
@@ -229,10 +232,20 @@ def test_diagnostic_sequence_and_selected_nodes_runtime_only(tmp_path):
         assert "Validation Error" not in output and "SYNC-HAZARD" not in output, output
 
 
+@pytest.mark.parametrize("dtype", ["f32", "f64"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-def test_diagnostic_offset_prefix_empty_and_rebinding(tmp_path):
+def test_diagnostic_offset_prefix_empty_and_rebinding(tmp_path, dtype):
+    if (
+        dtype == "f64"
+        and ti.lang.impl.current_cfg().arch == ti.vulkan
+        and not ti.lang.impl.get_runtime().prog.vulkan_metric_reduce_value_type_available(5)
+    ):
+        pytest.skip("Vulkan shaderFloat64 unavailable")
+    fp = np.float64 if dtype == "f64" else np.float32
+    multi_group = dtype == "f64" and ti.lang.impl.current_cfg().arch == ti.vulkan
+    length = 513 if multi_group else 7
     module = ti.aot.Module()
-    for n in (0, 7):
+    for n in (0, length):
         module.add_execution_plan(
             str(n),
             ti.aot.ExecutionPlan(
@@ -242,7 +255,7 @@ def test_diagnostic_offset_prefix_empty_and_rebinding(tmp_path):
                         provider="builtin",
                         operation="check_count",
                         version=1,
-                        parameters=dict(size=n, dtype="f32", op="nonzero"),
+                        parameters=dict(size=n, dtype=dtype, op="nonzero"),
                         bindings=dict(values="source", output="count"),
                     ),
                     dict(
@@ -250,7 +263,9 @@ def test_diagnostic_offset_prefix_empty_and_rebinding(tmp_path):
                         provider="builtin",
                         operation="metric_reduce",
                         version=1,
-                        parameters=dict(size=n, dtype="f32", op="max_abs"),
+                        parameters=dict(
+                            size=n, dtype=dtype, op="max_abs", vulkan_items_per_group=256
+                        ),
                         bindings=dict(values="source", output="magnitude"),
                     ),
                 ],
@@ -260,7 +275,7 @@ def test_diagnostic_offset_prefix_empty_and_rebinding(tmp_path):
                         name="source",
                         array="values",
                         offset=1,
-                        shape=[7],
+                        shape=[length],
                     ),
                     dict(
                         kind="ndarray_view",
@@ -282,25 +297,26 @@ def test_diagnostic_offset_prefix_empty_and_rebinding(tmp_path):
     artifact = tmp_path / "prefix.tcm"
     module.archive(str(artifact))
     with ti.aot.borrow_runtime() as runtime, runtime.load_module(artifact) as loaded:
-        values, changed = runtime.ndarray("f32", 9), runtime.ndarray("f32", 9)
-        counts, metrics = runtime.ndarray("i32", 5), runtime.ndarray("f32", 5)
+        values = runtime.ndarray(dtype, length + 2)
+        changed = runtime.ndarray(dtype, length + 2)
+        counts, metrics = runtime.ndarray("i32", 5), runtime.ndarray(dtype, 5)
         frame = dict(values=values, counts=counts, metrics=metrics)
-        reject(lambda: loaded.prepare_execution("7", dict(frame, metrics=values)))
-        for n in (0, 7):
-            for source, value in ((values, -2), (changed, 0)):
-                data = np.full(9, value, np.float32)
+        reject(lambda: loaded.prepare_execution(str(length), dict(frame, metrics=values)))
+        for n in (0, length):
+            for source, value in ((values, fp(-2 - 2.0**-38)), (changed, 0)):
+                data = np.full(length + 2, value, fp)
                 data[[0, -1]] = 99
                 source.write(data.tobytes())
                 counts.write(np.full(5, 37, np.int32).tobytes())
-                metrics.write(np.full(5, 37, np.float32).tobytes())
+                metrics.write(np.full(5, 37, fp).tobytes())
                 with loaded.prepare_execution(
                     str(n), dict(frame, values=source)
                 ) as call:
-                    assert call.info["workspace_bytes"] == 0
+                    assert call.info["workspace_bytes"] == (8192 if multi_group and n else 0)
                     call()
                     expected_count = np.full(5, 37, np.int32)
                     expected_count[1] = n if value else 0
-                    expected_metric = np.full(5, 37, np.float32)
+                    expected_metric = np.full(5, 37, fp)
                     expected_metric[3] = abs(value) if n else 0
                     assert counts.read() == expected_count.tobytes()
                     assert metrics.read() == expected_metric.tobytes()

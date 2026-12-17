@@ -564,7 +564,8 @@ Device checks and metrics export through `PrimitiveSequence`, selected
 `DeviceCheckResult` / `DeviceMetricResult` Graph nodes, or explicit
 `builtin/check_count` / `builtin/metric_reduce` v1 descriptions. The three backends
 accept packed scalar ndarrays and proven packed dense fields. Checks support
-i32/u32/i64/u64/f32/f64; metrics support f32/f64 on CPU/CUDA and f32 on Vulkan.
+i32/u32/i64/u64/f32/f64. Metrics support f32/f64 on all three backends.
+Vulkan f64 requires shaderFloat64.
 `max_abs_delta` requires a matching rhs; NaN, including Inf-Inf, produces +Inf.
 Explicit descriptions support fixed prefixes and empty input, write only the
 first output scalar, and require disjoint read/output spans. Frontend sequences
@@ -1107,7 +1108,11 @@ and the existing scheduler; each task overwrites its partial on every execution.
 `check_count`-style APIs support scalar 1D `ti.ndarray`, `StructNdarray` scalar
 member views, and root-dense-place dense fields with
 `i32/u32/i64/u64/f32/f64`. `metric_reduce`-style APIs support the same input
-forms for `f32/f64`; Vulkan currently exposes only the `f32` metric fast path.
+forms for `f32/f64`. On Vulkan devices with shaderFloat64, both `auto` and
+`vulkan_native` reduce f64 maxima in 32-thread workgroups without shared atomics
+or host readback. Multiple workgroups use a second dispatch and 8 KiB of scratch
+allocated on demand per cache. The result stays in f64 on device until read
+with `to_float()`.
 For `max_abs_delta`, dense fields can be compared directly with same-shaped
 plain ndarrays or `StructNdarray` scalar member views; this uses the backend
 native mixed-storage path and does not stage through host memory.

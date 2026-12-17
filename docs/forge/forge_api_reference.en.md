@@ -2296,15 +2296,16 @@ Limits:
   and `ok()` remain valid. This does not impose a limit on total input size.
 - Native routes cover dense ndarray, dense field, and supported StructNdarray
   member views. Non-dense and sparse SNode trees are not native check targets.
-- Vulkan metric fast paths currently prioritize `f32`; unsupported `f64`
-  metric routes fall back or reject depending on the selected method.
+- Vulkan `max_abs` and `max_abs_delta` support `f32` and, with shaderFloat64,
+  `f64`. The double-precision reduction requires no 64-bit atomics.
 
 The same check functions are also available under `ti.algorithms.check`.
 
 `PrimitiveSequence` and result-object Graph nodes export to AOT through the
 shared `builtin/check_count` / `builtin/metric_reduce` v1 routes. Export currently
 requires packed scalars and preserves device counts without Boolean conversion.
-Metrics support f32/f64 on CPU/CUDA and f32 on Vulkan. Outputs may be privately
+Metrics support f32/f64 on all three backends. Vulkan f64 requires shaderFloat64.
+Outputs may be privately
 reconstructed or explicitly named; preparation does not execute diagnostics.
 See the [native algorithm AOT contract](native_algorithms.en.md).
 

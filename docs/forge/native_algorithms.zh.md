@@ -425,8 +425,8 @@ CUB histogram sequence。离散 ID/计数不自动求导，周围可微算子保
 设备 check/metric 可通过 `PrimitiveSequence`、选定的 `DeviceCheckResult` /
 `DeviceMetricResult` Graph 节点，以及 `builtin/check_count` /
 `builtin/metric_reduce` v1 描述导出。三后端支持 packed scalar ndarray 与可证明
-packed 的 dense field；check 覆盖 i32/u32/i64/u64/f32/f64，metric 在 CPU/CUDA
-支持 f32/f64，在 Vulkan 支持 f32。`max_abs_delta` 需要同类型 rhs；NaN（包括
+packed 的 dense field。check 覆盖 i32/u32/i64/u64/f32/f64，metric 支持 f32/f64。
+Vulkan 的 f64 要求设备启用 shaderFloat64。`max_abs_delta` 需要同类型 rhs。NaN（包括
 Inf-Inf）使 metric 返回 +Inf。显式描述支持固定前缀及空输入，结果只写首个 scalar，
 输出与读取范围必须分离。前端 sequence 保留原非空输入要求，strided/fused/CUB
 路线尚不在此导出范围内。
@@ -844,7 +844,10 @@ CPU 计数和 partial 合并使用宽计数，溢出写回不会回绕成零。�
 
 `check_count` 类 API 支持 `i32/u32/i64/u64/f32/f64` 的 scalar 1D `ti.ndarray`、
 `StructNdarray` scalar member view，以及 root-dense-place dense field。`metric_reduce`
-类 API 支持 `f32/f64` 的同类输入；Vulkan 当前只开放 `f32` metric fast path。
+类 API 支持 `f32/f64` 的同类输入。支持 shaderFloat64 的 Vulkan 设备上，
+`auto` 与 `vulkan_native` 的双精度归约使用 32 线程工作组和树形最大值，
+无需共享原子或主机读回。跨组时第二次调度合并部分最大值，每个缓存按需分配
+8 KiB 临时空间。结果保留 f64 精度，调用 `to_float()` 时才读回。
 `max_abs_delta` 可以直接比较 shape/dtype 相同的 dense field 与 plain ndarray 或
 `StructNdarray` scalar member view；这会走后端 native mixed-storage 路径，不经过
 host staging。
