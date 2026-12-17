@@ -49,7 +49,7 @@ class NonLinearOps {
       TernaryOpType::select};
   inline static const std::set<UnaryOpType> unary_collections{
       UnaryOpType::abs,  UnaryOpType::sin,  UnaryOpType::cos,
-      UnaryOpType::tanh, UnaryOpType::asin, UnaryOpType::acos,
+      UnaryOpType::tan,  UnaryOpType::tanh, UnaryOpType::asin, UnaryOpType::acos,
       UnaryOpType::exp,  UnaryOpType::log,  UnaryOpType::sqrt};
   inline static const std::set<BinaryOpType> binary_collections{
       BinaryOpType::mul, BinaryOpType::div, BinaryOpType::atan2,
@@ -1277,11 +1277,9 @@ class MakeAdjoint : public ADTransform {
     } else if (stmt->op_type == UnaryOpType::cos) {
       accumulate(stmt->operand, negate(mul(adjoint(stmt), sin(stmt->operand))));
     } else if (stmt->op_type == UnaryOpType::tan) {
-      // The derivative of `tan` is `1 / cos^2`, which has many singular points
-      // causing NaNs. Though the NaNs are expected, it is error prone and hard
-      // to debug. Therefore we currently don't support computing derivative for
-      // `tan`.
-      TI_NOT_IMPLEMENTED;
+      accumulate(
+          stmt->operand,
+          mul(adjoint(stmt), add(constant(1, stmt->ret_type), sqr(stmt))));
     } else if (stmt->op_type == UnaryOpType::tanh) {
       accumulate(
           stmt->operand,
@@ -1950,11 +1948,8 @@ class MakeDual : public ADTransform {
     } else if (stmt->op_type == UnaryOpType::cos) {
       accumulate(stmt, negate(mul(sin(stmt->operand), dual(stmt->operand))));
     } else if (stmt->op_type == UnaryOpType::tan) {
-      // The derivative of `tan` is `1 / cos^2`, which has many singular points
-      // causing NaNs. Though the NaNs are expected, it is error prone and hard
-      // to debug. Therefore we currently don't support computing derivative for
-      // `tan`.
-      TI_NOT_IMPLEMENTED;
+      auto one = insert_const_for_grad(stmt->ret_type, stmt, 1);
+      accumulate(stmt, mul(add(one, sqr(stmt)), dual(stmt->operand)));
     } else if (stmt->op_type == UnaryOpType::tanh) {
       auto one = insert_const_for_grad(stmt->ret_type, stmt, 1);
       accumulate(stmt, mul(sub(one, sqr(stmt)), dual(stmt->operand)));
