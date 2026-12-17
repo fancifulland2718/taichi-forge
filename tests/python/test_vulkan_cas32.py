@@ -77,8 +77,7 @@ def test_vulkan_cas32_storage_slots_and_cache(tmp_path, count):
     script = tmp_path / "producer.py"
     script.write_text(_producer(count), encoding="utf8")
     cache = tmp_path / "cache"
-    device = ti.tools.vulkan_runtime_diagnostics()["device"]
-    lx = (device["vendor_id"], device["device_id"]) == (0x4C54, 0x5004)
+    require_add_zero = ti.cfg.vulkan_cas32_add_zero
     for flag, warm in ((0, 0), (1, 0), (1, 1), (0, 1)):
         artifact = tmp_path / f"cas-{flag}-{warm}.tcm"
         subprocess.run(
@@ -87,8 +86,8 @@ def test_vulkan_cas32_storage_slots_and_cache(tmp_path, count):
             check=True, timeout=120,
         )
         _check_shader(artifact, count, flag)
-        if lx and not flag:
-            continue  # Compile the control, but do not execute a known unsafe variant.
+        if require_add_zero and not flag:
+            continue  # Check both cache entries without running the excluded control.
         with (
             ti.aot.borrow_runtime() as runtime,
             runtime.load_module(artifact) as module,

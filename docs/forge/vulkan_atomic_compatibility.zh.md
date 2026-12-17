@@ -1,15 +1,15 @@
 # Vulkan 原子操作与 AOT 兼容性
 
-LX PRO 的现场报告来自设备 `4c54:5004`、驱动包 `264.1.0.5153` 和 Forge 0.7.2。下列改动仍待实机复核。驱动包版本和 Vulkan 返回的 `driverVersion` 尚无可靠映射。
+两个选项在所有设备上默认关闭。部署方可以在启动同一份 Runtime 前独立设置，无需重编译 Runtime。设备标识和驱动版本仅供诊断。LX PRO 在驱动包 `264.1.0.5153` 与 Forge 0.7.2 上有共享 FP64 原子误算及共享 U64 管线崩溃报告。受影响的部署应显式启用共享原子保护。CAS32 替代策略仍待原机复核。
 
 ## 两个独立开关
 
 | 设置 | 默认值 | 生效时机 | 影响 |
 | --- | --- | --- | --- |
 | `TI_VULKAN_CAS32_ADD_ZERO=1` | 关闭 | 生成 SPIR-V | 对可读写的 StorageBuffer 上由 Forge 合成的 32 位数值 CAS 循环，使用整数原子加零取得初值。常规循环以失败的 CAS 返回值继续重试。 |
-| `TI_VULKAN_DISABLE_SHARED_ATOMIC64=1` | 仅 `4c54:5004` 开启，覆盖该型号全部驱动版本 | 创建设备时读取，在构造计算管线时执行 | 拦截 Workgroup 地址上的 64 位原子指令，包括原生浮点操作和整数 CAS。 |
+| `TI_VULKAN_DISABLE_SHARED_ATOMIC64=1` | 关闭 | 创建设备时读取，在构造计算管线时执行 | 拦截 Workgroup 地址上的 64 位原子指令，包括原生浮点操作和整数 CAS。 |
 
-启动前设置环境变量即可。Python 前端也可用 `ti.init(arch=ti.vulkan, enable_fallback=False, vulkan_cas32_add_zero=True)`。显式初始化参数优先。查询生效值可用以下代码。
+Python 前端也可用 `ti.init(arch=ti.vulkan, enable_fallback=False, vulkan_cas32_add_zero=True)` 选择 CAS32 策略。显式初始化参数优先。初始化后可查询两个选项的生效值。
 
 ```python
 print(ti.lang.impl.current_cfg().vulkan_cas32_add_zero)
@@ -26,7 +26,7 @@ print(device["VK_EXT_shader_atomic_float"])
 
 ### Workgroup 64 位原子
 
-构造管线时按 SPIR-V 操作数的指针类型识别实际的原子指令。缓存命中和预编译包同样受保护。共享 FP32 原子、共享 FP64 普通读写及缓冲区 FP64 原子仍按各自能力执行。仅有求和结果可观察且允许改变加法顺序时，调用方可选择分层归约。Forge 不会自动改变依赖旧值的操作。显式设置 `TI_VULKAN_DISABLE_SHARED_ATOMIC64=0` 可以解除保护，仅适合已验证的驱动或隔离复现，现场已有错误结果及管线崩溃报告。
+启用保护后，构造管线时按 SPIR-V 操作数的指针类型识别实际的原子指令。缓存命中和预编译包同样受保护。共享 FP32 原子、共享 FP64 普通读写及缓冲区 FP64 原子仍按各自能力执行。仅有求和结果可观察且允许改变加法顺序时，调用方可选择分层归约。Forge 不会自动改变依赖旧值的操作。取消设置或设为 `0` 后，新建设备按标准能力检查执行。
 
 ## 区分加载错误和准备错误
 
@@ -40,7 +40,7 @@ print(device["VK_EXT_shader_atomic_float"])
 | --- | --- |
 | 共享乘法 | `tests/python/test_shared_atomic_mul.py` 覆盖 16 组各 64 线程，核对逐组乘积及旧值，并检查模型尺寸变化。 |
 | 首错 | `GfxAotValidation.StorageLimitPreservesFirstFailureAtThirdTask` 注入第三个任务的容量不足。`tests/python/test_vulkan_aot_pipeline_errors.py` 另用不连续布局核对 C API 和 Python。 |
-| CAS32 | `tests/python/test_vulkan_cas32.py` 读取实际着色器中的存储缓冲区数量、初读和交换指令，交替冷编译与磁盘命中，逐槽检查 15、16、21、24 个缓冲区和旧值。LX PRO 上默认策略只编译对照。 |
+| CAS32 | `tests/python/test_vulkan_cas32.py` 读取实际着色器中的存储缓冲区数量、初读和交换指令，交替冷编译与磁盘命中，逐槽检查 15、16、21、24 个缓冲区和旧值。运行测试时若已选择加零策略，常规策略仅作编译与缓存对照。 |
 | FP64 | `tests/python/test_vulkan_atomic_policy.py`、`test_aot_shared_atomic.py` 检查加、减、乘、最小、最大及可用的原生与 CAS 路径，保留共享 FP32 和缓冲区 FP64 对照。 |
 | AOT 能力 | `tests/python/test_aot_device_capabilities.py` 核对缺项和设备报告。另需使用 LX PRO 对照原生包与以 CAS 为目标重新生成的专用包。 |
 

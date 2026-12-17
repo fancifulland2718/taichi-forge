@@ -10,10 +10,9 @@ from tests import test_utils
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_device_policy_default():
+def test_shared_atomic64_policy_follows_configuration():
     device = ti.tools.vulkan_runtime_diagnostics()["device"]
-    lx = (device["vendor_id"], device["device_id"]) == (0x4C54, 0x5004)
-    expected = int(os.environ.get("TI_VULKAN_DISABLE_SHARED_ATOMIC64", int(lx)))
+    expected = int(os.environ.get("TI_VULKAN_DISABLE_SHARED_ATOMIC64", "0"))
     assert device["shared_atomic64_disabled"] is bool(expected)
 
 

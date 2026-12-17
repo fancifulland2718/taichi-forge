@@ -3057,12 +3057,8 @@ void VulkanDevice::init_vulkan_structs(Params &params) {
 
   device_.instance_functions().vkGetPhysicalDeviceProperties(
       physical_device_, &vk_device_properties_);
-  // LX PRO has reported silent FP64 errors and crashes on the shared U64
-  // CAS path. The package version is not a Vulkan driverVersion encoding.
-  const bool lx_pro = vk_device_properties_.vendorID == 0x4c54 &&
-                      vk_device_properties_.deviceID == 0x5004;
   disable_shared_atomic64_ =
-      get_environ_config("TI_VULKAN_DISABLE_SHARED_ATOMIC64", lx_pro) != 0;
+      get_environ_config("TI_VULKAN_DISABLE_SHARED_ATOMIC64", 0) != 0;
 }
 
 VulkanDevice::~VulkanDevice() {

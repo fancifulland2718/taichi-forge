@@ -146,6 +146,8 @@ Forge 默认从已物化的 SNode 树推导 CUDA sparse SNode pool，并在同�
 
 | 变量 | 取值 | 默认 | 用途 |
 |---|---|---|---|
+| `TI_VULKAN_CAS32_ADD_ZERO` | `0` / `1` | `0` | 生成 Vulkan SPIR-V 时以原子加零读取可读写 StorageBuffer 的 32 位数值 CAS 初值。Python 可用 `ti.init(vulkan_cas32_add_zero=True)`。已冻结的 SPIR-V 需重新导出。 |
+| `TI_VULKAN_DISABLE_SHARED_ATOMIC64` | `0` / `1` | `0` | 创建设备时读取。启用后，准备计算管线时拒绝共享 64 位原子指令，包括整数 CAS。详见 [Vulkan 原子操作](vulkan_atomic_compatibility.zh.md)。 |
 | `TI_VULKAN_POOL_FRACTION` | `(0.0, 1.0]` | `1.0` | 缩减每个 `pointer` SNode 的物理 cell pool 到 `max(num_cells_per_container, round(total × fraction))`。越界地址会被安全钳制，并在下一个同步边界抛出诊断。非法 / `≤ 0` / `> 1` 回退 `1.0`。详细语义见 [sparse_snode_on_vulkan.zh.md](sparse_snode_on_vulkan.zh.md)。 |
 | `TI_VULKAN_QUANT` | `0` / `1` | `0` | **0.3.0 新增**。等价于 `ti.init(arch=ti.vulkan, vulkan_quant_experimental=True)`。开启后 `quant_array` 与 `BitpackedFields` / `bit_struct` 的读、写、`ti.atomic_add` 均可用。`QuantFloat` 共享指数、非 add 原子明确不支持。OFF 时行为与 vanilla 1.7.4 相同。 |
 | `TI_KERNEL_PROFILER_MAX_RECORDS` | `1`–`1048576` | `131072` | kernel profiler raw record 的进程内预算；达到上限时明确报错，不继续增长。长期 profiling 应定期调用 `ti.profiler.clear_kernel_profiler_info()`；只在确认 host-memory 预算后调高。 |
