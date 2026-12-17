@@ -846,7 +846,16 @@ def test_unified_incremental_cache_keys_follow_compiler_stages(tmp_path, monkeyp
         ti.reset()
 
 
-def test_unified_tensor_constructor_helper_keeps_typed_returns(tmp_path, monkeypatch):
+def _use_producer_cache_only(monkeypatch):
+    # Exercise producer recovery even when a source-export receipt could
+    # satisfy the request before the producer opens its declaration cache.
+    from taichi_forge_build import FrozenBuildCache
+
+    monkeypatch.setattr(FrozenBuildCache, "_for_source_export", staticmethod(lambda directory, source_root: None))
+
+
+@pytest.mark.parametrize("producer_only", [False, True], ids=["directory", "producer"])
+def test_unified_tensor_constructor_helper_keeps_typed_returns(tmp_path, monkeypatch, producer_only):
     import re
     from taichi_forge.aot._unified_package import _CompressedMembers
     from taichi_forge_runtime.aot import load_package
@@ -854,6 +863,8 @@ def test_unified_tensor_constructor_helper_keeps_typed_returns(tmp_path, monkeyp
     folder = tmp_path / "source"
     folder.mkdir()
     monkeypatch.syspath_prepend(str(folder))
+    if producer_only:
+        _use_producer_cache_only(monkeypatch)
     path = folder / "tensor_result_types.py"
     source = textwrap.dedent("""\
         import taichi_forge as ti
@@ -898,7 +909,15 @@ def test_unified_tensor_constructor_helper_keeps_typed_returns(tmp_path, monkeyp
                 bodies = {bytes(units.read_unit(key)) for key in roots.values()}
                 refs = rb"forge\.fn\.[0-9a-f]{64}"
                 assert len(bodies) == 3 and all(re.search(refs, body) for body in bodies)
-                if old_bodies is not None:
+                if old_bodies is not None and not producer_only:
+                    # The local edit replaces both typed implementations in
+                    # place. The same three caller units must execute new math.
+                    stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+                    assert stats["standalone_value_functions"] == [path.stem + ".expand"]
+                    assert stats["value_function_emissions"] == 2
+                    assert stats["unified_root_emissions"] == 0
+                    assert bodies == old_bodies
+                elif old_bodies is not None:
                     # Both expand callers only change their callee reference.
                     # The third caller and its integral helper stay reusable.
                     assert len(bodies & old_bodies) == 1
@@ -916,9 +935,12 @@ def test_unified_tensor_constructor_helper_keeps_typed_returns(tmp_path, monkeyp
         ti.reset()
 
 
-def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("producer_only", [False, True], ids=["directory", "producer"])
+def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_path, monkeypatch, producer_only):
     from taichi_forge_runtime.aot import load_package
 
+    if producer_only:
+        _use_producer_cache_only(monkeypatch)
     folder = tmp_path / "src"
     folder.mkdir()
     monkeypatch.syspath_prepend(str(folder))
@@ -967,6 +989,8 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
     for label, source, cache in (("old", original, "cache"), ("recaptured", original, "cache"),
                                  ("hot", edited, "cache"), ("warm", edited, "cache"),
                                  ("fresh", edited, "fresh-cache"), ("reverted", original, "cache")):
+        if not producer_only and label in ("recaptured", "fresh"):
+            continue
         if label == "recaptured":
             # A frontend rebaseline can retain native roots while rebuilding all capture receipts.
             (tmp_path / cache / "portable/declarations/latest.json").unlink()
@@ -976,6 +1000,8 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
                                   artifact_format="unified-bc-library", source_root=folder, build_cache=tmp_path / cache)
         finally:
             sys.modules.pop(path.stem, None)
+        if not producer_only:
+            continue
         if label == "recaptured":
             stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
             assert stats["unified_capture_restores"] == 0
@@ -993,10 +1019,15 @@ def test_unified_formula_edit_relinks_callers_and_separates_equal_helpers(tmp_pa
     def contents(root):
         return {file.relative_to(root): file.read_bytes() for file in root.rglob("*") if file.is_file()}
 
-    assert contents(tmp_path / "hot") == contents(tmp_path / "warm") == contents(tmp_path / "fresh")
-    assert contents(tmp_path / "reverted") == contents(tmp_path / "recaptured") == contents(tmp_path / "old")
+    assert contents(tmp_path / "hot") == contents(tmp_path / "warm")
+    if producer_only:
+        assert contents(tmp_path / "hot") == contents(tmp_path / "fresh")
+        assert contents(tmp_path / "reverted") == contents(tmp_path / "recaptured") == contents(tmp_path / "old")
     ti.init(arch=ti.cpu, enable_fallback=False)
     try:
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / "reverted") as pkg:
+            assert pkg.host.first([5]) == 7
+            assert pkg.host.together([5]) == 0
         with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / "hot") as pkg:
             assert pkg.host.first([5]) == 24
             assert pkg.host.other([5]) == 72
@@ -1485,6 +1516,7 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
             return result
         """)
     if not frozen:
+        _use_producer_cache_only(monkeypatch)
         source = source.replace("def scale(x: ti.types.vector(1, ti.i32)):", "def scale(x):")
     if tuple_result:
         source = source.replace("scale(x)[i]", "scale(x)[0]")
@@ -1512,7 +1544,11 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
             else:
                 assert stats["helper_caller_relinks"] == 1
     stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
-    if frozen:
+    if tuple_result:
+        # This changes the result structure and entry bindings. The recorded
+        # isolated public root owns both callers.
+        assert stats["rebuilt_public_root"] == path.stem
+    elif frozen:
         assert stats["rebuilt_helpers"] == [path.stem + ".scale"] and "sealed_caller_relinks" not in stats
     assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
     ti.init(arch=ti.cpu, enable_fallback=False)
