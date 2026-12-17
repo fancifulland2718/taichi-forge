@@ -231,8 +231,12 @@ class IRBuilder {
  public:
   IRBuilder(Arch arch,
             const DeviceCapabilityConfig *caps,
-            bool omit_value_names = false)
-      : arch_(arch), omit_value_names_(omit_value_names), caps_(caps) {
+            bool omit_value_names = false,
+            bool cas32_add_zero = false)
+      : arch_(arch),
+        omit_value_names_(omit_value_names),
+        cas32_add_zero_(cas32_add_zero),
+        caps_(caps) {
   }
 
   template <typename... Args>
@@ -707,9 +711,12 @@ class IRBuilder {
   SType declare_primitive_type(DataType dt);
 
   void init_random_function(Value global_tmp_);
+  bool use_cas32_add_zero(const Value &addr) const;
+  Value read_cas32_by_add(const Value &addr);
 
   Arch arch_;
   bool omit_value_names_;
+  bool cas32_add_zero_;
   const DeviceCapabilityConfig *caps_;
 
   // internal instruction builder

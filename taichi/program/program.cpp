@@ -3628,6 +3628,9 @@ Program::Program(Arch desired_arch, bool compile_only)
   config = default_compile_config;
   config.arch = desired_arch;
   if (compile_only && desired_arch == Arch::vulkan) {
+    // Python programs already resolve TI_* and explicit ti.init overrides.
+    config.vulkan_cas32_add_zero =
+        get_environ_config("TI_VULKAN_CAS32_ADD_ZERO", 0) != 0;
     // Standalone unified Vulkan has no frontend to supply cache settings.
     // Borrowed runtimes keep the caller's Program and its explicit policy.
     const char *enabled = std::getenv("TI_OFFLINE_CACHE");

@@ -165,8 +165,10 @@
     // Cached shaders and their metadata must agree on helper-forwarded strides.
     CACHE_VALUE(std::string("spirv-descriptor-array-offsets-v2"));
     CACHE_VALUE(std::string("spirv-rng-entry-variable-order-v2"));
-    if (config.arch == Arch::vulkan)
+    if (config.arch == Arch::vulkan) {
       CACHE_VALUE(std::string("vulkan-whole-workgroup-launch-v1"));
+      CACHE_OPTIONAL_FLAG(vulkan_cas32_add_zero);
+    }
     CACHE_VALUE(std::string("spirv-elide-clear-and-gc-v1"));
     CACHE_FIELD(spirv_skip_loop_unroll);
     CACHE_OPTIONAL_FLAG(spirv_omit_value_names);

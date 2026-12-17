@@ -35,6 +35,7 @@ class KernelCodegen {
     // worker threads. SPIR-V output is byte-identical to the serial path.
     bool parallel_codegen{false};
     bool omit_value_names{false};
+    bool cas32_add_zero{false};
     // Cap on workers when parallel_codegen is true. Mirrors
     // CompileConfig::num_compile_threads. Single-task kernels always run
     // serially regardless of this value.

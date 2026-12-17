@@ -174,6 +174,8 @@ struct CompileConfig {
   // Resolved by the Vulkan producer. Semantic resource and dispatch names
   // are emitted independently of IR temporary value names.
   bool spirv_omit_value_names{false};
+  // Opt-in lowering for read/write uint32 storage-buffer CAS loops.
+  bool vulkan_cas32_add_zero{false};
   int spirv_adaptive_opt_threshold{64};
   // V7 (2026-04-26): anti double-pool oversubscription in the batched
   // Program::compile_kernels path. The outer ParallelExecutor already

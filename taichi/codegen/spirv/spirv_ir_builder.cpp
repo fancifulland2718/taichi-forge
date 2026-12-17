@@ -262,6 +262,19 @@ Value IRBuilder::subgroup_arithmetic(spv::Op op,
                     group, value);
 }
 
+bool IRBuilder::use_cas32_add_zero(const Value &addr) const {
+  return cas32_add_zero_ && arch_ == Arch::vulkan &&
+         addr.stype.storage_class == spv::StorageClassStorageBuffer &&
+         addr.stype.element_type_id == t_uint32_.id;
+}
+
+Value IRBuilder::read_cas32_by_add(const Value &addr) {
+  // Only for an existing read/write CAS destination. This is an RMW and
+  // cannot replace ordinary atomic loads from read-only resources.
+  return make_value(spv::OpAtomicIAdd, t_uint32_, addr, const_i32_one_,
+                    const_i32_zero_, uint_immediate_number(t_uint32_, 0));
+}
+
 void IRBuilder::subgroup_atomic_float_minmax(AtomicOpType op,
                                              Value addr,
                                              Value data) {
@@ -295,8 +308,10 @@ void IRBuilder::subgroup_atomic_float_minmax(AtomicOpType op,
   make_inst(spv::OpSelectionMerge, join, spv::SelectionControlMaskNone);
   make_inst(spv::OpBranchConditional, leader, attempt, join);
   start_label(attempt);
-  auto old =
-      make_value(spv::OpAtomicLoad, u32, addr, const_i32_one_, const_i32_zero_);
+  auto old = use_cas32_add_zero(addr)
+                 ? read_cas32_by_add(addr)
+                 : make_value(spv::OpAtomicLoad, u32, addr, const_i32_one_,
+                              const_i32_zero_);
   auto valid = normal(old);
   auto value = make_value(spv::OpBitcast, data.stype, old);
   auto better = minimum ? lt(winner, value) : gt(winner, value);
@@ -2322,6 +2337,9 @@ Value IRBuilder::atomic_operation(Value addr_ptr,
                                      : make_value(spv::OpBitcast, type, value);
   };
   Value ret_val_int = alloca_variable(res_type);
+  const bool reuse_seen = use_cas32_add_zero(addr_ptr);
+  if (reuse_seen)
+    store_variable(ret_val_int, read_cas32_by_add(addr_ptr));
 
   // do-while
   Label head = new_label();
@@ -2338,21 +2356,15 @@ Value IRBuilder::atomic_operation(Value addr_ptr,
   make_inst(spv::OpLabel, body);
   // while (true)
   {
-    // int old = addr_ptr[0];
-    Value old_val = make_value(spv::OpAtomicLoad, res_type, addr_ptr,
-                               const_i32_one_, const_i32_zero_);
-    // int new = dataTypeBitsToInt(atomic_op(intBitsToDataType(old), data));
+    // A failed CAS already returns the value observed at the destination.
+    // The same slot carries the successful pre-update value to the caller.
+    Value old_val = reuse_seen
+                        ? load_variable(ret_val_int, res_type)
+                        : make_value(spv::OpAtomicLoad, res_type, addr_ptr,
+                                     const_i32_one_, const_i32_zero_);
     Value old_data_value = as_type(out_type, old_val);
     Value new_data_value = op(old_data_value, data);
     Value new_val = as_type(res_type, new_data_value);
-    // int loaded = atomicCompSwap(vals[0], old, new);
-    /*
-    * Don't need this part, theoretically
-    auto semantics = uint_imm ediate_number(
-        t_uint32_, spv::MemorySemanticsAcquireReleaseMask |
-                       spv::MemorySemanticsUniformMemoryMask);
-    make_inst(spv::OpMemoryBarrier, const_i32_one_, semantics);
-    */
     Value loaded = make_value(
         spv::OpAtomicCompareExchange, res_type, addr_ptr,
         /*scope=*/const_i32_one_, /*semantics if equal=*/const_i32_zero_,

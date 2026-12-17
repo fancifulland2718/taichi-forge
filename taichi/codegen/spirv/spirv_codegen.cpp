@@ -469,6 +469,7 @@ class TaskCodegen : public IRVisitor {
     // VS-3: emit sparse-list metadata for GfxRuntime host-side reuse.
     bool listgen_reuse{false};
     bool omit_value_names{false};
+    bool cas32_add_zero{false};
   };
 
   const bool use_64bit_pointers = false;
@@ -494,7 +495,8 @@ class TaskCodegen : public IRVisitor {
 
     collect_ray_query_result_masks();
     collect_resource_usage();
-    ir_ = std::make_shared<spirv::IRBuilder>(arch_, caps_, params.omit_value_names);
+    ir_ = std::make_shared<spirv::IRBuilder>(
+        arch_, caps_, params.omit_value_names, params.cas32_add_zero);
   }
 
   // Replace the wild '%' in the format string with "%%".
@@ -8584,6 +8586,7 @@ void KernelCodegen::run(TaichiKernelAttributes &kernel_attribs,
     tp.listgen_subgroup_ballot = params_.listgen_subgroup_ballot;
     tp.listgen_reuse = params_.vulkan_listgen_reuse;
     tp.omit_value_names = params_.omit_value_names;
+    tp.cas32_add_zero = params_.cas32_add_zero;
 
     TaskCodegen cgen(tp);
     auto task_res = [&]() {
