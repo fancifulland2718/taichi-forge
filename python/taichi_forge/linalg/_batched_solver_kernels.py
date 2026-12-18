@@ -2,7 +2,7 @@
 
 from taichi_forge.lang import ops
 from taichi_forge.lang.device_extent import device_extent_count
-from taichi_forge.lang.kernel_impl import kernel
+from taichi_forge.lang.kernel_impl import func, kernel
 from taichi_forge.types import ndarray_type
 from taichi_forge.types.annotations import template
 from taichi_forge.types.primitive_types import f32, i32
@@ -101,6 +101,21 @@ def advance_loop_counter(
     counter[None] += 1
 
 
+@func
+def _terminal_status(status, rr, tolerance_squared):
+    # The recurrence decides when to stop. Only the returned iterate can
+    # certify convergence. Never mask a provider or recurrence breakdown.
+    result = status
+    if status != 1:
+        if rr != rr or rr > 3.402823466e38:
+            result = 1
+        elif rr <= tolerance_squared:
+            result = 2
+        elif status == 2:
+            result = 3
+    return result
+
+
 @kernel
 def publish_terminal_packet_device(
     float_state: ndarray_type.ndarray(dtype=f32, ndim=1),
@@ -117,7 +132,11 @@ def publish_terminal_packet_device(
         packet[3] = counters[ACTIVE_COUNT]
     for env in range(batch_size):
         base = TERMINAL_HEADER_SLOTS + env * TERMINAL_SYSTEM_SLOTS
-        packet[base + TERMINAL_STATUS] = int_state[STATUS * batch_size + env]
+        packet[base + TERMINAL_STATUS] = _terminal_status(
+            int_state[STATUS * batch_size + env],
+            float_state[RR_CURRENT * batch_size + env],
+            float_state[TOLERANCE_SQUARED * batch_size + env],
+        )
         packet[base + TERMINAL_ITERATIONS] = int_state[
             ITERATIONS * batch_size + env
         ]
@@ -151,7 +170,11 @@ def publish_terminal_packet_host_count(
         packet[3] = counters[ACTIVE_COUNT]
     for env in range(batch_size):
         base = TERMINAL_HEADER_SLOTS + env * TERMINAL_SYSTEM_SLOTS
-        packet[base + TERMINAL_STATUS] = int_state[STATUS * batch_size + env]
+        packet[base + TERMINAL_STATUS] = _terminal_status(
+            int_state[STATUS * batch_size + env],
+            float_state[RR_CURRENT * batch_size + env],
+            float_state[TOLERANCE_SQUARED * batch_size + env],
+        )
         packet[base + TERMINAL_ITERATIONS] = int_state[
             ITERATIONS * batch_size + env
         ]
@@ -554,17 +577,21 @@ def update_direction_compact_values(
 
 
 @kernel
-def mark_max_iterations(
-        float_state: ndarray_type.ndarray(dtype=f32, ndim=1),
-        int_state: ndarray_type.ndarray(dtype=i32, ndim=1),
-        counters: ndarray_type.ndarray(dtype=i32, ndim=1),
-        batch_size: i32,
+def measure_terminal_residual(
+    rhs: ndarray_type.ndarray(dtype=f32, ndim=1),
+    applied: ndarray_type.ndarray(dtype=f32, ndim=1),
+    float_state: ndarray_type.ndarray(dtype=f32, ndim=1),
+    int_state: ndarray_type.ndarray(dtype=i32, ndim=1),
+    counters: ndarray_type.ndarray(dtype=i32, ndim=1),
+    total_size: i32,
+    system_size: i32,
+    batch_size: i32,
 ):
     for env in range(batch_size):
-        if int_state[ACTIVE * batch_size + env] != 0:
-            if int_state[ITERATIONS * batch_size + env] > 0:
-                float_state[RR_CURRENT * batch_size +
-                            env] = float_state[RR_NEXT * batch_size + env]
-            int_state[STATUS * batch_size + env] = 0
-            int_state[ACTIVE * batch_size + env] = 0
+        float_state[RR_CURRENT * batch_size + env] = 0.0
+        int_state[ACTIVE * batch_size + env] = 0
     counters[ACTIVE_COUNT] = 0
+    for index in range(total_size):
+        env = index // system_size
+        diff = rhs[index] - applied[index]
+        ops.atomic_add(float_state[RR_CURRENT * batch_size + env], diff * diff)

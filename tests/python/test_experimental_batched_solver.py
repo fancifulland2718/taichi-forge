@@ -41,6 +41,41 @@ def _vector(values):
     return result
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_batched_terminal_residual_uses_returned_solution():
+    # Updates smaller than half an ulp can erase the recursive residual
+    # without changing x. The second partition starts at the exact solution.
+    k = 2048
+    operator = ti.linalg.inverse_block_diagonal(
+        _vector([1 + k, -k, -k, 1 + k] * 2), 2, assume_spd=True
+    )
+    rhs = _vector([0, 2 + 1 / k] * 2)
+    exact = [1, 1 + 1 / k]
+    warm = [1.0000001192092896, 1.000488519668579]
+    identity = ti.linalg.inverse_block_diagonal(_vector([1] * 4), 1, assume_spd=True)
+    policies = [None]
+    if ti.cfg.arch != ti.cpu:
+        policies += ["fixed_budget_masked", "device_convergent"]
+    for policy in policies:
+        for method in ("cg", "pcg"):
+            plan = ti.linalg.experimental.BatchedSolvePlan(
+                operator, 2, independent_systems=True, method=method,
+                preconditioner=identity if method == "pcg" else None,
+                execution_policy=policy, max_iterations=8,
+            )
+            for initial in (None, _vector(warm + exact), _vector(exact * 2)):
+                result = plan.solve(rhs, initial_guess=initial)
+                diff = rhs.to_numpy() - operator.apply(result.solution).to_numpy()
+                norms = np.linalg.norm(diff.reshape(2, 2), axis=1)
+                np.testing.assert_allclose(result.residual_norms, norms, rtol=1e-6)
+                assert result.converged == tuple(norms <= 1e-6)
+                if initial is not None:
+                    assert result.iterations[1] == 0 and result.converged[1]
+                    if not result.converged[0]:
+                        assert result.termination_reasons[0] == "residual_mismatch"
+                        assert not result.breakdown[0]
+
+
 def _fixed_diagonal(values):
     values = np.asarray(values, dtype=np.float32)
     size = values.size
@@ -559,9 +594,11 @@ def test_independent_batch_one_matches_single_solve_plan():
     assert single_result.converged
     assert batched_result.converged == (True,)
     assert batched_result.iterations == (single_result.iterations,)
-    assert batched_result.residual_norms[0] == pytest.approx(
-        single_result.residual_norm, rel=2e-4, abs=5e-7
-    )
+    # SolvePlan reports its recursive norm. The batched terminal packet
+    # measures the returned f32 iterate, even for a single partition.
+    measured = np.linalg.norm(rhs.to_numpy() - operator.apply(batched_result.solution).to_numpy())
+    assert batched_result.residual_norms[0] == pytest.approx(measured, rel=2e-6, abs=0)
+    np.testing.assert_allclose(batched_result.solution.to_numpy(), single_result.solution.to_numpy(), atol=1e-6)
     np.testing.assert_allclose(
         batched_result.solution.to_numpy(), exact, rtol=3e-4, atol=3e-4
     )
@@ -980,12 +1017,17 @@ def test_device_convergent_block_inverse_preconditioning_reduces_iterations():
     rhs = _vector(diagonal * exact)
     cg_result = cg.solve(rhs)
     pcg_result = pcg.solve(rhs)
-    assert cg_result.all_converged and pcg_result.all_converged
+    # For this spectrum CG's recursive norm can be below 1e-5 while
+    # the returned f32 iterate still exceeds it. Check each partition.
+    for result in (cg_result, pcg_result):
+        residual = rhs.to_numpy() - operator.apply(result.solution).to_numpy()
+        norms = np.linalg.norm(residual.reshape(batch_size, system_size), axis=1)
+        np.testing.assert_allclose(result.residual_norms, norms, rtol=2e-6)
+        assert result.converged == tuple(norms <= result.effective_tolerances)
+        assert all(reason in ("converged", "residual_mismatch") for reason in result.termination_reasons)
+        np.testing.assert_allclose(result.solution.to_numpy(), exact, rtol=4e-4, atol=4e-4)
     assert max(cg_result.iterations) >= 20
     assert max(pcg_result.iterations) <= 2
-    np.testing.assert_allclose(
-        pcg_result.solution.to_numpy(), exact, rtol=4e-4, atol=4e-4
-    )
 
 
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)

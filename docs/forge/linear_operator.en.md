@@ -1352,8 +1352,20 @@ Each environment owns its recurrence scalars, effective tolerance, status,
 logical iteration count, and residual norms. One environment may converge,
 break down, or reach `max_iterations` without changing another environment's
 terminal result. `BatchedSolveResult` exposes these values as immutable tuples
-and returns the flat solution ndarray separately. A batch of one follows the
-same numerical contract as a single-system CG/PCG solve.
+and returns the flat solution ndarray separately.
+
+The recursive residual controls iteration. Before publishing results, the
+plan measures `residual_norms` as `||rhs - A(solution)||₂` in provider precision.
+If the recurrence stopped for convergence but this norm exceeds the effective
+tolerance, the system reports `residual_mismatch` (code 3) and `converged=False`.
+The solution remains available. Even for a batch of one, this measurement can
+differ from the recursive norm reported by `SolvePlan`.
+
+Verification reuses the operator workspace and terminal transfer. It adds
+one final reduction and at most one operator application per solve. With a
+zero start, host-check and fixed-budget policies skip the initial application
+of A to zero. The device-convergent graph accepts both starts in one recording
+and retains its initial application.
 
 CPU uses `"host_each_iteration"`. CUDA and Vulkan default to
 `"host_check_every_k"` with `K=4`; they also accept `K=8`, explicit

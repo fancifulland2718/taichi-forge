@@ -657,13 +657,21 @@ class _BatchedDeviceConvergentReplay:
             if plan.method == "pcg"
             else "batched_device_convergent_cg",
         )
-        builder.dispatch(
-            _kernels.mark_max_iterations,
-            names["float_state"],
-            names["int_state"],
-            names["counters"],
-            batch_size,
-        )
+        if plan.max_iterations:
+            builder.append_native(
+                plan.operator.graph_action(names["output"], names["applied"])
+            )
+            builder.dispatch(
+                _kernels.measure_terminal_residual,
+                names["rhs"],
+                names["applied"],
+                names["float_state"],
+                names["int_state"],
+                names["counters"],
+                total_size,
+                system_size,
+                batch_size,
+            )
         builder.dispatch(
             _kernels.publish_terminal_packet_device,
             names["float_state"],
@@ -939,7 +947,8 @@ class _BatchedPreconditionerSession:
         self._action_session._submit(program, input_array, output_array)
 
     def _mark_synchronized(self):
-        self._action_session._mark_synchronized()
+        if self._action_session is not None:
+            self._action_session._mark_synchronized()
         self._approval_session = None
 
 
@@ -1530,13 +1539,16 @@ class BatchedSolvePlan:
         return operator_session, preconditioner_session
 
     def _initialize_recurrence(
-        self, rhs, out, operator_session, preconditioner_session
+        self, rhs, out, operator_session, preconditioner_session, *, zero_start
     ):
-        self._submit(operator_session, out, self._ap)
-        self._operator_apply_calls += 1
+        # A is linear. Use the already zeroed output as A(0), reserving
+        # the provider call for checking the final iterate instead.
+        if not zero_start:
+            self._submit(operator_session, out, self._ap)
+            self._operator_apply_calls += 1
         _kernels.initialize_residual(
             rhs,
-            self._ap,
+            out if zero_start else self._ap,
             self._residual,
             self._float_state,
             self._int_state,
@@ -1685,6 +1697,14 @@ class BatchedSolvePlan:
             # on the direct path and is counted as its own kernel submission.
             self._recurrence_direct_kernel_submissions += 1
 
+    def _measure_terminal_residual(self, rhs, out, operator_session):
+        self._submit(operator_session, out, self._ap)
+        self._operator_apply_calls += 1
+        _kernels.measure_terminal_residual(
+            rhs, self._ap, self._float_state, self._int_state, self._counters,
+            self.total_size, self.system_size, self.batch_size,
+        )
+
     def _snapshot_result(self, out, issued_iterations=None):
         packet = self._terminal_packet.to_numpy()
         self._host_synchronizations += 1
@@ -1728,6 +1748,7 @@ class BatchedSolvePlan:
             0: "max_iterations",
             1: "breakdown",
             2: "converged",
+            3: "residual_mismatch",
         }
         initial_norms = tuple(
             math.sqrt(float(item))
@@ -1888,7 +1909,8 @@ class BatchedSolvePlan:
                         self._begin_provider_sessions()
                     )
                     self._initialize_recurrence(
-                        rhs, out, operator_session, preconditioner_session
+                        rhs, out, operator_session, preconditioner_session,
+                        zero_start=initial_guess is None,
                     )
                     for iteration in range(self.max_iterations):
                         self._issue_iteration(
@@ -1900,12 +1922,8 @@ class BatchedSolvePlan:
                                 arch != _ti_core.Arch.vulkan
                             ),
                         )
-                    _kernels.mark_max_iterations(
-                        self._float_state,
-                        self._int_state,
-                        self._counters,
-                        self.batch_size,
-                    )
+                    if self.max_iterations:
+                        self._measure_terminal_residual(rhs, out, operator_session)
                     _kernels.publish_terminal_packet_host_count(
                         self._float_state,
                         self._int_state,
@@ -2002,6 +2020,11 @@ class BatchedSolvePlan:
             rhs, initial_guess, out = self._validate_solve_io(
                 rhs, initial_guess, out
             )
+            # Graph pins the individual operator generations, but only the
+            # plan can attest that M is approved for this generation of A.
+            approved = None
+            if self._preconditioner_plan is not None:
+                approved = _BatchedPreconditionerSession(None, self._preconditioner_plan.pin())
             replay = self._get_device_convergent_replay()
             ticket = replay.submit(
                 rhs,
@@ -2024,7 +2047,7 @@ class BatchedSolvePlan:
                 rhs,
                 out,
                 None,
-                None,
+                approved,
                 None,
                 graph_ticket=ticket,
                 telemetry=telemetry,
@@ -2081,7 +2104,7 @@ class BatchedSolvePlan:
                     self._device_convergent_logical_iterations += (
                         issued_iterations
                     )
-                    self._operator_apply_calls += 1 + issued_iterations
+                    self._operator_apply_calls += 1 + issued_iterations + int(self.max_iterations > 0)
                     self._provider_system_iterations += (
                         issued_iterations * self.batch_size
                     )
@@ -2252,7 +2275,8 @@ class BatchedSolvePlan:
             self._begin_provider_sessions()
         )
         self._initialize_recurrence(
-            rhs, out, operator_session, preconditioner_session
+            rhs, out, operator_session, preconditioner_session,
+            zero_start=initial_guess is None,
         )
         active_count = self._read_counters(
             operator_session, preconditioner_session
@@ -2280,13 +2304,8 @@ class BatchedSolvePlan:
                 operator_session, preconditioner_session
             )
 
-        if active_count > 0 and issued_iterations >= self.max_iterations:
-            _kernels.mark_max_iterations(
-                self._float_state,
-                self._int_state,
-                self._counters,
-                self.batch_size,
-            )
+        if issued_iterations:
+            self._measure_terminal_residual(rhs, out, operator_session)
         _kernels.publish_terminal_packet_host_count(
             self._float_state,
             self._int_state,

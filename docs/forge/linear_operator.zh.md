@@ -1140,7 +1140,16 @@ backend capability 与资格边界约束；batch plan 不会经 host staging，�
 每个环境拥有独立的 recurrence scalar、effective tolerance、status、逻辑 iteration count
 和 residual norm。一个环境可以收敛、breakdown 或达到 `max_iterations`，而不改变其它
 环境的 terminal result。`BatchedSolveResult` 用 immutable tuple 暴露这些值，并单独返回
-扁平 solution ndarray。batch size 为 1 时使用同一套单系统 CG/PCG 数值合同。
+扁平 solution ndarray。
+
+迭代按递推残差停止，返回前用同一算子的实际精度计算
+`residual_norms = ||rhs - A(solution)||₂`。若递推判定收敛但复算仍超过有效容差，
+对应系统报告 `residual_mismatch`（状态码 3）和 `converged=False`，保留可读取的解。
+即使只有一个系统，复算值也可能与 `SolvePlan` 的递推残差不同。
+
+复算复用已有工作区和终态读回，每次求解增加一次末尾归约，至多多调用一次算子。
+未提供初值时，主机检查和固定预算路径省去初始的零向量算子调用。
+设备收敛图用同一份录制支持两类初值，保留初始调用。
 
 CPU 使用 `"host_each_iteration"`。CUDA 与 Vulkan 默认使用 K=4 的
 `"host_check_every_k"`；也可选择 K=8、显式 `"host_each_iteration"`、
