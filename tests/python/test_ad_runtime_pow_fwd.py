@@ -34,21 +34,40 @@ def check_runtime_powers(source, values, exponents):
 
 @pytest.mark.parametrize("source", ["arg", "derived_arg", "field"])
 @pytest.mark.parametrize("compile_tier", ["fast", "balanced"])
-@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_passive_runtime_power_at_nonpositive_bases(source, compile_tier):
     ti.cfg.compile_tier = compile_tier
     ti.cfg.advanced_optimization = compile_tier != "fast"
     check_runtime_powers(source, [-2, 0, 2], [0, 1, 2, 3])
 
 
-@pytest.mark.parametrize("source", ["arg", "derived_arg", "field"])
-@pytest.mark.parametrize("compile_tier", ["fast", "balanced"])
-@test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_passive_runtime_power_in_vulkan_pow_domain(source, compile_tier):
-    ti.cfg.compile_tier = compile_tier
-    ti.cfg.advanced_optimization = compile_tier != "fast"
-    # GLSL pow does not define negative bases or zero raised to <= 0.
-    check_runtime_powers(source, [0, 2], [1, 2, 3])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_dynamic_floating_exponent_base_gradients():
+    data = np.array([-0.25, -0.5, -1, -2, 0.25, 2], np.float32)
+    x = ti.field(ti.f32, shape=len(data), needs_grad=True, needs_dual=True)
+    y = ti.field(ti.f32, shape=len(data), needs_grad=True, needs_dual=True)
+    x.from_numpy(data)
+
+    @ti.kernel
+    def power(exponent: ti.f32):
+        for i in x:
+            y[i] = x[i] ** exponent
+
+    for n in (-3.0, -2.0, 0.0, 1.0, 3.0):
+        x.grad.fill(0)
+        y.grad.fill(1)
+        power(n)
+        power.grad(n)
+        expected = n * data ** (n - 1)
+        np.testing.assert_allclose(y.to_numpy(), data**n, rtol=1e-5)
+        np.testing.assert_allclose(x.grad.to_numpy(), expected, rtol=1e-5)
+        with ti.ad.FwdMode(loss=y, param=x, seed=[1.0] * len(data)):
+            power(n)
+        np.testing.assert_allclose(y.dual.to_numpy(), expected, rtol=1e-5)
+
+    power(0.5)
+    assert np.isnan(y.to_numpy()[:4]).all()
+    np.testing.assert_allclose(y.to_numpy()[4:], np.sqrt(data[4:]), rtol=1e-5)
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], compile_tier="fast", offline_cache=False)

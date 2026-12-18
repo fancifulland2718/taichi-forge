@@ -156,15 +156,15 @@ precompiled shaders if they rely on the intermediate rounding.
 
 ### Floating powers on Vulkan / Vulkan 浮点幂
 
-For negative bases, use an integer exponent when its value comes from a
-field or a kernel argument. A floating exponent known to be an integer at
-code generation time, such as `ti.pow(x, -2.0)`, also works for f32.
-Small constant powers use multiplication and reciprocal. Larger f32 powers
-use the magnitude and the known parity. A runtime floating exponent still
-requires a positive base. A derivative with respect to a real exponent
-requires a positive base even at integer values.
+For f32, negative bases support integral floating exponents both as literals
+and at runtime. Small constant powers use multiplication and reciprocal.
+Runtime powers use the magnitude and restore the sign from the parity of
+the stored exponent. This also supports differentiation of the base for
+fixed integral exponents. Fractional powers and differentiation with respect
+to a real exponent still require a positive base. Regenerate older shaders
+to use the new lowering.
 
-负底数的动态幂请用整数指数。对于 f32，代码生成时可识别的整数值浮点常量
-（如 `-2.0`）也支持负底数。小整数次幂使用乘法和倒数，较大整数次幂按绝对值
-和已知奇偶性求值。运行时浮点指数要求正底数。即使指数恰为整数，对实数指数
-求导也要求正底数。
+对于 f32，负底数支持值为整数的浮点常量和运行时浮点指数。小整数常量幂使用
+乘法和倒数。动态幂按底数绝对值计算，再按实存指数的奇偶性恢复符号。固定
+整数指数时可以对底数求导。非整数幂以及对实数指数求导仍要求正底数。
+已冻结旧着色器的用户需重新导出才能使用新实现。

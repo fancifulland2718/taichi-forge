@@ -23,6 +23,7 @@ enum class ExprOpCode : std::uint8_t {
   RepeatedMatrixOperand,
   ScalarizedFieldIndex,
   InvocationSeededRandom,
+  RuntimePower,
 };
 
 enum class StmtOpCode : std::uint8_t {
@@ -146,7 +147,12 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
   }
 
   void visit(BinaryOpExpression *expr) override {
-    emit(ExprOpCode::BinaryOpExpression);
+    // Leave portable leaves and expressions with literal powers reusable.
+    const bool runtime_power = !portable_leaf_ &&
+                               expr->type == BinaryOpType::pow &&
+                               !expr->rhs.is<ConstExpression>();
+    emit(runtime_power ? ExprOpCode::RuntimePower
+                       : ExprOpCode::BinaryOpExpression);
     emit(expr->type);
     emit(expr->lhs);
     emit(expr->rhs);

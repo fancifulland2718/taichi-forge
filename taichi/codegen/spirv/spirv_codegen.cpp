@@ -4619,6 +4619,37 @@ class TaskCodegen : public IRVisitor {
     return true;
   }
 
+  // GLSL Pow is undefined for x < 0 even when the runtime exponent is
+  // integral. For represented f32 integers fract(y/2) is exactly 0 or 1/2,
+  // including negative exponents and values beyond the i32 range.
+  bool emit_runtime_float_power(BinaryOpStmt *bin,
+                                spirv::Value base,
+                                spirv::Value exponent,
+                                spirv::Value &out) {
+    if (bin->rhs->is<ConstStmt>() || bin->element_type() != PrimitiveType::f32)
+      return false;
+    if (const auto *literal = bin->lhs->cast<ConstStmt>();
+        literal && literal->val.val_cast_to_float64() > 0)
+      return false;
+    constexpr uint32_t kFAbs = 4, kFract = 10, kPow = 26;
+    const auto type = base.stype;
+    auto zero = ir_->get_zero(type);
+    auto half = ir_->float_immediate_number(type, 0.5);
+    auto one = ir_->float_immediate_number(type, 1.0);
+    auto nan = ir_->float_immediate_number(
+        type, std::numeric_limits<float>::quiet_NaN());
+    auto abs_base = ir_->call_glsl450(type, kFAbs, base);
+    auto safe = ir_->select(ir_->eq(exponent, zero), one, abs_base);
+    auto magnitude = ir_->call_glsl450(type, kPow, safe, exponent);
+    auto parity = ir_->call_glsl450(type, kFract, ir_->mul(exponent, half));
+    auto negative =
+        ir_->select(ir_->eq(parity, half),
+                    ir_->make_value(spv::OpFNegate, type, magnitude),
+                    ir_->select(ir_->eq(parity, zero), magnitude, nan));
+    out = ir_->select(ir_->lt(base, zero), negative, magnitude);
+    return true;
+  }
+
   void visit(BinaryOpStmt *bin) override {
     const auto lhs_name = bin->lhs->raw_name();
     const auto rhs_name = bin->rhs->raw_name();
@@ -4748,7 +4779,8 @@ class TaskCodegen : public IRVisitor {
 
     FLOAT_BINARY_OP_TO_SPIRV_FLOAT_FUNC(atan2, Atan2, 25, 32)
     else if (op_type == BinaryOpType::pow &&
-             emit_integral_power(bin, lhs_value, rhs_value, bin_value)) {
+             (emit_integral_power(bin, lhs_value, rhs_value, bin_value) ||
+              emit_runtime_float_power(bin, lhs_value, rhs_value, bin_value))) {
       // The result is ready for registration below.
     }
     FLOAT_BINARY_OP_TO_SPIRV_FLOAT_FUNC(pow, Pow, 26, 32)
