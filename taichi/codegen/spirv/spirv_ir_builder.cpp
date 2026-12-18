@@ -2587,15 +2587,6 @@ void IRBuilder::init_random_function(Value global_tmp_) {
     ib_.begin(spv::OpStore).add_seq(pointer, value).commit(&seed);
   };
 
-  // Constant Number
-  Value _7654321u = uint_immediate_number(t_uint32_, 7654321u);
-  Value _1234567u = uint_immediate_number(t_uint32_, 1234567u);
-  Value _9723451u = uint_immediate_number(t_uint32_, 9723451u);
-  Value _123456789u = uint_immediate_number(t_uint32_, 123456789u);
-  Value _1000000007u = uint_immediate_number(t_uint32_, 1000000007u);
-  Value _362436069u = uint_immediate_number(t_uint32_, 362436069u);
-  Value _521288629u = uint_immediate_number(t_uint32_, 521288629u);
-  Value _88675123u = uint_immediate_number(t_uint32_, 88675123u);
   Value counter_index = int_immediate_number(t_uint32_, kRandomCounterWord);
 
   // init_rand_ segment (inline to main)
@@ -2620,34 +2611,30 @@ void IRBuilder::init_random_function(Value global_tmp_) {
   ib_.begin(spv::OpAtomicIIncrement)
       .add_seq(t_uint32_, tmp2, rand_gtmp_, const_i32_one_, const_i32_zero_)
       .commit(&seed);
-  Value tmp3 = new_value(t_uint32_, ValueKind::kNormal);
-  ib_.begin(spv::OpIAdd)
-      .add_seq(t_uint32_, tmp3, _7654321u, tmp1)
-      .commit(&seed);
-  Value tmp4 = new_value(t_uint32_, ValueKind::kNormal);
-  ib_.begin(spv::OpIMul)
-      .add_seq(t_uint32_, tmp4, _9723451u, tmp2)
-      .commit(&seed);
-  Value tmp5 = new_value(t_uint32_, ValueKind::kNormal);
-  ib_.begin(spv::OpIAdd)
-      .add_seq(t_uint32_, tmp5, _1234567u, tmp4)
-      .commit(&seed);
-  Value tmp6 = new_value(t_uint32_, ValueKind::kNormal);
-  ib_.begin(spv::OpIMul)
-      .add_seq(t_uint32_, tmp6, tmp3, tmp5)
-      .commit(&seed);
-  Value tmp7 = new_value(t_uint32_, ValueKind::kNormal);
-  ib_.begin(spv::OpIMul)
-      .add_seq(t_uint32_, tmp7, _123456789u, tmp6)
-      .commit(&seed);
-  Value tmp8 = new_value(t_uint32_, ValueKind::kNormal);
-  ib_.begin(spv::OpIMul)
-      .add_seq(t_uint32_, tmp8, _1000000007u, tmp7)
-      .commit(&seed);
-  store_var(rand_x_, tmp8);
-  store_var(rand_y_, _362436069u);
-  store_var(rand_z_, _521288629u);
-  store_var(rand_w_, _88675123u);
+  // Constant y and z couple the low bits of draws 1 and 3 across lanes.
+  // Expand the claimed counter with the bijective MurmurHash3 finalizer
+  // at distinct Weyl offsets. This also excludes an all-zero state.
+  auto op = [&](spv::Op code, Value a, Value b) {
+    Value result = new_value(t_uint32_, ValueKind::kNormal);
+    ib_.begin(code).add_seq(t_uint32_, result, a, b).commit(&seed);
+    return result;
+  };
+  auto word = [&](uint32_t x) { return uint_immediate_number(t_uint32_, x); };
+  auto mix = [&](Value x) {
+    auto fold = [&](Value v, uint32_t shift) {
+      return op(spv::OpBitwiseXor, v,
+                op(spv::OpShiftRightLogical, v, word(shift)));
+    };
+    x = op(spv::OpIMul, fold(x, 16), word(0x85ebca6bu));
+    x = op(spv::OpIMul, fold(x, 13), word(0xc2b2ae35u));
+    return fold(x, 16);
+  };
+  constexpr uint32_t step = 0x9e3779b9u;
+  store_var(rand_x_, mix(tmp2));
+  store_var(rand_y_, mix(op(spv::OpIAdd, tmp2, word(step))));
+  store_var(rand_z_, mix(op(spv::OpIAdd, tmp2, word(step + step))));
+  store_var(rand_w_, op(spv::OpIAdd, word(88675123u),
+                        op(spv::OpIMul, tmp1, word(step))));
 
   init_rand_ = true;
 }

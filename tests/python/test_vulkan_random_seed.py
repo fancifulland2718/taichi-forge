@@ -62,3 +62,27 @@ def test_vulkan_random_seed_reset_and_cache(tmp_path, use_graph):
     assert not np.array_equal(results[0], results[1])
     assert not np.array_equal(results[0], results[2])
     np.testing.assert_array_equal(results[0], results[3])
+
+
+@pytest.mark.parametrize("seed", [0, 123, 98765])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_parallel_random_triples(seed):
+    ti.init(arch=ti.vulkan, random_seed=seed, enable_fallback=False, offline_cache=False)
+
+    @ti.kernel
+    def draw(words: ti.types.ndarray(ti.u32, ndim=2)):
+        for i in range(words.shape[0]):
+            for j in ti.static(range(3)):
+                value = ti.random(ti.u32)
+                words[i, j] = value
+                words[i, j + 3] = value % ti.u32(8)
+
+    data = np.empty((262144, 6), np.uint32)
+    draw(data)
+    digits = data[:, :3] & 7
+    np.testing.assert_array_equal(digits, data[:, 3:])
+    # Inspect first draws separately from later grid-stride iterations.
+    for block in (digits[:32768], digits[-32768:]):
+        x, y, z = block.T
+        assert 0.11 < np.mean(x == z) < 0.14
+        assert np.unique(x + 8 * y + 64 * z).size == 512

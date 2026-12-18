@@ -15,8 +15,12 @@ def seed_for_maximum_first_word(arch):
     initial_x = (mixed ^ (mixed << 11) ^ (mixed << 22)) & mask
     multiplier = 123456789 * 1000000007
     if arch == ti.vulkan:
-        counter = (initial_x * pow(7654321 * multiplier, -1, modulus) - 1234567)
-        counter *= pow(9723451, -1, modulus)
+        # Undo fmix32 on the counter. Invocation zero starts with w=88675123.
+        counter = initial_x ^ (initial_x >> 16)
+        counter = counter * pow(0xC2B2AE35, -1, modulus) & mask
+        counter ^= (counter >> 13) ^ (counter >> 26)
+        counter = counter * pow(0x85EBCA6B, -1, modulus) & mask
+        counter ^= counter >> 16
     else:
         counter = initial_x * pow(multiplier, -1, modulus)
     seed = (counter * pow(1048391, -1, modulus)) & mask
