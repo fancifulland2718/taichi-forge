@@ -1,0 +1,148 @@
+{
+  "source_commit": "c1d7167a5e84483f4b4c3f5a29936b1a1d0ee9cd",
+  "release_commit": "b832fadd9e0adb8bb2d216fcb03f096e0bf5f30a",
+  "environment": {
+    "arch": "x64",
+    "python": "3.12.14",
+    "llvm": "20.1.7",
+    "glibc": "2.41",
+    "cpu_quota": 4,
+    "memory_limit_bytes": 17179869184,
+    "frontend": "taichi_forge-0.7.1-cp312-cp312-manylinux_2_35_x86_64",
+    "runtime": "taichi_forge_runtime-0.7.1-py3-none-manylinux_2_35_x86_64",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "pytest": "9.2.0",
+    "pytest-rerunfailures": "16.7",
+    "pytest-xdist": "3.8.0"
+  },
+  "gather": {
+    "expected": [
+      1.0,
+      0.0,
+      3.0
+    ],
+    "observations": {
+      "kernel": {
+        "loss": -5.5,
+        "dx": [
+          1.0,
+          0.0,
+          3.0
+        ],
+        "tape_prefix": [
+          "Kernel",
+          "Kernel"
+        ]
+      },
+      "native": {
+        "loss": -5.5,
+        "dx": [
+          1.0,
+          0.0,
+          3.0
+        ],
+        "tape_prefix": [
+          "gather",
+          "Kernel"
+        ]
+      },
+      "custom_kernel": {
+        "loss": -5.5,
+        "dx": [
+          1.0,
+          0.0,
+          3.0
+        ],
+        "tape_prefix": [
+          "function",
+          "Kernel"
+        ]
+      },
+      "custom_native": {
+        "loss": -5.5,
+        "dx": [
+          2.0,
+          0.0,
+          6.0
+        ],
+        "tape_prefix": [
+          "function",
+          "gather",
+          "Kernel"
+        ]
+      },
+      "reused_indices": {
+        "loss": -5.5,
+        "dx": [
+          3.0,
+          1.0,
+          0.0
+        ],
+        "tape_prefix": [
+          "gather",
+          "Kernel"
+        ]
+      },
+      "saved_indices": {
+        "loss": -5.5,
+        "dx": [
+          1.0,
+          0.0,
+          3.0
+        ],
+        "tape_prefix": [
+          "gather",
+          "Kernel"
+        ]
+      }
+    }
+  },
+  "spring": {
+    "saved": {
+      "k": 0.75,
+      "extension": 0.3529411764705882,
+      "iterations": 2,
+      "terminal": "converged"
+    },
+    "solution": [
+      0.3676470588235294,
+      0.01470588235294118
+    ],
+    "loss": 0.06985294117647058,
+    "direct_tape_du": [
+      0.25,
+      -1.5
+    ],
+    "direct_tape_db": [
+      0.0,
+      0.0
+    ],
+    "vjp_db": [
+      -0.161764705882353,
+      -0.9264705882352942
+    ],
+    "vjp_dk": -0.26989619377162627,
+    "converged_fd_dk": -0.2698961937795674,
+    "live_generation_dk": -0.08193277310924371,
+    "primal_residual": 1.1443916996305594e-16,
+    "adjoint_residual": 1.6653345369377348e-16,
+    "jvp_du": [
+      0.31453287197231833,
+      0.4709342560553633
+    ],
+    "jvp_pairing": -0.6277681660899654,
+    "vjp_pairing": -0.6277681660899654,
+    "direction_fd": -0.6277681660948886,
+    "one_step_dk": -0.09918551191393031,
+    "one_step_fd_dk": -0.09918551191617773,
+    "one_step_terminal": "max_iterations",
+    "one_step_residual": 0.14440828881994222
+  },
+  "repository_tests": {
+    "passed": 27,
+    "failed": 0,
+    "skipped": 0,
+    "warning": "DeprecationWarning: locale.getdefaultlocale() in taichi_forge/_lib/utils.py"
+  }
+}

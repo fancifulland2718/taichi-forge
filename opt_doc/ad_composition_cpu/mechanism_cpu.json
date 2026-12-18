@@ -1,0 +1,82 @@
+{
+  "writes": {
+    "kernel": {
+      "loss": 15.0,
+      "dx_dz_remaining_dy": [
+        0.0,
+        3.0,
+        0.0
+      ]
+    },
+    "native": {
+      "loss": 15.0,
+      "dx_dz_remaining_dy": [
+        2.0,
+        3.0,
+        1.0
+      ]
+    }
+  },
+  "local_function": {
+    "inline_warm": {
+      "primal": 0.75,
+      "derivative": 2.5
+    },
+    "promotion_cold": {
+      "primal": 0.75,
+      "derivative": 2.5
+    },
+    "promotion_warm": {
+      "primal": 0.75,
+      "reverse_error": "Real function in gradient kernels unsupported"
+    }
+  },
+  "nonlinear": {
+    "state": [
+      0.5245571094017951,
+      0.6028612744249984
+    ],
+    "jacobian": [
+      [
+        2.3191103623039253,
+        0.0
+      ],
+      [
+        -0.7,
+        1.8177438614529997
+      ]
+    ],
+    "r_k": [
+      0.14433721868926452,
+      0.21910493620834431
+    ],
+    "lambda": [
+      -0.14127794211393044,
+      -0.8251987707448433
+    ],
+    "residual_norm": 0.0,
+    "transpose_residual": 0.0,
+    "implicit_vjp": 0.20119678925012066,
+    "implicit_jvp": 0.20119678925012063,
+    "finite_difference": 0.20119678926233672,
+    "using_untransposed_solve": 0.1561498783144811,
+    "ndarray_seed_error": "ti.ad.FwdMode() param must be a ScalarField, VectorField, or MatrixField",
+    "rectangular_f32": {
+      "direction": [
+        0.3,
+        -0.2,
+        0.5
+      ],
+      "apply": [
+        0.7679017782211304,
+        -0.4639963209629059
+      ],
+      "transpose": [
+        0.2500000298023224,
+        -1.5,
+        -0.2011967897415161
+      ],
+      "dot_gap": 3.353928079707913e-09
+    }
+  }
+}
