@@ -1149,6 +1149,45 @@ def test_hash_snode_cpu_tombstone_reuse():
     arch=ti.cpu,
     require=ti.extension.sparse,
     hash_snode_experimental=True,
+    cpu_max_num_threads=4,
+    offline_cache=False,
+)
+def test_hash_snode_parallel_reuse_after_full_probe():
+    # Touch every bucket first so that subsequent inserts must claim a
+    # tombstone after probing the entire table, even at 50% occupancy.
+    values = ti.field(ti.i32)
+    grid = ti.root.hash(ti.i, 16384, capacity=256)
+    grid.place(values)
+
+    @ti.kernel
+    def scatter(start: ti.i32, size: ti.i32):
+        for i in range(8 * size):
+            values[start + i % size] += 1
+
+    @ti.kernel
+    def check(start: ti.i32, expected: ti.i32) -> ti.i32:
+        count = 0
+        for i in values:
+            if start <= i < start + expected and values[i] == 8:
+                count += 1
+            else:
+                count -= 1
+        return count
+
+    scatter(0, 256)
+    assert check(0, 256) == 256
+    for frame in range(16):
+        grid.deactivate_all()
+        assert check(0, 0) == 0
+        start = (frame + 2) * 128
+        scatter(start, 128)
+        assert check(start, 128) == 128
+
+
+@test_utils.test(
+    arch=ti.cpu,
+    require=ti.extension.sparse,
+    hash_snode_experimental=True,
     offline_cache=False,
 )
 def test_hash_snode_cpu_concurrent_same_key_activation():

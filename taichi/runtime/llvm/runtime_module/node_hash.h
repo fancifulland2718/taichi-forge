@@ -294,6 +294,7 @@ inline i32 Hash_find_or_insert_bucket(HashMeta *meta, Ptr node, i32 key) {
   auto capacity = Hash_capacity_i32(meta);
   auto mask = (u32)(capacity - 1);
   auto start = Hash_mix_u32((u32)key) & mask;
+retry:
   i32 first_tombstone = -1;
   for (i32 step = 0; step < capacity; step++) {
     auto bucket = (i32)((start + (u32)step) & mask);
@@ -325,13 +326,17 @@ inline i32 Hash_find_or_insert_bucket(HashMeta *meta, Ptr node, i32 key) {
         Hash_record_probe(meta, /*insert=*/true, (i32)(step + 1));
         return (i32)target;
       }
-      first_tombstone = -1;
-      step = -1;
+      goto retry;
     }
   }
-  if (first_tombstone >= 0 &&
-      Hash_compare_exchange_i32(&states[first_tombstone],
-                                hash_state_tombstone, hash_state_busy)) {
+  if (first_tombstone >= 0) {
+    // A full probe can still find deleted slots. If another writer claimed
+    // our first choice it may have inserted this very key. Probe again
+    // before choosing another slot or declaring the table full.
+    if (!Hash_compare_exchange_i32(&states[first_tombstone],
+                                   hash_state_tombstone, hash_state_busy)) {
+      goto retry;
+    }
     Hash_publish_bucket(meta, node, first_tombstone, key,
                         /*reused_tombstone=*/true);
     Hash_record_probe(meta, /*insert=*/true, capacity);
