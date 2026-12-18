@@ -297,24 +297,46 @@ class _ModuleBinding:
         return np.dtype(_numpy_dtype(dtype)).type
 
     def control_capabilities(self):
-        from ._package_graph import _VULKAN_COMPACT_CHUNK_LIMIT
+        from ._package_graph import (
+            _VULKAN_COMPACT_CHUNK_LIMIT,
+            _VULKAN_COMPACT_MAX_CHUNKS,
+            _VULKAN_COMPACT_MAX_ITERATIONS,
+            _VULKAN_COMPACT_PACKET_LIMIT,
+            _VULKAN_MAX_ENCODED_DISPATCHES,
+        )
 
         self.package._check()
         modes = self.package.runtime.execution_control_capabilities()
         native = "cuda_conditional_while" in modes
         masked = "vulkan_masked_while" in modes
+        device = native or masked
         return dict(
             schema_version=1,
             backend=self.package.runtime.arch,
             scope="definition_package_flat_kernel_while",
+            nested_structured_control=False,
+            max_structured_depth=1,
             portable={"while": "cpu_exact_host_loop" if "cpu_exact_while" in modes else "unavailable"},
             device_control={
                 "if": native,
                 "exact_conditional_graph": native,
-                "while": native or masked,
+                "while": device,
                 "exact_dynamic_termination": native,
-                "structured_submit": native or masked,
-                "runtime_path_qualified": native or masked,
+                # A prepared sequence accepts multiple flat while regions.
+                # Masked replay stops updating values, not command issue.
+                "structured_submit": device,
+                "runtime_path_qualified": device,
+                "logical_termination_exact": device,
+                "compound_structured_submit": device,
+                "compound_terminal_observation": "submission_ticket" if device else "unavailable",
+                "chunked_runtime_qualified": masked,
+                "max_encoded_dispatches": _VULKAN_MAX_ENCODED_DISPATCHES if masked else 0,
+                "compact_packet_limit": _VULKAN_COMPACT_PACKET_LIMIT if masked else 0,
+                "compound_max_chunks_per_region": _VULKAN_COMPACT_MAX_CHUNKS if masked else 0,
+                "compound_max_iterations_per_region": _VULKAN_COMPACT_MAX_ITERATIONS if masked else 0,
+                "compound_chunk_size_limit": _VULKAN_COMPACT_CHUNK_LIMIT if masked else 0,
+                "compound_first_chunk_strategies": ("compact",) if masked else (),
+                "compound_tail_strategy": "compact" if masked else "none",
                 "device_controlled_masking": masked,
                 "parallel_indirect_dispatch": masked,
                 "single_compact_packet_limit": (
@@ -322,7 +344,7 @@ class _ModuleBinding:
                 ),
                 "chunk_iteration_limit": _VULKAN_COMPACT_CHUNK_LIMIT if masked else 0,
                 "stops_command_issue_after_exit": native,
-                "per_iteration_host_observation": not (native or masked),
+                "per_iteration_host_observation": not device,
             },
         )
 

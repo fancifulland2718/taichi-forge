@@ -20,7 +20,13 @@ from .._static_values import static_key
 
 
 _MISSING_PLAN_VALUE = object()
-_VULKAN_COMPACT_CHUNK_LIMIT = 64
+# A multi-pass compact command buffer encodes one controller and up to
+# 64 task packets per iteration. Task counts are only known at Prepare.
+_VULKAN_MAX_ENCODED_DISPATCHES = 4096
+_VULKAN_COMPACT_PACKET_LIMIT = 64
+_VULKAN_COMPACT_CHUNK_LIMIT = _VULKAN_MAX_ENCODED_DISPATCHES // (_VULKAN_COMPACT_PACKET_LIMIT + 1)
+_VULKAN_COMPACT_MAX_ITERATIONS = 512
+_VULKAN_COMPACT_MAX_CHUNKS = 1 + (_VULKAN_COMPACT_MAX_ITERATIONS - 1) // _VULKAN_COMPACT_CHUNK_LIMIT
 
 
 def _declare_argument(arguments, name, schema):
@@ -558,8 +564,8 @@ class GraphBuilder:
                 raise ValueError("Vulkan package while requires native masked control support")
             if not masked_execution or counter is None:
                 raise ValueError("Vulkan package while requires explicit masking and a counter")
-            if max_iterations > _VULKAN_COMPACT_CHUNK_LIMIT:
-                raise ValueError(f"Vulkan package while supports at most {_VULKAN_COMPACT_CHUNK_LIMIT} iterations")
+            if max_iterations > _VULKAN_COMPACT_MAX_ITERATIONS:
+                raise ValueError(f"Vulkan package while supports at most {_VULKAN_COMPACT_MAX_ITERATIONS} iterations")
         for region in (condition, body):
             if not isinstance(region, GraphBuilder) or region._bindings is not self._bindings:
                 raise ValueError("Package while regions must belong to the same recording")
@@ -595,7 +601,12 @@ class GraphBuilder:
             body=copy.deepcopy(body.operations),
         )
         if vulkan:
-            chunks = [dict(iterations=max_iterations, strategy="compact")] if max_iterations else []
+            # Keep one loop and one counter. FixedExecution records the initial
+            # condition only once and carries its predicate across chunks.
+            chunks = [
+                dict(iterations=min(_VULKAN_COMPACT_CHUNK_LIMIT, max_iterations - start), strategy="compact")
+                for start in range(0, max_iterations, _VULKAN_COMPACT_CHUNK_LIMIT)
+            ]
             operation["lowering"] = dict(kind="vulkan_structured", version=1, counter=counter.name, chunks=chunks)
         merged.operations = [operation]
         return self.append(merged)

@@ -21822,7 +21822,16 @@ def test_package_graph_branch_selects_body_from_recorded_predicate(tmp_path, mon
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_masked_while(tmp_path, monkeypatch):
-    package = _source_package(tmp_path, monkeypatch, PACKAGE_WHILE_SOURCE)
+    # Count condition evaluations independently of the body. A fresh initial
+    # condition at each chunk boundary would otherwise be invisible.
+    source = (
+        PACKAGE_WHILE_SOURCE.replace(
+            "scope.values =", "scope.checks = scope.field(ti.i32, shape=())\n        scope.values ="
+        )
+        .replace("counter[0] = 0", "counter[0] = 0\n        self.checks[None] = 0")
+        .replace("predicate[0] =", "self.checks[None] += 1\n        predicate[0] =")
+    )
+    package = _source_package(tmp_path, monkeypatch, source)
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         owner = code.host.Model(5, 3, 2)
@@ -21841,21 +21850,49 @@ def test_package_vulkan_masked_while(tmp_path, monkeypatch):
             assert not owner.control_info()[0]["device_control"]["while"]
             with pytest.raises(ValueError, match="native masked control support"):
                 owner.graph(8)
-        for budget, limit in ((0, 1), (8, 0), (8, 1), (8, 3), (8, 8), (8, 12), (64, 64)):
+        caps = owner.control_info()[0]["device_control"]
+        assert caps["while"] and caps["device_controlled_masking"] and caps["structured_submit"]
+        assert caps["compound_max_iterations_per_region"] == 512 and caps["logical_termination_exact"]
+        assert not caps["exact_dynamic_termination"] and not caps["stops_command_issue_after_exit"]
+        with pytest.raises(ValueError, match="at most 512"):
+            owner.graph(513)
+        short = ((0, 1), (8, 0), (8, 1), (8, 3), (8, 8), (8, 12), (64, 64), (65, 65))
+        long = ((128, 0), (128, 62), (128, 63), (128, 64), (128, 129), (512, 65), (512, 512))
+        for budget, limit in short + long:
             owner = code.host.Model(5, limit, 2)
-            caps = owner.control_info()[0]["device_control"]
-            assert caps["while"] and caps["device_controlled_masking"] and caps["structured_submit"]
-            assert not caps["exact_dynamic_termination"] and not caps["stops_command_issue_after_exit"]
-            with pytest.raises(ValueError, match="at most 64"):
-                owner.graph(65)
             graph = owner.graph(budget)
             try:
+                chunks = json.loads(graph.plan.to_json())["operations"][1]["lowering"]["chunks"]
+                assert len(chunks) <= caps["compound_max_chunks_per_region"]
+                assert sum(chunk["iterations"] for chunk in chunks) == budget
+                assert all(0 < chunk["iterations"] <= caps["chunk_iteration_limit"] for chunk in chunks)
                 with graph.bind({}) as prepared:
                     for _ in range(2):
-                        prepared.run()
+                        with graph.submit(prepared) as ticket:
+                            ticket.wait()
                         np.testing.assert_array_equal(owner.values.to_numpy(), np.arange(1, 6) * 2 * min(limit, budget))
+                        assert owner.checks.to_numpy().item() == min(limit, budget) + 1
             finally:
                 graph.close()
+
+        # 62 condition packets + two body packets + one controller would
+        # exceed the 4096-action recording bound in a single 64-step chunk.
+        owner = code.host.Model(5, 64, 2)
+        builder = code.graph_builder()
+        pred = builder.private_ndarray("predicate", "i32", (1,))
+        counter = builder.private_ndarray("counter", "i32", (1,))
+        builder.dispatch(owner.reset, counter)
+        condition, body = builder.create_sequential(), builder.create_sequential()
+        body.dispatch(owner.advance, counter)
+        for _ in range(62):
+            condition.dispatch(owner.condition, pred, counter)
+        builder.while_loop(condition, body, predicate=pred, counter=counter, max_iterations=64, masked_execution=True)
+        graph = builder.compile()
+        try:
+            graph.run({})
+            assert owner.checks.to_numpy().item() == 62 * 65
+        finally:
+            graph.close()
 
 
 @pytest.mark.parametrize("plan_value", [False, True, "scalar"])
@@ -21899,6 +21936,12 @@ def test_package_while_private_arrays_are_prepared_per_invocation(tmp_path, monk
             control, private_arrays = a.control_info()
             assert private_arrays
             assert control['scope'] == 'definition_package_flat_kernel_while'
+            assert not control['nested_structured_control'] and control['max_structured_depth'] == 1
+            device = control['device_control']
+            assert device['logical_termination_exact'] == (sys.argv[2] == 'cuda')
+            assert device['compound_structured_submit'] == (sys.argv[2] == 'cuda')
+            assert device['compound_terminal_observation'] == (
+                'submission_ticket' if sys.argv[2] == 'cuda' else 'unavailable')
             expected = 'cuda_conditional_while' if sys.argv[2] == 'cuda' else 'cpu_exact_while'
             assert runtime.execution_control_capabilities() == {expected}
             assert control['device_control']['while'] == (sys.argv[2] == 'cuda')

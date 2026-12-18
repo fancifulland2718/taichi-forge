@@ -27,6 +27,15 @@ Existing wheels without this entrypoint need a matching newer runtime build.
 CUDA Graph or Vulkan fixed commands. Prepare once and replay with unchanged
 bindings; array contents can change. Preparation executes no user kernels.
 
+On Vulkan the definition-package Graph builder records a flat masked
+`while_loop` of up to 512 iterations. Supply a distinct i32 predicate and
+counter, set `masked_execution=True`, and update the counter in the loop body.
+Prepare partitions the budget into compact command buffers of up to 63
+iterations each, including space for a controller alongside 64 task packets.
+The initial condition runs once, followed by one check per executed iteration.
+After exit, later commands remain queued with their work masked. One
+submission ticket covers the sequence without host checks between chunks.
+
 Exported plans can reconstruct supported native recordings, provider resources
 and structure bindings. Runtime APIs also expose supported external-memory
 imports. Availability depends on the selected backend, operation schema,
