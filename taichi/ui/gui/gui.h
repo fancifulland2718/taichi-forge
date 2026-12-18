@@ -296,6 +296,8 @@ class TI_DLL_EXPORT Canvas {
  public:
   Array2D<Vector4> &img;
   Matrix3 transform_matrix;
+  std::string font_path =
+      fmt::format("{}/../../assets/Go-Regular.ttf", lang::runtime_lib_dir());
 
   explicit Canvas(Array2D<Vector4> &img) : img(img) {
     transform_matrix = Matrix3(Vector3(img.get_res().cast<real>(), 1.0_f));
@@ -413,10 +415,7 @@ class TI_DLL_EXPORT Canvas {
             real size,
             Vector4 color) {
     position = transform(position);
-    std::string folder;
-    folder = fmt::format("{}/../../assets", lang::runtime_lib_dir());
-    auto ttf_path = fmt::format("{}/Go-Regular.ttf", folder);
-    img.write_text(ttf_path, str, size, position.x, position.y, color);
+    img.write_text(font_path, str, size, position.x, position.y, color);
   }
 
   void clear(Vector4 color) {

@@ -83,6 +83,7 @@ void export_visual(py::module &m) {
       .def_readwrite("title", &GUI::window_name)
       .def("update", &GUI::update);
   py::class_<Canvas>(m, "Canvas")
+      .def_readwrite("font_path", &Canvas::font_path)
       .def("clear", static_cast<void (Canvas::*)(uint32)>(&Canvas::clear))
       .def("rect", &Canvas::rect, py::return_value_policy::reference)
       .def("path",

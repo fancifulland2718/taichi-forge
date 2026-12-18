@@ -6,6 +6,18 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+def test_offscreen_text_uses_frontend_font(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    gui = ti.GUI("annotation", res=(192, 80), show_gui=False)
+    try:
+        gui.circle((0.08, 0.5), radius=4, color=0xFFFFFF)
+        before = gui.get_image().copy()
+        gui.text("Step 12", pos=(0.2, 0.5), font_size=22, color=0xFFFFFF)
+        assert np.count_nonzero(gui.get_image()[36:, :, :3] != before[36:, :, :3]) > 100
+    finally:
+        gui.close()
+
+
 @pytest.mark.parametrize("dtype", [ti.u8, ti.f32])
 @test_utils.test(arch=get_host_arch_list())
 def test_save_image_without_window(dtype):

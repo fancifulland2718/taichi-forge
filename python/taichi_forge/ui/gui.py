@@ -105,6 +105,8 @@ class GUI:
             fast_buf = 0
         self.core = _ti_core.GUI(name, core_veci(*res), show_gui, fullscreen, fast_gui, fast_buf)
         self.canvas = self.core.get_canvas()
+        # The font ships with the frontend, independently of the native runtime.
+        self.canvas.font_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "Go-Regular.ttf")
         self.background_color = background_color
         self.key_pressed = set()
         self.event = None
