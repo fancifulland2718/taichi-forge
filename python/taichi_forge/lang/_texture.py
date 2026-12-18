@@ -298,6 +298,11 @@ class Texture:
     def from_ndarray(self, ndarray):
         """Loads an ndarray to texture.
 
+        Vulkan copies matching extents and texel sizes to mip zero in raw
+        memory order. The texture varies fastest in x, a dense ndarray in
+        its last axis. To preserve logical indices, use a kernel with
+        `rw_texture.store` or supply x-fastest data in the original shape.
+
         Args:
             ndarray (ti.Ndarray): Source ndarray to load from.
         """
@@ -308,6 +313,8 @@ class Texture:
 
         Vulkan requires matching shape/type and tightly packed root-dense
         storage. Only mip zero is updated; other allocated levels are preserved.
+        As with `from_ndarray`, Vulkan reads raw texels in x-fastest order.
+        Use a kernel with `rw_texture.store` for coordinate-wise updates.
 
         Args:
             field (ti.Field): Source field to load from.

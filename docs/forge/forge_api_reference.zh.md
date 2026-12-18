@@ -240,6 +240,26 @@ alpha 采用相同规则。f16 输入先提升到 f32 再限幅、缩放。
 
 ### Dense storage 与 Vulkan 图像传输
 
+Vulkan 的 `Texture.from_ndarray` 和 `Texture.from_field` 要求源的空间形状与纹理一致，
+按原始字节顺序上传第零层。对形状 `(W, H, D)` 的紧密标量数据，纹理坐标
+`(x, y, z)` 读取源中从零计数的第 `x + W * (y + H * z)` 个元素。普通连续数组的
+最后一维变化最快，因此方形图像也可能交换坐标。CUDA 的逻辑坐标行为另有约定。
+
+若源数据已经在设备上，并要求每个纹理坐标对应相同数组下标，可以直接按坐标写入。
+下例适用于二维 r32f，可将两个维数都改为 3 处理三维网格。
+
+```python
+@ti.kernel
+def store_grid(grid: ti.types.ndarray(dtype=ti.f32, ndim=2),
+               dst: ti.types.rw_texture(num_dimensions=2, fmt=ti.Format.r32f, lod=0)):
+    for p in ti.grouped(grid):
+        dst.store(p, ti.Vector([grid[p], 0.0, 0.0, 1.0]))
+```
+
+对已在主机上的标量 NumPy 网格 `a`，可先用
+`np.ascontiguousarray(a.T).reshape(a.shape)` 排好字节，再传给同形的 ndarray 或
+紧密根层 dense field。向量数据只反转空间轴，保持通道在最后一维。
+
 `copy_buffer_to_image(image, pixels, ...)` 与 `copy_image_to_buffer(pixels, image, ...)`
 接受 Program-owned ndarray 或合格 compact dense field/view。这里是原始字节复制，
 不会隐式 packing、转换 dtype、转置轴或分配 staging。texel 的顺序是 x 最快、然后 y、z。

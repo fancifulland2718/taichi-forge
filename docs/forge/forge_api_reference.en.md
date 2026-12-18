@@ -293,6 +293,29 @@ clipping and scaling.
 
 ### Dense storage and Vulkan image transfers
 
+On Vulkan, `Texture.from_ndarray` and `Texture.from_field` require matching spatial
+shapes and copy raw bytes into mip zero. For tightly packed scalar data shaped
+`(W, H, D)`, texel `(x, y, z)` reads element `x + W * (y + H * z)` of the flat buffer.
+An ordinary contiguous array varies fastest along its last axis, so even a
+square image can swap coordinates. CUDA has a separate logical-axis contract.
+
+For a grid already on the device, write each texel at the corresponding array
+index to preserve coordinates. This example uses a 2D r32f image. Set both
+dimension counts to 3 for a volume.
+
+```python
+@ti.kernel
+def store_grid(grid: ti.types.ndarray(dtype=ti.f32, ndim=2),
+               dst: ti.types.rw_texture(num_dimensions=2, fmt=ti.Format.r32f, lod=0)):
+    for p in ti.grouped(grid):
+        dst.store(p, ti.Vector([grid[p], 0.0, 0.0, 1.0]))
+```
+
+For a scalar NumPy grid `a` already on the host, pack with
+`np.ascontiguousarray(a.T).reshape(a.shape)` before filling a matching ndarray
+or tightly packed root-dense field. For vectors reverse only the spatial
+axes and leave the channel axis last.
+
 `copy_buffer_to_image(image, pixels, ...)` and
 `copy_image_to_buffer(pixels, image, ...)` accept program-owned ndarrays or
 compact dense field/views. These are byte copies: no packing, type conversion,

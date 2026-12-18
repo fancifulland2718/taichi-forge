@@ -582,6 +582,45 @@ def test_texture_compiled_functions():
     assert impl.get_runtime().get_num_compiled_functions() == 3
 
 
+@pytest.mark.parametrize("shape", [(4, 3), (4, 4), (4, 3, 2)])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_texture_raw_upload_and_coordinate_store(shape):
+    dim = len(shape)
+    host = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    src = ti.ndarray(ti.f32, shape)
+    field = ti.field(ti.f32, shape)
+    result = ti.ndarray(ti.f32, shape)
+    image = ti.Texture(ti.Format.r32f, shape)
+
+    @ti.kernel
+    def store_grid(
+        grid: ti.types.ndarray(dtype=ti.f32, ndim=dim),
+        dst: ti.types.rw_texture(num_dimensions=dim, fmt=ti.Format.r32f, lod=0),
+    ):
+        for p in ti.grouped(grid):
+            dst.store(p, ti.Vector([grid[p], 0.0, 0.0, 1.0]))
+
+    @ti.kernel
+    def read_grid(tex: ti.types.texture(num_dimensions=dim), grid: ti.types.ndarray(dtype=ti.f32, ndim=dim)):
+        for p in ti.grouped(grid):
+            grid[p] = tex.fetch(p, 0).x
+
+    # Raw Vulkan transfers use x-fastest texels even for a square image.
+    raw = host.reshape(shape[::-1]).T
+    packed = np.ascontiguousarray(host.T).reshape(shape)
+    for source, upload in ((src, image.from_ndarray), (field, image.from_field)):
+        for data, expected in ((host, raw), (packed, host)):
+            source.from_numpy(data)
+            upload(source)
+            read_grid(image, result)
+            np.testing.assert_array_equal(result.to_numpy(), expected)
+
+    src.from_numpy(host + 100)
+    store_grid(src, image)
+    read_grid(image, result)
+    np.testing.assert_array_equal(result.to_numpy(), host + 100)
+
+
 @test_utils.test(arch=supported_archs_texture_excluding_load_store)
 def test_texture_from_field():
     res = (128, 128)
