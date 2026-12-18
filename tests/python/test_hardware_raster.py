@@ -14,6 +14,52 @@ def test_raster_pass_rejects_non_vulkan_runtime():
 
 @pytest.mark.skipif(not _ti_core.GGUI_AVAILABLE, reason="GGUI Not Available")
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_particle_radius_uses_camera_projection_and_front_depth():
+    center = ti.Vector.ndarray(3, ti.f32, 1)
+    radii = ti.ndarray(ti.f32, 1)
+    radii.from_numpy(np.array([0.1], np.float32))
+    camera = ti.ui.Camera()
+    camera.lookat(0, 0, 0)
+    camera.fov(55)
+    camera.z_near(0.25)
+    camera.z_far(8)
+    camera.left(-1.5)
+    camera.right(1.5)
+    cases = [(True, 384, d, 0) for d in (1, 2, 3, 5, 7.5)]
+    cases += [(False, w, 2, 0) for w in (192, 256, 384, 512)]
+    cases += [(False, 512, 2, 1.25)]  # The view-plane scale does not depend on lateral offset.
+    for i, (ortho, width, distance, x) in enumerate(cases):
+        camera.projection_mode(ti.ui.ProjectionMode.Orthogonal if ortho else ti.ui.ProjectionMode.Perspective)
+        camera.position(0, 0, distance)
+        center.from_numpy(np.array([[x, 0, 0]], np.float32))
+        with ti.hardware.raster.RasterPass((width, 256)) as raster:
+            raster.set_camera(camera).ambient_light((1, 1, 1))
+            raster.particles(
+                center, radius=0.02 if i % 2 else 0.1, per_vertex_radius=radii if i % 2 else None, color=(1, 0, 0)
+            )
+            raster.execute()
+            red = np.argwhere(raster.color_numpy()[..., 0] > 0.1)
+            scale = 1.0 if ortho else 1.0 / (distance * np.tan(np.radians(55 / 2)))
+            np.testing.assert_allclose(np.ptp(red, axis=0) + 1, 25.6 * scale, atol=1.0)
+            front = distance - 0.1
+            depth = (8 - front) / (8 - 0.25) * (1 if ortho else 0.25 / front)
+            np.testing.assert_allclose(raster.depth_numpy().max(), depth, atol=5e-5)
+
+            if ortho and distance == 2:
+                # A plane halfway to the front hides the rim but not the tip.
+                plane = ti.Vector.ndarray(3, ti.f32, 3)
+                plane.from_numpy(np.array([[-1, -1, 0.05], [1, -1, 0.05], [0, 1, 0.05]], np.float32))
+                normals = ti.Vector.ndarray(3, ti.f32, 3)
+                normals.from_numpy(np.array([[0, 0, 1]] * 3, np.float32))
+                raster.mesh(plane, normals=normals, color=(0, 1, 0), two_sided=True)
+                raster.execute()
+                color = raster.color_numpy()
+                assert color[192, 128, 0] > 0.9
+                assert color[204, 128, 1] > 0.9
+
+
+@pytest.mark.skipif(not _ti_core.GGUI_AVAILABLE, reason="GGUI Not Available")
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_vulkan_raster_pass_executes_hardware_graphics_pipeline():
     vertices = ti.Vector.field(3, dtype=ti.f32, shape=3)
     normals = ti.Vector.field(3, dtype=ti.f32, shape=3)

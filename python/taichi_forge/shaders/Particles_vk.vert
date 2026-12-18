@@ -1,5 +1,4 @@
 #version 450
-#extension GL_KHR_vulkan_glsl : enable
 
 layout(location = 0) in vec3 in_position;
 layout(location = 1) in vec3 in_normal;
@@ -45,24 +44,20 @@ const vec2 offsets[6] = {
 };
 
 void main() {
-  float distance = length(in_position - ubo_scene.scene.camera_pos);
-
   if (ubo_renderable.use_per_vertex_radius == 0) {
     selected_radius = ubo_renderable.radius;
   } else {
     selected_radius = in_normal.x;
   }
 
-  float hsize = selected_radius / (ubo_scene.tan_half_fov * distance);
-
   pos_camera_space = ubo_scene.scene.view * vec4(in_position, 1.0);
 
   pos_2d = offsets[gl_VertexIndex % 6];
 
-  vec4 pos_proj = ubo_scene.scene.projection * pos_camera_space;
-  pos_proj.xy += pos_2d * vec2(hsize, hsize * ubo_scene.window_width / ubo_scene.window_height) * pos_proj.w;
-
-  gl_Position = pos_proj;
+  // Expand in the same view plane as the fragment's sphere coordinates.
+  // The camera projection supplies both axis scales and perspective divide.
+  vec4 corner = pos_camera_space + vec4(pos_2d * selected_radius, 0.0, 0.0);
+  gl_Position = ubo_scene.scene.projection * corner;
   gl_Position.y *= -1.0;
 
   if (ubo_renderable.use_per_vertex_color == 0) {
