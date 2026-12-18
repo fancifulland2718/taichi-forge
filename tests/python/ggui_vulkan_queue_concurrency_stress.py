@@ -6,6 +6,12 @@ camera while it is running):
   python tests/python/ggui_vulkan_queue_concurrency_stress.py \
       --arch vulkan --seconds 30
 
+For concurrent borrowed AOT waits and GUI/input queries, use a parent
+process timeout to detect a lock cycle even when Python cannot regain the GIL:
+
+  python tests/python/ggui_vulkan_queue_concurrency_stress.py \
+      --arch vulkan --producer-mode borrowed-wait --seconds 5
+
 For a repeatable performance sample, use fresh processes and a warm-up period:
 
   python tests/python/ggui_vulkan_queue_concurrency_stress.py \
@@ -61,7 +67,7 @@ def main() -> None:
     parser.add_argument("--producer-sample-every", type=int, default=64)
     parser.add_argument("--output", type=Path)
     parser.add_argument(
-        "--producer-mode", choices=("kernel", "graph"), default="graph"
+        "--producer-mode", choices=("kernel", "graph", "borrowed-wait"), default="graph"
     )
     parser.add_argument("--producer-dispatches", type=int, default=2)
     parser.add_argument(
@@ -79,7 +85,7 @@ def main() -> None:
             "seconds, width, height, and producer-sample-every must be "
             "positive; warmup-seconds must be non-negative")
 
-    ti.init(arch=getattr(ti, args.arch))
+    ti.init(arch=getattr(ti, args.arch), enable_fallback=False)
     state = ti.field(dtype=ti.f32, shape=1 << 18)
     image = np.zeros((args.height, args.width, 4), dtype=np.uint8)
     device_image = ti.Vector.field(
@@ -106,7 +112,11 @@ def main() -> None:
     ti.sync()
     producer_operation = producer_step
     producer_graph = None
-    if args.producer_mode == "graph":
+    borrowed = None
+    if args.producer_mode == "borrowed-wait":
+        borrowed = ti.aot.borrow_runtime()
+        producer_operation = borrowed.wait
+    elif args.producer_mode == "graph":
         graph_builder = ti.graph.GraphBuilder()
         for _ in range(args.producer_dispatches):
             graph_builder.dispatch(producer_step)
@@ -140,8 +150,6 @@ def main() -> None:
             stop.set()
 
     worker = threading.Thread(target=producer, daemon=True)
-    worker.start()
-
     window = ti.ui.Window(
         f"{args.arch.upper()} GGUI backend-concurrency stress",
         (args.width, args.height),
@@ -150,6 +158,10 @@ def main() -> None:
         show_window=not args.offscreen,
     )
     canvas = window.get_canvas()
+    if borrowed is not None:
+        window.get_gui()
+    worker.start()
+    presented = 0
     warmup_deadline = time.perf_counter() + args.warmup_seconds
     deadline = warmup_deadline + args.seconds
     measurement_start = None
@@ -165,6 +177,10 @@ def main() -> None:
                 measurement_start = now
                 measurement_started.set()
             frame_start = time.perf_counter()
+            if borrowed is not None:
+                if not args.offscreen:
+                    window.is_render_input_available()
+                window.get_gui()
             if image_source == "device":
                 update_device_image()
                 canvas.set_image(device_image)
@@ -174,7 +190,7 @@ def main() -> None:
                 image[..., 2] = 96
                 image[..., 3] = 255
                 canvas.set_image(image)
-            window.show()
+            presented += int(window.show())
             if measurement_started.is_set():
                 measured_frames += 1
                 frame_submit_ms.append(
@@ -186,9 +202,13 @@ def main() -> None:
         worker.join()
         ti.sync()
         window.destroy()
+        if borrowed is not None:
+            borrowed.close()
 
     if worker_errors:
         raise worker_errors[0]
+    if borrowed is not None and not (submitted and presented):
+        raise RuntimeError("Both borrowed waits and frame submissions must make progress")
 
     elapsed = (measurement_end -
                measurement_start if measurement_start is not None
@@ -209,8 +229,10 @@ def main() -> None:
         "seconds": round(elapsed, 3),
         "frames": frames,
         "measured_frames": measured_frames,
-        "submitted_kernels": submitted,
-        "measured_submitted_kernels": measured_submitted,
+        "submitted_kernels": 0 if borrowed is not None else submitted,
+        "measured_submitted_kernels": 0 if borrowed is not None else measured_submitted,
+        "borrowed_waits": submitted if borrowed is not None else 0,
+        "submitted_frames": presented,
         "display_fps": round(measured_frames / elapsed, 2) if elapsed else 0.0,
         "producer_fps":
         round(measured_submitted / elapsed, 2) if elapsed else 0.0,

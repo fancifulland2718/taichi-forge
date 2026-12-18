@@ -84,6 +84,8 @@ Forge 自动跟踪解释器、Forge 安装、可见的 `site-packages`、显式�
 
 **Prepare（消费时准备）和 perform（执行）。** 在项目目录启动新进程，使导出的包可用。调用脚本也要用 Forge JIT 时，在导入数值模块之前选择混合模式。
 
+混合模式下，保留的 Host 代码可以使用当前 Program 的 GGUI 窗口、布局和输入接口。窗口创建、事件、绘制和销毁留在主线程，后台线程可通过借用的 Runtime 提交或等待。退出前先停止并回收后台线程。独立 AOT 模式即使安装了前端也不提供桌面窗口，请使用离屏渲染。
+
 ```python
 import taichi_forge as ti
 

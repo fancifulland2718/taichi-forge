@@ -242,15 +242,18 @@ class _ModuleBinding:
                 return graph_builder_for_owners(owners, cls)
 
         scheduling = {}
+        frontend = None
         if getattr(package.runtime, "_frontend_program", None) is not None:
-            # Hybrid Host scheduling shares the existing Program's pacer. Only
-            # submission/completion APIs cross this boundary; numerical calls
-            # and Graph recording remain bound to published package entries.
+            # Only a borrowed Program can share the frontend's window and
+            # submission pacer. Numerical calls still use published entries.
+            import taichi_forge as frontend
             from taichi_forge.graph import CompletionSet, SubmissionPacer, SubmissionTicket
 
             scheduling.update(CompletionSet=CompletionSet, SubmissionPacer=SubmissionPacer,
                               SubmissionTicket=SubmissionTicket)
         self.host = _HostAPI(
+            ui=frontend.ui if frontend is not None else None,
+            __version__=frontend.__version__ if frontend is not None else "unknown",
             ndarray=self.ndarray,
             dense_storage_snapshot=package.dense_storage_snapshot,
             sync=package.runtime.wait,
@@ -408,6 +411,9 @@ class _ModuleBinding:
         return HostTensor(values, dt)
 
     def producer_type(self, name):
+        # Also serve Host code already published with producer_type("ti.ui.Window").
+        if self.host.ui is not None and name in ("ti.ui.Window", "ti.ui.Gui", "ti.ui.Canvas"):
+            return getattr(self.host.ui, name.rsplit(".", 1)[1])
         return _ProducerType(name)
 
     def resource_type(self, name):

@@ -1016,8 +1016,8 @@ struct PyWindow {
     window->poll_events();
   }
 
-  py::list get_events(EventType tag, bool poll = true) {
-    return py::cast(window->get_events(tag, poll));
+  std::vector<Event> get_events(EventType tag, bool poll = true) {
+    return window->get_events(tag, poll);
   }
 
   bool get_event(EventType e, bool poll = true) {
@@ -1083,7 +1083,8 @@ void export_ggui(py::module &m) {
       .def("_begin_offscreen_frame", &PyWindow::begin_offscreen_frame)
       .def("_render_offscreen_frame", &PyWindow::render_offscreen_frame,
            py::call_guard<py::gil_scoped_release>())
-      .def("_set_offscreen_targets", &PyWindow::set_offscreen_targets)
+      .def("_set_offscreen_targets", &PyWindow::set_offscreen_targets,
+           py::call_guard<py::gil_scoped_release>())
       .def("is_headless_display", &PyWindow::is_headless_display)
       .def("record_display_frame_accepted",
            &PyWindow::record_display_frame_accepted,
@@ -1118,20 +1119,25 @@ void export_ggui(py::module &m) {
            py::arg("clamp") = false)
       .def("is_cursor_in_render_viewport",
            &PyWindow::is_cursor_in_render_viewport)
+      // GUI preparation acquires the shared Vulkan Program submission
+      // guard, also reachable through a resize callback while polling.
+      // A borrowed Runtime may need the GIL to leave its submission scope.
       .def("is_render_input_available",
-           &PyWindow::is_render_input_available)
+           &PyWindow::is_render_input_available,
+           py::call_guard<py::gil_scoped_release>())
       .def("is_running", &PyWindow::is_running)
       .def("set_is_running", &PyWindow::set_is_running)
-      .def("poll_events", &PyWindow::poll_events)
+      .def("poll_events", &PyWindow::poll_events,
+           py::call_guard<py::gil_scoped_release>())
       .def("get_event", &PyWindow::get_event, py::arg("event_type"),
-           py::arg("poll") = true)
+           py::arg("poll") = true, py::call_guard<py::gil_scoped_release>())
       .def("get_events", &PyWindow::get_events, py::arg("event_type"),
-           py::arg("poll") = true)
+           py::arg("poll") = true, py::call_guard<py::gil_scoped_release>())
       .def("get_current_event", &PyWindow::get_current_event)
       .def("set_current_event", &PyWindow::set_current_event)
       .def("destroy", &PyWindow::destroy,
            py::call_guard<py::gil_scoped_release>())
-      .def("GUI", &PyWindow::gui);
+      .def("GUI", &PyWindow::gui, py::call_guard<py::gil_scoped_release>());
 
   py::class_<vulkan::DisplayStorage, std::shared_ptr<vulkan::DisplayStorage>>(
       m, "_DisplayStorage")
@@ -1184,16 +1190,21 @@ void export_ggui(py::module &m) {
            py::call_guard<py::gil_scoped_release>())
       .def("_track_display_frame", &PyCanvas::track_display_frame,
            py::arg("writable") = false)
-      .def("_finish_display_write", &PyCanvas::finish_display_write)
+      .def("_finish_display_write", &PyCanvas::finish_display_write,
+           py::call_guard<py::gil_scoped_release>())
       .def("_try_finish_display_write", &PyCanvas::try_finish_display_write,
            py::call_guard<py::gil_scoped_release>())
       .def("_record_display_source_completion",
-           &PyCanvas::record_display_source_completion)
-      .def("_cancel_display_frame", &PyCanvas::cancel_display_frame)
-      .def("_repeat_display_frame", &PyCanvas::repeat_display_frame)
+           &PyCanvas::record_display_source_completion,
+           py::call_guard<py::gil_scoped_release>())
+      .def("_cancel_display_frame", &PyCanvas::cancel_display_frame,
+           py::call_guard<py::gil_scoped_release>())
+      .def("_repeat_display_frame", &PyCanvas::repeat_display_frame,
+           py::call_guard<py::gil_scoped_release>())
       .def("_acquire_shared_cuda_vulkan_image",
            &PyCanvas::acquire_shared_cuda_vulkan_image,
-           py::return_value_policy::reference)
+           py::return_value_policy::reference,
+           py::call_guard<py::gil_scoped_release>())
       .def("_prepare_display_pool", &PyCanvas::prepare_display_pool,
            py::return_value_policy::reference,
            py::call_guard<py::gil_scoped_release>())

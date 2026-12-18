@@ -84,6 +84,8 @@ On a whole-package hit the recipe reports `up to date`. A selective rebuild list
 
 **Prepare and perform.** Start a fresh process in the project directory with the exported package available. Select hybrid mode before importing the library if the calling script also uses Forge JIT.
 
+In hybrid mode, retained Host code can use the current Program's GGUI window, layout and input APIs. Keep window creation, events, drawing and destruction on the main thread. A worker may submit or wait through a borrowed Runtime. Stop and join that worker before teardown. Standalone AOT has no desktop frontend, even if Forge is installed. Use offscreen rendering there.
+
 ```python
 import taichi_forge as ti
 
