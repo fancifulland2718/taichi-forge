@@ -92,7 +92,7 @@ KernelCompiler::IRNodePtr KernelCompiler::compile(
     TI_COMPILE_PROFILER("cpp.compile.spirv.compile_to_executable");
     irpass::compile_to_executable(ir.get(), compile_config, &kernel_def,
                                   kernel_def.autodiff_mode,
-                                  /*ad_use_stack=*/false,
+                                  /*ad_use_stack=*/compile_config.arch == Arch::vulkan,
                                   compile_config.print_ir,
                                   /*lower_global_access=*/true,
                                   /*make_thread_local=*/false,

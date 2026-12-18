@@ -20,7 +20,7 @@
 namespace taichi::lang {
 
 namespace {
-std::string autodiff_cache_key(const Kernel *kernel) {
+std::string autodiff_cache_key(const Kernel *kernel, Arch arch) {
   if (!kernel)
     return "";
   auto mode = kernel->autodiff_mode;
@@ -29,6 +29,8 @@ std::string autodiff_cache_key(const Kernel *kernel) {
     key += ":scaled-gradients-v1";
   if (mode == AutodiffMode::kReverse)
     key += ":scaled-gradients-v2";
+  if (mode == AutodiffMode::kReverse && arch == Arch::vulkan)
+    key += ":loop-history-v1";
   return key;
 }
 
@@ -223,7 +225,7 @@ std::string get_hashed_offline_cache_key_impl(
 
   auto compile_config_key = get_offline_cache_key_of_compile_config(config);
   auto device_caps_key = get_offline_cache_key_of_device_caps(caps);
-  auto autodiff_mode = autodiff_cache_key(kernel);
+  auto autodiff_mode = autodiff_cache_key(kernel, config.arch);
   const std::string optimization_spec =
       include_optimization_spec && kernel
           ? kernel->optimization_spec_cache_key()
@@ -264,7 +266,7 @@ std::string get_hashed_offline_cache_key_context_impl(
 
   auto compile_config_key = get_offline_cache_key_of_compile_config(config);
   auto device_caps_key = get_offline_cache_key_of_device_caps(caps);
-  auto autodiff_mode = autodiff_cache_key(kernel);
+  auto autodiff_mode = autodiff_cache_key(kernel, config.arch);
   const std::string optimization_spec =
       include_optimization_spec && kernel
           ? kernel->optimization_spec_cache_key()

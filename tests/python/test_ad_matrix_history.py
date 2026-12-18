@@ -6,7 +6,7 @@ from tests import test_utils
 
 
 @pytest.mark.parametrize("tier,advanced", [("fast", False), ("fast", True), ("full", True)])
-@test_utils.test(arch=[ti.cpu, ti.cuda], require=ti.extension.adstack, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], require=ti.extension.adstack, offline_cache=False)
 def test_nonlinear_matrix_history_in_nested_loops(tier, advanced):
     ti.cfg.compile_tier = tier
     ti.cfg.advanced_optimization = advanced

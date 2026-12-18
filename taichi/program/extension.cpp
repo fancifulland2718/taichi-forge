@@ -89,7 +89,7 @@ bool is_extension_supported(Arch arch, Extension ext) {
       {Arch::metal, {}},
       {Arch::opengl, {Extension::extfunc}},
       {Arch::gles, {}},
-      {Arch::vulkan, {}},
+      {Arch::vulkan, {Extension::adstack}},
       {Arch::dx11, {}},
   };
   // if (with_opengl_extension_data64())

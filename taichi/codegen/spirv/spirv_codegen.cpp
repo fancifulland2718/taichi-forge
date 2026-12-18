@@ -777,6 +777,74 @@ class TaskCodegen : public IRVisitor {
     ir_->register_value(alloca->raw_name(), ptr_val);
   }
 
+  // The AD pass scalarizes the entries and sizes the history. Keep it in
+  // function storage so each invocation can take a different path.
+  struct AdStack {
+    spirv::SType type;
+    spirv::Value primal, adjoint, top;
+  };
+  std::unordered_map<Stmt *, AdStack> ad_stacks_;
+
+  void visit(AdStackAllocaStmt *stmt) override {
+    TI_ASSERT(stmt->max_size > 0);
+    auto type = ir_->get_primitive_type(stmt->ret_type);
+    auto array = ir_->get_array_type(type, stmt->max_size);
+    auto top = ir_->alloca_variable(ir_->i32_type());
+    ir_->store_variable(top, ir_->int_immediate_number(ir_->i32_type(), -1));
+    ad_stacks_.emplace(stmt, AdStack{type, ir_->alloca_variable(array),
+                                     ir_->alloca_variable(array), top});
+  }
+
+  spirv::Value ad_entry(const AdStack &stack, spirv::Value array,
+                        spirv::Value index) {
+    auto ptr = ir_->get_pointer_type(stack.type, spv::StorageClassFunction);
+    return ir_->make_value(spv::OpAccessChain, ptr, array, index);
+  }
+
+  spirv::Value ad_top(const AdStack &stack) {
+    return ir_->load_variable(stack.top, ir_->i32_type());
+  }
+
+  void visit(AdStackPushStmt *stmt) override {
+    const auto &stack = ad_stacks_.at(stmt->stack);
+    auto index = ir_->add(ad_top(stack),
+                          ir_->int_immediate_number(ir_->i32_type(), 1));
+    ir_->store_variable(stack.top, index);
+    ir_->store_variable(ad_entry(stack, stack.primal, index),
+                        ir_->query_value(stmt->v->raw_name()));
+    ir_->store_variable(ad_entry(stack, stack.adjoint, index),
+                        ir_->get_zero(stack.type));
+  }
+
+  void visit(AdStackPopStmt *stmt) override {
+    const auto &stack = ad_stacks_.at(stmt->stack);
+    auto index = ir_->sub(ad_top(stack),
+                          ir_->int_immediate_number(ir_->i32_type(), 1));
+    ir_->store_variable(stack.top, index);
+  }
+
+  void visit(AdStackLoadTopStmt *stmt) override {
+    const auto &stack = ad_stacks_.at(stmt->stack);
+    auto ptr = ad_entry(stack, stack.primal, ad_top(stack));
+    ir_->register_value(stmt->raw_name(), stmt->return_ptr
+                                              ? ptr
+                                              : ir_->load_variable(ptr, stack.type));
+  }
+
+  void visit(AdStackLoadTopAdjStmt *stmt) override {
+    const auto &stack = ad_stacks_.at(stmt->stack);
+    auto ptr = ad_entry(stack, stack.adjoint, ad_top(stack));
+    ir_->register_value(stmt->raw_name(), ir_->load_variable(ptr, stack.type));
+  }
+
+  void visit(AdStackAccAdjointStmt *stmt) override {
+    const auto &stack = ad_stacks_.at(stmt->stack);
+    auto ptr = ad_entry(stack, stack.adjoint, ad_top(stack));
+    auto sum = ir_->add(ir_->load_variable(ptr, stack.type),
+                        ir_->query_value(stmt->v->raw_name()));
+    ir_->store_variable(ptr, sum);
+  }
+
   void visit(DynamicSharedPtrStmt *stmt) override {
     const auto dt = stmt->ret_type.ptr_removed();
     const auto element = local_storage_type(stmt, dt);
