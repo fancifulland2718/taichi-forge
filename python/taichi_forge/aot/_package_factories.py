@@ -314,7 +314,10 @@ def prove_factory(function, call, scopes=frozenset(), *, allow_void=False, absen
                     field_obligations[id(args[0])] = args[0]
                     nonstruct_obligations[id(args[0])] = args[0]
                     return False  # This helper branch explicitly excludes StructField inputs.
-            if (function_value is getattr or function_value is hasattr) and len(args) in (2, 3):
+            # A module-only static probe must not invoke a runtime proxy's
+            # __getattr__. The capability proof already reads the module dict.
+            static_probe = function_value is inspect.getattr_static and args and _frontend_module(args[0])
+            if (function_value is getattr or function_value is hasattr or static_probe) and len(args) in (2, 3):
                 if function_value is hasattr and len(args) != 2:
                     raise _Unproven("hasattr capability checks require two arguments")
                 target, name = args[:2]

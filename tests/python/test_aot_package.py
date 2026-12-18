@@ -29686,9 +29686,16 @@ def test_package_cached_module_syntax_resolves_rebound_factory(tmp_path, monkeyp
     assert not (tmp_path / "changed").exists()
 
 
+@pytest.mark.parametrize("static_probe", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-def test_package_proves_imported_resource_factory_without_running_it(tmp_path, monkeypatch):
-    package = _resource_factory_fixture(tmp_path, monkeypatch)
+def test_package_proves_imported_resource_factory_without_running_it(tmp_path, monkeypatch, static_probe):
+    source = RESOURCE_FACTORY_SOURCE
+    if static_probe:
+        source = source.replace(
+            "    factory = getattr(getattr(ti,",
+            "    import inspect\n    factory = getattr(inspect.getattr_static(ti,",
+        )
+    package = _resource_factory_fixture(tmp_path, monkeypatch, factory_source=source)
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert sys.modules["definition_fixture.model"].constructors == 0
     assert len(manifest["declaration_factories"]) == 2
