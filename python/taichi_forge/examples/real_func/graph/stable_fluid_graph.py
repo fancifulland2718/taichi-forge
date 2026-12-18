@@ -255,13 +255,14 @@ class MouseDataGen:
 
 
 def reset():
-    velocities_pair.cur.fill(0)
-    pressures_pair.cur.fill(0)
-    dyes_pair.cur.fill(0)
+    for pair in (velocities_pair, pressures_pair, dyes_pair):
+        pair.cur.fill(0)
+        pair.nxt.fill(0)
+    _velocity_divs.fill(0)
 
 
 def main():
-    global velocities_pair, pressures_pair, dyes_pair, curl_strength
+    global velocities_pair, pressures_pair, dyes_pair, curl_strength, _velocity_divs
 
     paused = False
 
@@ -280,11 +281,10 @@ def main():
     _dye_buffer = ti.Vector.ndarray(3, float, shape=(res, res))
     _new_dye_buffer = ti.Vector.ndarray(3, float, shape=(res, res))
 
-    if args.baseline:
-        velocities_pair = TexPair(_velocities, _new_velocities)
-        pressures_pair = TexPair(_pressures, _new_pressures)
-        dyes_pair = TexPair(_dye_buffer, _new_dye_buffer)
-    else:
+    velocities_pair = TexPair(_velocities, _new_velocities)
+    pressures_pair = TexPair(_pressures, _new_pressures)
+    dyes_pair = TexPair(_dye_buffer, _new_dye_buffer)
+    if not args.baseline:
         print("running in graph mode")
         velocities_pair_cur = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "velocities_pair_cur", dtype=ti.math.vec2, ndim=2)
         velocities_pair_nxt = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "velocities_pair_nxt", dtype=ti.math.vec2, ndim=2)
@@ -354,11 +354,11 @@ def main():
                 }
                 if swap:
                     g1.run(invoke_args)
-                    gui.set_image(_dye_buffer.to_numpy())  # false+, pylint: disable=no-member
+                    gui.set_image(_new_dye_buffer.to_numpy())  # false+, pylint: disable=no-member
                     swap = False
                 else:
                     g2.run(invoke_args)
-                    gui.set_image(_new_dye_buffer.to_numpy())  # false+, pylint: disable=no-member
+                    gui.set_image(_dye_buffer.to_numpy())  # false+, pylint: disable=no-member
                     swap = True
         gui.show()
 
