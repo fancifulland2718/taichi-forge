@@ -3530,8 +3530,29 @@ class TaskCodegen : public IRVisitor {
     } else if (stmt->element_type()->is_primitive(PrimitiveTypeID::f16)) {
       auto highp_val = ir_->rand_f32(global_tmp, 11);
       val = ir_->cast(ir_->f16_type(), highp_val);
+    } else if (stmt->element_type()->is_primitive(PrimitiveTypeID::f64)) {
+      // Exactly 53 random bits in [0,1). Combining the words in f64 avoids
+      // requiring shaderInt64 on a device with shaderFloat64.
+      auto fp = ir_->get_primitive_type(PrimitiveType::f64);
+      auto hi = ir_->cast(fp, ir_->rand_u32(global_tmp));
+      auto lo = ir_->make_value(spv::OpShiftRightLogical, ir_->u32_type(),
+                                ir_->rand_u32(global_tmp),
+                                ir_->uint_immediate_number(ir_->u32_type(), 11));
+      val = ir_->add(ir_->mul(hi, ir_->float_immediate_number(fp, 0x1p-32)),
+                     ir_->mul(ir_->cast(fp, lo),
+                              ir_->float_immediate_number(fp, 0x1p-53)));
+    } else if (stmt->element_type()->is_primitive(PrimitiveTypeID::i64) ||
+               stmt->element_type()->is_primitive(PrimitiveTypeID::u64)) {
+      auto u64 = ir_->get_primitive_type(PrimitiveType::u64);
+      auto hi = ir_->cast(u64, ir_->rand_u32(global_tmp));
+      auto lo = ir_->cast(u64, ir_->rand_u32(global_tmp));
+      auto upper = ir_->make_value(spv::OpShiftLeftLogical, u64, hi,
+                                   ir_->uint_immediate_number(ir_->u32_type(), 32));
+      val = ir_->cast(ir_->get_primitive_type(stmt->element_type()),
+                      ir_->make_value(spv::OpBitwiseOr, u64, upper, lo));
     } else {
-      TI_ERROR("rand only support 32-bit type");
+      TI_ERROR("SPIR-V random does not support {}",
+               stmt->element_type()->to_string());
     }
     ir_->register_value(stmt->raw_name(), val);
   }
