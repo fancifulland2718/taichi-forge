@@ -7,6 +7,24 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@pytest.mark.parametrize("precision", ["f32", "f64"])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_bicgstab_warm_start_shadow(precision):
+    b, x = [ti.field(getattr(ti, precision), shape=2) for _ in range(2)]
+
+    @ti.kernel
+    def identity(src: ti.template(), dst: ti.template()):
+        for i in range(2):
+            dst[i] = src[i]
+
+    op = ti.linalg.FieldLinearOperator(identity)
+    for first in (1, 0):
+        b.from_numpy(np.array([first, 0], dtype="float" + precision[1:]))
+        x.from_numpy(np.array([first, 1], dtype="float" + precision[1:]))
+        assert ti.linalg.MatrixFreeBICGSTAB(op, b, x, tol=1e-6, maxiter=1)
+        np.testing.assert_array_equal(x.to_numpy(), [first, 0])
+
+
 @pytest.mark.parametrize("method", ["MatrixFreeCG", "MatrixFreeBICGSTAB"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_field_solver_verifies_candidate(method):

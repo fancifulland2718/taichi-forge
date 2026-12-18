@@ -92,9 +92,10 @@ def bicgstab_kernels(solver_dtype):
         t: ti.template(),
     ):
         for I in ti.grouped(x):
-            r[I] = b[I] - Ax[I]
-            r_tld[I] = b[I]
-            p[I] = r[I]
+            initial = b[I] - Ax[I]
+            r[I] = initial
+            r_tld[I] = initial
+            p[I] = initial
             p_hat[I] = p[I]
             Ap[I] = 0.0
             t[I] = 0.0

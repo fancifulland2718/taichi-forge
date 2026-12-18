@@ -90,7 +90,7 @@ def test_matrixfree_bicgstab_uses_absolute_residual_norm_at_zero_iterations(
 
 
 @test_utils.test(arch=[ti.cuda, ti.vulkan], exclude=[vk_on_mac])
-def test_bicgstab_stops_on_zero_shadow_dot_with_nonzero_residual():
+def test_bicgstab_corrects_residual_orthogonal_to_rhs():
     x = ti.field(ti.f32, shape=2)
     b = ti.field(ti.f32, shape=2)
     b[0] = x[0] = 1.0
@@ -107,9 +107,9 @@ def test_bicgstab_stops_on_zero_shadow_dot_with_nonzero_residual():
         calls += 1
         identity(src, dst)
 
-    assert not MatrixFreeBICGSTAB(FieldLinearOperator(apply), b, x)
-    assert calls == 1
-    assert (x[0], x[1]) == (1.0, 2.0)
+    assert MatrixFreeBICGSTAB(FieldLinearOperator(apply), b, x)
+    assert calls > 1
+    assert (x[0], x[1]) == (1.0, 0.0)
 
 
 @pytest.mark.parametrize(
