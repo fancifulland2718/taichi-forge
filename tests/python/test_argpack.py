@@ -216,6 +216,22 @@ def test_argpack_with_ndarray():
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
+def test_argpack_write_orders_pending_readers():
+    args = ti.types.argpack(k=ti.i32)
+    pack = args(k=3)
+    result = ti.field(ti.i32, shape=2)
+
+    @ti.kernel
+    def use(value: args, slot: ti.i32):
+        result[slot] = 2 * value.k
+
+    use(pack, 0)
+    pack.k = -1
+    use(pack, 1)
+    assert result.to_numpy().tolist() == [6, -2]
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
 def test_argpack_registry_retire_waits_for_gpu_sync():
     pack_type = ti.types.argpack(value=ti.i32)
     sink = ti.field(ti.i32, shape=())

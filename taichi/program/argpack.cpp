@@ -100,10 +100,16 @@ void ArgPack::write(const std::vector<int> &I, TypedConstant val) const {
   std::memcpy(device_arr_ptr, &val.value_bits, size);
 
   staging_buf_->device->unmap(*staging_buf_);
+  // Vulkan submits the copy immediately and waits for it. Drain recorded
+  // readers before that copy can overwrite the previous argument value.
+  const bool immediate_copy = prog_->compile_config().arch == Arch::vulkan;
+  if (immediate_copy)
+    prog_->synchronize();
   staging_buf_->device->memcpy_internal(this->argpack_alloc_.get_ptr(offset),
                                         staging_buf_->get_ptr(), size);
 
-  prog_->synchronize();
+  if (!immediate_copy)
+    prog_->synchronize();
 }
 
 void ArgPack::set_arg_int(const std::vector<int> &i, int64 val) const {
