@@ -197,20 +197,17 @@ class MeshElementField:
         def getter(self):
             if key not in self.getter_dict:
                 if self.attr_dict[key].reorder:
-                    if isinstance(self.field_dict[key], ScalarField):
-                        self.getter_dict[key] = MeshReorderedScalarFieldProxy(
-                            self.field_dict[key],
-                            self.mesh.mesh_ptr,
-                            self._type,
-                            self.g2r_field,
-                        )
-                    elif isinstance(self.field_dict[key], MatrixField):
-                        self.getter_dict[key] = MeshReorderedMatrixFieldProxy(
-                            self.field_dict[key],
-                            self.mesh.mesh_ptr,
-                            self._type,
-                            self.g2r_field,
-                        )
+                    field = self.field_dict[key]
+                    proxy = (
+                        MeshReorderedScalarFieldProxy
+                        if isinstance(field, ScalarField)
+                        else MeshReorderedMatrixFieldProxy
+                    )
+                    mapping = (self.mesh.mesh_ptr, self._type, self.g2r_field)
+                    view = proxy(field, *mapping)
+                    if self.attr_dict[key].needs_grad:
+                        view.grad = proxy(field.grad, *mapping)
+                    self.getter_dict[key] = view
                 else:
                     self.getter_dict[key] = self.field_dict[key]
             """Get an entry from custom struct by name."""

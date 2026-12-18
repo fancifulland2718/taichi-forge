@@ -195,6 +195,10 @@ class DuplicateIndependentBlocksCleaner : public BasicStmtVisitor {
     check_children_ib(stmt->body.get());
     stmt->body->accept(this);
   }
+  void visit(MeshForStmt *stmt) override {
+    check_children_ib(stmt->body.get());
+    stmt->body->accept(this);
+  }
   void visit(RangeForStmt *stmt) override {
     check_children_ib(stmt->body.get());
     stmt->body->accept(this);
@@ -284,10 +288,18 @@ class IdentifyIndependentBlocks : public BasicStmtVisitor {
   }
 
   void visit(StructForStmt *stmt) override {
+    visit_parallel_body(stmt->body.get());
+  }
+
+  void visit(MeshForStmt *stmt) override {
+    visit_parallel_body(stmt->body.get());
+  }
+
+  void visit_parallel_body(Block *body) {
     TI_ASSERT(depth_ == 0);
     depth_++;
-    current_ib_ = stmt->body.get();
-    visit_loop_body(stmt->body.get());
+    current_ib_ = body;
+    visit_loop_body(body);
     depth_--;
   }
 
@@ -305,7 +317,8 @@ class IdentifyIndependentBlocks : public BasicStmtVisitor {
     Block *block = root->as<Block>();
     bool has_for = false;
     for (auto &s : block->statements) {
-      if (s->is<StructForStmt>() || s->is<RangeForStmt>()) {
+      if (s->is<StructForStmt>() || s->is<RangeForStmt>() ||
+          s->is<MeshForStmt>()) {
         has_for = true;
       }
     }
@@ -926,9 +939,17 @@ class ReverseOuterLoops : public BasicStmtVisitor {
   }
 
   void visit(StructForStmt *stmt) override {
+    visit_parallel_body(stmt->body.get());
+  }
+
+  void visit(MeshForStmt *stmt) override {
+    visit_parallel_body(stmt->body.get());
+  }
+
+  void visit_parallel_body(Block *body) {
     loop_depth_ += 1;
-    if (!is_ib(stmt->body.get()))
-      stmt->body->accept(this);
+    if (!is_ib(body))
+      body->accept(this);
     loop_depth_ -= 1;
   }
 
@@ -1101,6 +1122,10 @@ class ADTransform : public IRVisitor {
 
   void visit(LoopIndexStmt *stmt) override {
     // do nothing.
+  }
+
+  void visit(MeshIndexConversionStmt *) override {
+    // The permutation is part of the field address, not a real-valued input.
   }
 
   void visit(MatrixPtrStmt *stmt) override {
