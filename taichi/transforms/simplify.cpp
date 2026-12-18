@@ -722,12 +722,11 @@ bool simplify(IRNode *root, const CompileConfig &config) {
   return modified;
 }
 
-bool full_simplify(IRNode *root,
-                   const CompileConfig &config,
-                   const FullSimplifyPass::Args &args) {
+static bool full_simplify_impl(IRNode *root,
+                               const CompileConfig &config,
+                               const FullSimplifyPass::Args &args) {
   auto print = make_pass_printer(args.verbose, config.print_ir_dbg_info,
                                  args.kernel_name + ".simplify", root);
-  TI_AUTO_PROF;
   g_fs_entries.fetch_add(1, std::memory_order_relaxed);
   // Aggregated across all outer-loop iterations. Returned to the caller so
   // that compile_to_offloads.cpp can short-circuit the next full_simplify
@@ -912,6 +911,21 @@ bool full_simplify(IRNode *root,
   if (!any_modified)
     g_fs_noop.fetch_add(1, std::memory_order_relaxed);
   return any_modified;
+}
+
+bool full_simplify(IRNode *root,
+                   const CompileConfig &config,
+                   const FullSimplifyPass::Args &args) {
+  TI_AUTO_PROF;
+  // Predicating the primal before AD evaluates both branch derivatives.
+  // A zero adjoint cannot cancel e.g. sqrt(-1) or 1/0. Keep control flow
+  // through differentiation, then let the usual post-AD passes flatten it.
+  if (args.autodiff_enabled && config.flatten_if) {
+    auto pre_ad = config;
+    pre_ad.flatten_if = false;
+    return full_simplify_impl(root, pre_ad, args);
+  }
+  return full_simplify_impl(root, config, args);
 }
 
 }  // namespace irpass

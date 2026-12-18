@@ -981,7 +981,10 @@ SType IRBuilder::get_array_type(const SType &_value_type,
                                 uint32_t num_elems,
                                 bool has_buffer_layout) {
   auto value_type = _value_type;
-  if (value_type.dt->is_primitive(PrimitiveTypeID::u1)) {
+  // Only interface buffers need a physical integer representation for bool.
+  // Function arrays (including AD branch histories) and their access chains
+  // must agree on the logical element type.
+  if (has_buffer_layout && value_type.dt->is_primitive(PrimitiveTypeID::u1)) {
     value_type = i32_type();
   }
   SType arr_type;
