@@ -11,14 +11,16 @@ import numpy as np
 import taichi_forge.types.primitive_types as types
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl
-from taichi_forge.lang.argpack import ArgPack
+from taichi_forge.lang.argpack import ArgPack, ArgPackType
 from taichi_forge.lang.enums import AutodiffMode, SNodeGradType
 from taichi_forge.lang.expr import Expr
 from taichi_forge.lang.field import Field, ScalarField
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.lang._ndarray import Ndarray
 from taichi_forge.lang.kernel_impl import Kernel, kernel
+from taichi_forge.lang.matrix import MatrixType
 from taichi_forge.lang.snode import SNode
+from taichi_forge.lang.struct import Struct, StructType
 from taichi_forge.lang.util import to_numpy_type
 from taichi_forge.types import ndarray, template
 
@@ -154,6 +156,13 @@ def restore_all_fields(all_fields, backups):
         f.from_numpy(x)
 
 
+def _pack_tree(root):
+    yield root
+    for child in root._members:
+        if isinstance(child, ArgPack):
+            yield from _pack_tree(child)
+
+
 class Tape:
     def __init__(self, loss=None, clear_gradients=True, validation=False, grad_check=None):
         """A context manager for reverse mode autodiff :class:`~taichi_forge.ad.Tape`. The
@@ -163,6 +172,11 @@ class Tape:
         all the partial gradients of a given loss variable by calling all of the
         gradient function of the callings caught in reverse order while `with`
         statement ended.
+
+        Reverse replay uses the vector, matrix and struct values passed at
+        each kernel call. Assigning a member of a recorded ArgPack preserves
+        its previous values for replay. Arrays and other resources remain
+        references, including those in nested packs.
 
         See also :func:`~taichi_forge.lang.kernel_impl.kernel` and
         :func:`~taichi_forge.ad.grad_replaced` for gradient functions.
@@ -214,6 +228,7 @@ class Tape:
             )
             self.validation = False
         self._array_markers = {} if self.validation else None
+        self._pack_uses = {}
         self.eval_on_exit = loss is not None
         self.loss = loss
         self.grad_checker = None
@@ -294,6 +309,7 @@ class Tape:
 
     def __exit__(self, _type, value, tb):
         self.runtime.target_tape = None
+        self._pack_uses.clear()
         # Restore primal modes before any custom adjoints or grad_check
         # replays. These calls are outside the validated recording window.
         # Repeated calls may have recorded an already-transformed mode.
@@ -318,6 +334,41 @@ class Tape:
             self._array_markers[key] = allocate()
         return self._array_markers[key]
 
+    def _before_argpack_write(self, pack):
+        # An immutable pack can be passed thousands of times. Keep its
+        # existing native storage until a write actually changes this version.
+        for root, (annotation, calls) in self._pack_uses.pop(pack, {}).items():
+            snapshot = annotation.cast(root)
+            for args, index in calls:
+                args[index] = snapshot
+            for member in _pack_tree(root):
+                self._pack_uses.get(member, {}).pop(root, None)
+
+    def _kernel_args(self, func, args):
+        # Bind by annotation: template owners and ndarray resources (including
+        # NumPy buffers) keep their identity through reverse replay.
+        saved = args
+        for i, param in enumerate(func.arguments):
+            annotation = param.annotation
+            if not isinstance(annotation, (MatrixType, StructType, ArgPackType)):
+                continue
+            if saved is args:
+                saved = list(args)
+            value = args[i]
+            if isinstance(annotation, MatrixType):
+                saved[i] = annotation(value)
+            elif isinstance(annotation, StructType) and isinstance(value, Struct):
+                saved[i] = annotation.cast(value)
+            elif isinstance(annotation, ArgPackType) and isinstance(value, ArgPack):
+                # Watch nested writes too, without scanning unrelated roots.
+                version = self._pack_uses.get(value, {}).get(value)
+                if version is None:
+                    version = (annotation, [])
+                    for member in _pack_tree(value):
+                        self._pack_uses.setdefault(member, {})[value] = version
+                version[1].append((saved, i))
+        return saved
+
     def insert(self, func, args, kwargs=None):
         # Kernels with mode `AutodiffMode.NONE` and `AutodiffMode.VALIDATION` are all forward kernels.
         # The difference is there are `assert` for global data access rule check in VALIDATION kernels.
@@ -330,6 +381,8 @@ class Tape:
                 "automatic differentiation is not supported."
             )
         call_kwargs = dict(kwargs) if kwargs else None
+        if isinstance(func, Kernel):
+            args = self._kernel_args(func, args)
         self.modes.append(func.autodiff_mode)
         if self.validation:
             func.autodiff_mode = AutodiffMode.VALIDATION

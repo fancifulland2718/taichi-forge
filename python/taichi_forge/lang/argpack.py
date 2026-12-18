@@ -133,6 +133,9 @@ class ArgPack:
         return ret
 
     def __setitem__(self, key, value):
+        tape = impl.get_runtime().target_tape
+        if tape is not None:
+            tape._before_argpack_write(self)
         self.__entries[key] = value
         index = self._calc_element_true_index(list(self.__annotations).index(key))
         self._write_to_device(self.__annotations[key], type(value), value, index)
