@@ -35,6 +35,11 @@ print(device["VK_EXT_shader_atomic_float"])
 最大绝对差时，支持 shaderFloat64 的设备可直接使用 `ti.algorithms.max_abs`
 和 `max_abs_delta`，双精度路线采用无原子的树形归约。
 
+独立导出时请区分普通存储与共享原子能力。若内核把旧值写到按 u64 位模式访问的
+f64 存储缓冲，原生共享浮点原子路线也需要 `spirv_has_float64` 和
+`spirv_has_int64`。共享 CAS 另需 `spirv_has_shared_atomic_int64`。
+这两种原子路线均受显式共享 64 位原子保护控制。
+
 ## 双精度数学函数
 
 下表按显式 f64 输入列出当前 Forge 代码生成能力。设备支持双精度存储与算术，

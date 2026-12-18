@@ -51,10 +51,13 @@ def test_forced_shared_atomic64_guard(monkeypatch, tmp_path):
 
     with ti.aot.borrow_runtime() as runtime:
         caps = runtime.device_capabilities()
-        if not caps.get("spirv_has_float64"):
-            pytest.skip("Shared FP64 needs Vulkan float64")
-        cas = ["spirv_has_int64", "spirv_has_shared_atomic_int64"]
-        has_cas = all(caps.get(c) for c in cas)
+        # The returned old value is written to an f64 SSBO through its
+        # u64 storage representation, even for a native Workgroup atomic.
+        storage = ["spirv_has_float64", "spirv_has_int64"]
+        if not all(caps.get(c) for c in storage):
+            pytest.skip("FP64 ndarray output requires float64 and int64 storage")
+        cas = ["spirv_has_shared_atomic_int64"]
+        has_cas = caps.get(cas[0])
         if not has_cas and not any(caps.get("spirv_has_shared_atomic_float64_" + suffix)
                                    for suffix in ("add", "minmax")):
             pytest.skip("No supported shared FP64 atomic profile")
@@ -65,7 +68,7 @@ def test_forced_shared_atomic64_guard(monkeypatch, tmp_path):
             if op != "mul" and caps.get(native):
                 profiles.append([native])
             for index, profile in enumerate(profiles):
-                module = ti.aot.Module(caps=["spirv_has_float64", *profile])
+                module = ti.aot.Module(caps=[*storage, *profile])
                 module.add_kernel(_shared_kernel(op, ti.f64))
                 artifact = tmp_path / f"{op}-{index}.tcm"
                 module.archive(str(artifact))
