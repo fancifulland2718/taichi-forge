@@ -32,6 +32,16 @@ def test_ad_loop_history(dtype):
         np.testing.assert_allclose(y.to_numpy(), values**exponent, rtol=1.e-6, atol=np.finfo("f").tiny)
         np.testing.assert_allclose(x.grad.to_numpy(), exponent * values**(exponent - 1), rtol=1.e-6)
 
+    # Replay the same specialization with prior gradients and changing seeds.
+    acc = np.resize([.125, -.25, .5, 1.], n)
+    x.grad.from_numpy(acc)
+    for seed in (-.5, 2., .25):
+        power(2)
+        y.grad.fill(seed)
+        power.grad(2)
+        acc += 4 * seed * values**3
+        np.testing.assert_array_equal(x.grad.to_numpy(), acc)
+
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_vector_ad_per_invocation_history():
