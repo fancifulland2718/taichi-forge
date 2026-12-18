@@ -85,13 +85,16 @@ void AppContext::init_with_vulkan(Program *prog,
         .flags = 0,
         .window = window};
 
-    vkCreateAndroidSurfaceKHR(instance, &createInfo, nullptr, &surface);
+    const VkResult result =
+        vkCreateAndroidSurfaceKHR(instance, &createInfo, nullptr, &surface);
+    if (result != VK_SUCCESS) {
+      throw vkapi::result_error(result, "vkCreateAndroidSurfaceKHR", "GGUI");
+    }
 #else
-    VkResult result = VK_SUCCESS;
-    if ((result = glfwCreateWindowSurface(instance, window, nullptr,
-                                          &surface)) != VK_SUCCESS) {
-      TI_WARN("Failed to create window: error {}", int(result));
-      return nullptr;
+    const VkResult result =
+        glfwCreateWindowSurface(instance, window, nullptr, &surface);
+    if (result != VK_SUCCESS) {
+      throw vkapi::result_error(result, "glfwCreateWindowSurface", "GGUI");
     }
 #endif
     return surface;
@@ -125,6 +128,7 @@ void AppContext::init_with_vulkan(Program *prog,
         prog->get_graphics_device());
   }
 
+  TI_ERROR_IF(!graphics_device_, "GGUI requires a Vulkan graphics device");
   if (config.show_window) {
     TI_ASSERT(window);
     native_surface_ = make_vk_surface(

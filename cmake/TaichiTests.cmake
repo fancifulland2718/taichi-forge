@@ -485,6 +485,7 @@ if (TI_WITH_VULKAN AND TI_WITH_CUDA)
       RUNTIME_OUTPUT_DIRECTORY "${TESTS_OUTPUT_DIR}")
     # Unknown state retains one complete owner. Isolate each normal process.
     foreach(_gui_case
+        FailedRendererInitPreservesFirstError
         KnownUnsubmittedRecordingCancelsAndReusesSlot
         ReturnedProofRetainsExactReadersUntilRetirement
         GuiWithoutProofRejectsReuseAndCleanup)

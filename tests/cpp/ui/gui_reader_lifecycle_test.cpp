@@ -11,6 +11,7 @@
 #include "taichi/program/program.h"
 #include "taichi/ui/ggui/app_context.h"
 #include "taichi/ui/ggui/gui.h"
+#include "taichi/ui/ggui/renderer.h"
 #include "taichi/ui/ggui/swap_chain.h"
 
 namespace taichi::lang {
@@ -198,6 +199,20 @@ class GuiHarness final {
  public:
   std::unique_ptr<Gui> gui;
 };
+
+TEST(GuiReaderLifecycle, FailedRendererInitPreservesFirstError) {
+  // Exercise Window's renderer ownership order without a display or driver.
+  ui::AppConfig config{};
+  config.show_window = false;
+  config.ggui_arch = Arch::x64;
+  try {
+    auto renderer = std::make_unique<ui::vulkan::Renderer>();
+    renderer->init(nullptr, nullptr, config, nullptr);
+    FAIL() << "Unexpected graphics backend";
+  } catch (const std::runtime_error &error) {
+    EXPECT_STREQ(error.what(), "Incorrect arch for GGUI");
+  }
+}
 
 TEST(GuiReaderLifecycle, KnownUnsubmittedRecordingCancelsAndReusesSlot) {
   if (!vk::is_vulkan_api_available())

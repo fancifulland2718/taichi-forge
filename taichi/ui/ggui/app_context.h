@@ -40,6 +40,9 @@ class TI_DLL_EXPORT AppContext {
   TaichiWindow *taichi_window() const;
   lang::Program *prog() const;
 
+  bool has_device() const noexcept {
+    return graphics_device_ != nullptr;
+  }
   taichi::lang::GraphicsDevice &device();
   const taichi::lang::GraphicsDevice &device() const;
   bool requires_export_sharing() const;

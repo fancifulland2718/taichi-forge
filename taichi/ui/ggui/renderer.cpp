@@ -680,6 +680,11 @@ void Renderer::scene(SceneBase *scene) {
 }
 
 Renderer::~Renderer() {
+  // Window owns the renderer before init() acquires a graphics device. On
+  // creation failure no frame was submitted and there is no device to query.
+  if (!app_context_.has_device()) {
+    return;
+  }
   discard_pending_frame();
   auto &device = app_context_.device();
   if (!selected_vulkan_graphics_retired_ && device.backend_calls_safe()) {
