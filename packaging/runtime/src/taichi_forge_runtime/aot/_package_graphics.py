@@ -118,4 +118,9 @@ class GraphicsAPI:
     Draw = Draw
 
     def __init__(self, package):
+        self._runtime = package.runtime
         self.VulkanGraphicsPipeline = partial(_Pipeline, package)
+
+    def is_available(self):
+        return (self._runtime.arch == "vulkan" and
+                "vulkan_inline" in self._runtime.native_resource_capabilities("vulkan_graphics_pipeline"))

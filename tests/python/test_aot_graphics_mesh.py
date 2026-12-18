@@ -14,6 +14,16 @@ from tests.python.test_aot_graphics_export import selected_graphics
 from tests.python.test_hardware_graphics import _spirv_header
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_graphics_admission_matches_program():
+    from types import SimpleNamespace
+    from taichi_forge_runtime.aot._package_graphics import GraphicsAPI
+
+    with ti.aot.borrow_runtime() as runtime:
+        graphics = GraphicsAPI(SimpleNamespace(runtime=runtime))
+        assert graphics.is_available() == ti.hardware.graphics.is_available()
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_aot_graphics_mesh_backend_isolation():
     with ti.aot.borrow_runtime() as runtime:
