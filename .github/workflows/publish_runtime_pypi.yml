@@ -252,10 +252,34 @@ jobs:
           cat version.txt
           python scripts/sync_runtime_dependency.py
 
+      # Keep compiler inputs separate from validated wheel artifacts. A
+      # changed revision may reuse objects but still links and audits anew.
+      - name: Restore native compiler cache
+        id: compiler-cache
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.reuse && !inputs.publish }}
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/forge-ccache
+          key: forge-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: forge-runtime-v1-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build runtime wheel
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/forge-ccache
+          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPILERCHECK: content
         run: |
           nvcc -V
           python -I -m build --wheel --no-isolation --outdir dist-runtime packaging/runtime
+          ccache --show-stats
+
+      - name: Save native compiler cache before wheel validation
+        if: ${{ steps.compiler-cache.outputs.cache-primary-key && steps.compiler-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/forge-ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+
 
       - name: Validate runtime native build options
         run: |
@@ -443,7 +467,35 @@ jobs:
           Get-Content version.txt
           python scripts/sync_runtime_dependency.py
 
+      - name: Enable compiler caching for MSVC
+        id: install-ccache
+        continue-on-error: true
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.reuse && !inputs.publish }}
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "ccache.zip"
+          $url = "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-windows-x86_64.zip"
+          curl.exe -fsSL --retry 3 --max-time 120 $url -o $archive
+          if ($LASTEXITCODE -or (Get-FileHash -Algorithm SHA256 $archive).Hash -ne "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e") {
+            throw "Invalid ccache archive"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\ccache-4.14.4-windows-x86_64" >> $env:GITHUB_PATH
+
+      - name: Restore native compiler cache
+        id: compiler-cache
+        if: ${{ steps.install-ccache.outcome == 'success' }}
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/forge-ccache
+          key: forge-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: forge-runtime-v1-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build runtime wheel
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/forge-ccache
+          CCACHE_MAXSIZE: 1G
+          CCACHE_COMPILERCHECK: content
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -462,6 +514,20 @@ jobs:
           $env:CMAKE_ARGS += " `"-DCMAKE_CUDA_HOST_COMPILER:FILEPATH=$ptxHost`""
           nvcc -V
           python -I -m build --wheel --no-isolation --outdir dist-runtime packaging/runtime
+
+      - name: Report MSVC compiler cache statistics
+        if: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+        shell: pwsh
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/forge-ccache
+        run: ccache --show-stats
+
+      - name: Save native compiler cache before wheel validation
+        if: ${{ steps.compiler-cache.outputs.cache-primary-key && steps.compiler-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/forge-ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
       - name: Validate runtime native build options
         shell: pwsh
