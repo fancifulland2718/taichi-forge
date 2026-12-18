@@ -6,11 +6,11 @@ import time
 
 
 def build_environment():
-    # A log setting or per-invocation trace ID changes between identical
-    # builds. Keep compiler options and application variables in the key.
+    # Scratch locations and stream encoding affect the launcher, not the
+    # numerical request. Keep compiler options and application variables.
     environment = dict(os.environ)
-    environment.pop("TI_AOT_BUILD_LOG", None)
-    environment.pop("CODEX_TOOL_CALL_ID", None)
+    for name in ("TEMP", "TMP", "TMPDIR", "PYTHONIOENCODING", "TI_AOT_BUILD_LOG", "CODEX_TOOL_CALL_ID"):
+        environment.pop(name, None)
     return environment
 
 

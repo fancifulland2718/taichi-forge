@@ -43,6 +43,10 @@ With `source_root` and a directory cache, unified exports use the last successfu
 
 Direct reuse assumes deterministic inputs from the source tree and active Forge toolchain. Keep the cache and output outside that tree. Use the explicit recipe below for additional configuration files, external installations or generators.
 
+The frozen cache ignores the scratch directory variables `TEMP`, `TMP` and `TMPDIR`, and the stream encoding `PYTHONIOENCODING`. Workers still inherit these settings. If your generator uses any of them to select content, include the values in the recipe's `settings` and declare the files it reads in `inputs`.
+
+If the only change to `sys.path` after cache creation is prepending the declared `source_root` once, the unified request matches one created after that setup. Pre-import recipe checks still use the original path. The worker's actual import order, targets, capabilities and compiler options remain part of the request.
+
 A deterministic freeze recipe can reuse its entire definition tree before importing the frontend. Create `taichi_forge_build.FrozenBuildCache(cache_dir, inputs=[...], toolchain=[...], settings=...)` for each attempt. Declare all source, configuration and external files read by the producer. Call `reuse(output)` before exporting. On a miss, run the normal export at a fresh destination and call `record(destination)` after it succeeds. Keep the last published directory for restoration to another destination. Wheel-only examples and guides can then be packaged independently.
 
 For a version 2 public Python Host wheel, call `cache.public_host_wheel(staged_spec, fresh_output_dir)` after the frozen build has checked its inputs. It returns the path to the wheel for final assembly. Stage the wheel recipe, project metadata, examples and guides together in a private directory, with the declared Python module sources outside it. Changes confined to numerical definitions can then reuse the verified Host wheel. Changes to a public module, an example, the recipe or the declared toolchain cause it to be rebuilt.

@@ -43,6 +43,10 @@ ti.aot.export_package(
 
 直接导出适用于构建输入由源码树和当前 Forge 工具链确定的项目。将缓存和产物放在源码树外。依赖其他配置、外部安装或生成器时，使用下方显式配方声明这些输入。
 
+冻结缓存忽略临时目录变量 `TEMP`、`TMP`、`TMPDIR` 和标准流编码 `PYTHONIOENCODING`，子进程仍继承这些设置。若项目用这些值决定生成内容，请通过配方的 `settings` 显式声明，并将所读文件列入 `inputs`。
+
+创建缓存后，若只在 `sys.path` 开头加入一次已声明的 `source_root`，统一库请求与先加路径再创建缓存等价。导入前的配方检查仍使用初始路径，实际编译进程的搜索顺序、目标、能力和编译选项仍参与请求匹配。
+
 可重现的冻结配方可以在导入前端前复用整份定义目录。每次构建创建 `taichi_forge_build.FrozenBuildCache(cache_dir, inputs=[...], toolchain=[...], settings=...)`，声明生产者实际读取的源码、配置和外部文件。先调用 `reuse(output)`，未命中时沿正常导出器写入新目录，成功后调用 `record(destination)`。保留上次的完整目录，即可恢复到其他目的地。只在组 wheel 时用到的示例和指南可以单独更新。
 
 使用第 2 版公开 Python Host wheel 配方时，冻结构建核对输入后可调用 `cache.public_host_wheel(staged_spec, fresh_output_dir)`，返回用于最终装配的 wheel 路径。把 wheel 配方、项目元数据、示例和指南放在同一个私有暂存目录，声明的 Python 模块源码放在该目录之外。仅修改数值定义时可复用已验证的 Host wheel。公开模块、示例、配方或声明的工具链发生变化时，会重新打包。

@@ -173,7 +173,8 @@ class FrozenBuildCache:
             raise ValueError("Frozen build cache must be outside the input trees")
         # The cold producer may extend sys.path and initialize native loaders.
         # Those effects belong to this invocation, not to its input environment.
-        self.context = _encoded([settings, str(Path.cwd()), list(sys.path), sys.version,
+        self._initial_path = tuple(sys.path)
+        self.context = _encoded([settings, str(Path.cwd()), self._initial_path, sys.version,
                                  sys.executable, sys.prefix, sys.base_prefix, list(sys.flags), sys._xoptions,
                                  platform.node(), platform.platform(), build_environment()])
         self.recipe_context = self.context
@@ -193,6 +194,15 @@ class FrozenBuildCache:
         # stamps are seeded by the same content read as a new input.
         self.memo = self.last.get("toolchain", {})
 
+    def _unified_recipe_context(self):
+        # A caller can create the cache before adding the declared source root,
+        # while export_package creates it after imports. Match only that exact
+        # prepend. Pre-import reuse and the actual worker search order stay keyed.
+        if self.kernel_root is None or sys.path != [str(self.kernel_root), *self._initial_path]:
+            return self.recipe_context
+        settings, cwd, _, *runtime = json.loads(self.recipe_context)
+        return _encoded([settings, cwd, sys.path, *runtime])
+
     def restore_unified_export(self, output, roots, targets, capabilities, options, *, files_only=False):
         """Restore or update a complete unified export for this compiler request."""
         # A deterministic build script may already have checked its retained
@@ -201,8 +211,8 @@ class FrozenBuildCache:
         if self.context == self.recipe_context:
             self._declared_key = self.key
         worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
-        self.context = self.recipe_context + _encoded(["unified-bc-library", roots, targets, capabilities, options,
-                                                        worker_path, build_environment()])
+        self.context = self._unified_recipe_context() + _encoded(
+            ["unified-bc-library", roots, targets, capabilities, options, worker_path, build_environment()])
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
         rebuilt = None
