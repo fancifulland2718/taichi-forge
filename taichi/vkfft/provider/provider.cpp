@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <glslang/build_info.h>
+#include <glslang/SPIRV/spirv.hpp>
 
 namespace {
 // VkFFT allocates LUT and temporary storage itself. Account those actual
@@ -41,10 +42,59 @@ struct FactsScope {
   }
 };
 
+// glslang can intern VkFFT's shared sdata and an SSBO member as the same
+// array type when their lengths coincide. ArrayStride belongs only to the
+// buffer in these shaders (VUID-StandaloneSpirv-None-10684). Split the type
+// at plan creation, leaving all buffer users and instructions untouched.
+std::vector<uint32_t> split_shared_array_types(
+    const VkShaderModuleCreateInfo &info) {
+  const auto *begin = info.pCode;
+  const auto *end = begin + info.codeSize / sizeof(uint32_t);
+  const auto *copy_from = begin;
+  std::unordered_map<uint32_t, const uint32_t *> strided;
+  std::vector<uint32_t> words;
+  // VkFFT supplies glslang's binary directly. Decorations precede the type
+  // declarations, so only the declaration section needs to be inspected.
+  for (auto *p = begin + 5; p < end; p += p[0] >> spv::WordCountShift) {
+    const auto op = p[0] & spv::OpCodeMask;
+    if (op == spv::OpFunction)
+      break;
+    if (op == spv::OpDecorate && p[2] == spv::DecorationArrayStride) {
+      strided.emplace(p[1], nullptr);
+    } else if (op == spv::OpTypeArray) {
+      auto it = strided.find(p[1]);
+      if (it != strided.end())
+        it->second = p;
+    } else if (op == spv::OpTypePointer && p[2] == spv::StorageClassWorkgroup) {
+      auto it = strided.find(p[3]);
+      if (it == strided.end() || !it->second)
+        continue;
+      const auto *array = it->second;
+      if (words.empty())
+        words.reserve(end - begin + 4);
+      words.insert(words.end(), copy_from, p);
+      const auto id = words[3]++;  // SPIR-V id bound
+      words.insert(words.end(), {array[0], id, array[2], array[3]});
+      words.insert(words.end(), {p[0], p[1], p[2], id});
+      copy_from = p + 4;
+    }
+  }
+  if (!words.empty())
+    words.insert(words.end(), copy_from, end);
+  return words;
+}
+
 VkResult create_shader_module(VkDevice device,
                               const VkShaderModuleCreateInfo *info,
                               const VkAllocationCallbacks *callbacks,
                               VkShaderModule *shader) {
+  auto words = split_shared_array_types(*info);
+  auto adjusted = *info;
+  if (!words.empty()) {
+    adjusted.pCode = words.data();
+    adjusted.codeSize = words.size() * sizeof(uint32_t);
+    info = &adjusted;
+  }
   const auto result = vkCreateShaderModule(device, info, callbacks, shader);
   if (result == VK_SUCCESS) {
     ++active_facts->shader_module_count;

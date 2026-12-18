@@ -50,6 +50,23 @@ def _forbidden(*args, **kwargs):
     raise AssertionError("Replay called cold plan/binding/provider work")
 
 
+@pytest.mark.parametrize("name", ["data", "spectrum"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_detached_fft_only_graph_replays_with_named_bindings(name):
+    data, values = _input((15, 16), 2)
+    builder = ti.graph.GraphBuilder()
+    with ti.hardware.fft.VulkanFftPlan(data, (15, 16), batch_count=2, adapter_path=_adapter()) as forward, \
+        ti.hardware.fft.VulkanFftPlan(data, (15, 16), batch_count=2, direction="inverse", normalization="inverse") as inverse:
+        for plan in (forward, inverse):
+            builder.append_native(plan.record(data=name, recipe_owned=True))
+        definition = builder.freeze()
+    graph = definition.compile()
+    bound = graph.bind({name: data})
+    for _ in range(3):
+        graph.run(bound)
+    np.testing.assert_allclose(data.to_numpy(), values, atol=2.e-5, rtol=5.e-5)
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_vulkan_fft_complete_recipes_compose_real_partitions_and_immutable_frames(
     monkeypatch,

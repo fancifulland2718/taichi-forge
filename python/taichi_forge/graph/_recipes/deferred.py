@@ -6,6 +6,10 @@ Python factories. Only freeze and materialization inspect them.
 
 
 class FrozenNativeRecipeSource:
+    # As with native executables, only sources with private logical ports
+    # need to retain extra symbols beyond the recorded dispatch arguments.
+    graph_binding_symbols = ()
+
     def append_to_graph(self, builder, *, admission):
         """Lower the frozen region at materialization, never during replay.
 
