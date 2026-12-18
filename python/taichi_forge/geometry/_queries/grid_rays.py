@@ -7,6 +7,7 @@ import taichi_forge as ti
 from taichi_forge.lang.field import ScalarField
 
 from .._core.capabilities import has_f64
+from .._core.compensated import _finish_f32
 from .grid import _finite, grid_stencil
 
 MISS, ENTER, EXIT, TOUCH, LEVEL, ENDPOINT = range(6)
@@ -39,6 +40,28 @@ def _cuts(c, real: ti.template()):
     if not (0.0 < hi < 1.0):
         hi = real(1.0)
     return ti.Vector([real(0.0), ti.min(lo, hi), ti.max(lo, hi), real(1.0)])
+
+
+@ti.func
+def _stationary_sample(v, x, peak, scale, level):
+    # Horner evaluation can erase a small face contribution at a saddle.
+    # Re-read the restriction from its eight cached corners. The leading
+    # integer digits sum exactly so opposite faces cancel before the tails.
+    unit = ti.bit_cast(ti.bit_cast(peak, ti.i32) & -8388608, ti.f32) * 2.0 ** -19
+    # A small level can disappear even before the corner multiplication.
+    # Subtract it once from the interpolant. Keep centering the corners
+    # individually when the whole field has a large common offset.
+    center = ti.select(ti.abs(level * scale) > peak, level, ti.f32(0.0))
+    coarse, fine = 0, ti.f32(0.0)
+    for k in ti.static(range(8)):
+        offset = ti.math.ivec3(k // 4, k // 2 % 2, k % 2)
+        w = ti.select(offset == 1, x, 1.0 - x)
+        weight = w[0] * w[1] * w[2]
+        term = ((v[k] - center) * scale) * weight
+        digit = ti.cast(ti.round(term / unit), ti.i32)
+        coarse += digit
+        fine += _finish_f32(term - ti.cast(digit, ti.f32) * unit)
+    return _finish_f32(ti.cast(coarse, ti.f32) * unit + fine) - (level - center) * scale
 
 
 @ti.func
@@ -161,14 +184,7 @@ class GridRays:
         ok = _finite(x)
         if ti.static(self.mask is not None):
             ok = ok and self.mask[idx] != 0
-        return (
-            ti.select(
-                ok,
-                (ti.cast(x, self.real) - ti.cast(self.level, self.real)) * self.sign,
-                self.real(0.0),
-            ),
-            ok,
-        )
+        return ti.select(ok, ti.cast(x, self.real), self.real(self.level)), ok
 
     @ti.func
     def _segment(self, h, cell, f, g, start, stop, ordinal):
@@ -183,12 +199,24 @@ class GridRays:
                 # A missing corner off a parallel face cannot affect the
                 # restriction but may invalidate its transverse derivative.
                 bad = bad or not ((f == g) & (f == ti.cast(1 - corner, self.real))).any()
-            low = low or v[k] <= 0.0
-            high = high or v[k] >= 0.0
+            value = (v[k] - self.real(self.level)) * self.sign
+            low = low or value <= 0.0
+            high = high or value >= 0.0
         if bad:
             h.kind = INVALID
         elif low and high:
             h.tested += 1
+            peak = ti.abs(v - self.real(self.level)).max()
+            scale = self.real(1.0)
+            if ti.static(self.real == ti.f32):
+                # Roots and crossing signs are homogeneous. The derivative
+                # discriminant squares the coefficients, so move extreme
+                # corners together by a power of two before expansion.
+                if peak > 2.0 ** 40 or 0.0 < peak < 2.0 ** -40:
+                    exponent = ti.bit_cast(peak, ti.i32) >> 23
+                    scale = ti.bit_cast(ti.max(1, ti.min(253, 254 - exponent)) << 23, ti.f32)
+                    peak *= scale
+            scale *= self.sign
             c = ti.Vector.zero(self.real, 4)
             last = self.real(0.0)
             for k in ti.static(range(8)):
@@ -199,12 +227,13 @@ class GridRays:
                 a = x[0] * x[1]
                 b = x[0] * z[1] + z[0] * x[1]
                 e = z[0] * z[1]
-                c += v[k] * ti.Vector(
+                value = (v[k] - self.real(self.level)) * scale
+                c += value * ti.Vector(
                     [a * x[2], a * z[2] + b * x[2], b * z[2] + e * x[2], e * z[2]]
                 )
-                last += v[k] * y[0] * y[1] * y[2]
+                last += value * y[0] * y[1] * y[2]
             # Screening band for ill-conditioned signs, not a root tolerance.
-            eps = ti.abs(v).max() * self.real(self.band)
+            eps = peak * self.real(self.band)
             if ti.abs(c).max() == 0.0:
                 if not h.pending:
                     h.begin, h.owner, h.pending = start, cell, 1
@@ -217,7 +246,27 @@ class GridRays:
                         b = ti.select(w == 1.0, last, _value(c, w))
                         left = start + u * (stop - start)
                         right = ti.select(w == 1.0, stop, start + w * (stop - start))
-                        if (0.0 < ti.abs(a) <= eps) or (0.0 < ti.abs(b) <= eps):
+                        left_uncertain = 0.0 < ti.abs(a) <= eps
+                        right_uncertain = 0.0 < ti.abs(b) <= eps
+                        shift = self.real(0.0)
+                        poly = c
+                        if ti.static(self.real == ti.f32):
+                            at_left = u > 0.0 and ti.abs(a) <= eps
+                            at_right = w < 1.0 and ti.abs(b) <= eps
+                            if at_left and at_right:
+                                left_uncertain = True
+                            elif at_left or at_right:
+                                shift = ti.select(at_left, u, w)
+                                value = _stationary_sample(v, f + (g - f) * shift, peak, scale, ti.f32(self.level))
+                                # Around a stationary point the first derivative
+                                # vanishes. Isolate nearby roots without falling
+                                # back into Horner's rounded zero plateau.
+                                poly = ti.Vector([value, 0.0, c[2] + 3 * c[3] * shift, c[3]])
+                                if at_left:
+                                    a, left_uncertain = value, False
+                                else:
+                                    b, right_uncertain = value, False
+                        if left_uncertain or right_uncertain:
                             h.kind = UNCERTAIN
                         elif a == 0.0 and b == 0.0:
                             h.kind = UNCERTAIN
@@ -232,7 +281,7 @@ class GridRays:
                             elif h.pending:
                                 h.kind = UNCERTAIN
                             elif b != 0.0 and sa != sb:
-                                s = _bisect(c, u, w, a, self.steps)
+                                s = shift + _bisect(poly, u - shift, w - shift, a, self.steps)
                                 t = start + s * (stop - start)
                                 h.before = sa
                                 h = _emit(h, t, t, cell, sb, ordinal)
@@ -380,9 +429,13 @@ class GridRays:
                     weight = f[(i + 1) % 3] * f[(i + 2) % 3]
                     if weight > 0.0 and not ok:
                         good = False
-                    h.gradient[i] += weight * (2 * offset[i] - 1) * v * self.sign
+                    h.gradient[i] += weight * (2 * offset[i] - 1) * (v - self.real(self.level))
             h.gradient /= right - left
-            h.gradient_valid = ti.cast(good and h.gradient.norm_sqr() > 0.0, ti.i32)
+            # Squaring a representable slope can underflow to zero.
+            h.gradient_valid = ti.cast(
+                good and (ti.abs(h.gradient) < ti.math.inf).all() and (h.gradient != 0.0).any(),
+                ti.i32,
+            )
         # Keep DDA and pending-event state private to the traversal.
         return ti.Struct(
             kind=h.kind, t=h.t, end=h.end, cell=h.cell, local=h.local,

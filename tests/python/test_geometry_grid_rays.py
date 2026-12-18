@@ -41,6 +41,69 @@ def probe(query):
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)
+def test_f32_extrema_scaling_and_gradient_validity():
+    xyz = np.indices((2,) * 3)
+    grid = ti.field(ti.f32, shape=(2,) * 3)
+    query = GridRays(grid, 0.0, 1.0, precision="f32")
+
+    @ti.kernel
+    def hit(o: ti.math.vec3, d: ti.math.vec3, k: ti.i32) -> ti.math.vec4:
+        h = query.event(o, d, 0.0, 1.0, k)
+        return ti.math.vec4(h.kind, h.t, h.gradient_valid, h.gradient.x)
+
+    for exponent in (-120, -80, 0, 80, 120):
+        scale = 2.0**exponent
+        grid.from_numpy((np.array([-9, 13, -13, 9])[xyz.sum(0)] * scale).astype("f"))
+        for k, kind in enumerate((query.ENTER, query.EXIT, query.ENTER, query.MISS)):
+            h = hit([0] * 3, [1] * 3, k)
+            assert h[0] == kind
+            if kind != query.MISS:
+                assert abs(h[1] - 0.25 * (k + 1)) < 5e-7
+        grid.from_numpy(((xyz[0] - 0.5) * scale).astype("f"))
+        h = hit([0] * 3, [1] * 3, 0)
+        np.testing.assert_array_equal(h.to_numpy(), [query.ENTER, 0.5, 1, scale])
+
+    for axis in range(3):
+        o, d = np.zeros(3), np.ones(3)
+        o[axis], d[axis] = 0.5, 0.0
+        x, y = xyz[(axis + 1) % 3], xyz[(axis + 2) % 3]
+        for sign in (-1, 0, 1):
+            # Along this ray the restriction is ((u - 1/2)^2 + offset)/2.
+            # Adding offset directly into the expanded constant rounds it away.
+            offset = sign * 2.0**-28
+            grid.from_numpy(np.where(xyz[axis], offset, (x - 0.5) * (y - 0.5)).astype("f"))
+            roots = [hit(o, d, k) for k in range(3)]
+            if sign < 0:
+                assert [r[0] for r in roots] == [query.EXIT, query.ENTER, query.MISS]
+                np.testing.assert_allclose([r[1] for r in roots[:2]], [0.5 - 2**-14, 0.5 + 2**-14], atol=2e-7)
+            elif sign == 0:
+                assert roots[0][0] == query.TOUCH and roots[1][0] == query.MISS
+            else:
+                assert roots[0][0] == query.MISS
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_grid_rays_keep_small_isovalue_at_off_center_saddles():
+    x, y, _ = np.indices((2,) * 3)
+    field = ti.field(ti.f32, shape=(2,) * 3)
+    shift = 2.0**-28
+    query = GridRays(field, 0.0, 1.0, level=shift, precision="f32")
+
+    @ti.kernel
+    def cast(k: ti.i32) -> ti.math.vec2:
+        h = query.event(ti.math.vec3(0), ti.math.vec3(1), 0.0, 1.0, k)
+        return ti.math.vec2(h.kind, h.t)
+
+    for t in (0.25, 0.5, 0.75):
+        field.from_numpy(((x - t) * (y - t)).astype("f"))
+        a, b = cast(0), cast(1)
+        assert (a[0], b[0], cast(2)[0]) == (query.EXIT, query.ENTER, query.MISS)
+        np.testing.assert_allclose([a[1], b[1]], [t - 2**-14, t + 2**-14], atol=2e-7)
+        field.from_numpy((-(x - t) * (y - t)).astype("f"))
+        assert cast(0)[0] == query.MISS
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
 def test_monotone_partition_and_continuation():
     xyz = np.indices((2,) * 3)
     x = ti.field(ti.f32, shape=(2,) * 3)
@@ -168,7 +231,7 @@ def test_rational_reference_and_phase():
     for ray in rays:
         roots = reference(grid, 0, 1, 0.5, ray[:3], ray[3:6], *ray[6:])
         np.testing.assert_allclose(
-            sorted(ray[0] + a * float(ray[3]) for a, b in roots),
+            sorted(float(ray[0]) + a * float(ray[3]) for a, b in roots),
             [44 / 9, 46 / 9],
             atol=2e-14,
             rtol=0,

@@ -155,8 +155,15 @@ the same data and closed interval for each successive ordinal. Check
 `kind` against class constants ENTER, EXIT, TOUCH, LEVEL, ENDPOINT and
 MISS. Stop on negative INVALID, EXHAUSTED or UNCERTAIN. Only use a
 gradient when gradient_valid is set. The default precision is native f64.
-Explicit f32 uses fewer bisections and a wider uncertainty screen. Thin
-layers near cancellation or a multiple root may be unresolved or lost.
+Explicit f32 uses fewer bisections and a wider uncertainty screen. It
+rescales extreme cell values by a common power of two for root isolation.
+Near a stationary point it samples the original corners again from registers
+and centers the local polynomial at the extremum. The returned gradient
+retains its physical units. Validity requires all contributing samples
+and a finite, nonzero gradient, even if its squared length underflows.
+Very close extrema or roots below the resolution of the ray parameter
+can still be unresolved. This is a local f32 calculation with no host
+readback or extra device storage.
 
 ### Fixed triangle samples
 
