@@ -631,8 +631,9 @@ void LlvmAotModuleBuilder::store_physical_kernel(
       cache_.fields.emplace(tree_id, prog_->get_cached_field(tree_id));
     }
   }
-  kcache.last_used_at = std::time(nullptr);
-  kcache.created_at = std::time(nullptr);
+  // AOT archives reuse the offline cache format, which reserves zero for
+  // missing timestamps. Packaged kernels have no eviction age.
+  kcache.last_used_at = kcache.created_at = 1;
   cache_.kernels[identifier] = std::move(kcache);
   kernel_names_.emplace(identifier, identifier);
   kernel_identities_.emplace(identity, identifier);

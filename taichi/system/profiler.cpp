@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace taichi {
@@ -603,6 +605,8 @@ bool Profiling::export_chrome_trace(const std::string &path) {
     return false;
   }
   // Chrome Trace "JSON Array Format": bare array of events.
+  // Epoch microseconds need sixteen digits even before the fractional part.
+  os << std::setprecision(std::numeric_limits<double>::max_digits10);
   os << "[\n";
   std::lock_guard<std::mutex> _(trace_mut_);
   const auto dropped =
