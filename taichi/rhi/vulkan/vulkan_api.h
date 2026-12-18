@@ -86,8 +86,9 @@ IVkDescriptorSetLayout create_descriptor_set_layout(
 // VkDescriptorPool
 struct DeviceObjVkDescriptorPool : public DeviceObj {
   VkDescriptorPool pool{VK_NULL_HANDLE};
-  // Can recycling of this actually be trivial?
-  // std::unordered_multimap<VkDescriptorSetLayout, VkDescriptorSet> free_list;
+  // Protected by the device's descriptor pool lock. Sets are retired with
+  // their entire pool, never freed individually.
+  uint32_t remaining_sets{0};
   ~DeviceObjVkDescriptorPool() override;
 };
 using IVkDescriptorPool = std::shared_ptr<DeviceObjVkDescriptorPool>;

@@ -5428,13 +5428,17 @@ RhiReturn<vkapi::IVkDescriptorSet> VulkanDevice::alloc_desc_set(
     vkapi::IVkDescriptorSetLayout layout,
     const VulkanResourceSet &required_resources) {
   std::lock_guard<std::mutex> lock(descriptor_pool_mutex_);
-  try {
-    return {RhiResult::success,
-            vkapi::allocate_descriptor_sets(desc_pool_, layout)};
-  } catch (const BackendRuntimeError &error) {
-    if (error.backend_code() != VK_ERROR_OUT_OF_POOL_MEMORY &&
-        error.backend_code() != VK_ERROR_FRAGMENTED_POOL)
-      throw;
+  // Some drivers keep allocating past maxSets. Rotate even on those drivers;
+  // recorded sets keep the old pool alive until their last user retires.
+  if (desc_pool_->remaining_sets != 0) {
+    try {
+      return {RhiResult::success,
+              vkapi::allocate_descriptor_sets(desc_pool_, layout)};
+    } catch (const BackendRuntimeError &error) {
+      if (error.backend_code() != VK_ERROR_OUT_OF_POOL_MEMORY &&
+          error.backend_code() != VK_ERROR_FRAGMENTED_POOL)
+        throw;
+    }
   }
   const auto status = new_descriptor_pool_locked(&required_resources);
   if (status != RhiResult::success)

@@ -317,6 +317,34 @@ TEST(VulkanPipelineDiagnostics,
             RhiResult::success);
 }
 
+TEST(VulkanPipelineDiagnostics, RotateDescriptorPoolAndRetainRecordedSets) {
+  if (!VulkanLoader::instance().init() ||
+      !VulkanLoader::instance().check_vulkan_device())
+    GTEST_SKIP() << "Vulkan device unavailable";
+  VulkanDeviceCreator creator(VulkanDeviceCreator::Params{});
+  auto *device = creator.device();
+  VulkanResourceSet bindings(device);
+  bindings.rw_buffer(0, kDeviceNullPtr, 0);
+  auto layout = device->get_desc_set_layout(bindings);
+  auto retained = device->alloc_desc_set(layout, bindings).object;
+  ASSERT_TRUE(retained);
+  std::weak_ptr<vkapi::DeviceObjVkDescriptorPool> old = retained->ref_pool;
+  const auto available = retained->ref_pool->remaining_sets;
+  ASSERT_GT(available, 0u);
+  for (uint32_t i = 0; i < available; ++i) {
+    auto set = device->alloc_desc_set(layout, bindings).object;
+    ASSERT_TRUE(set);
+    ASSERT_EQ(set->ref_pool, retained->ref_pool);
+  }
+  ASSERT_EQ(retained->ref_pool->remaining_sets, 0u);
+  auto next = device->alloc_desc_set(layout, bindings).object;
+  ASSERT_TRUE(next);
+  EXPECT_NE(next->ref_pool, retained->ref_pool);
+  EXPECT_FALSE(old.expired());
+  retained.reset();
+  EXPECT_TRUE(old.expired());
+}
+
 TEST(VulkanPipelineDiagnostics, MappingFailuresReleaseTheMappingBeforeRetry) {
   if (!VulkanLoader::instance().init())
     GTEST_SKIP() << "Vulkan device unavailable";

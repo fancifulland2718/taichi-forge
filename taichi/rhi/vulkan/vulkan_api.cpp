@@ -196,6 +196,7 @@ IVkDescriptorPool create_descriptor_pool(
     VkDescriptorPoolCreateInfo *create_info) {
   IVkDescriptorPool obj = std::make_shared<DeviceObjVkDescriptorPool>();
   obj->device = device;
+  obj->remaining_sets = create_info->maxSets;
   VkResult res = device.functions().vkCreateDescriptorPool(device, create_info,
                                                            nullptr, &obj->pool);
   if (res != VK_SUCCESS)
@@ -226,6 +227,7 @@ IVkDescriptorSet allocate_descriptor_sets(IVkDescriptorPool pool,
   if (res != VK_SUCCESS)
     creation_failed(res, "vkAllocateDescriptorSets", "descriptorSetCount=1");
 
+  --pool->remaining_sets;
   return obj;
 }
 
