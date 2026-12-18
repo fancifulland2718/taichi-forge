@@ -5965,12 +5965,41 @@ class TaskCodegen : public IRVisitor {
     }
   }
 
+  // Explicit real_func does not carry the frontend's auto-inline proof.
+  // Its arguments must be values, and the only addressable storage in
+  // its lowered body must be invocation-local. Validate each callee when
+  // it is emitted, keeping the caller's helper collection unchanged.
+  static bool nonlocal_value_op(Stmt *s) {
+    if (auto *arg = s->cast<ArgLoadStmt>())
+      return arg->is_ptr;
+    if (auto *slot = s->cast<AllocaStmt>())
+      return slot->is_shared;
+    return !(s->is<ConstStmt>() || s->is<UnaryOpStmt>() ||
+             s->is<BinaryOpStmt>() || s->is<TernaryOpStmt>() ||
+             s->is<LocalLoadStmt>() || s->is<LocalStoreStmt>() ||
+             s->is<MatrixInitStmt>() || s->is<MatrixPtrStmt>() ||
+             s->is<GetElementStmt>() || s->is<FuncCallStmt>() ||
+             s->is<IfStmt>() || s->is<ReturnStmt>());
+  }
+
   void emit_function_unit(FuncCallStmt *invocation,
                           const DescriptorPaths &caller) {
     auto *function = invocation->func;
     auto [iter, inserted] = function_layouts_.try_emplace(function);
     auto &layout = iter->second;
     if (inserted) {
+      if (!function->backend_inline()) {
+        for (const auto &parameter : function->parameter_list) {
+          TI_ERROR_IF(parameter.ptype != ParameterType::kScalar,
+                      "SPIR-V real_func requires value arguments. "
+                      "Use ti.func for resource parameters.");
+        }
+        TI_ERROR_IF(!irpass::analysis::gather_statements(function->ir.get(),
+                                                        nonlocal_value_op)
+                         .empty(),
+                    "SPIR-V real_func supports thread-local arithmetic and "
+                    "conditionals. Use ti.func for resource access or loops.");
+      }
       for (size_t i = 0; i < function->parameter_list.size(); ++i) {
         if (function->parameter_list[i].ptype == ParameterType::kNdarray) {
           auto operand =
@@ -5986,9 +6015,6 @@ class TaskCodegen : public IRVisitor {
     auto key = std::make_pair(function, bindings);
     if (function_units_.count(key))
       return;
-    TI_ASSERT_INFO(
-        function->backend_inline(),
-        "SPIR-V function units require a proven thread-local value ABI");
     TI_ASSERT_INFO(active_functions_.insert(function).second,
                    "Recursive SPIR-V function units are not supported");
     emit_function_units(function->ir.get(), bindings);
@@ -5998,7 +6024,8 @@ class TaskCodegen : public IRVisitor {
     auto result = function_result_type(function);
     auto symbol = ir_->new_function(result, parameters);
     function_units_[std::move(key)] = symbol;
-    auto arguments = ir_->start_function(symbol, result, parameters, true);
+    auto arguments = ir_->start_function(symbol, result, parameters,
+                                         function->backend_inline());
     current_function_ = function;
     function_descriptors_ = std::move(bindings);
     size_t index = 0;
