@@ -637,8 +637,10 @@ def _sort(call, context):
         raise TaichiRuntimeError("AOT sequence sort has an unknown execution option")
     if options["descending"] is not False:
         if (options["descending"] is not True or options["method"] != "auto"
-                or not algorithms._device_descending_sort_supported(keys, values, options["nan_policy"])):
-            raise TaichiRuntimeError("AOT sequence sort cannot reproduce this descending strategy")
+                or not algorithms._device_descending_sort_supported(keys, values, options["nan_policy"], for_export=True)):
+            raise TaichiRuntimeError(
+                "AOT descending sort strategy requires auto, compact i32/u32 keys and an available native stable sort"
+            )
         from ._sort_export import export_descending_integer_sort
 
         algorithms._check_sort_request(keys, values, True, True, "auto", "exact", call.workspace, "last")

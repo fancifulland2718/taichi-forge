@@ -9060,11 +9060,13 @@ def _apply_order_to_values(
             use_temp=use_temp,
         )
         return
-    if use_temp and type(values) in (VectorNdarray, MatrixNdarray):
+    if use_temp and (type(values) in (VectorNdarray, MatrixNdarray)
+                     or (type(values) is ScalarNdarray and values.dtype in (f32, f64))):
         # Move complete records, including NaN payloads and signed zero. The
         # identity gather copies back through the same capture-safe native
         # path, without a host synchronization or one launch per component.
-        temp = workspace._get_order_apply_tensor_temp_buffer(values)
+        temp = (workspace._get_scalar_temp_buffer(values.dtype, values.shape[0])
+                if type(values) is ScalarNdarray else workspace._get_order_apply_tensor_temp_buffer(values))
         identity = workspace._get_order_apply_identity_buffer(values.shape[0])
         copy_workspace = workspace._get_order_apply_indexed_copy_workspace(values.shape[0])
         experimental_gather(values, order, temp, method=copy_method, workspace=copy_workspace)
@@ -9459,9 +9461,9 @@ def _native_stable_sort_by_key_parts(parts, values, *, method, workspace):
     return workspace
 
 
-def _device_descending_sort_supported(keys, values, nan_policy):
+def _device_descending_sort_supported(keys, values, nan_policy, *, for_export=False):
     arch = current_cfg().arch
-    if arch not in (cuda, vulkan) or nan_policy != "last":
+    if nan_policy != "last" or (arch not in (cuda, vulkan) and not (for_export and arch in (x64, arm64))):
         return False
     if type(keys) is not ScalarNdarray or keys.dtype not in (i32, u32):
         return False
@@ -9471,8 +9473,10 @@ def _device_descending_sort_supported(keys, values, nan_policy):
         return False
     # Below the measured crossover, staging and starting the radix pipeline
     # cost more than the short host sort. Keep small first uses lightweight.
-    if keys.shape[0] < (16384 if arch == cuda else 8192):
+    if not for_export and keys.shape[0] < (16384 if arch == cuda else 8192):
         return False
+    if arch in (x64, arm64):
+        return _prog_available(get_runtime().prog, "cpu_stable_sort_available")
     capability = "cuda_device_radix_sort_available" if arch == cuda else "vulkan_radix_sort_available"
     return _prog_available(get_runtime().prog, capability)
 
@@ -15290,6 +15294,11 @@ def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None
     ):
         _record_native_scatter_add_ad(src, indices, dst)
         return workspace
+    if (method == "auto" and current_cfg().arch == vulkan
+            and _try_two_level_scatter_add(src, indices, dst, "vulkan_two_level", workspace,
+                                           _scatter_add_value_type(src.dtype))):
+        _record_native_scatter_add_ad(src, indices, dst)
+        return workspace
     if method == "vulkan_native":
         raise RuntimeError(
             "experimental_scatter_add() method='vulkan_native' currently "
@@ -16866,6 +16875,8 @@ def experimental_grouped_reduce(
     ):
         _record_native_grouped_reduce_ad(keys, values, output, op)
         return workspace
+    if method == "auto" and aggregation_backend == "vulkan_native":
+        aggregation_backend = "vulkan_two_level"
     if aggregation_backend == "vulkan_two_level" and _try_vulkan_grouped_reduce_staged(
         keys,
         values,

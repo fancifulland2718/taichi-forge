@@ -121,6 +121,7 @@ def _publish(source: ndarray(), target: ndarray(), status: ndarray()):
 class _PrefixExecutable(NativeGraphExecutable):
     def __init__(self, views, capacity, report):
         from taichi_forge.graph._graph import Arg, ArgKind, _GraphRunContext
+        from taichi_forge.types import matrix, vector
 
         self._views = views
         self._report = report
@@ -130,7 +131,11 @@ class _PrefixExecutable(NativeGraphExecutable):
         symbols = {}
         prefix = f"__prefix_sort_{id(self):x}_"
         for name, value in views.items():
-            dtype = describe_storage(value).descriptor.scalar_type
+            descriptor = describe_storage(value).descriptor
+            dtype = descriptor.scalar_type
+            shape = descriptor.element_shape
+            if shape:
+                dtype = (vector if len(shape) == 1 else matrix)(*shape, dtype)
             symbols[name] = Arg(ArgKind.NDARRAY, prefix + name, dtype, ndim=1)
             self._bindings[prefix + name] = value
         dispatches = []
@@ -191,7 +196,7 @@ class _PrefixExecutable(NativeGraphExecutable):
         finally:
             context.end()
 
-    def run(self):
+    def run(self, runtime_args=None):
         if impl.get_runtime().prog is not self._program:
             raise TaichiRuntimeError("Prepared prefix sort belongs to another runtime")
         _autodiff.reject_unsupported_automatic_ad("sort")
@@ -306,9 +311,12 @@ class PreparedPrefixSortPlan:
             )
             for name in ("keys", "values"):
                 if name in views:
-                    views["staged_" + name] = scratch(
-                        views[name].descriptor.scalar_type, (capacity,)
-                    )
+                    from taichi_forge.lang.matrix import MatrixNdarray, VectorNdarray
+
+                    descriptor = views[name].descriptor
+                    shape = descriptor.element_shape
+                    factory = (scratch, VectorNdarray, MatrixNdarray)[len(shape)]
+                    views["staged_" + name] = factory(*shape, descriptor.scalar_type, (capacity,))
             description = {
                 **validation._description,
                 "kind": "stable_prefix_merge_sort",

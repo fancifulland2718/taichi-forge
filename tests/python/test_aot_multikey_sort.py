@@ -80,10 +80,10 @@ def test_multikey_sort_export_runtime_only_and_borrowed(tmp_path, monkeypatch):
         assert sum(op["kind"] == "sort" for op in description["operations"]) == len(
             dtypes
         )
-        # One order buffer and one scratch array per scalar dtype, independent
-        # of how many passes use them. No producer data snapshot is necessary.
+        # Floating point copy-back also shares one immutable identity order
+        # across all passes, preserving signed zeros and NaN bits.
         private_arrays = [r for r in description["resources"] if r["kind"] == "ndarray"]
-        assert len(private_arrays) == 1 + len(
+        assert len(private_arrays) == 1 + int(any(d in (ti.f32, ti.f64) for d in dtypes)) + len(
             set(str(d) for d in dtypes) | ({"i32"} if payload else set())
         )
         samples = []

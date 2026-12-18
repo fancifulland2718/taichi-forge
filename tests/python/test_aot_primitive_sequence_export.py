@@ -107,9 +107,9 @@ def test_primitive_sequence_sort_graph_export(tmp_path):
 
 
 @pytest.mark.parametrize("dtype,np_dtype", [(ti.i32, np.int32), (ti.u32, np.uint32)])
-@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
-def test_descending_integer_sort_execution_plan(tmp_path, dtype, np_dtype):
-    n = 16384
+@pytest.mark.parametrize("n", [257, 8191, 8192, 16384])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_descending_integer_sort_execution_plan(tmp_path, dtype, np_dtype, n):
     keys, ids = ti.ndarray(dtype, n), ti.ndarray(ti.i32, n)
     limits = np.iinfo(np_dtype)
     host = np.resize(np.array([limits.max, limits.min, 3, 0, limits.min, 8], dtype=np_dtype), n)

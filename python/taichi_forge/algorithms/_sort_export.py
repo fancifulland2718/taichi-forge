@@ -163,7 +163,7 @@ def export_key_parts(call, context):
         )
 
     identity_order = None
-    if values is not None and values.element_shape:
+    if any(a.element_shape or a.dtype in (algorithms.f32, algorithms.f64) for a in targets):
         identity_order = context._resource(
             object(), dict(kind="ndarray", dtype="i32", shape=[n])
         )
@@ -195,9 +195,8 @@ def export_key_parts(call, context):
             temp = temporaries[key]
             gather = IndexedCopyDefinition(n, n, n, descriptor.scalar_type, shape, False)
             gather.bind(name, order, temp).lower(context)
-            if shape:
+            if shape or descriptor.scalar_type in (algorithms.f32, algorithms.f64):
                 gather.bind(temp, identity_order, name).lower(context)
                 continue
-            # Preserve the JIT's affine identity operation, including its
-            # floating-point semantics; a byte copy is not an equivalent swap.
+            # Integer copy-back uses the cheaper affine identity.
             TransformDefinition(n, descriptor.scalar_type, 1, 0).bind(temp, name).lower(context)

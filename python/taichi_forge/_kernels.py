@@ -15,7 +15,7 @@ from taichi_forge.lang.simt import block, warp
 from taichi_forge.lang.snode import deactivate
 from taichi_forge.types import ndarray_type, texture_type, vector
 from taichi_forge.types.annotations import template
-from taichi_forge.types.primitive_types import f16, f32, f64, i32, u8, u32
+from taichi_forge.types.primitive_types import f16, f32, f64, i32, i64, u8, u32, u64
 
 
 _field_compact_static_kernel_cache = {}
@@ -1072,6 +1072,18 @@ def fill_i32_arange_ndarray(out: ndarray_type.ndarray(dtype=i32, ndim=1), N: i32
         out[i] = i
 
 
+@func
+def _prefix_tail(value: template(), dtype: template()):
+    if static(dtype == u64):
+        return u64(value)
+    elif static(dtype == i64):
+        return i64(value)
+    elif static(dtype == u32):
+        return u32(value)
+    else:
+        return value
+
+
 @kernel
 def device_prefix_fill_tail_ndarray(
     values: ndarray_type.ndarray(),
@@ -1083,7 +1095,7 @@ def device_prefix_fill_tail_ndarray(
     for i in values:
         count = extent_state[0]
         if i >= count:
-            values[i] = tail_value
+            values[i] = _prefix_tail(tail_value, values.get_type().element_type)
 
 
 @kernel
@@ -1100,7 +1112,7 @@ def device_prefix_copy_masked_ndarray(
         if i < count:
             destination[i] = source[i]
         else:
-            destination[i] = tail_value
+            destination[i] = _prefix_tail(tail_value, destination.get_type().element_type)
 
 
 @kernel
