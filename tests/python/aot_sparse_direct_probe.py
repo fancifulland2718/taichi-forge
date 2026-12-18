@@ -134,6 +134,13 @@ def main(mode, artifact):
         exported()
         near(read(double_output, "d"), [1, 2, 3], 1e-12)
         exported.close()
+        final = runtime.ndarray("f64", (3,))
+        chain = module.execution_plan("chain").prepare(module, dict(b=double_rhs, x=double_output, out=final))
+        chain()
+        near(read(double_rhs, "d"), rhs, 1e-12)
+        near(read(double_output, "d"), [1, 2, 3], 1e-12)
+        near(read(final, "d"), [2 / 9, 1 / 9, 13 / 9], 1e-12)
+        chain.close()
 
         # Unsorted CSR input becomes CSC once. Live values retain CSR order.
         general = [[4, 2, 0], [1, 3, 1], [0, 0.5, 2]]

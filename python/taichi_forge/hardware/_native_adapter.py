@@ -35,6 +35,16 @@ def validate_exact_bindings(recording, bindings, operation):
     )
 
 
+def validate_recording_bindings(recording, runtime_args):
+    """Use the same binding scope as dispatch after graph-level name checks."""
+    validate = getattr(recording, "validate_graph_bindings", None)
+    if validate is not None:
+        names = recording.binding_names
+        if len(runtime_args) > len(names):
+            runtime_args = {name: runtime_args[name] for name in names if name in runtime_args}
+        validate(runtime_args)
+
+
 def graph_bindings_are_validated(bindings):
     """Whether bindings carry the owning Graph's validation certificate."""
 
@@ -125,9 +135,7 @@ class HardwareRecordingExecutable(NativeGraphExecutable):
         return self._recording.execute(runtime_args)
 
     def validate_graph_bindings(self, runtime_args):
-        validate = getattr(self._recording, "validate_graph_bindings", None)
-        if validate is not None:
-            validate(runtime_args)
+        validate_recording_bindings(self._recording, runtime_args)
 
     @property
     def runtime_arg_schema(self):

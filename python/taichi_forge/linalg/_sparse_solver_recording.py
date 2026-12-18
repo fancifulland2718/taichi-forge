@@ -9,7 +9,11 @@ from taichi_forge.graph._native_definition import (
     NativeResourceBinding,
     NativeResourceReference,
 )
-from taichi_forge.hardware._native_adapter import native_recording_node, validate_exact_bindings
+from taichi_forge.hardware._native_adapter import (
+    native_recording_node,
+    validate_exact_bindings,
+    validate_recording_bindings,
+)
 from taichi_forge.lang import impl
 from taichi_forge.lang._ndarray import Ndarray
 from taichi_forge.lang.exception import TaichiRuntimeError
@@ -147,7 +151,7 @@ class _HostSparseSolveNode(NativeGraphNode, NativeGraphExecutable):
         self._recording.validate_graph_lifetime()
 
     def validate_graph_bindings(self, runtime_args):
-        self._recording.validate_graph_bindings(runtime_args)
+        validate_recording_bindings(self._recording, runtime_args)
 
     @property
     def runtime_arg_schema(self):
@@ -159,7 +163,9 @@ class _HostSparseSolveNode(NativeGraphNode, NativeGraphExecutable):
 
     @property
     def lifetime_leases(self):
-        return (self._recording,)
+        # The executable owns and validates the recording. Exposing it as a
+        # second graph-wide validator would bypass the node's binding scope.
+        return (self._recording._solver, self._recording._matrix)
 
     @property
     def debug_info(self):

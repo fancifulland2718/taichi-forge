@@ -20,7 +20,7 @@ def test_sparse_direct_aot_cpu_reconstruction_and_explicit_adjoint(tmp_path, mon
 
     def lower(self, context, **kwargs):
         if self.definition.provider == "sparse_direct":
-            assert self.definition is recording._operation
+            assert any(self.definition is item._operation for item in records)
             exported.append(self)
         return original_lower(self, context, **kwargs)
 
@@ -96,6 +96,7 @@ def test_sparse_direct_aot_cpu_reconstruction_and_explicit_adjoint(tmp_path, mon
         solver = ti.linalg.SparseSolver(dtype=dtype, solver_type="LLT", ordering="COLAMD")
         solver.compute(matrix)
         recording = solver.record_solve(rhs="b", solution="x")
+        records = [recording]
         assert recording._definition is solver._definition
         graph_builder = ti.graph.GraphBuilder()
         graph_builder.append_native(recording)
@@ -107,13 +108,23 @@ def test_sparse_direct_aot_cpu_reconstruction_and_explicit_adjoint(tmp_path, mon
         np.testing.assert_allclose(output.to_numpy(), [1, 2, 3], rtol=1e-6)
         suffix = storage_format + ("_f32" if dtype == ti.f32 else "_f64")
         module.add_execution_plan("from_graph_" + suffix, graph)
+        if suffix == "row_major_f64":
+            chain = ti.graph.GraphBuilder()
+            chain.append_native(recording)
+            records.append(solver.record_solve(rhs="x", solution="out"))
+            chain.append_native(records[-1])
+            graph = chain.compile()
+            bindings = dict(b=rhs, x=output, out=ti.ndarray(dtype, 3))
+            graph.run(bindings)
+            np.testing.assert_allclose(bindings["out"].to_numpy(), [2 / 9, 1 / 9, 13 / 9])
+            module.add_execution_plan("chain", graph)
         # Exported factors are independent of later source refactors.
         solver.factorize(matrix)
         with pytest.raises(RuntimeError, match="factor changed"):
             recording.execute(dict(b=rhs, x=output))
         with pytest.raises(RuntimeError, match="factor changed"):
             module.add_execution_plan("stale_" + suffix, graph)
-    assert len(exported) == 6
+    assert len(exported) == 8
     artifact = tmp_path / "sparse_direct.tcm"
     module.archive(str(artifact))
     for mode in ("standalone", "borrowed"):
@@ -127,6 +138,60 @@ def test_sparse_direct_aot_cpu_reconstruction_and_explicit_adjoint(tmp_path, mon
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert "Failed to retire" not in result.stdout + result.stderr
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_sparse_chain_validates_each_node_before_dispatch():
+    @ti.kernel
+    def build(a: ti.types.sparse_matrix_builder()):
+        for i in range(3):
+            a[i, i] += 2
+
+    @ti.kernel
+    def halve(x: ti.types.ndarray(ti.f32, ndim=1), y: ti.types.ndarray(ti.f32, ndim=1)):
+        for i in x:
+            y[i] = 0.5 * x[i]
+
+    builder = ti.linalg.SparseMatrixBuilder(3, 3, max_num_triplets=3)
+    build(builder)
+    matrix = builder.build()
+    solvers = [ti.linalg.SparseSolver(solver_type=kind) for kind in ("LLT", "LDLT", "LU")]
+    for solver in solvers:
+        solver.compute(matrix)
+    args = {name: ti.ndarray(ti.f32, 3) for name in ("rhs", "mid", "out")}
+    first = solvers[0].record_solve(rhs="rhs", solution="mid")
+    with pytest.raises(RuntimeError, match="unexpected out"):
+        first.execute(args)
+    for second in [None, *solvers]:
+        chain = ti.graph.GraphBuilder()
+        chain.append_native(first)
+        if second is None:
+            chain.dispatch(halve, *(ti.graph.Arg(ti.graph.ArgKind.NDARRAY, n, ti.f32, ndim=1) for n in ("mid", "out")))
+        else:
+            chain.append_native(second.record_solve(rhs="mid", solution="out"))
+        graph = chain.compile()
+        frame = graph.bind(args)
+        for scale in (1, 0, -1):
+            expected = np.array([4, 8, 12], np.float32) * scale
+            args["rhs"].from_numpy(expected)
+            for bindings in (args, frame):
+                args["out"].fill(-99)
+                graph.run(bindings)
+                for key, factor in (("rhs", 1), ("mid", 0.5), ("out", 0.25)):
+                    np.testing.assert_allclose(args[key].to_numpy(), expected * factor, rtol=1e-6)
+        args["mid"].fill(-99)
+        invalid = [dict(args, extra=args["rhs"]), dict(rhs=args["rhs"], mid=args["mid"])]
+        if second is not None:
+            invalid.append(dict(args, out=ti.ndarray(ti.f32, 2)))
+        for bad in invalid:
+            for call in (graph.bind, graph.run):
+                with pytest.raises(RuntimeError):
+                    call(bad)
+                np.testing.assert_array_equal(args["mid"].to_numpy(), [-99] * 3)
+    solvers[-1].factorize(matrix)
+    with pytest.raises(RuntimeError, match="factor changed"):
+        graph.run(args)
+    np.testing.assert_array_equal(args["mid"].to_numpy(), [-99] * 3)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
