@@ -871,8 +871,12 @@ class _Resource:
                 self._handle = None
                 return
             runtime.wait()
-            runtime._destroy_resource(self._kind, self._handle)
-            self._handle = None
+            self._retire_idle()
+
+    def _retire_idle(self):
+        """Release an ordinary resource after a wait under its runtime lock."""
+        self._runtime._destroy_resource(self._kind, self._handle)
+        self._handle = None
 
     def __enter__(self):
         self._check()

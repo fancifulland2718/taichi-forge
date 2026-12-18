@@ -30,6 +30,7 @@ from .._dimensions import Extent, evaluate_extent, local_workspace_shape, check_
 from .._static_values import read_static_key, static_key
 
 _construction = ContextVar("forge_definition_owner", default=None)
+_storage_scope = ContextVar("forge_package_storage_scope", default=None)
 _preparation_batches = ContextVar("forge_definition_preparation", default=())
 _ids = itertools.count()
 _DTYPES = ("f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
@@ -45,6 +46,10 @@ def _discard_construction_calls(package, owner, cache):
     cache.clear()
     if getattr(owner, "_forge_package_calls", None) is cache:
         del owner._forge_package_calls
+    _unregister_call_cache(package, cache)
+
+
+def _unregister_call_cache(package, cache):
     for index, registered in enumerate(package._call_caches):
         if registered is cache:
             del package._call_caches[index]
@@ -120,6 +125,62 @@ class _HostAPI(SimpleNamespace):
         # lacked it. In particular, do not select an old JIT allocation fallback
         # through getattr(..., None) after removing the numerical frontend.
         raise RuntimeError(f"Host frontend capability ti.{name} has no Runtime projection")
+
+
+class _PackageStorageScope:
+    """Collect new package storage during construction and retire it explicitly."""
+
+    def __init__(self, package):
+        self.package = package
+        self.arrays = {}
+        self.owners = []
+
+    @contextmanager
+    def capture(self):
+        if self.package is None:
+            raise RuntimeError("Package storage scope is closed")
+        self.package._check()
+        token = _storage_scope.set(self)
+        try:
+            yield
+        finally:
+            _storage_scope.reset(token)
+
+    def close(self):
+        package = self.package
+        if package is None:
+            return
+        runtime = package.runtime
+        with package._call_lock, runtime._lock:
+            if not package._closed:
+                # Free kernel templates bind through per-owner views. Those
+                # caches can otherwise keep entire render targets alive.
+                bindings = [view for owner in self.owners
+                            for view in vars(owner).get("_forge_package_function_contexts", {}).values()]
+                caches = {id(vars(owner).get("_forge_package_calls")) for owner in (*self.owners, *bindings)}
+                # A retained source can also have a call bound to a temporary
+                # destination. Remove just that entry, leaving its peers live.
+                memories = {value._memory for value in self.arrays.values()}
+                calls = [(cache, key, call) for cache in package._call_caches for key, call in cache.items()
+                         if id(cache) in caches or not memories.isdisjoint(call.call._owners)]
+                # The caller has stopped submitting and retired its graphs.
+                # Drain once under the submission lock, then retire ordinary
+                # calls before their workspaces, member views and dense roots.
+                if self.arrays or calls:
+                    runtime.wait()
+                for cache, key, call in calls:
+                    if call.prepared is not None:
+                        call.prepared._retire_idle()
+                    for workspace in call.workspaces:
+                        workspace._memory._retire_idle()
+                    del cache[key]
+                package._call_caches[:] = [cache for cache in package._call_caches if cache]
+                for value in reversed(self.arrays.values()):
+                    value._memory._retire_idle()
+                package._arrays[:] = [a for a in package._arrays if id(a) not in self.arrays]
+            self.owners.clear()
+            self.arrays.clear()
+            self.package = None
 
 
 class _PackageDenseStorage:
@@ -254,6 +315,7 @@ class _ModuleBinding:
         self.host = _HostAPI(
             ui=frontend.ui if frontend is not None else None,
             __version__=frontend.__version__ if frontend is not None else "unknown",
+            package_storage_scope=package.storage_scope,
             ndarray=self.ndarray,
             dense_storage_snapshot=package.dense_storage_snapshot,
             sync=package.runtime.wait,
@@ -351,6 +413,12 @@ class _ModuleBinding:
             },
         )
 
+    def _register_array(self, value):
+        self.package._arrays.append(value)
+        scope = _storage_scope.get()
+        if scope is not None and scope.package is self.package:
+            scope.arrays[id(value)] = value
+
     def ndarray(self, dtype, shape, *, zero_fill=False):
         self.package._check()
         if not isinstance(zero_fill, bool):
@@ -366,7 +434,7 @@ class _ModuleBinding:
         # Match Program ndarray usage for zero-copy Vulkan draw bindings.
         usage = ("storage", "uniform", "vertex", "index", "indirect") if self.package.runtime.arch == "vulkan" else ("storage",)
         value = self.package.runtime.ndarray(dtype, shape, element_shape=element_shape, usage=usage)
-        self.package._arrays.append(value)
+        self._register_array(value)
         construction = _construction.get()
         if construction is not None and construction[0] is self.package:
             construction[1].append(value)
@@ -693,7 +761,7 @@ class _ModuleBinding:
                 if any(bindings[key] != dimensions[key] for key in bindings.keys() & dimensions.keys()):
                     raise ValueError("Shared dimension changed between resource groups")
             group = self.package.runtime.dense_snode_group(contract["schema"], dimensions)
-            self.package._arrays.append(group)
+            self._register_array(group)
             allocated.append(group)
             owner._forge_package_field_groups[group_key] = (group, dict(dimensions))
             for key, value in dimensions.items():
@@ -714,7 +782,7 @@ class _ModuleBinding:
                         selector[1], element["dtype"], element_shape=element_shape, scalar_axes=True
                     )
                     value._forge_package_model_scalar_view = scalar
-                    self.package._arrays.append(scalar)
+                    self._register_array(scalar)
                     allocated.append(scalar)
             else:
                 if element.get("model_tensor"):
@@ -727,7 +795,7 @@ class _ModuleBinding:
                     element_shape[1] if len(element_shape) == 2 else 1,
                     len(element_shape),
                 )
-            self.package._arrays.append(value)
+            self._register_array(value)
             allocated.append(value)
             values[attribute] = value
         condition_paths = {name: tuple(path) for name, path in layout_condition_paths(contract).items()}
@@ -1653,6 +1721,9 @@ def managed_class(package, cls):
             # Do not reset groups or lose allocations needed for failure rollback.
             return original(self, *args, **kwargs)
         self._forge_package_owner = package
+        scope = _storage_scope.get()
+        if scope is not None and scope.package is package:
+            scope.owners.append(self)
         self._forge_package_field_groups = {}
         self._forge_package_layouts = {}
         self._forge_package_member_layouts = {}
@@ -1935,7 +2006,6 @@ class entry:
         cache = getattr(cache_owner, "_forge_package_calls", None)
         if cache is None:
             cache = cache_owner._forge_package_calls = {}
-            package._call_caches.append(cache)
             construction = _construction.get()
             if construction is not None and construction[0] is package:
                 construction[3].callback(_discard_construction_calls, package, cache_owner, cache)
@@ -2035,6 +2105,8 @@ class entry:
                                        argument_specs=contract["arguments"])
                     if previous is not None:
                         previous.close()
+                    if not cache:
+                        package._call_caches.append(cache)
                     cache[self] = ready
                     retained = True
                     # First use keeps the default specialization/preparation.
@@ -2046,7 +2118,9 @@ class entry:
                 else:
                     if previous is not None:
                         previous.close()
-                    cache.pop(self, None)
+                        del cache[self]
+                        if not cache:
+                            _unregister_call_cache(package, cache)
                 if specialize:
                     # Host transfers still happen for every invocation, using
                     # the same specialization without a disposable fixed frame.
@@ -2543,6 +2617,15 @@ class LoadedPackage:
         if not self._entered:
             raise RuntimeError("Enter the package context before resolving Host modules")
         return _ModuleBinding(self).import_module(name)
+
+    def storage_scope(self):
+        """Collect new Host arrays and Fields for independent, explicit retirement.
+
+        Use scope.capture() around construction. Close the scope only after
+        retiring its graphs and stopping all consumers of its allocations.
+        """
+        self._check()
+        return _PackageStorageScope(self)
 
     def dense_storage_snapshot(self):
         """Inspect current native Dense groups owned by this package.

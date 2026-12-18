@@ -6911,6 +6911,66 @@ class Model:
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_retire_view_storage_without_closing_its_source(tmp_path, monkeypatch):
+    import gc
+    import weakref
+
+    package = _source_package(
+        tmp_path, monkeypatch, OWNER_INPUT_SOURCE + """
+def view_storage():
+    return getattr(ti, "package_storage_scope", None)()
+
+def pixels(n):
+    return ti.ndarray(ti.f32, shape=n)
+
+@ti.kernel
+def copy_color(img: ti.types.ndarray(dtype=ti.f32, ndim=1)):
+    for i in img:
+        img[i] = 2.0 * i
+""", initializer="from .model import Model, view_storage, pixels, copy_color\n")
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        source = code.host.Model(5, True)
+        source.step(1.0)
+        source.step(2.0)
+        baseline = len(code._arrays), len(code._call_caches)
+        waits = []
+        wait = runtime.wait
+
+        def count_wait():
+            waits.append(1)
+            return wait()
+
+        monkeypatch.setattr(runtime, "wait", count_wait)
+        for size in (7, 9, 7):
+            storage = code.host.view_storage()
+            with storage.capture():
+                view = code.host.Model(size, False)
+            with storage.capture():
+                pixels = code.host.pixels(size)
+            view.step(3.0)
+            view.step(4.0)
+            code.host.copy_color(pixels)
+            code.host.copy_color(pixels)
+            np.testing.assert_array_equal(pixels.to_numpy(), 2 * np.arange(size))
+            ref = weakref.ref(view.storage)
+            waits.clear()
+            storage.close()
+            storage.close()
+            assert len(waits) == 1
+            with pytest.raises(RuntimeError, match="scope is closed"), storage.capture():
+                pass
+            assert (len(code._arrays), len(code._call_caches)) == baseline
+            with pytest.raises(RuntimeError, match="closed"):
+                pixels.to_numpy()
+            del view, pixels
+            gc.collect()
+            assert ref() is None
+            source.step(5.0)
+            np.testing.assert_array_equal(source.storage.values.to_numpy(), 5 * np.arange(5) + 7)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_host_ui_tokens_do_not_require_ui_runtime(tmp_path, monkeypatch):
     source = """
 import taichi_forge as ti

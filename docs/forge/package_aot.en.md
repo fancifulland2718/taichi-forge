@@ -86,6 +86,8 @@ On a whole-package hit the recipe reports `up to date`. A selective rebuild list
 
 In hybrid mode, retained Host code can use the current Program's GGUI window, layout and input APIs. Keep window creation, events, drawing and destruction on the main thread. A worker may submit or wait through a borrowed Runtime. Stop and join that worker before teardown. Standalone AOT has no desktop frontend, even if Forge is installed. Use offscreen rendering there.
 
+For a temporary view of a persistent simulation, create `scope = package.storage_scope()` on the loaded package. Use `with scope.capture():` around construction and any later allocations the view owns. Retained Host functions can get the same factory with `getattr(ti, "package_storage_scope", None)`. Capture records newly allocated package Fields and ndarrays in the current context. Keep shared allocations outside it. Stop users of these buffers and retire their graphs before calling `scope.close()`. Closing drains the Runtime once for the group, drops affected call bindings and retires its storage. Other owners and the loaded module remain usable.
+
 ```python
 import taichi_forge as ti
 

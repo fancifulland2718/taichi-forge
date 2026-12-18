@@ -9,7 +9,7 @@ from taichi_forge_runtime.aot._package import _ModuleBinding
 
 def _binding(program):
     runtime = SimpleNamespace(arch="x64", wait=lambda: None, _frontend_program=program)
-    return _ModuleBinding(SimpleNamespace(runtime=runtime, dense_storage_snapshot=lambda: None,
+    return _ModuleBinding(SimpleNamespace(runtime=runtime, storage_scope=lambda: None, dense_storage_snapshot=lambda: None,
                                           _rw_texture_formats={}))
 
 

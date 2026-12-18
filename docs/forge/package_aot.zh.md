@@ -86,6 +86,8 @@ Forge 自动跟踪解释器、Forge 安装、可见的 `site-packages`、显式�
 
 混合模式下，保留的 Host 代码可以使用当前 Program 的 GGUI 窗口、布局和输入接口。窗口创建、事件、绘制和销毁留在主线程，后台线程可通过借用的 Runtime 提交或等待。退出前先停止并回收后台线程。独立 AOT 模式即使安装了前端也不提供桌面窗口，请使用离屏渲染。
 
+仿真器长期运行、视图短期使用时，可在加载的包上创建 `scope = package.storage_scope()`，用 `with scope.capture():` 包住视图构造和后续专属分配。保留的 Host 函数可通过 `getattr(ti, "package_storage_scope", None)` 取得相同的工厂。它记录当前上下文中新分配的包内 Field 和 ndarray。共享资源应在范围外分配。先停止使用这些缓冲区并回收相应 Graph，再调用 `scope.close()`。关闭时对这一组资源统一等待一次，清理相关调用绑定和存储，其他对象与模块仍可继续使用。
+
 ```python
 import taichi_forge as ti
 
