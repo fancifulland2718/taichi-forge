@@ -61,7 +61,12 @@ def _split_difference(a, origin, delta):
 @_ti.func
 def _cross_parts(a, da, b, db):
     major = a.cross(b)
-    minor = a.cross(db) + da.cross(b) + da.cross(db)
+    minor = a.cross(db) + da.cross(b)
+    # Finish cancellation of first-order terms before adding the much
+    # smaller low-low product, even under shader reassociation.
+    for k in _ti.static(range(3)):
+        minor[k] = _ti.bit_cast(_ti.bit_cast(minor[k], _ti.i32) & -2, _ti.f32)
+    minor += da.cross(db)
     # A bit boundary keeps fast-math from folding the correction back
     # into the large products. Discard at most one ULP of the correction.
     for k in _ti.static(range(3)):
