@@ -1,8 +1,8 @@
 """Local, double-sided surface roots. Directions need not have unit length."""
 
 import taichi_forge as _ti
+from .._core.compensated import _finish_f32, _split
 from .shapes import _unit
-from .triangle import _cross_parts, _split
 
 
 @_ti.func
@@ -101,6 +101,41 @@ def _surface_offset(o, r):
 
 
 @_ti.func
+def _near_tangent_det(o, d, r):
+    # Keep r*d and o cross d in two parts through the subtraction of
+    # their squared lengths. Rounding either vector first loses the sign.
+    r = _ti.f32(r)
+    oh, ol = _split(o)
+    dh, dl = _split(d)
+    rh = _ti.bit_cast(_ti.bit_cast(r, _ti.i32) & -4096, _ti.f32)
+    x, dx = dh * rh, dh * (r - rh) + dl * r
+    p, q = oh.yzx * dh.zxy, -oh.zxy * dh.yzx
+    dy = oh.cross(dl) + ol.cross(dh)
+    for k in _ti.static(range(3)):
+        x[k] = _finish_f32(x[k])
+        dy[k] = _finish_f32(dy[k])
+    dy += ol.cross(dl)
+    peak = _ti.abs(d).max() * r
+    step = _ti.bit_cast(_ti.bit_cast(peak, _ti.i32) & -8388608, _ti.f32) * (2.0 ** -10)
+    a = _ti.round((x + dx) / step) * step
+    b = _ti.round((p + q + dy) / step) * step
+    u = (x - a) + dx
+    # Subtract the grid value from the larger high product first so
+    # an unrelated small product cannot be swallowed by that sum.
+    left = _ti.abs(p) >= _ti.abs(q)
+    v = _ti.select(left, p, q) - b
+    for k in _ti.static(range(3)):
+        v[k] = _finish_f32(v[k])
+    v += _ti.select(left, q, p)
+    for k in _ti.static(range(3)):
+        v[k] = _finish_f32(v[k])
+    v += dy
+    major = _finish_f32(a.dot(a) - b.dot(b))
+    linear = _finish_f32(major + 2 * (a.dot(u) - b.dot(v)))
+    return linear + (u.dot(u) - v.dot(v))
+
+
+@_ti.func
 def _roots(o, d, r, source: _ti.template() = None, axes: _ti.template() = None):
     # a*t^2 + 2*b*t + c. Compute the discriminant from the
     # perpendicular offset and recover the smaller magnitude root by product.
@@ -119,10 +154,8 @@ def _roots(o, d, r, source: _ti.template() = None, axes: _ti.template() = None):
         # Near tangency the cross-product error grows with the distance
         # along the ray. The filter only selects a compensated evaluation.
         bound = radial + cross2 + abs(b * r) * abs(d).max()
-        if abs(det) <= 1.5e-6 * bound:
-            oh, ol = _split(o)
-            dh, dl = _split(d)
-            det = radial - _cross_parts(oh, ol, dh, dl).norm_sqr()
+        if abs(det) <= 1.5e-6 * bound and radial > 0.0:
+            det = _near_tangent_det(o, d, r)
     return _ti.math.stable.quadratic(a, b, c, det)
 
 

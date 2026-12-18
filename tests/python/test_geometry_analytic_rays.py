@@ -25,6 +25,39 @@ def test_round_rays_near_tangency():
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_round_rays_resolve_small_signed_discriminants():
+    @ti.kernel
+    def hits(src: ti.types.ndarray(ti.f32, ndim=2), out: ti.types.ndarray(ti.i32, ndim=2)):
+        for i in range(src.shape[0]):
+            o = ti.math.vec3(src[i, 0], src[i, 1], 0.)
+            d = ti.math.vec3(src[i, 2], src[i, 3], 0.)
+            r = src[i, 4]
+            out[i, 0] = ti.geometry.ray_sphere(o, d, r, 0., 4096.).valid
+            out[i, 1] = ti.geometry.ray_cylinder(o, d, r, 1., 0., 4096.).valid
+            out[i, 2] = ti.geometry.ray_capsule(o, d, r, 1., 0., 4096.).valid
+
+    # Rational tangents. Use binary direction scales and paired origins
+    # on each parallel, so every sign is known before the f32 calculation.
+    rays, expected = [], []
+    for a, b, c in ((3, 4, 5), (20, 21, 29), (28, 45, 53)):
+        scale = 2.0 ** -c.bit_length()
+        dx, dy, r = a * scale, b * scale, c * scale
+        for dist in (1, 2, 16, 256, 1024):
+            for k in (-4, -2, 0, 2, 4):
+                delta = k * dist * 2.0**-24
+                for speed in (1., 0.543212890625, 1.6875):
+                    for shift in (1, dist):
+                        rays.append([dy - shift * dx + delta, -dx - shift * dy + delta,
+                                     dx * speed, dy * speed, r])
+                        expected.append(int(k <= 0))
+    inputs = np.asarray(rays, dtype="f")
+    np.testing.assert_array_equal(inputs, rays)
+    out = np.empty((len(inputs), 3), "i")
+    hits(inputs, out)
+    np.testing.assert_array_equal(out, np.repeat(np.array(expected)[:, None], 3, axis=1))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_round_rays_near_surface_windows():
     _check_round_surface_windows()
 

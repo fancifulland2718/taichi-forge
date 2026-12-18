@@ -1,6 +1,7 @@
 import taichi_forge as _ti
 
 from .._core.capabilities import has_f64, has_i64, use_f64_projection
+from .._core.compensated import _cross_parts, _split
 
 
 @_ti.func
@@ -37,15 +38,6 @@ def _edges(p, a, b, c, dtype: _ti.template() = _ti.f32):
 
 
 @_ti.func
-def _split(x):
-    # Retain twelve significant bits. Products of two high parts are exact.
-    high = _ti.Vector([0.0, 0.0, 0.0])
-    for k in _ti.static(range(3)):
-        high[k] = _ti.bit_cast(_ti.bit_cast(x[k], _ti.i32) & -4096, _ti.f32)
-    return high, x - high
-
-
-@_ti.func
 def _split_difference(a, origin, delta):
     # Subtract the quantized coordinates in parts. Splitting only the
     # already rounded delta loses bits on rotated or translated inputs.
@@ -56,22 +48,6 @@ def _split_difference(a, origin, delta):
     for k in _ti.static(range(3)):
         coarse[k] = _ti.bit_cast(_ti.bit_cast(coarse[k], _ti.i32) & -2, _ti.f32)
     return h, coarse + (al - ol)
-
-
-@_ti.func
-def _cross_parts(a, da, b, db):
-    major = a.cross(b)
-    minor = a.cross(db) + da.cross(b)
-    # Finish cancellation of first-order terms before adding the much
-    # smaller low-low product, even under shader reassociation.
-    for k in _ti.static(range(3)):
-        minor[k] = _ti.bit_cast(_ti.bit_cast(minor[k], _ti.i32) & -2, _ti.f32)
-    minor += da.cross(db)
-    # A bit boundary keeps fast-math from folding the correction back
-    # into the large products. Discard at most one ULP of the correction.
-    for k in _ti.static(range(3)):
-        minor[k] = _ti.bit_cast(_ti.bit_cast(minor[k], _ti.i32) & -2, _ti.f32)
-    return major + minor
 
 
 @_ti.func

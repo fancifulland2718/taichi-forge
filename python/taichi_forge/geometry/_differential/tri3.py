@@ -2,9 +2,9 @@
 
 import taichi_forge as ti
 
+from .._core.compensated import _cross_parts, _split
 from .._core.storage import _vector_table
 from .._core.support import scatter_add
-from .._queries.triangle import _cross_parts, _split
 
 _Metric = ti.types.struct(area=ti.f32, normal=ti.math.vec3, tangent=ti.math.vec3, g1=ti.math.vec3, g2=ti.math.vec3)
 

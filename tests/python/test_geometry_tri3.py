@@ -60,6 +60,14 @@ def test_local_principal_stretches():
                 assert y[0] == y[1]
             np.testing.assert_allclose(y[3:6], gram[[0, 0, 1], [0, 1, 1]], atol=3.e-7 * np.trace(gram))
             np.testing.assert_allclose(y[6:9], normal / np.linalg.norm(normal), atol=3.e-6)
+    # Det(F.xy) = -h^2. The first-order terms must cancel before
+    # the low product enters the sum, including in Vulkan shaders.
+    for k in range(6, 24):
+        h = 2.0**-k
+        F = np.array([[1, 1 + h], [1 + h, 1 + 2 * h], [0, 0]], "f")
+        y = np.asarray(run(F))
+        assert y[9] == 1 and y[8] == -1
+        np.testing.assert_allclose(y[0] * y[1], h * h, rtol=2e-6, atol=0)
     for x in (np.zeros((3, 2)), np.array([[1., 2.], [3., 6.], [5., 10.]]), np.eye(3, 2) * 1.e30):
         assert not run(x.astype("f"))[9]
 
