@@ -88,6 +88,25 @@ set_target_properties(taichi_forge_vkfft_provider PROPERTIES
 if(UNIX AND NOT APPLE)
     target_link_options(taichi_forge_vkfft_provider PRIVATE "LINKER:--exclude-libs,ALL")
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Header-only dependencies also instantiate default-visible libstdc++
+    # symbols in provider.cpp itself, outside the scope of --exclude-libs.
+    set(_ti_vkfft_exports "${CMAKE_CURRENT_BINARY_DIR}/taichi_forge_vkfft.map")
+    file(GENERATE OUTPUT "${_ti_vkfft_exports}" CONTENT [=[
+{
+  global:
+    taichi_forge_vkfft_provider_query;
+    taichi_forge_vkfft_recipe_query;
+    taichi_forge_vkfft_record_inline;
+    taichi_forge_vkfft_runtime_provider_query;
+  local: *;
+};
+]=])
+    target_link_options(taichi_forge_vkfft_provider PRIVATE
+                        "LINKER:--version-script=${_ti_vkfft_exports}")
+    set_property(TARGET taichi_forge_vkfft_provider APPEND PROPERTY
+                 LINK_DEPENDS "${_ti_vkfft_exports}")
+endif()
 add_dependencies(taichi_forge_vkfft_providers taichi_forge_vkfft_provider)
 
 ti_install_provider_sdk(taichi_forge_vkfft_provider vkfft
