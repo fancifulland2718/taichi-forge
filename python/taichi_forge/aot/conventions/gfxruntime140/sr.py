@@ -27,6 +27,8 @@ class DataType(Enum):
 
 
 def get_data_type_size(dtype: DataType) -> int:
+    if dtype in [DataType.i8, DataType.u8]:
+        return 1
     if dtype in [DataType.f16, DataType.i16, DataType.u16]:
         return 2
     if dtype in [DataType.f32, DataType.i32, DataType.u32]:
@@ -324,10 +326,24 @@ def from_dr_kernel(d: dr.KernelAttributes) -> Kernel:
             else:
                 args += [ArgumentScalar(arg.name, DataType(arg.dtype))]
 
-    assert len(d.ctx_attribs.ret_attribs_vec_) <= 1
-    if len(d.ctx_attribs.ret_attribs_vec_) != 0:
-        dtype = d.ctx_attribs.ret_attribs_vec_[0].dtype
-        rv = ReturnValue(DataType(dtype))
+    ctx = d.ctx_attribs
+    if ctx.ret_attribs_vec_ or ctx.rets_bytes_:
+        unsupported = f"{name}: gfxruntime140 expects a single scalar return with a known layout"
+        if len(ctx.ret_attribs_vec_) != 1:
+            raise ValueError(unsupported)
+        if ctx.rets_type_:
+            members = ctx.rets_type_["content"]["elements_"]
+            if len(members) != 1 or members[0]["offset"] != 0 or members[0]["type"]["type_kind"] != 0:
+                raise ValueError(unsupported)
+            dtype = DataType(members[0]["type"]["content"]["type"])
+        else:
+            attr = ctx.ret_attribs_vec_[0]
+            if attr.is_array or attr.element_shape or attr.index < 0:
+                raise ValueError(unsupported)
+            dtype = DataType(attr.dtype)
+        if get_data_type_size(dtype) != ctx.rets_bytes_:
+            raise ValueError(unsupported)
+        rv = ReturnValue(dtype)
     else:
         rv = None
 

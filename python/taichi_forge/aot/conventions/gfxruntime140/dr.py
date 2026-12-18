@@ -70,8 +70,15 @@ class ContextAttributes:
         self.arg_attribs_vec_.sort(key=lambda x: x.index)
         self.args_bytes_: int = int(args_bytes_)
         self.arr_access: List[int] = [int(x["value"]) for x in arr_access]
-        self.ret_attribs_vec_: List[ArgumentAttributes] = [ArgumentAttributes(x) for x in ret_attribs_vec_]
+        # Gfx serializes returns as a vector, older archives used map entries.
+        self.ret_attribs_vec_: List[ArgumentAttributes] = [
+            ArgumentAttributes(x if "key" in x else {"key": [x["index"]], "value": x})
+            for x in ret_attribs_vec_
+        ]
         self.rets_bytes_: int = int(rets_bytes_)
+        # SPIR-V uses an i32 placeholder in ret_attribs_vec_ for synchronization.
+        # Only the actual result struct describes the type and layout.
+        self.rets_type_ = j.get("rets_type_")
 
 
 @json_data_model

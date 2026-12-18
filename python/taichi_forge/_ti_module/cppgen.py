@@ -38,7 +38,8 @@ def get_arg_dst(i: int, is_named: bool) -> str:
 
 
 def generate_scalar_assign(cls_name: str, i: int, arg_name: str, arg: sr.ArgumentScalar, is_named: bool) -> List[str]:
-    ctype = dtype2ctype[arg.dtype]
+    # TiScalar encodes f16 arguments as float32 bits.
+    ctype = "float" if arg.dtype == sr.DataType.f16 else dtype2ctype[arg.dtype]
 
     out = []
 
@@ -50,7 +51,7 @@ def generate_scalar_assign(cls_name: str, i: int, arg_name: str, arg: sr.Argumen
         out += [
             f'    args_[{i}].name = "{arg_name}";',
         ]
-    if ctype == "float":
+    if arg.dtype == sr.DataType.f32:
         out += [
             f"    {get_arg_dst(i, is_named)}.type = TI_ARGUMENT_TYPE_F32;",
             f"    {get_arg_dst(i, is_named)}.value.f32 = value;",
@@ -64,9 +65,8 @@ def generate_scalar_assign(cls_name: str, i: int, arg_name: str, arg: sr.Argumen
         out += [
             f"    {get_arg_dst(i, is_named)}.type = TI_ARGUMENT_TYPE_SCALAR;",
             f"    {get_arg_dst(i, is_named)}.value.scalar.type = TI_DATA_TYPE_{arg.dtype.name.upper()};",
-            f"    *(({ctype}*)(&{get_arg_dst(i, is_named)}.value.scalar.value)) = value;",
+            f"    std::memcpy(&{get_arg_dst(i, is_named)}.value.scalar.value, &value, sizeof(value));",
         ]
-        assert False, f"{ctype} is not a supported scalar type."
 
     out += [
         "    return *this;",
@@ -146,6 +146,20 @@ def generate_kernel_args_builder(kernel: sr.Kernel) -> List[str]:
     ]
 
     cls_name = f"Kernel_{kernel.name}"
+    if kernel.context.ret is not None:
+        dtype = kernel.context.ret.dtype
+        if dtype == sr.DataType.f16:
+            raise ValueError(f"{kernel.name}: cppgen does not support f16 kernel returns")
+        ctype = dtype2ctype[dtype]
+        out += [
+            f"  {ctype} launch_with_result() const {{",
+            f"    {ctype} result{{}};",
+            "    ti_launch_kernel_with_result_ext(runtime_, kernel_, static_cast<uint32_t>(args_.size()),",
+            "                                     args_.data(), 0, nullptr, sizeof(result), &result);",
+            "    return result;",
+            "  }",
+            "",
+        ]
     for i, arg in enumerate(kernel.context.args):
         arg_name = arg.name if arg.name else f"arg{i}"
         if isinstance(arg, sr.ArgumentScalar):
@@ -273,7 +287,8 @@ def generate_header(m: GfxRuntime140, module_name: str, namespace: str, tcm: Opt
         "#pragma once",
         "#include <vector>",
         "#include <string>",
-        "#include <taichi/cpp/taichi_forge.hpp>",
+        "#include <cstring>",
+        "#include <taichi/cpp/taichi.hpp>",
         "",
     ]
 

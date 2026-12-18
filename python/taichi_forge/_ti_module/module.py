@@ -119,7 +119,7 @@ def module_build_impl(a):
                 else:
                     raise ValueError(f"Unsupported template type: {type(v)}")
                 template_args[k] = value
-        m.add_kernel(record.kernel, template_args)
+        m.add_kernel(record.kernel, template_args, name=record.name)
     print()
 
     if module_path.name.endswith(".tcm"):
