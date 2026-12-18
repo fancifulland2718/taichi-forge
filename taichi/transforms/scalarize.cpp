@@ -157,11 +157,31 @@ class Scalarize : public BasicStmtVisitor {
       if (matrix_ptr_stmt->origin->template is<MatrixInitStmt>()) {
         auto matrix_init_stmt =
             matrix_ptr_stmt->origin->template as<MatrixInitStmt>();
-        TI_ASSERT(matrix_ptr_stmt->offset->template is<ConstStmt>());
-        auto offset_stmt = matrix_ptr_stmt->offset->template as<ConstStmt>();
-        int offset = offset_stmt->val.val_int32();
-
-        stmt->replace_usages_with(matrix_init_stmt->values[offset]);
+        const auto &lanes = matrix_init_stmt->values;
+        Stmt *offset = matrix_ptr_stmt->offset;
+        Stmt *value = nullptr;
+        if (auto index = offset->cast<ConstStmt>()) {
+          value = lanes[index->val.val_int32()];
+        } else {
+          // A split AD stack has independent scalar tops. Gather from that
+          // snapshot before the next pop, without a temporary tensor store.
+          value = lanes.front();
+          for (size_t i = 1; i < lanes.size(); ++i) {
+            auto index =
+                std::make_unique<ConstStmt>(TypedConstant(offset->ret_type, i));
+            auto match = std::make_unique<BinaryOpStmt>(
+                BinaryOpType::cmp_eq, offset, index.get());
+            match->ret_type = PrimitiveType::u1;
+            auto select = std::make_unique<TernaryOpStmt>(
+                TernaryOpType::select, match.get(), lanes[i], value);
+            select->ret_type = stmt->ret_type;
+            value = select.get();
+            delayed_modifier_.insert_before(stmt, std::move(index));
+            delayed_modifier_.insert_before(stmt, std::move(match));
+            delayed_modifier_.insert_before(stmt, std::move(select));
+          }
+        }
+        immediate_modifier_.replace_usages_with(stmt, value);
         delayed_modifier_.erase(stmt);
       }
     }
