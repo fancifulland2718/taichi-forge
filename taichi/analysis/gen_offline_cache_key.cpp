@@ -22,6 +22,7 @@ enum class ExprOpCode : std::uint8_t {
 #undef PER_EXPRESSION
   RepeatedMatrixOperand,
   ScalarizedFieldIndex,
+  InvocationSeededRandom,
 };
 
 enum class StmtOpCode : std::uint8_t {
@@ -121,7 +122,10 @@ class ASTSerializer : public IRVisitor, public ExpressionVisitor {
   }
 
   void visit(RandExpression *expr) override {
-    emit(ExprOpCode::RandExpression);
+    // A cached SPIR-V shader embeds its RNG prologue. Keep unrelated
+    // kernels and target-neutral leaf identities reusable across this change.
+    emit(portable_leaf_ ? ExprOpCode::RandExpression
+                        : ExprOpCode::InvocationSeededRandom);
     emit(expr->dt);
   }
 
