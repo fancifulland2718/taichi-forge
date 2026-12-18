@@ -398,6 +398,16 @@ class Ndarray:
     def get_type(self):
         return NdarrayTypeMetadata(self.element_type, self.shape, self.grad is not None)
 
+    def storage_signature(self):
+        """Return an opaque, process-local key for this live array binding.
+
+        Compare while retaining the array. Replacing storage or changing its
+        layout invalidates the key. Writes do not. No device data is read.
+        """
+        self._check_runtime()
+        return (self._runtime_binding_token, id(self.arr), self.layout, self.dtype,
+                self.element_type, self.shape, tuple(self.arr.total_shape()), id(self.grad))
+
     @property
     def element_shape(self):
         """Gets ndarray element shape.

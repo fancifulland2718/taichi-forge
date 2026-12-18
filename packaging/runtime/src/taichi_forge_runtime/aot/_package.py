@@ -326,8 +326,10 @@ class _ModuleBinding:
             },
         )
 
-    def ndarray(self, dtype, shape):
+    def ndarray(self, dtype, shape, *, zero_fill=False):
         self.package._check()
+        if not isinstance(zero_fill, bool):
+            raise TypeError("zero_fill must be a bool")
         element_shape = ()
         if isinstance(dtype, _ElementType):
             if dtype.package is not self.package:
@@ -343,6 +345,10 @@ class _ModuleBinding:
         construction = _construction.get()
         if construction is not None and construction[0] is self.package:
             construction[1].append(value)
+        # Match scoped allocations: LLVM already clears fresh storage.
+        # Vulkan scratch (including inactive output planes) needs no transfer.
+        if zero_fill and self.package.runtime.arch == "vulkan":
+            value.write(bytes(value.nbytes))
         return value
 
     def arch(self, name):
@@ -372,12 +378,7 @@ class _ModuleBinding:
             element = {**element, "dtype": policy["if_true" if selected else "if_false"]}
         if actual != expected or self.element_spec(dtype) != element:
             raise ValueError("Scoped array type or shape changed before allocation")
-        value = self.ndarray(dtype, actual)
-        # LLVM's allocation path already zeroes fresh storage. Vulkan's generic
-        # C-API allocation does not promise initialization; perform it once here.
-        if member["initialization"] == "zero" and self.package.runtime.arch == "vulkan":
-            value.write(bytes(value.nbytes))
-        return value
+        return self.ndarray(dtype, actual, zero_fill=member["initialization"] == "zero")
 
     def tensor(self, values, dt=None):
         from ._package_values import HostTensor

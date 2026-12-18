@@ -963,6 +963,17 @@ class NdArray:
     def nbytes(self):
         return self._memory.size
 
+    def storage_signature(self):
+        """Opaque binding key for this live array, independent of its contents.
+
+        Retain the array while comparing keys. This host metadata query neither
+        reads device data nor waits for queued work.
+        """
+        memory = self._memory
+        memory._check()
+        return (id(self), id(memory), id(memory._runtime),
+                self.dtype, self.shape, self.element_shape, self.nbytes)
+
     def _descriptor(self, runtime):
         if self._memory._runtime is not runtime:
             raise ValueError("An ndarray belongs to a different AOT runtime")
