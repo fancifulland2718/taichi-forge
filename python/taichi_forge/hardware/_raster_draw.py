@@ -99,6 +99,11 @@ class PreparedRasterDraw:
         source_dims = len(vertices.shape) - (1 if isinstance(vertices, np.ndarray) else 0)
         if count <= 0 or source_dims != 1:
             raise ValueError("RasterPass requires nonempty one-dimensional vertex/center storage")
+        if self.has_host_upload:
+            vertices = self._host_attribute(vertices, count, (2, 3))
+            for name, widths in (("normals", (3,)), ("per_vertex_color", (3, 4)), ("per_vertex_radius", ())):
+                if name in args:
+                    args[name] = self._host_attribute(args[name], count, widths)
         vbo = ti.Vector.ndarray(12, ti.f32, count)
         self._owned_arrays.append(vbo)
         self._buffers = {"vertices": vbo}
@@ -201,6 +206,19 @@ class PreparedRasterDraw:
         # Compilation and allocation must finish before Graph.submit's batch.
         self._compiled_updates.append(freeze_array_template_call(kernel, args))
         self._updates.append((kernel, args))
+
+    def _host_attribute(self, source, count, widths):
+        if not isinstance(source, np.ndarray):
+            return source
+        if source.dtype != np.float32 or source.shape not in (
+            tuple((count, width) for width in widths) if widths else ((count,),)
+        ):
+            raise ValueError("RasterPass host attributes require matching float32 vertex rows")
+        target = ti.Vector.ndarray(source.shape[1], ti.f32, count) if widths else ti.ndarray(ti.f32, count)
+        self._owned_arrays.append(target)
+        self._updates.append((target.from_numpy, (source,)))
+        self._compiled_updates.append(None)
+        return target
 
     def _buffer(self, source, *, transforms):
         if source is None:
