@@ -290,17 +290,34 @@ class _BVH(_Heap):
                     hit = self.surface._consider(p, positions, i, hit, with_delta)
                     best = _ti.cast(hit.distance_squared, _ti.f32)
             if ascend:
-                while node > 1:
-                    if pending & 1:
-                        pending -= 1
-                        node = node ^ 1
+                # GPU lanes can return from different depths. Skip the empty
+                # levels together for closest points. Keep the scalar walk
+                # for CPU and the existing ray path.
+                if _ti.static(not ray and _ti.cfg.arch in (_ti.cuda, _ti.vulkan)):
+                    while True:
+                        if pending == 0:
+                            node = 0
+                            break
+                        # The lowest set bit locates the nearest pending sibling.
+                        # Depth <= 30 keeps both masks and heap indices positive.
+                        skip = 31 - _ti.math.clz(pending & -pending)
+                        node = (node >> skip) ^ 1
+                        pending = (pending >> skip) - 1
                         # A nearer sibling may have tightened the bound.
                         if self._bound(node, p, d, t_min, ray) <= best:
                             break
-                    node = node >> 1
-                    pending = pending >> 1
-                if node == 1:
-                    node = 0
+                else:
+                    while node > 1:
+                        if pending & 1:
+                            pending -= 1
+                            node = node ^ 1
+                            # A nearer sibling may have tightened the bound.
+                            if self._bound(node, p, d, t_min, ray) <= best:
+                                break
+                        node = node >> 1
+                        pending = pending >> 1
+                    if node == 1:
+                        node = 0
         if _ti.static(count):
             return hit, nodes, leaves
         return hit
