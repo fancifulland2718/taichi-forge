@@ -11,6 +11,20 @@ from .._core.storage import _positions
 from .morton import _axis_bits, morton30
 
 
+@_ti.func
+def _descend(tree: _ti.template(), node, pending, p, d, t_min, ray: _ti.template(), best):
+    left, right = node * 2, node * 2 + 1
+    dl = tree._bound(left, p, d, t_min, ray)
+    dr = tree._bound(right, p, d, t_min, ray)
+    # One bit per descent says whether to try the sibling on return.
+    # Its index is recovered from the heap. A rejected pair stays put.
+    moved = _ti.min(dl, dr) <= best
+    if moved:
+        pending = pending * 2 + _ti.cast(_ti.max(dl, dr) <= best, _ti.i32)
+        node = _ti.select(dl <= dr, left, right)
+    return node, pending, moved
+
+
 def _morton_order(centers):
     """Stable 30-bit Morton sort. Equal keys keep the surface table order."""
     low = centers.min(axis=0)
@@ -428,19 +442,24 @@ class _BVH(_Heap):
             best = _ti.cast(hit.distance_squared, _ti.f32)
         nodes, leaves = 0, 0
         node, pending = 1, 0
+        group_descent = _ti.static(not ray and _ti.cfg.arch in (_ti.cuda, _ti.vulkan))
         while node > 0:
             if _ti.static(count):
                 nodes += 1
             ascend = True
+            if _ti.static(group_descent):
+                # Group internal visits so lanes at different depths can
+                # reconverge before the more expensive triangle projection.
+                while node < self._n:
+                    node, pending, moved = _descend(self, node, pending, p, d, t_min, ray, best)
+                    if not moved:
+                        break
+                    if _ti.static(count):
+                        nodes += 1
             if node < self._n:
-                left, right = node * 2, node * 2 + 1
-                dl, dr = self._bound(left, p, d, t_min, ray), self._bound(right, p, d, t_min, ray)
-                if _ti.min(dl, dr) <= best:
-                    # One bit per descent says whether to try the sibling
-                    # on return. Its index is recovered from the heap.
-                    pending = pending * 2 + _ti.cast(_ti.max(dl, dr) <= best, _ti.i32)
-                    node = _ti.select(dl <= dr, left, right)
-                    ascend = False
+                if _ti.static(not group_descent):
+                    node, pending, moved = _descend(self, node, pending, p, d, t_min, ray, best)
+                    ascend = not moved
             else:
                 i = self._order[node - self._n]
                 if _ti.static(count):

@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import taichi_forge as ti
 from taichi_forge.geometry._index.bvh import _BVH as _geo_BVH
+from taichi_forge.geometry._queries.triangle import _empty_hit as _geo_empty_hit
 from tests import test_utils
 from tests.python.test_geometry import ARCHS, _ell, _reference
 
@@ -217,6 +218,24 @@ def test_deep_equal_bounds():
     tree.rebuild(mesh.positions)
     np.testing.assert_array_equal(tree._order.to_numpy(), order)
     np.testing.assert_array_equal(tie().to_numpy(), [0, 0])
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False, fast_math=False)
+def test_grouped_projection_counts_pruning_and_ties():
+    # Unequal depths, identical bounds. Each internal node must count
+    # exactly once even when several levels are visited in one descent.
+    n = 257
+    mesh = ti.Mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.tile([0, 1, 2], (n, 1)))
+    tree = mesh.faces.build_bvh(mesh.positions)
+
+    @ti.kernel
+    def inspect(radius: ti.f32) -> ti.math.ivec3:
+        p = ti.math.vec3(0.25, 0.25, 0.5)
+        hit, nodes, leaves = tree._walk(p, mesh.positions, _geo_empty_hit(radius), False, p, 0.0, False, True)
+        return ti.math.ivec3(hit.index, nodes, leaves)
+
+    np.testing.assert_array_equal(inspect(0.5).to_numpy(), [0, 2 * n - 1, n])
+    np.testing.assert_array_equal(inspect(0.25).to_numpy(), [-1, 1, 0])
 
 
 def test_depth_guard():
