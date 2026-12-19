@@ -66,6 +66,8 @@ void Window::init(Program *prog, const AppConfig &config) {
 
 bool Window::show() {
   if (config_.show_window) {
+    // Polling can resize the swapchain after the caller populated the GUI.
+    const bool pending_widgets = !drawn_frame_ && gui_ && gui_->has_widgets();
     WindowBase::show();
     if (!is_running()) {
       return false;
@@ -83,6 +85,14 @@ bool Window::show() {
     }
     if (renderer_->swap_chain().needs_swapchain_recreate()) {
       resize();
+    }
+    if (pending_widgets && !gui_->has_widgets()) {
+      // A format or slot-count change required fresh ImGui resources.
+      // Never present just the background of the caller's composed frame.
+      renderer_->discard_pending_frame();
+      record_display_frame_dropped();
+      prepare_for_next_frame();
+      return false;
     }
   }
   if (!drawn_frame_) {
@@ -202,7 +212,6 @@ void Window::resize() {
   if (vulkan_gui) {
     vulkan_gui->validate_retirement();
     vulkan_gui->retire_draw_readers();
-    vulkan_gui->end_frame();
   }
   renderer_->wait_for_in_flight_frames();
   renderer_->app_context().config.width = width;
@@ -222,8 +231,12 @@ void Window::resize() {
   config_.width = width;
   config_.height = height;
   if (rebuild_gui) {
+    // Compatible resources retain an in-progress CPU frame. A cold rebuild
+    // ends it and starts an empty one. Refresh empty frames for the new size.
     renderer_->prepare_gui(*vulkan_gui);
-    vulkan_gui->prepare_for_next_frame();
+    if (drawn_frame_ || !vulkan_gui->has_widgets()) {
+      vulkan_gui->prepare_for_next_frame();
+    }
   }
 }
 

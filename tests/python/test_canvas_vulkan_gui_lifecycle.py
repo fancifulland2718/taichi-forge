@@ -217,6 +217,19 @@ def test_selected_gui_win32_resize_minimize_restore():
             assert image.shape[:2] == shape
             _assert_text_and_background(image, 1)
 
+        # The application may already have composed its frame when a resize
+        # callback arrives. Check that exact frame before queuing any new UI.
+        for shape in [(384, 288), (320, 240)]:
+            def resize_after_widgets():
+                _widgets(fixture.gui, (1, 0, 0))
+                native.resize_client(*shape)
+                _pump_until(fixture.window, lambda: tuple(fixture.window.get_window_shape()) == shape,
+                            f"mid-frame resize did not reach {shape}")
+
+            image = fixture.capture(visible=True, widgets=resize_after_widgets)
+            assert image.shape[:2] == shape
+            _assert_text_and_background(image, 0)
+
         # Retained image + populated GUI CPU frame must be dropped while
         # minimized, without consuming another source/copy prefix.
         dropped = fixture.canvas.repeat_frame()
@@ -239,3 +252,33 @@ def test_selected_gui_win32_resize_minimize_restore():
         if fixture is not None:
             fixture.close()
         domain.close()
+
+
+@pytest.mark.skipif(os.name != "nt" or os.environ.get("TI_TEST_VISIBLE_GUI") != "1",
+                    reason="explicit opt-in Win32 visible qualification")
+@pytest.mark.skipif(not core.GGUI_AVAILABLE, reason="GGUI not available")
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_image_with_pending_gui_survives_win32_resize():
+    shape = (320, 240)
+    pixels = ti.Vector.field(3, dtype=ti.f32, shape=shape)
+    pixels.fill(tuple(float(x) for x in BACKGROUND[:3]))
+    ti.sync()
+    title = f"Forge CUDA resize {os.getpid()} {uuid.uuid4().hex}"
+    window = ti.ui.Window(title, shape, show_window=True, vsync=False)
+    try:
+        native = OwnWin32Window(title)
+        canvas, gui = window.get_canvas(), window.get_gui()
+        for index, target in enumerate((shape, (384, 288), (416, 320), (384, 288), shape)):
+            channel = index % 3
+            canvas.set_image(pixels)
+            _widgets(gui, tuple(int(i == channel) for i in range(3)))
+            if index:
+                native.resize_client(*target)
+                _pump_until(window, lambda: tuple(window.get_window_shape()) == target,
+                            f"mid-frame resize did not reach {target}")
+            image = window.get_image_buffer_as_numpy()
+            assert image.shape[:2] == target
+            assert window.show()
+            _assert_text_and_background(image, channel)
+    finally:
+        window.destroy()
