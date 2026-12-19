@@ -83,6 +83,39 @@ def test_f32_extrema_scaling_and_gradient_validity():
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)
+def test_grid_rays_f32_rounded_knot_is_not_a_touch():
+    field = ti.field(ti.f32, shape=(2, 2, 3))
+    query = GridRays(field, 0.0, 1.0, inside_high=False, precision="f32")
+
+    @ti.kernel
+    def cast(x: ti.f32, y: ti.f32, a: ti.f32, b: ti.f32) -> ti.i32:
+        return query.event(ti.math.vec3(x, y, 0), ti.math.vec3(0, 0, 1), a, b).kind
+
+    # Two bilinear patches from a sampled sphere. At z=1 the exact
+    # interpolants have opposite signs, but both can round to zero.
+    for x, y, center, sign in [
+        (0.3499917984, 0.6922898293, [[0.023962745, -0.0037386224], [0.01095, -0.017704813]], 1),
+        (0.7868199348, 0.448923111, [[0.012150151, 0.029745953], [-0.013845137, 0.0048952647]], -1),
+    ]:
+        x, y = float(np.float32(x)), float(np.float32(y))
+        surface = np.asarray(center, dtype="f")
+        assert np.sign([1 - x, x] @ surface.astype(float) @ [1 - y, y]) == sign
+        samples = np.full((2, 2, 3), 0.01, dtype="f")
+        samples[:, :, 1] = surface
+        field.from_numpy(samples)
+        for a, b in [(0, 2), (0, 1), (1, 2)]:
+            assert cast(x, y, a, b) == query.UNCERTAIN
+
+    samples[:, :, 1] = 0
+    field.from_numpy(samples)
+    assert cast(x, y, 0, 2) == query.TOUCH
+    assert cast(x, y, 0, 1) == query.ENDPOINT
+    samples[:, :, 2] = 0
+    field.from_numpy(samples)
+    assert cast(x, y, 0, 2) == query.LEVEL
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
 def test_grid_rays_keep_small_isovalue_at_off_center_saddles():
     x, y, _ = np.indices((2,) * 3)
     field = ti.field(ti.f32, shape=(2,) * 3)

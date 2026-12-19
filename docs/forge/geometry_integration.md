@@ -174,6 +174,11 @@ MISS. Stop on negative INVALID, EXHAUSTED or UNCERTAIN. Only use a
 gradient when gradient_valid is set. The default precision is native f64.
 Explicit f32 uses fewer bisections and a wider uncertainty screen. It
 rescales extreme cell values by a common power of two for root isolation.
+If the f32 interpolant at a segment boundary rounds to the level while
+off-level corners contribute, the query reports UNCERTAIN. This can
+include exact cancellations. For a definitive retry use native f64, when
+available, with the original interval, data and ordinal. Check the new
+status too. Boundaries supported entirely by level samples remain eligible.
 Near a stationary point it samples the original corners again from registers
 and centers the local polynomial at the extremum. The returned gradient
 retains its physical units. Validity requires all contributing samples

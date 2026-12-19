@@ -65,6 +65,17 @@ def _stationary_sample(v, x, peak, scale, level):
 
 
 @ti.func
+def _ambiguous_zero(v, x, level):
+    # An exact knot on a level face is safe. A weighted sum of off-level
+    # samples can round to zero even when the ray misses the surface.
+    active = False
+    for k in ti.static(range(8)):
+        opposite = ti.math.vec3(1 - k // 4, 1 - k // 2 % 2, 1 - k % 2)
+        active = active or (v[k] != level and (x != opposite).all())
+    return active
+
+
+@ti.func
 def _bisect(c, a, b, fa, steps: ti.template()):
     left, right = a, b
     for _ in range(steps):
@@ -234,7 +245,15 @@ class GridRays:
                 last += value * y[0] * y[1] * y[2]
             # Screening band for ill-conditioned signs, not a root tolerance.
             eps = peak * self.real(self.band)
-            if ti.abs(c).max() == 0.0:
+            uncertain = False
+            if ti.static(self.real == ti.f32):
+                if c[0] == 0.0:
+                    uncertain = _ambiguous_zero(v, f, ti.f32(self.level))
+                if last == 0.0:
+                    uncertain = uncertain or _ambiguous_zero(v, g, ti.f32(self.level))
+            if uncertain:
+                h.kind = UNCERTAIN
+            elif ti.abs(c).max() == 0.0:
                 if not h.pending:
                     h.begin, h.owner, h.pending = start, cell, 1
             else:
