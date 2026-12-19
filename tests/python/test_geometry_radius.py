@@ -162,3 +162,52 @@ def test_cached_graph_requires_fresh_edges():
     graph.run({"out": out})
     m.check(cached=True)
     np.testing.assert_array_equal(out.to_numpy(), [0, 10, 20, 0])
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_move_reuses_only_a_current_directory():
+    x = np.array([[0.25, 0], [1.5, 0], [4.25, 0], [5.5, 0]], "f")
+    g = np.zeros(len(x), "i")
+    ids = np.arange(len(x), dtype="i")
+    m = RadiusIndex(len(x), 2, 1.0, capacity=12)
+    m.rebuild(x, g, ids)
+    assert m.cache() == 0
+    field = ti.Vector.field(2, ti.f32, shape=len(x))
+    installs = []
+    install = m._install
+
+    def record_install():
+        installs.append(True)
+        install()
+
+    m._install = record_install
+    # No cell changes, but the two points are now neighbors.
+    x[0, 0] = 0.75
+    field.from_numpy(x)
+    m.move(field)
+    assert not installs
+    with pytest.raises(ValueError, match="stale"):
+        m.check(cached=True)
+    verify(m, x, g, ids)
+
+    # Copy a valid crossing and an invalid row together. Correcting just
+    # the invalid row can leave all stored cells equal to the next input.
+    x[0, 0] = 4.5
+    bad = x.copy()
+    bad[-1, 1] = np.inf
+    field.from_numpy(bad)
+    with pytest.raises(ValueError, match="invalid"):
+        m.move(field)
+    assert not m.cached[None]
+    with pytest.raises(ValueError, match="invalid"):
+        m.cache()
+    field.from_numpy(x)
+    m.move(field)
+    assert len(installs) == 1
+    verify(m, x, g, ids)
+
+    x[2, 1] = -0.25
+    field.from_numpy(x)
+    m.move(field)
+    assert len(installs) == 2
+    verify(m, x, g, ids)

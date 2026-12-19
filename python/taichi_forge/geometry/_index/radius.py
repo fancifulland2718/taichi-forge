@@ -9,6 +9,11 @@ import taichi_forge as ti
 from .._core.capabilities import has_f64, has_i64
 
 
+# Per-copy reduction priorities, distinct from published snapshot errors.
+_REINDEX = 1
+_INVALID_POSITION = 2
+
+
 @ti.data_oriented
 class RadiusIndex:
     """Build from host f32 positions. Consume rows inside kernels until the next rebuild.
@@ -80,8 +85,6 @@ class RadiusIndex:
 
     def move(self, positions):
         """Update only coordinates from a same-order vec field. Preserve group and ID."""
-        self.cached[None] = 0
-        self.status[None] = 1
         if (
             not self._bound
             or not isinstance(positions, ti.Field)
@@ -90,31 +93,50 @@ class RadiusIndex:
             or getattr(positions, "n", 0) != self.dim
             or getattr(positions, "m", 0) != 1
         ):
+            self.cached[None] = 0
+            self.status[None] = 1
             raise ValueError("expected a bound index and matching vec field")
-        self.status[None] = 0
-        self._copy_positions(positions)
-        self.check()
-        self.status[None] = 1
-        self._install()
+        try:
+            state = self._copy_positions(positions)
+        except Exception:
+            # A rejected launch must not leave an older CSR usable.
+            self.cached[None] = 0
+            self.status[None] = 1
+            raise
+        if state == _INVALID_POSITION:
+            self.check()
+        elif state == _REINDEX:
+            self._install()
 
     @ti.kernel
-    def _copy_positions(self, positions: ti.template()):
+    def _copy_positions(self, positions: ti.template()) -> ti.i32:
+        # A change of cell requires sorting. Invalid coordinates take priority.
+        state = 0
         for i in range(self.n):
             p = positions[i]
             for k in ti.static(range(self.dim)):
                 bits = ti.bit_cast(p[k], ti.u32) & ti.u32(0x7FFFFFFF)
                 v = ti.floor(ti.cast(p[k], ti.f64) / self.width)
                 if bits >= ti.u32(0x7F800000) or (bits > 0 and bits < ti.u32(0x00800000)) or ti.abs(v) >= 2**29:
-                    ti.atomic_max(self.status[None], 1)
+                    ti.atomic_max(state, _INVALID_POSITION)
                 else:
-                    self.cell[i][k] = ti.cast(v, ti.i32)
+                    cell = ti.cast(v, ti.i32)
+                    if self.cell[i][k] != cell:
+                        ti.atomic_max(state, _REINDEX)
+                        self.cell[i][k] = cell
             self.x[i] = p
+        # A failed update may have partially changed the cell field. Rebuild
+        # its directory on recovery even if the next copy changes no cells.
+        if self.status[None] != 0:
+            state = ti.max(state, _REINDEX)
+        self.status[None] = ti.cast(state != 0, ti.i32)
+        self.cached[None] = 0
+        return state
 
     def _install(self):
         self._encode()
         ti.algorithms.sort(self.key, self.order, method=self.method, workspace=self.sort)
         self._ranges()
-        self.status[None] = 0
 
     @ti.func
     def _hash(self, c, g):
@@ -141,6 +163,7 @@ class RadiusIndex:
                 self.start[h] = i
             if i == self.n - 1 or self.key[ti.min(i + 1, self.n - 1)] != self.key[i]:
                 self.stop[h] = i + 1
+        self.status[None] = 0
 
     @ti.func
     def bucket(self, i, slot):
