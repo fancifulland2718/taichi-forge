@@ -140,8 +140,15 @@ class BoxIndex(_Heap):
                     source = self._ids[row]
                 # All matches are needed. Always visit the left subtree first,
                 # so the heap path itself records all pending right siblings.
-                while node & 1:
-                    node >>= 1
+                if ti.static(ti.cfg.arch in (ti.cuda, ti.vulkan)):
+                    # Trailing right edges lead to completed subtrees. Skip
+                    # all of them before moving to the next right sibling.
+                    path = ti.cast(node, ti.u32)
+                    ones = ti.math.popcnt(path & ~(path + ti.u32(1)))
+                    node >>= ti.cast(ones, ti.i32)
+                else:
+                    while node & 1:
+                        node >>= 1
                 if node:
                     node += 1
         return ti.Struct(cursor=node, row=row, source=source, near=near, visited=visited)

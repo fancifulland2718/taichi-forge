@@ -54,7 +54,8 @@ def test_all_matches():
                 out[i, k, 0] = total
 
     rng = np.random.default_rng(481)
-    for n in (1, 3, 5, 15, 16, 17, 63, 64, 65):
+    # Include a deeper, incomplete heap with long runs of right edges.
+    for n in (1, 3, 5, 15, 16, 17, 63, 64, 65, 513):
         x = np.zeros((n, 2, 3), "f")
         x[:, :, 0] = rng.integers(-4, 5, (n, 1))
         x[:, 1, 0] += 0.5
