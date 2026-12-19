@@ -7,6 +7,12 @@ from tests import test_utils
 from tests.python.test_geometry import ARCHS
 
 
+def test_turning_angle_exports():
+    from taichi_forge.geometry._differential import rod
+
+    assert ti.geometry.turning_angle is ti.geometry.curve.turning_angle is rod.turning_angle
+
+
 def _reference(points):
     e, f = np.diff(points, axis=0)
     angle = np.arctan2(np.linalg.norm(np.cross(e, f)), e @ f)

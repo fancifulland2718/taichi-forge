@@ -2,10 +2,7 @@
 
 import taichi_forge as ti
 
-
-@ti.func
-def _finite(x):
-    return (ti.bit_cast(x, ti.i32) & 0x7F800000) != 0x7F800000
+from .._core.scalar import finite_f32 as _finite
 
 
 @ti.func
