@@ -588,6 +588,45 @@ def test_ordinary_parameter_frames_retain_pending_use_after_ticket_close(tmp_pat
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pageable_upload_is_visible_to_nonblocking_cuda_graph(tmp_path):
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def sample(source: ti.types.ndarray(ti.f64, 2), out: ti.types.ndarray(ti.f64, 1)):
+        for i in range(out.shape[0]):
+            out[i] = source[i, 2]
+
+    module = ti.aot.Module()
+    module.add_kernel(sample)
+    module.add_execution_plan(
+        "read_column", ti.aot.ExecutionPlan([dict(kind="kernel", entry="sample", arguments=["source", "out"])])
+    )
+    path = tmp_path / "sample.tcm"
+    module.archive(str(path))
+    ti.reset()
+
+    rows = 131072
+    versions = [np.full((rows, 3), v, dtype=np.float64).tobytes() for v in (1, 2, 3)]
+    with Runtime("cuda") as runtime, runtime.load_module(path) as loaded:
+        source = runtime.ndarray("f64", (rows, 3))
+        out = runtime.ndarray("f64", rows)
+        with runtime.execution_domain() as domain, loaded.prepare_execution(
+            "read_column", dict(source=source, out=out), execution_domain=domain
+        ) as call:
+            call.initialize()
+            assert call.info["execution_kind"] == "cuda_graph"
+            # A pageable write must finish before an unrelated stream can
+            # consume it. Only wait for the reader, never between write/submit.
+            for i in range(32):
+                source.write(versions[i % len(versions)])
+                ticket = call.submit()
+                ticket.wait()
+                ticket.close()
+                np.testing.assert_array_equal(np.frombuffer(out.read(), np.float64), i % len(versions) + 1)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_runtime_wait_completes_retained_ordinary_prepared_replay(tmp_path):
     import ctypes as C
     from taichi_forge_runtime.aot import Runtime

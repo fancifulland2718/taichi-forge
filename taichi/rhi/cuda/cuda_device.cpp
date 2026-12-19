@@ -373,6 +373,13 @@ RhiResult CudaDevice::upload_data(DevicePtr *device_ptr,
   }
   auto context_guard = CUDAContext::get_instance().get_guard();
 
+  // Pin every destination until the batch completes. Check all ranges before
+  // enqueueing anything and keep the common single upload allocation-free.
+  using Lease = AllocationRegistry<AllocationRecord>::Lease;
+  Lease single;
+  std::vector<Lease> batch(num_alloc > 1 ? num_alloc : 0);
+  Lease *leases = batch.empty() ? &single : batch.data();
+  bool nonempty = false;
   for (int i = 0; i < num_alloc; i++) {
     if (device_ptr[i].device != this || !data[i]) {
       return RhiResult::invalid_usage;
@@ -384,12 +391,32 @@ RhiResult CudaDevice::upload_data(DevicePtr *device_ptr,
         (size[i] != 0 && lease->ptr == nullptr)) {
       return RhiResult::invalid_usage;
     }
-    if (size[i] != 0) {
-      CUDADriver::get_instance().memcpy_host_to_device(
-          static_cast<uint8_t *>(lease->ptr) + device_ptr[i].offset,
-          const_cast<void *>(data[i]), size[i]);
-    }
+    leases[i] = std::move(lease);
+    nonempty |= size[i] != 0;
   }
+  if (!nonempty) {
+    return RhiResult::success;
+  }
+
+  // cuMemcpyHtoD_v2 can return after staging pageable host data, before
+  // the DMA finishes. Nonblocking streams do not inherit default-stream
+  // ordering. Complete that stream without holding the driver submission lock.
+  auto &driver = CUDADriver::get_instance();
+  auto &wait = driver.stream_synchronize;
+  try {
+    for (int i = 0; i < num_alloc; i++) {
+      if (size[i] != 0) {
+        driver.memcpy_host_to_device(
+            static_cast<uint8_t *>(leases[i]->ptr) + device_ptr[i].offset,
+            const_cast<void *>(data[i]), size[i]);
+      }
+    }
+  } catch (...) {
+    // Drain any earlier copies before releasing leases. Keep the copy error.
+    wait.call_concurrent(nullptr);
+    throw;
+  }
+  wait.check_result(wait.call_concurrent(nullptr));
   return RhiResult::success;
 } catch (...) {
   return cuda_transfer_failure(error);

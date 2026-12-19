@@ -99,11 +99,13 @@ TEST(CUDAContext, TransferErrorsReachTheCallerAndAllowRetry) {
       CUDADriver &driver;
       decltype(upload) up;
       decltype(readback) down;
+      decltype(driver.stream_synchronize) sync;
       ~Restore() {
         driver.memcpy_host_to_device = up;
         driver.memcpy_device_to_host = down;
+        driver.stream_synchronize = sync;
       }
-    } restore{driver, upload, readback};
+    } restore{driver, upload, readback, driver.stream_synchronize};
     auto fail_copy = +[](void *, void *, size_t) -> uint32_t { return 2; };
     driver.memcpy_host_to_device.set(reinterpret_cast<void *>(fail_copy));
     driver.memcpy_device_to_host.set(reinterpret_cast<void *>(fail_copy));
@@ -124,6 +126,46 @@ TEST(CUDAContext, TransferErrorsReachTheCallerAndAllowRetry) {
     };
     check(upload_data(device, &ptr, &source, &bytes), "cuMemcpyHtoD");
     check(readback_data(device, &ptr, &dest, &bytes), "cuMemcpyDtoH");
+
+    // Isolate the completion boundary from DMA timing. A zero-byte batch
+    // does not wait. A later failed copy must drain earlier successful ones.
+    static int copies, waits, fail_at;
+    copies = waits = fail_at = 0;
+    auto copy = +[](void *, void *, size_t) -> uint32_t {
+      return ++copies == fail_at ? 2 : 0;
+    };
+    auto wait = +[](void *stream) -> uint32_t {
+      ++waits;
+      return stream ? 1 : 0;
+    };
+    driver.memcpy_host_to_device.set(reinterpret_cast<void *>(copy));
+    driver.stream_synchronize.set(reinterpret_cast<void *>(wait));
+    DevicePtr pointers[] = {ptr, ptr};
+    const void *inputs[] = {source, source};
+    size_t sizes[] = {0, 0};
+    EXPECT_EQ(device.upload_data(pointers, inputs, sizes, 0),
+              RhiResult::success);
+    EXPECT_EQ(device.upload_data(pointers, inputs, sizes, 2),
+              RhiResult::success);
+    sizes[0] = bytes;
+    sizes[1] = bytes + 1;
+    EXPECT_EQ(device.upload_data(pointers, inputs, sizes, 2),
+              RhiResult::invalid_usage);
+    EXPECT_EQ(copies, 0);
+    EXPECT_EQ(waits, 0);
+    sizes[1] = bytes;
+    EXPECT_EQ(device.upload_data(pointers, inputs, sizes, 2),
+              RhiResult::success);
+    EXPECT_EQ(copies, 2);
+    EXPECT_EQ(waits, 1);
+    fail_at = copies + 2;
+    EXPECT_EQ(device.upload_data(pointers, inputs, sizes, 2),
+              RhiResult::out_of_memory);
+    EXPECT_EQ(copies, 4);
+    EXPECT_EQ(waits, 2);
+    auto fail_wait = +[](void *) -> uint32_t { return 2; };
+    driver.stream_synchronize.set(reinterpret_cast<void *>(fail_wait));
+    check(upload_data(device, &ptr, &source, &bytes), "cuStreamSynchronize");
   }
   EXPECT_EQ(device.upload_data(&ptr, &source, &bytes), RhiResult::success);
   EXPECT_EQ(device.readback_data(&ptr, &dest, &bytes), RhiResult::success);
