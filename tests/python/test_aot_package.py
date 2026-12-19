@@ -36814,8 +36814,64 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     reference, _ = export("clean", tmp_path / "independent")
     assert files(removed) == files(reference)
 
+def test_frozen_inherited_method_requires_matching_origins(monkeypatch):
+    from types import ModuleType, SimpleNamespace
+    from taichi_forge_build._root_update import complete_method_slice
+
+    module = ModuleType("method_scope")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    wrapper = SimpleNamespace(_is_classkernel=True, _primal=SimpleNamespace(template_slot_locations=[0]))
+    module.Base = type("Base", (), {"step": wrapper})
+    module.Child = type("Child", (module.Base,), {})
+    base, child = "method_scope.Base.step", "method_scope.Child.step"
+    actions = [base, child]
+
+    def view(*symbols):
+        return SimpleNamespace(manifest={"entries": {
+            s: {"definitions": [child], "arguments": [{"kind": "value"}]} for s in symbols}})
+
+    old, part = view("a"), view("b", "c")
+    deps = {"origins": {base: ["a"]}}
+    current = {"origins": {base: ["b", "c"]}}
+    assert complete_method_slice(old, part, actions, deps, current)
+    assert not complete_method_slice(old, part, actions, deps, {"origins": {}})
+    module.Child.step = SimpleNamespace(_is_classkernel=True, _primal=wrapper._primal)
+    assert not complete_method_slice(old, part, actions, deps, current)
+    module.Child = type("Child", (), {"step": wrapper})
+    assert not complete_method_slice(old, part, actions, deps, current)
+
+
+def test_frozen_method_resources_require_complete_target_projection():
+    from taichi_forge_build._root_update import _check_method_resources
+
+    a, b = [["A", "x"]], [["B", "y", "choices"], [1, 3]]
+    old = {"device_resources": {"cuda": [a, b], "x64": [a]}}
+    part = {"owners": {"B": {}}, "device_resources": {"cuda": [b]}}
+    _check_method_resources(old, part)
+    for changed in ({}, {"cuda": [a, b]}, {"cuda": [b], "x64": [b]}, {"cuda": [[b[0], [3]]]}):
+        with pytest.raises(ValueError, match="device resources"):
+            _check_method_resources(old, dict(part, device_resources=changed))
+
+
+def test_frozen_method_layouts_resolve_local_indices_and_reject_changes():
+    from taichi_forge_build._root_update import _check_method_layouts
+
+    def layouts(indices, types):
+        return json.dumps({"version": 1, "types": types,
+                           "layouts": [{"key": name, "value": i} for name, i in indices]})
+
+    old = layouts([("A", 0), ("B", 1)], ["left", "right"])
+    _check_method_layouts(old, layouts([("B", 0)], ["right"]))
+    for names, types in (([("B", 0)], ["left"]), ([("C", 0)], ["right"]), ([("B", -1)], ["right"]),
+                         ([("B", 0), ("B", 0)], ["right"]), ([("B", 0)], ["right", "left"])):
+        with pytest.raises(ValueError):
+            _check_method_layouts(old, layouts(names, types))
+
+
+
 @pytest.mark.parametrize(("public_variants", "change_guard", "helper"),
-                         [(False, False, False), (True, False, False), (True, True, False), (True, True, True)])
+                         [(False, False, False), (True, False, False), (True, True, False), (True, True, True),
+                          (True, True, "inherited")])
 def test_frozen_method_resource_change_uses_public_variants_or_owning_root(tmp_path, monkeypatch, public_variants,
                                                                           change_guard, helper):
     import os
@@ -36853,6 +36909,13 @@ class Meter:
     if helper:
         baseline = baseline.replace("    @ti.kernel\n    def read", "    @ti.func\n    def evaluate")
         baseline += "    @ti.kernel\n    def read(self) -> ti.i32:\n        return self.evaluate()\n"
+    if helper == "inherited":
+        # Register the bound method on Meter. Its defining mixin is outside
+        # the public roots and has no stand-alone dispatch entries.
+        owner, methods = baseline.split("    @ti.func")
+        meter.write_text("from controls import Controls\n" + owner.replace("class Meter:", "class Meter(Controls):"))
+        meter = source / "controls.py"
+        baseline = "import taichi_forge as ti\nclass Controls:\n    @ti.func" + methods
     meter.write_text(baseline)
     peer_import = "from meter import Meter\n" if helper else ""
     (source / "peer.py").write_text(peer_import + "import taichi_forge as ti\n@ti.kernel\ndef value() -> ti.i32:\n    return 2\n")
@@ -36886,7 +36949,8 @@ class Meter:
     edited = export("edited", cache)
     action, target = ("rebuilt_kernel", "meter.Meter.read") if public_variants else ("rebuilt_public_root", "meter")
     if helper:
-        action, target = "rebuilt_helpers", ["meter.Meter.evaluate"]
+        name = "controls.Controls.evaluate" if helper == "inherited" else "meter.Meter.evaluate"
+        action, target = "rebuilt_helpers", [name]
     counts = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
     assert counts[action] == target
     assert "reused_declaration_modules" not in counts

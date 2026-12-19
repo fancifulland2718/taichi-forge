@@ -482,13 +482,17 @@ def rebuild(work, request, recovery):
                     # its rejected configurations. A change in their partition can
                     # replace these families together without compiling them again.
                     family_definitions = set(actions) | set(helpers)
+                    # Helpers may live next to a public module or in an
+                    # inherited implementation. Only the concrete receivers
+                    # register these bound methods in the public package.
+                    receivers = {n for row in part.manifest["entries"].values() for n in row["definitions"]}
                     public = [r for r in old.manifest["module_roots"]
-                              if all(_root_update.belongs(n, r) for n in family_definitions)]
-                    if len(public) != 1:
+                              if all(_root_update.belongs(n, r) for n in receivers)]
+                    if not receivers or len(public) != 1:
                         raise
-                    family_root, = public
+                    family_root = sorted(set(modules) | set(public))
                     try:
-                        if not _root_update.complete_method_slice(old, part, actions):
+                        if not _root_update.complete_method_slice(old, part, actions, deps, current_deps):
                             raise SliceUnavailable("Incomplete ordinary method families in the selected build")
                         ownership = _root_update.plan(old, family_root, deps, family_definitions)
                     except ValueError as error:

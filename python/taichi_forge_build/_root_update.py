@@ -170,41 +170,110 @@ def _symbols(manifest, owns):
     return owned, targets
 
 
-def _check_shared_tables(manifest, root):
+def _named_layouts(data):
+    """Resolve package-local type numbers before comparing named ndarray layouts."""
+    doc = json.loads(data)
+    if (not isinstance(doc, dict) or doc.keys() != {"version", "types", "layouts"} or doc["version"] != 1
+            or not isinstance(doc["types"], list) or not isinstance(doc["layouts"], list)):
+        raise ValueError("Unsupported array layout table")
+    result = {}
+    used = set()
+    for row in doc["layouts"]:
+        name, index = row["key"], row["value"]
+        if (row.keys() != {"key", "value"} or not isinstance(name, str) or not name or name in result
+                or type(index) is not int
+                or not 0 <= index < len(doc["types"])):
+            raise ValueError("Invalid array layout binding")
+        result[name] = doc["types"][index]
+        used.add(index)
+    if len(used) != len(doc["types"]):
+        raise ValueError("Unreferenced array layout type")
+    return result
+
+
+def _check_method_layouts(before, after):
+    layouts = _named_layouts(before)
+    if any(k not in layouts or layouts[k] != v for k, v in _named_layouts(after).items()):
+        raise ValueError("Changed method array layout")
+
+
+def _check_method_resources(prior, new):
+    """Device overrides are ordered edits to owner schemas, across all targets."""
+    owners = new.get("owners", {})
+    before, after = (m.get("device_resources", {}) for m in (prior, new))
+    for target in before.keys() | after.keys():
+        expected = [row for row in before.get(target, ()) if row[0][0] in owners]
+        if expected != after.get(target, []):
+            raise ValueError("Changed method device resources for " + target)
+
+
+def _check_shared_tables(manifest, root, definitions=None):
     # These objects are collected by shared context and native storage builders.
     # Their ownership need not coincide with the defining Python module.
     for table in ("device_resources", "native_storage_groups", "host_contexts"):
+        if table == "device_resources" and definitions is not None:
+            # Checked by owner in link, including drops on a whole target.
+            continue
         data = json.dumps(manifest.get(table, {}))
         if any(('"' + name + '.') in data for name in (root if isinstance(root, list) else [root])):
             raise ValueError("Public root uses package-wide " + table)
 
 
-def complete_method_slice(old, part, actions):
+def complete_method_slice(old, part, actions, deps, current_deps):
     """Ordinary bound kernels with value arguments need no external template caller."""
     import inspect
     import sys
 
     names = set(actions)
+    methods = {}
     for name in names:
         module, cls, method = name.rsplit(".", 2)
         owner = getattr(sys.modules.get(module), cls, None)
+        if not isinstance(owner, type):
+            return False
         wrapper = inspect.getattr_static(owner, method, None)
         primal = getattr(wrapper, "_primal", None)
         if not getattr(wrapper, "_is_classkernel", False) or primal is None or primal.template_slot_locations != [0]:
             return False
+        methods[name] = (owner, wrapper)
+    concrete = None
     for view in (old, part):
         m = view.manifest
         if names.intersection(m.get("function_entries", {})) or names.intersection(m.get("closure_entries", {})):
             return False
         observed = set()
-        for row in m["entries"].values():
+        # Do not expand capture and admission recipes for unrelated kernels.
+        for row in entry_headers(m).values():
             uses = names.intersection(row["definitions"])
             if uses:
                 if any(a["kind"] != "value" for a in row["arguments"]):
                     return False
                 observed.update(uses)
-        if names - observed:
+        if concrete is not None and concrete != observed:
             return False
+        concrete = observed
+    # Captures and rejections name the defining mixin, but dispatch records
+    # name the concrete receivers. Verify all of its registered callers in
+    # both builds, including the inherited implementation identity.
+    for name in names - concrete:
+        base, wrapper = methods[name]
+        registered = None
+        for view, index in ((old, deps), (part, current_deps)):
+            callers = index["origins"].get(name)
+            if not callers:
+                return False
+            observed = set()
+            for symbol in callers:
+                for receiver in entry_headers(view.manifest)[symbol]["definitions"]:
+                    if receiver not in concrete:
+                        return False
+                    owner, method = methods[receiver]
+                    if method is not wrapper or base not in owner.__mro__[1:]:
+                        return False
+                    observed.add(receiver)
+            if not observed or registered is not None and registered != observed:
+                return False
+            registered = observed
     return True
 
 
@@ -220,7 +289,7 @@ def plan(old, root, deps, definitions=None):
     if any(owns(name) and any(not owns(deps["missing"][p]) for p in proofs)
            for name, proofs in deps["rejected"].items()):
         raise ValueError("A retained rejection depends on the public root")
-    _check_shared_tables(old.manifest, root)
+    _check_shared_tables(old.manifest, root, definitions)
     # Graphs, value layouts, storage accessors and extensions can also name
     # kernels. The entry linker currently owns only ordinary dispatch records.
     tokens = {s.encode() for s in targets}
@@ -355,8 +424,12 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
                     pos = next((i for i, r in enumerate(rows) if module(r) > scope), len(rows))
                     rows[pos:pos] = after
             m[table] = rows
-    _check_shared_tables(new, root)
+    _check_shared_tables(new, root, definitions)
+    if definitions is not None:
+        _check_method_resources(prior, new)
     for table in ("device_resources", "native_storage_groups", "host_contexts"):
+        if table == "device_resources" and definitions is not None:
+            continue
         for key, value in new.get(table, {}).items():
             shared = prior.get(table, {}).get(key)
             if table == "host_contexts" and value.get("application_module") and shared is not None:
@@ -424,6 +497,9 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
         if name in entry_tables or name in ("unified_abi.json", "__content__") or name.startswith(entry_records):
             continue
         if key != old.index["members"].get(name):
+            if definitions is not None and name == "array_layouts.json" and name in old.index["members"]:
+                _check_method_layouts(old.read(name), part.read(name))
+                continue
             raise ValueError("Changed shared native table " + name)
 
     def metadata(name):
