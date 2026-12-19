@@ -162,3 +162,30 @@ def test_stored_extent_before_normalization():
                 sample = f.sample(xy, clamp=clamp).check()
                 np.testing.assert_equal(sample["covered"], inside)
                 np.testing.assert_equal(np.isfinite(sample["height"]), inside | clamp)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_sample_components_follow_query_order():
+    heights = np.array([[0, 2, 4], [4, 6, 8], [8, 10, 12]], "f")
+    field = Heightfield(heights, (0, 2), (0, 2))
+    xy = np.array([[0.25, 0.5], [1.75, 0.75], [1, 2], [3, 1.5]], "f")
+    for linear in (False, True):
+        data = field.sample(xy, linear=linear, clamp=True).check()
+        np.testing.assert_array_equal(data["height"], [2.5, 6.5, 10, 10])
+        np.testing.assert_array_equal(data["gradient"], [[2, 4]] * 4)
+        np.testing.assert_array_equal(data["covered"], [True, True, True, False])
+        np.testing.assert_array_equal(data["cell"], [[0, 0], [0, 1], [1, 1], [1, 1]])
+        np.testing.assert_array_equal(data["face"], [0, 3, 6, 7] if linear else [-1] * 4)
+        first = (
+            [[0.25, 0.25, 0.5, 0], [0, 0.25, 0.25, 0.5]]
+            if linear
+            else [[0.375, 0.125, 0.375, 0.125], [0.0625, 0.1875, 0.1875, 0.5625]]
+        )
+        np.testing.assert_array_equal(
+            data["weights"], first + [[0, 0, 1, 0], [0, 0.5, 0, 0.5]]
+        )
+        outside = field.sample(xy[-1:], linear=linear).check()
+        for name in ("height", "gradient", "weights"):
+            assert np.isnan(outside[name]).all()
+        np.testing.assert_array_equal(outside["cell"], [[-1, -1]])
+        np.testing.assert_array_equal(outside["face"], [-1])

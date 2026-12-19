@@ -497,21 +497,24 @@ class Heightfield:
                     face += 1
                     w = ti.Vector([ti.f64(0.0), 1 - v, 1 - u, u + v - 1])
                     du, dv = z[3] - z[2], z[3] - z[1]
-            out[k, 0], out[k, 1], out[k, 2] = w.dot(z), du / dx, dv / dy
-            out[k, 3], out[k, 4], out[k, 5], out[k, 6] = (
+            out[0, k], out[1, k], out[2, k] = w.dot(z), du / dx, dv / dy
+            out[3, k], out[4, k], out[5, k], out[6, k] = (
                 j,
                 i,
                 face,
                 ti.cast(okx and oky, ti.i32),
             )
             for m in ti.static(range(4)):
-                out[k, m + 7] = w[m]
+                out[m + 7, k] = w[m]
 
     def sample(self, rows, *, linear=False, clamp=False):
         self.check()
         q = _rows(rows, 2)
-        out = np.empty((len(q), 11))
+        # Adjacent GPU threads write adjacent values for each component.
+        # Return the same per-query views without a host-side copy.
+        out = np.empty((11, len(q)))
         self._sample(q, out, linear)
+        out = out.T
         covered = out[:, 6] != 0
         if not clamp:
             out[~covered, :3] = np.nan
@@ -522,7 +525,7 @@ class Heightfield:
             dict(
                 height=out[:, 0],
                 gradient=out[:, 1:3],
-                cell=out[:, 3:5].astype("i"),
+                cell=out[:, 3:5].astype("i", order="C"),
                 face=out[:, 5].astype("i"),
                 covered=covered,
                 weights=out[:, 7:],
