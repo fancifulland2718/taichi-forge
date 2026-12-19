@@ -714,27 +714,7 @@ class AotModuleImpl : public aot::Module {
 
   std::unique_ptr<aot::CompiledGraph> get_graph(
       const std::string &name) override {
-    auto it = graphs_.find(name);
-    if (it == graphs_.end()) {
-      TI_DEBUG("Cannot find graph {}", name);
-      return nullptr;
-    }
-
-    std::vector<aot::CompiledDispatch> dispatches;
-    for (auto &dispatch : it->second.dispatches) {
-      auto *kernel = get_kernel(dispatch.kernel_name);
-      if (kernel == nullptr) {
-        throw aot::ArtifactLoadError("Graph references missing kernel: " +
-                                     dispatch.kernel_name);
-      }
-      aot::CompiledDispatch loaded;
-      loaded.kernel_name = dispatch.kernel_name;
-      loaded.symbolic_args = dispatch.symbolic_args;
-      loaded.compiled_kernel = kernel;
-      dispatches.push_back(std::move(loaded));
-    }
-    aot::CompiledGraph graph{dispatches};
-    return std::make_unique<aot::CompiledGraph>(std::move(graph));
+    return aot::bind_exported_graph(*this, graphs_, name);
   }
 
   size_t get_root_size() const override {

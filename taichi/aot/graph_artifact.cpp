@@ -1,4 +1,5 @@
 #include "taichi/aot/graph_artifact.h"
+#include "taichi/aot/module_loader.h"
 #include "taichi/aot/struct_layout.h"
 
 #include <filesystem>
@@ -218,6 +219,47 @@ bool load_struct_graph_artifact(const io::VirtualDir &directory,
   }
   graphs = std::move(artifact.graphs);
   return true;
+}
+
+GraphMap load_binary_graph_artifact(const io::VirtualDir &directory) {
+  GraphMap graphs;
+  size_t size = 0;
+  if (load_struct_graph_artifact(directory, graphs) ||
+      !directory.get_file_size("graphs.tcb", size)) {
+    return graphs;
+  }
+
+  std::vector<uint8_t> bytes(size);
+  if (size < sizeof(size_t) ||
+      directory.load_file("graphs.tcb", bytes.data(), size) != size ||
+      !read_from_binary(graphs, bytes.data(), size)) {
+    throw ArtifactLoadError("Invalid LLVM AOT Graph metadata");
+  }
+  return graphs;
+}
+
+std::unique_ptr<CompiledGraph> bind_exported_graph(Module &owner,
+                                                   const GraphMap &graphs,
+                                                   const std::string &name) {
+  const auto found = graphs.find(name);
+  if (found == graphs.end()) {
+    TI_DEBUG("Cannot find graph {}", name);
+    return nullptr;
+  }
+  std::vector<CompiledDispatch> dispatches;
+  dispatches.reserve(found->second.dispatches.size());
+  for (const auto &entry : found->second.dispatches) {
+    auto *kernel = owner.get_kernel(entry.kernel_name);
+    if (!kernel) {
+      throw ArtifactLoadError("Graph references missing kernel: " +
+                              entry.kernel_name);
+    }
+    auto &loaded = dispatches.emplace_back();
+    loaded.kernel_name = entry.kernel_name;
+    loaded.symbolic_args = entry.symbolic_args;
+    loaded.compiled_kernel = kernel;
+  }
+  return std::make_unique<CompiledGraph>(std::move(dispatches));
 }
 
 }  // namespace taichi::lang::aot

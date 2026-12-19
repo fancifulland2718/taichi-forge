@@ -267,15 +267,7 @@ LlvmAotModule::LlvmAotModule(
   snode_tree_ids_ = cache_reader_->get_snode_tree_ids();
   kernel_tree_dependencies_ = cache_reader_->get_kernel_tree_dependencies();
 
-  if (!aot::load_struct_graph_artifact(*directory_, graphs_)) {
-    size_t graph_size = 0;
-    if (directory_->get_file_size("graphs.tcb", graph_size)) {
-      const auto bytes = read_artifact(*directory_, "graphs.tcb");
-      TI_ERROR_IF(bytes.size() < sizeof(size_t) ||
-                      !read_from_binary(graphs_, bytes.data(), bytes.size()),
-                  "Invalid LLVM AOT Graph metadata");
-    }
-  }
+  graphs_ = aot::load_binary_graph_artifact(*directory_);
   const bool relocatable =
       is_relocatable_aot_resource_binding(metadata.resource_binding);
   const bool exact_lists = metadata.resource_binding == "list_v1";
@@ -1228,24 +1220,7 @@ std::unique_ptr<aot::Field> LlvmAotModule::make_new_field(
 
 std::unique_ptr<aot::CompiledGraph> LlvmAotModule::get_graph(
     const std::string &name) {
-  auto it = graphs_.find(name);
-  if (it == graphs_.end()) {
-    TI_DEBUG("Cannot find graph {}", name);
-    return nullptr;
-  }
-
-  std::vector<aot::CompiledDispatch> dispatches;
-  for (auto &dispatch : it->second.dispatches) {
-    aot::CompiledDispatch loaded;
-    loaded.kernel_name = dispatch.kernel_name;
-    loaded.symbolic_args = dispatch.symbolic_args;
-    loaded.compiled_kernel = get_kernel(dispatch.kernel_name);
-    dispatches.push_back(std::move(loaded));
-  }
-
-  aot::CompiledGraph graph = aot::CompiledGraph({dispatches});
-
-  return std::make_unique<aot::CompiledGraph>(std::move(graph));
+  return aot::bind_exported_graph(*this, graphs_, name);
 }
 
 void LlvmAotModule::initialize_snode_tree(const LLVM::SNodeTreeLayout &field,

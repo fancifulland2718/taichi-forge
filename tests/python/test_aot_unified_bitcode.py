@@ -39,6 +39,57 @@ def test_unified_cpu_export_without_standalone_runtime(tmp_path):
     assert output.to_numpy().tolist() == [3, 4, 5, 6]
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_cgraph_owns_loaded_dispatches(tmp_path):
+    """Restore exported CGraphs and resolve each entry in the current module."""
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def add(x: ti.types.ndarray(ti.i32, 1), value: ti.i32):
+        for i in x:
+            x[i] += value
+
+    @ti.kernel
+    def double_in_place(x: ti.types.ndarray(ti.i32, 1)):
+        for i in x:
+            x[i] *= 2
+
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "numbers", ti.i32, ndim=1)
+    value = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "amount", ti.i32)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(add, x, value)
+    builder.dispatch(double_in_place, x)
+    builder.dispatch(add, x, value)
+    package = ti.aot.Module(artifact_format="unified-bitcode-library")
+    # Mix an aliased public kernel with a graph-only dependency.
+    package.add_kernel(add, name="exposed")
+    package.add_graph("step", builder.compile())
+    path = tmp_path / "graph.tcm"
+    package.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    with Runtime(arch) as runtime, closing(runtime.ndarray("i32", (5,))) as data:
+        expected = np.arange(5, dtype=np.int32)
+        data.write(expected.tobytes())
+        with runtime.load_module(path) as module:
+            entry = module.graph("step")
+            entry.bind(dict(numbers=data, amount=3))()
+            runtime.wait()
+            expected = 2 * expected + 9
+            np.testing.assert_array_equal(np.frombuffer(data.read(), np.int32), expected)
+        with runtime.load_module(path) as module:
+            with module.graph("step").prepare(dict(numbers=data, amount=-1)) as call:
+                for _ in range(2):
+                    call.run()
+                    runtime.wait()
+                    expected = 2 * expected - 3
+                    np.testing.assert_array_equal(np.frombuffer(data.read(), np.int32), expected)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_unified_preserves_remainder_sign_and_unordered_comparison(tmp_path):
     from contextlib import ExitStack, closing

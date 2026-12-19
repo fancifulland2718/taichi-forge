@@ -7,6 +7,7 @@
 #include "taichi_core_impl.h"
 #include "argument_binding.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
+#include "taichi/aot/graph_artifact.h"
 #include "taichi/aot/specialization.h"
 #include "taichi/codegen/llvm/unified_kernel_reader.h"
 #include "taichi/ir/analysis.h"
@@ -421,6 +422,7 @@ struct StoragePrototype {
 
 struct UnifiedLibrary {
   SelectedDirectory directory;
+  const aot::GraphMap graphs;
   const bool exact_products;
   std::map<std::string, DenseSNodeSchema> schemas;
   std::vector<std::string> layouts;
@@ -429,6 +431,7 @@ struct UnifiedLibrary {
 
   UnifiedLibrary(std::shared_ptr<const VirtualDir> dir, Arch arch)
       : directory(std::move(dir), arch),
+        graphs(aot::load_binary_graph_artifact(directory)),
         exact_products(arch == Arch::cuda &&
                        get_environ_config("TI_AOT_EXPERIMENTAL_EXACT_PRODUCTS") == 1) {
     size_t size;
@@ -503,6 +506,11 @@ class UnifiedModule final : public aot::Module {
     if (!library_->layouts.empty() && runtime_.arch == Arch::cuda)
       dynamic_cast<cuda::KernelLauncher &>(*launcher_).enable_sparse_graph_replay();
 #endif
+  }
+
+  std::unique_ptr<aot::CompiledGraph> get_graph(
+      const std::string &name) override {
+    return aot::bind_exported_graph(*this, library_->graphs, name);
   }
 
   std::unique_ptr<UnifiedModule> bind_storage(TreeDimensions dimensions) {

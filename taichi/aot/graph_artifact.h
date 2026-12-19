@@ -45,4 +45,16 @@ void write_struct_graph_artifact(const GraphMap &graphs,
 bool load_struct_graph_artifact(const io::VirtualDir &directory,
                                 GraphMap &graphs);
 
+class Module;
+
+// LLVM and unified archives use a binary dispatch table unless a versioned
+// logical schema is present. GFX uses its own JSON fallback.
+GraphMap load_binary_graph_artifact(const io::VirtualDir &directory);
+
+// Only metadata may be shared. Resolve kernels through the owning module so
+// storage bindings and execution backends cannot leak across instances.
+std::unique_ptr<CompiledGraph> bind_exported_graph(Module &owner,
+                                                   const GraphMap &graphs,
+                                                   const std::string &name);
+
 }  // namespace taichi::lang::aot
