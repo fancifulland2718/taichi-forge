@@ -3,9 +3,11 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import time
+from zipfile import ZipFile
 
 import pytest
 import taichi_forge as ti
@@ -141,3 +143,52 @@ def test_aot_simt_exchange_shared_storage_and_downstream_gradient(tmp_path):
         ),
         encoding="utf-8",
     )
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_block_sync_storage_buffer_semantics(tmp_path):
+    assert ti.simt.block.SPIRV_SYNC_STORAGE_BUFFER
+
+    @ti.kernel
+    def exchange(buf: ti.types.ndarray(ti.i32, 1)):
+        ti.loop_config(block_dim=64)
+        for i in range(64):
+            buf[ti.simt.block.thread_idx()] = ti.simt.block.global_thread_idx() + 1
+            ti.simt.block.sync()
+            buf[64 + i] = buf[63 - i]
+
+    buf = ti.ndarray(ti.i32, shape=128)
+    exchange(buf)
+    assert buf.to_numpy()[64:].tolist() == list(range(64, 0, -1))
+
+    # A lockstep device can pass the numerical exchange even with a missing
+    # storage-buffer fence. Check the generated OpControlBarrier operands.
+    module = ti.aot.Module()
+    # The workgroup intrinsics take no array pointers and must preserve
+    # compiler-proven affine arguments, as required by dense components.
+    exemplar = ti.ndarray(ti.i32, shape=256)
+    view = ti.experimental.ndarray_view(exemplar, slices=slice(0, 256, 2))
+    module.add_kernel(exchange, template_args={"buf": view})
+    artifact = tmp_path / "exchange.tcm"
+    module.archive(str(artifact))
+    barriers = []
+    with ZipFile(artifact) as archive:
+        kernels = json.loads(archive.read("metadata.json"))["kernels"]
+        assert len(kernels) == 1 and kernels[0]["runtime_affine_arrays"] == [[0]]
+        for name in archive.namelist():
+            if not name.endswith(".spv"):
+                continue
+            data = archive.read(name)
+            words = struct.unpack(f"<{len(data) // 4}I", data)
+            constants = {}
+            offset = 5
+            while offset < len(words):
+                size, opcode = words[offset] >> 16, words[offset] & 0xFFFF
+                assert size and offset + size <= len(words)
+                if opcode == 43 and size == 4:  # OpConstant, 32 bits
+                    constants[words[offset + 2]] = words[offset + 3]
+                if opcode == 224:  # OpControlBarrier
+                    barriers.append(tuple(constants[x] for x in words[offset + 1 : offset + size]))
+                offset += size
+    # Workgroup scopes, AcquireRelease | UniformMemory | WorkgroupMemory.
+    assert (2, 2, 0x8 | 0x40 | 0x100) in barriers, barriers

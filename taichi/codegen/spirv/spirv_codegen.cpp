@@ -5313,12 +5313,15 @@ class TaskCodegen : public IRVisitor {
         "subgroupShuffleXor"};
 
     if (stmt->func_name == "workgroupBarrier") {
+      // block.sync() also publishes field and ndarray writes across lanes.
+      // SPIR-V groups storage buffers under UniformMemory.
       ir_->make_inst(
           spv::OpControlBarrier,
           ir_->int_immediate_number(ir_->i32_type(), spv::ScopeWorkgroup),
           ir_->int_immediate_number(ir_->i32_type(), spv::ScopeWorkgroup),
           ir_->int_immediate_number(
               ir_->i32_type(), spv::MemorySemanticsWorkgroupMemoryMask |
+                                   spv::MemorySemanticsUniformMemoryMask |
                                    spv::MemorySemanticsAcquireReleaseMask));
       val = ir_->const_i32_zero_;
     } else if (stmt->func_name == "localInvocationId") {

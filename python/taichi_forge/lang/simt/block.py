@@ -21,7 +21,17 @@ def _uses_workgroup_ir(arch):
     return arch_uses_spv(arch) or impl.inside_portable_capture()
 
 
+# Compiler contract for consumers that exchange fields between lanes.
+# Applies to newly compiled kernels in a matched Forge installation.
+SPIRV_SYNC_STORAGE_BUFFER = True
+
+
 def sync():
+    """Rendezvous all lanes in the workgroup at a uniform control point.
+
+    On Vulkan, publish both shared-memory and storage-buffer writes to
+    other lanes of the group. This does not synchronize distinct groups.
+    """
     arch = impl.get_runtime().prog.config().arch
     if _uses_workgroup_ir(arch):
         return impl.call_internal("workgroupBarrier", with_runtime_context=False)

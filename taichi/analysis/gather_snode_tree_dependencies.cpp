@@ -17,12 +17,13 @@ namespace taichi::lang {
 namespace irpass::analysis {
 namespace {
 
-bool is_layout_independent_cuda_intrinsic(const InternalFuncStmt &stmt) {
+bool is_layout_independent_simt_intrinsic(const InternalFuncStmt &stmt) {
   // These intrinsics consume scalar lane values or impose ordering; none
   // interprets an ndarray pointer/descriptor. Do not infer this from scalar
   // argument types alone: other internal calls accept integer-encoded handles.
   static const std::unordered_set<std::string> names{
-      "block_barrier", "block_barrier_and_i32", "block_barrier_or_i32",
+      "workgroupBarrier", "workgroupMemoryBarrier", "localInvocationId",
+      "vkGlobalThreadIdx", "block_barrier", "block_barrier_and_i32", "block_barrier_or_i32",
       "block_barrier_count_i32", "grid_memfence", "warp_barrier",
       "cuda_all_sync_i32", "cuda_any_sync_i32", "cuda_uni_sync_i32",
       "cuda_ballot_i32", "cuda_active_mask", "cuda_match_any_sync_i32",
@@ -177,7 +178,7 @@ class SNodeTreeDependencyCollector : public BasicStmtVisitor {
   }
   void visit(InternalFuncStmt *stmt) override {
     // Internal pointer consumers need a separate argument-layout proof.
-    if (!is_layout_independent_cuda_intrinsic(*stmt))
+    if (!is_layout_independent_simt_intrinsic(*stmt))
       arrays_.known = false;
     if (stmt->with_runtime_context)
       runtime_state_ |= runtime_state_external;
