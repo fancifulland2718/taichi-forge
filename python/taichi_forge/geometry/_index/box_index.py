@@ -94,15 +94,12 @@ class BoxIndex(_Heap):
         return center
 
     @ti.func
-    def _fit(self, boxes: ti.template()):
-        for i in range(self._n):
-            j = 2 * self._order[i]
-            lo, hi = boxes[j], boxes[j + 1]
-            if not _active(lo, hi):
-                lo, hi = ti.math.vec3(ti.math.inf), ti.math.vec3(-ti.math.inf)
-            self._lo[self._n + i], self._hi[self._n + i] = lo, hi
-
-        self._fit_branches()
+    def _leaf_bounds(self, boxes: ti.template(), i):
+        j = 2 * self._order[i]
+        lo, hi = boxes[j], boxes[j + 1]
+        if not _active(lo, hi):
+            lo, hi = ti.math.vec3(ti.math.inf), ti.math.vec3(-ti.math.inf)
+        return lo, hi
 
     @ti.func
     def next_overlap(self, cursor, low, high):

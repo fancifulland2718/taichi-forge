@@ -41,12 +41,25 @@ class _Heap:
         self._hi = _ti.Vector.field(3, _ti.f32, shape=2 * self._n)
 
     @_ti.func
-    def _fit_branches(self):
+    def _fit(self, source: _ti.template()):
+        # A small tree fits in one workgroup, including its leaf writers.
+        # Use at most 128 lanes and 6 KiB of shared memory.
+        fused = _ti.static(_ti.cfg.arch in (_ti.cuda, _ti.vulkan) and 8 <= self._n <= 128)
+        if _ti.static(fused):
+            self._fit_top(source, self.depth, True)
+        else:
+            for i in range(self._n):
+                self._lo[self._n + i], self._hi[self._n + i] = self._leaf_bounds(source, i)
+            self._fit_branches(source)
+
+    @_ti.func
+    def _fit_branches(self, source: _ti.template()):
         # Branches are [1, n). Large levels need a launch boundary before
         # their parents can consume results from other workgroups.
         cpu = _ti.static(_ti.cfg.arch == _ti.cpu)
         group = _ti.static(_ti.cfg.arch in (_ti.cuda, _ti.vulkan) and self._n >= 8)
-        # Bound serial work to 4095 branches and shared storage to 6 KiB.
+        # Bound serial work to 4095 branches. Group only complete levels
+        # when the leaves are produced by a separate launch.
         levels = _ti.static(
             min(self.depth, 12) if cpu else min(self._n.bit_length() - 1, 8) if group else 0
         )
@@ -64,31 +77,37 @@ class _Heap:
                 self._lo[i] = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
                 self._hi[i] = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
         elif _ti.static(group):
-            self._fit_top(levels)
+            self._fit_top(source, levels, False)
 
     @_ti.func
-    def _fit_top(self, levels: _ti.template()):
-        # One workgroup for complete levels only. The first row reads
-        # global children. Later rows read disjoint, shared child slots,
-        # so a workgroup barrier suffices even for storage-buffer backends.
-        width = _ti.static(int(1 << (levels - 1)))
+    def _fit_top(self, source: _ti.template(), levels: _ti.template(), fused: _ti.template()):
+        # Cache each node at its actual heap index. For a partially filled
+        # bottom row some leaves also occupy slots in the row above it.
+        width = _ti.static(int(1 << (levels if fused else levels - 1)))
         size = _ti.static(int(2 * width))
+        partial = _ti.static(fused and width != self._n)
         _ti.loop_config(block_dim=width)
         for lane in range(width):
             lower = _ti.simt.block.SharedArray((size, 3), _ti.f32)
             upper = _ti.simt.block.SharedArray((size, 3), _ti.f32)
-            i = width + lane
-            lo = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
-            hi = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
-            self._lo[i], self._hi[i] = lo, hi
-            for k in _ti.static(range(3)):
-                lower[i, k], upper[i, k] = lo[k], hi[k]
+            lo, hi = _ti.math.vec3(0.0), _ti.math.vec3(0.0)
+            if _ti.static(not partial) or lane < self._n:
+                i = _ti.static(self._n if fused else width) + lane
+                if _ti.static(fused):
+                    lo, hi = self._leaf_bounds(source, lane)
+                else:
+                    lo = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
+                    hi = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
+                self._lo[i], self._hi[i] = lo, hi
+                for k in _ti.static(range(3)):
+                    lower[i, k], upper[i, k] = lo[k], hi[k]
             stride = width
             while stride > 1:
+                # All lanes reach each barrier, including unused leaf lanes.
                 _ti.simt.block.sync()
                 stride >>= 1
-                if lane < stride:
-                    j = stride + lane
+                j = stride + lane
+                if lane < stride and (_ti.static(not partial) or j < self._n):
                     for k in _ti.static(range(3)):
                         lo[k] = _ti.min(lower[2 * j, k], lower[2 * j + 1, k])
                         hi[k] = _ti.max(upper[2 * j, k], upper[2 * j + 1, k])
@@ -226,13 +245,10 @@ class _BVH(_Heap):
         self._fit(positions)
 
     @_ti.func
-    def _fit(self, positions: _ti.template()):
-        for i in range(self._n):
-            ids = self.surface.indices(self._order[i])
-            a, b, c = positions[ids[0]], positions[ids[1]], positions[ids[2]]
-            self._lo[i + self._n] = _ti.min(a, b, c)
-            self._hi[i + self._n] = _ti.max(a, b, c)
-        self._fit_branches()
+    def _leaf_bounds(self, positions: _ti.template(), i):
+        ids = self.surface.indices(self._order[i])
+        a, b, c = positions[ids[0]], positions[ids[1]], positions[ids[2]]
+        return _ti.min(a, b, c), _ti.max(a, b, c)
 
     @_ti.func
     def _lower(self, node, p):

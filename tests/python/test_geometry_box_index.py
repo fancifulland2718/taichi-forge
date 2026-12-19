@@ -94,12 +94,15 @@ def test_all_matches():
 
 
 @test_utils.test(arch=ARCHS, offline_cache=False)
-def test_box_snapshot(tmp_path):
-    a = np.zeros((3, 2, 3), "f")
-    a[:, :, 0] = np.arange(3)[:, None]
+@pytest.mark.parametrize("n", [3, 37])
+def test_box_snapshot(tmp_path, n):
+    a = np.zeros((n, 2, 3), "f")
+    a[:, :, 0] = np.arange(n)[:, None]
     b = a[::-1].copy()
     x, y = storage(a), storage(b)
-    tree = BoxIndex(x, [19, 13, 8])
+    sources = np.arange(n, dtype=np.int32) + 100
+    sources[0], sources[-1] = 19, 8
+    tree = BoxIndex(x, sources)
     z = ti.ndarray(ti.i32, 1)
 
     @ti.kernel
@@ -133,7 +136,7 @@ def test_box_snapshot(tmp_path):
         evaluate(x, 8)
         x.from_numpy(a.reshape(-1, 3))
         evaluate(x, 19)
-    field = ti.Vector.field(3, ti.f32, 6)
+    field = ti.Vector.field(3, ti.f32, 2 * n)
     field.from_numpy(b.reshape(-1, 3))
     fixed = ti.graph.GraphBuilder()
     tree.append_refit(fixed, field)
@@ -146,7 +149,7 @@ def test_box_snapshot(tmp_path):
     path = tmp_path / "boxes.tcm"
     mod.archive(str(path))
     with ti.aot.borrow_runtime() as rt, rt.load_module(str(path)) as package:
-        inp = rt.ndarray("f32", 6, element_shape=(3,))
+        inp = rt.ndarray("f32", 2 * n, element_shape=(3,))
         dst = rt.ndarray("i32", 1)
         with package.prepare_execution("boxes", dict(x=inp, z=dst)) as step:
             for p, v in ((a, 19), (b, 8), (a, 19)):

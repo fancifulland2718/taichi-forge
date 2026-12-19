@@ -55,10 +55,10 @@ def test_field_refit_and_stable_device_order():
 
 
 @test_utils.test(arch=ARCHS, offline_cache=False)
-@pytest.mark.parametrize("boxes,n", [(True, 9), (False, 257), (True, 4097)])
+@pytest.mark.parametrize("boxes,n", [(True, 9), (False, 127), (True, 128), (False, 257), (True, 4097)])
 def test_refit_across_partial_levels(boxes, n):
-    # The deepest branch reads two leaves. Its parent reads that branch
-    # and a leaf. Exercise both sides of the grouped levels.
+    # Cover a complete workgroup and partial rows with leaves at two
+    # depths, including trees that require multiple launches.
     rng = np.random.default_rng(721)
     values = rng.uniform(-2, 2, (n, 2 if boxes else 3, 3)).astype("f")
     if boxes:
