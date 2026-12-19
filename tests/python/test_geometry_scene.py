@@ -185,3 +185,37 @@ def test_clips_culling_replacement_and_large_translation():
     assert world.sweep(np.array([[2**20, 0.25, -1, 2**20, 0.25, 1, 0.01, 0]], "f")).instance[0] == 13
     with pytest.raises(ValueError):
         world.pick(r[:1, :7])
+
+
+@test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)
+def test_exact_orientation_in_mixed_batches():
+    assets = Assets([box()])
+    ids = [37, 12, 19]
+    p = poses(3)
+    p[:, 0, 3] = [0, 4, 8]
+    tiny = np.float32(2.0**-80)
+    up = np.nextafter(tiny, np.float32(1))
+    p[1, :, :3] *= tiny
+    # The exact determinant is up - tiny. Direct f64 expansion gives -tiny.
+    p[2, :, :3] = [[1, 1, tiny], [1, 1, up], [1, 0, 1]]
+    world = Instances(assets, ids, [0] * 3, p)
+    ray = np.array([[0, 0.25, -3, 0, 0, 1, 0, 8]], "f")
+    old = world.pick(ray)
+    assert old.instance[0] == 37
+    bad = p.copy()
+    bad[0, 0, 3] = 20
+    for linear in (
+        [[1, 1, tiny], [1, 1, up], [0, 1, 1]],  # Negative, rounds to positive.
+        [[1, 1, tiny], [1, 1, tiny], [0, 1, 1]],  # Singular, rounds to positive.
+        np.diag([-1, 1, 1]),
+    ):
+        bad[2, :, :3] = linear
+        with pytest.raises(ValueError, match="positive determinant"):
+            Instances(assets, ids, [0] * 3, bad)
+        with pytest.raises(ValueError, match="positive determinant"):
+            world.update(ids, bad)
+        np.testing.assert_array_equal(world._poses, p)
+        assert world.pick(ray).instance[0] == 37
+        world.interpolate(old, [assets.solids[0].x[assets.solids[0].t]])
+    world.update(ids[::-1], p[::-1])
+    np.testing.assert_array_equal(world._poses, p)

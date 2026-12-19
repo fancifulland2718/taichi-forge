@@ -21,6 +21,19 @@ determinant and linear entries of magnitude at most two. Use native f64 and disa
 A mirror or singular transform is rejected. Rounded rotations, shear and anisotropic scales use
 the same forward interval transform and world metric. Translation is subtracted in f64.
 
+The orientation check uses the exact sign of the stored matrix. A single map goes
+directly to the integer predicate. A batch first evaluates three cofactor terms in f64.
+Each product of two stored f32 entries is exact. Each term then incurs at most four
+roundings through subtraction, multiplication and the final additions. Nonzero entries
+are bounded between 2^-80 and 2 in magnitude, so even a nonzero difference of triple
+products (a multiple of 2^-309) is well inside the f64 normal range.
+
+Let S be the sum of the absolute values of the three exact terms and e = 2^-52.
+The absolute determinant error is at most ((1 + e)^4 - 1) S. The computed sum A of
+absolute terms is at least (1 - e)^4 S by the same operation count. Thus 8 e A bounds
+the error. Only a result strictly above this bound bypasses the integer predicate.
+Every other row retains the original sign test, including exact zeros and reflections.
+
 Serialize updates with queries. `update(ids, poses, slots=...)` scatters the changed records
 and refits the whole top level. Asset replacement selects another packed slot. A different
 catalogue or instance count needs a fresh binding. The index is a kernel template, so a fresh

@@ -266,6 +266,25 @@ def _indices(a, size=None):
     return np.ascontiguousarray(v, dtype=np.int32)
 
 
+def _check_orientation(linear):
+    """Require a positive determinant for each bounded f32 matrix promoted to f64."""
+    rows = range(len(linear))
+    if len(linear) > 1:
+        (a, b, c), (d, e, f), (g, h, i) = linear.transpose(1, 2, 0)
+        # Each f32 pair product is exact. Each term sees at most four
+        # roundings including the final additions. The factor of eight
+        # also covers rounding the sum of magnitudes (see geometry_scene.md).
+        x = a * (e * i - f * h)
+        y = b * (f * g - d * i)
+        z = c * (d * h - e * g)
+        bound = (abs(x) + abs(y) + abs(z)) * (8 * np.finfo(np.float64).eps)
+        rows = np.flatnonzero(x + y + z <= bound)
+    for row in rows:
+        a, b, c = [v[:3] for v in map(_lift, linear[row])]
+        if _dot(_cross(a, b), c) <= 0:
+            raise ValueError("expected positive determinant")
+
+
 def _outward(lo, hi, scale):
     # Include the magnitudes of the operands even for near-cancellation.
     pad = np.maximum(scale * 2.0**-40, 1.0e-32)
@@ -380,16 +399,14 @@ class Instances:
         p = _bounded_f32(poses)
         if len(slots) != n or p.shape != (n, 3, 4) or np.max(abs(p[:, :, :3])) > 2:
             raise ValueError("expected one bounded forward map per placement")
-        for r in p[:, :, :3]:
-            a, b, c = [v[:3] for v in map(_lift, r)]
-            if _dot(_cross(a, b), c) <= 0:
-                raise ValueError("expected positive determinant")
         r = p[:, :, :3].astype(float)
+        _check_orientation(r)
         shift = p[:, :, 3].astype(float)
         a, b = self.assets._lo[slots], self.assets._hi[slots]
         center = shift + np.einsum("ijk,ik->ij", r, (a + b) * 0.5)
-        extent = np.einsum("ijk,ik->ij", abs(r), (b - a) * 0.5)
-        scale = abs(shift) + np.einsum("ijk,ik->ij", abs(r), np.maximum(abs(a), abs(b)))
+        magnitude = np.abs(r, out=r)  # Reuse the private f64 copy after computing the center.
+        extent = np.einsum("ijk,ik->ij", magnitude, (b - a) * 0.5)
+        scale = abs(shift) + np.einsum("ijk,ik->ij", magnitude, np.maximum(abs(a), abs(b)))
         return slots.copy(), p.copy(), _outward(center - extent, center + extent, scale)
 
     def update(self, ids, poses, *, slots=None):
