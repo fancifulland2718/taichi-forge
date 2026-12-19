@@ -42,7 +42,10 @@ print(m.cache())          # 6 directed neighbors
   include the center. Distinct coincident rows remain separate.
 * Rebuild copies host f32 positions and i32 IDs. After moving points on
   device call `m.move(position_field)` with a same-order vector Field.
-  It copies the device values, reads a scalar status and rebuilds ranges.
+  It copies positions and reads one status. A valid directory survives
+  moves within the same cells. Crossing a cell or recovering from an
+  error rebuilds the ranges. Every move invalidates cached neighbors,
+  since a pair can cross the radius without either point changing cells.
   Rebuild explicitly to change IDs or grouping. External changes cannot
   update a snapshot implicitly. Do not mutate index fields during use.
 * Keys are masked u32 hashes, sorted by the existing native sort.
@@ -66,6 +69,12 @@ print(m.cache())          # 6 directed neighbors
   Rebuilding or moving invalidates these ranges, including for captured
   consumers. A stale read returns empty ranges and records an error.
   Refresh the snapshot after an error. Graphs replay consumers only.
+* For 3D CUDA and Vulkan caches, one workgroup handles a center when the
+  padded stencil fits the block limit. A lane counts one cell. A prefix
+  sum in stencil order gives each lane a disjoint output interval. During
+  fill, buckets that fit a u32 hit mask replay matches in sorted order.
+  Longer buckets are traversed again without truncation. CPU, 2D and
+  smaller block limits retain the serial traversal per center.
 
 ## Checks and decision boundary
 
@@ -75,6 +84,13 @@ The benchmark compares all pairs, direct bucket traversal and cached
 neighbors. It computes the weighted mean and covariance of offsets divided
 by radius, with weight 1/(1+‖offset/r‖²). Empty rows return zero count
 and zero moments. These statistics describe local geometry only.
+
+### Historical baseline
+
+These measurements predate directory reuse and cooperative CSR construction.
+Benchmark the complete update and consumption sequence on the target device
+before selecting a strategy. The benefit depends on cell crossings, occupancy
+and the number of consumers sharing each snapshot.
 
 On 2,048 points in two overlapping groups, 113,274 bucket visits yielded
 86,296 full cell matches and 14,788 directed neighbors. The table gives
