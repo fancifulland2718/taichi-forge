@@ -137,7 +137,7 @@ class MaterialRows:
         the same selection. Coefficients are never normalized.
         """
         w = np.arange(self.worlds, dtype="i") if worlds is None else np.asarray(worlds)
-        if (
+        if worlds is not None and (
             w.dtype.kind not in "iu"
             or w.ndim != 1
             or not len(w)
@@ -178,10 +178,16 @@ class MaterialRows:
                     temp[:, same, k] = 0
             if not np.isfinite(temp).all() or np.any(np.all(temp == 0, axis=2)):
                 raise ValueError("empty or nonfinite merged row")
-        if np.any(np.all(a == 0, axis=2)):
-            raise ValueError("empty interpolation row")
+        # A nonzero coefficient in every first lane already rules out
+        # empty rows. Check the remaining lanes only if needed.
+        empty = a[..., 0] == 0
+        if empty.any():
+            for k in range(1, self.width):
+                empty &= a[..., k] == 0
+            if empty.any():
+                raise ValueError("empty interpolation row")
         self._ready = False
-        self._world_ids = w.astype("i", copy=True)
+        self._world_ids = w if worlds is None else w.astype("i", copy=True)
         self._upload(self._world_ids, np.ascontiguousarray(a), np.ascontiguousarray(b), impulses is not None)
         self._ready = True
 

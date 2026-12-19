@@ -132,9 +132,20 @@ def test_triangle_couple_and_rejected_packets():
     with pytest.raises(ValueError, match="finite"):
         r.refresh(nan, weights=weights)
     bad = weights.copy()
-    bad[-1, -1] = 0
+    # A row can start with zero, including negative zero. Only an
+    # entirely empty row fails. Rejection preserves the last selection.
+    bad[0, 0] = [0.0, -0.0, -1.0]
+    r.refresh(None, weights=bad)
+    previous = bad.copy()
+    bad[-1, -1] = -0.0
     with pytest.raises(ValueError, match="empty"):
-        r.refresh(forces, weights=bad)
+        r.refresh(-forces, weights=bad)
+    bad[-1, -1] = [1.0, 0.0, np.inf]
+    with pytest.raises(ValueError, match="finite"):
+        r.refresh(-forces, weights=bad)
+    np.testing.assert_array_equal(r.weights.to_numpy(), previous)
+    np.testing.assert_array_equal(r.impulse.to_numpy(), forces)
+    r.check()
     for worlds in ([0, 0], [0, -1], [0, 2]):
         with pytest.raises(ValueError, match="world"):
             r.refresh(forces, weights=weights, worlds=worlds)
