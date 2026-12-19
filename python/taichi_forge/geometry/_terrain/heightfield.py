@@ -11,6 +11,7 @@ from threading import Lock
 import numpy as np
 
 import taichi_forge as ti
+from taichi_forge.lang._ndarray import ScalarNdarray
 
 from .._core.capabilities import has_f64
 from .._core.host import _freeze
@@ -517,22 +518,29 @@ class Heightfield:
         # Adjacent GPU threads write adjacent values for each component.
         shape = (11, len(q))
         if ti.cfg.arch == ti.cuda:
-            # Only retain staging for a recurring batch size. External arrays
-            # otherwise copy both the input and the output in both directions.
+            # Use the same device argument types for one-off and recurring
+            # batches. Only retain storage once the same size recurs.
             with self._sample_lock:
                 self.check()
-                if self._sample_count == len(q):
-                    if self._sample_buffers is None:
-                        self._sample_buffers = (
-                            ti.ndarray(ti.f32, q.shape),
-                            ti.ndarray(ti.f64, shape),
-                        )
-                    points, values = self._sample_buffers
-                    points.from_numpy(q)
-                    self._sample(points, values, linear)
-                    return values.to_numpy()
+                repeated = self._sample_count == len(q)
+                if not repeated:
+                    self._sample_buffers = None
+                buffers = self._sample_buffers
+                if buffers is None:
+                    # The full upload and the eleven stores per point in
+                    # _sample initialize both arrays before their first read.
+                    buffers = (
+                        ScalarNdarray._private_scratch_storage(ti.f32, q.shape),
+                        ScalarNdarray._private_scratch_storage(ti.f64, shape),
+                    )
+                points, values = buffers
+                points.from_numpy(q)
+                self._sample(points, values, linear)
+                out = values.to_numpy()
                 self._sample_count = len(q)
-                self._sample_buffers = None
+                if repeated:
+                    self._sample_buffers = buffers
+                return out
         out = np.empty(shape)
         self._sample(q, out, linear)
         return out

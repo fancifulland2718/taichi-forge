@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+import taichi_forge as ti
 from numpy.polynomial import Polynomial as P
 from taichi_forge.geometry._terrain.heightfield import Heightfield
 
@@ -212,3 +213,24 @@ def test_repeated_sample_batches_keep_independent_results():
     with pytest.raises(ValueError, match="stale terrain"):
         field.sample(xy)
     np.testing.assert_array_equal(replacement.sample(xy).check()["height"], [1, 2, 3, 4])
+
+
+@test_utils.test(arch=ti.cuda, fast_math=False, offline_cache=False)
+def test_cuda_sample_recurrence_keeps_one_kernel_signature():
+    field = Heightfield(np.array([[0, 1], [2, 3]], "f"), (0, 1), (0, 1))
+    rows = np.array([[0, 0], [1, 0], [0, 1]], "f")
+    field.sample(rows).check()
+    compiled = ti.lang.impl.get_runtime().get_num_compiled_functions()
+    assert field._sample_buffers is None
+
+    field.sample(rows).check()
+    retained = field._sample_buffers
+    assert retained is not None
+    flipped = field.sample(rows[::-1]).check()
+    assert field._sample_buffers is retained
+    np.testing.assert_array_equal(flipped["height"], [2, 1, 0])
+
+    smaller = field.sample(rows[:1]).check()
+    np.testing.assert_array_equal(smaller["height"], [0])
+    assert field._sample_buffers is None
+    assert ti.lang.impl.get_runtime().get_num_compiled_functions() == compiled
