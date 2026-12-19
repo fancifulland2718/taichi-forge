@@ -19,8 +19,10 @@ def test_closed_join():
     b = boxes([[[1] * 3, [1] * 3], [[9] * 3, [10] * 3]], [[9, 2], [9, 3]], 2)
     for indexed in (False, True):
         q = OverlapPairs(a, capacity=5, indexed=indexed, order=np.arange(6)[::-1])
+        q.rows.fill(-1)
         q.run()
         np.testing.assert_array_equal(q.report(), [1, 6])
+        assert (q.rows.to_numpy() == -1).all()
         with pytest.raises(OverflowError):
             q.require()
         r = OverlapPairs(a, capacity=6, indexed=indexed, order=np.arange(6)[::-1])
@@ -29,9 +31,12 @@ def test_closed_join():
         np.testing.assert_array_equal(r.offset.to_numpy(), [0, 0, 1, 3, 3, 4, 6])
         assert sorted(map(tuple, r.rows.to_numpy())) == [(1, 0), (2, 0), (2, 1), (4, 3), (5, 3), (5, 4)]
         j = OverlapPairs(a, b, capacity=6, indexed=indexed)
+        j.rows.fill(-1)
         j.count()
         b.version[1] += 1
         j.emit()
+        np.testing.assert_array_equal(j.report(), [2, 6])
+        assert (j.rows.to_numpy() == -1).all()
         with pytest.raises(ValueError):
             j.require()
         j.run()

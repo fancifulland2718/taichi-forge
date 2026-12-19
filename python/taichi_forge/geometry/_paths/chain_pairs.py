@@ -256,6 +256,8 @@ class ChainPairs:
 
     @ti.kernel
     def _apply(self, magnitude: ti.f32):
+        # Revalidate even when the caller delays application after emit.
+        self.pairs._validate(0)
         # One diagnostic request per accepted raw pair. Do not deduplicate.
         for k in range(self.pairs.offset[self.pairs.left.size] if self.pairs.status[None] == 0 else 0):
             if self.reason[k] == KEEP and self.direction[k]:
@@ -270,5 +272,4 @@ class ChainPairs:
 
     def apply(self, magnitude):
         """Add opposite test impulses only where a usable direction exists."""
-        self.pairs.validate(0)
         self._apply(magnitude)

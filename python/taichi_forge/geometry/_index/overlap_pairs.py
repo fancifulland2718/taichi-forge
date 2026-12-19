@@ -140,7 +140,11 @@ class OverlapPairs:
 
     @ti.kernel
     def _visit(self, write: ti.template(), grouped: ti.template()):
-        if ti.static(not write):
+        if ti.static(write):
+            # Finish capacity and version checks before the emit loop.
+            # Keep them in this call to avoid a separate host dispatch.
+            self._validate(1)
+        else:
             self.status[None] = -1
             self.offset[0] = 0
             for w in self.stamp:
@@ -170,6 +174,10 @@ class OverlapPairs:
 
     @ti.kernel
     def validate(self, publish: ti.i32):
+        self._validate(publish)
+
+    @ti.func
+    def _validate(self, publish):
         if publish:
             self.status[None] = ti.cast(self.offset[self.left.size] > self.capacity, ti.i32)
         for w in self.stamp:
@@ -190,7 +198,6 @@ class OverlapPairs:
     def emit(self):
         if not self._counted:
             raise ValueError("count required")
-        self.validate(1)
         self._visit(True, self._grouped())
 
     def run(self):
