@@ -364,3 +364,39 @@ def test_prepared_sort_invalid_bit_ranges():
         ti.algorithms.prepare_sort(keys, end_bit=True)
     with pytest.raises(ValueError, match="prefix"):
         ti.algorithms.prepare_sort(keys, count=ti.DeviceExtent(4), end_bit=9)
+
+
+@pytest.mark.parametrize("dtype,np_type", [(ti.u32, np.uint32), (ti.u64, np.uint64)])
+@test_utils.test(arch=ti.cuda)
+def test_cuda_packed_radix_pairs_preserve_word_bits(dtype, np_type):
+    # A nonzero offset on each input, plus one incomplete rank tile.
+    n = 4097
+    rng = np.random.default_rng(1907)
+    keys = ti.ndarray(dtype, n + 3)
+    values = ti.ndarray(ti.f32, n + 5)
+    key_slice = slice(1, n + 1)
+    val_slice = slice(2, n + 2)
+    with ti.algorithms.prepare_sort(
+        ti.experimental.ndarray_view(keys, slices=(key_slice,)),
+        ti.experimental.ndarray_view(values, slices=(val_slice,)),
+    ) as plan:
+        builder = ti.graph.GraphBuilder()
+        builder.append_native(plan.record(persistent=True))
+        graph = builder.compile()
+        try:
+            for execute in (plan.run, lambda: graph.run({}), plan.run):
+                source = rng.integers(0, np.iinfo(np_type).max, n + 3, dtype=np_type)
+                source[1::5] = np.iinfo(np_type).max
+                # Include signed zeroes and NaN bit patterns as opaque payloads.
+                words = rng.integers(0, 1 << 32, n + 5, dtype=np.uint32)
+                words[2:6] = [0, 0x80000000, 0x7FC01111, 0xFFC00001]
+                keys.from_numpy(source)
+                values.from_numpy(words.view(np.float32))
+                order = np.argsort(source[key_slice], kind="stable")
+                execute()
+                source[key_slice] = source[key_slice][order]
+                words[val_slice] = words[val_slice][order]
+                np.testing.assert_array_equal(keys.to_numpy(), source)
+                np.testing.assert_array_equal(values.to_numpy().view(np.uint32), words)
+        finally:
+            graph.close()

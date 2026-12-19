@@ -2372,7 +2372,8 @@ struct SortWorkspaceLayout {
 SortWorkspaceLayout sort_workspace_layout(int num_items,
                                           std::size_t key_size,
                                           std::size_t value_size,
-                                          bool has_values) {
+                                          bool has_values,
+                                          bool direct_pairs = false) {
   const std::size_t n = static_cast<std::size_t>(num_items);
   auto checked_bytes = [n](std::size_t item_size) {
     TI_ERROR_IF(item_size != 0 &&
@@ -2394,10 +2395,13 @@ SortWorkspaceLayout sort_workspace_layout(int num_items,
     return offset;
   };
 
-  const std::size_t sortable_a_offset = reserve(checked_bytes(key_size));
+  // The packed pair path uses the caller's buffers as side A. Fixed
+  // workspaces are sized for all bit ranges, including indirect sorts.
+  const std::size_t sortable_a_offset =
+      direct_pairs ? 0 : reserve(checked_bytes(key_size));
   const std::size_t sortable_b_offset = reserve(checked_bytes(key_size));
   const std::size_t indices_a_offset =
-      reserve(checked_bytes(sizeof(std::uint32_t)));
+      direct_pairs ? 0 : reserve(checked_bytes(sizeof(std::uint32_t)));
   const std::size_t indices_b_offset =
       reserve(checked_bytes(sizeof(std::uint32_t)));
   const std::size_t local_ranks_offset =
@@ -2501,11 +2505,29 @@ static std::size_t stable_radix_sort_impl(
     return 0;
   }
 
+  // Native unsigned keys already have radix order. With a packed word
+  // payload each pass can permute the payload itself instead of an index.
+  // An even number of passes puts both streams back in their input buffers.
+  const auto key_addr = reinterpret_cast<std::uintptr_t>(keys) + keys_offset;
+  const auto value_addr =
+      reinterpret_cast<std::uintptr_t>(values) + values_offset;
+  const bool direct_pairs =
+      (key_type == CudaDriverSortKeyType::u32 ||
+       key_type == CudaDriverSortKeyType::u64) &&
+      has_values && value_words == 1 && keys_stride == key_size &&
+      values_stride == sizeof(std::uint32_t) && begin_bit == 0 &&
+      end_bit == width && key_addr % key_size == 0 &&
+      value_addr % sizeof(std::uint32_t) == 0 &&
+      (key_addr <= value_addr ? value_addr - key_addr >= num_items * key_size
+                              : key_addr - value_addr >= num_items * value_size);
+  static_assert(32 % (2 * kRadixBitsPerPass) == 0);
+
   const auto [sortable_a_offset, sortable_b_offset, indices_a_offset,
               indices_b_offset, local_ranks_offset, radix_block_count,
               histogram_counts, histogram_offsets, histogram_level_count,
               values_output_offset, cursor] =
-      sort_workspace_layout(num_items, key_size, value_size, has_values);
+      sort_workspace_layout(num_items, key_size, value_size, has_values,
+                            direct_pairs);
 
   std::optional<PrimitiveWorkspaceArena::Lease<DriverWorkspace>> workspace;
   if (!fixed_workspace) {
@@ -2530,20 +2552,25 @@ static std::size_t stable_radix_sort_impl(
   std::uint32_t count_arg = static_cast<std::uint32_t>(num_items);
   const unsigned grid = (count_arg + kBlockDim - 1u) / kBlockDim;
 
-  void *keys_arg = keys;
-  std::uint64_t keys_offset_arg = keys_offset;
-  std::uint64_t keys_stride_arg = keys_stride;
-  void *sortable_arg = sortable_a;
-  void *indices_arg = indices_a;
-  std::int32_t nan_policy_arg = nan_policy;
-  std::uint64_t mask = ~std::uint64_t{0} >> (64 - end_bit);
-  mask &= ~std::uint64_t{0} << begin_bit;
-  std::vector<void *> init_args{
-      &keys_arg,    &keys_offset_arg, &keys_stride_arg, &sortable_arg,
-      &indices_arg, &count_arg,       &nan_policy_arg, &mask};
-  CUDAContext::get_instance().launch(kernel.radix_init[type_index],
-                                     "cuda_driver_radix_init", init_args, {},
-                                     grid, kBlockDim, 0, stream);
+  if (direct_pairs) {
+    sortable_a = static_cast<std::uint8_t *>(keys) + keys_offset;
+    indices_a = static_cast<std::uint8_t *>(values) + values_offset;
+  } else {
+    void *keys_arg = keys;
+    std::uint64_t keys_offset_arg = keys_offset;
+    std::uint64_t keys_stride_arg = keys_stride;
+    void *sortable_arg = sortable_a;
+    void *indices_arg = indices_a;
+    std::int32_t nan_policy_arg = nan_policy;
+    std::uint64_t mask = ~std::uint64_t{0} >> (64 - end_bit);
+    mask &= ~std::uint64_t{0} << begin_bit;
+    std::vector<void *> init_args{
+        &keys_arg,    &keys_offset_arg, &keys_stride_arg, &sortable_arg,
+        &indices_arg, &count_arg,       &nan_policy_arg, &mask};
+    CUDAContext::get_instance().launch(kernel.radix_init[type_index],
+                                       "cuda_driver_radix_init", init_args, {},
+                                       grid, kBlockDim, 0, stream);
+  }
 
   std::uint32_t radix_block_count_arg = radix_block_count;
   for (std::uint32_t bit = begin_bit; bit < static_cast<std::uint32_t>(end_bit);
@@ -2603,6 +2630,10 @@ static std::size_t stable_radix_sort_impl(
         scatter_args, {}, grid, kBlockDim, 0, stream);
     std::swap(sortable_a, sortable_b);
     std::swap(indices_a, indices_b);
+  }
+
+  if (direct_pairs) {
+    return fixed_workspace ? cursor : (*workspace)->allocated_bytes();
   }
 
   // Select the dead sides after the last swap: partial bit ranges may have
