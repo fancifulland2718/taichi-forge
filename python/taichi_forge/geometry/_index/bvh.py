@@ -144,17 +144,14 @@ class _Heap:
                     self._lo[j], self._hi[j] = lo, hi
 
     def _rebuild_device(self, positions):
-        methods = {
-            _ti.cpu: "cpu_native",
-            _ti.cuda: "cuda_device",
-            _ti.vulkan: "vulkan_native_radix_u32",
-        }
-        if _ti.cfg.arch not in methods:
+        if _ti.cfg.arch not in (_ti.cpu, _ti.cuda, _ti.vulkan):
             raise RuntimeError("device BVH rebuild requires a native CPU, CUDA or Vulkan sort")
-        if not hasattr(self, "_sort_workspace"):
+        if not hasattr(self, "_sort_plan"):
             self._keys = _ti.field(_ti.u32, shape=self._n)
-            self._rows = _ti.field(_ti.i32, shape=self._n)
-            self._sort_workspace = _ti.algorithms.SortWorkspace(max_items=self._n)
+            # A complete last level needs no rotation. Sort directly into
+            # the order field already bound by refit and query graphs.
+            self._rows = self._order if self._n == (1 << self.depth) else _ti.field(_ti.i32, shape=self._n)
+            self._sort_plan = _ti.algorithms.prepare_sort(self._keys, self._rows)
         # The old order is always a permutation. Fit it first to obtain
         # the current spatial extent without a host bounds reduction.
         self.refit(positions)
@@ -162,13 +159,9 @@ class _Heap:
             self._encode_array(positions)
         else:
             self._encode_field(positions)
-        _ti.algorithms.sort(
-            self._keys,
-            self._rows,
-            method=methods[_ti.cfg.arch],
-            workspace=self._sort_workspace,
-        )
-        self._install_order()
+        self._sort_plan.run()
+        if self._rows is not self._order:
+            self._install_order()
         self.refit(positions)
 
     @_ti.kernel

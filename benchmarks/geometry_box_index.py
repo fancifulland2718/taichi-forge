@@ -138,7 +138,7 @@ def measure(asset, n, count, kind):
     changed = int((old != tree._order.to_numpy()).sum())
     sorted_times = timed(dict(index=indexed, full_index=full_tree))
     phases = timed(dict(write=update, refit=refit, sort=sort, read=lambda: (ids.to_numpy(), value.to_numpy())), 16)
-    workspace = int(tree._sort_workspace.workspace_bytes_peak)
+    workspace = int(tree._sort_plan.report()["workspace_bytes_last_observed"])
 
     def reset():
         pose_boxes(original, asset.local, flat)

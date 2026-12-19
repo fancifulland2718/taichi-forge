@@ -313,7 +313,7 @@ def run(arch, nx, old, options, info, save):
     graphs[variants[-1][0]].run(args)
     before = out.to_numpy()
     info["reorder_ms"] = once(lambda: tree.rebuild(pos, method="device"))
-    info["sort_peak"] = tree._sort_workspace.workspace_bytes_peak
+    info["sort_peak"] = tree._sort_plan.report()["workspace_bytes_last_observed"]
     tick[None] = 0
     graphs[variants[-1][0]].run(args)
     np.testing.assert_array_equal(out.to_numpy(), before)

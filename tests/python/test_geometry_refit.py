@@ -105,3 +105,29 @@ def test_refit_respects_configured_group_size():
         assert tasks[-1].selected_block_size <= width
         np.testing.assert_array_equal(tree._lo.to_numpy()[1], points.min(axis=0))
         np.testing.assert_array_equal(tree._hi.to_numpy()[1], points.max(axis=0))
+
+
+@test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)
+def test_rebuild_reuses_sort_bindings_across_geometry_changes():
+    # Point boxes at integral coordinates and span 1023 give exact keys.
+    # Repeating the coordinates also checks stable input row order.
+    for n in (16, 19):
+        points = np.zeros((n, 3), "f")
+        points[:, 0] = (np.arange(n) % 5) * 80
+        points[-1] = 1023
+        boxes = ti.Vector.field(3, ti.f32, shape=2 * n)
+        tree = ti.geometry.BoxIndex(boxes)
+        order = tree._order
+        plan = None
+        for current in (points, points[::-1], points):
+            boxes.from_numpy(np.repeat(current, 2, axis=0))
+            tree.reorder(boxes)
+            if plan is None:
+                plan = tree._sort_plan
+            assert tree._sort_plan is plan and tree._order is order
+            assert (tree._rows is order) == (n == 16)
+            keys = ti.geometry.morton30_numpy(current.astype("i"))
+            expected = np.argsort(keys, kind="stable")
+            expected = np.roll(expected, (1 << tree.depth) - n)
+            np.testing.assert_array_equal(order.to_numpy(), expected)
+            np.testing.assert_array_equal(tree._lo.to_numpy()[n:], current[expected])
