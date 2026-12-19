@@ -6,6 +6,7 @@ from fractions import Fraction as F
 from heapq import heappop, heappush
 from math import isqrt, lcm
 from operator import index
+from threading import Lock
 
 import numpy as np
 
@@ -403,6 +404,9 @@ class Heightfield:
         )._with_contact_precision()
         self.tree = self.surface.build_bvh(self.mesh.positions)
         self._live = True
+        self._sample_lock = Lock()
+        self._sample_count = 0
+        self._sample_buffers = None
 
     def corners(self, i, j):
         return tuple(
@@ -417,7 +421,9 @@ class Heightfield:
     def replace(self, *args, **kwargs):
         self.check()
         newer = Heightfield(*args, **kwargs)
-        self._live = False
+        with self._sample_lock:
+            self._live = False
+            self._sample_buffers = None
         return newer
 
     def gaps(self, rows, *, linear=False, tolerance=1e-6, budget=4096):
@@ -507,14 +513,34 @@ class Heightfield:
             for m in ti.static(range(4)):
                 out[m + 7, k] = w[m]
 
+    def _sample_host(self, q, linear):
+        # Adjacent GPU threads write adjacent values for each component.
+        shape = (11, len(q))
+        if ti.cfg.arch == ti.cuda:
+            # Only retain staging for a recurring batch size. External arrays
+            # otherwise copy both the input and the output in both directions.
+            with self._sample_lock:
+                self.check()
+                if self._sample_count == len(q):
+                    if self._sample_buffers is None:
+                        self._sample_buffers = (
+                            ti.ndarray(ti.f32, q.shape),
+                            ti.ndarray(ti.f64, shape),
+                        )
+                    points, values = self._sample_buffers
+                    points.from_numpy(q)
+                    self._sample(points, values, linear)
+                    return values.to_numpy()
+                self._sample_count = len(q)
+                self._sample_buffers = None
+        out = np.empty(shape)
+        self._sample(q, out, linear)
+        return out
+
     def sample(self, rows, *, linear=False, clamp=False):
         self.check()
         q = _rows(rows, 2)
-        # Adjacent GPU threads write adjacent values for each component.
-        # Return the same per-query views without a host-side copy.
-        out = np.empty((11, len(q)))
-        self._sample(q, out, linear)
-        out = out.T
+        out = self._sample_host(q, linear).T
         covered = out[:, 6] != 0
         if not clamp:
             out[~covered, :3] = np.nan

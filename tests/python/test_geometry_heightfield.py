@@ -189,3 +189,26 @@ def test_sample_components_follow_query_order():
             assert np.isnan(outside[name]).all()
         np.testing.assert_array_equal(outside["cell"], [[-1, -1]])
         np.testing.assert_array_equal(outside["face"], [-1])
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_repeated_sample_batches_keep_independent_results():
+    h = np.array([[0, 1], [2, 3]], "f")
+    field = Heightfield(h, (0, 1), (0, 1))
+    xy = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], "f")
+    xy.flags.writeable = False
+    field.sample(xy).check()
+    kept = field.sample(xy).check()
+    saved = {name: values.copy() for name, values in kept.items()}
+    flipped = field.sample(xy[::-1], linear=True).check()
+    np.testing.assert_array_equal(flipped["height"], [3, 2, 1, 0])
+    np.testing.assert_array_equal(flipped["face"], [1, 0, 0, 0])
+    for rows in (xy[::2], xy[1::2], xy, xy):
+        result = field.sample(rows).check()
+        np.testing.assert_array_equal(result["height"], rows[:, 0] + 2 * rows[:, 1])
+    for name, values in kept.items():
+        np.testing.assert_array_equal(values, saved[name])
+    replacement = field.replace(h + 1, (0, 1), (0, 1))
+    with pytest.raises(ValueError, match="stale terrain"):
+        field.sample(xy)
+    np.testing.assert_array_equal(replacement.sample(xy).check()["height"], [1, 2, 3, 4])
