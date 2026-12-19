@@ -362,7 +362,8 @@ def test_record_component_preserves_layout_and_instance_state(tmp_path, layout):
     with Runtime(backend) as runtime:
         loaded = runtime.load_module(archive)
         component = loaded.component("records")
-        domain = runtime.execution_domain() if backend == "cuda" else None
+        # Both instances share one queue. Allow all three replays before the first wait.
+        domain = runtime.execution_domain(capacity=3) if backend == "cuda" else None
         names = component.contract["resources"]
         vector = next(name for name, resource in names.items() if resource["element_shape"] == [3])
         matrix = next(name for name, resource in names.items() if resource["element_shape"] == [2, 2])

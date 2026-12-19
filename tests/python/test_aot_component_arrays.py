@@ -104,7 +104,8 @@ def test_normal_struct_arrays_deploy_with_dense_groups_and_independent_instances
             component.instantiate(dict(capacity=29, active=30))
         assert len(runtime._resources) == before
         layout = module.ndarray_layout(component.contract["resources"]["records"]["layout"])
-        domain = runtime.execution_domain() if backend == "cuda" else None
+        # Both instances share one queue. Allow all three replays before the first wait.
+        domain = runtime.execution_domain(capacity=3) if backend == "cuda" else None
         with component.instantiate(dict(capacity=29, active=23)) as a, component.instantiate(dict(capacity=37, active=0)) as b:
             assert a.resource("alias") is a.resource("records")
             assert a.nbytes == 29 * (layout.element_stride + 12 + 4)
