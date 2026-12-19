@@ -8,7 +8,7 @@ from .._queries.triangle import _finish_hit
 from .._queries.triangle import _finish_ray
 from .._queries.triangle import _ray_hit
 from .._core.storage import _positions
-from .morton import morton30, morton30_numpy
+from .morton import _axis_bits, morton30
 
 
 def _morton_order(centers):
@@ -17,9 +17,23 @@ def _morton_order(centers):
     # Keep the three axes in the same units. Scaling each axis to fill
     # the cube tears apart neighbours on a shallow, wrinkled surface.
     span = (centers.max(axis=0) - low).max()
-    coords = ((centers - low) * (1023 / (span or 1))).astype(_np.uint32)
-    keys = morton30_numpy(coords)
+    scale = 1023 / (span or 1)
+    keys = _np.zeros(len(centers), dtype=_np.uint32)
+    for axis, column in enumerate(centers.T):
+        keys |= _axis_bits((column - low[axis]) * scale) << axis
     return _np.argsort(keys, kind="stable").astype(_np.int32)
+
+
+def _triangle_centers(positions, ids):
+    # Keep each axis contiguous through quantization. Widen before the
+    # first addition, as in a float64 mean over the three stored corners.
+    centers = _np.empty((len(ids), 3), dtype=_np.float64, order="F")
+    a, b, c = ids.T
+    for axis, column in enumerate(positions.T):
+        _np.add(column[a], column[b], dtype=_np.float64, out=centers[:, axis])
+        centers[:, axis] += column[c]
+    centers /= 3.0
+    return centers
 
 
 def _refit_group_levels(cfg):
@@ -210,7 +224,7 @@ class _BVH(_Heap):
         ids = self.surface.vertices.to_numpy()
         if self.surface._mapped:
             ids = self.surface._map.to_numpy()[ids]
-        centers = positions.to_numpy()[ids].mean(axis=1, dtype=_np.float64)
+        centers = _triangle_centers(positions.to_numpy(), ids)
         order = _morton_order(centers)
         # The deepest leaves occur first in a left-to-right traversal.
         self._order.from_numpy(_np.roll(order, (1 << self.depth) - self._n))

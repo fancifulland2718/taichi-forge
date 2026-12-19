@@ -20,10 +20,19 @@ def morton30(coords):
     return _ti.cast(x[0] | (x[1] << 1) | (x[2] << 2), _ti.u32)
 
 
+# One u32 per possible 10-bit coordinate. Use the same interleaving
+# definition as the device implementation.
+_AXIS_BITS = _spread(_np.arange(1 << 10, dtype=_np.uint32))
+_AXIS_BITS.flags.writeable = False
+
+
+def _axis_bits(x):
+    return _AXIS_BITS[x.astype(_np.uint32, copy=False) & 1023]
+
+
 def morton30_numpy(coords):
     """Host counterpart of morton30 for (..., 3) integer arrays, returning (...) u32."""
     a = _np.asarray(coords)
     if a.ndim == 0 or a.shape[-1] != 3 or a.dtype.kind not in "iu":
         raise ValueError("expected integer triples")
-    x = _spread(a.astype(_np.uint32, copy=False))
-    return x[..., 0] | (x[..., 1] << 1) | (x[..., 2] << 2)
+    return _axis_bits(a[..., 0]) | (_axis_bits(a[..., 1]) << 1) | (_axis_bits(a[..., 2]) << 2)

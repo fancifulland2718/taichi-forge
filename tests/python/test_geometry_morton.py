@@ -37,3 +37,34 @@ def test_morton30_device():
     encode(xyz, keys)
     np.testing.assert_array_equal(keys, _oracle(xyz))
     np.testing.assert_array_equal(keys, ti.geometry.morton30_numpy(xyz))
+
+
+def test_morton_numpy_strides_and_integer_widths():
+    rng = np.random.default_rng(136)
+    for dtype in (np.uint8, np.int16, np.int32, np.uint64):
+        info = np.iinfo(dtype)
+        data = rng.integers(info.min, info.max, size=(23, 3, 89), dtype=dtype)
+        triples = data[::-1, :, ::2].transpose(0, 2, 1)
+        expected = _oracle(triples.reshape(-1, 3)).reshape(triples.shape[:-1])
+        keys = ti.geometry.morton30_numpy(triples)
+        assert keys.dtype == np.uint32
+        np.testing.assert_array_equal(keys, expected)
+
+
+def test_host_triangle_order_retains_wide_centers():
+    from taichi_forge.geometry._index.bvh import _morton_order, _triangle_centers
+
+    rng = np.random.default_rng(15)
+    x = rng.normal(size=(513, 3)).astype("f")
+    # Widen before adding. f32 addition loses the unit term.
+    x[:3, 0] = [2**25, 1, -(2**25)]
+    ids = rng.integers(len(x), size=(4097, 3), dtype="i")
+    ids[:2] = [0, 1, 2]
+    centers = x[ids].mean(axis=1, dtype=np.float64)
+    np.testing.assert_array_equal(_triangle_centers(x, ids), centers)
+    for data in (centers, centers.astype("f"), np.zeros_like(centers)):
+        low = data.min(axis=0)
+        span = (data.max(axis=0) - low).max()
+        coords = ((data - low) * (1023 / (span or 1))).astype(np.uint32)
+        order = np.argsort(_oracle(coords), kind="stable")
+        np.testing.assert_array_equal(_morton_order(data), order)
