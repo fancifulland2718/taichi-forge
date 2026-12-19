@@ -142,6 +142,60 @@ def test_inclusive_radius_and_winding():
 
 
 @test_utils.test(arch=ARCHS, offline_cache=False)
+def test_projection_delta():
+    # On y=z the two nonzero residual components are half a world-space
+    # ulp. Subtracting the rounded witness cannot recover either one.
+    x = np.array([[1, 1, 1], [2, 1, 1], [1, 2, 2]], np.float32)
+    mesh = ti.Mesh(x, [[0, 1, 2], [0, 1, 2]])
+    pos = mesh.positions
+
+    @ti.kernel
+    def project(surface: ti.template(), p: ti.math.vec3) -> ti.types.vector(5, ti.f32):
+        q = surface.closest_point(p, pos, with_delta=True)
+        return ti.Vector([q.face, q.distance_squared, q.delta.x, q.delta.y, q.delta.z])
+
+    # A duplicate face also forces refinement of a provisional incumbent
+    # in the filtered specialization on devices supporting f64.
+    for surface in (mesh.faces, mesh.faces._with_contact_precision()):
+        tree = surface.build_bvh(pos)
+        tree._order.from_numpy(np.array([1, 0], np.int32))
+        tree.refit(pos)
+        for query in (surface, tree):
+            for sign in (-1, 1):
+                half = sign * 2.0**-24
+                p = np.array([1.25, 1.25, 1.25 + 2 * half], np.float32)
+                np.testing.assert_array_equal(project(query, p).to_numpy(), [0, 2 * half**2, 0, -half, half])
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_projection_delta_winner_and_miss():
+    # Opposite residuals on parallel faces. Visit the larger face ID first.
+    x = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
+    pos = ti.Vector.ndarray(3, ti.f32, shape=6)
+    pos.from_numpy(np.vstack((x, x + np.array([0, 0, 1], np.float32))))
+    surface = ti.Mesh(pos, [[0, 1, 2], [3, 4, 5]]).faces
+    tree = surface.build_bvh(pos)
+    tree._order.from_numpy(np.array([1, 0], np.int32))
+    tree.refit(pos)
+
+    @ti.kernel
+    def project(
+        query: ti.template(), positions: ti.types.ndarray(ti.math.vec3, 1), p: ti.math.vec3, radius: ti.f32
+    ) -> ti.types.vector(6, ti.f32):
+        q = query.closest_point(p, positions, radius, with_delta=True)
+        return ti.Vector([q.index, q.face, q.distance_squared, q.delta.x, q.delta.y, q.delta.z])
+
+    for query in (surface, tree):
+        p = np.array([0.25, 0.25, 0.5], np.float32)
+        np.testing.assert_array_equal(project(query, pos, p, 0.5).to_numpy(), [0, 0, 0.25, 0, 0, 0.5])
+        np.testing.assert_array_equal(project(query, pos, p, 0.25).to_numpy(), [-1, -1, np.inf, 0, 0, 0])
+        p[:] = [-0.25, 0.25, 1]
+        np.testing.assert_array_equal(project(query, pos, p, -1).to_numpy(), [1, 1, 0.0625, -0.25, 0, 0])
+        p[:] = [0.25, 0.25, 0]
+        np.testing.assert_array_equal(project(query, pos, p, 0).to_numpy(), np.zeros(6))
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
 def test_deep_equal_bounds():
     # A non-power-of-two, 17-level tree with every pending sibling live.
     # Put the smallest source ID last in depth-first order.

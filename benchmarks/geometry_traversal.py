@@ -47,8 +47,8 @@ class CountRay:
         return self.tree.surface._ray_candidate(o, d, pos, i, lo, hi, hit)
 
     @ti.func
-    def _consider(self, p, pos: ti.template(), i, hit):
-        return self.tree.surface._consider_mixed(p, pos, i, hit, True)
+    def _consider(self, p, pos: ti.template(), i, hit, with_delta: ti.template() = False):
+        return self.tree.surface._consider_mixed(p, pos, i, hit, True, with_delta)
 
     @ti.func
     def contacts(self, p, pos: ti.template()):

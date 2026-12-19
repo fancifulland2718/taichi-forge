@@ -221,11 +221,15 @@ class _BVH(_Heap):
         return _finish_ray(hit)
 
     @_ti.func
-    def closest_point(self, p, positions: _ti.template(), max_distance=-1.0):
-        """Query positions used in the last refit. Same contract as the scan."""
-        hit = _empty_hit(max_distance, _ti.static(self.surface._contact64))
-        hit = self._walk(p, positions, hit, False, p, 0.0)
-        return _finish_hit(hit)
+    def closest_point(self, p, positions: _ti.template(), max_distance=-1.0, with_delta: _ti.template() = False):
+        """Query positions used in the last refit. Same contract as the scan.
+
+        Set with_delta=True at compile time to retain the winning projection
+        residual (query minus projection). A miss has a zero residual.
+        """
+        hit = _empty_hit(max_distance, _ti.static(self.surface._contact64), with_delta)
+        hit = self._walk(p, positions, hit, False, p, 0.0, with_delta=with_delta)
+        return _finish_hit(hit, with_delta)
 
     @_ti.func
     def occluded(self, origin, direction, positions: _ti.template(), t_min, t_max):
@@ -244,6 +248,7 @@ class _BVH(_Heap):
         t_min,
         any_hit: _ti.template() = False,
         count: _ti.template() = False,
+        with_delta: _ti.template() = False,
     ):
         best, t_max = 0.0, 0.0
         if _ti.static(ray):
@@ -282,7 +287,7 @@ class _BVH(_Heap):
                             # actual segment passed to each leaf is unchanged.
                             best = _ti.min(t_max, best + 8.0e-6 * _ti.abs(best))
                 else:
-                    hit = self.surface._consider(p, positions, i, hit)
+                    hit = self.surface._consider(p, positions, i, hit, with_delta)
                     best = _ti.cast(hit.distance_squared, _ti.f32)
             if ascend:
                 while node > 1:

@@ -203,24 +203,39 @@ def _project64(p, a, b, c, with_point: _ti.template() = False):
 
 
 @_ti.func
-def _empty_hit(radius, mixed: _ti.template() = False):
+def _empty_hit(radius, mixed: _ti.template() = False, with_delta: _ti.template() = False):
     if _ti.static(mixed):
         bound = _ti.cast(_ti.math.inf, _ti.f64)
         if radius >= 0.0:
             bound = _ti.cast(radius, _ti.f64) ** 2
         zero = _ti.Vector([0.0, 0.0, 0.0])
+        if _ti.static(with_delta):
+            return _ti.Struct(
+                index=-1, face=-1, point=zero, weights=zero, distance_squared=bound, resolved=True, delta=zero
+            )
         return _ti.Struct(index=-1, face=-1, point=zero, weights=zero, distance_squared=bound, resolved=True)
     limit = _ti.math.inf
     if radius >= 0.0:
         limit = radius * radius
     zero = _ti.Vector([0.0, 0.0, 0.0])
+    if _ti.static(with_delta):
+        return _ti.Struct(index=-1, face=-1, point=zero, weights=zero, distance_squared=limit, delta=zero)
     return _ti.Struct(index=-1, face=-1, point=zero, weights=zero, distance_squared=limit)
 
 
 @_ti.func
-def _finish_hit(hit):
+def _finish_hit(hit, with_delta: _ti.template() = False):
     if hit.index < 0:
         hit.distance_squared = _ti.math.inf
+    if _ti.static(with_delta):
+        return _ti.Struct(
+            index=hit.index,
+            face=hit.face,
+            point=hit.point,
+            weights=hit.weights,
+            distance_squared=_ti.cast(hit.distance_squared, _ti.f32),
+            delta=hit.delta,
+        )
     return _ti.Struct(
         index=hit.index,
         face=hit.face,

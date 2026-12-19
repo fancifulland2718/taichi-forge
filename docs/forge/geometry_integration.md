@@ -119,6 +119,23 @@ Use the residual for a small gap. Reconstructing the witness by subtracting
 a large gap from the query can erase its coordinates. See the linear_contact
 and segment_contact examples.
 
+For a surface scan or a fitted triangle BVH, request the winning f32
+residual directly. The compile-time option defaults to `False` and leaves
+the original hit fields unchanged when omitted.
+
+```python
+# Inside a kernel, with face_normals indexed by source face ID.
+hit = tree.closest_point(p, positions, max_distance, with_delta=True)
+if hit.index >= 0:
+    gap = hit.delta.dot(face_normals[hit.face])
+```
+
+The same call works on `mesh.faces`. The residual is the query minus its
+projection, computed before rounding an interior witness. It can differ
+from `p - hit.point`. A miss has zero delta and infinite squared distance.
+Use a suitable oriented normal at edges and vertices. This local component
+alone does not establish containment in a solid.
+
 `closest_segments` returns a point and a parameter on each closed segment.
 A collapsed segment uses parameter zero. Parallel overlap selects its
 midpoint. For f32 directions with `sin(angle) <= 2**-23`, the

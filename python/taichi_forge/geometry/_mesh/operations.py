@@ -152,7 +152,9 @@ class _Surface:
         return _ti.Vector([_ti.select(w > 0, ids, self._vertex_count).min(), _ti.select(w > 0, ids, -1).max()])
 
     @_ti.func
-    def _consider_mixed(self, p, positions: _ti.template(), i, hit, count: _ti.template() = False):
+    def _consider_mixed(
+        self, p, positions: _ti.template(), i, hit, count: _ti.template() = False, with_delta: _ti.template() = False
+    ):
         ids = self.indices(i)
         q, risk = _project_triangle(p, positions[ids[0]], positions[ids[1]], positions[ids[2]], True)
         d2 = q.distance_squared
@@ -188,9 +190,13 @@ class _Surface:
                     hit.wide += 1
                 if incumbent:
                     hit.point, hit.weights, hit.distance_squared = point, weights, value
+                    if _ti.static(with_delta):
+                        hit.delta = _ti.cast(gap, _ti.f32)
                     hit.resolved = True
                     incumbent = False
                 else:
+                    if _ti.static(with_delta):
+                        gap32 = _ti.cast(gap, _ti.f32)
                     q.point, q.weights, dist = point, weights, value
                     break
             wins = dist < hit.distance_squared or (
@@ -199,14 +205,16 @@ class _Surface:
         elif wins:
             dist = _ti.cast(d2, _ti.f64)
         if wins:
+            if _ti.static(with_delta):
+                hit.delta = gap32
             hit.index, hit.face, hit.resolved = i, source, wide
             hit.point, hit.weights, hit.distance_squared = q.point, q.weights, dist
         return hit
 
     @_ti.func
-    def _consider(self, p, positions: _ti.template(), i, hit):
+    def _consider(self, p, positions: _ti.template(), i, hit, with_delta: _ti.template() = False):
         if _ti.static(self._contact64):
-            return self._consider_mixed(p, positions, i, hit)
+            return self._consider_mixed(p, positions, i, hit, with_delta=with_delta)
         ids = self.indices(i)
         q = closest_point_triangle(p, positions[ids[0]], positions[ids[1]], positions[ids[2]])
         d2, source = q.distance_squared, self.source_face[i]
@@ -214,17 +222,24 @@ class _Surface:
             hit.index, hit.face = i, source
             hit.point, hit.weights = q.point, q.weights
             hit.distance_squared = d2
+            if _ti.static(with_delta):
+                # The rounded world-space point can lose a sub-ulp normal gap.
+                hit.delta = q.delta
         return hit
 
     @_ti.func
-    def closest_point(self, p, positions: _ti.template(), max_distance=-1.0):
-        """Scan sequentially per query. A nonnegative radius is inclusive."""
-        hit = _empty_hit(max_distance, _ti.static(self._contact64))
+    def closest_point(self, p, positions: _ti.template(), max_distance=-1.0, with_delta: _ti.template() = False):
+        """Scan sequentially per query. A nonnegative radius is inclusive.
+
+        Set with_delta=True at compile time to retain the winning projection
+        residual (query minus projection). A miss has a zero residual.
+        """
+        hit = _empty_hit(max_distance, _ti.static(self._contact64), with_delta)
         i = 0
         while i < self.count:
-            hit = self._consider(p, positions, i, hit)
+            hit = self._consider(p, positions, i, hit, with_delta)
             i += 1
-        return _finish_hit(hit)
+        return _finish_hit(hit, with_delta)
 
     @_ti.func
     def _tie_depth(self, o, d, positions: _ti.template(), i, fallback, lo, hi):
