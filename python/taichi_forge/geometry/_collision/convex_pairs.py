@@ -187,6 +187,11 @@ def _distance(
                 for k in ti.static(range(3)):
                     compact[active, k], selected[active, k] = z[i, k], keys[i, k]
                 active += 1
+            elif ti.static(local and i > 0):
+                # Replacing only the discarded last point by itself would
+                # rebuild the same ordered simplex on the next iteration.
+                if n == i + 1 and active == i and (_row(keys, i) == key).all():
+                    repeat = 1
         if repeat or active >= 4 or active == 0:
             reason = 5
             break

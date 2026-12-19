@@ -151,6 +151,27 @@ def test_posed_hull_reference_swap_and_stride(dtype):
 
 
 @test_utils.test(arch=_ARCHS, fast_math=False, offline_cache=False)
+def test_posed_hull_repeated_discarded_endpoint():
+    if not has_f64():
+        pytest.skip("requires native f64")
+    # The second endpoint minimizes x, but its segment weight is below
+    # the 2**-44 barycentric grid. Re-adding it would recreate the edge.
+    x = np.array([[1., 0., 0.], [1. - 2.0**-46, 1., 0.]])
+    spans = np.tile(np.array([[0, 2, 1], [0, 1, 1]], "i"), (4, 1, 1))
+    pose = np.zeros((4, 2, 12))
+    pose[:, :, :9] = np.eye(3).ravel()
+    limits = np.array([[0., 0., 2], [0., 0., 128], [1., 0., 128], [2., 0., 128]])
+    out = np.empty((4, 27))
+    _kernel(ti.f64)(x, np.zeros((1, 3)), spans, pose, limits, out)
+    np.testing.assert_array_equal(out[:, 0], [0, 0, -1, 1])
+    np.testing.assert_array_equal(out[:, 3], [2, 3, 3, 3])
+    np.testing.assert_array_equal(out[:, 4].astype(int) & 7, [4, 5, 5, 5])
+    # The early exit preserves both bounds, the axis and the best witnesses.
+    for cols in (slice(1, 3), slice(5, None)):
+        np.testing.assert_array_equal(out[:, cols], np.tile(out[0, cols], (4, 1)))
+
+
+@test_utils.test(arch=_ARCHS, fast_math=False, offline_cache=False)
 def test_posed_hull_decisions_and_invalid_spans():
     if not has_f64():
         pytest.skip("requires native f64")
