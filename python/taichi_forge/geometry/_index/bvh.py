@@ -73,6 +73,17 @@ class _Heap:
     No traversal or query policy lives here.
     """
 
+    def build_query_order(self, points):
+        """Build a device Morton permutation for independent vec3f queries.
+
+        Use i = order.index(lane) for both the input and the output row.
+        Reuse it across kernels or refresh locality with order.update(points).
+        This does not reorder the tree or modify the query points.
+        """
+        from .query_order import _QueryOrder
+
+        return _QueryOrder(self, points)
+
     def _allocate(self, count, positions):
         self._n = count
         self.depth = (self._n - 1).bit_length()

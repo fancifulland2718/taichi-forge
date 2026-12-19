@@ -385,6 +385,42 @@ before selecting a recipe. Immutable frames avoid repeated descriptor
 updates but publish work on each `run`, while ordinary execution can batch
 multiple iterations in a single queue submission.
 
+### Scheduling independent spatial queries
+
+A surface BVH or a `BoxIndex` can build a stable Morton permutation of a
+rank-one vec3f Field or Ndarray. This is optional. It can help large,
+irregular GPU batches when nearby queries take similar paths through the
+tree. Small batches, already coherent inputs and CPU workloads can be
+faster in the original order. Include the cost of updating the permutation
+when measuring a moving workload.
+
+```python
+# tree is a BVH for the current positions. points is a vec3f Field.
+order = tree.build_query_order(points)
+distance2 = ti.field(ti.f32, shape=order.count)
+
+@ti.kernel
+def query(pos: ti.types.ndarray(ti.math.vec3, 1)):
+    for lane in range(order.count):
+        i = order.index(lane)
+        distance2[i] = tree.closest_point(points[i], pos).distance_squared
+
+query(positions)
+```
+
+Use the original row for both reads and writes. This preserves row identity
+for independent queries. Floating-point reductions and order-sensitive
+writes may change when rescheduled. Building the order sorts two 32-bit
+tables on the device using the current root bounds. Keys are clamped to
+that cube, with ties in input order. The tree and input stay untouched.
+A collapsed or empty root produces the identity permutation.
+
+Reuse the order across kernels. After the points or tree change, the
+permutation still covers every row of the same size. Call
+`order.update(points)` to restore locality. This does not replace a tree
+refit after changing geometry. Keep the order alive and serialize updates
+with its readers.
+
 ## Known support
 
 The common in-kernel pair is `ti.geometry.interpolate(ids, weights, values)`
