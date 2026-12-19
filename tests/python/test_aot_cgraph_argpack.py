@@ -20,8 +20,9 @@ def _read(value):
     return list(data)
 
 
+@pytest.mark.parametrize("artifact_format", [None, "unified-bitcode-library"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-def test_cgraph_argpack_direct_prepared_gradient_and_retirement(tmp_path):
+def test_cgraph_argpack_direct_prepared_gradient_and_retirement(tmp_path, artifact_format):
     record = ti.types.struct(weights=ti.types.vector(2, ti.f32))
     child = ti.types.argpack(offset=ti.u64, values=ti.types.ndarray(ti.f32, 1, needs_grad=True))
     pack_type = ti.types.argpack(record=record, child=child)
@@ -55,7 +56,9 @@ def test_cgraph_argpack_direct_prepared_gradient_and_retirement(tmp_path):
     builder.dispatch(checksum, symbol)
     graph = builder.compile()
     backend = "cpu" if ti.cfg.arch == ti.cpu else ti.cfg.arch.name
-    module = ti.aot.Module(caps=["spirv_has_int64"] if backend == "vulkan" else None)
+    module = ti.aot.Module(
+        caps=["spirv_has_int64"] if backend == "vulkan" else None, artifact_format=artifact_format
+    )
     module.add_graph("step", graph)
     module.add_graph("again", graph)
     directory = tmp_path / "module"

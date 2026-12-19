@@ -15,6 +15,10 @@ class Function;
 struct GraphKernelMetadata;
 namespace LLVM {
 
+// A legacy reader looks for "entry". It must never execute a reverse
+// recipe as a primal even if it ignores the new signature field.
+inline constexpr char kReverseEntry[] = "entry.reverse.v1";
+
 // Producer-only observations. Offsets point into the LLVM symbol string table.
 struct UnifiedCallIndex {
   std::map<std::string, std::string> functions;

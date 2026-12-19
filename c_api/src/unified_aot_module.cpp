@@ -931,6 +931,14 @@ class UnifiedModule final : public aot::Module {
                                     TypeFactory::DATA_PTR_POS_IN_NDARRAY);
         descriptor_reads_[name].insert(std::move(member));
       };
+      // Reverse AD introduces gradient accesses after portable analysis.
+      // Include their independent offsets for descriptor-backed Vulkan.
+      auto note_gradients = [&](const Kernel &entry) {
+        if (descriptor_offsets && entry.autodiff_mode == AutodiffMode::kReverse)
+          for (const auto &[path, param] : entry.nested_parameters)
+            if (param.ptype == ParameterType::kNdarray && param.needs_grad)
+              note_descriptor(path, true);
+      };
       auto note_layout = [&](const std::vector<int> &id, int rank, bool affine) {
         if (rank <= 0)
           return;
@@ -958,6 +966,7 @@ class UnifiedModule final : public aot::Module {
                 [this](const std::string &hash) { return directory_.unit(hash); },
                 directory_.bindings(name), ports)) {
           auto declaration = declare();
+          note_gradients(*declaration);
           ArrayPaths proven;
           for (int slot : ports.scalars)
             reads.insert({slot});
@@ -987,6 +996,7 @@ class UnifiedModule final : public aot::Module {
       }
 
       kernel = read_source();
+      note_gradients(*kernel);
       const auto dispatch_extents = arch_is_cpu(arch()) && !needs_bound_device && absent.empty()
                                         ? cpu_dispatch_extents(kernel->ir->as<Block>())
                                         : std::set<Stmt *>{};

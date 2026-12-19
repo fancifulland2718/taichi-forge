@@ -95,6 +95,22 @@ the current executor, excluding independent AOT owners.
 
 Select the backend with `taichi_forge_runtime.aot.Runtime` and load a TCM with `runtime.load_module(path)`. Submit an entry with `module.kernel(name)(*args)` or `module.graph(name)(args_by_name)`. Wait when results are needed and retain resources required by outstanding submissions. Use `runtime.ndarray(dtype, shape)` to allocate a device array. The `write` and `read_into` methods synchronously transfer contiguous host buffers. On CPU and CUDA, `Runtime(arch, debug=True)` enables checks of existing device assertions during development. [Execution domains and completion](cuda_execution_domains.en.md)
 
+### Classic graphs and reverse mode in unified bitcode
+
+Use `add_graph()` on a `Module(artifact_format="unified-bitcode-library")`.
+`module.graph(name)` resolves each dispatch in the current module and supports
+named bindings and prepared calls. Bind gradients for arrays in a nested pack
+with `graph.argpack(..., gradients=...)`. Supply other gradients to
+`graph.run(..., gradients=...)` or `graph.prepare(..., gradients=...)`.
+Reverse kernels use explicit ndarray gradients and follow the JIT differentiation
+rules. Unified storage layouts do not encode field adjoint mappings. Use a
+supported native target format for reverse kernels that reference fields.
+
+Re-export legacy unified entries with `needs_grad=True`, including primal-only
+entries. The old signature omitted the mode, which cannot be inferred from a
+user alias. New reverse entries require a matching Runtime. Older readers reject
+them when resolving the kernel. Ordinary kernels without gradients retain their format.
+
 ### Binding values and images to a classic compute graph
 
 A graph exported by `Module.add_graph()` accepts named matrix and vector values

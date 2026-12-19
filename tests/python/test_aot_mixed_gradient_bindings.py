@@ -8,8 +8,9 @@ from tests import test_utils
 from tests.python.aot_graph_recording_probe import read, write
 
 
+@pytest.mark.parametrize("artifact_format", [None, "unified-bitcode-library"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-def test_aot_mixed_gradient_bindings_follow_each_kernel_abi(tmp_path):
+def test_aot_mixed_gradient_bindings_follow_each_kernel_abi(tmp_path, artifact_format):
     @ti.kernel
     def copy(x: ti.types.ndarray(ti.f32, ndim=1), y: ti.types.ndarray(ti.f32, ndim=1)):
         for i in range(17):
@@ -22,7 +23,7 @@ def test_aot_mixed_gradient_bindings_follow_each_kernel_abi(tmp_path):
         for i in range(17):
             y[i] = x[i] * x[i]
 
-    module = ti.aot.Module()
+    module = ti.aot.Module(artifact_format=artifact_format)
     module.add_kernel(copy)
     module.add_kernel(square)
     module.add_kernel(square.grad, name="reverse")

@@ -154,9 +154,12 @@ void simplify_private_computations(llvm::Module &module) {
   }
 }
 
-std::string serialize(llvm::Module &module, bool simplify) {
+std::string serialize(llvm::Module &module, bool simplify,
+                      AutodiffMode mode = AutodiffMode::kNone) {
   if (simplify)
     simplify_private_computations(module);
+  if (mode == AutodiffMode::kReverse)
+    module.getFunction("entry")->setName(kReverseEntry);
   std::string error;
   llvm::raw_string_ostream errors(error);
   TI_ERROR_IF(llvm::verifyModule(module, &errors),
@@ -169,7 +172,9 @@ std::string serialize(llvm::Module &module, bool simplify) {
 
 std::unique_ptr<IRNode> lower_body(Callable &callable, IRNode *source, bool ast) {
   auto root = irpass::analysis::clone(source);
-  if (ast) {
+  if (ast && callable.autodiff_mode == AutodiffMode::kReverse) {
+    irpass::lower_portable_reverse_ast(root.get());
+  } else if (ast) {
     irpass::frontend_type_check(root.get());
     irpass::lower_ast(root.get(), true);
   }
@@ -1061,6 +1066,8 @@ std::string body_identity(Callable &callable, IRNode *source, bool simplify, Loc
   serializer.initialize();
   serializer(callable.parameter_list);
   serializer(callable.rets);
+  if (callable.autodiff_mode == AutodiffMode::kReverse)
+    serializer(std::string(kReverseEntry));
   const auto &config = callable.program->compile_config();
   serializer(config.default_fp.to_string());
   serializer(config.default_ip.to_string());
@@ -1143,7 +1150,9 @@ std::string emit_indexed_unified_bitcode(
   TI_ERROR_IF(!kernel.ir || !kernel.ir_is_ast(),
               "Unified LLVM requires live frontend IR");
   auto root = lower_body(kernel, kernel.ir.get(), true);
-  effects = analyze_graph_kernel_metadata(root.get(), &kernel);
+  // This IR has not been differentiated, even on a CPU producer.
+  effects = analyze_graph_kernel_metadata(root.get(), kernel.autodiff_mode,
+                                          !kernel.rets.empty());
   llvm::LLVMContext context;
   llvm::Module module("forge.unified", context);
   LocalFunctions functions;
@@ -1155,7 +1164,7 @@ std::string emit_indexed_unified_bitcode(
     std::sort(imports->begin(), imports->end());
     imports->erase(std::unique(imports->begin(), imports->end()), imports->end());
   }
-  auto bytes = serialize(module, simplify);
+  auto bytes = serialize(module, simplify, kernel.autodiff_mode);
   if (calls) {
     for (const auto &[fn, digest] : functions)
       calls->functions.emplace(fn->func_key.get_full_name(), digest);

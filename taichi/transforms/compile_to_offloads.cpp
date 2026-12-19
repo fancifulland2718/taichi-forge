@@ -659,6 +659,16 @@ void apply_offload_execution_plan(IRNode *ir,
 
 }  // namespace
 
+void lower_portable_reverse_ast(IRNode *root) {
+  // Segment boundaries and the unpacked parameter prefix exist only on
+  // the producer. The target still owns differentiation and scheduling.
+  const auto copies = loop_parameter_copies(root, AutodiffMode::kReverse);
+  reverse_segments(root);
+  frontend_type_check(root);
+  lower_ast(root, /*portable_schedule=*/true);
+  CheckLoopParameterCopies::run(root, copies);
+}
+
 void compile_to_offloads(IRNode *ir,
                          const CompileConfig &config,
                          const Kernel *kernel,

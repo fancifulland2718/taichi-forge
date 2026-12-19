@@ -90,6 +90,95 @@ def test_unified_cgraph_owns_loaded_dispatches(tmp_path):
                     np.testing.assert_array_equal(np.frombuffer(data.read(), np.int32), expected)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_reverse_order_and_aliases(tmp_path):
+    """Reverse the second loop before differentiating the first, for an aliased reverse-first export."""
+    from taichi_forge_runtime.aot import Runtime
+    from tests.python.aot_graph_recording_probe import read, write
+
+    vec = ti.types.ndarray(ti.f32, ndim=1, needs_grad=True)
+
+    @ti.kernel
+    def chain(x: vec, middle: vec, y: vec):
+        for i in x:
+            middle[i] = 2 * x[i]
+        for i in x:
+            y[i] = 3 * middle[i]
+
+    producer = ti.aot.Module(artifact_format="unified-bitcode-library")
+    producer.add_kernel(chain.grad, name="left")
+    producer.add_kernel(chain, name="right")
+    archive = tmp_path / "chain.tcm"
+    producer.archive(str(archive))
+    with zipfile.ZipFile(archive) as source:
+        for index in ("unified_llvm.json", "unified_abi.json"):
+            units = {row["key"]: row["value"] for row in json.loads(source.read(index))}
+            assert units["left"] != units["right"]
+
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(archive) as module:
+        x, middle, y, dx, dm, dy = (runtime.ndarray("f32", 3) for _ in range(6))
+        gradients = {0: dx, 1: dm, 2: dy}
+        with module.kernel("left").prepare(x, middle, y, gradients=gradients) as reverse:
+            for seed in (1, -2):
+                write(x, [-1, 0, 5])
+                write(dx, [0] * 3)
+                write(dm, [0] * 3)
+                write(dy, [seed] * 3)
+                module.kernel("right")(x, middle, y, gradients=gradients)
+                reverse.run()
+                runtime.wait()
+                assert read(y) == [-6, 0, 30]
+                assert read(dx) == [6 * seed] * 3
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_reverse_rejects_implicit_field_adjoints(tmp_path):
+    a = ti.field(ti.f32, shape=4, needs_grad=True)
+    b = ti.field(ti.f32, shape=4, needs_grad=True)
+
+    @ti.kernel
+    def copy():
+        for i in range(4):
+            b[i] = a[i]
+
+    with pytest.raises(RuntimeError, match="explicit ndarray gradients"):
+        producer = ti.aot.Module(artifact_format="unified-bitcode-library")
+        producer.add_kernel(copy.grad, name="adjoint")
+        producer.archive(str(tmp_path / "fields.tcm"))
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_reverse_rejects_ambiguous_abi(tmp_path):
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def square(x: ti.types.ndarray(ti.f32, 1, needs_grad=True), y: ti.types.ndarray(ti.f32, 1, needs_grad=True)):
+        for i in x:
+            y[i] = x[i] * x[i]
+
+    module = ti.aot.Module(artifact_format="unified-bitcode-library")
+    module.add_kernel(square.grad, name="alias")
+    directory = tmp_path / "recipe"
+    module.save(str(directory))
+    ti.reset()
+    index = directory / "unified_abi.json"
+    (entry,) = json.loads(index.read_text())
+    signature = json.loads((directory / "signatures" / (entry["value"] + ".json")).read_text())
+    assert signature.pop("autodiff") == "entry.reverse.v1"
+    for mode, message in ((None, "Re-export legacy"), ("entry", "Mismatched"), ("unknown", "Unsupported")):
+        if mode is not None:
+            signature["autodiff"] = mode
+        encoded = json.dumps(signature).encode()
+        entry["value"] = hashlib.sha256(encoded).hexdigest()
+        (directory / "signatures" / (entry["value"] + ".json")).write_bytes(encoded)
+        index.write_text(json.dumps([entry]))
+        with Runtime("cpu") as runtime, pytest.raises(RuntimeError, match=message):
+            with runtime.load_module(directory) as loaded:
+                loaded.kernel("alias")
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_unified_preserves_remainder_sign_and_unordered_comparison(tmp_path):
     from contextlib import ExitStack, closing

@@ -100,6 +100,7 @@ std::function<void(const std::string &)> make_pass_printer(
 void frontend_type_check(IRNode *root);
 void lower_ast(IRNode *root);
 void lower_ast(IRNode *root, bool portable_schedule);
+void lower_portable_reverse_ast(IRNode *root);
 void type_check(IRNode *root, const CompileConfig &config);
 bool inlining(IRNode *root,
               const CompileConfig &config,

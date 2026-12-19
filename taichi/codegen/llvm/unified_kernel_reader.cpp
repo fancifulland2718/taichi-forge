@@ -1,4 +1,5 @@
 #include "taichi/codegen/llvm/unified_kernel_reader.h"
+#include "taichi/codegen/llvm/unified_bitcode.h"
 #include "taichi/transforms/cpu_workgroup.h"
 
 #include <cmath>
@@ -1588,13 +1589,23 @@ class KernelReader {
 };
 
 std::unique_ptr<llvm::Module> parse_unified_root(
-    llvm::LLVMContext &context, const std::string &name, const std::string &bitcode) {
+    llvm::LLVMContext &context, const std::string &name, const std::string &bitcode,
+    bool *is_reverse = nullptr) {
   auto module = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bitcode, name), context);
   if (!module)
     throw aot::ArtifactLoadError(
         fmt::format("Cannot decode unified LLVM kernel {}: {}", name,
                     llvm::toString(module.takeError())));
   auto *entry = (*module)->getFunction("entry");
+  auto *reverse = (*module)->getFunction(kReverseEntry);
+  if (is_reverse)
+    *is_reverse = reverse != nullptr;
+  if (reverse) {
+    if (entry || (*module)->getNamedValue("entry"))
+      throw aot::ArtifactLoadError("Ambiguous unified LLVM entries: " + name);
+    reverse->setName("entry");
+    entry = reverse;
+  }
   if (!entry || entry->isDeclaration())
     throw aot::ArtifactLoadError(
         "Unified LLVM kernel has no entry definition: " + name);
@@ -1637,10 +1648,19 @@ std::unique_ptr<Kernel> declare_unified_kernel(
       identity += fmt::format("[{},{}]", node->get_snode_tree_id(), node->id);
     }
   }
-  auto kernel = std::make_unique<Kernel>(program, std::make_unique<Block>(),
-                                         "unified_" + aot_artifact_sha256(identity));
   using namespace liong::json;
   auto description = parse(signature);
+  auto mode = AutodiffMode::kNone;
+  const bool tagged = description.obj.inner.count("autodiff") != 0;
+  if (tagged) {
+    const auto &entry = static_cast<const std::string &>(description["autodiff"]);
+    if (entry == kReverseEntry && storage.empty())
+      mode = AutodiffMode::kReverse;
+    else if (entry != "entry")
+      throw aot::ArtifactLoadError("Unsupported unified autodiff signature: " + name);
+  }
+  auto kernel = std::make_unique<Kernel>(program, std::make_unique<Block>(),
+                                         "unified_" + aot_artifact_sha256(identity), mode);
   deserialize(description["arguments"], kernel->parameter_list, true);
   const auto arch = program.compile_config().arch;
   for (const auto &param : kernel->parameter_list) {
@@ -1661,6 +1681,9 @@ std::unique_ptr<Kernel> declare_unified_kernel(
   // the pointee by physical parameter path. The signature already contains
   // that wrapper. Recreate the index before either backend lowers ArgLoad.
   for (const auto &[path, parameter] : kernel->nested_parameters) {
+    if (!tagged && parameter.needs_grad)
+      throw aot::ArtifactLoadError(
+          "Re-export legacy unified gradient kernels with explicit autodiff mode: " + name);
     if (!parameter.is_argpack)
       continue;
     const auto *outer = parameter.get_dtype()->cast<StructType>();
@@ -1701,13 +1724,16 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
     const std::map<std::string, std::string> &bindings, ExactProductMode products) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.read_kernel");
   llvm::LLVMContext context;
-  auto module = parse_unified_root(context, name, bitcode);
+  bool reverse = false;
+  auto module = parse_unified_root(context, name, bitcode, &reverse);
   auto *entry = module->getFunction("entry");
   std::string identity = source_identity.empty() ? aot_artifact_sha256(bitcode) : source_identity;
   if (products != ExactProductMode::off)
     identity += "|cuda-exact-products-v1";
   auto kernel = declare_unified_kernel(program, name, identity,
                                        signature, constant_int_args, device_caps, storage);
+  if (reverse != (kernel->autodiff_mode == AutodiffMode::kReverse))
+    throw aot::ArtifactLoadError("Mismatched unified autodiff signature: " + name);
   const auto arch = kernel->arch;
   substitute_bound_arguments(*entry, *kernel, constant_int_args);
   if (!constant_int_args.empty())

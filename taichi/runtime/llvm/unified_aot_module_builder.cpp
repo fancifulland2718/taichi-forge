@@ -466,6 +466,15 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     if (inherit_tier || cc.option_source(CompileOption::full_simplify_global_iter_cap) !=
                             CompileOptionSource::unspecified)
       description.inner.emplace("full_simplify_global_iter_cap", serialize(cc.full_simplify_global_iter_cap));
+    TI_ERROR_IF(kernel->autodiff_mode != AutodiffMode::kNone &&
+                    kernel->autodiff_mode != AutodiffMode::kReverse,
+                "Unified LLVM requires a primal or reverse kernel");
+    if (kernel->autodiff_mode == AutodiffMode::kReverse) {
+      description.inner.emplace("autodiff", serialize(std::string(kReverseEntry)));
+    } else if (std::any_of(kernel->nested_parameters.begin(), kernel->nested_parameters.end(),
+                           [](const auto &item) { return item.second.needs_grad; })) {
+      description.inner.emplace("autodiff", serialize(std::string("entry")));
+    }
     auto signature = print(JsonValue(std::move(description)));
     auto signature_hash = aot_artifact_sha256(signature);
     signatures_.try_emplace(signature_hash, std::move(signature));
@@ -473,6 +482,9 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     // The frontend dependency recorder includes field references inside Expr
     // nodes. Its ids are only used to resolve this build's resource slots.
     const auto trees = kernel->source_snode_tree_dependencies();
+    // Dense tree layouts do not encode primal-to-adjoint node bindings.
+    TI_ERROR_IF(!trees.empty() && kernel->autodiff_mode == AutodiffMode::kReverse,
+                "Unified reverse mode requires explicit ndarray gradients, not fields");
     if (!trees.empty()) {
       std::set<int> slots;
       for (int id : trees) {

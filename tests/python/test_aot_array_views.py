@@ -16,8 +16,9 @@ def view(name, parent, offset, shape):
     return dict(kind="ndarray_view", name=name, array=parent, offset=offset, shape=shape)
 
 
+@pytest.mark.parametrize("artifact_format", [None, "unified-bitcode-library"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-def test_aot_views_with_actual_gradients_and_parent_retirement(tmp_path):
+def test_aot_views_with_actual_gradients_and_parent_retirement(tmp_path, artifact_format):
     @ti.kernel
     def square(
         x: ti.types.ndarray(ti.f32, ndim=1, needs_grad=True), y: ti.types.ndarray(ti.f32, ndim=1, needs_grad=True)
@@ -48,7 +49,7 @@ def test_aot_views_with_actual_gradients_and_parent_retirement(tmp_path):
                 value += x[i, j]
             y[i] = value
 
-    module = ti.aot.Module()
+    module = ti.aot.Module(artifact_format=artifact_format)
     for kernel in (square, increment, copy, components, rows):
         module.add_kernel(kernel)
     module.add_kernel(square.grad, name="reverse")

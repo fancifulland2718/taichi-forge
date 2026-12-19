@@ -15,8 +15,9 @@ from taichi_forge._lib import utils
 from tests import test_utils
 
 
+@pytest.mark.parametrize("artifact_format", [None, "unified-bitcode-library"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-def test_aot_argpack_nested_resources_and_explicit_adjoint(tmp_path):
+def test_aot_argpack_nested_resources_and_explicit_adjoint(tmp_path, artifact_format):
     settings = ti.types.struct(scale=ti.f32, bias=ti.types.vector(2, ti.f32))
     child = ti.types.argpack(settings=settings)
     pack_type = ti.types.argpack(
@@ -50,7 +51,7 @@ def test_aot_argpack_nested_resources_and_explicit_adjoint(tmp_path):
     np.testing.assert_allclose(source.grad.to_numpy(), [13, -41, 37])
 
     started = time.perf_counter()
-    module = ti.aot.Module()
+    module = ti.aot.Module(artifact_format=artifact_format)
     module.add_kernel(energy, name="automatic")
     module.add_kernel(energy, template_args={"p": pack, "total": loss}, name="explicit")
     module.add_kernel(energy.grad, name="backward")

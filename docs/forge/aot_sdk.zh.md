@@ -76,6 +76,19 @@ runtime 的 host 内存统计反映当前执行器，不计入独立 AOT owner �
 
 使用 `taichi_forge_runtime.aot.Runtime` 选择后端，通过 `runtime.load_module(path)` 加载 TCM。使用 `module.kernel(name)(*args)` 或 `module.graph(name)(args_by_name)` 提交入口。在需要结果时等待完成，保留所有在途调用所依赖的绑定资源。`runtime.ndarray(dtype, shape)` 分配设备数组，`write` 和 `read_into` 在连续 Host 缓冲与数组之间同步传输。CPU/CUDA 可在开发时选择 `Runtime(arch, debug=True)` 检查已有设备断言。[执行域与完成票据](cuda_execution_domains.zh.md)
 
+### 统一位码的计算图与反向求导
+
+在 `Module(artifact_format="unified-bitcode-library")` 中用 `add_graph()` 导出经典计算图。
+`module.graph(name)` 从当前模块解析图中各个内核，可按名称绑定或预备执行。
+嵌套 ArgPack 中数组的梯度由 `graph.argpack(..., gradients=...)` 绑定，其余梯度由
+`graph.run(..., gradients=...)` 或 `graph.prepare(..., gradients=...)` 传入。
+反向内核使用显式 ndarray 梯度，仍须遵守 JIT 的求导规则。统一位码尚不能保存
+field 的伴随节点关系，涉及 field 的反向核请使用支持该场景的原生目标格式。
+
+升级时请重新导出含 `needs_grad=True` 的旧统一位码入口，包括仅用于正向的入口。
+旧签名没有区分正反向，Runtime 无法从用户指定的别名恢复求导模式。
+新反向入口要求配套 Runtime，旧版会在读取内核时拒绝该入口。普通无梯度内核的格式保持不变。
+
 ### 经典计算图的值与图像绑定
 
 用 `Module.add_graph()` 导出的图可在 `graph.run()` 和 `graph.bind()` 中按参数名传入矩阵、向量。
