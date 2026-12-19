@@ -102,12 +102,7 @@ class BoxIndex(_Heap):
                 lo, hi = ti.math.vec3(ti.math.inf), ti.math.vec3(-ti.math.inf)
             self._lo[self._n + i], self._hi[self._n + i] = lo, hi
 
-        # Keep the mesh leaf kernel independent. One device-wide barrier per
-        # level, skipping the incomplete suffix at the deepest branch level.
-        for level in ti.static(range(self.depth - 1, -1, -1)):
-            for j in range(1 << level, ti.static(min(self._n, 2 << level))):
-                self._lo[j] = ti.min(self._lo[2 * j], self._lo[2 * j + 1])
-                self._hi[j] = ti.max(self._hi[2 * j], self._hi[2 * j + 1])
+        self._fit_branches()
 
     @ti.func
     def next_overlap(self, cursor, low, high):

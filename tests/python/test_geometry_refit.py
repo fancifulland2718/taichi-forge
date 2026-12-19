@@ -52,3 +52,37 @@ def test_field_refit_and_stable_device_order():
         assert result[None] == h * h
     with pytest.raises(ValueError, match="method"):
         tree.rebuild(mesh.positions, method="unknown")
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+@pytest.mark.parametrize("boxes,n", [(True, 9), (False, 257), (True, 4097)])
+def test_refit_across_partial_levels(boxes, n):
+    # The deepest branch reads two leaves. Its parent reads that branch
+    # and a leaf. Exercise both sides of the grouped levels.
+    rng = np.random.default_rng(721)
+    values = rng.uniform(-2, 2, (n, 2 if boxes else 3, 3)).astype("f")
+    if boxes:
+        values.sort(axis=1)
+        x = ti.Vector.field(3, ti.f32, shape=2 * n)
+    else:
+        x = ti.Vector.ndarray(3, ti.f32, shape=3 * n)
+    x.from_numpy(values.reshape(-1, 3))
+    if boxes:
+        tree = ti.geometry.BoxIndex(x)
+    else:
+        mesh = ti.Mesh(x, np.arange(3 * n, dtype=np.int32).reshape(-1, 3))
+        tree = mesh.faces.build_bvh(x)
+
+    order = tree._order.to_numpy()
+    builder = ti.graph.GraphBuilder()
+    arg = x if boxes else ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.math.vec3, ndim=1)
+    tree.append_refit(builder, arg)
+    graph = builder.compile()
+    for shift in (3.0, -5.0, 0.0):
+        moved = values + np.float32(shift)
+        x.from_numpy(moved.reshape(-1, 3))
+        graph.run({} if boxes else {"x": x})
+        for field, reduction in ((tree._lo, np.minimum), (tree._hi, np.maximum)):
+            data = field.to_numpy()
+            np.testing.assert_array_equal(data[n:], reduction.reduce(moved[order], axis=1))
+            np.testing.assert_array_equal(data[1:n], reduction(data[2::2], data[3::2]))

@@ -40,6 +40,61 @@ class _Heap:
         self._lo = _ti.Vector.field(3, _ti.f32, shape=2 * self._n)
         self._hi = _ti.Vector.field(3, _ti.f32, shape=2 * self._n)
 
+    @_ti.func
+    def _fit_branches(self):
+        # Branches are [1, n). Large levels need a launch boundary before
+        # their parents can consume results from other workgroups.
+        cpu = _ti.static(_ti.cfg.arch == _ti.cpu)
+        group = _ti.static(_ti.cfg.arch in (_ti.cuda, _ti.vulkan) and self._n >= 8)
+        # Bound serial work to 4095 branches and shared storage to 6 KiB.
+        levels = _ti.static(
+            min(self.depth, 12) if cpu else min(self._n.bit_length() - 1, 8) if group else 0
+        )
+        for level in _ti.static(range(self.depth - 1, levels - 1, -1)):
+            for i in range(1 << level, _ti.static(min(self._n, 2 << level))):
+                self._lo[i] = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
+                self._hi[i] = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
+
+        if _ti.static(cpu and levels > 0):
+            # Reverse heap order also covers a partially filled last level.
+            end = _ti.static(min(self._n, 1 << levels))
+            _ti.loop_config(serialize=True)
+            for offset in range(end - 1):
+                i = end - 1 - offset
+                self._lo[i] = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
+                self._hi[i] = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
+        elif _ti.static(group):
+            self._fit_top(levels)
+
+    @_ti.func
+    def _fit_top(self, levels: _ti.template()):
+        # One workgroup for complete levels only. The first row reads
+        # global children. Later rows read disjoint, shared child slots,
+        # so a workgroup barrier suffices even for storage-buffer backends.
+        width = _ti.static(int(1 << (levels - 1)))
+        size = _ti.static(int(2 * width))
+        _ti.loop_config(block_dim=width)
+        for lane in range(width):
+            lower = _ti.simt.block.SharedArray((size, 3), _ti.f32)
+            upper = _ti.simt.block.SharedArray((size, 3), _ti.f32)
+            i = width + lane
+            lo = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
+            hi = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
+            self._lo[i], self._hi[i] = lo, hi
+            for k in _ti.static(range(3)):
+                lower[i, k], upper[i, k] = lo[k], hi[k]
+            stride = width
+            while stride > 1:
+                _ti.simt.block.sync()
+                stride >>= 1
+                if lane < stride:
+                    j = stride + lane
+                    for k in _ti.static(range(3)):
+                        lo[k] = _ti.min(lower[2 * j, k], lower[2 * j + 1, k])
+                        hi[k] = _ti.max(upper[2 * j, k], upper[2 * j + 1, k])
+                        lower[j, k], upper[j, k] = lo[k], hi[k]
+                    self._lo[j], self._hi[j] = lo, hi
+
     def _rebuild_device(self, positions):
         methods = {
             _ti.cpu: "cpu_native",
@@ -177,14 +232,7 @@ class _BVH(_Heap):
             a, b, c = positions[ids[0]], positions[ids[1]], positions[ids[2]]
             self._lo[i + self._n] = _ti.min(a, b, c)
             self._hi[i + self._n] = _ti.max(a, b, c)
-        # Separate outer loops give a device-wide dependency between levels.
-        for level in _ti.static(range(self.depth)):
-            for i in range(
-                1 << (self.depth - 1 - level),
-                _ti.static(min(self._n, 1 << (self.depth - level))),
-            ):
-                self._lo[i] = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
-                self._hi[i] = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
+        self._fit_branches()
 
     @_ti.func
     def _lower(self, node, p):
