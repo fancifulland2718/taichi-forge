@@ -86,3 +86,22 @@ def test_refit_across_partial_levels(boxes, n):
             data = field.to_numpy()
             np.testing.assert_array_equal(data[n:], reduction.reduce(moved[order], axis=1))
             np.testing.assert_array_equal(data[1:n], reduction(data[2::2], data[3::2]))
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], default_gpu_block_dim=64, offline_cache=False)
+def test_refit_respects_configured_group_size():
+    # A partially populated leaf row can share one block with its parents.
+    # Crossing the configured width requires a separate leaf launch.
+    width = ti.cfg.default_gpu_block_dim
+    for n in (width - 1, width, width + 1):
+        points = np.arange(9 * n, dtype=np.float32).reshape(-1, 3)
+        x = ti.Vector.ndarray(3, ti.f32, shape=len(points))
+        x.from_numpy(points)
+        mesh = ti.Mesh(x, np.arange(len(points), dtype=np.int32).reshape(-1, 3))
+        tree = mesh.faces.build_bvh(x)
+        tasks = [t for t in tree._fit_array.task_manifest(x) if t.task_type == "range_for"]
+        assert (len(tasks) == 1) == (n <= width)
+        assert tasks[-1].source_block_size_explicit
+        assert tasks[-1].selected_block_size <= width
+        np.testing.assert_array_equal(tree._lo.to_numpy()[1], points.min(axis=0))
+        np.testing.assert_array_equal(tree._hi.to_numpy()[1], points.max(axis=0))

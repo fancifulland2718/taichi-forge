@@ -22,6 +22,22 @@ def _morton_order(centers):
     return _np.argsort(keys, kind="stable").astype(_np.int32)
 
 
+def _refit_group_levels(cfg):
+    """Number of complete branch levels that fit in one GPU workgroup."""
+    if cfg.arch not in (_ti.cuda, _ti.vulkan):
+        return 0
+    lanes = cfg.default_gpu_block_dim
+    if cfg.max_block_dim > 0:
+        lanes = min(lanes, cfg.max_block_dim)
+    if cfg.arch == _ti.vulkan:
+        # Portable Vulkan AOT must fit the guaranteed 16 KiB of workgroup
+        # storage. Each lane reserves two heap slots with two vec3f bounds.
+        bytes_per_lane = 2 * 2 * 3 * _np.dtype(_np.float32).itemsize
+        lanes = min(lanes, (16 * 1024) // bytes_per_lane)
+    # The bottom row of L complete branch levels has 2**(L - 1) nodes.
+    return max(0, int(lanes)).bit_length()
+
+
 class _Heap:
     """Shared allocation and device Morton ordering for fixed-size trees.
 
@@ -42,26 +58,25 @@ class _Heap:
 
     @_ti.func
     def _fit(self, source: _ti.template()):
-        # A small tree fits in one workgroup, including its leaf writers.
-        # Use at most 128 lanes and 6 KiB of shared memory.
-        fused = _ti.static(_ti.cfg.arch in (_ti.cuda, _ti.vulkan) and 8 <= self._n <= 128)
-        if _ti.static(fused):
+        # The leaf launch needs one lane per leaf, rounded up to a full
+        # binary row. A singleton only needs its leaf writer.
+        group_levels = _ti.static(_refit_group_levels(_ti.cfg))
+        if _ti.static(0 < self.depth < group_levels):
             self._fit_top(source, self.depth, True)
         else:
             for i in range(self._n):
                 self._lo[self._n + i], self._hi[self._n + i] = self._leaf_bounds(source, i)
-            self._fit_branches(source)
+            self._fit_branches(source, group_levels)
 
     @_ti.func
-    def _fit_branches(self, source: _ti.template()):
+    def _fit_branches(self, source: _ti.template(), group_levels: _ti.template()):
         # Branches are [1, n). Large levels need a launch boundary before
         # their parents can consume results from other workgroups.
         cpu = _ti.static(_ti.cfg.arch == _ti.cpu)
-        group = _ti.static(_ti.cfg.arch in (_ti.cuda, _ti.vulkan) and self._n >= 8)
         # Bound serial work to 4095 branches. Group only complete levels
         # when the leaves are produced by a separate launch.
         levels = _ti.static(
-            min(self.depth, 12) if cpu else min(self._n.bit_length() - 1, 8) if group else 0
+            min(self.depth, 12) if cpu else min(self._n.bit_length() - 1, group_levels)
         )
         for level in _ti.static(range(self.depth - 1, levels - 1, -1)):
             for i in range(1 << level, _ti.static(min(self._n, 2 << level))):
@@ -76,7 +91,7 @@ class _Heap:
                 i = end - 1 - offset
                 self._lo[i] = _ti.min(self._lo[2 * i], self._lo[2 * i + 1])
                 self._hi[i] = _ti.max(self._hi[2 * i], self._hi[2 * i + 1])
-        elif _ti.static(group):
+        elif _ti.static(levels > 0):
             self._fit_top(source, levels, False)
 
     @_ti.func
