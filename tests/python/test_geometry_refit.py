@@ -163,3 +163,70 @@ def test_rebuild_extent_across_partial_groups():
         np.testing.assert_array_equal(tree._order.to_numpy(), np.roll(np.arange(n), (1 << tree.depth) - n))
         assert np.isposinf(tree._lo.to_numpy()[1:]).all()
         assert np.isneginf(tree._hi.to_numpy()[1:]).all()
+
+
+@test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)
+def test_graph_rebuild_tracks_array_rebinding():
+    # A partial bottom level requires the rotation after sorting.
+    n = 1025
+    faces = np.arange(3 * n, dtype=np.int32).reshape(n, 3)
+    points = np.random.default_rng(401).random((3 * n, 3), dtype=np.float32)
+    a, b = [ti.Vector.ndarray(3, ti.f32, shape=3 * n) for _ in range(2)]
+    a.from_numpy(points)
+    b.from_numpy(points[::-1].copy())
+    tree = ti.Mesh(a, faces).faces.build_bvh(a)
+    builder = ti.graph.GraphBuilder()
+    arg = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.math.vec3, ndim=1)
+    tree.append_rebuild(builder, arg)
+    graph = builder.compile()
+    try:
+        for x, other in ((a, b), (b, a), (a, b)):
+            tree.rebuild(x, method="device")
+            fields = (tree._order, tree._lo, tree._hi)
+            expected = [field.to_numpy() for field in fields]
+            tree.rebuild(other, method="device")
+            graph.run({"x": x})
+            for field, ref in zip(fields, expected):
+                np.testing.assert_array_equal(field.to_numpy(), ref)
+    finally:
+        graph.close()
+
+
+@test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)
+def test_graph_reorder_reads_current_box_field():
+    # A complete leaf row sorts directly into the order field.
+    n = 16
+    boxes = ti.Vector.field(3, ti.f32, shape=2 * n)
+    index = ti.geometry.BoxIndex(boxes)
+    sign_field = ti.field(ti.f32, shape=())
+    last = ti.field(ti.f32, shape=())
+
+    @ti.kernel
+    def update():
+        for i in range(n):
+            p = ti.math.vec3(sign_field[None] * (i % 5), 0, 0)
+            boxes[2 * i], boxes[2 * i + 1] = p, p
+
+    @ti.kernel
+    def read_last():
+        last[None] = index._lo[2 * n - 1].x
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(update)
+    index.append_reorder(builder, boxes)
+    builder.dispatch(read_last)
+    assert not index._initial_order
+    graph = builder.compile()
+    try:
+        for sign in (1, -1, 1):
+            points = np.zeros((n, 3), np.float32)
+            points[:, 0] = sign * (np.arange(n) % 5)
+            sign_field[None] = sign
+            graph.run({})
+            assert last[None] == points[:, 0].max()
+            expected = np.argsort(points[:, 0], kind="stable")
+            np.testing.assert_array_equal(index._order.to_numpy(), expected)
+            np.testing.assert_array_equal(index._lo.to_numpy()[n:], points[expected])
+            np.testing.assert_array_equal(index._hi.to_numpy()[1], points.max(axis=0))
+    finally:
+        graph.close()

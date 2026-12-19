@@ -87,6 +87,16 @@ class BoxIndex(_Heap):
         self._initial_order = False
         self._rebuild_device(boxes)
 
+    def append_reorder(self, builder, boxes):
+        """Append a Morton reorder and refit for a graph array or fixed field.
+
+        The graph may reserve private sort scratch. Keep this index alive
+        through replay. Recording invalidates the initial grouping guarantee.
+        """
+        self._append_rebuild(builder, boxes)
+        # The graph can now interleave worlds without a Python call.
+        self._initial_order = False
+
     @ti.func
     def _center(self, boxes: ti.template(), i):
         lo, hi = boxes[2 * i], boxes[2 * i + 1]

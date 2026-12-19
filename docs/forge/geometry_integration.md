@@ -341,6 +341,19 @@ for a versioned sphere or material ray hit.
    into mesh coordinates, preserving its interval parameter. A static
    mesh needs no recurring refit. Rebuild when connectivity changes.
 
+For large changes in spatial order, a root Graph can rebuild a fixed
+topology in place. Put `tree.append_rebuild(builder, pos)` or
+`index.append_reorder(builder, boxes)` after the writer and before any
+query. Pass a fixed vec3f field or the graph's vec3f ndarray argument.
+Each replay computes the current extent, performs a stable device Morton
+sort, and updates the full tree. For modest deformation, `append_refit`
+avoids sorting. Keep the tree alive and serialize updates to the same tree.
+
+A graph uses private sort scratch when persistent native recording is
+available. Otherwise it records the ordinary prepared operation. Backend
+and bindings determine the actual replay path. Recording a box reorder
+also disables shortcuts that assume the initial world grouping.
+
 ## Known support
 
 The common in-kernel pair is `ti.geometry.interpolate(ids, weights, values)`

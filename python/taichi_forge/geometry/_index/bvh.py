@@ -143,7 +143,7 @@ class _Heap:
                         lower[j, k], upper[j, k] = lo[k], hi[k]
                     self._lo[j], self._hi[j] = lo, hi
 
-    def _rebuild_device(self, positions):
+    def _prepare_rebuild(self):
         if _ti.cfg.arch not in (_ti.cpu, _ti.cuda, _ti.vulkan):
             raise RuntimeError("device BVH rebuild requires a native CPU, CUDA or Vulkan sort")
         if not hasattr(self, "_sort_plan"):
@@ -156,6 +156,9 @@ class _Heap:
             # a separate extent reduction for trees spanning more blocks.
             levels = _refit_group_levels(_ti.cfg)
             self._extent_bits = levels - 1 if 1 < levels <= self.depth else 0
+
+    def _rebuild_device(self, positions):
+        self._prepare_rebuild()
         if not self._extent_bits:
             self.refit(positions)
         if isinstance(positions, _ti.Ndarray):
@@ -166,6 +169,23 @@ class _Heap:
         if self._rows is not self._order:
             self._install_order()
         self.refit(positions)
+
+    def _append_rebuild(self, builder, positions):
+        if isinstance(positions, _ti.Field):
+            self._validate(positions)
+        self._prepare_rebuild()
+        persistent = self._sort_plan.report()["persistent_recording_available"]
+        sort = self._sort_plan.record(persistent=persistent)
+        if not self._extent_bits:
+            self.append_refit(builder, positions)
+        if isinstance(positions, _ti.Field):
+            builder.dispatch(type(self)._encode_field, template_args={"self": self, "positions": positions})
+        else:
+            builder.dispatch(type(self)._encode_array, positions, template_args={"self": self})
+        builder.append_native(sort)
+        if self._rows is not self._order:
+            builder.dispatch(type(self)._install_order, template_args={"self": self})
+        self.append_refit(builder, positions)
 
     @_ti.func
     def _extent(self, positions: _ti.template(), bits: _ti.template()):
@@ -272,6 +292,14 @@ class _BVH(_Heap):
     def _center(self, positions: _ti.template(), i):
         ids = self.surface.indices(i)
         return (positions[ids[0]] + positions[ids[1]] + positions[ids[2]]) / 3.0
+
+    def append_rebuild(self, builder, positions):
+        """Append a device Morton rebuild after the position writer.
+
+        Bind a graph vec3f array or capture a fixed field. The graph may
+        reserve private sort scratch. Keep this tree alive through replay.
+        """
+        self._append_rebuild(builder, positions)
 
     def append_refit(self, builder, positions):
         """Append refit after the last position writer and before any query.
