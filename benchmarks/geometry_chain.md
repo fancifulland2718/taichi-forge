@@ -55,6 +55,11 @@ np.testing.assert_allclose(out.to_numpy()[:, 1], [-.5, -.5], atol=1e-6)
   that chain. Old samples cannot scatter after publication. Bind reference
   length once per topology and resample the returned segment and parameter
   after movement. Current arclength is recomputed from the live lengths.
+  For segment tables that fill a GPU block per world, `update_all()` first
+  computes independent lengths in parallel using the existing arc table.
+  The prefix is still accumulated in segment order, including the check
+  that each nonzero length advances the sum. Smaller tables, CPU updates
+  and explicit per-world updates compute lengths inline.
 * `sphere` searches a single chain at one instant, with a closed projection
   on each finite edge. The normal points from the axis to the sphere.
   Only use the two surface witnesses when normal_valid is set. A point on

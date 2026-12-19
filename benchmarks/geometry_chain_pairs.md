@@ -41,6 +41,15 @@ np.testing.assert_array_equal(f.to_numpy()[:, 0], [-.5, -.5, .5, .5])
   `ChainPairs` uses chain and original segment IDs, with the additional
   sphere object numbered after the chains. A world includes every chain
   and the same set of sphere IDs.
+* For indexed joins with multiple worlds, the initial tree groups right
+  rows by world while preserving their relative order in the supplied
+  permutation. Each left row visits only the subtrees covering its world.
+  A power-of-two right table occupies one subtree per world. Other counts
+  use a disjoint cover, including worlds spanning two leaf depths. An
+  explicit spatial reorder of the tree can mix worlds, so subsequent
+  joins resume full traversal with the same world check. This optimization
+  helps most when many worlds share coordinates. It adds no per-world
+  copies of the tree or per-frame host sorting.
 * Publish all inputs together, including sphere changes, using the chain
   pose counter. Serialize operations and retire the view before wrapping
   counters. Call `run()` or `count()` followed by `emit()`. The latter
