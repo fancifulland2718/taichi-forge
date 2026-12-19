@@ -203,3 +203,24 @@ def test_ray_returns_to_distant_pending_sibling():
     tree.refit(mesh.positions)
     np.testing.assert_array_equal(query(1.5).to_numpy(), [n - 1, 1])
     np.testing.assert_array_equal(query(1.25).to_numpy(), [-1, 0])
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_parallel_axes_on_closed_slab_and_negative_interval():
+    tri = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
+    mesh = ti.Mesh(np.vstack([tri, tri + np.array([3, 0, 0], np.float32)]), [[0, 1, 2], [3, 4, 5]])
+    tree = mesh.faces.build_bvh(mesh.positions)
+
+    @ti.kernel
+    def query(o: ti.math.vec3, d: ti.math.vec3, upper: ti.f32) -> ti.math.ivec2:
+        hit = tree.ray_cast(o, d, mesh.positions, -1.0, upper)
+        blocked = tree.occluded(o, d, mesh.positions, -1.0, upper)
+        return ti.math.ivec2(hit.face, ti.cast(blocked, ti.i32))
+
+    before = np.nextafter(np.float32(3), np.float32(0))
+    for d in ([0.0, -0.0, 1.0], [-0.0, 0.0, 1.0]):
+        for x, y, face in [(0, 0.5, 0), (3, 0.5, 1), (4, 0, 1), (before, 0.5, -1), (0, -0.5, -1)]:
+            np.testing.assert_array_equal(query([x, y, 1], d, -1.0).to_numpy(), [face, int(face >= 0)])
+        # The padded traversal interval must not extend triangle acceptance.
+        above = np.nextafter(np.float32(1), np.float32(2))
+        np.testing.assert_array_equal(query([0, 0.5, above], d, 0.0).to_numpy(), [-1, 0])

@@ -273,6 +273,13 @@ class _BVH(_Heap):
         return d.norm_sqr() * (1.0 - 8.0 * 1.1920928955078125e-7)
 
     @_ti.func
+    def _clip_axis(self, lo, hi, p, d, near, far):
+        a, b = (lo - p) / d, (hi - p) / d
+        enter, leave = _ti.min(a, b), _ti.max(a, b)
+        # Only traversal is padded. Triangle tests use the original interval.
+        return _ti.max(near, enter - _ti.abs(enter) * 1e-6), _ti.min(far, leave + _ti.abs(leave) * 1e-6)
+
+    @_ti.func
     def _bound(self, node, p, d, t_min, ray: _ti.template()):
         if _ti.static(not ray):
             return self._lower(node, p)
@@ -280,16 +287,20 @@ class _BVH(_Heap):
         near, far = _ti.cast(t_min, _ti.f32), _ti.math.inf
         valid = True
         for k in _ti.static(range(3)):
-            if d[k] == 0.0:
+            if _ti.static(_ti.cfg.arch == _ti.vulkan):
+                # Avoid divergent branches and division by signed zero.
+                # A parallel axis constrains containment but leaves t alone.
+                parallel = d[k] == 0.0
+                divisor = _ti.select(parallel, 1.0, d[k])
+                a, b = self._clip_axis(low[k], high[k], p[k], divisor, near, far)
+                outside = (p[k] < low[k]) | (p[k] > high[k])
+                valid = valid & ~(parallel & outside)
+                near, far = _ti.select(parallel, near, a), _ti.select(parallel, far, b)
+            elif d[k] == 0.0:
                 if p[k] < low[k] or p[k] > high[k]:
                     valid = False
             else:
-                a, b = (low[k] - p[k]) / d[k], (high[k] - p[k]) / d[k]
-                enter, leave = _ti.min(a, b), _ti.max(a, b)
-                # Expand only traversal bounds. Triangle acceptance always
-                # checks the caller's original closed interval.
-                near = _ti.max(near, enter - _ti.abs(enter) * 1e-6)
-                far = _ti.min(far, leave + _ti.abs(leave) * 1e-6)
+                near, far = self._clip_axis(low[k], high[k], p[k], d[k], near, far)
         return _ti.select(valid and near <= far, near, _ti.math.inf)
 
     @_ti.func
