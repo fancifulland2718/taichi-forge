@@ -16,7 +16,7 @@ def test_numerics_and_geometry_exports():
         geo.camera: "distort project unproject",
         geo.shell: "BOUNDARY COLLAPSED HingeTable NONMANIFOLD OK SINGULAR WINDING cross_vjp dihedral_angle face face_jvp face_vjp hinge hinge_jvp hinge_vjp scatter_hinge",
         geo.sliding: "CLIPPED GRAZING OK STALE THIN TRANSITION UNCERTAIN ZERO_DISTANCE attribute_jvp attribute_vjp contact_frame contact_jvp contact_vjp ray_frame ray_jvp ray_vjp scatter_positions",
-        geo: "SphereBlocks Tri3 WorldSurface camera cylinder_path shell sliding",
+        geo: "SphereBlocks Tri3 WorldSurface camera convex_distance_bounds cylinder_path shell sliding",
     }
     for module, names in expected.items():
         assert sorted(module.__all__) == sorted(names.split()), module.__name__
