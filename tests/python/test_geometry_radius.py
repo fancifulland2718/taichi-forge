@@ -211,3 +211,37 @@ def test_move_reuses_only_a_current_directory():
     m.move(field)
     assert len(installs) == 2
     verify(m, x, g, ids)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_radius_cache_keeps_stencil_and_bucket_order():
+    # Force every cell into the same bucket. Several lanes have multiple
+    # hits, others have none. Include coincident rows and a second group.
+    # Exercise the high bit of a full mask and the long-bucket fallback.
+    for n in (32, 37):
+        _check_bucket_order(n)
+
+
+def _check_bucket_order(n):
+    x = np.zeros((n, 3), "f")
+    x[:, 0] = (np.arange(len(x)) % 5 - 2) * 0.5
+    x[:, 1] = (np.arange(len(x)) % 3 - 1) * 0.25
+    x[::7, 2] = -0.5
+    g = np.zeros(len(x), "i")
+    g[::6] = -1
+    m = RadiusIndex(len(x), 3, 1.0, buckets=1, capacity=len(x) ** 2)
+    with pytest.raises(ValueError, match="invalid"):
+        m.cache()
+    m.rebuild(x, g, np.arange(len(x), dtype="i"))
+    total = m.cache()
+    m.check(cached=True)
+    order, cell = m.order.to_numpy(), np.floor(x).astype("i")
+    offsets, edges = m.offset.to_numpy(), m.ids.to_numpy()
+    assert offsets[0] == 0 and offsets[-1] == total
+    for i in range(len(x)):
+        delta = x.astype(float) - x[i]
+        keep = (g == g[i]) & ((delta * delta).sum(axis=1) <= 1.0)
+        keep[i] = False
+        slots = (cell - cell[i] + 1) @ np.array([1, 3, 9])
+        expected = sorted(order[keep[order]], key=slots.__getitem__)
+        np.testing.assert_array_equal(edges[offsets[i] : offsets[i + 1]], expected)

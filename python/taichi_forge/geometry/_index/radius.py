@@ -12,6 +12,7 @@ from .._core.capabilities import has_f64, has_i64
 # Per-copy reduction priorities, distinct from published snapshot errors.
 _REINDEX = 1
 _INVALID_POSITION = 2
+_MASK_BITS = 32  # One u32 per lane, independent of the workgroup width.
 
 
 @ti.data_oriented
@@ -36,6 +37,13 @@ class RadiusIndex:
         self.method = {ti.cpu: "cpu_native", ti.cuda: "cuda_device", ti.vulkan: "vulkan_native_radix_u32"}[ti.cfg.arch]
         self.n, self.dim, self.capacity = n, dim, capacity
         self.size, self.stencil = size, 3**dim
+        # The 3D stencil fills most of a power-of-two workgroup. Keep
+        # shorter 2D rows and configurations with a smaller limit serial.
+        self._lanes = 1
+        if capacity and dim == 3 and ti.cfg.arch in (ti.cuda, ti.vulkan):
+            lanes = 1 << (self.stencil - 1).bit_length()
+            if ti.cfg.max_block_dim <= 0 or lanes <= ti.cfg.max_block_dim:
+                self._lanes = lanes
         self.radius = float(np.float32(radius))
         self.width = float(2.0 ** np.ceil(np.log2(self.radius)))
         self.closed, self.include_self = bool(closed), bool(include_self)
@@ -215,49 +223,112 @@ class RadiusIndex:
             hit = self.within(i, j)
         return hit
 
+    @ti.kernel
+    def _cache_report(self, require_cached: ti.i32) -> ti.i32:
+        # A complete prefix is nonnegative. Reserve negative results for
+        # errors so checking the total needs only one device readback.
+        code = self.status[None]
+        if require_cached and not self.cached[None] and code == 0:
+            code = 4
+        return ti.select(code == 0, self.offset[self.n], -code)
+
+    def _check_cache(self, require_cached):
+        total = self._cache_report(int(require_cached))
+        if total < 0:
+            self._error(-total)
+        return total
+
+    @staticmethod
+    def _error(code):
+        raise ValueError(
+            {1: "invalid snapshot", 2: "unresolved radius comparison", 3: "CSR capacity exceeded", 4: "stale CSR"}[code]
+        )
+
     def check(self, *, cached=False):
         """Call after consumption, before trusting any output."""
-        code = self.status[None]
-        if code:
-            raise ValueError(
-                {1: "invalid snapshot", 2: "unresolved radius comparison", 3: "CSR capacity exceeded", 4: "stale CSR"}[
-                    code
-                ]
-            )
-        if cached and not self.cached[None]:
-            raise ValueError("stale CSR")
+        if cached and self.capacity:
+            self._check_cache(True)
+        else:
+            code = self.status[None]
+            if code or cached:
+                self._error(code or 4)
+
+    @ti.func
+    def _bucket_edges(self, i, bucket, dst, write: ti.template()):
+        count, mask = 0, ti.u32(0)
+        for z in range(bucket.begin, bucket.end):
+            j = self.order[z]
+            if self.accepts(i, j, bucket.cell):
+                if ti.static(write):
+                    self.ids[dst + count] = j
+                count += 1
+                if ti.static(self._lanes > 1 and not write):
+                    # Long buckets ignore the mask. Keep every shift defined.
+                    mask |= ti.u32(1) << ((z - bucket.begin) % _MASK_BITS)
+        return count, mask
 
     @ti.kernel
     def _edges(self, write: ti.template()):
-        for i in range(self.n):
-            count = 0
-            for k in range(self.stencil):
-                bucket = self.bucket(i, k)
-                for z in range(bucket.begin, bucket.end):
-                    j = self.order[z]
-                    if self.accepts(i, j, bucket.cell):
-                        if ti.static(write):
-                            self.ids[self.offset[i] + count] = j
-                        count += 1
-            if ti.static(not write):
-                self.offset[i + 1] = count
+        # Do not traverse a poisoned snapshot. Counts remain zero and
+        # the report below returns the original error before any fill.
+        ready = True
+        if ti.static(not write):
+            ready = self.status[None] == 0
+            self.cached[None] = 0
+            self.offset[0] = 0
+        if ti.static(self._lanes > 1):
+            # A full workgroup owns one center. Padding lanes contribute
+            # zero so the exclusive prefix preserves the serial slot order.
+            ti.loop_config(block_dim=self._lanes)
+            for task in range(self.n * self._lanes):
+                i, slot = task // self._lanes, task % self._lanes
+                bucket = self.bucket(i, slot)
+                count, mask = 0, ti.u32(0)
+                if ready and slot < self.stencil:
+                    count, mask = self._bucket_edges(i, bucket, 0, False)
+                prefix, total = ti.algorithms.workgroup_exclusive_sum(count, self._lanes)
+                if ti.static(write):
+                    dst = self.offset[i] + prefix
+                    # Emit set bits in bucket order. Longer buckets can
+                    # have arbitrarily many hits, so revisit them in full.
+                    if bucket.end - bucket.begin <= _MASK_BITS:
+                        while mask != 0:
+                            # The bits below the first hit change from 0 to 1.
+                            prev = mask - ti.u32(1)
+                            local = ti.math.popcnt(prev & ~mask)
+                            self.ids[dst] = self.order[bucket.begin + local]
+                            mask &= prev
+                            dst += 1
+                    elif count:
+                        self._bucket_edges(i, bucket, dst, True)
+                elif slot == 0:
+                    self.offset[i + 1] = total
+        else:
+            for i in range(self.n):
+                count, dst = 0, 0
+                if ti.static(write):
+                    dst = self.offset[i]
+                if ready:
+                    for slot in range(self.stencil):
+                        bucket = self.bucket(i, slot)
+                        hits, _ = self._bucket_edges(i, bucket, dst + count, write)
+                        count += hits
+                if ti.static(not write):
+                    self.offset[i + 1] = count
+        if ti.static(write):
+            self.cached[None] = 1
 
     def cache(self):
         """Optional bounded directed CSR. Publish only a complete generation."""
         if not self.capacity:
             raise ValueError("CSR disabled")
-        self.check()
-        self.cached[None] = 0
-        self.offset[0] = 0
         self._edges(False)
-        self.check()
         self.scan.run(self.offset)
-        total = self.offset[self.n]
+        total = self._check_cache(False)
         if total > self.capacity:
             self.status[None] = 3
-            self.check()
+            self._error(3)
         self._edges(True)
-        self.cached[None] = 1
         return total
 
     @ti.func
