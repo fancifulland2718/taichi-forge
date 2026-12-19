@@ -1122,6 +1122,7 @@ TEST(CUDADevice, RuntimeAddressQueryTreatsRetiredAllocationAsNull) {
   ASSERT_NE(device.get_memory_addr(allocation), nullptr);
   device.dealloc_memory(allocation);
   EXPECT_EQ(device.get_memory_addr(allocation), nullptr);
+  auto context = CUDAContext::get_instance().get_guard();
   CUDADriver::get_instance().stream_synchronize(nullptr);
 }
 
