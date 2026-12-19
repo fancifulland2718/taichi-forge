@@ -290,10 +290,10 @@ class _BVH(_Heap):
                     hit = self.surface._consider(p, positions, i, hit, with_delta)
                     best = _ti.cast(hit.distance_squared, _ti.f32)
             if ascend:
-                # GPU lanes can return from different depths. Skip the empty
-                # levels together for closest points. Keep the scalar walk
-                # for CPU and the existing ray path.
-                if _ti.static(not ray and _ti.cfg.arch in (_ti.cuda, _ti.vulkan)):
+                # Jump over empty levels when GPU lanes return from different
+                # depths. Vulkan any-hit rays benefit from the simpler walk
+                # because the first blocker ends traversal.
+                if _ti.static(_ti.cfg.arch == _ti.cuda or (_ti.cfg.arch == _ti.vulkan and not any_hit)):
                     while True:
                         if pending == 0:
                             node = 0

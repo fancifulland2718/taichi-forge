@@ -170,3 +170,28 @@ def test_contact_and_visibility_share_refit():
         assert row[1] == source[int(row[2])] == 7 and row[2] != row[1]
         np.testing.assert_allclose(row[3:], [(h - 0.25) / 2, 0.25, 0.125, h, 1.0])
         np.testing.assert_array_equal(force.to_numpy().sum(0), [1, 2, 3])
+
+
+@test_utils.test(arch=ARCHS, offline_cache=False)
+def test_ray_returns_to_distant_pending_sibling():
+    # Only the first and last leaves overlap the ray. The nearer triangle
+    # misses, so the walk must return to the other half of the heap.
+    n = 64
+    tri = np.tile(np.array([[0, 0, 1], [1, 0, 1], [0, 1, 1]], np.float32), (n, 1, 1))
+    tri[1:-1, :, 0] += 3
+    tri[-1, :, :2] *= 2
+    tri[-1, :, 2] = 0.5
+    mesh = ti.Mesh(tri.reshape(-1, 3), np.arange(n * 3).reshape(n, 3))
+    tree = mesh.faces.build_bvh(mesh.positions)
+    tree._order.from_numpy(np.arange(n, dtype=np.int32))
+    tree.refit(mesh.positions)
+
+    @ti.kernel
+    def query(limit: ti.f32) -> ti.math.ivec2:
+        o, d = ti.math.vec3(0.75, 0.75, 2), ti.math.vec3(0, 0, -1)
+        hit = tree.ray_cast(o, d, mesh.positions, 0.0, limit)
+        blocked = tree.occluded(o, d, mesh.positions, 0.0, limit)
+        return ti.math.ivec2(hit.face, ti.cast(blocked, ti.i32))
+
+    np.testing.assert_array_equal(query(1.5).to_numpy(), [n - 1, 1])
+    np.testing.assert_array_equal(query(1.25).to_numpy(), [-1, 0])
