@@ -219,3 +219,41 @@ def test_exact_orientation_in_mixed_batches():
         world.interpolate(old, [assets.solids[0].x[assets.solids[0].t]])
     world.update(ids[::-1], p[::-1])
     np.testing.assert_array_equal(world._poses, p)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)
+def test_stable_id_ranges_and_failed_refit(monkeypatch):
+    assets = Assets([box(), box((1, 1, 0.5))])
+    ids = np.array([1000000000, 7, 42, 0, 2147483647], "i")
+    p = poses(5)
+    p[:, 0, 3] = [12, 4, 0, 16, 8]
+    world = Instances(assets, ids, [0] * 5, p)
+    world.reorder()
+    # A run in storage order can have arbitrary stable IDs and BVH order.
+    world.update(ids[1:4], p[3:0:-1], slots=[1, 0, 1])
+    p[1:4] = p[3:0:-1].copy()
+    rays = np.tile(np.array([0, 0.25, -3, 0, 0, 1, 0, 8], "f"), (5, 1))
+    rays[:, 0] = p[:, 0, 3]
+    old = world.pick(rays)
+    np.testing.assert_array_equal(old.instance, ids)
+    np.testing.assert_array_equal(old.upper, [2, 2.5, 2, 2.5, 2])
+    for invalid, error in (([7, 7], ValueError), ([7, 42, 7], ValueError), ([7, 9], KeyError), ([9], KeyError)):
+        with pytest.raises(error):
+            world.update(invalid, poses(len(invalid)))
+    np.testing.assert_array_equal(world._poses, p)
+    world.interpolate(old, [s.x[s.t] for s in assets.solids])
+    world.update(ids[::-2], p[::-2], slots=[1, 1, 1])
+    np.testing.assert_array_equal(world.pick(rays).upper, np.full(5, 2.5))
+    with pytest.raises(ValueError, match="stale"):
+        world.interpolate(old, [s.x[s.t] for s in assets.solids])
+
+    def fail(_):
+        raise RuntimeError("injected refit failure")
+
+    monkeypatch.setattr(world._index, "refit", fail)
+    with pytest.raises(RuntimeError, match="injected"):
+        world.update(ids[1:4], p[1:4])
+    with pytest.raises(RuntimeError, match="incomplete update"):
+        world.pick(rays)
+    with pytest.raises(RuntimeError, match="incomplete update"):
+        world.update(ids, p)

@@ -35,7 +35,11 @@ the error. Only a result strictly above this bound bypasses the integer predicat
 Every other row retains the original sign test, including exact zeros and reflections.
 
 Serialize updates with queries. `update(ids, poses, slots=...)` scatters the changed records
-and refits the whole top level. Asset replacement selects another packed slot. A different
+and refits the whole top level. If the entire ID vector matches a contiguous range of
+storage rows, host copies use that range. The IDs themselves need not be consecutive.
+All other orders use the same per-ID lookup and duplicate check. Invalid input leaves
+previous snapshots usable. If device scatter or refit fails, reconstruct the binding.
+Asset replacement selects another packed slot. A different
 catalogue or instance count needs a fresh binding. The index is a kernel template, so a fresh
 world can incur compilation. In-place reorder preserves logical IDs. Returned arrays are host
 snapshots. A later query does not overwrite them. Interpolation rejects a foreign or outdated

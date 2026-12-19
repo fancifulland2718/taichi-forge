@@ -413,15 +413,23 @@ class Instances:
         """Scatter only changed records, then perform one full top-level refit."""
         if self._generation is None:
             raise RuntimeError("incomplete update, reconstruct the binding")
-        rows = np.array([self._by_id[i] for i in _indices(ids)], "i")
-        if len(np.unique(rows)) != len(rows):
-            raise ValueError("duplicate updates")
-        slots, p, limits = self._prepare(len(rows), self._slots[rows] if slots is None else slots, poses)
+        ids = _indices(ids)
+        first = self._by_id[ids[0]]
+        target = slice(first, first + len(ids))
+        if np.array_equal(ids, self.ids[target]):
+            # Storage order is fixed even after a BVH reorder. These IDs are already unique.
+            rows = np.arange(first, target.stop, dtype="i")
+        else:
+            rows = np.array([self._by_id[i] for i in ids], "i")
+            if len(np.unique(rows)) != len(rows):
+                raise ValueError("duplicate updates")
+            target = rows
+        slots, p, limits = self._prepare(len(rows), self._slots[target] if slots is None else slots, poses)
         self._generation = None
         _scatter(rows, self.assets._spans[slots], p, limits, self._spans, self._maps, self._boxes)
         self._index.refit(self._boxes)
-        self._slots[rows], self._poses[rows] = slots, p
-        self._limits.reshape(-1, 2, 3)[rows] = limits.reshape(-1, 2, 3)
+        self._slots[target], self._poses[target] = slots, p
+        self._limits.reshape(-1, 2, 3)[target] = limits.reshape(-1, 2, 3)
         self._generation = object()
 
     def reorder(self):
