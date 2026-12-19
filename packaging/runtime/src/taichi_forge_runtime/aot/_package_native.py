@@ -85,11 +85,13 @@ class NativeGraphDefinition:
     the construction protocol, without importing the frontend recipe search.
     """
 
+    execution_queues = ("preserve",)
+
     def __init__(self, graph):
         self.graph = graph
 
     def select_execution_recipe(self, *, queue="preserve", binding_reuse="require"):
-        if queue != "preserve" or binding_reuse not in ("require", "prefer"):
+        if queue not in self.execution_queues or binding_reuse not in ("require", "prefer"):
             raise ValueError("Package materialization currently requires the preserved execution queue")
         return _Selection(self, SimpleNamespace(is_baseline=True))
 

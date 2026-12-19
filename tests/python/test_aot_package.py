@@ -37054,3 +37054,15 @@ def test_frozen_method_family_follows_inheritance_and_host_call_domain(tmp_path)
         assert selection.family_roots(modules) == (None if external else [child, source])
         assert selection.modules == {"source", "child"}
         assert selection.definitions == {"source.Base.solve", "child.Solver.solve"}
+
+
+def test_package_graphics_advertises_only_materializable_queues():
+    from taichi_forge_runtime.aot._package_graphics import GraphicsAPI
+    from taichi_forge_runtime.aot._package_native import NativeGraphDefinition
+
+    definition = NativeGraphDefinition(None)
+    assert GraphicsAPI.graph_execution_queues == ("preserve",)
+    for queue in GraphicsAPI.graph_execution_queues:
+        assert definition.select_execution_recipe(queue=queue).manifest.is_baseline
+    with pytest.raises(ValueError, match="preserved execution queue"):
+        definition.select_execution_recipe(queue="graphics")

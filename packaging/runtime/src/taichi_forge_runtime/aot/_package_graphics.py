@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from functools import partial
 import struct
 
-from ._package_native import NativeObject, NativeRecording
+from ._package_native import NativeGraphDefinition, NativeObject, NativeRecording
 from ._runtime import _name
 
 
@@ -113,6 +113,9 @@ class _Pipeline(NativeObject):
 
 
 class GraphicsAPI:
+    # Inline draw support does not imply a selectable graphics queue
+    # for whole-Graph materialization.
+    graph_execution_queues = NativeGraphDefinition.execution_queues
     VertexBinding = VertexBinding
     VertexAttribute = VertexAttribute
     Draw = Draw
