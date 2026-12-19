@@ -2410,6 +2410,9 @@ extern "C" __global__ void bucket_scatter_words(const u8 *keys,
 #endif
 
 #if defined(TI_CUDA_PRIMITIVE_SORT)
+
+// Zero-based rank within a 1024-key tile. Global prefixes remain u32.
+using u16 = unsigned short;
 template <typename T>
 __device__ u32 sortable_key32(T value, i32 nan_policy);
 
@@ -2502,7 +2505,7 @@ DEFINE_RADIX_INIT_KERNEL(radix_init_f64, double, u64)
 
 template <typename T>
 __device__ void radix_rank4_impl(const T *keys,
-                                 u32 *local_ranks,
+                                 u16 *local_ranks,
                                  u32 *block_histogram,
                                  u32 n,
                                  u32 block_count,
@@ -2557,13 +2560,13 @@ __device__ void radix_rank4_impl(const T *keys,
     const u32 index = first_index + item * 32u;
     if (index < n) {
       const u32 slot = digits[item] * 33u + warp * 4u + item;
-      local_ranks[index] = chunk_counts[slot] + lane_ranks[item] + 1u;
+      local_ranks[index] = chunk_counts[slot] + lane_ranks[item];
     }
   }
 }
 
 #define DEFINE_RADIX_RANK4_KERNEL(NAME, TYPE)                              \
-  extern "C" __global__ void NAME(const TYPE *keys, u32 *local_ranks,     \
+  extern "C" __global__ void NAME(const TYPE *keys, u16 *local_ranks,     \
                                    u32 *block_histogram, u32 n,            \
                                    u32 block_count, u32 shift) {           \
     __shared__ u32 chunk_counts[16 * 33];                                  \
@@ -2578,54 +2581,47 @@ extern "C" __global__ void radix_hist_scan(u32 *histogram,
                                            u32 count_per_digit,
                                            u32 *tile_sums,
                                            u32 tile_count) {
-  __shared__ u32 warp_sums[8];
-  __shared__ u32 tile_base;
+  // Each warp covers one contiguous chunk per round. All 32 chunk
+  // totals fit in one warp; scan them together instead of serializing
+  // four independent block scans through a running tile base.
+  __shared__ u32 chunk_sums[32];
   const u32 tid = threadIdx.x;
   const u32 lane = tid & 31u;
   const u32 warp = tid >> 5;
   const u32 digit = blockIdx.x / tile_count;
   const u32 tile = blockIdx.x - digit * tile_count;
   const u32 tile_begin = digit * count_per_digit + tile * 1024u;
-  if (tid == 0u) {
-    tile_base = 0u;
+  const u32 remaining = count_per_digit - tile * 1024u;
+  u32 prefixes[4];
+#pragma unroll
+  for (u32 i = 0; i < 4u; ++i) {
+    const u32 offset = i * 256u + tid;
+    u32 value = 0u;
+    if (i * 256u < remaining) {
+      value = warp_inclusive_sum(
+          offset < remaining ? histogram[tile_begin + offset] : 0u);
+    }
+    prefixes[i] = value;
+    if (lane == 31u) {
+      chunk_sums[i * 8u + warp] = value;
+    }
   }
   block_barrier();
-
-  const u32 remaining = count_per_digit - tile * 1024u;
-  for (u32 item = 0; item < 4u && item * 256u < remaining; ++item) {
-    const u32 chunk_base = tile_base;
-    block_barrier();
-    const u32 item_in_digit = tile * 1024u + item * 256u + tid;
-    const u32 index = tile_begin + item * 256u + tid;
-    u32 value =
-        item_in_digit < count_per_digit ? histogram[index] : 0u;
-    value = warp_inclusive_sum(value);
-    if (lane == 31u) {
-      warp_sums[warp] = value;
+  if (warp == 0u) {
+    const u32 value = chunk_sums[lane];
+    const u32 sum = warp_inclusive_sum(value);
+    chunk_sums[lane] = sum - value;
+    if (lane == 31u && tile_sums != nullptr) {
+      tile_sums[digit * tile_count + tile] = sum;
     }
-    block_barrier();
-    if (warp == 0u) {
-      u32 warp_value = lane < 8u ? warp_sums[lane] : 0u;
-      warp_value = warp_inclusive_sum(warp_value);
-      if (lane < 8u) {
-        warp_sums[lane] = warp_value;
-      }
-    }
-    block_barrier();
-    if (warp > 0u) {
-      value += warp_sums[warp - 1u];
-    }
-    value += chunk_base;
-    if (item_in_digit < count_per_digit) {
-      histogram[index] = value;
-    }
-    if (tid == 255u) {
-      tile_base = value;
-    }
-    block_barrier();
   }
-  if (tid == 255u && tile_sums != nullptr) {
-    tile_sums[digit * tile_count + tile] = tile_base;
+  block_barrier();
+#pragma unroll
+  for (u32 i = 0; i < 4u; ++i) {
+    const u32 offset = i * 256u + tid;
+    if (offset < remaining) {
+      histogram[tile_begin + offset] = prefixes[i] + chunk_sums[i * 8u + warp];
+    }
   }
 }
 
@@ -2650,7 +2646,7 @@ extern "C" __global__ void radix_hist_uniform(u32 *histogram,
 template <typename T>
 __device__ void radix_scatter4_impl(const T *keys_in,
                                     const u32 *indices_in,
-                                    const u32 *local_ranks,
+                                    const u16 *local_ranks,
                                     const u32 *block_histogram,
                                     T *keys_out,
                                     u32 *indices_out,
@@ -2659,37 +2655,38 @@ __device__ void radix_scatter4_impl(const T *keys_in,
                                     u32 shift) {
   __shared__ u32 digit_bases[16];
   const u32 tid = threadIdx.x;
+  // A scatter workgroup never crosses a rank tile. Compute each digit's
+  // global start and the preceding tiles' count once for the whole group.
+  const u32 index = blockIdx.x * blockDim.x + tid;
+  const u32 block = index >> 10;
   if (tid < 32u) {
     const u32 total =
         tid < 16u
             ? block_histogram[tid * block_count + block_count - 1u]
             : 0u;
+    const u32 prior =
+        tid < 16u && block > 0u
+            ? block_histogram[tid * block_count + block - 1u]
+            : 0u;
     const u32 base = warp_inclusive_sum(total) - total;
     if (tid < 16u) {
-      digit_bases[tid] = base;
+      digit_bases[tid] = base + prior;
     }
   }
   block_barrier();
-  const u32 index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= n) {
     return;
   }
   const T key = keys_in[index];
-  const u32 digit =
-      static_cast<u32>((key >> shift) & static_cast<T>(15));
-  const u32 block = index >> 10;
-  const u32 block_base =
-      block == 0u ? 0u
-                  : block_histogram[digit * block_count + block - 1u];
-  const u32 output_index =
-      digit_bases[digit] + block_base + local_ranks[index] - 1u;
-  keys_out[output_index] = key;
-  indices_out[output_index] = indices_in[index];
+  const u32 digit = static_cast<u32>(key >> shift) & 15u;
+  const u32 dst = digit_bases[digit] + local_ranks[index];
+  keys_out[dst] = key;
+  indices_out[dst] = indices_in[index];
 }
 
 #define DEFINE_RADIX_SCATTER4_KERNEL(NAME, TYPE)                            \
   extern "C" __global__ void NAME(                                         \
-      const TYPE *keys_in, const u32 *indices_in, const u32 *local_ranks,   \
+      const TYPE *keys_in, const u32 *indices_in, const u16 *local_ranks,   \
       const u32 *block_histogram, TYPE *keys_out, u32 *indices_out, u32 n,  \
       u32 block_count, u32 shift) {                                         \
     radix_scatter4_impl(keys_in, indices_in, local_ranks, block_histogram,  \

@@ -400,3 +400,24 @@ def test_cuda_packed_radix_pairs_preserve_word_bits(dtype, np_type):
                 np.testing.assert_array_equal(values.to_numpy().view(np.uint32), words)
         finally:
             graph.close()
+
+
+@test_utils.test(arch=ti.cuda)
+def test_cuda_radix_prefix_across_histogram_tiles():
+    # Cross the 1024-block histogram boundary and exercise the uniform add.
+    # The first tile needs every local rank from 0 through 1023.
+    tile = 1024
+    n = tile * tile + 3
+    keys = ti.ndarray(ti.i32, n)
+    values = ti.ndarray(ti.u32, n)
+    rows = np.arange(n, dtype=np.uint32)
+    source = ((rows * 7) % 31).astype(np.int32) - 15
+    source[:tile] = -1
+    source[-3:] = [-1, -15, 15]
+    keys.from_numpy(source)
+    values.from_numpy(rows)
+    with ti.algorithms.prepare_sort(keys, values) as plan:
+        plan.run()
+    order = np.argsort(source, kind="stable")
+    np.testing.assert_array_equal(keys.to_numpy(), source[order])
+    np.testing.assert_array_equal(values.to_numpy(), rows[order])

@@ -31,6 +31,9 @@ constexpr std::uint32_t kReduceTileItems = kBlockDim * kReduceItemsPerThread;
 constexpr std::uint32_t kRadixBitsPerPass = 4;
 constexpr std::uint32_t kRadixDigits = 1u << kRadixBitsPerPass;
 constexpr std::uint32_t kRadixItemsPerBlock = 1024;
+static_assert(kRadixItemsPerBlock - 1 <=
+              std::numeric_limits<std::uint16_t>::max());
+static_assert(kRadixItemsPerBlock % kBlockDim == 0);
 constexpr std::uint64_t kWorkspaceVariant = 0x4452565054580001ull;
 
 constexpr std::size_t radix_histogram_level_count(std::uint32_t count) {
@@ -2405,7 +2408,7 @@ SortWorkspaceLayout sort_workspace_layout(int num_items,
   const std::size_t indices_b_offset =
       reserve(checked_bytes(sizeof(std::uint32_t)));
   const std::size_t local_ranks_offset =
-      reserve(checked_bytes(sizeof(std::int32_t)));
+      reserve(checked_bytes(sizeof(std::uint16_t)));
   const std::uint32_t radix_block_count =
       (static_cast<std::uint32_t>(num_items) + kRadixItemsPerBlock - 1u) /
       kRadixItemsPerBlock;
