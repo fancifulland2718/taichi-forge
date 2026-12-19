@@ -67,6 +67,14 @@ print((v.to_numpy() * f.to_numpy()).sum(axis=(0, 2)))  # [1/6, -1/6]
   weighted support. Mixed ties publish no direction, regardless of grouping.
   The earlier f32 near-tie limitation still applies.
 
+On CUDA, omitting `worlds` lets `refresh` upload the weights and any new
+impulses directly to their fields if every row has distinct physical IDs.
+Different rows can still share nodes. Explicit selections use the indexed
+upload, as do supports that require merging and input arrays that may
+overlap. This preserves the launcher's alias checks. Both routes retain the current
+selection and pose checks. Passing `None` for impulses reuses the previous
+loads only on the same ordered selection and support.
+
 ## Compare the three routes
 
 The default `atomic` method gathers two vec3 attributes and adds directly.

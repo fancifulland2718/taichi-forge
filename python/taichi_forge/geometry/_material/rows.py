@@ -188,8 +188,30 @@ class MaterialRows:
                 raise ValueError("empty interpolation row")
         self._ready = False
         self._world_ids = w if worlds is None else w.astype("i", copy=True)
-        self._upload(self._world_ids, np.ascontiguousarray(a), np.ascontiguousarray(b), impulses is not None)
+        # Reading a host ndarray as a CUDA kernel argument would copy
+        # it back too. A complete, ordered selection with distinct nodes
+        # in each row already has the layout of the destination fields.
+        # Keep the kernel launcher's alias checks for overlapping spans.
+        if (
+            worlds is None
+            and not self._duplicates.size
+            and ti.cfg.arch == ti.cuda
+            and (impulses is None or not np.may_share_memory(a, b))
+        ):
+            self.weights.from_numpy(np.ascontiguousarray(a))
+            if impulses is not None:
+                self.impulse.from_numpy(np.ascontiguousarray(b))
+            self._select_all()
+        else:
+            self._upload(self._world_ids, np.ascontiguousarray(a), np.ascontiguousarray(b), impulses is not None)
         self._ready = True
+
+    @ti.kernel
+    def _select_all(self):
+        for w in range(self.worlds):
+            self.selected[w] = 1
+            if ti.static(self._versioned):
+                self.epoch[w] = self.view.version[w]
 
     @ti.kernel
     def _upload(
