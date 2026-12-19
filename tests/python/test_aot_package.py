@@ -6910,7 +6910,7 @@ class Model:
 """
 
 
-@test_utils.test(arch=ti.cpu, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_retire_view_storage_without_closing_its_source(tmp_path, monkeypatch):
     import gc
     import weakref
