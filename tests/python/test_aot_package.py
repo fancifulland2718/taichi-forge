@@ -16959,6 +16959,47 @@ class Model:
 """
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_package_borrow_dimensions_follow_selected_owner(tmp_path, monkeypatch):
+    source = """
+import taichi_forge as ti
+@ti.data_oriented
+class Store:
+    def __init__(self, n: int):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.values = scope.field(ti.i32, shape=scope.dim('n'), initialization='zero')
+
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, actual: int, first: bool):
+        self.n, self.first = n, first
+        scope = ti.experimental.ResourceScope(self)
+        rows = scope.dim('n')
+        scope.static('first', choices=(False, True))
+        scope.left = Store(actual)
+        scope.right = Store(n)
+        scope.borrow('selected', self.left.values if self.first else self.right.values,
+                     dimensions={'n': rows}, source_scope=True)
+
+    @ti.kernel
+    def fill(self):
+        for i in self.selected:
+            self.selected[i] = i + 1
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        for first in (False, True):
+            model = code.host.Model(7, 7 if first else 3, first)
+            model.fill()
+            np.testing.assert_array_equal(model.selected.to_numpy(), np.arange(7) + 1)
+        # The inactive right store has the requested size. It must not
+        # validate a mismatched allocation on the selected left side.
+        with pytest.raises(ValueError):
+            code.host.Model(7, 3, True)
+
+
 BORROW_CHOICES_SOURCE = """
 import taichi_forge as ti
 constructors = 0

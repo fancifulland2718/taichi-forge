@@ -273,6 +273,12 @@ def project(owner, environment, schema):
                     guards.get(key) is not value for key, value in original.get("conditions", {}).items()
                 ):
                     raise ValueError("Borrow source alternatives require original allocation presence guards")
+                resolved = original_path(branch_path)
+                member = original.get("struct_field") and not isinstance(declarations[_capture_id(branch_path)], Record)
+                namespace = resolved[:-2] if member else resolved[:-1]
+                for dimension in item["dimensions"]:
+                    if not isinstance(declarations.get(_capture_id((*namespace, dimension))), Dimension):
+                        raise ValueError("Borrow source alternative lacks a declared allocation dimension")
                 branch_presence[branch] = presence(original, guards) if through_input(branch_path) else []
             if any(branch_presence.values()):
                 policy["presence"] = branch_presence

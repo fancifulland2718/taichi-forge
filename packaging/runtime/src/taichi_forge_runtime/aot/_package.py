@@ -948,6 +948,7 @@ class _ModuleBinding:
             raise ValueError("Borrowed Field requires its managed source-scope construction")
         owner_key = self.owner_contract(scope._root, owner_key)
         contract = self.package._manifest["owners"][owner_key].get(scope._identity(name), {})
+        declared_source = tuple(contract.get("source_path", ()))
         if contract.get("source_policy"):
             policy = contract["source_policy"]
             guard = self.package._manifest["owners"][owner_key][policy["condition"]]
@@ -1006,13 +1007,25 @@ class _ModuleBinding:
         for key, value in dimensions.items():
             if not isinstance(value, Extent) or value.expression != freeze_extent(contract["dimensions"][key]):
                 raise ValueError("Borrowed target relation differs from its declared expression")
+        # The declaration stores the first alternative's dimension paths.
+        # Resolve only its source extents against the selected allocation.
+        # The target expressions still belong to the borrowing scope.
+        def borrow_dimension(key):
+            path = contract.get("dimension_paths", {}).get(key)
+            if path is None:
+                return dimension_value(scope._root, key)
+            if (contract.get("source_policy") and tuple(contract["source_path"]) != declared_source
+                    and len(path) > 1 and path[-1] in contract["dimensions"]
+                    and tuple(path[:-1]) in (declared_source[:-1], declared_source[:-2])):
+                allocation = getattr(field, "_forge_package_field_source", None)
+                if allocation is None:
+                    raise ValueError("Selected borrowed Field has no declared allocation")
+                return dimension_value(allocation[0], path[-1])
+            return binding_value(path)
+
         check_constraints(
             {key: value["spec"] for key, value in contract.get("constraints", {}).items()},
-            lambda key: (
-                binding_value(contract["dimension_paths"][key])
-                if key in contract.get("dimension_paths", {})
-                else dimension_value(scope._root, key)
-            ),
+            borrow_dimension,
         )
         if source_binding is not None:
             setattr(scope._root, source_binding[0], source_binding[1])
