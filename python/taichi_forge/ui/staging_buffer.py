@@ -22,11 +22,15 @@ transforms_ndarray_cache = weakref.WeakKeyDictionary()
 
 
 def get_depth_ndarray(window):
-    if window not in depth_ndarray_cache:
-        w, h = window.get_window_shape()
-        depth_arr = ndarray(dtype=ti.f32, shape=w * h)
-        depth_ndarray_cache[window] = depth_arr
-    return depth_ndarray_cache[window]
+    w, h = window.get_window_shape()
+    # Depth readback uses a flat buffer. Equal-area resizes only change
+    # the interpretation of its contents in the caller.
+    shape = (w * h,)
+    cached = depth_ndarray_cache.get(window)
+    if not _cached_ndarray_matches(cached, shape):
+        cached = ndarray(dtype=ti.f32, shape=shape)
+        depth_ndarray_cache[window] = cached
+    return cached
 
 
 def remove_window_staging_cache(window):

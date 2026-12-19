@@ -288,6 +288,8 @@ class Window:
             raise Exception("Only Support 2d-shape and ti.f32 data format.")
         if not isinstance(depth, (Ndarray, Field)):
             raise Exception("Only Support Ndarray and Field data type.")
+        if tuple(depth.shape) != tuple(self.get_window_shape()):
+            raise ValueError("Depth destination shape must match the current window framebuffer")
         tmp_depth = get_depth_ndarray(self.window)
         self.window.copy_depth_buffer_to_ndarray(tmp_depth.arr)
         if isinstance(depth, Ndarray):

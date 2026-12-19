@@ -282,3 +282,42 @@ def test_cuda_image_with_pending_gui_survives_win32_resize():
             _assert_text_and_background(image, channel)
     finally:
         window.destroy()
+
+
+@pytest.mark.skipif(os.name != "nt" or os.environ.get("TI_TEST_VISIBLE_GUI") != "1",
+                    reason="explicit opt-in Win32 visible qualification")
+@pytest.mark.skipif(not core.GGUI_AVAILABLE, reason="GGUI not available")
+@test_utils.test(arch=[ti.cuda, ti.vulkan, ti.cpu], offline_cache=False)
+def test_depth_readback_tracks_each_resized_window():
+    from taichi_forge.ui.staging_buffer import depth_ndarray_cache
+
+    shapes = ((320, 240), (256, 192), (192, 256), (384, 256))
+    fields = {shape: ti.field(ti.f32, shape=shape) for shape in shapes}
+    windows = []
+    try:
+        for i in range(2):
+            title = f"Forge depth {os.getpid()} {uuid.uuid4().hex}"
+            window = ti.ui.Window(title, shapes[i], show_window=True, vsync=False)
+            windows.append((window, OwnWin32Window(title)))
+        for index in (0, 1, 2, 3, 1, 0):
+            for i, (window, native) in enumerate(windows):
+                target = shapes[(index + i) % len(shapes)]
+                native.resize_client(*target)
+                _pump_until(window, lambda: tuple(window.get_window_shape()) == target, "depth resize")
+                for _ in range(3):
+                    window.get_canvas().set_background_color((0.2, 0.3, 0.4))
+                    window.show()
+                reference = window.get_depth_buffer_as_numpy()
+                assert reference.shape == target and np.isfinite(reference).all()
+                array = ti.ndarray(ti.f32, shape=target)
+                for dest in (array, fields[target]):
+                    window.get_depth_buffer(dest)
+                    np.testing.assert_array_equal(dest.to_numpy(), reference)
+                assert depth_ndarray_cache[window.window].shape == (target[0] * target[1],)
+        with pytest.raises(ValueError, match="destination shape"):
+            windows[0][0].get_depth_buffer(fields[shapes[1]])
+    finally:
+        for window, _ in windows:
+            handle = window.window
+            window.destroy()
+            assert handle not in depth_ndarray_cache
