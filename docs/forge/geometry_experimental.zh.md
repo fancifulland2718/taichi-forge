@@ -40,7 +40,44 @@
 `principal_stretches` 直接接收 3×2 变形梯度。
 [参数、方向与退化判据](geometry_integration.md#local-geometry)也适用于冻结后换参。
 
-## 仍含实验能力的六个入口
+## 新增的双姿态凸包距离查询
+
+`ti.geometry.experimental.convex_distance_bounds` 在设备上求两个闭凸包在指定姿态下的无符号距离界。
+输入是局部点集，点集的凸包可退化为点、线段或平面。两个姿态由调用方在同一时刻求值。
+函数不写回姿态，不申请工作区，也不返回首次接触时间或穿透深度。
+
+```python
+# 在 @ti.kernel 或 @ti.func 内调用，R 为局部到世界的正向矩阵。
+span_a = ti.Vector([start_a, count_a, stride_a])
+span_b = ti.Vector([start_b, count_b, stride_b])
+state, lo, hi, axis, a, b, ia, ib, w, calls, reason, error = (
+    ti.geometry.experimental.convex_distance_bounds(
+        vertices_a, vertices_b, span_a, span_b, center_a, R_a, center_b, R_b,
+        margin, tolerance, budget,
+    )
+)
+```
+
+- 两个顶点缓冲均为一维 vec3 f32 或 f64 Field、Ndarray，可共用。i32 跨度按向量计，
+  第 `j` 点读 `start + j * stride`，点数和步幅均须为正。设备需支持原生 f64，关闭 `fast_math`。
+  顶点与中心绝对值不超过 2¹²⁸，3×3 正向矩阵元素绝对值不超过 2。几何按输入存储值定义。
+- `margin` 和 `tolerance` 分别为闭阈值和期望区间宽度，使用非负有限绝对长度。
+  `budget` 为 1 到 128 的 i32，含初始方向。`calls` 计两侧成对的完整支撑扫描，另有一次输入检查。
+- `lo > margin` 得 0，`hi <= margin` 得 1，区间跨阈值得 −1。未决时允许增加预算或细分时间，
+  禁止据此断定分离。−2 表示输入无效，忽略其他结果。零阈值相切可能未决。
+  为覆盖部分 GPU 在转换时将 f32 次正规数置零的行为，内部距离保护量至少为 2⁻¹¹⁶。
+- 仅在 `lo > 0` 时，`axis` 是支持该下界的 A 到 B 世界单位轴。上界由可行点给出，取得上界的方向可能不同。
+  两侧共用四个凸权重 `w`，`ia` 和 `ib` 是跨度内的相对点号，未用位置为 −1。世界见证点满足
+  `‖b − a‖ ≤ hi + error`。内部先减中心再求界，`error` 另计写回世界坐标的舍入。大坐标场景宜先减去公共原点。
+- `reason & 7` 记录停止原因。0 表示达到宽度，1 表示严格包围，2 表示接近零，4 表示预算耗尽，
+  5 表示支撑重复或单纯形停滞，7 表示数值不一致。置位 `reason & 8` 表示某侧没有找到稳定的满秩仿射基。
+  判定阈值时读 `state`，不能仅看停止原因。
+
+[回归用例](../../tests/python/test_geometry_convex_bounds.py) 包含独立距离参考、交换对称性和动态容量组件。
+原生 AOT 将设备函数放在正常 kernel 里，按组件入口导出。示例中的 Vulkan f64 存储还需要
+`spirv_has_float64` 与 `spirv_has_int64`。组件导出和加载需匹配目标后端。
+
+## 原名单中仍含实验能力的六个入口
 
 下表按建议的整理顺序排列。测试名均对应 `tests/python/test_geometry_<名称>.py`。
 

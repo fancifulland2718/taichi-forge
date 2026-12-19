@@ -1,7 +1,8 @@
-"""Experimental distances between packed Compound instances.
+"""Experimental distances between convex sets.
 
-A query compares A+[0,v] with B. The endpoint mixture recovers one feasible
-placement of A. It is not a time of first contact. User inputs are stored f32.
+Compound clearance compares A+[0,v] with B, using stored f32 inputs.
+Device queries can instead read local points at two explicit transforms.
+Neither query computes time of first contact.
 """
 
 from dataclasses import dataclass
@@ -19,23 +20,43 @@ _I4 = ti.types.vector(4, ti.i32)
 
 
 @ti.func
-def _extreme(x: ti.template(), instance, span, d):
-    # Linear scans within the already placed, translation-free local cloud.
-    i = span[0]
-    value = x[instance, i].dot(d)
-    for j in range(span[0] + 1, span[1]):
-        candidate = x[instance, j].dot(d)
+def _vertex(x: ti.template(), instance, span, i, local: ti.template()):
+    if ti.static(local):
+        return ti.cast(x[span[0] + i * span[2]], ti.f64)
+    else:
+        return x[instance, i]
+
+
+@ti.func
+def _extreme(x: ti.template(), instance, span, d, local: ti.template()):
+    # Placed spans use [begin, end), local spans use (begin, count, stride).
+    start = span[0]
+    if ti.static(local):
+        start = 0
+    i = start
+    value = _vertex(x, instance, span, i, local).dot(d)
+    for j in range(start + 1, span[1]):
+        candidate = _vertex(x, instance, span, j, local).dot(d)
         if candidate > value:
             i, value = j, candidate
     return i
 
 
 @ti.func
-def _support(x: ti.template(), y: ti.template(), ia, ib, sa, sb, shift, v, d):
-    i = _extreme(x, ia, sa, d)
-    j = _extreme(y, ib, sb, -d)
-    end = ti.cast(v.dot(d) > 0.0, ti.i32)
-    return x[ia, i] - y[ib, j] + shift + end * v, ti.Vector([i, j, end])
+def _support(x: ti.template(), y: ti.template(), ia, ib, sa, sb, shift, v, d, local: ti.template()):
+    if ti.static(local):
+        # Here ia and ib are forward linear maps. Only transform the two
+        # selected points; scan each local cloud in its own dual direction.
+        i = _extreme(x, ia, sa, ia.transpose() @ d, True)
+        j = _extreme(y, ib, sb, ib.transpose() @ -d, True)
+        a = ia @ _vertex(x, ia, sa, i, True)
+        b = ib @ _vertex(y, ib, sb, j, True)
+        return a - b + shift, ti.Vector([i, j, 0])
+    else:
+        i = _extreme(x, ia, sa, d, False)
+        j = _extreme(y, ib, sb, -d, False)
+        end = ti.cast(v.dot(d) > 0.0, ti.i32)
+        return x[ia, i] - y[ib, j] + shift + end * v, ti.Vector([i, j, end])
 
 
 @ti.func
@@ -86,13 +107,15 @@ def _simplex(z, n, m):
 
 @ti.func
 def _distance(
-    x: ti.template(), y: ti.template(), ia, ib, sa, sb, shift, v, m, lower, margin, tolerance, steps, decision
+    x: ti.template(), y: ti.template(), ia, ib, sa, sb, shift, v, m, lower, margin, tolerance, steps, decision,
+    local: ti.template() = False,
 ):
     pad = (2.0**-40) * m
     z = ti.Matrix.zero(ti.f64, 4, 3)
     keys = ti.Matrix.zero(ti.i32, 4, 3)
     seed = shift + 0.5 * v
-    point, key = _support(x, y, ia, ib, sa, sb, shift, v, -seed)
+    point, key = _support(x, y, ia, ib, sa, sb, shift, v, -seed, local)
+    separating_axis = ti.Vector.zero(ti.f64, 3)
     for k in ti.static(range(3)):
         z[0, k], keys[0, k] = point[k], key[k]
     n, calls, reason = 1, 1, 0
@@ -101,6 +124,12 @@ def _distance(
     best_weights = ti.Vector.zero(ti.f64, 4)
     while True:
         weights, enclosed = _simplex(z, n, m)
+        if ti.static(local):
+            if enclosed:
+                # Keep the tetrahedron witness feasible in the same dyadic
+                # grid as edges and triangles, even for thin tetrahedra.
+                weights = ti.floor(weights * 2.0**44) * (2.0**-44)
+                weights[0] = 1.0 - (weights[1] + weights[2] + weights[3])
         u = ti.Vector.zero(ti.f64, 3)
         for i in ti.static(range(4)):
             u += weights[i] * _row(z, i)
@@ -108,21 +137,37 @@ def _distance(
         if length + pad < upper or enclosed:
             upper, best_keys, best_weights = length + pad, keys, weights
         if enclosed:
+            if ti.static(local):
+                if length > pad:
+                    # Determinant signs alone do not guarantee that the
+                    # computed barycentrics reconstruct a common point.
+                    reason = 7
+                    break
             lower, upper = ti.cast(0.0, ti.f64), ti.cast(0.0, ti.f64)
             reason = 1
             break
         if length <= pad:
             reason = 2
             break
+        if ti.static(local):
+            if calls > steps:
+                reason = 4
+                break
         axis = u / length
-        point, key = _support(x, y, ia, ib, sa, sb, shift, v, -axis)
+        point, key = _support(x, y, ia, ib, sa, sb, shift, v, -axis, local)
         calls += 1
         # Any direction supplies a global lower bound, even if the
         # preceding reduction was ill-conditioned or stopped improving.
-        lower = ti.max(lower, point.dot(axis) - pad)
+        bound = point.dot(axis) - pad
+        if ti.static(local):
+            if bound > lower:
+                separating_axis = -axis
+        lower = ti.max(lower, bound)
         if lower > upper:
             lower = ti.cast(0.0, ti.f64)
             reason = 2
+            if ti.static(local):
+                reason = 7
             break
         if decision and (lower > margin or upper <= margin):
             reason = 3
@@ -148,7 +193,10 @@ def _distance(
         for k in ti.static(range(3)):
             compact[active, k], selected[active, k] = point[k], key[k]
         z, keys, n = compact, selected, active + 1
-    return lower, upper, best_keys, best_weights, calls, reason
+    if ti.static(local):
+        return lower, upper, best_keys, best_weights, calls, reason, separating_axis
+    else:
+        return lower, upper, best_keys, best_weights, calls, reason
 
 
 @ti.kernel
