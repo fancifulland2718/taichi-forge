@@ -178,18 +178,38 @@ def test_graph_rebuild_tracks_array_rebinding():
     builder = ti.graph.GraphBuilder()
     arg = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.math.vec3, ndim=1)
     tree.append_rebuild(builder, arg)
-    graph = builder.compile()
-    try:
+    definition = builder.freeze()
+    fields = (tree._order, tree._lo, tree._hi)
+
+    def check(graph, binding=None):
         for x, other in ((a, b), (b, a), (a, b)):
             tree.rebuild(x, method="device")
-            fields = (tree._order, tree._lo, tree._hi)
             expected = [field.to_numpy() for field in fields]
             tree.rebuild(other, method="device")
-            graph.run({"x": x})
+            if binding is not None:
+                binding.update(x=x)
+                graph.run(binding)
+            else:
+                graph.run({"x": x})
             for field, ref in zip(fields, expected):
                 np.testing.assert_array_equal(field.to_numpy(), ref)
+
+    graph = definition.compile()
+    try:
+        check(graph)
     finally:
         graph.close()
+
+    if ti.cfg.arch == ti.vulkan:
+        catalog = definition.recipe_catalog()
+        recipe = next(
+            entry.recipe
+            for entry in catalog.entries()
+            if len(entry.recipe.fragments) == 1
+            and entry.recipe.fragments[0].provider_namespace.endswith(".binding_frames")
+        )
+        with definition.materialize(recipe, provider_set=catalog.provider_set) as plan:
+            check(plan.executor, plan.executor.bind({"x": b}))
 
 
 @test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)

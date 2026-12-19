@@ -354,6 +354,37 @@ available. Otherwise it records the ordinary prepared operation. Backend
 and bindings determine the actual replay path. Recording a box reorder
 also disables shortcuts that assume the initial world grouping.
 
+On Vulkan, the optional binding-frame recipe can record the writer,
+Morton sort, refit and queries together. It requires a persistent sort,
+eligible dispatches and stable owned bindings. For a compute-only rebuild
+graph with a vec3f ndarray argument named `pos`:
+
+```python
+definition = builder.freeze()
+catalog = definition.recipe_catalog()
+recipe = next(
+    (entry.recipe for entry in catalog.entries()
+     if len(entry.recipe.fragments) == 1
+     and entry.recipe.fragments[0].provider_namespace.endswith(".binding_frames")),
+    None,
+)
+if recipe is not None:
+    with definition.materialize(recipe, provider_set=catalog.provider_set) as plan:
+        graph = plan.executor
+        binding = graph.bind({"pos": positions})
+        for _ in range(steps):
+            graph.run(binding)
+        ti.sync()
+```
+
+Reuse the binding while the writer changes the contents. Use
+`binding.update(pos=other)` to publish a new frame for a compatible array.
+The sort's internal storage stays fixed. If no such recipe is offered,
+use `definition.compile()` for ordinary execution. Measure the full loop
+before selecting a recipe. Immutable frames avoid repeated descriptor
+updates but publish work on each `run`, while ordinary execution can batch
+multiple iterations in a single queue submission.
+
 ## Known support
 
 The common in-kernel pair is `ti.geometry.interpolate(ids, weights, values)`

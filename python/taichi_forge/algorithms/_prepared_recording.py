@@ -4,7 +4,7 @@ from taichi_forge._lib import core
 from taichi_forge.algorithms import _autodiff
 from taichi_forge.graph._ir import GraphAccess, ResourceEffect
 from taichi_forge.graph._native import BackendCommandRecording, _CudaGraphCaptureRecipe
-from taichi_forge.hardware._native_adapter import native_recording_node
+from taichi_forge.hardware._native_adapter import native_recording_node, validate_exact_bindings
 from taichi_forge.lang import impl
 from taichi_forge.lang._ndarray import Ndarray
 from taichi_forge.lang._storage_view import DenseNdarrayView, describe_storage
@@ -78,6 +78,7 @@ class _Recording(BackendCommandRecording):
     def _as_graph_native_node(self):
         return native_recording_node(
             self, runtime_bindings=(), fixed_bindings=self._fixed,
+            publish_time_binding_validation_stable=type(self) is _VulkanRecording,
             lifetime_leases=(*self._owners, self._owner),
             debug_info=dict(
                 kind="persistent_native_primitive", operation=self._binding.definition.operation,
@@ -88,6 +89,14 @@ class _Recording(BackendCommandRecording):
 
 
 class _VulkanRecording(_Recording):
+    def validate_graph_bindings(self, bindings):
+        # Only exact, retained ndarray owners are published. Dense fields
+        # carry their tree dependencies on the native command instead.
+        validate_exact_bindings(self, bindings, "Persistent Vulkan primitive")
+        for name, owner in self._fixed.items():
+            if bindings[name] is not owner:
+                raise TaichiRuntimeError("Persistent Vulkan primitive requires its original storage")
+
     def _capture_component(self, capture):
         return super()._capture_component(capture)
 
