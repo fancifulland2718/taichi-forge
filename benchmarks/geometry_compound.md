@@ -34,9 +34,15 @@ print("any", u.overlaps(rows).state[0])
 * `update(poses)` recomputes translation-relative f64 vertices and boxes on
   the host and uploads them. Change the asset, instance count, capacity or
   worker count by constructing a new object. Queries neither rebuild nor
-  read back the mesh. The host wrappers transfer the full allocated query
-  and result capacities and synchronize on readback. Size scratch for the
-  batch. Concurrent submissions must use separate scratch.
+  read back the mesh. Each call synchronizes before returning a host
+  snapshot. Concurrent submissions require separate scratch.
+* A dense batch uses the reserved query and result buffers. A sparse batch
+  can instead stage private arrays of just the active length. The choice
+  compares the reserved payload (20 input and 144 output bytes per row)
+  with a round trip for both active arrays, the input copy and an estimate
+  of fixed staging overhead. It does not restrict legal batch sizes.
+  Worker partials stay on the device. The reserved device payload excludes
+  temporary staging and the returned snapshot.
 * Input rows are f32 world XYZ, radius, margin. Both lengths are nonnegative.
   State is 1 for closed contact, 0 for clear, −1 for unresolved. Membership
   uses the center alone. Interior distance is zero. A cut between two

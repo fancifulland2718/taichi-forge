@@ -174,3 +174,35 @@ def test_parallel_min_and_unknown():
         bad.view(np.uint32)[0, 0] = 1
         with pytest.raises(ValueError):
             u.nearest(bad)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False, offline_cache=False)
+def test_partial_batch_snapshots():
+    native()
+    parts = [box(-1, 0), box(0, 1)]
+    q = np.array(
+        [[0, 0, 0, 0, 0], [2, 0, 0, 0.75, 0.25], [-0.25, 0, 0, 0, 0], [3, 0, 0, 0, 0], [2, 2, 2, 2, 0]],
+        "f",
+    )
+    before = q.copy()
+    q.flags.writeable = False
+    for workers in (1, 2):
+        tight = Compound(parts, len(q), workers=workers)
+        body = Compound(parts, 16384, workers=workers)
+        full = np.tile(q[3], (body.capacity, 1))
+        old = body.nearest(full)
+        old_points = old.point.copy()
+        first = body.nearest(q, exact_budget=1)
+        np.testing.assert_array_equal(first.refined, [True, False, False, False, False])
+        for rows, budget in ((q, 0), (q[::-1], 1), (q[:1], 1)):
+            for method in ("nearest", "overlaps"):
+                expected = getattr(tight, method)(rows, exact_budget=budget)
+                actual = getattr(body, method)(rows, exact_budget=budget)
+                for name, value in vars(expected).items():
+                    np.testing.assert_array_equal(getattr(actual, name), value)
+        body.nearest(np.tile(q[2], (body.capacity, 1)))
+        np.testing.assert_array_equal(old.state, CLEAR)
+        np.testing.assert_array_equal(old.point, old_points)
+        for name, value in vars(tight.nearest(q, exact_budget=1)).items():
+            np.testing.assert_array_equal(getattr(first, name), value)
+        np.testing.assert_array_equal(q, before)

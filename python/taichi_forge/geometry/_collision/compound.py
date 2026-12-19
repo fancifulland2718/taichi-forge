@@ -227,6 +227,10 @@ def _pack(parts):
     return np.vstack(vx), np.vstack(tri), np.array(bounds, np.int32)
 
 
+_QUERY_BYTES = 5 * 4
+_RESULT_BYTES = 18 * 8
+
+
 class Compound:
     """One fixed asset, a fixed number of forward instances and reusable scratch.
 
@@ -272,6 +276,9 @@ class Compound:
         self._queries = ti.ndarray(ti.f32, shape=(capacity, 5))
         self._rows = ti.ndarray(ti.f64, shape=(capacity, 18))
         self._scratch = self._rows if self._workers == 1 else ti.ndarray(ti.f64, shape=(capacity * self._workers, 18))
+        # Charge a fixed setup cost in equivalent transfer bytes for the
+        # extra marshaling. Vulkan can avoid separate transfer submissions.
+        self._staging_overhead = 0 if ti.cfg.arch == ti.vulkan else 512 * 1024
         self.update(poses)
 
     @property
@@ -281,7 +288,7 @@ class Compound:
             self._t.nbytes
             + self._spans.nbytes
             + self._count * (24 * (len(self._x) + 1) + 48 * len(self._spans))
-            + self.capacity * (20 + 144 * (1 + (self._workers if self._workers > 1 else 0)))
+            + self.capacity * (_QUERY_BYTES + _RESULT_BYTES * (1 + (self._workers if self._workers > 1 else 0)))
         )
 
     def update(self, poses):
@@ -309,20 +316,30 @@ class Compound:
         budget = index(exact_budget)
         if budget < 0:
             raise ValueError("negative CPU refinement budget")
-        if len(q) < self.capacity:
-            qbuf = np.zeros((self.capacity, 5), np.float32)
-            qbuf[: len(q)] = q
+        # Both external arrays can travel in both directions. Also charge
+        # the private input copy that keeps writeback away from callers.
+        saved = (self.capacity - 2 * len(q)) * (_QUERY_BYTES + _RESULT_BYTES)
+        compact = saved > self._staging_overhead + q.nbytes
+        if compact:
+            queries_in = q.copy(order="C")
+            rows = np.zeros((len(q), 18), np.float64)
         else:
-            qbuf = np.ascontiguousarray(q)
-        self._queries.from_numpy(qbuf)
+            queries_in, rows = self._queries, self._rows
+            if len(q) < self.capacity:
+                qbuf = np.zeros((self.capacity, 5), np.float32)
+                qbuf[: len(q)] = q
+            else:
+                qbuf = np.ascontiguousarray(q)
+            queries_in.from_numpy(qbuf)
+        scratch = rows if self._workers == 1 else self._scratch
         _batch(
             self._vertices,
             self._faces,
             self._ranges,
             self._boxes,
             self._offsets,
-            self._queries,
-            self._scratch,
+            queries_in,
+            scratch,
             self._extent,
             len(q),
             scan,
@@ -330,8 +347,8 @@ class Compound:
             self._workers,
         )
         if self._workers > 1:
-            _reduce(self._scratch, self._rows, len(q), self._workers, any_hit)
-        out = self._rows.to_numpy()[: len(q)]
+            _reduce(scratch, rows, len(q), self._workers, any_hit)
+        out = rows if compact else rows.to_numpy()[: len(q)]
         refined = np.zeros(len(q), bool)
         pending = np.flatnonzero(out[:, 0] == UNKNOWN)[:budget]
         if len(pending):
