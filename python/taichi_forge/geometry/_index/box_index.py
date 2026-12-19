@@ -46,6 +46,7 @@ class BoxIndex(_Heap):
         if ids.min() < 0 or ids.max() > np.iinfo(np.int32).max or len(np.unique(ids)) != n:
             raise ValueError("expected distinct nonnegative i32 source IDs")
         order = np.arange(n) if order is None else permutation(order, n, message="expected a permutation of storage rows")
+        self._initial_order = True
         self._allocate(n, boxes)
         self._ids = _field(ids)
         self._order.from_numpy(np.roll(order.astype(np.int32), (1 << self.depth) - n))
@@ -83,6 +84,7 @@ class BoxIndex(_Heap):
     def reorder(self, boxes):
         """Native Morton sort and refit in the same storage, without a host readback."""
         self._validate(boxes)
+        self._initial_order = False
         self._rebuild_device(boxes)
 
     @ti.func
@@ -102,15 +104,16 @@ class BoxIndex(_Heap):
         return lo, hi
 
     @ti.func
-    def next_overlap(self, cursor, low, high):
-        return self._next(cursor, low, high, 0.0, 0.0, False)
+    def next_overlap(self, cursor, low, high, root=1):
+        """For a bounded walk, start at root and retain it across calls."""
+        return self._next(cursor, low, high, 0.0, 0.0, False, root)
 
     @ti.func
     def next_ray(self, cursor, origin, direction, start, stop):
         return self._next(cursor, origin, direction, start, stop, True)
 
     @ti.func
-    def _next(self, cursor, a, b, start, stop, ray: ti.template()):
+    def _next(self, cursor, a, b, start, stop, ray: ti.template(), root=1):
         node, row, source, visited = cursor, -1, -1, 0
         if node < 0 or node >= 2 * self._n:
             node = 0
@@ -141,6 +144,7 @@ class BoxIndex(_Heap):
                 else:
                     while node & 1:
                         node >>= 1
-                if node:
-                    node += 1
+                # A pending sibling inside the selected subtree has a
+                # larger heap index than its root. Stop before escaping it.
+                node = ti.select(node > root, node + 1, 0)
         return ti.Struct(cursor=node, row=row, source=source, near=near, visited=visited)

@@ -7,6 +7,7 @@ import numpy as np
 import taichi_forge as ti
 
 from .box_index import _active, BoxIndex
+from .._core.numbering import permutation
 from .._core.storage import _field, _vector_table
 
 
@@ -63,6 +64,11 @@ class OverlapPairs:
             raise ValueError("invalid capacity, worlds or worst-case prefix")
         self.indexed = bool(indexed)
         if indexed:
+            if order is not None and left.worlds > 1:
+                # Keep the supplied order within each world. Interleaving
+                # worlds cannot change the order of accepted pairs.
+                order = permutation(order, self.right.size)
+                order = order[np.argsort(order // self.right.n, kind="stable")]
             self.tree = BoxIndex(self.right.boxes, np.arange(self.right.size), order=order)
         self.stamp = ti.Vector.field(2, ti.i32, shape=left.worlds)
         self.offset = ti.field(ti.i32, shape=left.size + 1)
@@ -90,8 +96,50 @@ class OverlapPairs:
             if self.offset[i] + k < self.offset[i + 1]:
                 self.rows[self.offset[i] + k] = ti.Vector([i, j])
 
+    @ti.func
+    def _subtree(self, i, lo, hi, root, count, write: ti.template()):
+        cursor = root
+        while cursor:
+            leaf = self.tree.next_overlap(cursor, lo, hi, root)
+            cursor = leaf.cursor
+            if leaf.row >= 0:
+                if self._accept(i, leaf.row):
+                    self._append(i, leaf.row, count, write)
+                    count += 1
+        return count
+
+    @ti.func
+    def _world(self, i, lo, hi, write: ti.template()):
+        world = i // self.left.n
+        count = 0
+        if ti.static((self.right.n & (self.right.n - 1)) == 0):
+            # Each world is one complete subtree. As in the full heap,
+            # deeper roots precede shallower roots in traversal order.
+            tail = ti.static((1 << (self.right.worlds - 1).bit_length()) - self.right.worlds)
+            root = self.right.worlds + (world + tail) % self.right.worlds
+            count = self._subtree(i, lo, hi, root, count, write)
+        else:
+            # Map traversal ranks onto the deepest level. Shallow leaves
+            # span two slots. Both ends of a world lie on leaf boundaries,
+            # even if the interval crosses from deep to shallow leaves.
+            width = ti.static(1 << self.tree.depth)
+            deep = ti.static(2 * self.right.size - width)
+            begin = world * self.right.n
+            end = begin + self.right.n
+            begin += ti.max(0, begin - deep)
+            end += ti.max(0, end - deep)
+            # Take the largest aligned subtree that fits, left to right.
+            while begin < end:
+                root, span = width + begin, 1
+                while root % 2 == 0 and span <= (end - begin) // 2:
+                    span *= 2
+                    root //= 2
+                count = self._subtree(i, lo, hi, root, count, write)
+                begin += span
+        return count
+
     @ti.kernel
-    def _visit(self, write: ti.template()):
+    def _visit(self, write: ti.template(), grouped: ti.template()):
         if ti.static(not write):
             self.status[None] = -1
             self.offset[0] = 0
@@ -102,17 +150,13 @@ class OverlapPairs:
                 lo, hi = self.left.boxes[2 * i], self.left.boxes[2 * i + 1]
                 k = 0
                 if _active(lo, hi):
-                    first = (i // self.left.n) * self.right.n
                     if ti.static(self.indexed):
-                        cursor = 1
-                        while cursor:
-                            leaf = self.tree.next_overlap(cursor, lo, hi)
-                            cursor = leaf.cursor
-                            if leaf.row >= 0:
-                                if self._accept(i, leaf.row):
-                                    self._append(i, leaf.row, k, write)
-                                    k += 1
+                        if ti.static(grouped):
+                            k = self._world(i, lo, hi, write)
+                        else:
+                            k = self._subtree(i, lo, hi, 1, k, write)
                     else:
+                        first = (i // self.left.n) * self.right.n
                         for j in range(first, first + self.right.n):
                             a, b = self.right.boxes[2 * j], self.right.boxes[2 * j + 1]
                             if self._accept(i, j) and _active(a, b) and (lo <= b).all() and (a <= hi).all():
@@ -132,10 +176,14 @@ class OverlapPairs:
             if (self.stamp[w] != self._version(w)).any():
                 ti.atomic_max(self.status[None], 2)
 
+    def _grouped(self):
+        # An explicit spatial reorder may interleave worlds again.
+        return self.indexed and self.left.worlds > 1 and self.tree._initial_order
+
     def count(self):
         if self.indexed:
             self.tree.refit(self.right.boxes)
-        self._visit(False)
+        self._visit(False, self._grouped())
         self.scan.run(self.offset)
         self._counted = True
 
@@ -143,7 +191,7 @@ class OverlapPairs:
         if not self._counted:
             raise ValueError("count required")
         self.validate(1)
-        self._visit(True)
+        self._visit(True, self._grouped())
 
     def run(self):
         self.count()

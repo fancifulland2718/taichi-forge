@@ -45,3 +45,48 @@ def test_closed_join():
     empty = OverlapPairs(a, b, capacity=0, indexed=True)
     empty.run()
     assert empty.require() == 0
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_indexed_world_subtrees():
+    # Each left row sees every enabled right row in its own world.
+    # Keep the supplied (interleaved) order within that world.
+    worlds = 5
+    a = boxes([[[0] * 3, [20] * 3], [[3] * 3, [4] * 3]], [[2, 3], [7, 1]], worlds)
+    for n in (1, 8, 11):
+        p = np.broadcast_to(np.arange(n, dtype="f")[:, None, None], (n, 2, 3))
+        b = boxes(p, np.column_stack((np.zeros(n, "i"), np.arange(n))), worlds)
+        order = np.arange(b.size).reshape(worlds, n).T[::-1].ravel()
+        q = OverlapPairs(a, b, capacity=a.size * n, indexed=True, order=order)
+
+        def check(ordered):
+            q.run()
+            total = q.require()
+            pairs = q.rows.to_numpy()[:total]
+            offsets = q.offset.to_numpy()
+            lo, hi = a.boxes.to_numpy().reshape(-1, 2, 3).transpose(1, 0, 2)
+            right = b.boxes.to_numpy().reshape(-1, 2, 3)
+            assert offsets[0] == 0 and offsets[-1] == total
+            for i in range(a.size):
+                rows = order[order // n == i // a.n]
+                low, high = right[rows, 0], right[rows, 1]
+                keep = (low <= high).all(1) & (low <= hi[i]).all(1) & (high >= lo[i]).all(1)
+                expected = rows[keep]
+                actual = pairs[offsets[i] : offsets[i + 1]]
+                assert (actual[:, 0] == i).all()
+                if not ordered:
+                    expected = np.sort(expected)
+                np.testing.assert_array_equal(actual[:, 1] if ordered else np.sort(actual[:, 1]), expected)
+
+        check(True)
+        if n == 11:
+            # Invalidate a row and move another without changing the order.
+            changed = b.boxes.to_numpy().reshape(-1, 2, 3)
+            changed[n + 2, 0, 0] = np.nan
+            changed[-1] = 3.0
+            b.boxes.from_numpy(changed.reshape(-1, 3))
+            b.version.fill(1)
+            check(True)
+            # Explicit Morton sorting can put several worlds in one subtree.
+            q.tree.reorder(b.boxes)
+            check(False)
