@@ -48,6 +48,32 @@ assert 'taichi_forge.geometry._collision.compound' not in sys.modules
     )
 
 
+def test_first_geometry_lookup_inside_kernel(tmp_path):
+    # Earlier host queries in the same process would mask a lazy import failure.
+    script = tmp_path / "first_lookup.py"
+    script.write_text(
+        """
+import sys
+
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, offline_cache=False, enable_fallback=False)
+
+
+@ti.kernel
+def key(x: ti.i32) -> ti.u32:
+    return ti.geometry.morton30(ti.Vector([x, 1, 1]))
+
+
+assert "taichi_forge.geometry._index.morton" not in sys.modules
+assert key(2) == 14
+assert ti.geometry.morton30_numpy([2, 1, 1]) == 14
+""",
+        encoding="utf8",
+    )
+    subprocess.run([sys.executable, str(script)], cwd=tmp_path, check=True)
+
+
 def test_examples_use_geometry_entry_points():
     examples = Path(ti.__file__).parent / "examples"
     violations = []

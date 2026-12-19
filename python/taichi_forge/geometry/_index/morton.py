@@ -4,7 +4,6 @@ import numpy as _np
 import taichi_forge as _ti
 
 
-@_ti.pyfunc
 def _spread(x):
     x = x & 1023
     x = (x | (x << 16)) & 0x030000FF
@@ -13,10 +12,15 @@ def _spread(x):
     return (x | (x << 2)) & 0x09249249
 
 
+# A lazy geometry import can run inside kernel compilation. Keep the
+# NumPy lookup table initializer in Python scope even on that first use.
+_device_spread = _ti.func(_spread)
+
+
 @_ti.func
 def morton30(coords):
     """Interleave the low ten bits of an integer XYZ vector into u32, X at bit 0."""
-    x = _spread(_ti.cast(coords, _ti.i32))
+    x = _device_spread(_ti.cast(coords, _ti.i32))
     return _ti.cast(x[0] | (x[1] << 1) | (x[2] << 2), _ti.u32)
 
 
