@@ -131,3 +131,35 @@ def test_rebuild_reuses_sort_bindings_across_geometry_changes():
             expected = np.roll(expected, (1 << tree.depth) - n)
             np.testing.assert_array_equal(order.to_numpy(), expected)
             np.testing.assert_array_equal(tree._lo.to_numpy()[n:], current[expected])
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], default_gpu_block_dim=64, fast_math=False, offline_cache=False)
+def test_rebuild_extent_across_partial_groups():
+    # Exercise even and odd pass counts. The only far corner is in the
+    # partial last group on the first pass. Disabled boxes must not expand it.
+    width = ti.cfg.default_gpu_block_dim
+    for n in (width + 1, width * width + 1):
+        points = np.zeros((n, 3), "f")
+        points[:, 1] = np.arange(n) % 17
+        points[-1] = 1023
+        data = np.repeat(points, 2, axis=0)
+        data[2, 0] = np.nan
+        data[5, 2] = -1
+        points[1:3] = 0
+        x = ti.Vector.ndarray(3, ti.f32, shape=2 * n)
+        x.from_numpy(data)
+        tree = ti.geometry.BoxIndex(x)
+        expected = np.argsort(ti.geometry.morton30_numpy(points.astype("i")), kind="stable")
+        expected = np.roll(expected, (1 << tree.depth) - n)
+        for _ in range(2):
+            tree.reorder(x)
+            np.testing.assert_array_equal(tree._order.to_numpy(), expected)
+            np.testing.assert_array_equal(tree._lo.to_numpy()[1], np.zeros(3))
+            np.testing.assert_array_equal(tree._hi.to_numpy()[1], np.full(3, 1023))
+
+        data[::2, 1] = np.inf
+        x.from_numpy(data)
+        tree.reorder(x)
+        np.testing.assert_array_equal(tree._order.to_numpy(), np.roll(np.arange(n), (1 << tree.depth) - n))
+        assert np.isposinf(tree._lo.to_numpy()[1:]).all()
+        assert np.isneginf(tree._hi.to_numpy()[1:]).all()

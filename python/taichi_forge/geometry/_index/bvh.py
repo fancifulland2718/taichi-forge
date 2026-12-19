@@ -152,9 +152,12 @@ class _Heap:
             # the order field already bound by refit and query graphs.
             self._rows = self._order if self._n == (1 << self.depth) else _ti.field(_ti.i32, shape=self._n)
             self._sort_plan = _ti.algorithms.prepare_sort(self._keys, self._rows)
-        # The old order is always a permutation. Fit it first to obtain
-        # the current spatial extent without a host bounds reduction.
-        self.refit(positions)
+            # A small tree already fits in one refit workgroup. Only run
+            # a separate extent reduction for trees spanning more blocks.
+            levels = _refit_group_levels(_ti.cfg)
+            self._extent_bits = levels - 1 if 1 < levels <= self.depth else 0
+        if not self._extent_bits:
+            self.refit(positions)
         if isinstance(positions, _ti.Ndarray):
             self._encode_array(positions)
         else:
@@ -163,6 +166,46 @@ class _Heap:
         if self._rows is not self._order:
             self._install_order()
         self.refit(positions)
+
+    @_ti.func
+    def _extent(self, positions: _ti.template(), bits: _ti.template()):
+        width = _ti.static(1 << bits)
+        passes = _ti.static((self.depth + bits - 1) // bits)
+        for level in _ti.static(range(passes)):
+            # Each pass reduces contiguous groups into the other half of
+            # the old heap. The final refit replaces every temporary node.
+            count = _ti.static(((self._n - 1) >> (bits * level)) + 1)
+            groups = _ti.static(((count - 1) >> bits) + 1)
+            # Choose the parity so the last result always lands at the root.
+            dst = _ti.static(1 if (passes - level) % 2 else self._n)
+            src = _ti.static(self._n if dst == 1 else 1)
+            _ti.loop_config(block_dim=width)
+            for i in range(groups * width):
+                lane = i % width
+                low = _ti.simt.block.SharedArray((width, 3), _ti.f32)
+                high = _ti.simt.block.SharedArray((width, 3), _ti.f32)
+                lo, hi = _ti.math.vec3(_ti.math.inf), _ti.math.vec3(-_ti.math.inf)
+                if i < count:
+                    if _ti.static(level == 0):
+                        lo, hi = self._leaf_bounds(positions, i)
+                    else:
+                        lo, hi = self._lo[src + i], self._hi[src + i]
+                stride = width
+                while stride > 1:
+                    stride >>= 1
+                    # Retiring lanes publish once. Successive rounds use
+                    # disjoint slots, so one barrier per round suffices.
+                    if stride <= lane < 2 * stride:
+                        for k in _ti.static(range(3)):
+                            low[lane, k], high[lane, k] = lo[k], hi[k]
+                    _ti.simt.block.sync()
+                    if lane < stride:
+                        for k in _ti.static(range(3)):
+                            lo[k] = _ti.min(lo[k], low[lane + stride, k])
+                            hi[k] = _ti.max(hi[k], high[lane + stride, k])
+                if lane == 0:
+                    self._lo[dst + i // width], self._hi[dst + i // width] = lo, hi
+                _ti.simt.block.sync()
 
     @_ti.kernel
     def _encode_array(self, positions: _ti.types.ndarray(_ti.types.vector(3, _ti.f32), 1)):
@@ -174,6 +217,8 @@ class _Heap:
 
     @_ti.func
     def _encode(self, positions: _ti.template()):
+        if _ti.static(self._extent_bits > 0):
+            self._extent(positions, self._extent_bits)
         for i in range(self._n):
             center = self._center(positions, i)
             span = (self._hi[1] - self._lo[1]).max()
