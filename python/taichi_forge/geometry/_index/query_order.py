@@ -48,6 +48,23 @@ class _QueryOrder:
             self._encode_field(points)
         self._sort.run()
 
+    def append_update(self, builder, points):
+        """Record the update after the point writer and before any consumers.
+
+        Pass a fixed vec3f Field or a symbolic vec3f array. For a shorter
+        array consume only the active prefix. Keep this order alive through
+        replay and serialize writes to the same order.
+        """
+        if isinstance(points, _ti.Field):
+            _check_points(points, self.count)
+        persistent = self._sort.report()["persistent_recording_available"]
+        sort = self._sort.record(persistent=persistent)
+        if isinstance(points, _ti.Field):
+            builder.dispatch(type(self)._encode_field, template_args={"self": self, "points": points})
+        else:
+            builder.dispatch(type(self)._encode_array, points, template_args={"self": self})
+        builder.append_native(sort)
+
     @_ti.kernel
     def _encode_array(self, points: _ti.types.ndarray(_ti.math.vec3, 1)):
         self._encode(points)
@@ -64,7 +81,11 @@ class _QueryOrder:
             lo, hi = self._tree._lo[1], self._tree._hi[1]
             span = (hi - lo).max()
             key = _ti.u32(0)
-            if span > 0.0 and span < _ti.math.inf:
+            # Symbolic arrays have dynamic length. Keep absent rows after
+            # all 30-bit keys without reading past the caller's allocation.
+            if i >= points.shape[0]:
+                key = _ti.u32(0x40000000)
+            elif span > 0.0 and span < _ti.math.inf:
                 xyz = (points[i] - lo) * (1023.0 / _ti.max(span, 1e-30))
                 key = morton30(_ti.cast(_ti.min(1023.0, _ti.max(0.0, xyz)), _ti.i32))
             self._keys[i] = key

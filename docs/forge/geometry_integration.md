@@ -421,6 +421,15 @@ permutation still covers every row of the same size. Call
 refit after changing geometry. Keep the order alive and serialize updates
 with its readers.
 
+To refresh inside a root Graph, insert `order.append_update(builder, points)`
+after the writer and before the scheduled query. Use a fixed Field of the
+original size or a symbolic vec3f Ndarray argument. For symbolic arrays the
+first `min(order.count, points.shape[0])` lanes enumerate exactly that many
+input rows. Missing rows sort last. Consume only the active prefix and
+update the order again when that length changes. Handle any rows beyond
+the original count separately. A persistent native sort can reserve its own
+workspace in the graph.
+
 ## Known support
 
 The common in-kernel pair is `ti.geometry.interpolate(ids, weights, values)`
