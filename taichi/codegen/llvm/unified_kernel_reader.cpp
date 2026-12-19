@@ -23,6 +23,7 @@
 #include "llvm/Support/MemoryBufferRef.h"
 
 #include "taichi/aot/module_loader.h"
+#include "taichi/aot/value_parameters.h"
 #include "taichi/ir/frexp_type.h"
 #include "taichi/ir/statements.h"
 #include "taichi/codegen/spirv/kernel_utils.h"
@@ -740,7 +741,13 @@ class KernelReader {
         path.push_back(number(i));
       const bool address = name.starts_with("forge.arg.address.");
       auto fixed = constants_.find(path);
-      DataType type = kernel_.args_type->get_element_type(path);
+      // A packed path crosses one or more data pointers. Only an inline
+      // argument can be indexed directly through the root argument buffer.
+      const int depth = number(1);
+      TI_ERROR_IF(depth < 0 || size_t(depth) >= path.size(),
+                  "Invalid unified argument depth");
+      DataType type = depth ? aot::compiled_value_parameter_type(kernel_, path)
+                            : DataType(kernel_.args_type->get_element_type(path));
       auto parameter = kernel_.nested_parameters.find(path);
       if (address && parameter != kernel_.nested_parameters.end() &&
           parameter->second.ptype == ParameterType::kNdarray) {
@@ -761,7 +768,7 @@ class KernelReader {
       if (address)
         type.set_is_pointer(true);
       return block.push_back<ArgLoadStmt>(path, type, address || type.is_pointer(),
-                                           !address, number(1));
+                                           !address, depth);
     }
     if (name.starts_with("forge.array.extent.")) {
       auto *base = arg(0)->as<ArgLoadStmt>();
@@ -1650,6 +1657,22 @@ std::unique_ptr<Kernel> declare_unified_kernel(
   deserialize(description["nested"], nested, true);
   for (auto &[path, parameter] : nested)
     kernel->nested_parameters.emplace(std::move(path), std::move(parameter));
+  // Callable::pop_argpack_stack builds a one-pointer wrapper and indexes
+  // the pointee by physical parameter path. The signature already contains
+  // that wrapper. Recreate the index before either backend lowers ArgLoad.
+  for (const auto &[path, parameter] : kernel->nested_parameters) {
+    if (!parameter.is_argpack)
+      continue;
+    const auto *outer = parameter.get_dtype()->cast<StructType>();
+    if (!outer || outer->elements().size() != 1 ||
+        !outer->elements()[0].type->is<PointerType>())
+      throw aot::ArtifactLoadError("Invalid unified argument pack: " + name);
+    const auto *storage =
+        DataType(outer->elements()[0].type).ptr_removed()->cast<StructType>();
+    if (!storage)
+      throw aot::ArtifactLoadError("Missing unified pack storage: " + name);
+    kernel->argpack_types.emplace(path, storage);
+  }
   deserialize(description["returns"], kernel->rets, true);
   if (arch == Arch::vulkan)
     kernel->finalize_params_with_layout(spirv::kernel_argument_data_layout(device_caps));

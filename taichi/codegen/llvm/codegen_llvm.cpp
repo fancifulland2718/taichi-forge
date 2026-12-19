@@ -3881,12 +3881,11 @@ llvm::Value *TaskCodeGenLLVM::get_argpack_arg(const std::vector<int> &arg_id,
   const std::vector<int> indices_l(arg_id.begin(), arg_id.begin() + arg_depth);
   const std::vector<int> indices_r(arg_id.begin() + arg_depth, arg_id.end());
   llvm::Value *data_ptr_value;
-  auto argpack_iterator =
-      std::find_if(current_callable->argpack_types.begin(),
-                   current_callable->argpack_types.end(),
-                   [&](const auto &kv) { return kv.first == indices_l; });
-  TI_ASSERT(argpack_iterator != current_callable->argpack_types.end());
-  const auto *argpack_type = (*argpack_iterator).second;
+  const auto pack = current_callable->argpack_types.find(indices_l);
+  TI_ERROR_IF(pack == current_callable->argpack_types.end() || !pack->second,
+              "Missing argument pack type for path [{}]",
+              fmt::join(indices_l, ","));
+  const auto *argpack_type = pack->second;
   auto *arg_type = argpack_type->get_element_type(indices_r);
   if (arg_depth > 1) {
     auto key = arg_id;
