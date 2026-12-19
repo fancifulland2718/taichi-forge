@@ -195,3 +195,11 @@ def test_ray_returns_to_distant_pending_sibling():
 
     np.testing.assert_array_equal(query(1.5).to_numpy(), [n - 1, 1])
     np.testing.assert_array_equal(query(1.25).to_numpy(), [-1, 0])
+
+    # Every sibling now passes the box test, but all nearer triangles
+    # still miss. Exhaust the pending mask or hit exactly at the endpoint.
+    tri[1:-1] = tri[0]
+    mesh.positions.from_numpy(tri.reshape(-1, 3))
+    tree.refit(mesh.positions)
+    np.testing.assert_array_equal(query(1.5).to_numpy(), [n - 1, 1])
+    np.testing.assert_array_equal(query(1.25).to_numpy(), [-1, 0])

@@ -354,10 +354,8 @@ class _BVH(_Heap):
                     hit = self.surface._consider(p, positions, i, hit, with_delta)
                     best = _ti.cast(hit.distance_squared, _ti.f32)
             if ascend:
-                # Jump over empty levels when GPU lanes return from different
-                # depths. Vulkan any-hit rays benefit from the simpler walk
-                # because the first blocker ends traversal.
-                if _ti.static(_ti.cfg.arch == _ti.cuda or (_ti.cfg.arch == _ti.vulkan and not any_hit)):
+                # Jump over empty levels when GPU lanes return from different depths.
+                if _ti.static(_ti.cfg.arch in (_ti.cuda, _ti.vulkan)):
                     while True:
                         if pending == 0:
                             node = 0
@@ -367,8 +365,11 @@ class _BVH(_Heap):
                         skip = 31 - _ti.math.clz(pending & -pending)
                         node = (node >> skip) ^ 1
                         pending = (pending >> skip) - 1
-                        # A nearer sibling may have tightened the bound.
-                        if self._bound(node, p, d, t_min, ray) <= best:
+                        # Any-hit stops at the first blocker, so its bound
+                        # cannot have tightened since we queued this sibling.
+                        if _ti.static(any_hit):
+                            break
+                        elif self._bound(node, p, d, t_min, ray) <= best:
                             break
                 else:
                     while node > 1:
