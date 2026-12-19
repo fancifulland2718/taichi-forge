@@ -281,3 +281,31 @@ def test_already_convex_requires_strict_support(monkeypatch):
     v = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0 + 2.0**-26]])
     t = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
     assert cook(v, t, 1, output_dtype=np.float32, max_error=0).status == "inconclusive"
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_resident_occupied_distance_batch():
+    from taichi_forge.geometry._processing.acd_search import OccupiedDistanceQuery
+
+    pieces = cook(*fixture("slot"), max_error=1e-10).pieces
+    query = OccupiedDistanceQuery(pieces)
+    with pytest.raises(RuntimeError, match="no submitted"):
+        query.wait()
+    for bad in (np.empty((0, 3)), np.zeros((2, 4)), [[np.nan, 0, 1]]):
+        with pytest.raises(ValueError):
+            query.submit(bad)
+    q = np.random.default_rng(420).uniform(-0.05, 0.05, (2, 73, 3)).astype("f")
+    reference = host_distance(pieces, q.reshape(-1, 3)).reshape(2, 73)
+    buffer = q.copy()
+    query.submit(buffer)
+    buffer[:] = 1
+    with pytest.raises(RuntimeError, match="wait"):
+        query.submit(q)
+    result = query.wait()
+    np.testing.assert_allclose(result, reference, rtol=0, atol=2e-8)
+    query.submit(q[::-1])
+    np.testing.assert_array_equal(query.wait(), result[::-1])
+    query.submit(q[0])
+    np.testing.assert_array_equal(query.wait(), result[0])
+    with pytest.raises(RuntimeError, match="no submitted"):
+        query.wait()

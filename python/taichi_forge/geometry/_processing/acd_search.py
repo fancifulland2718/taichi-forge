@@ -269,3 +269,53 @@ def bounded_occupied_distances(
                         d2 = ti.min(d2, closest_point_triangle(q, a, b, c).distance_squared)
                 best = ti.min(best, ti.select(outside, d2, 0.0))
         result[i] = ti.sqrt(best)
+
+
+class OccupiedDistanceQuery:
+    """Reusable f32 query for one immutable convex union on the current runtime.
+
+    Submit one (N, 3) or (B, N, 3) array on the owning thread. Do independent
+    host work before wait(). Vulkan can enqueue a queue-prefix readback. CUDA
+    defers its host copy until wait(), and CPU execution may be synchronous.
+    Recreate the query after changing the geometry or resetting the runtime.
+    """
+
+    def __init__(self, pieces):
+        from taichi_forge.interop import _readback
+
+        tri, ends, boxes = prepare_occupied(pieces)
+        self._tri = ti.Vector.ndarray(3, ti.f32, tri.shape[:2])
+        self._ends = ti.ndarray(ti.i32, ends.shape)
+        self._bounds = ti.Vector.ndarray(3, ti.f32, boxes.shape[:2])
+        self._tri.from_numpy(tri)
+        self._ends.from_numpy(ends)
+        self._bounds.from_numpy(boxes)
+        self._readback = _readback.capabilities()["available"]
+        self._probes = self._out = self._pending = None
+
+    def submit(self, probes):
+        """Upload one batch and launch. A second submit requires consuming the previous result."""
+        if self._pending is not None:
+            raise RuntimeError("call wait() before submitting another batch")
+        self._tri._check_runtime()
+        points = np.asarray(probes, dtype=np.float32, order="C")
+        if points.ndim not in (2, 3) or points.shape[-1] != 3 or not points.size:
+            raise ValueError("expected nonempty (N, 3) or (B, N, 3) probes")
+        n = points.size // 3
+        if n > 0x7FFFFFFF // 4 or not np.isfinite(points).all():
+            raise ValueError("expected finite f32 probes and output fitting in a signed 32-bit byte count")
+        if self._probes is None or self._probes.shape != (n,):
+            self._probes, self._out = ti.Vector.ndarray(3, ti.f32, n), ti.ndarray(ti.f32, n)
+        self._probes.from_numpy(points.reshape(n, 3))
+        bounded_occupied_distances(self._tri, self._ends, self._bounds, self._probes, self._out)
+        ticket = ti.interop.readback_batch([self._out]) if self._readback else None
+        self._pending = (points.shape[:-1], ticket)
+
+    def wait(self):
+        """Consume the outstanding result, retaining the input batch dimensions."""
+        if self._pending is None:
+            raise RuntimeError("no submitted batch")
+        shape, ticket = self._pending
+        result = self._out.to_numpy() if ticket is None else ticket.wait()[0]
+        self._pending = None
+        return result.reshape(shape)

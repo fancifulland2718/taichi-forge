@@ -159,6 +159,7 @@ def profile(arch, *, bounded=False):
     from benchmarks.geometry_ray_precision import identity
     from taichi_forge.geometry._processing.acd_search import (
         CutSearch,
+        OccupiedDistanceQuery,
         bounded_occupied_distances,
         occupied_distances,
         prepare_occupied,
@@ -274,6 +275,15 @@ def profile(arch, *, bounded=False):
         print(kind, "first query ms", timing(query, 1, True)[0])
         ds = output.to_numpy()
         np.testing.assert_allclose(ds, oracle, rtol=0, atol=2e-8)
+        if bounded:
+            resident = OccupiedDistanceQuery(pieces)
+
+            def batch():
+                resident.submit(q.reshape(2, -1, 3))
+                return resident.wait()
+
+            np.testing.assert_array_equal(batch().ravel(), ds)
+            print(kind, "resident batch including upload and read ms", timing(batch, 31))
         print(kind, "distance max m", abs(ds - oracle).max(), "queries", len(q))
         for radius in [0.00075, 0.0011]:
             for margin in [0.0, 0.00005]:
