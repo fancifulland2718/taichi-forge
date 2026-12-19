@@ -214,3 +214,58 @@ def occupied_distances(
                 d2 = ti.min(d2, closest_point_triangle(q, a, b, c).distance_squared)
             best = ti.min(best, ti.select(outside, d2, 0.0))
         result[i] = ti.sqrt(best)
+
+
+def prepare_occupied(pieces):
+    """Pack outward convex hulls for repeated bounded_occupied_distances calls.
+
+    Repack all three arrays together when geometry changes. Compute bounds on
+    the actual f32 input. A large box first often gives a useful upper bound
+    for the remaining pieces, without a per-probe sort.
+    """
+    chunks = [np.ascontiguousarray(p.vertices[p.triangles], dtype=np.float32) for p in pieces]
+    if not chunks or any(t.ndim != 3 or t.shape[1:] != (3, 3) or not len(t) for t in chunks):
+        raise ValueError("expected nonempty convex triangle meshes")
+    if sum(map(len, chunks)) > np.iinfo(np.int32).max:
+        raise ValueError("too many triangles for i32 offsets")
+    boxes = np.array([(t.min(axis=(0, 1)), t.max(axis=(0, 1))) for t in chunks])
+    if not np.isfinite(boxes).all():
+        raise ValueError("nonfinite f32 bounds")
+    volumes = np.prod(boxes[:, 1].astype(float) - boxes[:, 0], axis=1)
+    order = np.argsort(-volumes, kind="stable")
+    offsets = np.cumsum([0] + [len(chunks[i]) for i in order], dtype=np.int32)
+    return np.concatenate([chunks[i] for i in order]), offsets, boxes[order]
+
+
+@ti.kernel
+def bounded_occupied_distances(
+    tris: ti.types.ndarray(ndim=2, dtype=ti.math.vec3),
+    ends: ti.types.ndarray(ndim=1, dtype=ti.i32),
+    bounds: ti.types.ndarray(ndim=2, dtype=ti.math.vec3),
+    probes: ti.types.ndarray(ndim=1, dtype=ti.math.vec3),
+    result: ti.types.ndarray(ndim=1, dtype=ti.f32),
+):
+    """Distance to a union of convex solids packed by prepare_occupied."""
+    for i in range(probes.shape[0]):
+        q = probes[i]
+        best = ti.math.inf
+        for part in range(ends.shape[0] - 1):
+            if best == 0.0:
+                break
+            lo, hi = bounds[part, 0], bounds[part, 1]
+            # Widen both box tests near ties and at large coordinate offsets.
+            # The slack only retains candidates. It never changes a distance.
+            pad = 32.0 * 1.1920928955078125e-7 * ti.max(ti.abs(q), ti.abs(lo), ti.abs(hi))
+            delta = ti.max(0.0, ti.max(lo - q, q - hi) - pad)
+            if delta.norm_sqr() <= best:
+                outside = False
+                d2 = ti.math.inf
+                for j in range(ends[part], ends[part + 1]):
+                    a, b, c = tris[j, 0], tris[j, 1], tris[j, 2]
+                    # Even a distant triangle may be a separating plane.
+                    outside = outside or (b - a).cross(c - a).dot(q - a) > 0
+                    gap = ti.max(ti.min(a, b, c) - q, q - ti.max(a, b, c))
+                    if ti.max(0.0, gap - pad).norm_sqr() <= ti.min(d2, best):
+                        d2 = ti.min(d2, closest_point_triangle(q, a, b, c).distance_squared)
+                best = ti.min(best, ti.select(outside, d2, 0.0))
+        result[i] = ti.sqrt(best)

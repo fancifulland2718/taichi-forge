@@ -155,9 +155,14 @@ def timing(fn, n, sync=False):
     return np.percentile(samples, [50, 99]).round(5).tolist()
 
 
-def profile(arch):
+def profile(arch, *, bounded=False):
     from benchmarks.geometry_ray_precision import identity
-    from taichi_forge.geometry._processing.acd_search import CutSearch, occupied_distances
+    from taichi_forge.geometry._processing.acd_search import (
+        CutSearch,
+        bounded_occupied_distances,
+        occupied_distances,
+        prepare_occupied,
+    )
     from time import perf_counter
     import tracemalloc
 
@@ -241,8 +246,12 @@ def profile(arch):
         pieces = dev.pieces
         hs = host_distance(pieces, q)
         np.testing.assert_allclose(hs, oracle, rtol=0, atol=5e-10)
-        tri = np.vstack([p.vertices[p.triangles] for p in pieces]).astype("f")
-        ends = np.cumsum([0] + [len(p.triangles) for p in pieces]).astype("i")
+        if bounded:
+            tri, ends, boxes = prepare_occupied(pieces)
+            bounds = ti.Vector.ndarray(3, ti.f32, boxes.shape[:2])
+        else:
+            tri = np.vstack([p.vertices[p.triangles] for p in pieces]).astype("f")
+            ends = np.cumsum([0] + [len(p.triangles) for p in pieces]).astype("i")
         triangles = ti.Vector.ndarray(3, ti.f32, tri.shape[:2])
         offsets = ti.ndarray(ti.i32, ends.shape)
         queries = ti.Vector.ndarray(3, ti.f32, len(q))
@@ -251,10 +260,15 @@ def profile(arch):
         def upload():
             triangles.from_numpy(tri)
             offsets.from_numpy(ends)
+            if bounded:
+                bounds.from_numpy(boxes)
             queries.from_numpy(q)
 
         def query():
-            occupied_distances(triangles, offsets, queries, output)
+            if bounded:
+                bounded_occupied_distances(triangles, offsets, bounds, queries, output)
+            else:
+                occupied_distances(triangles, offsets, queries, output)
 
         upload()
         print(kind, "first query ms", timing(query, 1, True)[0])
@@ -288,4 +302,6 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=["cpu", "cuda", "vulkan"], default="cpu")
-    profile(getattr(ti, parser.parse_args().arch))
+    parser.add_argument("--bounded", action="store_true", help="Prune distance queries using packed hull bounds")
+    args = parser.parse_args()
+    profile(getattr(ti, args.arch), bounded=args.bounded)

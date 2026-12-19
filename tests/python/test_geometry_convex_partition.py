@@ -157,6 +157,31 @@ def test_internal_cut_search_and_reuse():
     np.testing.assert_allclose(out, np.r_[ref, 0.0], atol=2e-8, rtol=0)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_bounded_occupied_distance_matches_exhaustive():
+    from taichi_forge.geometry._processing.acd_search import (
+        bounded_occupied_distances,
+        occupied_distances,
+        prepare_occupied,
+    )
+
+    rng = np.random.default_rng(165)
+    for kind in ("hole", "slot", "skew"):
+        pieces = cook(*fixture(kind), max_error=1e-10).pieces
+        tri = np.vstack([p.vertices[p.triangles] for p in pieces]).astype("f")
+        offsets = np.cumsum([0] + [len(p.triangles) for p in pieces], dtype=np.int32)
+        path, _ = next(sweep(kind))
+        q = np.vstack((path, tri[:, 0], tri.mean(axis=1), rng.uniform(-0.05, 0.05, (257, 3)))).astype("f")
+        ref, out = np.empty(len(q), "f"), np.empty(len(q), "f")
+        occupied_distances(tri, offsets, q, ref)
+        packed = prepare_occupied(reversed(pieces))
+        bounded_occupied_distances(*packed, q, out)
+        np.testing.assert_allclose(out, ref, rtol=0, atol=2e-8)
+        np.testing.assert_array_equal(out <= 0.00075, ref <= 0.00075)
+    with pytest.raises(ValueError, match="nonempty"):
+        prepare_occupied([])
+
+
 def test_precision_at_shared_section_and_partial_fill():
     v, t = fixture("skew")
     p = cook(v.astype("f"), t, 4, max_error=1.0e-8, output_dtype=np.float32)
