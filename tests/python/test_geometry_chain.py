@@ -127,3 +127,41 @@ def test_refit_folded_segments():
     assert compare(1) == 0
     tree.refit()
     assert compare(0) == 0
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_batch_arc_matches_sequential_publication():
+    # A partial workgroup, two different chains and three independent epochs.
+    n = 2 * max(1, ti.cfg.default_gpu_block_dim) + 7
+    p = np.random.default_rng(27).normal(size=(n + 1, 3)).astype("f")
+    e = np.column_stack((np.arange(n), np.arange(1, n + 1)))
+    offsets = [0, n - 3, n]
+    a = make(p, e, offsets, [0.01, 0.02], 3)
+    b = make(p, e, offsets, [0.01, 0.02], 3)
+
+    @ti.kernel
+    def sequential():
+        for w in range(3):
+            b.update(w, 1)
+
+    for path in (a, b):
+        path.version[2] = 2147483646
+        path.arc.fill(-1.0)
+
+    def compare():
+        a.update_all()
+        sequential()
+        np.testing.assert_array_equal(a.arc.to_numpy(), b.arc.to_numpy())
+        np.testing.assert_array_equal(a.ok.to_numpy(), b.ok.to_numpy())
+        np.testing.assert_array_equal(a.version.to_numpy(), b.version.to_numpy())
+
+    compare()
+    changed = np.tile(p, (3, 1, 1))
+    changed[0, 2] = changed[0, 1]
+    # The final nonzero length is too short to advance this f32 prefix.
+    changed[1, -4:] = [[0, 0, 0], [1, 0, 0], [0, 0, 0], [0, 2.0**-25, 0]]
+    changed[2] *= 2
+    for path in (a, b):
+        path.x.from_numpy(changed.reshape(-1, 3))
+    compare()
+    np.testing.assert_array_equal(a.ok.to_numpy(), [[0, 1], [1, 0], [0, 0]])

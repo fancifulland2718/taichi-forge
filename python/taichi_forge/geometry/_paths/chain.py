@@ -93,6 +93,15 @@ class Chains:
 
     @ti.func
     def update(self, w, enabled):
+        self._update(w, enabled, False)
+
+    @ti.func
+    def _length(self, w, i):
+        ids = self.ids[i]
+        return (self.x[self.row(w, ids.y)] - self.x[self.row(w, ids.x)]).norm()
+
+    @ti.func
+    def _update(self, w, enabled, prepared: ti.template()):
         if 0 <= w < self.worlds:
             live = enabled and self.version[w] < 2147483647
             if self.version[w] < 2147483647:
@@ -103,9 +112,13 @@ class Chains:
                     total = 0.0
                     good = 1
                     for i in range(self.start[c], self.start[c + 1]):
-                        ids = self.ids[i]
-                        length = (self.x[self.row(w, ids.y)] - self.x[self.row(w, ids.x)]).norm()
-                        self.arc[w, i] = ti.Vector([total, length])
+                        length = 0.0
+                        if ti.static(prepared):
+                            length = self.arc[w, i].y
+                            self.arc[w, i].x = total
+                        else:
+                            length = self._length(w, i)
+                            self.arc[w, i] = ti.Vector([total, length])
                         if not (total < total + length < ti.math.inf):
                             good = 0
                         total += length
@@ -113,8 +126,18 @@ class Chains:
 
     @ti.kernel
     def update_all(self):
+        # Short tables do not amortize an additional GPU launch.
+        prepared = ti.static(
+            ti.cfg.arch in (ti.cuda, ti.vulkan) and self.arc.shape[1] >= ti.cfg.default_gpu_block_dim
+        )
+        if ti.static(prepared):
+            # Lengths are independent. Keep the prefix in segment order:
+            # regrouping f32 additions can change validity at a short edge.
+            for w, i in self.arc:
+                if self.version[w] < 2147483647:
+                    self.arc[w, i].y = self._length(w, i)
         for w in range(self.worlds):
-            self.update(w, 1)
+            self._update(w, 1, prepared)
 
     @ti.func
     def active(self, w, c):
