@@ -135,6 +135,13 @@ class _PackageStorageScope:
         self.arrays = {}
         self.owners = []
 
+    def check_empty(self, snapshot):
+        """Validate a fresh scope against the inventory that will track it."""
+        if self.package is None or self.package is not snapshot._package:
+            raise ValueError("Storage scope belongs to another package or is closed")
+        if self.arrays or self.owners:
+            raise ValueError("Register a storage scope before capturing allocations")
+
     @contextmanager
     def capture(self):
         if self.package is None:
@@ -186,7 +193,7 @@ class _PackageStorageScope:
 class _PackageDenseStorage:
     """Cold inventory of one loaded package's dense allocation roots."""
 
-    def __init__(self, package):
+    def __init__(self, package, exclude_scopes=()):
         from ._dense_group import DenseSNodeGroup
 
         runtime = package.runtime
@@ -194,11 +201,20 @@ class _PackageDenseStorage:
             package._check()
             runtime._check()
             self._package = package
+            excluded = set()
+            for scope in exclude_scopes:
+                if not isinstance(scope, _PackageStorageScope):
+                    raise TypeError("Expected a package storage scope")
+                if scope.package is None:
+                    continue  # close() has already retired all of its allocations.
+                if scope.package is not package:
+                    raise ValueError("Storage scope belongs to another package")
+                excluded.update(scope.arrays)
             # Keep actual objects alive for unambiguous identity in subsequent
             # comparisons. A FieldTree can retire its root before package close.
             self._roots = tuple(
                 value for value in package._arrays
-                if isinstance(value, DenseSNodeGroup) and value._memory._handle is not None
+                if isinstance(value, DenseSNodeGroup) and value._memory._handle is not None and id(value) not in excluded
             )
             self._groups = tuple(sorted(
                 (id(group), len(group.layout["nodes"]), group.nbytes) for group in self._roots
@@ -2640,14 +2656,16 @@ class LoadedPackage:
         self._check()
         return _PackageStorageScope(self)
 
-    def dense_storage_snapshot(self):
+    def dense_storage_snapshot(self, *, exclude_scopes=()):
         """Inspect current native Dense groups owned by this package.
 
         Each group reports its process-local object identity, native layout
         node count and root size in bytes. Member views, standalone ndarrays
-        and execution scratch are excluded. No device operation is submitted.
+        and execution scratch are excluded. An owner can omit independently
+        retired scopes of this package. The default inventory includes them.
+        No device operation is submitted.
         """
-        return _PackageDenseStorage(self)
+        return _PackageDenseStorage(self, exclude_scopes)
 
     def graph_builder(self):
         """Record retained Host methods against this package's loaded entries."""

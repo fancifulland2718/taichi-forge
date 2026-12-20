@@ -52,6 +52,26 @@ class Model:
         assert first.runtime_identity == sibling.runtime_identity
         assert first.package_identity != sibling.package_identity
         assert first.groups != sibling.groups
+        scope = a.storage_scope()
+        scope.check_empty(first)
+        with pytest.raises(ValueError, match="another package"):
+            scope.check_empty(sibling)
+        with pytest.raises(ValueError, match="another package"):
+            b.dense_storage_snapshot(exclude_scopes=(scope,))
+        with scope.capture():
+            view = a.host.Model(7)
+        with pytest.raises(ValueError, match="before capturing"):
+            scope.check_empty(first)
+        assert len(a.host.snapshot().groups) == 2
+        filtered = a.dense_storage_snapshot(exclude_scopes=(scope,))
+        assert filtered.groups == first.groups
+        assert view.values._group_owner is not group
+        scope.close()
+        filtered.check_active()
+        assert a.host.snapshot().groups == first.groups
+        assert a.dense_storage_snapshot(exclude_scopes=(scope,)).groups == first.groups
+        with pytest.raises(ValueError, match="closed"):
+            scope.check_empty(first)
         b.close()
         with pytest.raises(RuntimeError, match="closed"):
             sibling.check_active()

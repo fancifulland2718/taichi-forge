@@ -88,6 +88,8 @@ Forge 自动跟踪解释器、Forge 安装、可见的 `site-packages`、显式�
 
 仿真器长期运行、视图短期使用时，可在加载的包上创建 `scope = package.storage_scope()`，用 `with scope.capture():` 包住视图构造和后续专属分配。保留的 Host 函数可通过 `getattr(ti, "package_storage_scope", None)` 取得相同的工厂。它记录当前上下文中新分配的包内 Field 和 ndarray。共享资源应在范围外分配。先停止使用这些缓冲区并回收相应 Graph，再调用 `scope.close()`。关闭时对这一组资源统一等待一次，清理相关调用绑定和存储，其他对象与模块仍可继续使用。
 
+默认的 `package.dense_storage_snapshot()` 包含包内所有存活的 Dense 根。仿真需要独立核对存储时，先用包快照 `baseline` 调用 `scope.check_empty(baseline)`，再开始捕获。之后用 `package.dense_storage_snapshot(exclude_scopes=(scope,))` 核对仿真存储。仅指定范围捕获的根会被排除，其他包的范围会被拒绝。关闭视图时释放其存储，仿真的冻结基线保持不变。
+
 ```python
 import taichi_forge as ti
 

@@ -88,6 +88,8 @@ In hybrid mode, retained Host code can use the current Program's GGUI window, la
 
 For a temporary view of a persistent simulation, create `scope = package.storage_scope()` on the loaded package. Use `with scope.capture():` around construction and any later allocations the view owns. Retained Host functions can get the same factory with `getattr(ti, "package_storage_scope", None)`. Capture records newly allocated package Fields and ndarrays in the current context. Keep shared allocations outside it. Stop users of these buffers and retire their graphs before calling `scope.close()`. Closing drains the Runtime once for the group, drops affected call bindings and retires its storage. Other owners and the loaded module remain usable.
 
+By default, `package.dense_storage_snapshot()` includes every live dense root in the package. A simulation that monitors its own storage can call `scope.check_empty(baseline)` with its package snapshot before the first capture, then use `package.dense_storage_snapshot(exclude_scopes=(scope,))` for subsequent checks. Only roots captured by the specified scopes are omitted. A scope from another package is rejected. Closing the view retires its roots and leaves the simulation baseline unchanged.
+
 ```python
 import taichi_forge as ti
 
