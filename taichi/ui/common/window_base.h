@@ -76,6 +76,10 @@ class WindowBase {
 
   void poll_events();
 
+  void set_input_events(bool text, bool repeat);
+
+  std::vector<InputEvent> get_input_events(EventType tag, bool poll, bool single);
+
   std::vector<Event> get_events(EventType tag, bool poll = true);
 
   bool get_event(EventType tag, bool poll = true);
@@ -124,6 +128,7 @@ class WindowBase {
   double last_record_time_{0.0};
   int frames_since_last_record_{0};
 
+  // Keep the split runtime layout. The live queue belongs to WindowInput.
   std::list<Event> events_;
   Event current_event_{EventType::Any, ""};
   DisplayStats display_stats_;

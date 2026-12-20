@@ -506,18 +506,43 @@ events = window.get_events(poll=False)
 This keeps `window.show()` as the single event-pump point for the frame, which is
 preferred for high-throughput headed GGUI loops.
 
-Each `event` in `events` is an instance of `ti.ui.Event`. It has the following properties:
+### Physical keys, mouse buttons and text
 
-- `event.action`, which can be `ti.ui.PRESS`, `ti.ui.RELEASE`, or `ti.ui.MOTION`.
-- `event.key`: the key related to this event.
+`window.get_events()` returns press and release events by default. Each
+event carries its `type`, `device` (`"keyboard"` or `"mouse"`), `key`,
+GLFW `code`, keyboard `scancode` and `modifiers` mask. Filtering by type
+leaves the other events queued. `window.is_pressed(*keys)` checks whether
+any of the physical controls is held.
 
-To retrieve the mouse position:
+Use letters, digits, punctuation, `"F1"` through `"F25"`, `"KP0"` through
+`"KP9"`, `"KPEnter"`, `"PageUp"`, `"PageDown"`, `"Insert"`, `"Home"`,
+`"End"` or `"Delete"`. Letters use the GLFW physical US layout and
+events report lowercase names. `"Shift"`, `"Control"`, `"Alt"` and
+`"Super"` match either side. Poll `"RightControl"` or `"LeftControl"` for a
+specific side. For an unnamed key GLFW reports code `-1` and the event
+key is `"Scan"` followed by its platform-specific scancode. Keep scan
+bindings local to the platform.
 
-- `window.get_cursor_pos()`
+Mouse buttons use `"Mouse1"` through `"Mouse8"` in GLFW order. The first
+three retain event names `"LMB"`, `"RMB"` and `"MMB"`. Read motion with
+`window.get_cursor_pos()` and consume horizontal and vertical wheel offsets
+with `window.get_scroll_delta()`. These offsets are also sent to ImGui.
 
-To check if a key is pressed:
+Text input follows the user's keyboard layout. Enable it on the window
+before polling. A key can produce zero or more Unicode characters.
+Long presses can also generate separate `ti.ui.REPEAT` events when enabled.
 
-- `window.is_pressed(key)`
+```python
+window.set_input_events(text=True, repeat=True)
+typed = ""
+while window.running:
+    for event in window.get_events(poll=False):
+        if event.type == ti.ui.TEXT:
+            typed += event.text
+        elif event.type == ti.ui.PRESS and event.key == "s" and event.modifiers & ti.ui.MOD_CONTROL:
+            print("Save", typed)
+    window.show()
+```
 
 The following is a user input processing example from [**mpm128**](https://github.com/taichi-dev/taichi/blob/master/python/taichi/examples/ggui_examples/mpm128_ggui.py):
 

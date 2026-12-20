@@ -18,11 +18,7 @@ class InputHandler {
                     int scancode,
                     int action,
                     int mode) {
-    if (action == GLFW_PRESS) {
-      keys_[key] = true;
-    } else if (action == GLFW_RELEASE) {
-      keys_[key] = false;
-    }
+    update(key, action);
     for (auto f : user_key_callbacks_) {
       f(key, action);
     }
@@ -38,6 +34,9 @@ class InputHandler {
     int w, h;
     glfwGetWindowSize(window, &w, &h);
 
+    if (w <= 0 || h <= 0) {
+      return;
+    }
     last_x_ = xpos / double(w);
     last_y_ = ypos / double(h);
 
@@ -60,18 +59,18 @@ class InputHandler {
         glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
       }
     }
-    if (action == GLFW_PRESS) {
-      keys_[button] = true;
-    } else if (action == GLFW_RELEASE) {
-      keys_[button] = false;
-    }
+    update(button, action);
     for (auto f : user_mouse_button_callbacks_) {
       f(button, action);
     }
   }
 
-  bool is_pressed(int key) {
-    return keys_[key];
+  bool is_pressed(int key) const {
+    return key >= 0 && key < keys_.size() && keys_[key];
+  }
+
+  void clear_pressed() {
+    std::fill(keys_.begin(), keys_.end(), false);
   }
 
   float last_x() {
@@ -96,6 +95,13 @@ class InputHandler {
   }
 
  private:
+  void update(int code, int action) {
+    // GLFW_KEY_UNKNOWN is -1. Its physical state is tracked by scancode.
+    if (code >= 0 && code < keys_.size() && action != GLFW_REPEAT) {
+      keys_[code] = action == GLFW_PRESS;
+    }
+  }
+
   bool first_mouse_ = true;
 
   bool left_mouse_down_ = false;

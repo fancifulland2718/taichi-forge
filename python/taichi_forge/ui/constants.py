@@ -21,3 +21,11 @@ RMB = "RMB"
 # Event types
 PRESS = "Press"
 RELEASE = "Release"
+REPEAT = "Repeat"
+TEXT = "Text"
+
+# GLFW modifier bits in Event.modifiers.
+MOD_SHIFT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_ALT = 0x0004
+MOD_SUPER = 0x0008

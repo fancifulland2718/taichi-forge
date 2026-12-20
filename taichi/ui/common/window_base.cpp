@@ -1,5 +1,6 @@
 #include "taichi/ui/common/window_base.h"
 #include "taichi/ui/common/glfw_input.h"
+#include "taichi/ui/common/input_names.h"
 #include "taichi/program/runtime_statistics.h"
 #include "taichi/rhi/common/window_system.h"
 
@@ -20,8 +21,8 @@ WindowBase::WindowBase(AppConfig config) : config_(config) {
                                        config_.height, config_.window_pos_x,
                                        config_.window_pos_y, config_.vsync);
     glfwSetWindowUserPointer(glfw_window_, this);
-    set_callbacks();
     initialize_glfw_input(glfw_window_);
+    set_callbacks();
     last_record_time_ = glfwGetTime();
   }
 }
@@ -31,28 +32,17 @@ void WindowBase::set_callbacks() {
   glfwSetCursorPosCallback(glfw_window_, mouse_pos_callback);
   glfwSetMouseButtonCallback(glfw_window_, mouse_button_callback);
 
-  input_handler_.add_key_callback([&](int key, int action) {
-    // Catch exception from button_id_to_name().
-    try {
-      if (action == GLFW_PRESS) {
-        events_.push_back({EventType::Press, button_id_to_name(key)});
-      } else if (action == GLFW_RELEASE) {
-        events_.push_back({EventType::Release, button_id_to_name(key)});
-      }
-    } catch (const std::runtime_error &e) {
-      TI_TRACE("Input: {}.", e.what());
+  glfwSetCharCallback(glfw_window_, [](GLFWwindow *w, unsigned int codepoint) {
+    auto &queue = glfw_input_queue(w);
+    if (queue.text) {
+      queue.events.push_back({EventType::Text, "", -1, -1, 0, codepoint});
     }
   });
-  input_handler_.add_mouse_button_callback([&](int key, int action) {
-    // Catch exception from button_id_to_name().
-    try {
-      if (action == GLFW_PRESS) {
-        events_.push_back({EventType::Press, button_id_to_name(key)});
-      } else if (action == GLFW_RELEASE) {
-        events_.push_back({EventType::Release, button_id_to_name(key)});
-      }
-    } catch (const std::runtime_error &e) {
-      TI_TRACE("Input: {}.", e.what());
+  glfwSetWindowFocusCallback(glfw_window_, [](GLFWwindow *w, int focused) {
+    if (!focused) {
+      auto *window = static_cast<WindowBase *>(glfwGetWindowUserPointer(w));
+      window->input_handler_.clear_pressed();
+      glfw_input_queue(w).scancodes.clear();
     }
   });
 }
@@ -187,19 +177,15 @@ void WindowBase::reset_display_stats() {
 }
 
 bool WindowBase::is_pressed(std::string button) {
-  int button_id;
-  // Catch exception from buttom_name_to_id().
-  try {
-    button_id = buttom_name_to_id(button);
-  } catch (const std::runtime_error &e) {
-    TI_TRACE("Pressed: {}.", e.what());
+  if (!glfw_window_) {
     return false;
   }
-  if (button_id == GLFW_KEY_LEFT_SHIFT) {
-    return input_handler_.is_pressed(button_id) ||
-           input_handler_.is_pressed(GLFW_KEY_RIGHT_SHIFT);
+  int scan = InputNames::number(button, "Scan");
+  if (scan >= 0) {
+    return glfw_input_queue(glfw_window_).scancodes.count(scan) != 0;
   }
-  return input_handler_.is_pressed(button_id);
+  auto [first, second] = input_names().codes(std::move(button));
+  return input_handler_.is_pressed(first) || input_handler_.is_pressed(second);
 }
 
 bool WindowBase::is_running() {
@@ -278,47 +264,52 @@ void WindowBase::poll_events() {
   glfwPollEvents();
 }
 
-std::vector<Event> WindowBase::get_events(EventType tag, bool poll) {
+void WindowBase::set_input_events(bool text, bool repeat) {
+  CHECK_WINDOW_SHOWING;
+  auto &queue = glfw_input_queue(glfw_window_);
+  queue.text = text;
+  queue.repeat = repeat;
+}
+
+std::vector<InputEvent> WindowBase::get_input_events(EventType tag,
+                                                     bool poll,
+                                                     bool single) {
   CHECK_WINDOW_SHOWING;
   if (poll) {
     poll_events();
   }
-  std::vector<Event> result;
-  std::list<Event>::iterator i = events_.begin();
-  while (i != events_.end()) {
-    if (i->tag == tag || tag == EventType::Any) {
-      result.push_back(*i);
-      i = events_.erase(i);
+  auto &events = glfw_input_queue(glfw_window_).events;
+  std::vector<InputEvent> result;
+  for (auto it = events.begin(); it != events.end();) {
+    if (tag == EventType::Any || tag == it->tag) {
+      result.push_back(std::move(*it));
+      it = events.erase(it);
+      if (single) {
+        break;
+      }
     } else {
-      ++i;
+      ++it;
     }
   }
   return result;
 }
 
+// Entry points retained for Python shims using the original Event layout.
+std::vector<Event> WindowBase::get_events(EventType tag, bool poll) {
+  std::vector<Event> result;
+  for (auto &event : get_input_events(tag, poll, false)) {
+    result.push_back({event.tag, std::move(event.key)});
+  }
+  return result;
+}
+
 bool WindowBase::get_event(EventType tag, bool poll) {
-  CHECK_WINDOW_SHOWING;
-  if (poll) {
-    poll_events();
-  }
-  if (events_.size() == 0) {
+  auto next = get_input_events(tag, poll, true);
+  if (next.empty()) {
     return false;
   }
-  if (tag == EventType::Any) {
-    current_event_ = events_.front();
-    events_.pop_front();
-    return true;
-  } else {
-    std::list<Event>::iterator it;
-    for (it = events_.begin(); it != events_.end(); ++it) {
-      if (it->tag == tag) {
-        current_event_ = *it;
-        events_.erase(it);
-        return true;
-      }
-    }
-    return false;
-  }
+  current_event_ = {next.front().tag, std::move(next.front().key)};
+  return true;
 }
 
 // these 2 are used to export the `current_event` field to python
@@ -351,6 +342,23 @@ void WindowBase::key_callback(GLFWwindow *glfw_window,
   auto window =
       reinterpret_cast<WindowBase *>(glfwGetWindowUserPointer(glfw_window));
   window->input_handler_.key_callback(glfw_window, key, scancode, action, mode);
+  auto &queue = glfw_input_queue(glfw_window);
+  EventType tag;
+  if (action == GLFW_PRESS) {
+    tag = EventType::Press;
+    if (scancode >= 0) {
+      queue.scancodes.insert(scancode);
+    }
+  } else if (action == GLFW_RELEASE) {
+    tag = EventType::Release;
+    queue.scancodes.erase(scancode);
+  } else if (action == GLFW_REPEAT && queue.repeat) {
+    tag = EventType::Repeat;
+  } else {
+    return;
+  }
+  queue.events.push_back(
+      {tag, input_names().label(key, scancode), key, scancode, mode});
 }
 
 void WindowBase::mouse_pos_callback(GLFWwindow *glfw_window,
@@ -369,6 +377,9 @@ void WindowBase::mouse_button_callback(GLFWwindow *glfw_window,
       reinterpret_cast<WindowBase *>(glfwGetWindowUserPointer(glfw_window));
   window->input_handler_.mouse_button_callback(glfw_window, button, action,
                                                modifier);
+  auto tag = action == GLFW_PRESS ? EventType::Press : EventType::Release;
+  glfw_input_queue(glfw_window).events.push_back(
+      {tag, input_names().label(button, -1), button, -1, modifier, 0, true});
 }
 
 }  // namespace taichi::ui

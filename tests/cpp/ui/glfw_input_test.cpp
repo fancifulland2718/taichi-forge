@@ -10,9 +10,35 @@
 #include <string>
 
 #include "taichi/ui/common/glfw_input.h"
+#include "taichi/ui/common/input_names.h"
 
 namespace taichi::ui {
 namespace {
+
+TEST(GlfwNames, PhysicalKeysAndMouseButtonsRoundTrip) {
+  const auto &names = input_names();
+  for (int code = GLFW_KEY_SPACE; code <= GLFW_KEY_LAST; ++code) {
+    const auto name = names.label(code, 0);
+    auto [first, second] = names.codes(name);
+    EXPECT_TRUE(first == code || second == code) << name << " " << code;
+  }
+  for (int code = GLFW_MOUSE_BUTTON_1; code <= GLFW_MOUSE_BUTTON_LAST; ++code) {
+    EXPECT_EQ(names.codes(names.label(code, -1)).first, code);
+    EXPECT_EQ(names.codes("Mouse" + std::to_string(code + 1)).first, code);
+  }
+  EXPECT_EQ(names.label(GLFW_KEY_A, 0), "a");
+  EXPECT_EQ(names.codes("A").first, GLFW_KEY_A);
+  EXPECT_EQ(names.label(GLFW_KEY_HOME, 0), "Home");
+  EXPECT_EQ(names.label(GLFW_KEY_F25, 0), "F25");
+  EXPECT_EQ(names.label(GLFW_KEY_KP_2, 0), "KP2");
+  EXPECT_EQ(names.label(GLFW_KEY_RIGHT_CONTROL, 0), "Control");
+  EXPECT_EQ(names.codes("RightControl").first, GLFW_KEY_RIGHT_CONTROL);
+  EXPECT_EQ(names.label(GLFW_KEY_UNKNOWN, 177), "Scan177");
+  EXPECT_EQ(names.number("Scan177", "Scan"), 177);
+  EXPECT_EQ(names.number("Scan177x", "Scan"), -1);
+  EXPECT_EQ(names.codes("Key999999999999999999999").first, -1);
+  EXPECT_EQ(names.codes("Unknown").first, -1);
+}
 
 class GlfwInputTest : public testing::Test {
  protected:

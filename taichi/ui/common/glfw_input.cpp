@@ -16,6 +16,7 @@ namespace taichi::ui {
 namespace {
 
 struct WindowInput {
+  InputQueue queue;
   std::pair<double, double> scroll{0.0, 0.0};
   GLFWscrollfun previous_scroll{nullptr};
   ImGuiContext *context{nullptr};
@@ -76,6 +77,10 @@ void forward(GLFWwindow *window, Callback WindowInput::*member, Args... args) {
 }
 
 }  // namespace
+
+InputQueue &glfw_input_queue(GLFWwindow *window) {
+  return inputs.at(window).queue;
+}
 
 void initialize_glfw_input(GLFWwindow *window) {
   auto &input = inputs.emplace(window, WindowInput{}).first->second;

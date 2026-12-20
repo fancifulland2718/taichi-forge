@@ -1000,8 +1000,15 @@ struct PyWindow {
     window->reset_display_stats();
   }
 
+  WindowBase &input_window() {
+    if (!window) {
+      throw std::runtime_error("Display window is closed");
+    }
+    return *window;
+  }
+
   bool is_pressed(std::string button) {
-    return window->is_pressed(button);
+    return input_window().is_pressed(button);
   }
 
   bool is_running() {
@@ -1016,19 +1023,31 @@ struct PyWindow {
     window->poll_events();
   }
 
-  std::vector<Event> get_events(EventType tag, bool poll = true) {
-    return window->get_events(tag, poll);
+  InputEvent current_event;
+
+  void set_input_events(bool text, bool repeat) {
+    input_window().set_input_events(text, repeat);
   }
 
-  bool get_event(EventType e, bool poll = true) {
-    return window->get_event(e, poll);
+  std::vector<InputEvent> get_events(EventType tag, bool poll = true) {
+    return input_window().get_input_events(tag, poll, false);
   }
 
-  Event get_current_event() {
-    return window->get_current_event();
+  bool get_event(EventType tag, bool poll = true) {
+    auto next = input_window().get_input_events(tag, poll, true);
+    if (next.empty()) {
+      return false;
+    }
+    current_event = std::move(next.front());
+    return true;
   }
-  void set_current_event(const Event &event) {
-    window->set_current_event(event);
+
+  InputEvent get_current_event() {
+    return current_event;
+  }
+
+  void set_current_event(const InputEvent &event) {
+    current_event = event;
   }
 
   PyCanvas get_canvas() {
@@ -1048,10 +1067,7 @@ struct PyWindow {
 
   // this is so that the GUI class does not need to use any pybind related stuff
   py::tuple get_scroll_delta() {
-    if (!window) {
-      throw std::runtime_error("Display window is closed");
-    }
-    auto [x, y] = window->get_scroll_delta();
+    auto [x, y] = input_window().get_scroll_delta();
     return py::make_tuple(x, y);
   }
 
@@ -1113,6 +1129,7 @@ void export_ggui(py::module &m) {
            py::call_guard<py::gil_scoped_release>())
       .def("get_image_buffer_as_numpy", &PyWindow::get_image_buffer)
       .def("is_pressed", &PyWindow::is_pressed)
+      .def("set_input_events", &PyWindow::set_input_events)
       .def("get_cursor_pos", &PyWindow::py_get_cursor_pos)
       .def("get_scroll_delta", &PyWindow::get_scroll_delta)
       .def("get_render_cursor_pos", &PyWindow::get_render_cursor_pos,
@@ -1310,8 +1327,32 @@ void export_ggui(py::module &m) {
         make_raster_point_light(tuple_to_vec3(position), tuple_to_vec3(color)));
   });
 
-  py::class_<Event>(m, "Event")
-      .def_property("key", &Event::get_key, &Event::set_key);
+  py::class_<InputEvent>(m, "Event")
+      .def_readwrite("key", &InputEvent::key)
+      .def_readonly("code", &InputEvent::code)
+      .def_readonly("scancode", &InputEvent::scancode)
+      .def_readonly("modifiers", &InputEvent::modifiers)
+      .def_property_readonly("device", [](const InputEvent &event) {
+        return event.mouse ? "mouse" : "keyboard";
+      })
+      .def_property_readonly("type", [](const InputEvent &event) {
+        switch (event.tag) {
+          case EventType::Press:
+            return "Press";
+          case EventType::Release:
+            return "Release";
+          case EventType::Repeat:
+            return "Repeat";
+          case EventType::Text:
+            return "Text";
+          default:
+            return "Any";
+        }
+      })
+      .def_property_readonly("text", [](const InputEvent &event) {
+        return event.tag == EventType::Text ? std::u32string(1, event.codepoint)
+                                            : std::u32string();
+      });
 
   py::class_<FieldInfo>(m, "FieldInfo")
       .def(py::init<>())
@@ -1330,6 +1371,8 @@ void export_ggui(py::module &m) {
       .value("Any", EventType::Any)
       .value("Press", EventType::Press)
       .value("Release", EventType::Release)
+      .value("Repeat", EventType::Repeat)
+      .value("Text", EventType::Text)
       .export_values();
 
   py::enum_<FieldSource>(m, "FieldSource")

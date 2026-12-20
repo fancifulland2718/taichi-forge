@@ -23,6 +23,12 @@ def test_scroll_headless_and_closed_window():
         window.get_scroll_delta()
     with pytest.raises(RuntimeError, match="closed"):
         native.get_scroll_delta()
+    with pytest.raises(RuntimeError, match="closed"):
+        window.set_input_events(text=True)
+    with pytest.raises(RuntimeError, match="closed"):
+        native.set_input_events(True, True)
+    with pytest.raises(RuntimeError, match="closed"):
+        native.get_events(core.EventType.Any, False)
 
 
 @pytest.mark.skipif(
@@ -98,14 +104,34 @@ def test_scroll_windows_event_pump_and_window_isolation():
         assert first.get_scroll_delta() == (0.25, -0.375)
         assert second.window.get_scroll_delta() == (0.0, 1.0)
         assert first.get_scroll_delta() == second.get_scroll_delta() == (0.0, 0.0)
+        first.get_events()
+        first.set_input_events(text=True)
         # WM_KEYDOWN/UP with the extended Home scan code, then right Shift.
-        for key, virtual, scan in ((ti.ui.HOME, 0x24, 0x147), (ti.ui.SHIFT, 0x10, 0x36)):
+        for key, virtual, scan in (
+            (ti.ui.HOME, 0x24, 0x147), (ti.ui.SHIFT, 0x10, 0x36),
+            ("F5", 0x74, 0x3F), ("1", 0x31, 0x02), ("/", 0xBF, 0x35),
+            ("KPAdd", 0x6B, 0x4E), ("PageDown", 0x22, 0x151),
+        ):
             assert user32.PostMessageW(first_handle, 0x0100, virtual, 1 | (scan << 16))
             first.poll_events()
             assert first.is_pressed(key) and not second.is_pressed(key)
+            assert first.get_event("".join(["Pre", "ss"]), poll=False)
+            event = first.event
+            assert (event.device, event.key, event.type) == ("keyboard", key, ti.ui.PRESS)
+            assert event.scancode == scan and first.is_pressed(f"Scan{scan}")
+            if key == ti.ui.SHIFT:
+                assert first.is_pressed("RightShift")
             assert user32.PostMessageW(first_handle, 0x0101, virtual, 0xC0000001 | (scan << 16))
             first.poll_events()
-            assert not first.is_pressed(key)
+            assert not first.is_pressed(key, f"Scan{scan}")
+            assert first.get_event(ti.ui.RELEASE, poll=False)
+            assert first.event.key == key
+        first.get_events()
+        assert user32.PostMessageW(first_handle, 0x0102, ord("界"), 1)  # WM_CHAR
+        second.poll_events()
+        assert first.get_event(ti.ui.TEXT, poll=False)
+        assert first.event.text == "界"
+        assert not second.get_event(ti.ui.TEXT, poll=False)
         assert not first.is_pressed(ti.ui.MMB)
         assert not second.is_pressed(ti.ui.MMB)
         headless.destroy()
@@ -167,3 +193,18 @@ def test_scroll_windows_event_pump_and_window_isolation():
         user32.SetCursorPos(old_position.x, old_position.y)
         if old_foreground:
             user32.SetForegroundWindow(old_foreground)
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or os.environ.get("TI_RUN_XVFB_INPUT_TESTS") != "1",
+    reason="requires a dedicated Xvfb display with xdotool and the default XKB keymap",
+)
+@pytest.mark.skipif(not core.GGUI_AVAILABLE, reason="GGUI not available")
+def test_glfw_input_streams_on_xvfb():
+    import subprocess
+    from pathlib import Path
+
+    # Send synthetic input only to a private display. Use a fresh Vulkan
+    # session so this test is independent of earlier headless windows.
+    probe = Path(__file__).with_name("ggui_xvfb_input.py")
+    subprocess.run(["xvfb-run", "-a", sys.executable, str(probe)], check=True, timeout=60)

@@ -15,7 +15,7 @@ from taichi_forge import f32
 
 from .canvas import Canvas
 from .scene import SceneV2
-from .constants import PRESS, RELEASE
+from .constants import PRESS, RELEASE, REPEAT, TEXT
 from .imgui import Gui
 from .layout import EdgeRegion, WindowLayout
 from .utils import check_ggui_availability
@@ -114,8 +114,38 @@ class Window:
             raise RuntimeError("Display window is closed")
         return self.window.get_scroll_delta()
 
+    def set_input_events(self, *, text=False, repeat=False):
+        """Enable Unicode text and/or key repeats on this window.
+
+        Both streams default to disabled. They share queue order with button
+        events and do not change held state. Call before polling or showing
+        the window. Already queued events remain available.
+        """
+        if self.window is None:
+            raise RuntimeError("Display window is closed")
+        self.window.set_input_events(text, repeat)
+
+    @staticmethod
+    def _event_tag(tag):
+        if tag is None:
+            return _ti_core.EventType.Any
+        if tag == PRESS:
+            return _ti_core.EventType.Press
+        if tag == RELEASE:
+            return _ti_core.EventType.Release
+        if tag == REPEAT:
+            return _ti_core.EventType.Repeat
+        if tag == TEXT:
+            return _ti_core.EventType.Text
+        raise ValueError(f"unrecognized event tag {tag!r}")
+
     def get_events(self, tag=None, poll=True):
-        """Get the current list of unprocessed events.
+        """Drain matching events in arrival order, keeping unmatched events.
+
+        Each event has a string type, device, key name, GLFW code, keyboard
+        scancode and modifier mask (e.g. ti.ui.MOD_SHIFT). Use event.text for
+        layout-dependent Unicode input after enabling set_input_events(text=True).
+        Scroll offsets remain available separately through get_scroll_delta().
 
         Args:
             tag (str): A tag used for filtering events. \
@@ -124,16 +154,10 @@ class Window:
                 Set this to ``False`` in high-throughput render loops that use
                 ``show()`` as the single event-pump point.
         """
-        if tag is None:
-            return self.window.get_events(_ti_core.EventType.Any, poll)
-        if tag is PRESS:
-            return self.window.get_events(_ti_core.EventType.Press, poll)
-        if tag is RELEASE:
-            return self.window.get_events(_ti_core.EventType.Release, poll)
-        raise Exception("unrecognized event tag")
+        return self.window.get_events(self._event_tag(tag), poll)
 
     def get_event(self, tag=None, poll=True):
-        """Returns whether or not a event that matches tag has occurred.
+        """Consume the first matching event, leaving the others queued.
 
         If tag is None, then no filters are applied. If this function
         returns `True`, the `event` property of the window will be set
@@ -145,19 +169,17 @@ class Window:
                 Set this to ``False`` in high-throughput render loops that use
                 ``show()`` as the single event-pump point.
         """
-        if tag is None:
-            return self.window.get_event(_ti_core.EventType.Any, poll)
-        if tag is PRESS:
-            return self.window.get_event(_ti_core.EventType.Press, poll)
-        if tag is RELEASE:
-            return self.window.get_event(_ti_core.EventType.Release, poll)
-        raise Exception("unrecognized event tag")
+        return self.window.get_event(self._event_tag(tag), poll)
 
     def is_pressed(self, *keys):
         """Checks if any of a set of specified keys is pressed.
 
         Args:
-            keys (list[:mod:`~taichi_forge.ui.constants`]): The keys to be matched.
+            keys: Physical names such as "a", "1", "/", "F12", "KP3",
+                "PageDown", "RightControl", "Mouse4" or "Scan42".
+                Both sides match "Shift", "Control", "Alt" and "Super".
+                Letters ignore case. Use the key name from an event to poll
+                a key with no named GLFW token.
 
         Returns:
             bool: `True` if any key among `keys` is pressed, else `False`.

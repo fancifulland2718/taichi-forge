@@ -1,9 +1,8 @@
 #pragma once
+#include "taichi/ui/common/input_event.h"
 #include "taichi/ui/utils/utils.h"
 
 namespace taichi::ui {
-
-enum class EventType : int { Any = 0, Press = 1, Release = 2 };
 
 struct Event {
   EventType tag;
