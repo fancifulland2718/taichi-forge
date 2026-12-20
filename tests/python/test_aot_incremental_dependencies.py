@@ -152,3 +152,109 @@ def translate(x):
 
     build("initial", 1)
     assert build("edited", 15) == build("fresh", 15)
+
+
+def test_device_helper_extraction_and_rename_update_only_bound_callers(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    head = "import taichi_forge as ti\n"
+    library = src / "helper_math.py"
+    mixin = src / "helper_mixin.py"
+    model = src / "helper_owner.py"
+    root = src / "helper_root.py"
+    root.write_text("import helper_owner\n")
+    model.write_text(head + """from helper_mixin import Impl
+@ti.data_oriented
+class Model(Impl):
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.value = scope.field(ti.i32, shape=())
+
+    @ti.kernel
+    def store(self, x: ti.i32):
+        self.value[None] = x
+
+    @ti.kernel
+    def read(self) -> ti.i32:
+        return self.calculate(self.value[None])
+""")
+
+    def export(tag, extract):
+        extra = "@ti.func\ndef triple(x):\n    y = x\n    for i in ti.static(range(2)):\n        y += x\n    return y\n" if extract else ""
+        library.write_text(head + extra + "@ti.func\ndef bias(x):\n    y = x\n    if x < 0:\n        y = -x\n    return y + " + ("4" if extract else "1") + "\n")
+        name = "triple_offset" if extract else "offset"
+        imports = "bias, triple" if extract else "bias"
+        value = "triple(x)" if extract else "x"
+        mixin.write_text(head + f"""from helper_math import {imports}
+class Impl:
+    @ti.func
+    def {name}(self, x):
+        return bias({value})
+
+    @ti.func
+    def calculate(self, x):
+        return self.{name}(x)
+""")
+        cache = tmp_path / ("reference" if tag == "fresh" else "cache")
+        dest = tmp_path / tag
+        ti.init(arch=ti.cpu, enable_fallback=False, offline_cache=False)
+        try:
+            ti.aot.export_package(importlib.import_module(root.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache, files_only=True)
+        finally:
+            for path in src.glob("*.py"):
+                sys.modules.pop(path.stem, None)
+        if tag in ("edited", "reverted"):
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["rebuilt_kernels"] == ["helper_owner.Model.read"]
+            assert stats["added_helpers"] == (["helper_math.triple", "helper_mixin.Impl.triple_offset"] if extract
+                                               else ["helper_mixin.Impl.offset"])
+        ti.reset()
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            instance = package.module(model.stem).Model()
+            instance.store(7)
+            assert instance.read() == (25 if extract else 8)
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    try:
+        baseline = export("initial", False)
+        assert export("edited", True) == export("fresh", True)
+        assert export("reverted", False) == baseline
+    finally:
+        ti.reset()
+
+
+def test_helper_declaration_proof_rejects_other_changes(tmp_path):
+    from hashlib import sha256
+    from taichi_forge_build._kernel_edits import helper_changes, private_helpers, source_bodies
+
+    path = "library.py"
+    initial = b"import taichi_forge as ti\nSTEP = 1\n@ti.func\ndef compute(x):\n    return x + STEP\n"
+    scope, syntax = [], []
+    before = source_bodies(initial, helper_scope=scope, syntax=syntax)
+    last = dict(helper_scopes={path: scope}, projected_syntax={path: syntax},
+                kernel_modules={path: [sha256(initial).hexdigest(), before]})
+
+    def classify(raw):
+        (tmp_path / path).write_bytes(raw)
+        return helper_changes(tmp_path, [path], {path: sha256(raw).hexdigest()}, last)
+
+    update = initial.replace(b"x + STEP", b"twice(x)") + b"\n@ti.func\ndef twice(x):\n    return 2 * x\n"
+    assert classify(update.replace(b"STEP = 1", b"STEP = 9")) is None
+    assert classify(update.replace(b"twice(x):", b"twice(x=setup()):")) is None
+    assert classify(update + b"from plugin import other\n") is None
+    names = classify(update)
+    assert names == dict(helpers=["library.compute"], added=["library.twice"], removed=[])
+    paths = {"library": {"path": path}, "reader": {"path": "reader.py"}}
+    report = dict(visited=list(paths), missing_modules=paths, wildcard_import_sites=[])
+    manifest = dict(sources=paths, dependencies=report)
+    reader = tmp_path / "reader.py"
+    reader.write_text("def other(x): return x.twice()\n")
+    assert not private_helpers(tmp_path, manifest, names)
+    reader.write_text("def other(x): return x + 2\n")
+    assert private_helpers(tmp_path, manifest, names)
+    scope.pop()  # Legacy receipts have no proof for helper additions.
+    assert classify(update) is None

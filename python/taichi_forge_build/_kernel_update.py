@@ -200,7 +200,8 @@ def rebuild(work, request, recovery):
             or Path(state["output"]) != Path(request.get("producer_output", baseline))):
         raise ValueError("Baseline has a different producer output or import-time kernel execution")
     table = state.get("value_types", {})
-    bound_edit = (len(helpers) == 1 and not kernels and request.get("body_only") and not request.get("structural")
+    changes = request.get("helper_changes")
+    bound_edit = (not changes and len(helpers) == 1 and not kernels and request.get("body_only") and not request.get("structural")
                   and not request.get("interface_edits") and not request.get("method_guard_edits"))
     saved = state.pop("bound_function", None)
     attempted = bound_edit and saved is not None and ".".join(saved["ident"]) == helpers[0]
@@ -209,7 +210,7 @@ def rebuild(work, request, recovery):
         if _publish_bound(work, request, state, saved, None, log):
             return True
     standalone = {}
-    if (table.keys() & set(helpers) and not request.get("structural") and request.get("body_only", True)):
+    if (not changes and table.keys() & set(helpers) and not request.get("structural") and request.get("body_only", True)):
         from ._value_functions import compile_values, publish_values
         sys.path.insert(0, str(source))
         standalone = compile_values(request, table)
@@ -230,6 +231,11 @@ def rebuild(work, request, recovery):
     compiled = work / "partial"
     with ZipFile(baseline / "code.tcm") as archive:
         old = View(baseline, archive)
+        if changes:
+            from ._kernel_edits import private_helpers
+
+            if not private_helpers(source, old.manifest, changes):
+                raise SliceUnavailable("Changed helper name visible outside the selected device bodies")
         names = {name: source_module(old.manifest, name) for name in kernels + helpers}
         changed_modules = sorted(set(names.values()))
         functions = old.manifest.get("function_entries", {})
@@ -322,7 +328,7 @@ def rebuild(work, request, recovery):
                 except ValueError as error:
                     raise SliceUnavailable(str(error)) from error
                 revisit = edited
-            if (len(helpers) == 1 and not kernels and request.get("body_only", True)
+            if (not changes and len(helpers) == 1 and not kernels and request.get("body_only", True)
                     and not old.manifest["closure_entries"].keys() & actions):
                 candidate = SealedCallers(old, before, deps, helpers[0], original, actions)
                 if candidate.positive and candidate.actions:
@@ -479,12 +485,18 @@ def rebuild(work, request, recovery):
                 if (current_deps["unreplayable_callables"] is None
                         or (callees - revisit).intersection(current_deps["unreplayable_callables"])):
                     return False
-                try:
-                    mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers)
-                except SliceUnavailable:
+                # An extracted or renamed helper changes the call graph.
+                # Relink the complete method families in the selected build.
+                replace_family = bool(changes)
+                if not replace_family:
+                    try:
+                        mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers)
+                    except SliceUnavailable:
+                        replace_family = True
+                if replace_family:
                     if (sealed or not helpers or kernels or selected_templates or request.get("interface_edits")
                             or not request.get("body_only", True)):
-                        raise
+                        raise SliceUnavailable("Changed binding outside an ordinary method family")
                     # The ordinary producer just built every selected method, including
                     # its rejected configurations. A change in their partition can
                     # replace these families together without compiling them again.
@@ -495,8 +507,15 @@ def rebuild(work, request, recovery):
                     receivers = {n for row in part.manifest["entries"].values() for n in row["definitions"]}
                     public = [r for r in old.manifest["module_roots"]
                               if all(_root_update.belongs(n, r) for n in receivers)]
+                    if changes:
+                        if any(not current_deps["users"].get(n) for n in changes["added"]):
+                            raise SliceUnavailable("New helper without a captured caller")
+                        family_definitions.update(changes["added"])
+                        # A registered receiver may be imported by several public roots.
+                        # Only one concrete module and fully observed families may link.
+                        public = sorted({source_module(old.manifest, n) for n in receivers})
                     if not receivers or len(public) != 1:
-                        raise
+                        raise SliceUnavailable("No unique owner for the selected methods")
                     family_root = sorted(set(modules) | set(public))
                     try:
                         if not _root_update.complete_method_slice(old, part, actions, deps, current_deps):
@@ -507,7 +526,9 @@ def rebuild(work, request, recovery):
                     if log:
                         log.write(f"relinking {len(actions)} affected method families from the selected build")
             if structural or family_root:
-                if family_root:
+                if family_root and changes:
+                    report = _root_update.discover(source, cache, old.manifest, changed_modules)
+                elif family_root:
                     # Refresh the edited methods or helpers from the producer's import audit.
                     report = dict(old.manifest["dependencies"])
                     sources = dict(report["missing_modules"])
@@ -598,6 +619,8 @@ def rebuild(work, request, recovery):
         selection = {"rebuilt_public_root": structural}
     elif helpers:
         selection = dict(rebuilt_helpers=helpers, rebuilt_kernels=all_actions)
+        if changes:
+            selection.update(added_helpers=changes["added"], removed_helpers=changes["removed"])
         if sealed:
             selection.update(compiled_definitions=actions, sealed_caller_relinks=len(sealed.symbols),
                              sealed_rejections=len(sealed.negative),

@@ -208,6 +208,115 @@ def _scope_digest(nodes, replacements):
     return hashlib.sha256(ast.dump(tree).encode()).hexdigest()
 
 
+def _helper_declarations(nodes, replacements, eligible):
+    """Keep every non-device declaration, including the order of imports and class members."""
+    imports = []
+    names = {}
+    body = []
+    for stmt in nodes:
+        if isinstance(stmt, ast.ImportFrom) and not stmt.level and all(
+                a.name != "*" and not a.asname for a in stmt.names):
+            imports.append([stmt.module, [a.name for a in stmt.names]])
+            stmt = copy.copy(stmt)
+            stmt.names = []
+        elif isinstance(stmt, ast.ClassDef):
+            cls = copy.copy(stmt)
+            cls.body = [n for n in stmt.body if n not in eligible]
+            stmt = cls
+        if stmt not in eligible:
+            body.append(stmt)
+    for node, name in eligible.items():
+        header = copy.copy(node)
+        header.body = []
+        names[name] = hashlib.sha256(ast.dump(header).encode()).hexdigest()
+    # Calls to retained device helpers are recompiled, including keyword
+    # binding. Preserve the annotations, parameter kinds and default values.
+    projection = replacements.copy()
+    for fn, header in replacements.items():
+        if (isinstance(fn, ast.FunctionDef) and header.args is not None and not header.body
+                and isinstance(fn.decorator_list[0], ast.Attribute) and fn.decorator_list[0].attr == "func"):
+            signature = copy.copy(header)
+            signature.args = copy.deepcopy(header.args)
+            for arg in (*signature.args.posonlyargs, *signature.args.args):
+                arg.arg = "_"
+            projection[fn] = signature
+    return [_scope_digest(body, projection), imports, names]
+
+
+def helper_changes(source, paths, snapshot, last):
+    """Recognize edits confined to device helpers, including local extracts and renames."""
+    from pathlib import Path
+
+    edits, added, removed = set(), set(), set()
+    imports = []
+    for path in paths:
+        prior = last.get("helper_scopes", {}).get(path, ())
+        if len(prior) < 3 or path not in last["projected_syntax"]:
+            return None
+        before = last["kernel_modules"][path][1][1]
+        scope, syntax = [], []
+        current = module_bodies(source / path, snapshot[path], helper_scope=scope, syntax=syntax)
+        if not current or not syntax or len(scope) < 3:
+            return None
+        old_digest, old_imports, old_names = prior[2]
+        digest, new_imports, new_names = scope[2]
+        if old_digest != digest or any(old_names[k] != new_names[k] for k in old_names.keys() & new_names):
+            return None
+        after = current[1]
+        module = ".".join(Path(path).with_suffix("").parts)
+        changed = {k for k in before if before[k] != after.get(k)}
+        if (not changed or not any(v[0] == "func" for v in after.values())
+                or any(before[k][0] != "func" for k in changed)
+                or not (before.keys() - after.keys()) <= old_names.keys()
+                or not (after.keys() - before.keys()) <= new_names.keys()):
+            return None
+        edits.update(module + "." + k for k in changed)
+        added.update(module + "." + k for k in after.keys() - before.keys())
+        removed.update(module + "." + k for k in before.keys() - after.keys())
+        imports.append((old_imports, new_imports))
+    if not (added or removed):
+        return None
+
+    def retained(rows, skip):
+        return [(module, [n for n in names if module + "." + n not in skip]) for module, names in rows]
+
+    if any(retained(left, removed) != retained(right, added) for left, right in imports):
+        return None
+    return dict(helpers=sorted(edits), added=sorted(added), removed=sorted(removed))
+
+
+def private_helpers(source, manifest, changes):
+    """A new name must not shadow a binding in any unvisited caller or Host expression."""
+    names = {n.rsplit(".", 1)[1] for n in changes["added"] + changes["removed"]}
+    local = set(changes["helpers"] + changes["added"])
+    report = manifest["dependencies"]
+    if report["wildcard_import_sites"]:
+        return False
+    if not manifest["sources"].keys() <= report["missing_modules"].keys():
+        return False
+    needles = [n.encode() for n in names]
+    ascii_names = all(n.isascii() for n in needles)
+    for module in report["visited"]:
+        raw = (source / report["missing_modules"][module]["path"]).read_bytes()
+        if ascii_names and raw.isascii() and not any(n in raw for n in needles):
+            continue
+        tree = ast.parse(raw)
+        for key, fn in _definitions(tree.body):
+            if module + "." + key in local:
+                fn.name = ""
+                fn.body = []
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ImportFrom) and not stmt.level:
+                stmt.names = [a for a in stmt.names if stmt.module + "." + a.name not in changes["added"]]
+        for node in ast.walk(tree):
+            for _, value in ast.iter_fields(node):
+                if isinstance(value, str) and value in names:
+                    return False
+                if isinstance(value, list) and any(isinstance(v, str) and v in names for v in value):
+                    return False
+    return True
+
+
 def module_bodies(path, expected_digest, *, host_arguments=None, helper_scope=None, syntax=None):
     raw = path.read_bytes()
     if syntax is None and not any(tag in raw for tag in (b".kernel", b".func", b".real_func")):
@@ -239,6 +348,7 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         offsets.append(offsets[-1] + len(line))
     outside = {}
     bodies = {}
+    eligible = {}
     helper_outline = {}
     headers = {}
     # A redefined method cannot be identified by its qualified name alone.
@@ -270,6 +380,10 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         # This identifies a candidate. The producer still compiles the exact
         # edited body and compares its bindings, requirements and imports.
         if kind == "func" and helper_scope is not None:
+            if (decorator.attr == "func" and isinstance(decorator.value, ast.Name)
+                    and decorator.value.id in dsl_names and not fn.name.startswith("__")
+                    and not fn.args.vararg and not fn.args.kwarg and _local_signature(fn)):
+                eligible[fn] = name
             headers[name] = _call_parameters(fn.args)
             interface = copy.copy(header)
             if _local_signature(fn):
@@ -306,5 +420,7 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         header.body = contract
         outside[fn] = header
     if helper_outline:
-        helper_scope.extend((_scope_digest(functions, {**outside, **helper_outline}), headers))
+        projection = {**outside, **helper_outline}
+        helper_scope.extend((_scope_digest(functions, projection), headers,
+                             _helper_declarations(functions, projection, eligible)))
     return [_scope_digest(functions, outside), bodies] if bodies else None

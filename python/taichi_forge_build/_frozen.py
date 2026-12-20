@@ -399,7 +399,7 @@ class FrozenBuildCache:
                 # return edit to the same named helpers. Let typed compilation
                 # distinguish it from an ordinary implementation change.
                 prior_scope = self.last.get("helper_scopes", {}).get(name, [])
-                isolated_helpers = scope and len(prior_scope) == 2 and scope[0] == prior_scope[0]
+                isolated_helpers = scope and len(prior_scope) >= 2 and scope[0] == prior_scope[0]
                 if before[0] != after[0] and not isolated_helpers:
                     arguments = self.last.get("host_arguments", {}).get(name)
                     if not arguments:
@@ -543,6 +543,17 @@ class FrozenBuildCache:
             if not structural:
                 return False
         kernels, helpers, host, builds = edits or ([], [], {}, None)
+        changes = None
+        if isinstance(structural, list):
+            from ._kernel_edits import helper_changes
+
+            try:
+                changes = helper_changes(self.kernel_root, self._changed_module_paths,
+                                         self.snapshot_files[str(self.kernel_root)][1], self.last)
+            except (OSError, KeyError, TypeError, ValueError):
+                pass
+            if changes:
+                helpers, structural = changes["helpers"], None
         log = build_log("recipe")
         if log:
             if structural:
@@ -571,7 +582,7 @@ class FrozenBuildCache:
                            records=self.last["producer_records"], structural=structural,
                            body_only=all(proof is None or isinstance(proof, (bytes, dict))
                                          for _, _, proof, _ in host.values()),
-                           interface_edits=getattr(self, "_helper_interface_edits", []),
+                           helper_changes=changes, interface_edits=getattr(self, "_helper_interface_edits", []),
                            method_guard_edits=getattr(self, "_method_guard_edits", []),
                            check_unused_helper=bool(getattr(self, "_helper_source_edit", None)
                                                     and len(helpers) == 1 and not kernels and not host),
@@ -609,7 +620,7 @@ class FrozenBuildCache:
                         log.write(f"entry scope insufficient; rebuilding public root {root}")
                     work = work / "root-build"
                     work.mkdir()
-                    (work / "request.json").write_bytes(_encoded(dict(request, structural=root)))
+                    (work / "request.json").write_bytes(_encoded(dict(request, structural=root, helper_changes=None)))
                     result = subprocess.run([*command, str(work)], env=env)
             if result.returncode == 1 and (work / "export-error.txt").is_file():
                 from taichi_forge.aot._package import PackageExportError
