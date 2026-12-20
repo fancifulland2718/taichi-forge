@@ -2,6 +2,7 @@
 import base64
 from collections import defaultdict
 import hashlib
+from itertools import groupby
 import json
 from pathlib import Path
 import shutil
@@ -56,6 +57,20 @@ def _capture_signature(facts):
     # with or without native relocation information for a subsequent build.
     inputs = {k: v for k, v in facts.items() if k not in ("sources", "maps", "typed_leaves", "method_units", "method_calls")}
     maps = dict(facts["maps"])
+    # Older producers walked set-valued extent dependencies in process hash
+    # order. Match only adjacent dimension observations, keeping every guard,
+    # argument and resource in place. Do not reorder the actual replay maps.
+    used = maps.get("used", ())
+    paths = maps.get("capture_paths", ())
+    if len(used) == len(paths) and len(used) > 1:
+        def dimension(pair):
+            (name, schema), (path_name, _) = pair
+            return schema[0] == "dimension" and name == path_name
+
+        ordered = []
+        for dimensions, group in groupby(zip(used, paths), dimension):
+            ordered.extend(sorted(group, key=lambda pair: pair[0][0]) if dimensions else group)
+        maps["used"], maps["capture_paths"] = zip(*ordered)
     for kind in ("functions", "methods"):
         maps[kind] = [[*row[:-1], row[-1][:2]] for row in maps[kind]]
     return hashlib.sha256(json.dumps(dict(inputs, maps=maps), sort_keys=True).encode()).hexdigest()
@@ -79,10 +94,15 @@ def write_dependency_rows(directory, rows):
     return hashlib.sha256(packed).hexdigest()
 
 
+_PROJECTION_VERSION = "d2:"
+
+
 def dependency_key(symbol, record, is_capture):
     # The capture digest binds its scope and observation. Negative visits
     # also depend on a variant stored outside the compressed observation.
-    return record["digest"] if is_capture else symbol + ":" + encoded(record["variant"]).decode()
+    # Rows predating dimension normalization must be projected again from
+    # their verified capture, without discarding the native catalog.
+    return _PROJECTION_VERSION + (record["digest"] if is_capture else symbol + ":" + encoded(record["variant"]).decode())
 
 
 def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False):
@@ -114,10 +134,11 @@ def dependency_row(scope, record, result, imports, *, compare_body=False):
     return [signature, ".".join(observed["entry"][:2]), sorted({".".join(ref[:2]) for ref in targets}), imports]
 
 
-def dependency_index(records, *, previous=None, projected=None, edited_kernels=()):
+def dependency_index(records, *, previous=None, projected=None, edited_kernels=(), edited_helpers=None):
     """Capture records include transitive device calls and unsuccessful choices."""
     if isinstance(records, bytes):
         records = json.loads(records)
+    changed = set(edited_kernels).union(edited_helpers) if edited_helpers is not None else None
     users, imports, captures = defaultdict(set), {}, defaultdict(set)
     rejected, missing, origins = defaultdict(list), {}, defaultdict(set)
     rejection_records = {}
@@ -127,6 +148,14 @@ def dependency_index(records, *, previous=None, projected=None, edited_kernels=(
                 is_capture = section == "captures"
                 key = dependency_key(symbol, record, is_capture)
                 row = previous.get(key) if previous is not None else None
+                if row is None and previous and changed is not None:
+                    # The previous projection has identical edges and imports.
+                    # Only affected callers need the new comparison signature.
+                    # Keep untouched rows under their old key until first use.
+                    legacy_key = key.removeprefix(_PROJECTION_VERSION)
+                    prior = previous.get(legacy_key)
+                    if prior is not None and prior[1] not in changed and changed.isdisjoint(prior[2]):
+                        key, row = legacy_key, prior
                 if row is None:
                     row = _dependency_row(scope, symbol, record, is_capture)
                 if projected is not None:

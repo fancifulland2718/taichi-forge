@@ -13,7 +13,7 @@ from taichi_forge.lang.struct import StructType
 from taichi_forge.types._argument_descriptor import describe_annotation
 from taichi_forge.types.annotations import Template
 
-from ._component import _ComponentCode, _capture_id, _code_definition, _function, _static_value
+from ._component import _ComponentCode, _capture_id, _code_definition, _function, _module_path, _static_value
 from ._package_errors import error_interface_reference, resolves_error_interface
 from ._package_targets import BACKEND_NAMES, prepare_condition, target_condition
 
@@ -75,6 +75,51 @@ def _frontend_module(value):
     # The legacy shim can share the same frontend object.
     return (value.__name__ == "taichi" and value is sys.modules.get("taichi")
             and vars(value).get("__file__") == forge.__file__ and vars(value).get("lang") is forge.lang)
+
+
+def _module_calls(definition, name, memo):
+    """Only literal, qualified callee paths may stand in for a module read."""
+    from taichi_forge.lang.kernel_impl import _SOURCE_TEMPLATE_CACHE
+
+    key = definition, definition.function.__code__, name
+    if key not in memo:
+        tree, _ = definition.acquire(cache=_SOURCE_TEMPLATE_CACHE and definition.cached_template is not None)
+        pending = list(tree.body[0].body)
+        paths = set()
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.Call):
+                path = _module_path(node.func)
+                if len(path) > 1 and path[0] == name:
+                    paths.add(path[1:])
+                    pending.extend(node.args)
+                    pending.extend(node.keywords)
+                    continue
+            if isinstance(node, ast.Name) and node.id == name:
+                # Mixed uses (including passing the module as an argument)
+                # cannot be covered by the identity of its device helpers.
+                raise Unavailable("external module")
+            pending.extend(ast.iter_child_nodes(node))
+        if not paths:
+            raise Unavailable("external module")
+        memo[key] = sorted(paths)
+    return memo[key]
+
+
+def _module_binding(module, paths):
+    # Cache syntax only. Re-resolve every slot on replay, including aliases
+    # and calls in static arms that did not produce a function capture.
+    bindings = []
+    for path in paths:
+        value = module
+        for part in path:
+            if type(value) is not ModuleType or sys.modules.get(value.__name__) is not value:
+                raise Unavailable("external module")
+            value = vars(value).get(part)
+        if not inspect.isfunction(value) or not getattr(value, "_is_taichi_function", False):
+            raise Unavailable("external module")
+        bindings.append((path, _binding(value)))
+    return ("module_calls", bindings)
 
 
 def _binding(value):
@@ -267,8 +312,17 @@ def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior
         if wrapper is None or (not local_entry and wrapper._definition.compiled is not None):
             raise Unavailable("untracked callable")
         syntax, names = _syntax(wrapper._definition, memo, portable)
-        bindings = [(name, _binding(fn.__globals__[name] if name in fn.__globals__ else fn.__builtins__[name]))
-                    for name in names if name in fn.__globals__ or name in fn.__builtins__]
+        bindings = []
+        for name in names:
+            scope = fn.__globals__ if name in fn.__globals__ else fn.__builtins__
+            if name not in scope:
+                continue
+            value = scope[name]
+            if type(value) is ModuleType and not _frontend_module(value):
+                binding = _module_binding(value, _module_calls(wrapper._definition, name, memo))
+            else:
+                binding = _binding(value)
+            bindings.append((name, binding))
         args = [_annotation(arg.annotation) for arg in wrapper.arguments]
         returns = [_annotation(ann) for ann in wrapper.return_type or ()]
         result.append((module, qualified, syntax, bindings, args, returns,

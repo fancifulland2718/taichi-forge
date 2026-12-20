@@ -1846,11 +1846,11 @@ class Component:
             dimensions[name] = declaration.schema
             if declaration.capacity:
                 depend(declaration.capacity)
-            for child in extent_dependencies(declaration.expression) if declaration.expression else ():
+            for child in sorted(extent_dependencies(declaration.expression)) if declaration.expression else ():
                 depend(child)
 
         for spec in constraints.values():
-            for name in extent_dependencies(spec["left"]) | extent_dependencies(spec["right"]):
+            for name in sorted(extent_dependencies(spec["left"]) | extent_dependencies(spec["right"])):
                 depend(name)
         validate_constraints(constraints, dimensions.keys(), used)
         # Definition export supplies shape witnesses, not a caller's model.
@@ -2748,7 +2748,9 @@ class _Capture:
         self.used[name] = declaration.schema
         if declaration.capacity:
             self.dimension_dependency(declaration.capacity)
-        for dependency in extent_dependencies(declaration.expression) if declaration.expression else ():
+        # Derived dimensions enter the ordered capture maps. A separate
+        # incremental worker need not share the producer's Python hash seed.
+        for dependency in sorted(extent_dependencies(declaration.expression)) if declaration.expression else ():
             self.dimension_dependency(dependency)
 
     def attribute(self, ctx, name, *, prefix=(), _argument_binding=False, _source_edge=False):
@@ -3936,7 +3938,7 @@ class _ComponentCode:
             used[name] = declaration.schema
             if declaration.capacity:
                 dimension(declaration.capacity)
-            for dependency in extent_dependencies(declaration.expression) if declaration.expression else ():
+            for dependency in sorted(extent_dependencies(declaration.expression)) if declaration.expression else ():
                 dimension(dependency)
 
         access = dict(contract.get("dense_access", ()))

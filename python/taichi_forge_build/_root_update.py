@@ -282,8 +282,12 @@ def plan(old, root, deps, definitions=None):
         return name in definitions if definitions is not None else belongs(name, root)
 
     removed, targets = _symbols(old.manifest, owns)
-    if not removed.issubset(deps["imports"]):
-        raise ValueError("Incomplete native imports for public root")
+    missing = removed.difference(deps["imports"])
+    if missing:
+        symbol = min(missing)
+        example = entry_headers(old.manifest)[symbol].get("definition", symbol)
+        raise ValueError(f"Incomplete native imports for public root ({len(missing)}/{len(removed)} entries, "
+                         f"including {example})")
     if any(owns(name) and not removed.issuperset(users) for name, users in deps["users"].items()):
         raise ValueError("A retained declaration calls into the public root")
     if any(owns(name) and any(not owns(deps["missing"][p]) for p in proofs)

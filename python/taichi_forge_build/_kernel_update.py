@@ -243,7 +243,8 @@ def rebuild(work, request, recovery):
         prior_rows = load_dependency_rows(cache / "unified", state)
         rows = {}
         edited = set(kernels) if dispatch else set()
-        deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited)
+        deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited,
+                                edited_helpers=helpers)
         if (request.get("check_unused_helper") and not request.get("structural") and request.get("body_only")
                 and len(helpers) == 1 and not kernels
                 and unused_helper(old.manifest, deps, helpers[0], source, baseline)):
@@ -436,9 +437,15 @@ def rebuild(work, request, recovery):
         if log:
             log.stage("verify replacements and relink package")
         partial_state = json.loads((catalog / "latest.json").read_bytes())
-        if (partial_state.get("preflight_without_kernels") is not True
-                or any(partial_state[k] != state[k] for k in ("context", "native_context"))):
+        if partial_state.get("preflight_without_kernels") is not True:
+            if log:
+                log.write("Selected build lacks an execution-free preflight")
             return False
+        for key in ("context", "native_context"):
+            if partial_state[key] != state[key]:
+                if log:
+                    log.write(f"Selected build differs from the baseline in {key}")
+                return False
         current = json.loads(records.read_bytes())
         with ZipFile(compiled / "code.tcm") as partial_archive:
             part = View(compiled, partial_archive, editable=True)
