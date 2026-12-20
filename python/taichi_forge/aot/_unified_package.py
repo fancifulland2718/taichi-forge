@@ -128,7 +128,7 @@ def _worker(request):
     import taichi_forge as ti
     from taichi_forge._lib import core
     from taichi_forge_build._build_log import build_log
-    from ._package import _export_package, _package_source_inputs, _preflight_package
+    from ._package import PackageExportError, _export_package, _package_source_inputs, _preflight_package
     from ._package_build_cache import PackageBuildCache
     from ._package_compilation import PackageCompilation
     from ._package_sources import shader_assets
@@ -180,17 +180,26 @@ def _worker(request):
                 inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         files, _, discovery, _, modules, _, packages, syntax = inputs
         assets = {} if replay else shader_assets(files, modules, syntax)
-        cache = previous = None
+        cache = previous = retry_directory = None
+        retry = False
         if cache_dir:
             if log:
                 log.stage("load producer cache")
             cache = PackageBuildCache(Path(cache_dir) / "portable" / "declarations", files, modules,
                                       packages, (), "unified-bc-library", discovery=discovery, assets=assets,
                                       toolchain_files=request.get("toolchain_files"))
-            previous = _restore_leaf_cache(Path(cache_dir) / "unified", directory.parent, cache)
+            unified = Path(cache_dir) / "unified"
+            previous = _restore_leaf_cache(unified, directory.parent, cache)
+            # Never mix a failed attempt with a published catalog or a selected relink.
+            if (selection is None and cache.object_context and previous is None
+                    and not (directory.parent / "bodies").exists()):
+                retry_directory = unified
+                retry = _restore_retry(unified, directory.parent, cache)
         if log:
             if selection is not None:
                 mode = "incremental (selected definitions)"
+            elif retry:
+                mode = "retry (candidate captures, full declaration scope)"
             elif previous:
                 mode = "incremental (previous build, full declaration scope)"
             elif (directory.parent / "bodies/roots.tcb").is_file():
@@ -230,8 +239,19 @@ def _worker(request):
         projection = _Projection(directory, Path(request["staging"]),
                                  cache_links=selection is None and cache is not None and cache.object_context is not None,
                                  previous=previous)
-        manifest, documents = _export_package(directory, declarations, source_root, (), "unified-bc-library", compilation,
-                                              cache, assets, projection=projection, numerical_slice=selection, log=log)
+        try:
+            manifest, documents = _export_package(
+                directory, declarations, source_root, (), "unified-bc-library", compilation,
+                cache, assets, projection=projection, numerical_slice=selection, log=log)
+        except PackageExportError:
+            if retry_directory is not None and cache.captures:
+                try:
+                    _save_retry(retry_directory, directory.parent, cache, compilation.module._aot_builder)
+                except Exception as error:
+                    # The original source diagnostic is authoritative, even on disk or cache failures.
+                    if log:
+                        log.write(f"could not retain optional retry captures: {error}")
+            raise
         if log:
             log.stage("record producer results and retire compiler")
         if cache is not None and cache.object_context is not None:
@@ -577,6 +597,55 @@ def _pin_baseline(archive, expected, workspace):
     return False
 
 
+def _save_retry(directory, workspace, cache, builder):
+    """Keep completed capture candidates without promoting any module, host file or entry family."""
+    from taichi_forge_build._digests import file_digest
+
+    scratch = workspace / "retry"
+    scratch.mkdir()
+    builder.dump(str(scratch), "")
+    bodies = workspace / "bodies"
+    snapshot = workspace / "baseline.tcm"
+    prior = zipfile.ZipFile(snapshot) if snapshot.is_file() else nullcontext(None)
+    path = workspace / "retry.zip"
+    with prior as source, zipfile.ZipFile(path, "w") as archive:
+        baseline = _CompressedMembers(source)
+        # No sealed entry table yet. Store individual units and signatures in
+        # the ordinary link format, including references from an earlier retry.
+        _write_units(archive, bodies, baseline, {}, {})
+        for signature in sorted((scratch / "signatures").glob("*.json")):
+            _write_member(archive, "records/" + signature.stem, signature.read_bytes())
+        index = bodies / "signatures.index"
+        if index.exists():
+            for digest in index.read_text(encoding="ascii").split():
+                if not baseline.copy_to(archive, "records/" + digest):
+                    return
+        _write_member(archive, "captures.json", _bytes(dict(
+            captures=cache.captures, layouts=cache.layout_records, call_offsets=cache.call_offsets)))
+    receipt = workspace / "retry.json"
+    receipt.write_bytes(_bytes(dict(version=1, context=cache.object_context, digest=file_digest(path))))
+    directory.mkdir(parents=True, exist_ok=True)
+    _publish_cache_file(path, directory / "retry.zip")
+    _publish_cache_file(receipt, directory / "retry.json")
+
+
+def _restore_retry(directory, workspace, cache):
+    """Reuse only through restore_capture, which rechecks sources, bindings and layout."""
+    try:
+        record = json.loads((directory / "retry.json").read_bytes())
+        if record["version"] != 1 or record["context"] != cache.object_context:
+            return False
+        (workspace / "bodies").mkdir(exist_ok=True)
+        if not _pin_baseline(directory / "retry.zip", record["digest"], workspace):
+            return False
+        with zipfile.ZipFile(workspace / "baseline.tcm") as archive:
+            data = json.loads(archive.read("captures.json"))
+        cache.previous = {key: data[key] for key in ("captures", "layouts", "call_offsets")}
+        return True
+    except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile):
+        return False
+
+
 def _restore_leaf_cache(directory, workspace, cache):
     if cache.object_context is None:
         return
@@ -667,6 +736,13 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
             _publish_cache_file(workspace / "dependency-rows.json", directory / "dependency-rows.json")
         receipt.write_bytes(_bytes(record))
         _publish_cache_file(receipt, directory / "latest.json")
+        # The published catalog supersedes the optional cold retry copy.
+        if (directory / "retry.json").exists():
+            try:
+                (directory / "retry.json").unlink(missing_ok=True)
+                (directory / "retry.zip").unlink(missing_ok=True)
+            except OSError:
+                pass
     except OSError as error:
         warnings.warn(f"Unified package published; optional producer cache update failed: {error}",
                       RuntimeWarning, stacklevel=2)

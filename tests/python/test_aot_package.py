@@ -36758,7 +36758,23 @@ def test_frozen_unified_rebuild_keeps_two_independent_kernel_edits(tmp_path, mon
     left.write_text(left.read_text().replace("dtype=ti.i64", "dtype=ti.i32"))
     build = frozen()
     assert not build.reuse(previous)
-    assert not build.rebuild_kernel(tmp_path / "mixed")
+    # Both edited leaf modules are closed under imports and compiled calls.
+    # The structural update must include the new Host binding and the changed ABI.
+    mixed = tmp_path / "mixed"
+    assert build.rebuild_kernel(mixed)
+    report = json.loads(state.read_bytes())["produce"]
+    assert report["rebuilt_modules"] == ["left", "right"]
+    clean = tmp_path / "clean-mixed"
+    full(clean, tmp_path / "clean-mixed-index")
+    assert members(mixed) == members(clean)
+    with Runtime("cpu") as runtime, load_package(runtime, mixed) as code:
+        assert code.module("right").policy == 4
+        narrow = runtime.ndarray("i32", (1,))
+        narrow.from_numpy(np.array([4], dtype=np.int32))
+        code.module("left").left(narrow)
+        code.module("right").right(narrow)
+        assert narrow.to_numpy().tolist() == [8]
+
 
 def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     import os

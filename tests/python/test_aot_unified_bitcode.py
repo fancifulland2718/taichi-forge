@@ -2198,6 +2198,71 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_retry_rechecks_completed_captures(tmp_path, monkeypatch):
+    from taichi_forge.aot._package import PackageExportError
+    from taichi_forge_runtime.aot import load_package
+
+    source = tmp_path / "retry_model.py"
+    original = """import taichi_forge as ti
+from typing import Final
+SCALE = 2
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.cells = scope.field(ti.i32, shape=1, initialization='zero')
+    @ti.kernel
+    def advance(self, x: ti.i32):
+        self.cells[0] += x
+    @ti.kernel
+    def solve(self, x: ti.i32):
+        self.cells[0] += x + 1
+    @ti.kernel
+    def report(self) -> ti.i32:
+        return self.cells[0] * SCALE
+"""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source.write_text(original, encoding="utf8")
+    model = importlib.import_module(source.stem)
+    cache = tmp_path / "cache"
+
+    def produce(output, index=cache):
+        ti.aot.export_package(model, tmp_path / output, arch=[ti.cpu],
+                              artifact_format="unified-bc-library", build_cache=index)
+
+    try:
+        with pytest.raises(PackageExportError, match="SCALE"):
+            produce("failed")
+        assert not (tmp_path / "failed").exists()
+        assert not (cache / "unified/latest.json").exists()
+        assert not (cache / "portable/declarations/latest.json").exists()
+        assert (cache / "unified/retry.zip").exists()
+        # A second diagnostic may follow restored entries. The next attempt
+        # still needs the signatures and units of those entries.
+        with pytest.raises(PackageExportError, match="SCALE"):
+            produce("failed-again")
+        assert not (cache / "unified/latest.json").exists()
+        repaired = original.replace("SCALE =", "SCALE: Final =").replace("x + 1", "x + 3")
+        source.write_text(repaired, encoding="utf8")
+        importlib.reload(model)
+        produce("repaired")
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["unified_capture_restores"] == 1
+        assert stats["unified_root_emissions"] == 2
+        assert not (cache / "unified/retry.zip").exists()
+        produce("cold", tmp_path / "clean")
+        for name in ("code.tcm", "package.json"):
+            assert (tmp_path / "cold" / name).read_bytes() == (tmp_path / "repaired" / name).read_bytes()
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, tmp_path / "repaired") as package:
+            owner = package.host.Model()
+            owner.advance(5)
+            owner.solve(4)
+            assert owner.report() == 24
+    finally:
+        sys.modules.pop(source.stem, None)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_incremental_restores_model_workspaces(tmp_path, monkeypatch):
     import numpy as np
     from taichi_forge_runtime.aot import load_package
