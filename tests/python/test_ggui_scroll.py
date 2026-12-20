@@ -98,6 +98,14 @@ def test_scroll_windows_event_pump_and_window_isolation():
         assert first.get_scroll_delta() == (0.25, -0.375)
         assert second.window.get_scroll_delta() == (0.0, 1.0)
         assert first.get_scroll_delta() == second.get_scroll_delta() == (0.0, 0.0)
+        # WM_KEYDOWN/UP with the extended Home scan code, then right Shift.
+        for key, virtual, scan in ((ti.ui.HOME, 0x24, 0x147), (ti.ui.SHIFT, 0x10, 0x36)):
+            assert user32.PostMessageW(first_handle, 0x0100, virtual, 1 | (scan << 16))
+            first.poll_events()
+            assert first.is_pressed(key) and not second.is_pressed(key)
+            assert user32.PostMessageW(first_handle, 0x0101, virtual, 0xC0000001 | (scan << 16))
+            first.poll_events()
+            assert not first.is_pressed(key)
         assert not first.is_pressed(ti.ui.MMB)
         assert not second.is_pressed(ti.ui.MMB)
         headless.destroy()

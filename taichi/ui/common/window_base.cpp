@@ -195,6 +195,10 @@ bool WindowBase::is_pressed(std::string button) {
     TI_TRACE("Pressed: {}.", e.what());
     return false;
   }
+  if (button_id == GLFW_KEY_LEFT_SHIFT) {
+    return input_handler_.is_pressed(button_id) ||
+           input_handler_.is_pressed(GLFW_KEY_RIGHT_SHIFT);
+  }
   return input_handler_.is_pressed(button_id);
 }
 

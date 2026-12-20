@@ -100,6 +100,7 @@ struct Keys {
   DEFINE_KEY(Alt);
   DEFINE_KEY(Control);
   DEFINE_KEY(Escape);
+  DEFINE_KEY(Home);
   DEFINE_KEY(Return);
   DEFINE_KEY(Tab);
   DEFINE_KEY(BackSpace);
@@ -121,6 +122,7 @@ inline std::unordered_map<std::string, int> get_keys_map() {
       {Keys::Alt, GLFW_KEY_LEFT_ALT},
       {Keys::Control, GLFW_KEY_LEFT_CONTROL},
       {Keys::Escape, GLFW_KEY_ESCAPE},
+      {Keys::Home, GLFW_KEY_HOME},
       {Keys::Return, GLFW_KEY_ENTER},
       {Keys::Tab, GLFW_KEY_TAB},
       {Keys::BackSpace, GLFW_KEY_BACKSPACE},
