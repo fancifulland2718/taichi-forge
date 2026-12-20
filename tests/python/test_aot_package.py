@@ -33997,6 +33997,58 @@ class Model:
             load_package(runtime, tmp_path / "sdk")
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_nested_reference_preserves_borrowed_layout_choice(tmp_path, monkeypatch):
+    source = """
+import taichi_forge as ti
+@ti.data_oriented
+class Terminal:
+    def __init__(self, single):
+        self.single = single
+        scope = ti.experimental.ResourceScope(self)
+        scope.static('single', choices=(False, True))
+        scope.value_out = scope.field(ti.i32 if self.single else ti.i64, shape=1, initialization='zero')
+@ti.data_oriented
+class Storage:
+    def __init__(self, single):
+        scope = ti.experimental.ResourceScope(self)
+        scope.terminal = Terminal(single)
+@ti.data_oriented
+class Solver:
+    def __init__(self, storage: Storage):
+        scope = ti.experimental.ResourceScope(self)
+        scope.owner_reference('storage', storage)
+        scope.owner_reference('terminal', self.storage.terminal)
+    @ti.kernel
+    def run(self):
+        self.terminal.value_out[0] += 7
+@ti.data_oriented
+class Model:
+    def __init__(self, single):
+        scope = ti.experimental.ResourceScope(self)
+        scope.storage = Storage(single)
+        scope.owner_reference('terminal', self.storage.terminal)
+        scope.solver = Solver(self.storage)
+    @ti.kernel
+    def run(self):
+        self.terminal.value_out[0] += self.storage.terminal.value_out[0]
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    output = tmp_path / "sdk"
+    manifest = ti.aot.export_package(package, output, arch=[ti.cpu], artifact_format="unified-bc-library")
+    # Both a sliced input (Solver) and its visible owner (Model) have a single layout axis.
+    assert sorted(len(f["variants"]) for f in manifest["base"]["entry_families"].values()) == [2, 2]
+    ti.reset()
+    with Runtime("cpu") as runtime, load_package(runtime, output) as code:
+        for single, dtype in ((False, np.int64), (True, np.int32)):
+            obj = code.host.Model(single)
+            obj.solver.run()
+            obj.run()
+            values = obj.storage.terminal.value_out.to_numpy()
+            assert values.dtype == dtype
+            np.testing.assert_array_equal(values, [14])
+
+
 @pytest.mark.parametrize("shaped", [False, True])
 @pytest.mark.parametrize("alternative", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)

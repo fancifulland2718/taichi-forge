@@ -931,8 +931,11 @@ class OwnerGraph:
                     # Include default static values as well as explicit choices.
                     for key, source in self.definitions[source_type][2].items():
                         if source["kind"] == "static":
-                            child_choices[(*input_path, key)] = (choices or {}).get(
-                                (*source_path, key), read_static_key(source["choices"][0]))
+                            # A sliced input can omit the source owner. In that
+                            # case the reference itself carries the layout choice.
+                            local = (*input_path, key)
+                            child_choices[local] = (choices or {}).get(
+                                (*source_path, key), child_choices.get(local, read_static_key(source["choices"][0])))
                     for selected_path, value in (choices or {}).items():
                         if selected_path[:len(source_path)] == source_path:
                             child_choices[(*input_path, *selected_path[len(source_path):])] = value
