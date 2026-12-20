@@ -551,11 +551,20 @@ gravity = ti.Vector.field(2, ti.f32, shape=())
 attractor_strength = ti.field(ti.f32, shape=())
 
 while window.running:
-    # keyboard event processing
-    if window.get_event(ti.ui.PRESS):
-        if window.event.key == 'r': reset()
-        elif window.event.key in [ti.ui.ESCAPE]: break
-    if window.event is not None: gravity[None] = [0, 0]  # if had any event
+    # Drain the full queue once. Handle one-shot actions on press.
+    for event in window.get_events(poll=False):
+        if event.type != ti.ui.PRESS:
+            continue
+        if event.key == 'r':
+            reset()
+        elif event.key == ti.ui.ESCAPE:
+            window.running = False
+            break
+    if not window.running:
+        break
+
+    # Read continuous movement from the current held state.
+    gravity[None] = [0, 0]
     if window.is_pressed(ti.ui.LEFT, 'a'): gravity[None][0] = -1
     if window.is_pressed(ti.ui.RIGHT, 'd'): gravity[None][0] = 1
     if window.is_pressed(ti.ui.UP, 'w'): gravity[None][1] = 1

@@ -397,10 +397,13 @@ def main():
             frame_id += 1
             frame_id = frame_id % 256
             substep()
-            if window.is_pressed("r"):
-                init()
-            if window.is_pressed(ti.GUI.ESCAPE):
-                break
+            for event in window.get_events(poll=False):
+                if event.type != ti.ui.PRESS:
+                    continue
+                if event.key == "r":
+                    init()
+                elif event.key == ti.ui.ESCAPE:
+                    return
 
             render()
 

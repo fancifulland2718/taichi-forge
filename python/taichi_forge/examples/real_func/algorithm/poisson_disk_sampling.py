@@ -144,17 +144,18 @@ def main():
     canvas = gui.get_canvas()
     gui.fps_limit = 10
     while gui.running:
-        gui.get_event(ti.ui.PRESS)
-        if gui.is_pressed(ti.ui.ESCAPE):
-            gui.running = False
+        for event in gui.get_events(poll=False):
+            if event.type != ti.ui.PRESS:
+                continue
+            if event.key == ti.ui.ESCAPE:
+                return
+            if event.key == "p":
+                canvas.set_image(img)
+                gui.save_image("screenshot.png")
 
         if gui.is_pressed(ti.ui.LMB):
             iMouse[None] = gui.get_cursor_pos()
             refresh_scene()
-
-        if gui.is_pressed("p"):
-            canvas.set_image(img)
-            gui.save_image("screenshot.png")
 
         poisson_disk_sample(sample_count[None])
         sample_count[None] += 1

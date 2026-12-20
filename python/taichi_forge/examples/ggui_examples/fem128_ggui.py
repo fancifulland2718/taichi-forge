@@ -150,9 +150,11 @@ def main():
         "[Hint] Use WSAD/arrow keys to control gravity. Use left/right mouse buttons to attract/repel. Press R to reset."
     )
     while window.running:
-        for e in window.get_events(ti.ui.PRESS):
+        for e in window.get_events(poll=False):
+            if e.type != ti.ui.PRESS:
+                continue
             if e.key == ti.ui.ESCAPE:
-                window.running = False
+                return
             elif e.key == "r":
                 init_pos()
             elif e.key in ("a", ti.ui.LEFT):

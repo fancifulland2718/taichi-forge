@@ -130,14 +130,16 @@ def main():
     new_particle(0.4, 0.4, False)
 
     while window.running:
-        for e in window.get_events(ti.ui.PRESS):
-            if e.key in [ti.ui.ESCAPE]:
-                exit()
+        for e in window.get_events(poll=False):
+            if e.type != ti.ui.PRESS:
+                continue
+            if e.key == ti.ui.ESCAPE:
+                return
             elif e.key == ti.ui.SPACE:
                 paused[None] = not paused[None]
             elif e.key == ti.ui.LMB:
                 pos = window.get_cursor_pos()
-                new_particle(pos[0], pos[1], int(window.is_pressed(ti.ui.SHIFT)))
+                new_particle(pos[0], pos[1], int(bool(e.modifiers & ti.ui.MOD_SHIFT)))
             elif e.key == "c":
                 num_particles[None] = 0
                 rest_length.fill(0)

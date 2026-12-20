@@ -279,11 +279,13 @@ def main():
     else:
         window = ti.ui.Window("Implicit Mass Spring System", res=(500, 500))
         while window.running:
-            if window.get_event(ti.ui.PRESS):
-                if window.event.key == ti.ui.ESCAPE:
-                    break
-            if window.is_pressed(ti.ui.SPACE):
-                pause = not pause
+            for event in window.get_events(poll=False):
+                if event.type != ti.ui.PRESS:
+                    continue
+                if event.key == ti.ui.ESCAPE:
+                    return
+                if event.key == ti.ui.SPACE:
+                    pause = not pause
 
             if not pause:
                 cloth.update(h)

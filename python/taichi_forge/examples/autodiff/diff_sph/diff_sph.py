@@ -702,8 +702,8 @@ def main():
             if window.is_pressed("q"):
                 position_change = -up * movement_speed
 
-            for e in window.get_events(ti.ui.PRESS):
-                if e.key == ti.ui.SPACE:
+            for e in window.get_events(poll=False):
+                if e.type == ti.ui.PRESS and e.key == ti.ui.SPACE:
                     paused[None] = not paused[None]
             camera.position(*(camera.curr_position + position_change))
             camera.lookat(*(camera.curr_lookat + position_change))

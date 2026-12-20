@@ -255,10 +255,11 @@ def main():
     md_gen = MouseDataGen()
 
     while window.running:
-        if window.get_event(ti.ui.PRESS):
-            e = window.event
+        for e in window.get_events(poll=False):
+            if e.type != ti.ui.PRESS:
+                continue
             if e.key == ti.ui.ESCAPE:
-                break
+                return
             elif e.key == "r":
                 paused = False
                 reset()

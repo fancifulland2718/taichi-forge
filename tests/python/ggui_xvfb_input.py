@@ -32,6 +32,19 @@ def run():
         send("keyup", "a", "62")
         first.get_events()
         assert not first.is_pressed(ti.ui.SHIFT, "A")
+        # One present pumps the whole batch. A Shift-click and two taps
+        # must survive even when every key is up by the next frame.
+        send("keydown", "62")
+        send("mousedown", "1")
+        send("mouseup", "1")
+        send("keyup", "62")
+        send("key", "space", "space")
+        first.show()
+        assert not first.is_pressed(ti.ui.SHIFT, ti.ui.LMB, ti.ui.SPACE)
+        presses = [e for e in first.get_events(poll=False) if e.type == ti.ui.PRESS]
+        assert [e.key for e in presses] == [ti.ui.SHIFT, ti.ui.LMB, ti.ui.SPACE, ti.ui.SPACE]
+        assert presses[1].device == "mouse" and presses[1].modifiers & ti.ui.MOD_SHIFT
+        assert not first.get_events(poll=False)
         send("mousedown", "8")
         button, = first.get_events()
         assert button.device == "mouse" and button.key == "Mouse4"
