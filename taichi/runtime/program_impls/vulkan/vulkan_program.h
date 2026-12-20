@@ -65,6 +65,7 @@ class VulkanProgramImpl : public GfxProgramImpl {
   debug_graphics_command_replay_stats() const override;
 
  private:
+  bool owns_glfw_context_{false};
   std::unique_ptr<vulkan::VulkanDeviceCreator> embedded_device_{nullptr};
 };
 }  // namespace taichi::lang

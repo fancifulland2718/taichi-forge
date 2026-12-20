@@ -1,5 +1,7 @@
 #include "taichi/runtime/program_impls/vulkan/vulkan_program.h"
 
+#include <utility>
+
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/aot/graph_data.h"
 #include "taichi/codegen/spirv/kernel_compiler.h"
@@ -28,6 +30,7 @@ class GlfwProbeWindow {
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     window_ = glfwCreateWindow(1, 1, "Dummy Window", nullptr, nullptr);
+    glfwDefaultWindowHints();
   }
 
   ~GlfwProbeWindow() {
@@ -37,6 +40,10 @@ class GlfwProbeWindow {
     if (context_acquired_) {
       window_system::glfw_context_release();
     }
+  }
+
+  bool take_context() {
+    return std::exchange(context_acquired_, false);
   }
 
   GLFWwindow *get() const {
@@ -160,6 +167,15 @@ void VulkanProgramImpl::materialize_runtime(KernelProfilerBase *profiler,
 #endif
 
   embedded_device_ = std::make_unique<VulkanDeviceCreator>(evd_params);
+#if defined(__linux__) && !defined(ANDROID)
+  // The Vulkan WSI can cache extension negotiation by XCB connection.
+  // Keep the probe's display alive until device teardown. Reopening it at
+  // the same address can skip XFixes negotiation on the new connection.
+  // The temporary window itself still dies at the end of this function.
+  if (glfw_window && !owns_glfw_context_) {
+    owns_glfw_context_ = glfw_probe.take_context();
+  }
+#endif
   const auto &device_hints = embedded_device_->device()->vk_caps();
   config->gpu_compute_unit_count = device_hints.compute_unit_count;
   config->gpu_subgroup_size = device_hints.subgroup_size;
@@ -224,10 +240,14 @@ void VulkanProgramImpl::finalize() {
   if (embedded_device_ && embedded_device_->device()->graphics_quarantined()) {
     // Window deliberately retained the unproven graphics closure. Its VMA
     // blocks, device and instance must remain together until process exit.
+    owns_glfw_context_ = false;  // Retain the display with the quarantined device.
     (void)embedded_device_.release();
     return;
   }
   embedded_device_.reset();
+  if (std::exchange(owns_glfw_context_, false)) {
+    window_system::glfw_context_release();
+  }
 }
 
 VulkanProgramImpl::~VulkanProgramImpl() {
