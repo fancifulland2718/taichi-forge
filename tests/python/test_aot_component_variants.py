@@ -182,6 +182,97 @@ def test_joint_static_exclusion_keeps_legal_neighbors(fixed):
     assert not any(vars(owner).values())
 
 
+@pytest.mark.parametrize("fixed,projection", [
+    ({"enabled": True, "skip": False}, None),
+    ({"enabled": True, "skip": False, "mesh": True}, None),
+    ({"enabled": False, "skip": False}, None),
+    ({"enabled": True, "skip": True}, None),
+    ({"enabled": True}, None),
+    ({}, None),
+    ({"enabled": True, "skip": False}, "prepare_static"),
+    ({"enabled": True, "skip": False}, "dynamic_storage_condition"),
+])
+def test_nested_static_exclusion_requires_all_layout_premises(fixed, projection):
+    from itertools import product
+    from types import SimpleNamespace
+    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge_runtime._static_values import static_key
+
+    owner = SimpleNamespace(enabled=False, skip=False, mesh=False, narrow=False)
+    # Both choices initially True: discarding this invalid default without
+    # visiting both neighbors would lose legal layouts.
+    schema = {n: dict(kind="static", choices=[static_key(True), static_key(False)]) for n in vars(owner)}
+    schema["mesh"]["conditions"] = {"enabled": True}
+    schema["narrow"].update(conditions={"skip": False}, excluded_static_pairs=[("mesh", True, True)])
+    if projection:
+        schema["enabled"][projection] = True
+    calls = []
+
+    class Compiler:
+        def compile(self, entry, *args, owner, template_args):
+            calls.append((owner.mesh, owner.narrow))
+            return SimpleNamespace(static={n: static_key(getattr(owner, n)) for n in ("mesh", "narrow")}, objects={})
+
+    rejected = []
+    compile_static_variants(Compiler(), SimpleNamespace(_primal=None), (), owner, schema,
+                            fixed=fixed, rejected=rejected)
+    active = fixed.get("enabled") is True and fixed.get("skip") is False and not projection
+    assert sorted(calls) == [(mesh, narrow) for mesh, narrow in product((False, True), repeat=2)
+                             if fixed.get("mesh", mesh) is mesh and not (active and mesh and narrow)]
+    assert rejected == ([{n: static_key(v) for n, v in fixed.items()}] if active else [])
+    assert not any(vars(owner).values())
+
+
+@pytest.mark.parametrize("indirect", [False, True])
+def test_nested_group_keeps_layout_dependencies_on_replay(indirect):
+    from itertools import product
+    from types import SimpleNamespace
+    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge_runtime._static_values import static_key
+
+    owner = SimpleNamespace(enabled=False, a=True, b=True, grouped=True)
+    schema = {n: dict(kind="static", choices=[static_key(False), static_key(True)]) for n in vars(owner)}
+    schema["grouped"].update(conditions={"enabled": True},
+                             excluded_static_pairs=[("a", True, False), ("b", True, False)],
+                             excluded_static_groups=[(("a", "b"), False, True)])
+    owner.child = SimpleNamespace(parent=owner)
+    schema["ref"] = dict(kind="owner_input", path=["child", "parent"], reference_path=[])
+    schema["borrowed"] = dict(schema["enabled"], path=["child", "parent", "enabled"])
+    fixed = {"borrowed" if indirect else "enabled": True}
+    families = {}
+    cache = SimpleNamespace(capture_scope=lambda *args: "scope", family_key=lambda *args: "old",
+                            previous_family=families.get, remember_family=families.__setitem__, entry_family_hits=0)
+    compilation = SimpleNamespace(static_preparation=None, capture_cache=cache, portable=False, object_kernel=None,
+                                  symbol=lambda code: code._package_capture_digest)
+    entry = SimpleNamespace(_primal=SimpleNamespace(_package_compilation=compilation, _component_candidates=[]))
+    seen = []
+
+    class Compiler:
+        def compile(self, entry, *args, owner, template_args):
+            return self._compile(entry, args, owner, template_args, cached_entry=None)
+
+        def _compile(self, entry, args, owner, template_args, cached_entry):
+            assert owner.enabled
+            values = owner.a, owner.b, owner.grouped
+            seen.append((cached_entry is not None, values))
+            if cached_entry:
+                assert cached_entry == (str(values), str(values))
+            static = {n: static_key(getattr(owner, n)) for n in ("a", "b", "grouped")}
+            return SimpleNamespace(static=static, objects={}, _package_capture_digest=str(values))
+
+    for warm in (False, True):
+        seen.clear()
+        rejected = []
+        compile_static_variants(Compiler(), entry, (), owner, schema, fixed=fixed, rejected=rejected)
+        # A reference-only selection does not prove the parent's own layout.
+        assert sorted(seen) == [(warm, values) for values in product((False, True), repeat=3)
+                                if indirect or values[2] == (values[0] or values[1])]
+        assert rejected == ([] if indirect else [{"enabled": static_key(True)}])
+        assert not owner.enabled and owner.a and owner.b and owner.grouped
+    assert ("old" in families) == indirect
+    assert cache.entry_family_hits == 1
+
+
 def test_consumer_choices_follow_references_without_changing_the_source():
     from taichi_forge.aot._component import _capture_id
     from taichi_forge.aot._package_variants import _consumer_schema
