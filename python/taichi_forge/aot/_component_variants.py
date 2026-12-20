@@ -211,10 +211,14 @@ def build_variants(variants, *, budget=None):
             if budget.max_configurations is not None and len(requests) >= budget.max_configurations:
                 raise ValueError(f"Component configuration budget {budget.max_configurations} exceeded")
             build.check_time("during request admission")
-            snapshot = _GraphCapture(variant.component, variant.record, variant.args, variant.kwargs).configuration
-            if not snapshot:
+            capture = _GraphCapture(variant.component, variant.record, variant.args, variant.kwargs)
+            configuration = {key: spec["selected"] for key, spec in capture.configuration.items()}
+            # Recording projects owner sequences to those used by the root.
+            # Snapshot their lengths now, like other potentially unused choices.
+            for name, members in (capture._owner_sequences or {}).items():
+                configuration[name] = _static_value(len(members))
+            if not configuration:
                 raise ValueError("Component variants require an explicit finite configuration domain")
-            configuration = {key: spec["selected"] for key, spec in snapshot.items()}
             identity = _digest(configuration)
             if identity in seen:
                 raise ValueError("Component configuration has duplicate or ambiguous recording requests")

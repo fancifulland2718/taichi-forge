@@ -156,6 +156,54 @@ def test_borrowed_owner_sequence_keeps_canonical_state_and_guards_members(tmp_pa
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_sequence_length_alone_can_select_a_component_family(tmp_path):
+    @ti.data_oriented
+    class Counter:
+        def __init__(self):
+            builder = ti.FieldsBuilder()
+            scope = ti.experimental.ResourceScope(self, builder=builder)
+            scope.state = scope.field(ti.i32, shape=1)
+            self.tree = builder.finalize()
+
+        @ti.kernel
+        def tick(self):
+            self.state[0] += 1
+
+    class World:
+        def __init__(self, size):
+            self.active = [Counter() for _ in range(size)]
+            self.unused = [Counter()]
+            scope = ti.experimental.ResourceScope(self)
+            scope.owner_sequence("active", self.active)
+            scope.owner_sequence("unused", self.unused)
+
+        def record(self, builder):
+            for counter in self.active:
+                builder.dispatch(counter.tick)
+
+    def request(size):
+        world = World(size)
+        return ti.aot.Variant(ti.aot.Component.from_owner(world), world.record)
+
+    requests = [request(1), request(2)]
+    with pytest.raises(ti.aot.ComponentBuildError, match="duplicate or ambiguous recording requests"):
+        ti.aot.build_variants([requests[0], request(1)])
+    family = ti.aot.build_variants(requests)
+    module = ti.aot.Module()
+    family.export(module, "worlds")
+    path = tmp_path / "worlds.tcm"
+    module.archive(str(path))
+    family.close()
+
+    from taichi_forge_runtime.aot import inspect_component_variants
+
+    info = inspect_component_variants(path, "worlds")
+    assert info.configuration_sources() == {"active": {"kind": "sequence_length", "path": ["active"]}}
+    for count in (1, 2):
+        info.select({"active": count}).check_configuration({"active": count})
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_borrowed_owner_sequence_rejects_unowned_and_ambiguous_members():
     first, second = _borrowed_world(3), _borrowed_world(19)
     env, other = ti.aot.Component.from_owner(first), ti.aot.Component.from_owner(second)
