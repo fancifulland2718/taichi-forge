@@ -89,8 +89,9 @@ def test_close_wait_does_not_hold_borrowed_submission_lock(monkeypatch):
     ]
     for call in calls:
         call.initialize()
-    api = domains[0]._runtime._api
-    real_retire = api.ti_retire_cuda_execution_instance_ext
+    # The domain captures its backend dispatch table at construction.
+    functions = domains[0]._functions
+    real_retire = functions["retire_instance"]
     entered, proceed = threading.Event(), threading.Event()
 
     def controlled_retire(handle):
@@ -100,7 +101,7 @@ def test_close_wait_does_not_hold_borrowed_submission_lock(monkeypatch):
 
     # Native gated-work tests verify the actual device wait. This gate checks
     # the Python/borrowed Program lock boundary independently of GPU duration.
-    monkeypatch.setattr(api, "ti_retire_cuda_execution_instance_ext", controlled_retire)
+    monkeypatch.setitem(functions, "retire_instance", controlled_retire)
     with ThreadPoolExecutor(max_workers=3) as threads:
         close = threads.submit(calls[0].close)
         try:
@@ -115,7 +116,7 @@ def test_close_wait_does_not_hold_borrowed_submission_lock(monkeypatch):
         close.result(timeout=5)
         duplicate.result(timeout=5)
     np.testing.assert_array_equal(outputs[1].to_numpy(), [12])
-    monkeypatch.setattr(api, "ti_retire_cuda_execution_instance_ext", real_retire)
+    monkeypatch.setitem(functions, "retire_instance", real_retire)
     ti.reset()
     calls[1].close()
     for domain in domains:
