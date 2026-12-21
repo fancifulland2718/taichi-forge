@@ -111,17 +111,21 @@ def _frontier_axes(schema, fixed):
     return domains, aliases, indirect
 
 
-def _nested_exclusions(schema, fixed, name, item):
-    """A conditional declaration constrains only layouts proving its presence."""
-    pairs = (((guard,), when, value) for guard, when, value in item.get("excluded_static_pairs", ()))
-    for guards, when, value in (*pairs, *item.get("excluded_static_groups", ())):
-        clause = (*((guard, when) for guard in guards), (name, value))
-        # A nested owner's conditions can qualify both sides of the rule.
-        # Keep all premises for layout discovery, including on a cache hit.
-        premises = {p for n, _ in clause for p in schema.get(n, {}).get("conditions", {}).items()}
-        if (premises and all(type(v) is bool and fixed.get(n) is v for n, v in premises)
-                and all(n not in fixed or fixed[n] is v for n, v in clause)):
-            yield (*sorted(premises), *clause)
+def _static_exclusions(schema, domains, indirect, fixed):
+    """Project a forbidden combination only when all its premises are known."""
+    for name, item in schema.items():
+        pairs = (((guard,), when, value) for guard, when, value in item.get("excluded_static_pairs", ()))
+        for guards, when, value in (*pairs, *item.get("excluded_static_groups", ())):
+            clause = (*((guard, when) for guard in guards), (name, value))
+            # A nested owner's conditions can qualify either side. A layout
+            # must prove presence before its declaration restricts a choice.
+            premises = {p for n, _ in clause for p in schema.get(n, {}).get("conditions", {}).items()}
+            if not all(type(v) is bool and fixed.get(n) is v for n, v in premises):
+                continue
+            literals = (*sorted(premises), *clause)
+            if all(n in domains and n not in indirect and (n not in fixed or fixed[n] is v)
+                   and any(choice is v for choice in domains[n]) for n, v in literals):
+                yield literals
 
 
 def compile_static_variants(environment, entry, arguments, owner, schema, *, template_args=None, fixed=None,
@@ -141,41 +145,17 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
         environment, schema, facts = compilation.static_preparation.project(
             environment, schema, entry._primal, query_paths=query_paths, owner_type=owner_type)
         compilation.static_policies[entry._primal.func.__qualname__] = facts
-    # The enclosing layout explorer owns fixed axes. A known guard can still
-    # restrict an unfixed numerical choice within this layout. Give the outer
-    # explorer the guard dependency even when the whole family is replayed.
-    layout_pairs = set()
-    nested = []
-    axes = None
-    if fixed and rejected is not None:
-        layout_group = {}
-        for name, item in schema.items():
-            if item.get("excluded_static_pairs") or item.get("excluded_static_groups"):
-                nested.extend(_nested_exclusions(schema, fixed, name, item))
-            if name not in fixed and item["kind"] == "static" and not item.get("conditions"):
-                layout_pairs.update((guard, when, name, value)
-                                    for guard, when, value in item.get("excluded_static_pairs", ())
-                                    if guard in fixed and fixed[guard] is when and not schema[guard].get("conditions"))
-            # Report the layout dependencies before a possible cache hit.
-            # Either side of a joint clause can be supplied by a layout.
-            for guards, when, value in item.get("excluded_static_groups", ()):
-                clause = (*((guard, when) for guard in guards), (name, value))
-                if all(n not in fixed or fixed[n] is v for n, v in clause):
-                    layout_group.update((n, static_key(v)) for n, v in clause if n in fixed)
-        if nested:
-            # Keep the single-entry replay fast path for unrelated schemas.
-            axes = _frontier_axes(schema, fixed)
-            domains, _, indirect = axes
-            nested = [clause for clause in nested if all(
-                n in domains and n not in indirect and any(choice is v for choice in domains[n])
-                for n, v in clause
-            )]
-            for clause in nested:
-                layout_group.update((n, static_key(v)) for n, v in clause if n in fixed)
-        if layout_pairs:
-            rejected.append({guard: static_key(when) for guard, when, _, _ in layout_pairs})
-        if layout_group:
-            rejected.append(layout_group)
+    # A layout may fix the declared choice, its guards, or both. Preserve
+    # every fixed premise for the outer explorer, even on family replay.
+    axes = exclusions = None
+    if fixed and any(item.get("excluded_static_pairs") or item.get("excluded_static_groups")
+                     for item in schema.values()):
+        axes = _frontier_axes(schema, fixed)
+        domains, _, indirect = axes
+        exclusions = list(_static_exclusions(schema, domains, indirect, fixed))
+        dependencies = {n: static_key(v) for clause in exclusions for n, v in clause if n in fixed}
+        if dependencies and rejected is not None:
+            rejected.append(dependencies)
     family_key = replay = None
     if compilation is not None and compilation.capture_cache is not None:
         compilation.capture_scope = (None if compilation.object_kernel is entry._primal else
@@ -185,12 +165,9 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
         if compilation.capture_scope is not None and not entry._primal._component_candidates:
             cache = compilation.capture_cache
             family_key = cache.family_key(compilation.capture_scope, fixed)
-            if layout_pairs or nested:
+            if exclusions:
                 from taichi_forge.lang._build_cache import value_digest
-                if layout_pairs:
-                    family_key = value_digest((family_key, sorted(layout_pairs)))
-                if nested:
-                    family_key = value_digest((family_key, "conditional_exclusions", sorted(nested)))
+                family_key = value_digest((family_key, "layout_exclusions", sorted(exclusions)))
             replay = cache.previous_family(family_key)
             if replay and len(replay) == 1 and not replay[0][0] and replay[0][1] is not None:
                 _, symbol, digest = replay[0]
@@ -253,20 +230,8 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
     # Do not copy and hash an owner's complete declaration for every edge.
     pending, scheduled, codes, covered = deque([{}]), {frozenset()}, [], []
     visits = [] if family_key is not None else None
-    excluded = [(guard, when, key, value)
-                for key in domains for guard, when, value in schema[key].get("excluded_static_pairs", ())
-                if guard in domains and key not in indirect and guard not in indirect
-                and (not fixed or (key not in fixed and guard not in fixed)
-                     or (guard, when, key, value) in layout_pairs)
-                and not schema[key].get("conditions") and not schema[guard].get("conditions")]
-    groups = list(nested)
-    for key in domains:
-        for guards, when, value in schema[key].get("excluded_static_groups", ()):
-            clause = tuple((n, when) for n in guards) + ((key, value),)
-            if any(n not in domains or n in indirect or schema[n].get("conditions") for n, _ in clause):
-                continue
-            if all(v in domains[n] for n, v in clause):
-                groups.append(clause)
+    if exclusions is None:
+        exclusions = list(_static_exclusions(schema, domains, indirect, {}))
 
     def schedule(delta, name, key):
         candidate = delta.copy()
@@ -337,20 +302,8 @@ def compile_static_variants(environment, entry, arguments, owner, schema, *, tem
             def selected_key(name):
                 return delta.get(aliases.get(name, name), defaults[name])
 
-            if excluded:
-                conflict = next(((guard, when, name, value) for guard, when, name, value in excluded
-                                 if selected_key(guard) == ("bool", when) and selected_key(name) == ("bool", value)), None)
-                if conflict is not None:
-                    guard, when, name, value = conflict
-                    # Merely dropping this point can disconnect legal choices
-                    # such as (False, False) and (True, True). Every admissible
-                    # assignment differs on at least one end of this pair.
-                    for axis, other in ((guard, not when), (name, not value)):
-                        if other in domains[axis]:
-                            schedule(delta, axis, static_key(other))
-                    continue
-            if groups:
-                conflict = next((clause for clause in groups
+            if exclusions:
+                conflict = next((clause for clause in exclusions
                                  if all(selected_key(n) == ("bool", v) for n, v in clause)), None)
                 if conflict is not None:
                     # Every legal neighbor must flip at least one literal.
