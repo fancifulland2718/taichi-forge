@@ -403,7 +403,10 @@ def _producer_inputs(previous, current, *, unified):
             if unified and module is taichi_forge and (name in _DECLARATION_PASSES or name.startswith("examples/")):
                 continue
             digest = unchanged_file_digest(path, previous, current)
-            files[name] = source_identity(path, name, digest, current, capture=True) if unified else digest
+            if unified:
+                digest = source_identity(path, name, digest, current, capture=True,
+                                         runtime=module is taichi_forge_runtime)
+            files[name] = digest
         result[module.__name__] = value_digest(files)
     native = getattr(utils, "_loaded_native_runtime_path", None)
     if not native:

@@ -696,6 +696,66 @@ def test_unified_producer_identity_tracks_shared_runtime_code(tmp_path, monkeypa
     assert identity(True) != before
 
 
+@pytest.mark.parametrize("name,owner,method", [
+    ("_plan", "ExecutionPlan", "value"),
+    ("_workspace", "WorkspacePool", "_admit"),
+])
+def test_unified_recipe_separates_consumer_methods_from_shared_contracts(tmp_path, monkeypatch, name, owner, method):
+    import taichi_forge_runtime as runtime
+    from taichi_forge.aot._package_build_cache import _producer_inputs
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "tools" / "taichi_forge_runtime"
+    (tools / "aot").mkdir(parents=True)
+    monkeypatch.setattr(runtime, "__file__", str(tools / "__init__.py"))
+    monkeypatch.setattr(runtime.__spec__, "submodule_search_locations", [str(tools)])
+    module = tools / "aot" / (name + ".py")
+    source = f"""class {owner}:
+    def {method}(self, name):
+        raise ValueError("old diagnostic")
+
+    def _validate(self, size):
+        return size > 0
+"""
+    module.write_text(source)
+    src = tmp_path / "app"
+    src.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "code.tcm").write_bytes(b"frozen definitions")
+
+    def recipe(mode):
+        inputs = [src, module] if mode == "explicit" else [src]
+        return FrozenBuildCache(tmp_path / mode, inputs=inputs, toolchain=[tools.parent], settings="test",
+                                unified_library=None if mode == "generic" else (src, tmp_path / "producer"))
+
+    for mode in ("generic", "explicit", "unified"):
+        first = recipe(mode)
+        assert not first.reuse(output)
+        first.record(output)
+    baseline = recipe("unified")
+    assert baseline.reuse(output)
+    memo = {}
+
+    def capture():
+        return _producer_inputs(memo, memo, unified=True)["taichi_forge_runtime"]
+
+    original = capture()
+    module.write_text(source.replace("old diagnostic", "new diagnostic"))
+    edited = recipe("unified")
+    assert edited.reuse(output)
+    assert capture() == original
+    assert edited.toolchain_identity() != baseline.toolchain_identity()
+    assert not recipe("generic").reuse(output)
+    assert not recipe("explicit").reuse(output)
+    for change in (source.replace("size > 0", "size >= 0"),
+                   source.replace("self, name", "self, name, count"),
+                   source.replace("    def ", "    @staticmethod\n    def ", 1)):
+        module.write_text(change)
+        assert not recipe("unified").reuse(output)
+        assert capture() != original
+
+
 def test_unified_source_identity_separates_analysis_and_lowering(tmp_path):
     from taichi_forge_build._digests import file_digest
     from taichi_forge_build._toolchain import method_rules, source_identity

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ._build_log import build_environment, build_log
 from ._digests import _hash, checked_file_digest, file_digest, unchanged_file_digest
-from ._toolchain import WHEEL_ONLY_SOURCES, forge_sources, source_identity
+from ._toolchain import WHEEL_ONLY_SOURCES, _CONSUMER_METHODS, forge_sources, source_identity
 
 _RECORD_VERSION = 6
 _PRODUCER_RECORDS = ("unified/latest.json", "portable/declarations/latest.json")
@@ -169,6 +169,7 @@ class FrozenBuildCache:
         self.snapshot_files = {}
         self._changed_module_paths = set()
         self._wheel_tool_digests = {}
+        self._runtime_tool_digests = {}
         if any(self.directory.is_relative_to(p.resolve()) for p in self.inputs + self.toolchain):
             raise ValueError("Frozen build cache must be outside the input trees")
         # The cold producer may extend sys.path and initialize native loaders.
@@ -231,7 +232,9 @@ class FrozenBuildCache:
         files = {}
         memo = {}
         sources = tuple(forge_sources()) if self.kernel_root is not None and self.toolchain else ()
-        packages = tuple(str(p) + os.sep for _, p in sources)
+        by_prefix = {str(p) + os.sep: name for name, p in sources}
+        packages = tuple(by_prefix)
+        runtime_digests = {}
         wheel_tools = tuple(p / WHEEL_ONLY_SOURCES[name] for name, p in sources if name in WHEEL_ONLY_SOURCES)
         wheel_digests = {}
         for stable, roots in ((True, self.toolchain), (False, self.inputs)):
@@ -248,7 +251,12 @@ class FrozenBuildCache:
                         key = digest(path, self.memo, memo)
                         if project and path.endswith(".py") and path.startswith(packages):
                             prefix = next(p for p in packages if path.startswith(p))
-                            key = source_identity(path, path[len(prefix):].replace(os.sep, "/"), key, memo)
+                            relative = path[len(prefix):].replace(os.sep, "/")
+                            runtime = by_prefix[prefix] == "taichi_forge_runtime"
+                            if runtime and relative in _CONSUMER_METHODS:
+                                # Actions depending on the installed tools still observe the full file.
+                                runtime_digests[path] = key
+                            key = source_identity(path, relative, key, memo, runtime=runtime)
                         rows[name] = key
                 # The unified definition tree is published before wheel assembly.
                 # Keep the writer in the Host identity. Explicitly declared
@@ -262,6 +270,7 @@ class FrozenBuildCache:
                 files[str(root)] = (str(resolved), rows)
         self.memo = memo
         self._wheel_tool_digests = wheel_digests
+        self._runtime_tool_digests = runtime_digests
         self.snapshot_files = files
         return self._key(files)
 
@@ -282,6 +291,8 @@ class FrozenBuildCache:
             return None
         h = hashlib.sha256(self.recipe_context)
         h.update(_encoded({str(p): self.snapshot_files[str(p)] for p in self.toolchain}))
+        if self._runtime_tool_digests:
+            h.update(_encoded(self._runtime_tool_digests))
         if include_wheel_tools and self._wheel_tool_digests:
             h.update(_encoded(self._wheel_tool_digests))
         return h.hexdigest()
