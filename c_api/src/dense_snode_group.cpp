@@ -49,11 +49,17 @@ struct Layout {
 
 }  // namespace
 
-struct capi::DenseSNodeGroup {
+struct capi::DenseSNodeLayout {
+  std::pair<std::string, std::string> key;
+  std::size_t root_size{0};
   std::unique_ptr<taichi::lang::SNode> root;
   std::vector<std::vector<taichi::lang::SNode *>> recipe_nodes;
-  std::shared_ptr<Runtime::BorrowedMemory> storage;
   std::string layout;
+};
+
+struct capi::DenseSNodeGroup {
+  std::shared_ptr<const DenseSNodeLayout> compiled;
+  std::shared_ptr<Runtime::BorrowedMemory> storage;
 };
 
 #ifdef TI_WITH_LLVM
@@ -92,59 +98,76 @@ TiMemory Runtime::create_dense_snode_group(const std::string &schema_json,
                                            const std::string &dimensions) {
   using namespace taichi::lang;
   std::lock_guard<std::recursive_mutex> lock(submission_mutex());
-  auto schema = DenseSNodeSchema::from_json(schema_json);
-  if (schema.version == 4)
-    throw std::invalid_argument("Sparse activation storage requires a native SNode tree");
-  const auto bindings = liong::json::parse_complete(dimensions);
-  if (!bindings.is_obj())
-    throw std::invalid_argument(
-        "Dense dimensions must be an object of integers");
-  std::map<std::string, int> extents;
-  for (const auto &[name, value] : bindings.fields()) {
-    if (value.ty != liong::json::L_JSON_INT || value.num_int <= 0 ||
-        value.num_int > std::numeric_limits<int>::max())
-      throw std::invalid_argument(
-          "Dense dimension must be a positive i32 integer");
-    extents.emplace(name, static_cast<int>(value.num_int));
-  }
+  // Match the complete inputs within this runtime. A different encoding
+  // may miss, but can never bypass validation with different dimensions.
+  auto key = std::make_pair(schema_json, dimensions);
   auto group = std::make_shared<capi::DenseSNodeGroup>();
-  group->root = schema.instantiate_projected(extents, group->recipe_nodes);
-  Layout layout;
-  layout.root_size = compile_dense_snode_layout(*group->root);
-  std::vector<SNode *> nodes;
-  std::vector<int> parents;
-  std::function<void(SNode &, int)> collect = [&](SNode &node, int parent) {
-    const auto index = static_cast<int>(nodes.size());
-    nodes.push_back(&node);
-    parents.push_back(parent);
-    for (auto &child : node.ch)
-      collect(*child, index);
-  };
-  collect(*group->root, -1);
-  if (!layout.root_size)
-    throw std::invalid_argument("Dense group requires nonempty storage");
-  for (std::size_t i = 0; i < nodes.size(); ++i) {
-    const auto &node = *nodes[i];
-    LayoutNode entry;
-    entry.parent = parents[i];
-    entry.type = static_cast<int>(node.type);
-    entry.dtype = node.dt->to_string();
-    for (int axis = 0; axis < node.num_active_indices; ++axis)
-      entry.shape.push_back(node.shape_along_axis(axis));
-    entry.cell_size = node.cell_size_bytes;
-    entry.offset = node.offset_bytes_in_parent_cell;
-    layout.nodes.push_back(std::move(entry));
+  const auto found = dense_layouts_.find(key);
+  if (found != dense_layouts_.end())
+    group->compiled = found->second.lock();
+  const bool create_layout = !group->compiled;
+  if (create_layout) {
+    auto schema = DenseSNodeSchema::from_json(schema_json);
+    if (schema.version == 4)
+      throw std::invalid_argument("Sparse activation storage requires a native SNode tree");
+    const auto bindings = liong::json::parse_complete(dimensions);
+    if (!bindings.is_obj())
+      throw std::invalid_argument(
+          "Dense dimensions must be an object of integers");
+    std::map<std::string, int> extents;
+    for (const auto &[name, value] : bindings.fields()) {
+      if (value.ty != liong::json::L_JSON_INT || value.num_int <= 0 ||
+          value.num_int > std::numeric_limits<int>::max())
+        throw std::invalid_argument(
+            "Dense dimension must be a positive i32 integer");
+      extents.emplace(name, static_cast<int>(value.num_int));
+    }
+    auto compiled = std::make_shared<capi::DenseSNodeLayout>();
+    compiled->key = std::move(key);
+    compiled->root = schema.instantiate_projected(extents, compiled->recipe_nodes);
+    Layout layout;
+    layout.root_size = compile_dense_snode_layout(*compiled->root);
+    std::vector<SNode *> nodes;
+    std::vector<int> parents;
+    std::function<void(SNode &, int)> collect = [&](SNode &node, int parent) {
+      const auto index = static_cast<int>(nodes.size());
+      nodes.push_back(&node);
+      parents.push_back(parent);
+      for (auto &child : node.ch)
+        collect(*child, index);
+    };
+    collect(*compiled->root, -1);
+    if (!layout.root_size)
+      throw std::invalid_argument("Dense group requires nonempty storage");
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+      const auto &node = *nodes[i];
+      LayoutNode entry;
+      entry.parent = parents[i];
+      entry.type = static_cast<int>(node.type);
+      entry.dtype = node.dt->to_string();
+      for (int axis = 0; axis < node.num_active_indices; ++axis)
+        entry.shape.push_back(node.shape_along_axis(axis));
+      entry.cell_size = node.cell_size_bytes;
+      entry.offset = node.offset_bytes_in_parent_cell;
+      layout.nodes.push_back(std::move(entry));
+    }
+    compiled->layout = liong::json::print(liong::json::serialize(layout));
+    compiled->root_size = layout.root_size;
+    group->compiled = std::move(compiled);
   }
-  group->layout = liong::json::print(liong::json::serialize(layout));
+  const auto size = group->compiled->root_size;
   group->storage = std::make_shared<Runtime::BorrowedMemory>();
   // The backend owns allocation and zeroing; all aliases share this lease.
-  auto [allocation, owner] = allocate_dense_snode_storage(layout.root_size);
+  auto [allocation, owner] = allocate_dense_snode_storage(size);
   group->storage->owner = std::move(owner);
-  const auto handle = register_memory(allocation, layout.root_size, false, 0,
+  const auto handle = register_memory(allocation, size, false, 0,
                                       {}, 0, false, group->storage);
   try {
     dense_groups_.emplace(handle, group);
+    if (create_layout)
+      dense_layouts_.insert_or_assign(group->compiled->key, group->compiled);
   } catch (...) {
+    dense_groups_.erase(handle);
     Runtime::free_memory(handle);
     throw;
   }
@@ -157,7 +180,7 @@ const std::string &Runtime::dense_snode_group_layout(TiMemory handle) {
   if (found == dense_groups_.end())
     throw MemoryBindingError(
         "Memory is not a live dense SNode group of this runtime");
-  return found->second->layout;
+  return found->second->compiled->layout;
 }
 
 TiNdArray Runtime::dense_snode_group_member(TiMemory handle,
@@ -201,11 +224,11 @@ TiNdArray Runtime::dense_snode_group_member(TiMemory handle,
     std::set<int> seen;
     for (const auto &index : paths_json.elems()) {
       if (index.ty != liong::json::L_JSON_INT || index.num_int < 0 ||
-          index.num_int >= group->recipe_nodes.size() ||
+          index.num_int >= group->compiled->recipe_nodes.size() ||
           !seen.insert(static_cast<int>(index.num_int)).second)
         throw MemoryBindingError(
             "Dense member requires distinct valid recipe nodes");
-      const auto &expanded = group->recipe_nodes[index.num_int];
+      const auto &expanded = group->compiled->recipe_nodes[index.num_int];
       if (expanded.empty() || expanded.front()->type != SNodeType::place)
         throw MemoryBindingError(
             "Dense recipe member must select scalar or tensor places");
@@ -233,7 +256,7 @@ TiNdArray Runtime::dense_snode_group_member(TiMemory handle,
   const auto scalar_type = capi::ndarray_scalar_type(dtype);
   std::vector<SNode *> leaves;
   for (std::size_t lane = 0; lane < lanes; ++lane) {
-    auto *node = schema_nodes ? selected_nodes[lane] : group->root.get();
+    auto *node = schema_nodes ? selected_nodes[lane] : group->compiled->root.get();
     if (!schema_nodes) {
       for (int child : paths[lane]) {
         if (child < 0 || static_cast<std::size_t>(child) >= node->ch.size())
@@ -324,6 +347,10 @@ void Runtime::free_dense_group(TiMemory handle) {
   // Existing retirement drains every alias's prepared/native users before
   // revoking the family and releasing its actual allocation owner.
   retire_borrowed_memory(found->second->storage);
+  // All layout owners are groups in this runtime, under submission_mutex.
+  const auto &compiled = found->second->compiled;
+  if (compiled.use_count() == 1)
+    dense_layouts_.erase(compiled->key);
   dense_groups_.erase(found);
 }
 
@@ -332,6 +359,7 @@ void Runtime::retire_dense_groups() {
     free_memory(dense_groups_.begin()->first);
 }
 void Runtime::abandon_dense_groups() {
+  dense_layouts_.clear();
   // Keep leases alive if the device could not prove retirement.
   if (!dense_groups_.empty())
     (void)new decltype(dense_groups_)(std::move(dense_groups_));

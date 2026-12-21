@@ -391,6 +391,40 @@ def test_standalone_group_uses_jit_layout_and_owns_member_storage():
     producer.destroy()
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_equal_dense_layouts_keep_independent_storage_and_revocation():
+    schema, producer, _ = _group(7)
+    frozen = schema.to_json()
+    with Runtime(ti.cfg.arch.name) as runtime:
+        first = runtime.dense_snode_group(frozen, {"N": 37})
+        x = first.member([[0, 0]], "f32")
+        x.write(np.full(37, 3, dtype=np.float32))
+        second = runtime.dense_snode_group(frozen, {"N": 37})
+        assert first.layout == second.layout
+        y = second.member([[0, 0]], "f32")
+        assert not any(y.read())
+        y.write(np.full(37, 7, dtype=np.float32))
+        np.testing.assert_array_equal(np.frombuffer(x.read(), np.float32), np.full(37, 3))
+        for invalid in ({"N": 0}, {"N": 37, "extra": 1}):
+            with pytest.raises(AotError):
+                runtime.dense_snode_group(frozen, invalid)
+        first.close()
+        with pytest.raises(AotError, match="retired"):
+            x.read()
+        # Resolve a new member after the original layout owner has retired.
+        alias = second.member([[0, 0]], "f32")
+        np.testing.assert_array_equal(np.frombuffer(alias.read(), np.float32), np.full(37, 7))
+        second.close()
+        for array in (x, y, alias):
+            array.close()
+        assert not runtime._resources
+        with runtime.dense_snode_group(frozen, {"N": 37}) as fresh:
+            array = fresh.member([[0, 0]], "f32")
+            assert not any(array.read())
+            array.close()
+    producer.destroy()
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_dense_group_rejects_stale_or_other_runtime_and_invalid_dimensions():
     schema, producer, _ = _group(7)

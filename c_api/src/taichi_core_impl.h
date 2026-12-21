@@ -163,6 +163,7 @@ class NativeResourceRegistry;
 struct SubmissionCompletionState;
 struct BoundKernelArguments;
 struct DenseSNodeGroup;
+struct DenseSNodeLayout;
 }  // namespace capi
 
 class Runtime {
@@ -259,6 +260,10 @@ class Runtime {
 
   explicit Runtime(taichi::Arch arch);
   std::unordered_map<TiMemory, std::shared_ptr<capi::DenseSNodeGroup>> dense_groups_;
+  // Only live groups own compiled layouts. Never share allocations here.
+  std::map<std::pair<std::string, std::string>,
+           std::weak_ptr<const capi::DenseSNodeLayout>>
+      dense_layouts_;
   virtual std::size_t compile_dense_snode_layout(taichi::lang::SNode &root);
   virtual std::pair<taichi::lang::DeviceAllocation, std::shared_ptr<void>>
   allocate_dense_snode_storage(std::size_t size);
