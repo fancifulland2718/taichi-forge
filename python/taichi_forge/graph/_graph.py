@@ -6040,11 +6040,8 @@ class _ObservationReplay:
 
     @classmethod
     def try_create(cls, spec, capacity):
-        # Larger retention rings keep the segmented path: do not multiply
-        # the whole payload cache by an arbitrary user-selected ring size.
         if (
             not spec.observation_count
-            or capacity > 4
             or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
             or not isinstance(spec.nodes[0], _CompiledCGraphNode)
             or getattr(spec, "_complete_recipe_id", None) is not None
@@ -6075,16 +6072,25 @@ class _ObservationReplay:
                 )
             ):
                 return None
-        return cls(spec)
+        # An exclusive private probe already orders captures. For large
+        # rings, patch a single capture cache under that lease instead of
+        # allocating one replay per slot. Keep unrelated graphs segmented.
+        shared_capture = capacity > 4
+        if shared_capture and not any(v.exclusive_submission for v in spec.fixed_runtime_args.values()):
+            return None
+        skip = _snapshot_only_dispatches(spec)
+        if shared_capture and not skip:
+            return None
+        return cls(spec, skip, shared_capture)
 
-    def __init__(self, spec):
+    def __init__(self, spec, skip, shared_capture):
         # Keep source order, including snapshots between two writes. Never
         # introduce new map fusion or use the public name of a slot binding.
         capture = _new_runtime_graph_builder(())
         payload = _new_runtime_graph_builder(())
         reserved = set(spec.runtime_arg_names).union(spec.fixed_runtime_args)
         self.snapshots = []
-        skip = _snapshot_only_dispatches(spec)
+        self.shared_capture = shared_capture
         self.skipped_producers = len(skip)
         self.payload_without_workspace = bool(skip) and not any(
             arg.name in spec.fixed_runtime_args
@@ -6134,7 +6140,7 @@ class _ObservationReplay:
                 arguments = node._active_buffers.arguments
                 for key, source in bindings:
                     frame[key] = arguments[source]
-            slot = id(self.snapshots[0][0]._active_buffers)
+            slot = 0 if self.shared_capture else id(self.snapshots[0][0]._active_buffers)
             cache = self.capture_caches.get(slot)
             if cache is None:
                 cache = _ti_core.CompiledGraphJITCache()

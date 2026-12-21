@@ -282,8 +282,7 @@ def main():
         _, row["idle_window"] = diagnose(graph, binding, False)
         row["idle_tasks"] = graph.execution_stats().compiled_task_count
         if mode in ("private", "retained"):
-            combined = memory.observation_arena_capacity <= 4
-            acquired = len(values[mode]) if mode == "private" and combined else steps - warm_steps
+            acquired = len(values[mode]) if mode == "private" else steps - warm_steps
             assert row["workspace_acquisitions"] == acquired
         if mode != "hand":
             graph.request_observation()
@@ -296,7 +295,7 @@ def main():
         for mode in ("retained", "private", "reader"):
             result = backlog(cases[mode], steps + 2, expected)
             rows[mode]["backlog"] = result
-            idle = mode == "private" and result["slots"] <= 4
+            idle = mode == "private"
             for window in result["windows"]:
                 assert window["acquisitions"] == (0 if idle else window["steps"])
         reference = cases["retained"][2]["x"].to_numpy()

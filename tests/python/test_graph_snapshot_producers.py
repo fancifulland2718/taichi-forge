@@ -267,3 +267,32 @@ def test_dynamic_prefix_only_skips_the_unconsumed_reduction():
             assert sample is None
     assert graph.execution_stats().memory.workspace_lane_acquisitions == 7
     graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_large_ring_rebinds_one_cache_without_reusing_held_results(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "7")
+    graph, args = _build(_reset_sum, capacity=65)
+    args["x"].fill(1)
+    bound = graph.bind(args)
+    held = [graph.submit(bound) for _ in range(7)]
+    held[-1].wait()
+    graph.request_observation()
+    graph.submit(bound, observations="requested").wait()
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == 7
+    assert graph.latest_observation_stats()["request_pending"]
+    assert held[3].observations()["current"]["total"] == 4 * 65
+    graph.submit(bound, observations="requested").wait()
+    assert graph.poll_observations().values["current"]["total"] == 9 * 65
+    for i in (6, 0, 4, 1, 5, 2):
+        assert held[i].observations()["current"]["total"] == (i + 1) * 65
+    assert len(graph._instance._backend_executable.capture_caches) == 1
+    assert graph.execution_stats().memory.observation_arena_waits == 0
+    graph.close()
+
+    graph, args = _build(_reset_sum, reader=True)
+    assert graph._instance_debug_info["kind"] == "dispatch_loop"
+    args["x"].fill(8)
+    graph.submit(args, observations=False).wait()
+    assert args["result"][None] == 8
+    graph.close()

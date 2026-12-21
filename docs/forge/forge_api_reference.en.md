@@ -3368,8 +3368,11 @@ Flat CUDA and Vulkan Graphs with regular scalar and ndarray dispatches can recor
 the payload and ordered snapshots together. The runtime selects a
 payload-only replay when skipping capture. To bound cache cost, each
 workspace lane lazily creates a capture cache per used slot only for
-rings of up to four slots. Larger rings retain separate packing, as do
-structured control, native providers and specialized recipes.
+rings of up to four slots. Larger rings normally retain separate packing.
+If a private producer can be omitted and an exclusive storage lease already
+orders captures, the lane can instead rebind one capture cache to successive
+slots. The slots still own separate results. Structured control, native
+providers and specialized recipes retain segmented execution.
 
 On this combined replay path, a skipped capture may also omit a reduction
 that writes only Graph-private scalars created with `private_ndarray`.
