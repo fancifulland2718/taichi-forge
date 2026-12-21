@@ -669,26 +669,34 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
         for (owner, name), item in aliases.items():
             if "owner_type" not in item:
                 raise ValueError(f"Owner reference {owner}.{name} requires a resolved declared owner path")
-        from ._package_resource_slice import static_choice_guards
+        from ._package_resource_slice import static_choice_clauses
 
-        def static_input(schema, path):
+        def static_input(schema, path, reached=None):
+            reached = reached or {}
             source = schema.get(path[0], {})
             if source.get("kind") != "owner_input" or "input_parameter" not in source:
                 return {}
-            for part in path[1:]:
-                if (source.get("kind") not in ("owner_input", "owner") or source.get("conditions")
+            for i in range(len(path)):
+                if any(reached.get(".".join((*path[:i], n))) is not v
+                       for n, v in source.get("conditions", {}).items()):
+                    return {}
+                if i == len(path) - 1:
+                    return source if source.get("kind") == "static" else {}
+                if (source.get("kind") not in ("owner_input", "owner")
                         or source.get("optional_input") or source.get("owner_alternatives")):
                     return {}
-                source = owners.get(source.get("owner_type"), ({}, None))[0].get(part, {})
-            return source if source.get("kind") == "static" and not source.get("conditions") else {}
+                source = owners.get(source.get("owner_type"), ({}, None))[0].get(path[i + 1], {})
 
         for owner, (schema, _) in owners.items():
             for name, item in schema.items():
-                for guard in static_choice_guards(item):
-                    if "." in guard:
-                        source = static_input(schema, guard.split("."))
-                        if not source or any(tag != "bool" for tag, _ in source["choices"]):
-                            raise ValueError(f"Conditional choices require an unconditional boolean: {owner}.{guard}")
+                for guards, _ in static_choice_clauses(item):
+                    reached = {}
+                    for guard, required in guards:
+                        if "." in guard:
+                            source = static_input(schema, guard.split("."), reached)
+                            if not source or any(tag != "bool" for tag, _ in source["choices"]):
+                                raise ValueError(f"Conditional choices require a present boolean: {owner}.{guard}")
+                        reached[guard] = required
                 for path, choices in item.get("owner_static_choices", {}).items():
                     source = static_input(schema, [name, *path.split(".")])
                     if not source or not set(choices).issubset(map(tuple, source["choices"])):

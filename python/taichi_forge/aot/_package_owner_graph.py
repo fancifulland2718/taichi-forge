@@ -1132,6 +1132,11 @@ class OwnerGraph:
                 continue
             for member, target in item.get("input_references", {}).items():
                 child_schema = children[attribute][1]
+                if child_calls[attribute]["resource_only"] and member not in child_schema:
+                    # A guard can select a single child flag without selecting
+                    # its reference back to the parent. Only project reference
+                    # paths for members present in this allocation view.
+                    continue
                 source = child_schema[member]
                 key = _capture_id((attribute, *source.get("path", (member,))))
                 expanded[key] = {**expanded[key], "reference_path": list(target)}

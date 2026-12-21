@@ -1013,8 +1013,17 @@ class StaticPreparation:
         """Read-only facts; useful before allocating a producer witness."""
         from ._package_optional import guards_caller_storage
 
+        from ._package_resource_slice import static_choice_clauses
+
         protected = set()
-        for item in schema.values():
+        for name, item in schema.items():
+            # A conditional leaf can be read only on its presence path.
+            # Deferring one operand would capture both arms before this
+            # build can prove which resource accesses are reachable.
+            for guards, _ in static_choice_clauses(item):
+                if any(schema.get(key, {}).get("conditions") for key, _ in guards):
+                    protected.add(name)
+                    protected.update(key for key, _ in guards)
             for key in ("conditions", "choice_guards", "shape_guards", "dtype_guards", "source_guards"):
                 protected.update(item.get(key, {}))
             for key in ("shape_policy", "dtype_policy", "source_policy"):

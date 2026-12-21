@@ -2967,6 +2967,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     **{key: reduce(getattr, path, receiver) for key, path in definition["function_resources"].items()},
                 }
 
+            from ._package_variants import implied_presence
+
             def validate_capture(code, capture_owner, capture_environment, capture_schema):
                 if "closure_environment" in definition and any(
                     capture_schema[key].get("owner_alternatives")
@@ -2974,6 +2976,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 ):
                     _fail(name, node, "Closure factory using a child implementation choice requires its own typed root")
                 condition_values = {**code.static, **{key: static_key(value) for key, value in code.objects.items()}}
+                condition_values.update(implied_presence(capture_schema, code.static))
                 for attribute in set(code.dynamic) | code.static.keys():
                     resource = capture_schema.get(attribute, {})
                     if (resource.get("external") or resource.get("dynamic_input_storage")
@@ -3083,6 +3086,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     return result
 
                 condition_values = {**code.static, **{key: static_key(value) for key, value in code.objects.items()}}
+                implied = implied_presence(compilation_schema, code.static)
+                condition_values.update(implied)
                 # Sharing is decided by the compiler object/key and its actual
                 # ABI/dependency guards, never by a semantic hash alone.
                 bound_used = {
@@ -3451,6 +3456,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                                 for flag, value in compilation_schema[key].get("choice_guards", {}).items()
                             },
                             **{key: ("bool", value) for key, value in storage_selection(compilation_schema, environment, code).items()},
+                            **implied,
                             **{key: value for key, value in code.static.items() if key not in constants},
                             **{
                                 key: ("bool", value)

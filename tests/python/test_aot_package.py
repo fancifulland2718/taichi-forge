@@ -31984,6 +31984,174 @@ def test_package_static_choices_follow_input_paths(tmp_path, monkeypatch):
         check(code.host, ValueError)
 
 
+GUARDED_DOMAIN_SOURCE = '''
+import taichi_forge as ti
+
+@ti.data_oriented
+class Policy:
+    def __init__(self, single: bool):
+        self.single = single
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("single", choices=(False, True))
+
+@ti.data_oriented
+class Storage:
+    def __init__(self, present: bool, single: bool):
+        self.present = present
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("present", choices=(False, True))
+        if self.present:
+            scope.policy = Policy(single)
+
+@ti.data_oriented
+class Model:
+    def __init__(self, storage: Storage, active: bool, soft: bool, extra: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.storage = storage
+        self.active, self.soft, self.extra = active, soft, extra
+        scope.static("active", choices=(False, True))
+        if self.active:
+            scope.static("soft", choices=(False, True))
+        scope.static("extra", choices=(False, True) if (
+            self.active and not self.soft and self.storage.present and not self.storage.policy.single
+        ) else (False,))
+        scope.out = scope.field(ti.i32, shape=())
+        if self.extra:
+            scope.payload = scope.field(ti.i32, shape=(), initialization="zero")
+
+    @ti.kernel
+    def run(self):
+        self.out[None] = 0
+        if ti.static(self.extra):
+            if ti.static(self.soft or self.storage.policy.single):
+                self.out[None] = self.unreachable[None]
+            self.out[None] += 1 + self.payload[None]
+'''
+
+
+@pytest.mark.parametrize("invert", [False, True])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_short_circuit_presence(tmp_path, monkeypatch, invert):
+    import itertools
+
+    source = GUARDED_DOMAIN_SOURCE
+    if invert:
+        source = source.replace('choices=(False, True) if (', 'choices=(False,) if (').replace(
+            'self.active and not self.soft and self.storage.present and not self.storage.policy.single',
+            'not self.active or self.soft or not self.storage.present or self.storage.policy.single',
+        ).replace(') else (False,)', ') else (False, True)')
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Storage\n")
+
+    def check(api, error):
+        for present, single, active, soft, extra in itertools.product((False, True), repeat=5):
+            storage = api.Storage(present, single)
+            if extra and (not active or soft or not present or single):
+                with pytest.raises(error, match="outside.*domain"):
+                    api.Model(storage, active, soft, extra)
+            else:
+                model = api.Model(storage, active, soft, extra)
+                model.run()
+                assert model.out[None] == int(extra)
+
+    check(package, ti.TaichiCompilationError)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host, ValueError)
+
+
+@pytest.mark.parametrize("predicate", [
+    "not self.soft and self.active",
+    "not self.active and not self.soft",
+    "self.active or not self.soft",
+    "not self.storage.policy.single and self.storage.present",
+    "not self.storage.present and not self.storage.policy.single",
+    "self.storage.present or not self.storage.policy.single",
+])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_require_presence_before_read(tmp_path, monkeypatch, predicate):
+    source = GUARDED_DOMAIN_SOURCE.replace(
+        "self.active and not self.soft and self.storage.present and not self.storage.policy.single", predicate
+    )
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Storage\n")
+    with pytest.raises(ValueError, match="Conditional choices"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_follow_referenced_layout(tmp_path, monkeypatch):
+    source = '''
+import taichi_forge as ti
+
+@ti.data_oriented
+class Policy:
+    def __init__(self, storage, single: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.owner_reference("parent", storage)
+        self.single = single
+        scope.static("single", choices=(False, True))
+        scope.values = scope.field(ti.f32 if self.single else ti.f64, shape=1, initialization="zero")
+
+@ti.data_oriented
+class Storage:
+    def __init__(self, present: bool, single: bool):
+        scope = ti.experimental.ResourceScope(self)
+        self.present = present
+        scope.static("present", choices=(False, True))
+        if self.present:
+            scope.policy = Policy(self, single)
+
+@ti.data_oriented
+class Model:
+    def __init__(self, storage: Storage, extra: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.storage = storage
+        self.active = storage.present
+        scope.static("active", choices=(False, True))
+        self.extra = extra
+        scope.static("extra", choices=(False, True) if (
+            self.active and self.storage.present and not self.storage.policy.single
+        ) else (False,))
+        if self.active:
+            scope.owner_reference("policy", self.storage.policy)
+        scope.offset = scope.field(ti.i32, shape=(), initialization="zero")
+        if self.extra:
+            scope.bias = scope.field(ti.i32, shape=(), initialization="zero")
+
+    @ti.kernel
+    def run(self):
+        self.policy.values[0] += 2 + self.offset[None]
+        if ti.static(self.extra):
+            if ti.static(self.policy.single):
+                self.policy.values[0] += self.unreachable[None]
+            self.policy.values[0] += 1 + self.bias[None]
+'''
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Storage\n")
+
+    def check(api, error):
+        for present, single in ((False, False), (True, True), (True, False)):
+            storage = api.Storage(present, single)
+            plain = api.Model(storage, False)
+            if present:
+                plain.run()
+                values = storage.policy.values.to_numpy()
+                assert values.dtype == (np.float32 if single else np.float64)
+                assert values[0] == 2
+            if not present or single:
+                with pytest.raises(error, match="outside.*domain"):
+                    api.Model(storage, True)
+            else:
+                api.Model(storage, True).run()
+                assert storage.policy.values.to_numpy()[0] == 5
+
+    check(package, ti.TaichiCompilationError)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk", artifact_format="unified-bc-library")
+    entries = manifest["base"]["entries"].values()
+    assert sum(entry["definition"].endswith(".Model.run") for entry in entries) == 3
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host, ValueError)
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_static_choices_reject_unknown_input_without_owners(tmp_path, monkeypatch):
     source = """

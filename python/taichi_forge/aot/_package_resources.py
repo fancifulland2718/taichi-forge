@@ -1650,7 +1650,7 @@ def scope_declarations(
 
     input_guards = {}
 
-    def declare_static(scope, call, statement, conditions=None):
+    def declare_static(scope, call, statement, conditions=None, *, prepass=False):
         from ._component import StaticValue, _static_value
 
         def domain_value(expression):
@@ -1722,6 +1722,10 @@ def scope_declarations(
                 conjunction = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And)
                 operands = test.values if isinstance(test, ast.BoolOp) else (test,)
                 guards = {}
+                # Python reaches the next operand only after every earlier
+                # operand was true for 'and', or false for 'or'.
+                reached = {}
+                guarded = set()
                 for guard in operands:
                     negative = isinstance(guard, ast.UnaryOp) and isinstance(guard.op, ast.Not)
                     if negative:
@@ -1733,15 +1737,25 @@ def scope_declarations(
                     if (scope_paths[scope] or not path or not isinstance(guard, ast.Name)
                             or guard.id != "self" or path[-1] == call.args[0].value):
                         raise ValueError("Conditional choices require a declared owner boolean")
+                    name = ".".join(reversed(path))
                     if len(path) == 1:
-                        prior = declarations.get(path[0], (earlier or {}).get(path[0], {}))
-                        if (prior.get("kind") != "static" or prior.get("conditions")
+                        prior = declarations.get(name, (earlier or {}).get(name, {}))
+                        # Conditional declarations are visited in source
+                        # order by the complete pass below.
+                        pending = prepass and not prior and bool(reached)
+                        if not pending and (prior.get("kind") != "static"
+                                or any(reached.get(n) is not v for n, v in prior.get("conditions", {}).items())
                                 or any(tag != "bool" for tag, _ in prior["choices"])):
-                            raise ValueError("Conditional choices require an unconditional boolean declaration")
+                            raise ValueError("Conditional choices require a present boolean declaration")
+                        if pending or prior.get("conditions"):
+                            guarded.add(path[0])
                     else:
-                        # Owner inputs are bound after the domain prepass.
+                        # Keep the evaluation prefix until owner input types
+                        # and their member presence conditions are known.
                         input_guards[path[-1]] = call
-                    guards[".".join(reversed(path)), negative] = None
+                        guarded.add(name)
+                    guards[name, negative] = None
+                    reached[name] = conjunction != negative
                 arms = [domain_value(arm) for arm in (expr.orelse, expr.body)]
                 if not all(isinstance(arm, (list, tuple)) and arm and all(type(v) is bool for v in arm)
                            and len(set(arm)) == len(arm) for arm in arms):
@@ -1763,7 +1777,12 @@ def scope_declarations(
                             when = required[0] if len(set(required)) == 1 else required
                             excluded_groups.append((names, when, value))
                         else:
-                            excluded_pairs.extend((name, when, value) for name, when in zip(names, required))
+                            for index, (name, when) in enumerate(zip(names, required)):
+                                if index and name in guarded:
+                                    prefix = tuple(not v for v in required[:index])
+                                    excluded_groups.append((names[:index + 1], (*prefix, when), value))
+                                else:
+                                    excluded_pairs.append((name, when, value))
             else:
                 choices = domain_value(keywords["choices"])
             kernel_only = ast.literal_eval(keywords.get("kernel_only", ast.Constant(False)))
@@ -2081,7 +2100,7 @@ def scope_declarations(
         if isinstance(statement, ast.Expr):
             scope, method = operation(statement.value)
             if method in ("static", "static_dtype"):
-                declare_static(scope, statement.value, statement, initial_conditions)
+                declare_static(scope, statement.value, statement, initial_conditions, prepass=True)
 
     if declaration_domains_only:
         # A discovery input, not an admitted schema. The complete owner and

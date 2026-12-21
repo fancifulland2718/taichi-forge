@@ -4,11 +4,18 @@ import ast
 from functools import cached_property
 
 
+def static_choice_clauses(item):
+    for guard, when, value in item.get("excluded_static_pairs", ()):
+        yield ((guard, when),), value
+    for guards, when, value in item.get("excluded_static_groups", ()):
+        signs = (when,) * len(guards) if type(when) is bool else when
+        yield tuple(zip(guards, signs, strict=True)), value
+
+
 def static_choice_guards(item):
-    for guard, _, _ in item.get("excluded_static_pairs", ()):
-        yield guard
-    for guards, _, _ in item.get("excluded_static_groups", ()):
-        yield from guards
+    for guards, _ in static_choice_clauses(item):
+        for guard, _ in guards:
+            yield guard
 
 
 class AllocationSchema:
