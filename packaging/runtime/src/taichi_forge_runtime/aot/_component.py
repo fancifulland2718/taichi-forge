@@ -953,10 +953,49 @@ class ComponentInstance:
                         self._initialized.add(name)
                     else:
                         zero.append(name)
-                self._initialize(None, zero=zero)
+                if not self._zero_private_arrays(zero):
+                    self._initialize(None, zero=zero)
         except BaseException:
             self.close()
             raise
+
+    def _zero_private_arrays(self, names):
+        """Finish fresh zero defaults without a synchronous host transfer."""
+        from contextlib import ExitStack
+
+        from ._c_api import AotError
+        from ._plan import ExecutionPlan
+
+        module = self._component._module
+        runtime = module._runtime
+        if (not names or runtime.arch != "cuda" or runtime._borrower is not None
+                or not runtime._domain_owners or self._groups or self._fixed_state is not None):
+            return False
+        arrays = {f"dst{i}": self._resources[name] for i, name in enumerate(names)}
+        if any(not isinstance(a.dtype, str) or not a.nbytes or a.nbytes % 4 for a in arrays.values()):
+            return False
+
+        # No alias to these allocations has been published. Use one bounded
+        # fill batch, independent of caller domains and their queue budgets.
+        # Older providers or insufficient optional capacity can still use the
+        # ordinary upload. Once submitted, propagate every completion error.
+        plan = ExecutionPlan([dict(kind="fill32", destination=key, value=0) for key in arrays])
+        with ExitStack() as scope:
+            try:
+                lane = scope.enter_context(runtime.execution_domain(capacity=1, instance_capacity=1))
+                call = scope.enter_context(module.prepare_execution(plan, arrays, execution_domain=lane))
+                call.initialize()
+            except AotError as error:
+                if error.code in (-1, -11):  # TI_ERROR_NOT_SUPPORTED, TI_ERROR_OUT_OF_MEMORY
+                    return False
+                raise
+            ticket = call.submit()
+            if ticket is None:
+                return False
+            with ticket:
+                ticket.wait()
+        self._initialized.update(names)
+        return True
 
     def _check(self):
         self._component._module._check()

@@ -355,6 +355,49 @@ def test_private_reader_retirement_does_not_drain_peer_domains(tmp_path, mode, m
         assert second.info["accepting"]
 
 
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_new_private_reader_zero_fill_does_not_consume_peer_capacity(tmp_path, monkeypatch):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import AotError
+    from taichi_forge_runtime.aot._runtime import NdArray
+
+    path = _export_external_inputs(tmp_path)
+    with Runtime("cuda") as runtime, runtime.load_module(path) as loaded:
+        with _external_source(loaded, 7) as source, _external_reader(loaded, source, 7) as peer:
+            peer.initialize_state()
+            with runtime.execution_domain(capacity=1, instance_capacity=1) as lane:
+                with peer.prepare(execution_domain=lane) as call:
+                    call.initialize()
+                    baseline = set(runtime._resources)
+                    write = NdArray.write
+                    uploads = []
+
+                    def record(array, data):
+                        uploads.append(array.nbytes)
+                        return write(array, data)
+
+                    def unsupported(**kwargs):
+                        raise AotError("create", -1, "optional fill unavailable")
+
+                    monkeypatch.setattr(NdArray, "write", record)
+                    with closing(call.submit()) as pending:
+                        with _external_reader(loaded, source, 7) as new:
+                            assert uploads == []
+                            assert new.resource("output").read() == bytes(28)
+                            new.initialize(zero=["output"])
+                            assert uploads == [28]
+                        pending.wait()
+                    with monkeypatch.context() as patch:
+                        patch.setattr(runtime, "execution_domain", unsupported)
+                        with _external_reader(loaded, source, 7) as other:
+                            assert uploads == [28, 28]
+                            assert other.resource("output").read() == bytes(28)
+                    assert set(runtime._resources) == baseline
+                    assert set(runtime._domain_owners) == {lane._handle}
+                    with closing(call.submit()) as latest:
+                        latest.wait()
+
+
 @pytest.mark.parametrize("cold_mutation", [False, True], ids=["close", "cold-mutation"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_external_field_source_retirement_and_released_call_owners(tmp_path, cold_mutation):
