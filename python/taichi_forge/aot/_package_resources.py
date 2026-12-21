@@ -1609,6 +1609,8 @@ def scope_declarations(
             branches.reverse()
         return branches[1], dict(condition=identity, if_true=branches[0], if_false=branches[1])
 
+    input_guards = {}
+
     def declare_static(scope, call, statement, conditions=None):
         from ._component import StaticValue, _static_value
 
@@ -1685,19 +1687,28 @@ def scope_declarations(
                     negative = isinstance(guard, ast.UnaryOp) and isinstance(guard.op, ast.Not)
                     if negative:
                         guard = guard.operand
-                    if not (not scope_paths[scope] and isinstance(guard, ast.Attribute)
-                            and isinstance(guard.value, ast.Name) and guard.value.id == "self"
-                            and guard.attr != call.args[0].value):
+                    path = []
+                    while isinstance(guard, ast.Attribute):
+                        path.append(guard.attr)
+                        guard = guard.value
+                    if (scope_paths[scope] or not path or not isinstance(guard, ast.Name)
+                            or guard.id != "self" or path[-1] == call.args[0].value):
                         raise ValueError("Conditional choices require a declared owner boolean")
-                    prior = declarations.get(guard.attr, (earlier or {}).get(guard.attr, {}))
-                    if (prior.get("kind") != "static" or prior.get("conditions")
-                            or any(tag != "bool" for tag, _ in prior["choices"])):
-                        raise ValueError("Conditional choices require an unconditional boolean declaration")
-                    guards[guard.attr, negative] = None
+                    if len(path) == 1:
+                        prior = declarations.get(path[0], (earlier or {}).get(path[0], {}))
+                        if (prior.get("kind") != "static" or prior.get("conditions")
+                                or any(tag != "bool" for tag, _ in prior["choices"])):
+                            raise ValueError("Conditional choices require an unconditional boolean declaration")
+                    else:
+                        # Owner inputs are bound after the domain prepass.
+                        input_guards[path[-1]] = call
+                    guards[".".join(reversed(path)), negative] = None
                 arms = [domain_value(arm) for arm in (expr.orelse, expr.body)]
                 if not all(isinstance(arm, (list, tuple)) and arm and all(type(v) is bool for v in arm)
                            and len(set(arm)) == len(arm) for arm in arms):
                     raise ValueError("Conditional choices require distinct boolean literals in each arm")
+                if any("." in name for name, _ in guards) and set(arms[0]) == set(arms[1]):
+                    raise ValueError("Conditional choices on input paths require distinct domains")
                 choices = tuple(dict.fromkeys((*arms[0], *arms[1])))
                 # The all-true conjunction (or all-false disjunction) needs
                 # one joint proof. Each opposite literal proves the other arm.
@@ -3136,4 +3147,8 @@ def scope_declarations(
             "require_le",
         ):
             call._package_resource_metadata = True
+    for name, call in input_guards.items():
+        source = declarations.get(name, (earlier or {}).get(name, {}))
+        if source.get("kind") != "owner_input" or "input_parameter" not in source:
+            fail(module, call, "Conditional choices require a declared owner input")
     return finish(declarations)

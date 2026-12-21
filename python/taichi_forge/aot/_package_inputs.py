@@ -669,17 +669,29 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
         for (owner, name), item in aliases.items():
             if "owner_type" not in item:
                 raise ValueError(f"Owner reference {owner}.{name} requires a resolved declared owner path")
+        from ._package_resource_slice import static_choice_guards
+
+        def static_input(schema, path):
+            source = schema.get(path[0], {})
+            if source.get("kind") != "owner_input" or "input_parameter" not in source:
+                return {}
+            for part in path[1:]:
+                if (source.get("kind") not in ("owner_input", "owner") or source.get("conditions")
+                        or source.get("optional_input") or source.get("owner_alternatives")):
+                    return {}
+                source = owners.get(source.get("owner_type"), ({}, None))[0].get(part, {})
+            return source if source.get("kind") == "static" and not source.get("conditions") else {}
+
         for owner, (schema, _) in owners.items():
             for name, item in schema.items():
+                for guard in static_choice_guards(item):
+                    if "." in guard:
+                        source = static_input(schema, guard.split("."))
+                        if not source or any(tag != "bool" for tag, _ in source["choices"]):
+                            raise ValueError(f"Conditional choices require an unconditional boolean: {owner}.{guard}")
                 for path, choices in item.get("owner_static_choices", {}).items():
-                    source = item
-                    for part in path.split("."):
-                        if (source.get("kind") not in ("owner_input", "owner") or source.get("conditions")
-                                or source.get("optional_input") or source.get("owner_alternatives")):
-                            raise ValueError(f"owner_static requires an unconditional path: {owner}.{name}.{path}")
-                        source = owners.get(source.get("owner_type"), ({}, None))[0].get(part, {})
-                    if (source.get("kind") != "static" or source.get("conditions")
-                            or not set(choices).issubset(map(tuple, source["choices"]))):
+                    source = static_input(schema, [name, *path.split(".")])
+                    if not source or not set(choices).issubset(map(tuple, source["choices"])):
                         raise ValueError(f"owner_static must select declared static choices: {owner}.{name}.{path}")
                 relation = item.get("sequence_dimension")
                 if relation:

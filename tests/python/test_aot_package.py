@@ -31819,6 +31819,89 @@ class Model:
 """
 
 
+OWNER_CHOICE_SOURCE = OWNER_STATIC_SOURCE.split("class Model:")[0] + """
+class Model:
+    def __init__(self, source: Source, use_extra: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.source = source
+        self.use_extra = use_extra
+        scope.static("use_extra", choices=(False, True)
+                     if self.source.storage.heavy and not self.source.mode else (False,))
+
+    @ti.kernel
+    def run(self) -> ti.i32:
+        result = 7
+        if ti.static(self.use_extra):
+            result += 1 + self.source.storage.extra[None]
+        return result
+
+@ti.data_oriented
+class Viewer:
+    def __init__(self, model: Model):
+        scope = ti.experimental.ResourceScope(self)
+        scope.model = model
+
+    @ti.kernel
+    def read(self) -> ti.i32:
+        return 2 if ti.static(self.model.use_extra) else 3
+"""
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_follow_input_paths(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, OWNER_CHOICE_SOURCE,
+                              initializer="from .model import Model, Source, Storage, Viewer\n")
+
+    def check(api, error):
+        for heavy in (False, True):
+            for mode in (False, True):
+                source = api.Source(api.Storage(heavy), mode)
+                assert source.read() == int(mode) + 2 * int(heavy)
+                for use in (False, True):
+                    if use and (not heavy or mode):
+                        with pytest.raises(error, match="outside.*domain"):
+                            api.Model(source, use)
+                        continue
+                    model = api.Model(source, use)
+                    assert model.run() == 7 + int(use)
+                    assert api.Viewer(model).read() == (2 if use else 3)
+
+    check(package, ti.TaichiCompilationError)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host, ValueError)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_reject_unknown_input_without_owners(tmp_path, monkeypatch):
+    source = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, active: bool):
+        self.active = active
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("active", choices=(False,) if self.unknown.locked else (False, True))
+
+    @ti.kernel
+    def run(self) -> ti.i32:
+        return 1
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ValueError, match="Conditional choices require a declared owner input"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+
+
+@pytest.mark.parametrize("member", ["missing", "storage", "storage.base", "storage.extra"])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_require_boolean_input_leaf(tmp_path, monkeypatch, member):
+    source = OWNER_CHOICE_SOURCE.replace("self.source.storage.heavy", "self.source." + member)
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ValueError, match="Conditional choices"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_owner_static_is_local_to_the_consumer(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, OWNER_STATIC_SOURCE,

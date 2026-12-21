@@ -280,7 +280,12 @@ the same way. Use `not` on individual flags or the whole condition. For example,
 allows single precision only when enabled and outside robust mode. Each arm supplies a
 nonempty sequence of distinct boolean literals. Keep one connective (`and` or `or`) per condition.
 
-For a typed owner input bound by `scope.source = source`, a consumer can declare
+After binding `scope.source = source`, a condition can also read an unconditional boolean static
+through the input owner. For example, `scope.static("use_extra", choices=(False, True) if self.source.storage.heavy else (False,))`
+allows an optional read only for storage that provides it. Both domains must differ. The input
+path must be unconditional and the restriction applies only to this consumer.
+
+For a fixed restriction on a typed input, a consumer can declare
 `scope.owner_static("source", "storage.adaptive", choices=(False,))`.
 The path follows unconditional owner links to an existing static option. Construction
 checks the value and the producer narrows that consumer's choices before numerical capture.

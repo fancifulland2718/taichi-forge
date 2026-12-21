@@ -224,7 +224,11 @@ i32 尺寸要求指数在 `[0, 30]` 内。`affects_plan` 必须是布尔字面�
 例如，`scope.static("single", choices=(False, True) if self.enabled and not self.robust else (False,))`
 只允许在功能开启且未启用稳健模式时选择单精度。两个分支都要提供非空、无重复的布尔字面量序列。
 
-用 `scope.source = source` 绑定带类型的输入对象后，消费者可以声明
+用 `scope.source = source` 绑定带类型的输入对象后，可以沿无条件绑定的路径读取已声明的布尔静态选项。
+例如，`scope.static("use_extra", choices=(False, True) if self.source.storage.heavy else (False,))`
+使消费者只在输入存储提供额外字段时才可选择读取它。两个分支的取值集合须有区别。这一限制仅作用于当前消费者。
+
+若消费者对输入有固定限制，可以声明
 `scope.owner_static("source", "storage.adaptive", choices=(False,))`。
 路径沿无条件绑定的对象访问已有静态选项。构造时检查实际取值，生产数值入口前只收窄该消费者的选择范围。
 其他消费者保留来源对象的完整选择范围。此声明适合表达真实的输入限制。可调迭代预算和活参数继续由准备阶段或调用接口传入。
