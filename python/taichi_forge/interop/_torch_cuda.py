@@ -7,7 +7,7 @@ from uuid import UUID
 
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl
-from taichi_forge.lang._ndarray import ScalarNdarray
+from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray
 from taichi_forge.lang.enums import AutodiffMode
 from taichi_forge.lang.matrix import MatrixNdarray, MatrixType, VectorNdarray
 from taichi_forge.types import ndarray_type, primitive_types, template
@@ -415,7 +415,8 @@ class _TorchCudaPipeline:
         import torch
 
         with self._submission():
-            if isinstance(reads, torch.Tensor) or isinstance(writes, torch.Tensor):
+            # tuple(ndarray) would fall back to host-side indexed reads.
+            if isinstance(reads, (torch.Tensor, Ndarray)) or isinstance(writes, (torch.Tensor, Ndarray)):
                 raise TypeError("Pass a sequence of tensors, even for one tensor")
             reads, writes = tuple(reads), tuple(writes)
             if not reads and not writes:

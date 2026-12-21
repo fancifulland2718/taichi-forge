@@ -212,6 +212,10 @@ def test_scoped_conversion_follows_the_current_owner_and_keeps_old_aliases():
     with ti.interop.torch_cuda_pipeline() as pipe:
         with pipe.access(reads=(scratch,)) as unchanged:
             assert unchanged is None
+        for kwargs in ({"reads": source}, {"writes": result}):
+            with pytest.raises(TypeError, match="sequence"), pipe.access(**kwargs):
+                pytest.fail("a single ndarray must not be iterated as a sequence")
+        assert source.host_accessor is None and result.host_accessor is None
         with pytest.raises(TypeError, match="gradients"), pipe.access(
             reads=(source,), writes=(ti.ndarray(ti.f32, 16, needs_grad=True),)
         ):
