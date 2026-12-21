@@ -942,13 +942,17 @@ class _GraphObservationArena:
         self._allocations += 1
         return slot
 
-    def acquire(self, *, latest=False):
-        if not self.nodes:
-            return None
-        if latest and not self.readback_mode.startswith("completion_attached_"):
+    def require_attached_readback(self):
+        if not self.readback_mode.startswith("completion_attached_"):
             raise TaichiRuntimeError(
                 "Latest observations require completion-attached readback"
             )
+
+    def acquire(self, *, latest=False):
+        if not self.nodes:
+            return None
+        if latest:
+            self.require_attached_readback()
         while True:
             with self._lock:
                 allocated = False
@@ -5980,7 +5984,10 @@ class _ObservationReplay:
             or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
             or not isinstance(spec.nodes[0], _CompiledCGraphNode)
             or getattr(spec, "_complete_recipe_id", None) is not None
-            or spec.fixed_runtime_args
+            or any(
+                not isinstance(value, GraphOwnedNdarray)
+                for value in spec.fixed_runtime_args.values()
+            )
         ):
             return None
         for node in spec.nodes:
@@ -6011,7 +6018,7 @@ class _ObservationReplay:
         # introduce new map fusion or use the public name of a slot binding.
         capture = _new_runtime_graph_builder(())
         payload = _new_runtime_graph_builder(())
-        reserved = set(spec.runtime_arg_names)
+        reserved = set(spec.runtime_arg_names).union(spec.fixed_runtime_args)
         self.snapshots = []
         for node in spec.nodes:
             if isinstance(node, _CompiledCGraphNode):
@@ -21004,7 +21011,9 @@ class Graph:
                 # Check demand after admission under the lifecycle lock.
                 # Only a successfully attached sample satisfies the request.
                 idle = observations == "requested" and not self._latest_samples.request_pending
-                if observations and not idle:
+                if idle:
+                    submission_instance._observation_arena.require_attached_readback()
+                elif observations:
                     observation_lease = submission_instance.acquire_observation_lease(latest=latest)
                 telemetry_lease = (
                     submission_instance.acquire_structured_telemetry_lease(telemetry)
@@ -21562,6 +21571,7 @@ class Graph:
             self._check_runtime_valid()
             if not self._contains_observations_value:
                 raise ValueError("request_observation requires a Graph with observations")
+            self._instance._observation_arena.require_attached_readback()
             samples = self._latest_samples
             if samples.request_pending:
                 return False

@@ -2570,6 +2570,11 @@ def test_graph_observation_supports_diagnostic_deferred_readback(monkeypatch):
     state.fill(7)
     residual.fill(2.0)
 
+    with pytest.raises(TaichiRuntimeError, match="completion-attached"):
+        graph.request_observation()
+    with pytest.raises(TaichiRuntimeError, match="completion-attached"):
+        graph.submit({"state": state, "residual": residual}, observations="requested")
+    assert not graph.latest_observation_stats()["request_pending"]
     ticket = graph.submit({"state": state, "residual": residual})
     assert graph.execution_stats().memory.observation_readback_mode == (
         "deferred_device_copy"

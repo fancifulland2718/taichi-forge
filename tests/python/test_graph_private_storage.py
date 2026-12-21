@@ -115,3 +115,47 @@ def test_appended_sequence_propagates_private_storage_ownership():
     assert stats["flattened_frame_builds"] == 1
     assert stats["version_fast_replays"] == 2
     assert stats["raw_replay_validations"] == 0
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_requested_snapshots_follow_the_acquired_workspace(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "1")
+
+    @ti.kernel
+    def stage(scratch: ti.types.ndarray(ti.i32, ndim=1), x: ti.types.ndarray(ti.i32, ndim=0)):
+        scratch[0] = x[None]
+        x[None] += 1
+
+    @ti.kernel
+    def finish(scratch: ti.types.ndarray(ti.i32, ndim=1), x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += scratch[0]
+
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    scratch = builder.private_ndarray("__ti_snapshot_0_destination_0", ti.i32, 1)
+    builder.dispatch(stage, scratch, x)
+    builder.observe(x, name="mid")
+    builder.dispatch(finish, scratch, x)
+    graph = builder.compile(workspace_lanes=2)
+    a, b = (ti.ndarray(ti.i32, shape=()) for _ in range(2))
+    a.fill(10)
+    b.fill(80)
+    held = graph.submit({"x": a}, workspace_lane=0)
+    held.wait()
+    assert graph.request_observation()
+    # Lane zero is still protecting the exact result. A different workspace
+    # may satisfy this same request without materializing the retained ticket.
+    graph.submit({"x": a}, workspace_lane=0, observations="requested").wait()
+    assert graph.latest_observation_stats()["request_pending"]
+    fresh = graph.submit({"x": b}, workspace_lane=1, observations="requested")
+    fresh.wait()
+    sample = graph.poll_observations()
+    assert sample.workspace_lane == 1 and sample.sequence == fresh.sequence
+    assert sample.values == {"mid": {"x": 81}}
+    assert graph.execution_stats().memory.observation_materializations == 1
+    assert held.observations() == {"mid": {"x": 11}}
+    assert a[None] == 43 and b[None] == 161
+    assert graph.execution_stats().memory.observation_arena_waits == 0
+    if ti.lang.impl.current_cfg().arch in (ti.cuda, ti.vulkan):
+        assert graph._instance_debug_info["kind"] == "observation_replay"
+    graph.close()
