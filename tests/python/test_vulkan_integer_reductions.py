@@ -248,6 +248,11 @@ def test_uniform_integer_inputs(tmp_path, tier):
             total[None] += ti.cast(values[i] > k, ti.i32)
 
     @ti.kernel
+    def chained(k: ti.i32):
+        for i in range(COUNT):
+            total[None] += ti.cast(k < values[i] < 7, ti.i32)
+
+    @ti.kernel
     def fixed():
         for i in range(COUNT):
             cells[1, 3] += values[i]
@@ -265,6 +270,11 @@ def test_uniform_integer_inputs(tmp_path, tier):
     for kernel, args in ((shifted, (2,)), (comparison, (3,)), (fixed, ())):
         (task,) = export(kernel, tmp_path / kernel.__name__, *args)
         assert task["advisory_total_num_threads"] == GRID
+    if tier == "fast" and shutil.which("spirv-dis"):
+        (shader,) = (tmp_path / "comparison").glob("*.spv")
+        code = subprocess.check_output(["spirv-dis", str(shader)], text=True)
+        # Loop condition and final publication only.
+        assert code.count("OpBranchConditional") == 2
     for kernel in (varying, same_place):
         (task,) = export(kernel, tmp_path / kernel.__name__)
         assert task["advisory_total_num_threads"] == COUNT
@@ -277,6 +287,9 @@ def test_uniform_integer_inputs(tmp_path, tier):
         assert total[None] == 13 + (data + k).sum()
         comparison(k)
         assert total[None] == 13 + (data + k).sum() + (data > k).sum()
+        total[None] = 0
+        chained(k)
+        assert total[None] == ((data > k) & (data < 7)).sum()
 
     cells.fill(2)
     fixed()

@@ -5994,6 +5994,29 @@ class TaskCodegen : public IRVisitor {
     ir_->register_value(stmt->raw_name(), val);
   }
 
+  // The first comparison of a short-circuit chain in fast IR can still be
+  // guarded by a freshly stored "true". Require an adjacent store/load pair
+  // on the very same private boolean. A later link can depend on its input.
+  static bool initial_comparison_guard(IfStmt *branch) {
+    auto *read = branch->cond->cast<LocalLoadStmt>();
+    if (!read || !branch->true_statements ||
+        (branch->false_statements && !branch->false_statements->statements.empty()))
+      return false;
+    auto *slot = read->src->cast<AllocaStmt>();
+    if (!slot || slot->is_shared || read->ret_type != PrimitiveType::u1)
+      return false;
+    auto *block = branch->parent;
+    const int pos = block->locate(branch);
+    if (pos < 2 || block->statements[pos - 1].get() != read)
+      return false;
+    auto *write = block->statements[pos - 2]->cast<LocalStoreStmt>();
+    if (!write || write->dest != slot)
+      return false;
+    auto *initial = write->val->cast<ConstStmt>();
+    return initial && initial->ret_type == PrimitiveType::u1 &&
+           initial->val.val_uint() != 0;
+  }
+
   void visit(IfStmt *if_stmt) override {
     spirv::Value cond_v = ir_->cast(
         ir_->bool_type(), ir_->query_value(if_stmt->cond->raw_name()));
@@ -6003,6 +6026,10 @@ class TaskCodegen : public IRVisitor {
         if_stmt->true_statements->accept(this);
         return;
       }
+    }
+    if (!integer_reductions_.empty() && initial_comparison_guard(if_stmt)) {
+      if_stmt->true_statements->accept(this);
+      return;
     }
     // A branch which only assigns already available values to private scalar
     // slots needs no control-flow diamond. In particular, nested diamonds for
