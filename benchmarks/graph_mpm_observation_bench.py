@@ -5,7 +5,9 @@ momentum after G2P. Compare reading the live grid before clearing it with
 copying the grid, clearing it and reading the copy. Producer time includes
 consumer work inside the loop (each ticket in exact, polling every eight
 steps in slow, no polling until the end in latest and snapshot). The
-hold_last control drops all but the newest exact ticket by hand. Completion
+hold_last control drops all but the newest exact ticket by hand. The
+before_clear and disabled cases put the observation between probe and
+clear, with and without a consumer on the same recording topology. Completion
 time includes a final ticket wait. Tail time is per batch, not per step.
 Post-batch drain and recovery measurements follow the final wait, outside
 the steady-state window. Recovery includes a new step, its wait and poll.
@@ -81,9 +83,11 @@ def build(mode, kernels, particles, size):
         for name, dtype in (("total", ti.f32), ("vertical", ti.f32), ("generation", ti.i32)):
             bindings[name] = ti.ndarray(dtype, shape=())
         builder.dispatch(probe, *saved, *readings)
+    if mode in ("before_clear", "disabled"):
+        builder.observe(*readings, name="probe")
     if mode != "snapshot":
         builder.dispatch(clear, *grid)
-    if mode not in ("off", "manual"):
+    if mode in ("exact", "hold_last", "slow", "latest", "snapshot"):
         builder.observe(*readings, name="probe")
     graph = builder.compile()
     return graph, graph.bind(bindings), bindings, []
@@ -95,6 +99,8 @@ def run(case, mode, rounds):
     for step in range(rounds):
         if mode in ("off", "manual"):
             ticket = graph.submit(binding)
+        elif mode == "disabled":
+            ticket = graph.submit(binding, observations=False)
         elif mode == "hold_last":
             ticket = graph.submit(binding)
             retained[:] = [ticket]
@@ -125,7 +131,7 @@ def main():
         p.error("choose positive counts and a grid side of at least 80")
     ti.init(arch=getattr(ti, args.arch), enable_fallback=False, offline_cache=False)
     kernels = _make_kernels(ti, args.particles, args.grid)
-    modes = ["off", "manual", "exact", "hold_last", "slow", "latest", "snapshot"]
+    modes = ["off", "manual", "exact", "hold_last", "slow", "latest", "snapshot", "before_clear", "disabled"]
     cases = {mode: build(mode, kernels, args.particles, args.grid) for mode in modes}
     samples = {mode: [] for mode in modes}
     cold = {mode: run(cases[mode], mode, 1)[1] for mode in modes}
@@ -144,7 +150,15 @@ def main():
             "p95_producer_complete_tail_us": np.percentile(samples[mode], 95, axis=0).tolist(),
             "extra_grid_bytes": args.grid**2 * 12 if mode == "snapshot" else 0,
         }
-        memory = graph.execution_stats().memory
+        stats = graph.execution_stats()
+        memory = stats.memory
+        row.update(
+            execution_path=stats.execution_path,
+            segments=stats.cgraph_segment_count,
+            compiled_tasks=stats.compiled_task_count,
+        )
+        if mode == "disabled":
+            assert memory.observation_arena_slots == 0
         row.update(
             slots=memory.observation_arena_slots,
             observation_bytes=memory.persistent_observation_bytes,
@@ -158,7 +172,7 @@ def main():
             row["drain_us"] = (perf_counter_ns() - start) / 1000
             assert observed["generation"] == steps
             np.testing.assert_allclose(observed["total"], expected_mass, rtol=2e-4)
-        if mode in ("latest", "slow", "snapshot"):
+        if mode in ("latest", "slow", "snapshot", "before_clear"):
             row["pending_before_drain"] = graph.latest_observation_stats()["pending"]
             start = perf_counter_ns()
             sample = graph.poll_observations()
@@ -189,7 +203,7 @@ def main():
         np.testing.assert_allclose(x, reference, atol=1e-4, rtol=0)
     np.testing.assert_allclose(rows["latest"]["vertical"], rows["snapshot"]["vertical"], atol=1e-4)
     # Do this only after comparing final states at the same physics step.
-    for mode in ("slow", "latest", "snapshot"):
+    for mode in ("slow", "latest", "snapshot", "before_clear"):
         graph, binding, _, _ = cases[mode]
         start = perf_counter_ns()
         ticket = graph.submit(binding, observations="latest")
