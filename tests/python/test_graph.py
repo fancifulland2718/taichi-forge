@@ -129,18 +129,12 @@ def test_legacy_matrix_symbolic_arg_adapter_is_bounded():
         flatten_args((entries,))
 
 
-def test_graph_struct_ndarray_descriptor_rejected_explicitly():
+def test_graph_struct_ndarray_descriptor_preserves_member_types():
     element = ti.types.struct(value=ti.f32, index=ti.i32)
-    with pytest.raises(
-        TaichiRuntimeError,
-        match="Graph StructNdarray arguments are not supported",
-    ):
-        ti.graph.Arg(
-            ti.graph.ArgKind.NDARRAY,
-            "struct_arg",
-            element,
-            ndim=1,
-        )
+    other = ti.types.struct(value=ti.f32, index=ti.u32)
+    arg = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "struct_arg", element, ndim=1)
+    assert arg.element_dtype() == element.dtype
+    assert arg.element_dtype() != other.dtype
 
 
 @test_utils.test(arch=supported_archs_cgraph)
@@ -2905,7 +2899,7 @@ def test_compiler_metadata_fails_closed_for_atomic_and_stencil_access():
     assert plan["eligible_dispatches"] == 0
     assert plan["blocked_dispatches"] == 2
     assert plan["blockers"] == {
-        "atomic_effect": 1,
+        "synchronization_boundary": 1,
         "non_pointwise_access": 1,
     }
     assert plan["applied_groups"] == 0
@@ -2915,7 +2909,12 @@ def test_compiler_metadata_fails_closed_for_atomic_and_stencil_access():
     dispatches = ir["pre_optimization_root"]["children"][0]["children"]
     # The gather's whole-array dependencies are known even though its access
     # pattern cannot be fused. The atomic reduction remains a boundary.
-    assert [dispatch["opaque"] for dispatch in dispatches] == [True, False]
+    assert [dispatch["opaque"] for dispatch in dispatches] == [False, False]
+    assert [dispatch["synchronization"] for dispatch in dispatches] == [True, False]
+    assert dispatches[0]["effects"] == (
+        {"resource": "source", "access": "read", "runtime_bound": True},
+        {"resource": "total", "access": "atomic", "runtime_bound": True},
+    )
     assert [dispatch["logical_dispatch_id"] for dispatch in dispatches] == [
         "dispatch:0",
         "dispatch:1",
@@ -3942,7 +3941,12 @@ def test_repeated_sequential_keeps_cpu_expanded_runtime_and_aot_graph():
     assert ir["analysis"]["node_count"] == 6
     assert ir["analysis"]["dispatch_nodes"] == 4
     assert ir["analysis"]["sequential_regions"] == 2
-    assert ir["analysis"]["opaque_nodes"] == 4
+    assert ir["analysis"]["opaque_nodes"] == 0
+    for node in ir["root"]["children"][0]["children"]:
+        assert node["synchronization"]
+        assert node["effects"] == (
+            {"resource": "arr", "access": "atomic", "runtime_bound": True},
+        )
     assert ir["analysis"]["runtime_bindings"] == 4
     assert ir["root"]["kind"] == "sequential_region"
     assert ir["root"]["children"][0]["kind"] == "sequential_region"
@@ -7452,7 +7456,12 @@ def test_structured_graph_native_async_replay_is_bounded_across_drop_and_reset()
     ti.sync()
     assert not impl.pytaichi._runtime_submission_owners
 
-    native_stats = graph._graph_stats[0]
+    # Unused region candidates have empty counters. Find the single cache
+    # that actually replayed the loop instead of assuming a lowering order.
+    (native_stats,) = [stats for stats in graph._graph_stats if stats["captures"]]
+    assert native_stats["backend"] == "cuda"
+    assert native_stats["captures"] == 1
+    assert native_stats["patched_replays"] == 31
     # Sixty-four distinct resource bindings rotate through two reusable MRU
     # executables. Counters describe only the current slot, so each slot owns
     # half of this sequence rather than reporting an aggregate of 64.
