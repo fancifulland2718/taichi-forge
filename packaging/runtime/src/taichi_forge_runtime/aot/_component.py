@@ -594,6 +594,7 @@ class Component:
             if set(plan.argument_names) != set(contract["bindings"]) | set(contract["explicit"]) | set(contract.get("local_tensor_workspaces", {})):
                 raise ValueError("Component contract does not cover its execution plan bindings")
             self._workspaces = contract.get("local_tensor_workspaces", {})
+            self._workspace_plans = {}
             used = {"resource": set(), "value": set(), "dimension": set()}
             for binding in contract["bindings"].values():
                 kind, key = binding["kind"], binding["name"]
@@ -1215,7 +1216,18 @@ class ComponentInstance:
             inputs = spec["inputs"]
             resources.append(dict(kind="ndarray", name=name, dtype=spec["dtype"],
                                   shape=list(local_workspace_shape(spec["shape"], resolve))))
-        return plan.with_argument_resources(resources) if resources else plan
+        if not resources:
+            return plan
+        # Bounds and extents were resolved for this invocation. Only the
+        # immutable description is reusable, never the prepared scratch.
+        # Retain one shape per compiler phase, even across repeated growth.
+        recent = self._component._workspace_plans
+        previous = recent.get(plan)
+        if previous is not None and previous[0] == resources:
+            return previous[1]
+        snapshot = plan.with_argument_resources(resources)
+        recent[plan] = (resources, snapshot)
+        return snapshot
 
     def initialize_state(self, *, values=None, dimensions=None, arguments=None, reset=False):
         """Run the original model initializer at a cold instance boundary.
