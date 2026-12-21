@@ -2309,6 +2309,12 @@ class ASTTransformer(Builder):
         if is_static_if:
             model_test = is_model_value(node.test.ptr)
             truth = getattr(node.test.ptr, "_uniform_truth", None) if model_test else bool(node.test.ptr)
+            if (ctx.deployment is not None and ctx.func is getattr(ctx.deployment, "kernel", None)
+                    and hasattr(ctx.deployment, "static_arms") and hasattr(node, "lineno")):
+                # Record only the original entry. Inlined helpers have their
+                # own source positions and can be invoked in several contexts.
+                arms = ctx.deployment.static_arms.setdefault((node.lineno, node.col_offset), set())
+                arms.add(truth if not model_test else None)
             if truth is not None:
                 statements = node.body if truth else node.orelse
                 guard = getattr(node, "_uniform_parent_guard", None)

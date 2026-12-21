@@ -365,6 +365,12 @@ def freeze(code, memo, component, owner, *, portable):
     if not portable and code.contract.get("model_blocks"):
         raise Unavailable("target-specific model block")
     facts = _freeze_inputs(code, memo, component, owner, portable)
+    if portable:
+        from ._package_branch_inputs import inactive_thresholds
+
+        thresholds = inactive_thresholds(code, memo)
+        if thresholds:
+            facts["inactive_thresholds"] = thresholds
     facts["maps"]["capture_source_paths"] = list(code.capture_source_paths.items())
     if code.source_selectors:
         facts["source_selectors"] = code.source_selectors

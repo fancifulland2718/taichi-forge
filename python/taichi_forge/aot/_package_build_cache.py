@@ -869,6 +869,7 @@ class PackageBuildCache:
     def restore_capture(self, compilation, component, owner, kernel, signature, resources, layouts, *, cached_entry=None):
         from taichi_forge.lang.exception import TaichiCompilationError
         from ._package_capture_cache import matches, matches_variant, thaw
+        from ._package_branch_inputs import restore_inactive
         from ._package_compilation import definition_symbol
 
         scope = compilation.capture_scope
@@ -912,10 +913,13 @@ class PackageBuildCache:
                 fixed_bindings = {} if code.fixed_groups else None
                 changes = (self.relinker.changes(facts, code, (component, owner, signature, layouts))
                            if self.relinker else None)
+                prior = None
+                if compilation.portable and not changes and facts.get("inactive_thresholds"):
+                    prior = restore_inactive(code, facts, self.capture_syntax)
                 if not matches(code, facts, entry["contract"], self.capture_syntax, component, owner,
                                signature, resources, layouts,
                                portable=compilation.portable, allocation_updates=allocation_updates,
-                               fixed_bindings=fixed_bindings, prior_syntax=changes[0] if changes else None):
+                               fixed_bindings=fixed_bindings, prior_syntax=changes[0] if changes else prior):
                     continue
                 tree_ids = []
                 if fixed_bindings is not None:
@@ -942,7 +946,11 @@ class PackageBuildCache:
                 if changes:
                     entry["contract"]["functions"] = sorted((name, ref) for (_, name), ref in code.functions.items())
                     entry["contract"]["methods"] = sorted(code.methods.items())
-                if allocation_updates or changes:
+                if allocation_updates or changes or prior:
+                    if prior:
+                        # The numerical body is unchanged, but public symbols
+                        # and the next receipt must describe the edited entry.
+                        entry["contract"]["entry"] = code.entry_definition
                     if allocation_updates:
                         # Dense descriptors are part of the entry binding. Reuse
                         # its numerical unit under the updated contract's symbol.

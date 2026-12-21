@@ -397,3 +397,69 @@ def test_helper_declaration_proof_rejects_other_changes(tmp_path):
     assert private_helpers(tmp_path, manifest, names)
     scope.pop()  # Legacy receipts have no proof for helper additions.
     assert classify(update) is None
+
+
+@pytest.mark.parametrize("loop", [False, True])
+def test_static_arm_edits_recheck_only_reachable_thresholds(tmp_path, monkeypatch, loop):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    model = src / "filter_threshold.py"
+    monkeypatch.delitem(sys.modules, model.stem, raising=False)
+    source = """import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, active: bool):
+        self.active = active
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("active", choices=(False, True))
+        scope.base = scope.field(ti.i32, shape=(), initialization="zero")
+        if self.active:
+            scope.bias = scope.field(ti.i32, shape=(), initialization="zero")
+
+    @ti.kernel
+    def read(self, x: ti.i32) -> ti.i32:
+        result = x + self.base[None]
+        if ti.static(self.active):
+            if x > LIMIT:
+                result += 10 + self.bias[None]
+        else:
+            result -= 1
+        return result
+"""
+    if loop:
+        source = source.replace("        if ti.static(self.active):", """        for j in ti.static(range(2)):
+            if ti.static(j == 0):
+                if x > LIMIT:
+                    result += 3
+        if ti.static(self.active):""")
+
+    def build(tag, limit, fresh=False):
+        model.write_text(source.replace("LIMIT", str(limit)))
+        dest = tmp_path / tag
+        cache = tmp_path / (tag + "-fresh" if fresh else "cache")
+        try:
+            ti.aot.export_package(importlib.import_module(model.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(model.stem, None)
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            for active in (False, True):
+                model_input = package.module(model.stem).Model(active)
+                expected = 5 + (3 if loop and 5 > limit else 0)
+                assert model_input.read(5) == expected + (10 * (5 > limit) if active else -1)
+        if not fresh and tag != "initial":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats.get("rebuilt_kernel") == "filter_threshold.Model.read" or (
+                stats.get("rebuilt_public_root") == model.stem
+            )
+            assert stats["unified_root_emissions"] == (2 if loop else 1)
+            assert stats["unified_capture_restores"] == (0 if loop else 1)
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    original = build("initial", 4)
+    assert build("edited", 6) == build("reference", 6, fresh=True)
+    assert build("back", 4) == original
