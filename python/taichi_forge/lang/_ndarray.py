@@ -334,6 +334,8 @@ class Ndarray:
         self._runtime_binding_token = None
         self.grad = None
         self._runtime_storage_arguments.clear()
+        # Escaped Torch views retain their own references after reset.
+        self.__dict__.pop("_torch_cuda_export", None)
 
     def _check_runtime(self):
         if self.arr is None:

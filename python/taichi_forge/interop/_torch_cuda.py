@@ -30,6 +30,14 @@ def _device(generation):
     raise RuntimeError("Torch cannot match the Forge CUDA device UUID")
 
 
+def _can_export():
+    return (
+        hasattr(_ti_core, "_torch_cuda_array_capsule")
+        and hasattr(_ti_core, "_check_torch_cuda_context")
+        and hasattr(_ti_core, "_cuda_ndarray_span")
+    )
+
+
 def capabilities():
     """Describe the borrowing contract without importing Torch or synchronizing."""
     return {
@@ -40,7 +48,7 @@ def capabilities():
         "copy_fallback": False,
         "cuda_graph_capture": False,
         "scoped_byte_dependencies": True,
-        "forge_ndarray_export": hasattr(_ti_core, "_torch_cuda_array_capsule"),
+        "forge_ndarray_export": _can_export(),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
     }
 
@@ -90,16 +98,26 @@ def torch_cuda_view(array):
 
 
 def _export(array, prog, device, torch):
-    if not hasattr(_ti_core, "_torch_cuda_array_capsule"):
+    if not _can_export():
         raise RuntimeError("The installed Forge extension lacks CUDA ndarray export")
     if not isinstance(array, _DENSE_ARRAYS):
         raise TypeError("Expected a dense Forge ndarray")
     _check_dense(array)
-    capsule = _ti_core._torch_cuda_array_capsule(prog, array.arr, device.index)
-    tensor = torch.from_dlpack(capsule)
-    if tensor.untyped_storage().resizable():
-        raise RuntimeError("Expected fixed DLPack storage for a Forge CUDA view")
-    return tensor
+    # Importing twice would give the same bytes independent Torch version
+    # counters. Keep one private base per live ndarray, never per pointer.
+    # A returned detach shares the counter but not mutable tensor metadata.
+    base = getattr(array, "_torch_cuda_export", None)
+    if base is None:
+        capsule = _ti_core._torch_cuda_array_capsule(prog, array.arr, device.index)
+        with torch.inference_mode(False):
+            tensor = torch.from_dlpack(capsule)
+        if tensor.untyped_storage().resizable():
+            raise RuntimeError("Expected fixed DLPack storage for a Forge CUDA view")
+        array._check_runtime()
+        base = array.__dict__.setdefault("_torch_cuda_export", tensor)
+    else:
+        _ti_core._check_torch_cuda_context(device.index)
+    return base.detach()
 
 
 def _resolve_arrays(values, prog, device, torch):

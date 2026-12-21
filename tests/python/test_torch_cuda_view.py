@@ -250,3 +250,32 @@ def test_forge_spectral_update_between_two_external_transforms():
             torch.fft.irfft2(torch.view_as_complex(packed), s=shape, out=y)
     expected = signal * 0.25 + signal.mean(dim=1, keepdim=True) * 0.75
     torch.testing.assert_close(_view(output), expected, atol=1e-4, rtol=1e-5)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_repeated_exports_share_torch_versions_but_not_tensor_metadata():
+    torch = _torch()
+    a = ti.ndarray(ti.f32, 8)
+    with torch.inference_mode():
+        first = _view(a)
+        first.fill_(2)
+    saved = _view(a)
+    first.set_(torch.zeros(3, device="cuda"))
+    assert _view(a).shape == (8,)
+    assert saved.data_ptr() == _view(a).data_ptr() != first.data_ptr()
+    assert not saved.is_inference()
+
+    u = torch.ones_like(saved, requires_grad=True)
+    loss = (u * saved).sum()
+    with torch.cuda.stream(torch.cuda.Stream()), ti.interop.torch_cuda_access(a) as (other,):
+        other[4:].fill_(7)
+    with pytest.raises(RuntimeError, match="version"):
+        torch.autograd.grad(loss, u)
+    torch.testing.assert_close(saved, torch.tensor([2.0] * 4 + [7.0] * 4, device="cuda"))
+
+    # A new owner has its own counter. A live alias still keeps the old bytes.
+    replacement = ti.ndarray(ti.f32, 8)
+    loss = (u * saved).sum()
+    _view(replacement).fill_(42)
+    grad, = torch.autograd.grad(loss, u)
+    torch.testing.assert_close(grad, saved)

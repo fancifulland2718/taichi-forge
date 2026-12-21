@@ -25,6 +25,16 @@ struct CudaTensorLease {
   dl::ManagedTensor tensor{};
 };
 
+void check_torch_context(int ordinal) {
+  void *current = nullptr;
+  CUDADriver::get_instance().context_get_current(&current);
+  auto &context = CUDAContext::get_instance();
+  if (!current || current != context.get_context() ||
+      ordinal != context.get_device() || context.is_vulkan_cig()) {
+    throw py::value_error("Torch and Forge must share the CUDA primary context");
+  }
+}
+
 py::capsule cuda_array_capsule(Program &program, Ndarray &array, int ordinal) {
   auto guard = program.acquire_runtime_resource_submission_guard();
   if (program.compile_config().arch != Arch::cuda) {
@@ -34,13 +44,7 @@ py::capsule cuda_array_capsule(Program &program, Ndarray &array, int ordinal) {
   program.validate_ndarrays_for_external_submission(&view, 1);
   if (array.is_host_readable())
     throw py::value_error("Host readback storage cannot be exported to Torch");
-  void *current = nullptr;
-  CUDADriver::get_instance().context_get_current(&current);
-  auto &context = CUDAContext::get_instance();
-  if (!current || current != context.get_context() ||
-      ordinal != context.get_device() || context.is_vulkan_cig()) {
-    throw py::value_error("Torch and Forge must share the CUDA primary context");
-  }
+  check_torch_context(ordinal);
   const auto type = array.get_element_data_type();
   if (type != PrimitiveType::f16 && type != PrimitiveType::f32 &&
       type != PrimitiveType::f64 && type != PrimitiveType::i8 &&
@@ -89,6 +93,7 @@ py::capsule cuda_array_capsule(Program &program, Ndarray &array, int ordinal) {
 }  // namespace
 
 void export_torch_cuda(py::module &m) {
+  m.def("_check_torch_cuda_context", &check_torch_context);
   m.def("_torch_cuda_array_capsule", &cuda_array_capsule);
   // Scheduling only. The ordinary batch retains the array for submission.
   m.def("_cuda_ndarray_span", [](lang::Program &program, lang::Ndarray &array) {
