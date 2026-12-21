@@ -54,6 +54,13 @@ Forge 0.7.3 brings shared mesh, curve and differential geometry tools to simulat
 - With `source_root` and a directory cache, exports try a local rebuild first. Arithmetic edits can replace eligible function implementations in isolation. Adding or removing modules in an isolated subpackage can trigger a local relink. Changes to return structure or resource bindings revisit affected entries. Set `TI_AOT_BUILD_LOG=1` to inspect the scope.
 - Prepare considers each argument's strides, the shape values actually read and selected scalars. Vulkan can reuse shaders across layout changes that leave selected tasks unaffected. The standalone Vulkan Runtime enables offline caching by default. Set `TI_OFFLINE_CACHE_FILE_PATH` to choose a directory or `TI_OFFLINE_CACHE=0` to disable caching. Each instance still binds its own arrays and Graph resources.
 - Fixed a Vulkan shader compilation failure when a conditional branch calls an empty helper in a unified AOT library. Live assignments in the same branch are preserved.
+- For eligible incremental builds, the exporter relinks affected callers when you extract or rename a local device helper in a bound kernel family.
+
+### Window input
+
+- GGUI events expose the device, physical code, scancode and modifier state at the time of the event. More function keys, keypad keys and mouse buttons are available. Opt in to text and repeated keys with `window.set_input_events(text=True, repeat=True)`.
+- If `window.show()` polls events for your loop, call `window.get_events(poll=False)` once per frame to avoid polling twice. Use `window.is_pressed()` for continuous movement.
+- Fixed the lifetime of the Linux display connection when a visible window follows a headless Vulkan session.
 
 ### Backend reliability and diagnostics
 
