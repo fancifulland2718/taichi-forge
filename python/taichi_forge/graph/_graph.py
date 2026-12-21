@@ -20,6 +20,7 @@ from taichi_forge._contracts import (
     STRUCTURED_CONTROL_SCHEMA_VERSION,
 )
 from taichi_forge.aot.utils import produce_injected_args_for_graph
+from taichi_forge.graph._control_policy import ControlPolicy
 from taichi_forge.graph._array_extent import ArrayExtent, private_array_shape
 from taichi_forge.lang import enums, impl, kernel_impl, ops
 from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray, StructNdarray
@@ -7714,6 +7715,7 @@ class _CompiledWhileGraphNode:
         self._last_report = None
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
         self._native_region_jit_cache = None
+        self._trial_masked_cache = None
         self._vulkan_chunk_limits = {}
         self._native_upgrade_eligible, self._native_upgrade_reason = (
             _while_upgrade_status(
@@ -7817,7 +7819,7 @@ class _CompiledWhileGraphNode:
     def supports_native_submission(self):
         return self._supports_native_submission
 
-    def run_for_submission(self, context, temporaries=None):
+    def run_for_submission(self, context, temporaries=None, *, trial=None):
         if not self.supports_native_submission:
             raise TaichiRuntimeError(
                 "Graph while submission requires a submission-capable "
@@ -7999,6 +8001,18 @@ class _CompiledWhileGraphNode:
             raise TaichiRuntimeError(
                 "Native CUDA Graph while submission requires an ndarray predicate"
             )
+        if trial is not None:
+            # Only a declined capture can fall back. The prefix and initial
+            # condition have already executed, so resume at the body only.
+            if self._trial_masked_cache is None:
+                self._trial_masked_cache = _ti_core.CompiledGraphJITCache()
+            if self._chunks[1].compiled_graph.jit_run_bounded_cuda_masked_cached(
+                context.compile_config(),
+                context.flattened_args(self.recording_runtime_arg_names),
+                self._trial_masked_cache, predicate_ndarray, self.max_iterations, True,
+            ):
+                return
+            trial.interrupt(disable=True)
         native_run = (
             self._chunks[1].compiled_graph.jit_run_bounded_cuda_masked_cached
             if self._cuda_control_lowering == "cuda_masked_bounded_graph"
@@ -8799,11 +8813,12 @@ class _CompiledWhileGraphNode:
             self._native_jit_cache.retire_snode_tree_runtime_state()
         else:
             self._native_jit_cache.clear_runtime_state()
-        if self._native_region_jit_cache is not None:
-            if preserve_executables:
-                self._native_region_jit_cache.retire_snode_tree_runtime_state()
-            else:
-                self._native_region_jit_cache.clear_runtime_state()
+        for cache in (self._native_region_jit_cache, self._trial_masked_cache):
+            if cache is not None:
+                if preserve_executables:
+                    cache.retire_snode_tree_runtime_state()
+                else:
+                    cache.clear_runtime_state()
         self._condition.invalidate_runtime(preserve_executables=preserve_executables)
         for node in self._chunks.values():
             node.invalidate_runtime(preserve_executables=preserve_executables)
@@ -8831,6 +8846,7 @@ class _CompiledWhileGraphNode:
                 self._native_jit_cache._debug_graph_stats(),
                 *condition_stats,
                 *chunk_stats,
+                *((self._trial_masked_cache._debug_graph_stats(),) if self._trial_masked_cache is not None else ()),
                 self._native_region_jit_cache._debug_graph_stats(),
             )
         if self._vulkan_nested is not None or self._cuda_nested is not None:
@@ -8862,6 +8878,7 @@ class _CompiledWhileGraphNode:
                 self._native_jit_cache._debug_graph_stats(False),
                 *condition_stats,
                 *chunk_stats,
+                *((self._trial_masked_cache._debug_graph_stats(False),) if self._trial_masked_cache is not None else ()),
                 self._native_region_jit_cache._debug_graph_stats(False),
             )
         if self._vulkan_nested is not None or self._cuda_nested is not None:
@@ -14026,6 +14043,7 @@ class _CudaWhileSubmissionRegion:
         self.nodes = (*before, control, *after)
         self.control = control
         self.last_combined = False
+        self.policy = None
         # Keep retry/capture state separate from the standalone loop: failed
         # preparation of a prefix must not poison a valid fallback body.
         if control._native_region_jit_cache is None:
@@ -14046,7 +14064,8 @@ class _CudaWhileSubmissionRegion:
     def run(self, context, temporaries=None):
         control = self.control
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
-        if predicate is not None and self.compiled_graph.jit_submit_bounded_cuda_region_cached(
+        trial = self.policy if self.policy is not None and self.policy.masked else None
+        if trial is None and predicate is not None and self.compiled_graph.jit_submit_bounded_cuda_region_cached(
             context.compile_config(),
             context.flattened_args(self.runtime_arg_names),
             control._native_region_jit_cache,
@@ -14059,13 +14078,41 @@ class _CudaWhileSubmissionRegion:
             self.last_combined = True
             return
         self.last_combined = False
-        # Failed preparation has not launched user work; retain the original
-        # submission contract when this device/binding cannot capture a region.
+        # The masked route and a declined combined capture both execute
+        # the prefix and suffix exactly once at their original boundaries.
         for node in self.nodes:
             if node is control:
-                node.run_for_submission(context, temporaries)
+                node.run_for_submission(context, temporaries, trial=trial)
             else:
                 node.run(context, temporaries)
+
+
+def _control_policy_for_submission(spec, executable):
+    if (
+        not isinstance(executable, _GraphExecutable)
+        or not executable._cuda_submission_regions
+        or spec.structured_control_count != 1
+        or spec.native_count or spec.lifetime_leases or spec.temporary_actions
+        or getattr(spec, "_complete_recipe_id", None) is not None
+        or not all(isinstance(n, (_CompiledCGraphNode, _CompiledObservationGraphNode, _CompiledWhileGraphNode))
+                   for n in spec.nodes)
+        or impl.current_cfg().debug or impl.current_cfg().kernel_profiler
+    ):
+        return None
+    region = next(n for n in executable._cuda_submission_regions if isinstance(n, _CudaWhileSubmissionRegion))
+    control = region.control
+    # Opt-in masked loops only. Bound the alternate recording independently
+    # of the native capability limit. Never replace an explicit recipe.
+    if (
+        control.lowering_mode != "auto" or not control.masked_execution
+        or control._definition_chunk_size is not None
+        or not 1 <= control.max_iterations <= 16
+        or control.max_iterations * control.dispatch_count > 64
+        or "cuda_masked_bounded_graph" not in _cuda_structured_control_routes()
+    ):
+        return None
+    region.policy = ControlPolicy()
+    return region.policy
 
 
 def _cuda_while_submission_regions(nodes, optional=()):
@@ -19759,6 +19806,7 @@ class SubmissionTicket:
         "_admission",
         "_completion",
         "_completion_observations",
+        "_control_sample",
         "_graph_token",
         "_observation",
         "_runtime_owner_retained",
@@ -19786,6 +19834,7 @@ class SubmissionTicket:
         self._admission = admission
         self._completion = completion
         self._completion_observations = tuple(completion_observations)
+        self._control_sample = None
         self._graph_token = graph_token
         self._observation = observation
         self._runtime_owner_retained = bool(runtime_owner_retained)
@@ -19823,6 +19872,7 @@ class SubmissionTicket:
         else:
             ready = self._admission._completion_done(self._completion)
         if ready:
+            self._control_sample = None
             self._observe_completion()
             if self._runtime_owner_retained:
                 self._runtime.release_runtime_submission_owner(self._completion)
@@ -19831,10 +19881,16 @@ class SubmissionTicket:
         return ready
 
     def wait(self):
+        sample = self._control_sample
+        if sample is not None:
+            self._control_sample = None
+            entered = time.perf_counter_ns()
         if self._admission is None:
             self._completion.wait()
         else:
             self._admission._completion_wait(self._completion)
+        if sample is not None:
+            sample[0].waited(sample[1], entered, time.perf_counter_ns())
         self._observe_completion()
         if self._runtime_owner_retained:
             self._runtime.release_runtime_submission_owner(self._completion)
@@ -20284,6 +20340,11 @@ class Graph:
         self._workspace_pool = self._workspace_pool_for_current_runtime()
         self._instance = self._workspace_pool.primary
         replay = self._instance._backend_executable
+        self._control_policy = (
+            _control_policy_for_submission(self._spec, self._instance._executable)
+            if self._workspace_lane_capacity == 1 and self._qualified_fusion_selector is None
+            else None
+        )
         self._optional_snapshot_workspace = (
             (
                 (isinstance(replay, _ObservationReplay) and replay.payload_without_workspace)
@@ -20962,6 +21023,8 @@ class Graph:
         with self._lifecycle_lock:
             self._check_runtime_valid()
             runtime_args, binding_version = self._snapshot_binding_source(args)
+            if self._control_policy is not None:
+                self._control_policy.interrupt()
             runtime = impl.pytaichi
             submission_state = runtime._active_graph_submissions
             if submission_state < 0:
@@ -21132,6 +21195,8 @@ class Graph:
         completion_observations = ()
         runtime_owner_retained = False
         submission_instance = self._instance
+        control_sample = control_serial = None
+        policy = self._control_policy
         workspace_lane_index = 0
         transaction = None
         try:
@@ -21177,6 +21242,12 @@ class Graph:
                     if self._qualified_fusion_selector is None
                     else self._qualified_execution_instance(runtime_args)
                 )
+                if policy is not None and not policy.disabled:
+                    if (binding_version is None or telemetry_enabled or admission is not None
+                            or workspace_lane is not None or wait_mode != "default"):
+                        policy.interrupt()
+                    else:
+                        control_serial = policy.begin(binding_version, observations, time.perf_counter_ns())
                 # Only a successful capture consumes demand. In the single
                 # automatic lane we can decide slot admission before reserving
                 # the workspace. A payload with no references to that storage
@@ -21302,7 +21373,8 @@ class Graph:
                         telemetry_recorder.capture_bounded(
                             prepared.arguments, public_args=runtime_args
                         )
-                    if observation_lease is not None:
+                    observation_lease_taken = observation_lease is not None
+                    if observation_lease_taken:
                         observation_lease.enqueue_tail_readback()
                     completion = (
                         transaction._finish_blocking()
@@ -21351,6 +21423,10 @@ class Graph:
                         )
                         observation_state = None
                     self._latest_instance = submission_instance
+                    if control_serial is not None:
+                        control_sample = policy.published(
+                            control_serial, observation_lease_taken, time.perf_counter_ns()
+                        )
                 finally:
                     submission_instance.clear_observation_buffers()
                     submission_instance.clear_temporary_buffers()
@@ -21364,6 +21440,8 @@ class Graph:
                     )
                     runtime_owner_retained = True
         except BaseException:
+            if control_serial is not None:
+                policy.interrupt()
             # A retained Python traceback otherwise keeps the native batch
             # open while lease cancellation or caller teardown tries to wait.
             # Close explicitly: inner traceback frames can also retain it.
@@ -21390,7 +21468,7 @@ class Graph:
             completion_observations = self._spec.begin_native_submission_observations(
                 completion
             )
-        return SubmissionTicket(
+        ticket = SubmissionTicket(
             completion,
             runtime,
             admission,
@@ -21402,6 +21480,8 @@ class Graph:
             runtime_owner_retained=runtime_owner_retained,
             graph_token=self._terminal_observation_token,
         )
+        ticket._control_sample = control_sample
+        return ticket
 
     def submit_batch(self, batch, *, telemetry=False):
         """Submit one certified two-invocation workload as one transaction.

@@ -88,6 +88,13 @@ def main():
                    waits=memory.internal_storage_waits, acquisitions=memory.workspace_lane_acquisitions,
                    paths=[s.last_path for s in stats.segments])
         row.update(graph.latest_observation_stats())
+        policy = graph._control_policy
+        if policy is not None:
+            row["policy"] = dict(
+                decisions=policy.decisions, masked_batches=policy.masked_batches,
+                selected=policy.selected, disabled=policy.disabled,
+                median_us=[cost / 1000 for cost in policy.costs],
+            )
         assert row["pending"] == 0
     assert len({(r["host"], r["delivered"]) for r in rows.values()}) == 1
     print(json.dumps(dict(config=vars(a), rows=rows), indent=2))
