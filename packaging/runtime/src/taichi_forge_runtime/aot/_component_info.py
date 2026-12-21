@@ -222,6 +222,21 @@ def _check_configuration(expected, configuration):
             raise ValueError(f"Component configuration {name!r} requires a different compiled variant")
 
 
+class _ContractSections:
+    """Keep a single serialized snapshot, split at compiler document boundaries."""
+
+    def __init__(self, contract, *, sort_keys=False):
+        names = sorted(contract) if sort_keys else contract
+        self._parts = {
+            name: json.dumps(contract[name], sort_keys=sort_keys)
+            for name in names
+        }
+
+    def read(self, names=None):
+        selected = self._parts if names is None else dict.fromkeys(names)
+        return {key: json.loads(self._parts[key]) for key in selected if key in self._parts}
+
+
 class ComponentInfo:
     """Immutable inspection snapshot; matching static inputs is not admission.
 
@@ -233,7 +248,8 @@ class ComponentInfo:
     def __init__(self, path, name):
         contract = _read_contract(path, name)
         self._configuration = _configuration(contract)
-        self._contract_json = json.dumps(contract, sort_keys=True)
+        self._sections = _ContractSections(contract, sort_keys=True)
+        self._input_sources_json = json.dumps(contract.get("compilation", {}).get("input_sources"))
         self._sources_json = json.dumps(contract.get("compilation", {}).get("configuration_sources"))
         self._target = contract["target"]
         self._semantic_key = contract["semantic_key"]
@@ -249,7 +265,18 @@ class ComponentInfo:
 
     @property
     def contract(self):
-        return json.loads(self._contract_json)
+        return self._sections.read()
+
+    def contract_sections(self, *names):
+        """Copy only the requested top-level keys present in the artifact."""
+        return self._sections.read(names)
+
+    def input_sources(self):
+        """Copy input provenance without decoding the compilation entries."""
+        sources = json.loads(self._input_sources_json)
+        if sources is None:
+            raise ValueError("Artifact has no input source paths; rebuild it to query model provenance")
+        return sources
 
     def configuration_sources(self):
         sources = json.loads(self._sources_json)

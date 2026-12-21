@@ -39,6 +39,16 @@ def test_component_inspection_without_native_load(tmp_path):
     with Runtime("cpu") as runtime, runtime.load_module(artifact) as loaded:
         component = loaded.component("step")
         assert component.contract == info.contract
+        for item in (info, component):
+            subset = item.contract_sections("target", "configuration", "absent")
+            assert subset == dict(target=info.target, configuration=info.contract["configuration"])
+            subset["configuration"].clear()
+            assert item.contract_sections("configuration")["configuration"] == info.contract["configuration"]
+            assert item.contract_sections() == {}
+            provenance = item.input_sources()
+            assert provenance == info.contract["compilation"]["input_sources"]
+            provenance.clear()
+            assert item.input_sources() == info.contract["compilation"]["input_sources"]
         assert component.configuration_sources() == info.configuration_sources()
         for supplied, message in (
             ({}, "configuration inputs differ"),

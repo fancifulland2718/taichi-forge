@@ -65,7 +65,7 @@ class _FamilySelection:
             if key in self._components:
                 raise ValueError("Ambiguous component family configuration")
             component = get_component(case["root"])
-            facts = component.contract
+            facts = component.contract_sections("configuration", "semantic_key", "target")
             actual = facts.get("configuration", {})
             choices = {
                 name: {static_key(read_static_key(item)) for item in spec["choices"]}
@@ -185,7 +185,8 @@ class ComponentVariants(_FamilySelection):
             kernels = set()
             for component in self._components.values():
                 kernels.update(component._plan.kernel_entries)
-                kernels.update(entry for operations in component.contract.get("field_io_bindings", {}).values()
+                fields = component.contract_sections("field_io_bindings")
+                kernels.update(entry for operations in fields.get("field_io_bindings", {}).values()
                                for entry in operations.values())
             if set(contract["exported_kernel_entries"]) != kernels:
                 raise ValueError("Component family coverage does not match its compiled closure")

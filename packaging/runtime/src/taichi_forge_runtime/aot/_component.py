@@ -12,7 +12,7 @@ from .._dimensions import (
     check_constraints, check_model_static_ranges, evaluate_extent, extent_dependencies,
     local_workspace_shape, validate_constraints, validate_extent,
 )
-from ._component_info import _read_contract, _configuration, _check_configuration, _valid_source_path
+from ._component_info import _ContractSections, _read_contract, _configuration, _check_configuration, _valid_source_path
 
 
 def _control_identity(contract):
@@ -660,7 +660,7 @@ class Component:
                 phases.append(self._replay_plan)
                 self._range_checks = _phase_range_checks(contract, phases)
             self._module, self._plan = module, plan
-            self._contract_json = json.dumps(contract)
+            self._sections = _ContractSections(contract)
             # Share validated allocation and binding facts, never an instance's
             # resolved extents or memory. Public queries still return copies.
             compilation = contract.get("compilation", {})
@@ -700,7 +700,12 @@ class Component:
     @property
     def contract(self):
         self._module._check()
-        return json.loads(self._contract_json)
+        return self._sections.read()
+
+    def contract_sections(self, *names):
+        """Copy only the requested top-level keys present in the artifact."""
+        self._module._check()
+        return self._sections.read(names)
 
     @property
     def setup_entries(self):
