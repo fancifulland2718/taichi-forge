@@ -202,7 +202,7 @@ def rebuild(work, request, recovery):
     table = state.get("value_types", {})
     changes = request.get("helper_changes")
     bound_edit = (not changes and len(helpers) == 1 and not kernels and request.get("body_only") and not request.get("structural")
-                  and not request.get("interface_edits") and not request.get("method_guard_edits"))
+                  and not request.get("interface_edits") and not request.get("method_family_edits"))
     saved = state.pop("bound_function", None)
     attempted = bound_edit and saved is not None and ".".join(saved["ident"]) == helpers[0]
     if attempted:
@@ -309,19 +309,20 @@ def rebuild(work, request, recovery):
                     return False
             modules, actions, rejected_origins = numerical_actions(old.manifest, original, deps, callees)
             all_actions = actions
-            # A bound zero-argument kernel can change its variant count when
-            # only a static predicate changes. Replace its complete receiver
-            # families using the same set-based link as an isolated root.
-            if request.get("method_guard_edits"):
+            # A predicate or a primitive argument edit can change dispatch
+            # and ABI. Re-enumerate the complete receiver families without
+            # replaying the previous signature or assuming a one-to-one map.
+            if request.get("method_family_edits"):
                 if (not request.get("body_only", True) or len(kernels) != 1 or helpers
                         or set(actions) & (functions.keys() | old.manifest["closure_entries"].keys())
-                        or any(old.manifest["entries"][s]["arguments"] for s in original)
+                        or any(a["kind"] != "value" for s in original
+                               for a in old.manifest["entries"][s]["arguments"])
                         or any(n.rsplit(".", 1)[-1] != kernels[0].rsplit(".", 1)[-1] for n in actions)):
-                    raise SliceUnavailable("Changed static guard needs a wider receiver scope")
+                    raise SliceUnavailable("Changed method family needs a wider receiver scope")
                 family_root = _root_update.independent_root(
                     old.manifest["module_roots"], old.manifest["dependencies"], changed_modules)
                 if not family_root or not all(_root_update.belongs(n, family_root) for n in actions):
-                    raise SliceUnavailable("Changed static guard crosses a public root")
+                    raise SliceUnavailable("Changed method family crosses a public root")
                 family_definitions = set(actions) | edited
                 try:
                     ownership = _root_update.plan(old, family_root, deps, family_definitions)
@@ -390,7 +391,7 @@ def rebuild(work, request, recovery):
                 modules = sorted(set(modules) | {source_module(old.manifest, owner) for name in selected_templates
                                                  for owner in functions[name]["owners"]})
         if (kernels and not helpers and not (structural or family_root or added_kernels or selected_templates)
-                and request.get("body_only") and not request.get("method_guard_edits")
+                and request.get("body_only") and not request.get("method_family_edits")
                 and not selection and set(actions).isdisjoint(old.manifest["closure_entries"])):
             from taichi_forge.aot._package_declaration_replay import select
 
@@ -471,6 +472,9 @@ def rebuild(work, request, recovery):
             current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
             if structural:
                 _restore_scalar_imports(part, current_deps, current["objects"], in_scope)
+            elif family_root and any(old.manifest["entries"][s]["arguments"] for s in original):
+                if not _root_update.complete_method_slice(old, part, actions, deps, current_deps):
+                    raise SliceUnavailable("Incomplete method family after scalar or guard edit")
             # A first use can publish the same typed calls as a cold build.
             # Existing uncovered callers would still need rebuilding after an edit.
             new_names = set(partial_state.get("value_types", ())).difference(

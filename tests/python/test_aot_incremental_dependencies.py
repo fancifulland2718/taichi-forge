@@ -92,6 +92,83 @@ def mixed(x):
         cache._module_calls(CallableDefinition(device.mixed, is_class=False), "ops", memo)
 
 
+def test_bound_scalar_edit_rebuilds_only_the_affected_family(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    model = src / "scalar_abi.py"
+    monkeypatch.delitem(sys.modules, model.stem, raising=False)
+    source = """import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, negate: bool):
+        self.negate = negate
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("negate", choices=(False, True))
+        scope.value = scope.field(ti.i64, shape=())
+
+    @ti.kernel
+    def store(self, x: ti.i32):
+        if ti.static(self.negate):
+            self.value[None] = -x
+        else:
+            self.value[None] = x
+
+    @ti.kernel
+    def read(self) -> ti.i64:
+        return self.value[None]
+"""
+
+    def build(label, dtype, value):
+        model.write_text(source.replace("x: ti.i32", "x: ti." + dtype))
+        dest = tmp_path / label
+        cache = tmp_path / ("fresh-cache" if label == "fresh" else "cache")
+        try:
+            ti.aot.export_package(importlib.import_module(model.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(model.stem, None)
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            for negate in (True, False):
+                instance = package.module(model.stem).Model(negate)
+                instance.store(value)
+                assert instance.read() == (-value if negate else value)
+        if label in ("wide", "narrow"):
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["rebuilt_kernel"] == "scalar_abi.Model.store"
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    first = build("initial", "i32", 17)
+    assert build("wide", "i64", 2**35 + 7) == build("fresh", "i64", 2**35 + 7)
+    assert build("narrow", "i32", -12) == first
+
+
+def test_method_scalar_projection_keeps_calling_convention_and_other_inputs():
+    from taichi_forge_build._kernel_edits import source_bodies
+
+    source = """import taichi_forge as ti
+class Model:
+    @ti.kernel
+    def run(self, x: ti.i32) -> ti.i64:
+        return x
+"""
+
+    def project(text):
+        outline, rows = source_bodies(text.encode(), syntax=[])
+        return outline, rows["Model.run"]
+
+    outline, row = project(source)
+    wide, edited = project(source.replace("ti.i32", "ti.i64"))
+    assert wide == outline and edited[1] != row[1] and edited[2:] != row[2:]
+    for annotation in ("other.i32", "ti.template()", "make_type()", "ti.types.vector(2, ti.i32)"):
+        assert project(source.replace("ti.i32", annotation))[0] != outline
+    for before, after in (("x:", "other:"), ("ti.i32", "ti.i32 = 1"), ("-> ti.i64", "-> ti.f32")):
+        assert project(source.replace(before, after))[0] != outline
+
+
 def test_qualified_device_helper_edit_selects_only_its_caller(tmp_path, monkeypatch):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import Runtime, load_package

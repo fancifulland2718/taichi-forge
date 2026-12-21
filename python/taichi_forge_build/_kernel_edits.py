@@ -10,6 +10,25 @@ from collections import Counter
 _SCALAR_DTYPES = frozenset("i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64".split())
 
 
+def _method_scalar_types(header, dsl):
+    """A positional primitive change requires a fresh receiver family and ABI."""
+    args = header.args
+    positional = args.posonlyargs + args.args
+    if (len(positional) < 2 or positional[0].annotation is not None or args.vararg
+            or args.kwarg or args.kwonlyargs or args.defaults):
+        return None
+    annotations = [p.annotation for p in positional[1:]]
+    if not all(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
+               and t.value.id == dsl and t.attr in _SCALAR_DTYPES for t in annotations):
+        return None
+    # Only the enclosing outline forgets the element types. The definition
+    # digest, family comparison and actual compilation retain each annotation.
+    header.args = copy.deepcopy(args)
+    for param in (header.args.posonlyargs + header.args.args)[1:]:
+        param.annotation = ast.Constant(value=b"primitive argument")
+    return [t.attr for t in annotations]
+
+
 def _array_dtypes(fn):
     for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
         annotation = arg.annotation
@@ -399,6 +418,7 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         static_owner = ((decorator.value.id, positional[0].arg)
                         if method and positional and isinstance(decorator.value, ast.Name)
                         and decorator.value.id in dsl_names else None)
+        scalar_types = _method_scalar_types(header, static_owner[0]) if static_owner and kind == "kernel" else None
         guards = []
         contract = []
         for stmt in fn.body:
@@ -415,8 +435,10 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
                     contract.append(ast.Constant(value=item))
             else:
                 contract.append(stmt)
-        if guards:
+        if guards or scalar_types:
             bodies[name].append(guards)
+        if scalar_types:
+            bodies[name].append(scalar_types)
         header.body = contract
         outside[fn] = header
     if helper_outline:
