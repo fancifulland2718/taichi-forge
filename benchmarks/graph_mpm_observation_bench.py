@@ -7,7 +7,10 @@ consumer work inside the loop (each ticket in exact, polling every eight
 steps in slow, no polling until the end in latest and snapshot). The
 hold_last control drops all but the newest exact ticket by hand. The
 before_clear and disabled cases put the observation between probe and
-clear, with and without a consumer on the same recording topology. Completion
+clear, with and without a consumer on the same recording topology. The
+segmented controls keep the same commands and bypass inline recording.
+Requested arms one capture every eight steps; idle never arms one until
+recovery. The producer still computes all probe values. Completion
 time includes a final ticket wait. Tail time is per batch, not per step.
 Post-batch drain and recovery measurements follow the final wait, outside
 the steady-state window. Recovery includes a new step, its wait and poll.
@@ -17,10 +20,12 @@ import argparse
 import json
 import random
 from time import perf_counter_ns
+from unittest.mock import patch
 
 import numpy as np
 
 import taichi_forge as ti
+from taichi_forge.graph._graph import _ObservationReplay, _queue_submission_snapshot
 from graph_mpm_replay_bench import _make_arrays, _make_kernels
 
 
@@ -83,13 +88,17 @@ def build(mode, kernels, particles, size):
         for name, dtype in (("total", ti.f32), ("vertical", ti.f32), ("generation", ti.i32)):
             bindings[name] = ti.ndarray(dtype, shape=())
         builder.dispatch(probe, *saved, *readings)
-    if mode in ("before_clear", "disabled"):
+    if mode in ("before_clear", "disabled", "segmented", "segmented_off", "requested", "idle"):
         builder.observe(*readings, name="probe")
     if mode != "snapshot":
         builder.dispatch(clear, *grid)
     if mode in ("exact", "hold_last", "slow", "latest", "snapshot"):
         builder.observe(*readings, name="probe")
-    graph = builder.compile()
+    if mode in ("segmented", "segmented_off"):
+        with patch.object(_ObservationReplay, "try_create", return_value=None):
+            graph = builder.compile()
+    else:
+        graph = builder.compile()
     return graph, graph.bind(bindings), bindings, []
 
 
@@ -99,7 +108,7 @@ def run(case, mode, rounds):
     for step in range(rounds):
         if mode in ("off", "manual"):
             ticket = graph.submit(binding)
-        elif mode == "disabled":
+        elif mode in ("disabled", "segmented_off"):
             ticket = graph.submit(binding, observations=False)
         elif mode == "hold_last":
             ticket = graph.submit(binding)
@@ -108,8 +117,11 @@ def run(case, mode, rounds):
             ticket = graph.submit(binding)
             ticket.observations()
         else:
-            ticket = graph.submit(binding, observations="latest")
-            if mode == "slow" and step % 8 == 7:
+            if mode == "requested" and step % 8 == 0:
+                graph.request_observation()
+            policy = "requested" if mode in ("requested", "idle") else "latest"
+            ticket = graph.submit(binding, observations=policy)
+            if mode in ("slow", "requested") and step % 8 == 7:
                 sample = graph.poll_observations()
                 if sample is not None:
                     assert sample.values["probe"]["generation"] == sample.index
@@ -131,8 +143,15 @@ def main():
         p.error("choose positive counts and a grid side of at least 80")
     ti.init(arch=getattr(ti, args.arch), enable_fallback=False, offline_cache=False)
     kernels = _make_kernels(ti, args.particles, args.grid)
-    modes = ["off", "manual", "exact", "hold_last", "slow", "latest", "snapshot", "before_clear", "disabled"]
-    cases = {mode: build(mode, kernels, args.particles, args.grid) for mode in modes}
+    modes = [
+        "off", "manual", "exact", "hold_last", "slow", "latest", "snapshot",
+        "before_clear", "disabled", "segmented", "segmented_off", "requested", "idle",
+    ]
+    cases, build_ms = {}, {}
+    for mode in modes:
+        start = perf_counter_ns()
+        cases[mode] = build(mode, kernels, args.particles, args.grid)
+        build_ms[mode] = (perf_counter_ns() - start) / 1e6
     samples = {mode: [] for mode in modes}
     cold = {mode: run(cases[mode], mode, 1)[1] for mode in modes}
     rng = random.Random(123)
@@ -145,6 +164,7 @@ def main():
     expected_mass = args.particles * (0.5 / args.grid) ** 2
     for mode, (graph, _, arrays, retained) in cases.items():
         row = rows[mode] = {
+            "build_ms": build_ms[mode],
             "cold_us": cold[mode],
             "p50_producer_complete_tail_us": np.median(samples[mode], axis=0).tolist(),
             "p95_producer_complete_tail_us": np.percentile(samples[mode], 95, axis=0).tolist(),
@@ -157,8 +177,11 @@ def main():
             segments=stats.cgraph_segment_count,
             compiled_tasks=stats.compiled_task_count,
         )
-        if mode == "disabled":
+        if mode in ("disabled", "segmented_off", "idle"):
             assert memory.observation_arena_slots == 0
+        if mode == "idle":
+            row.update(graph.latest_observation_stats())
+            assert row["idle"] == steps and row["pending"] == 0
         row.update(
             slots=memory.observation_arena_slots,
             observation_bytes=memory.persistent_observation_bytes,
@@ -172,13 +195,13 @@ def main():
             row["drain_us"] = (perf_counter_ns() - start) / 1000
             assert observed["generation"] == steps
             np.testing.assert_allclose(observed["total"], expected_mass, rtol=2e-4)
-        if mode in ("latest", "slow", "snapshot", "before_clear"):
+        if mode in ("latest", "slow", "snapshot", "before_clear", "segmented", "requested"):
             row["pending_before_drain"] = graph.latest_observation_stats()["pending"]
             start = perf_counter_ns()
             sample = graph.poll_observations()
             row["drain_us"] = (perf_counter_ns() - start) / 1000
             if sample is None:
-                assert mode == "slow"
+                assert mode in ("slow", "requested")
             else:
                 observed = sample.values["probe"]
                 assert observed["generation"] == sample.index
@@ -188,6 +211,9 @@ def main():
             row.update(graph.latest_observation_stats())
             assert row["pending"] == 0 and row["delivered"] > 0
             assert row["waits"] == 0
+            if mode == "requested":
+                captures = row["delivered"] + row["superseded"]
+                assert 0 < captures <= 1 + args.samples * ((args.rounds + 7) // 8)
         row["host_bytes_after_drain"] = graph.execution_stats().memory.observation_host_readback_bytes
         if mode != "off":
             assert arrays["generation"][None] == steps
@@ -203,10 +229,13 @@ def main():
         np.testing.assert_allclose(x, reference, atol=1e-4, rtol=0)
     np.testing.assert_allclose(rows["latest"]["vertical"], rows["snapshot"]["vertical"], atol=1e-4)
     # Do this only after comparing final states at the same physics step.
-    for mode in ("slow", "latest", "snapshot", "before_clear"):
+    for mode in ("slow", "latest", "snapshot", "before_clear", "segmented", "requested", "idle"):
         graph, binding, _, _ = cases[mode]
+        policy = "requested" if mode in ("requested", "idle") else "latest"
         start = perf_counter_ns()
-        ticket = graph.submit(binding, observations="latest")
+        if policy == "requested":
+            graph.request_observation()
+        ticket = graph.submit(binding, observations=policy)
         ticket.wait()
         fresh = graph.poll_observations()
         rows[mode]["recovery_us"] = (perf_counter_ns() - start) / 1000
@@ -215,6 +244,33 @@ def main():
         np.testing.assert_allclose(fresh.values["probe"]["total"], expected_mass, rtol=2e-4)
         assert graph.latest_observation_stats()["pending"] == 0
         assert graph.execution_stats().memory.observation_arena_waits == 0
+    # A separate device window after timing and numerical validation. Compare
+    # matching capture decisions, not just the number of user tickets.
+    for mode in ("before_clear", "segmented", "disabled", "segmented_off", "requested", "idle"):
+        graph, binding, _, _ = cases[mode]
+        policy = {
+            "before_clear": "latest", "segmented": "latest",
+            "requested": "requested", "idle": "requested",
+        }.get(mode, False)
+        if mode == "requested":
+            graph.request_observation()
+        before = _queue_submission_snapshot()
+        waits = ti.runtime.stats().synchronization.backend_waits
+        ticket = graph.submit(binding, observations=policy)
+        returned = ti.runtime.stats().synchronization.backend_waits
+        ticket.wait()
+        complete = ti.runtime.stats().synchronization.backend_waits
+        after = _queue_submission_snapshot()
+        if before is not None and after is not None:
+            rows[mode]["device_window"] = {key: after[key] - value for key, value in before.items()}
+        if None not in (waits, returned, complete):
+            rows[mode].update(submit_waits=returned - waits, tail_waits=complete - returned)
+        sample = graph.poll_observations()
+        if mode in ("before_clear", "segmented", "requested"):
+            assert sample.sequence == ticket.sequence
+            assert sample.values["probe"]["generation"] == steps + 2
+        else:
+            assert sample is None
     print(json.dumps(dict(config=vars(args), rows=rows), indent=2))
 
 
