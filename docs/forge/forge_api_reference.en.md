@@ -3364,13 +3364,28 @@ if sample is not None:
 ```
 
 With no request, submission skips the slot, packing and readback.
-Payload kernels, including explicit reductions, still run. Flat CUDA
-and Vulkan Graphs with regular scalar and ndarray dispatches can record
+Flat CUDA and Vulkan Graphs with regular scalar and ndarray dispatches can record
 the payload and ordered snapshots together. The runtime selects a
 payload-only replay when skipping capture. To bound cache cost, each
 workspace lane lazily creates a capture cache per used slot only for
 rings of up to four slots. Larger rings retain separate packing, as do
 structured control, native providers and specialized recipes.
+
+On this combined replay path, a skipped capture may also omit a reduction
+that writes only Graph-private scalars created with `private_ndarray`.
+Each destination must be initialized unconditionally before any read or
+control flow, and only later snapshots may use it. The runtime also checks
+for visible effects and requires the same input symbols on retained commands.
+A public output, an accumulator, an earlier observation or a current-step
+reader keeps the producer live. For example, a grid probe may disappear
+while the grid clear after it still runs. Adding a solver read of the probe
+restores the reduction even when display requests stop.
+
+If the remaining commands use no private workspace, the default single
+automatic lane can skip acquisition on that step. The next capture still
+respects the previous owner's completion. Explicit lane selection,
+`workspace_saturation="raise"`, telemetry and other live workspace users
+retain their admission checks.
 
 Both Graph-owned modes require completion-attached readback. They may reclaim
 a completed Graph-owned sample. With no reusable slot they skip capture
