@@ -5996,6 +5996,12 @@ def _snapshot_only_dispatches(spec):
             for name in node.runtime_arg_names:
                 first_snapshot.setdefault(name, position)
             continue
+        if _is_structured_control_node(node):
+            # Never reason about iteration counts here. The complete region,
+            # including its condition and every arm, is a potential reader.
+            for name in node.recording_runtime_arg_names:
+                uses[name] = uses.get(name, 0) + 1
+            continue
         effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
         for dispatch, ir in zip(node.recording_dispatches, effects):
             records.append((position, dispatch, ir))
@@ -6035,6 +6041,52 @@ def _snapshot_only_dispatches(spec):
     return skip if len(skip) < len(records) else set()
 
 
+def _plain_snapshot_segment(node):
+    return not (
+        not isinstance(node, _CompiledCGraphNode)
+        or node.source_native_count
+        or node.parallel_dispatch_groups
+        or node.composer_applied_groups
+        or not node.recording_dispatches
+        or len(node.recording_dispatches) != node.dispatch_count
+        or any(
+            not isinstance(ir, DispatchNode) or ir.bounded_domain is not None
+            for ir in _recording_dispatch_ir_nodes(node, node.dispatch_count)
+        )
+        or any(
+            dispatch.dispatch_packet is not None
+            or any(arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR) for arg in dispatch.args)
+            for dispatch in node.recording_dispatches
+        )
+    )
+
+
+def _optional_control_segments(spec):
+    """Omit only whole, independently validated probe segments outside control."""
+    if (
+        not spec.supports_native_structured_submission
+        or not spec.observation_count
+        or not spec.fixed_runtime_args
+        or spec.native_count
+        or spec.temporary_actions
+        or spec.lifetime_leases
+        or spec.max_structured_depth != 1
+        or getattr(spec, "_complete_recipe_id", None) is not None
+        or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
+        or any(not isinstance(v, GraphOwnedNdarray) for v in spec.fixed_runtime_args.values())
+    ):
+        return ()
+    segments = []
+    for node in spec.nodes:
+        if isinstance(node, _CompiledObservationGraphNode) or _is_structured_control_node(node):
+            continue
+        if not _plain_snapshot_segment(node):
+            return ()
+        segments.append(node)
+    skip = _snapshot_only_dispatches(spec)
+    return tuple(node for node in segments if all(id(d) in skip for d in node.recording_dispatches))
+
+
 class _ObservationReplay:
     """Record an ordered payload with and without its inline snapshot dispatches."""
 
@@ -6051,27 +6103,11 @@ class _ObservationReplay:
             )
         ):
             return None
-        for node in spec.nodes:
-            if isinstance(node, _CompiledObservationGraphNode):
-                continue
-            if (
-                not isinstance(node, _CompiledCGraphNode)
-                or node.source_native_count
-                or node.parallel_dispatch_groups
-                or node.composer_applied_groups
-                or not node.recording_dispatches
-                or len(node.recording_dispatches) != node.dispatch_count
-                or any(
-                    not isinstance(ir, DispatchNode) or ir.bounded_domain is not None
-                    for ir in _recording_dispatch_ir_nodes(node, node.dispatch_count)
-                )
-                or any(
-                    dispatch.dispatch_packet is not None
-                    or any(arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR) for arg in dispatch.args)
-                    for dispatch in node.recording_dispatches
-                )
-            ):
-                return None
+        if any(
+            not isinstance(node, _CompiledObservationGraphNode) and not _plain_snapshot_segment(node)
+            for node in spec.nodes
+        ):
+            return None
         # An exclusive private probe already orders captures. For large
         # rings, patch a single capture cache under that lease instead of
         # allocating one replay per slot. Keep unrelated graphs segmented.
@@ -14027,13 +14063,14 @@ class _CudaWhileSubmissionRegion:
                 node.run(context, temporaries)
 
 
-def _cuda_while_submission_regions(nodes):
+def _cuda_while_submission_regions(nodes, optional=()):
     if impl.current_cfg().arch != _ti_core.Arch.cuda:
         return ()
 
     def plain(node):
         return (
             isinstance(node, _CompiledCGraphNode)
+            and node not in optional
             and node.dispatch_count > 0
             and len(node.recording_dispatches) == node.dispatch_count
             and not node.source_native_count
@@ -14118,7 +14155,28 @@ class _GraphExecutable:
 
         for node in self.spec.nodes:
             flatten(node)
-        self._cuda_submission_regions = _cuda_while_submission_regions(flattened)
+        # Keep the conditional region's cache and capture topology invariant.
+        # Only an optional external segment may be absent on a submission.
+        optional = _optional_control_segments(spec)
+        self._cuda_submission_regions = _cuda_while_submission_regions(flattened, optional)
+        self._idle_regions = ()
+        self._idle_steps = ()
+        self.payload_without_workspace = False
+        if optional:
+            retained = tuple(
+                node for node in flattened
+                if node not in optional and not isinstance(node, _CompiledObservationGraphNode)
+            )
+            self.payload_without_workspace = not any(
+                spec.fixed_runtime_args.keys() & node.recording_runtime_arg_names for node in retained
+            )
+            if self._cuda_submission_regions:
+                self._idle_regions = tuple(
+                    node for node in self._cuda_submission_regions
+                    if node not in optional and not isinstance(node, _CompiledObservationGraphNode)
+                )
+            else:
+                self._idle_steps = self._build_submission_steps(retained)
 
     def _build_submission_steps(self, nodes):
         steps = []
@@ -14209,8 +14267,12 @@ class _GraphExecutable:
                 reuse_publications=prepared.reuse_publications,
             )
         try:
+            idle = (
+                telemetry is None and (self._idle_regions or self._idle_steps)
+                and self.spec.observation_nodes[0]._active_buffers is _SKIP_OBSERVATION
+            )
             if telemetry is None and self._cuda_submission_regions:
-                for node in self._cuda_submission_regions:
+                for node in (self._idle_regions if idle else self._cuda_submission_regions):
                     if _is_structured_control_node(node):
                         node.run_for_submission(context, temporaries)
                     else:
@@ -14220,7 +14282,7 @@ class _GraphExecutable:
                 run,
                 telemetry_entries,
                 reversed_telemetry_entries,
-            ) in self._submission_steps:
+            ) in (self._idle_steps if idle else self._submission_steps):
                 if telemetry is None or not telemetry_entries:
                     run(context, temporaries)
                     continue
@@ -20191,8 +20253,11 @@ class Graph:
         self._instance = self._workspace_pool.primary
         replay = self._instance._backend_executable
         self._optional_snapshot_workspace = (
-            isinstance(replay, _ObservationReplay)
-            and replay.payload_without_workspace
+            (
+                (isinstance(replay, _ObservationReplay) and replay.payload_without_workspace)
+                or (isinstance(self._instance._executable, _GraphExecutable)
+                    and self._instance._executable.payload_without_workspace)
+            )
             and self._workspace_lane_capacity == 1
             and self._workspace_saturation == "wait"
             and self._qualified_fusion_selector is None
