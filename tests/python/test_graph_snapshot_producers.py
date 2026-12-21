@@ -56,7 +56,7 @@ def _build(kernel, *, public=False, reader=False, previous=False, capacity=1):
         total = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "total", ti.i32, ndim=0)
         args["total"] = ti.ndarray(ti.i32, shape=())
     else:
-        total = builder.private_ndarray("total", ti.i32, (), exclusive_submission=False)
+        total = builder.private_ndarray("total", ti.i32, ())
     # The first observation may expose the previous invocation's last store.
     if previous:
         builder.dispatch(_increment, x)

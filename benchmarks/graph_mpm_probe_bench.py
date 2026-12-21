@@ -69,10 +69,9 @@ def build(mode, kernels, particles, size):
         if mode == "public":
             total, vertical = port("total"), port("vertical")
         else:
-            # This benchmark uses one ordered queue. Both scalars are
-            # overwritten before use, including on empty grids.
+            # Keep the default exclusive lifetime for all mutable storage.
             total, vertical = (
-                builder.private_ndarray(name, ti.f32, (), exclusive_submission=False)
+                builder.private_ndarray(name, ti.f32, ())
                 for name in ("total", "vertical")
             )
         builder.dispatch(measure, *grid, total, vertical)
@@ -84,14 +83,22 @@ def build(mode, kernels, particles, size):
     return graph, graph.bind(args), args
 
 
-def batch(case, start, length, period, collected):
+def batch(case, start, length, period, collected, requested=False):
     graph, binding, _ = case
     begin = perf_counter_ns()
     for index in range(start, start + length):
         read = bool(period and index % period == 0)
-        ticket = graph.submit(binding, observations=read)
+        if requested and read:
+            graph.request_observation()
+        ticket = graph.submit(binding, observations="requested" if requested else read)
         if read:
-            values = ticket.observations()["probe"]
+            if requested:
+                ticket.wait()
+                sample = graph.poll_observations()
+                assert sample.sequence == ticket.sequence
+                values = sample.values["probe"]
+            else:
+                values = ticket.observations()["probe"]
             assert values["step"] == index
             collected.append((values["total"], values["vertical"]))
     submitted = perf_counter_ns()
@@ -106,6 +113,7 @@ def main():
     parser.add_argument("--grid", type=int, default=128)
     parser.add_argument("--particles", type=int, default=4096)
     parser.add_argument("--period", type=int, default=8)
+    parser.add_argument("--requested", action="store_true", help="Arm demand on the same exact schedule")
     parser.add_argument("--samples", type=int, default=9)
     parser.add_argument("--rounds", type=int, default=24)
     opts = parser.parse_args()
@@ -127,7 +135,8 @@ def main():
         for mode in modes:
             period = 0 if mode == "hand" else opts.period
             samples[mode].append(batch(
-                cases[mode], 2 + iteration * opts.rounds, opts.rounds, period, values[mode]
+                cases[mode], 2 + iteration * opts.rounds, opts.rounds, period, values[mode],
+                requested=opts.requested and mode != "hand",
             ))
     steps = 1 + opts.samples * opts.rounds
     expected = opts.particles * (0.5 / opts.grid) ** 2
@@ -157,7 +166,9 @@ def main():
             np.testing.assert_allclose(values[mode], values["public"], rtol=2e-4, atol=1e-5)
         memory = graph.execution_stats().memory
         row.update(samples=len(values[mode]), host_bytes=memory.observation_host_readback_bytes,
-                   waits=memory.observation_arena_waits, persistent_bytes=memory.persistent_bytes)
+                   waits=memory.observation_arena_waits, persistent_bytes=memory.persistent_bytes,
+                   internal_waits=memory.internal_storage_waits, internal_reuses=memory.internal_storage_reuses,
+                   workspace_acquisitions=memory.workspace_lane_acquisitions)
         assert row["host_bytes"] == 12 * len(values[mode])
         # Separate diagnostic window. Check both paths on the same executable.
         graph.submit(binding, observations=False).wait()
