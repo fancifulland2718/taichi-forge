@@ -329,3 +329,54 @@ def test_packed_physical_word_effects(tmp_path, layout, word_bits):
         assert any(op == 71 and a[0] == var and a[1] == 23 for op, a in ops)
         if kernel["name"] == "copyback":
             assert any(op == 230 for op, _ in ops) == (layout != "packed")  # OpAtomicCompareExchange
+
+
+@pytest.mark.parametrize("dtype", [ti.i8, ti.u8, ti.i16, ti.u16, ti.f16, ti.i64, ti.u64, ti.f64])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_dense_coherence_storage_width(tmp_path, dtype):
+    width = 1 if dtype in (ti.i8, ti.u8) else 2 if dtype in (ti.i16, ti.u16, ti.f16) else 8
+    caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+    required = [f"spirv_has_int{8 * width}"]
+    if width < 4:
+        required.append(f"spirv_has_int{8 * width}_storage")
+    if dtype in (ti.f16, ti.f64):
+        required.append(f"spirv_has_float{8 * width}")
+    if not all(caps.get(cap) for cap in required):
+        pytest.skip(f"requires {required}")
+    n = 257
+    x, src = ti.field(dtype), ti.field(dtype)
+    y, bias = ti.field(ti.i32), ti.field(ti.i32)
+    ti.root.dense(ti.i, n).place(x, y, src, bias)
+
+    @ti.kernel
+    def initialize():
+        for i in range(n):
+            src[i] = ti.cast(i % 61, dtype)
+            bias[i] = i * 3
+
+    @ti.kernel
+    def mixed_width():
+        for i in range(n):
+            x[i] = ti.cast(i % 31, dtype)
+            y[i] = ti.cast(x[i], ti.i32) + ti.cast(src[(i + 1) % n], ti.i32) + bias[i]
+
+    initialize()
+    mixed_width()
+    a = np.arange(n)
+    np.testing.assert_array_equal(y.to_numpy(), a % 31 + np.roll(a % 61, -1) + 3 * a)
+    module = ti.aot.Module(ti.vulkan, caps=required)
+    module.add_kernel(mixed_width)
+    module.save(str(tmp_path))
+    (path,) = tmp_path.glob("mixed_width*.spv")
+    ops = list(_instructions(path))
+    # Follow OpVariable -> OpTypePointer -> OpTypeStruct -> ArrayStride.
+    coherent = {a[0] for op, a in ops if op == 71 and a[1] == 23}
+    readonly = {a[0] for op, a in ops if op == 71 and a[1] == 24}
+    assert coherent.isdisjoint(readonly)
+    types = {a[1]: a[0] for op, a in ops if op == 59}
+    pointee = {a[0]: a[2] for op, a in ops if op == 32}
+    members = {a[0]: a[1] for op, a in ops if op == 30 and len(a) == 2}
+    strides = {a[0]: a[2] for op, a in ops if op == 71 and a[1] == 6}
+    for variables in (coherent, readonly):
+        assert len(variables) == 2
+        assert {strides[members[pointee[types[v]]]] for v in variables} == {width, 4}

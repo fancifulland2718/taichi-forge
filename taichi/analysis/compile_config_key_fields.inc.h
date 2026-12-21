@@ -168,7 +168,7 @@
     CACHE_VALUE(std::string("spirv-integral-pow-v1"));
     if (config.arch == Arch::vulkan) {
       // The shader and its extra read-only root binding must travel together.
-      CACHE_VALUE(std::string("vulkan-dense-readonly-bindings-v1"));
+      CACHE_VALUE(std::string("vulkan-dense-readonly-bindings-v2"));
       CACHE_VALUE(std::string("vulkan-packed-word-effects-v1"));
       CACHE_VALUE(std::string("vulkan-whole-workgroup-launch-v1"));
       CACHE_OPTIONAL_FLAG(vulkan_cas32_add_zero);
