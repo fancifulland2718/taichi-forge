@@ -5475,6 +5475,112 @@ class TaskCodegen : public IRVisitor {
     ir_->register_value(stmt->raw_name(), val);
   }
 
+  // Each physical invocation can combine its grid-stride iterations before
+  // publishing a single atomic. Require at least four iterations per lane and
+  // leave headroom for the final signed index increment, including rounding
+  // the grid up to a whole workgroup.
+  AtomicOpStmt *find_integer_reduction(const OffloadedStmt *task) const {
+    constexpr int min_count = 4 * kMaxNumThreadsGridStrideLoop;
+    if (arch_ != Arch::vulkan || !task->const_begin || !task->const_end ||
+        task->begin_stmt || task->end_stmt || task->begin_value < 0 ||
+        task->end_value > INT32_MAX / 2 ||
+        int64_t(task->end_value) - task->begin_value < min_count ||
+        task->one_to_one || task->host_block_dim || task->block_dim < 32 ||
+        task->reversed || task->is_bit_vectorized || task->external_shared_staged ||
+        task->tls_prologue || task->tls_epilogue || task->bls_prologue ||
+        task->bls_epilogue || task->mesh_prologue)
+      return nullptr;
+
+    const auto dense_place = [](Stmt *ptr) -> const SNode * {
+      auto *field = ptr->cast<GetChStmt>();
+      const auto *leaf = field ? field->output_snode : nullptr;
+      if (!leaf || !leaf->is_place() || !leaf->is_path_all_dense ||
+          leaf->is_bit_level || field->is_bit_vectorized ||
+          field->ret_type.ptr_removed() != leaf->dt)
+        return nullptr;
+      return leaf;
+    };
+    AtomicOpStmt *update = nullptr;
+    for (const auto &owned : task->body->statements) {
+      auto *item = owned.get();
+      if (auto *atomic = item->cast<AtomicOpStmt>()) {
+        if (update || atomic->is_reduction)
+          return nullptr;
+        auto dt = atomic->dest->element_type().ptr_removed();
+        if (dt != PrimitiveType::i32 && dt != PrimitiveType::u32)
+          return nullptr;
+        if (auto *slot = atomic->dest->cast<GlobalTemporaryStmt>()) {
+          if (slot->offset % 4 != 0)
+            return nullptr;
+        } else {
+          auto *target = dense_place(atomic->dest);
+          if (!target || !target->is_scalar())
+            return nullptr;
+        }
+        update = atomic;
+        continue;
+      }
+      // Neither the old value nor an intermediate result may be observed.
+      // Only direct loads of non-scalar dense places are allowed, so neither
+      // a scalar field nor a global temporary can alias any input.
+      for (int i = 0; i < item->num_operands(); ++i) {
+        if (item->operand(i) && item->operand(i)->is<AtomicOpStmt>())
+          return nullptr;
+      }
+      if (auto *load = item->cast<GlobalLoadStmt>()) {
+        const auto *src = dense_place(load->src);
+        if (!src || src->is_scalar())
+          return nullptr;
+      } else if (auto *lookup = item->cast<SNodeLookupStmt>()) {
+        if (!lookup->snode->is_path_all_dense)
+          return nullptr;
+      } else if (!item->is<ConstStmt>() && !item->is<LoopIndexStmt>() &&
+                 !item->is<GetRootStmt>() && !item->is<GetChStmt>() &&
+                 !item->is<GlobalTemporaryStmt>() && !item->is<LinearizeStmt>() &&
+                 !item->is<UnaryOpStmt>() && !item->is<BinaryOpStmt>() &&
+                 !item->is<TernaryOpStmt>()) {
+        // Reject control flow, stores, calls, random or lane-sensitive ops.
+        return nullptr;
+      }
+    }
+    if (!update)
+      return nullptr;
+    switch (update->op_type) {
+      case AtomicOpType::add:
+      case AtomicOpType::sub:
+      case AtomicOpType::min:
+      case AtomicOpType::max:
+      case AtomicOpType::bit_and:
+      case AtomicOpType::bit_or:
+      case AtomicOpType::bit_xor:
+        return update;
+      default:
+        return nullptr;
+    }
+  }
+
+  spirv::Value combine_integer(AtomicOpType op, spirv::Value data) {
+    const auto &acc = integer_accumulator_;
+    switch (op) {
+      // For subtraction, sum the operands modulo 2^32 and subtract once.
+      case AtomicOpType::add:
+      case AtomicOpType::sub:
+        return ir_->add(acc, data);
+      case AtomicOpType::min:
+        return ir_->select(ir_->lt(data, acc), data, acc);
+      case AtomicOpType::max:
+        return ir_->select(ir_->lt(acc, data), data, acc);
+      case AtomicOpType::bit_and:
+        return ir_->make_value(spv::OpBitwiseAnd, data.stype, acc, data);
+      case AtomicOpType::bit_or:
+        return ir_->make_value(spv::OpBitwiseOr, data.stype, acc, data);
+      case AtomicOpType::bit_xor:
+        return ir_->make_value(spv::OpBitwiseXor, data.stype, acc, data);
+      default:
+        TI_NOT_IMPLEMENTED
+    }
+  }
+
   bool can_group_scalar_minmax(AtomicOpStmt *stmt) {
     // The size floor keeps short kernels on the original path. Only consider
     // statically large dense launches that would otherwise use software CAS.
@@ -5706,6 +5812,19 @@ class TaskCodegen : public IRVisitor {
           data = ir_->make_value(spv::OpBitcast, ret_type, data);
         }
 
+        spirv::Label done;
+        if (stmt == integer_reduction_) {
+          // Only the last visit publishes. Retain the original pointer,
+          // barrier, device scope and atomic opcode on that path.
+          integer_partial_ = combine_integer(stmt->op_type, data);
+          data = integer_partial_;
+          auto update = ir_->new_label();
+          done = ir_->new_label();
+          ir_->make_inst(spv::OpSelectionMerge, done,
+                         spv::SelectionControlMaskNone);
+          ir_->make_inst(spv::OpBranchConditional, integer_last_, update, done);
+          ir_->start_label(update);
+        }
         // Semantics = (UniformMemory 0x40) | (AcquireRelease 0x8)
         ir_->make_inst(
             spv::OpMemoryBarrier, ir_->const_i32_one_,
@@ -5715,6 +5834,11 @@ class TaskCodegen : public IRVisitor {
         val = ir_->make_value(op, ret_type, addr_ptr,
                               /*scope=*/ir_->const_i32_one_,
                               /*semantics=*/ir_->const_i32_zero_, data);
+        if (stmt == integer_reduction_) {
+          ir_->make_inst(spv::OpBranch, done);
+          ir_->start_label(done);
+          return;
+        }
 
         if (val.stype.id != ret_type.id) {
           val = ir_->make_value(spv::OpBitcast, ret_type, val);
@@ -6330,7 +6454,9 @@ class TaskCodegen : public IRVisitor {
           ir_->i32_type(), stmt->begin_value, false);  // Named Constant
       total_elems = ir_->int_immediate_number(ir_->i32_type(), num_elems,
                                               false);  // Named Constant
-      task_attribs_.advisory_total_num_threads = num_elems;
+      integer_reduction_ = find_integer_reduction(stmt);
+      task_attribs_.advisory_total_num_threads =
+          integer_reduction_ ? kMaxNumThreadsGridStrideLoop : num_elems;
     } else {
       spirv::Value end_expr_value;
       // Each bound can independently be constant, immutable, or a device
@@ -6431,6 +6557,22 @@ class TaskCodegen : public IRVisitor {
     spirv::PhiValue loop_var = ir_->make_phi(begin_.stype, 2);
     ir_->register_value("ii", loop_var);
     loop_var.set_incoming(0, begin_, init_label);
+    if (integer_reduction_) {
+      auto dt = integer_reduction_->dest->element_type().ptr_removed();
+      auto type = ir_->get_primitive_type(dt);
+      auto op = integer_reduction_->op_type;
+      int64_t identity = 0;
+      if (op == AtomicOpType::bit_and)
+        identity = -1;
+      if (op == AtomicOpType::min)
+        identity = is_signed(dt) ? INT32_MAX : int64_t(UINT32_MAX);
+      if (op == AtomicOpType::max && is_signed(dt))
+        identity = INT32_MIN;
+      integer_accumulator_ = ir_->make_phi(type, 2);
+      integer_accumulator_.set_incoming(
+          0, ir_->int_immediate_number(type, identity), init_label);
+      integer_last_ = ir_->ge(ir_->add(loop_var, total_invocs), end_);
+    }
     spirv::Value loop_cond = ir_->lt(loop_var, end_);
     ir_->make_inst(spv::OpLoopMerge, merge_label, continue_label,
                    spv::LoopControlMaskNone);
@@ -6451,6 +6593,8 @@ class TaskCodegen : public IRVisitor {
     spirv::Value next_value =
         stmt->one_to_one ? end_ : ir_->add(loop_var, total_invocs);
     loop_var.set_incoming(1, next_value, ir_->current_label());
+    if (integer_reduction_)
+      integer_accumulator_.set_incoming(1, integer_partial_, ir_->current_label());
     ir_->make_inst(spv::OpBranch, head_label);
 
     // loop merge
@@ -8543,6 +8687,10 @@ class TaskCodegen : public IRVisitor {
   OffloadedStmt *const task_ir_;  // not owned
   bool scalar_reduction_checked_{false};
   AtomicOpStmt *scalar_reduction_{nullptr};
+  AtomicOpStmt *integer_reduction_{nullptr};
+  spirv::PhiValue integer_accumulator_;
+  spirv::Value integer_partial_;
+  spirv::Value integer_last_;
   const std::vector<CompiledSNodeStructs> &compiled_structs_;
   const std::unordered_map<int, int> &snode_to_root_;
   const ShaderBodyPlans &body_plans_;

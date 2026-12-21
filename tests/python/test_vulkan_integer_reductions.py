@@ -1,0 +1,224 @@
+"""Vulkan grid-stride reductions must preserve integer bits and visible atomics."""
+
+import shutil
+import subprocess
+
+import numpy as np
+import pytest
+
+import taichi_forge as ti
+from tests import test_utils
+
+
+GRID = 131072
+COUNT = 4 * GRID + 3
+
+
+def export(kernel, directory, *args):
+    manifest = ti.tools.export_vulkan_kernel(
+        kernel, *args, directory=directory, validate=bool(shutil.which("spirv-val"))
+    )
+    return manifest["metadata"]["kernel_attribs"]["tasks_attribs"]
+
+
+@pytest.mark.parametrize("unsigned", [False, True])
+@pytest.mark.parametrize("name", ["add", "sub", "min", "max", "and", "or", "xor"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_integer_grid_reduction(tmp_path, unsigned, name):
+    dtype = ti.u32 if unsigned else ti.i32
+    host = np.uint32 if unsigned else np.int32
+    inputs = ti.field(dtype, shape=COUNT)
+    total = ti.field(dtype, shape=())
+    op = getattr(ti, "atomic_" + name)
+    combine = {
+        "add": np.add,
+        "sub": np.subtract,
+        "min": np.minimum,
+        "max": np.maximum,
+        "and": np.bitwise_and,
+        "or": np.bitwise_or,
+        "xor": np.bitwise_xor,
+    }[name]
+
+    @ti.kernel
+    def reduce():
+        for i in range(7, COUNT + 7):
+            op(total[None], inputs[i - 7])
+
+    directory = tmp_path / "shader"
+    (task,) = export(reduce, directory)
+    assert task["advisory_total_num_threads"] == GRID
+    if shutil.which("spirv-dis"):
+        (shader,) = directory.glob("*.spv")
+        text = subprocess.check_output(["spirv-dis", str(shader)], text=True)
+        assert "OpMemoryBarrier" in text
+        assert text.count("OpAtomic") == 1
+        assert "OpGroupNonUniform" not in text
+
+    # Nonzero seeds, wraparound, and a winner only in the partial last stride.
+    values = np.random.default_rng(61).integers(0, 2**32, COUNT, dtype=np.uint32).view(host)
+    values[-1] = np.iinfo(host).min if name == "min" else np.iinfo(host).max
+    if name in ("or", "and"):
+        bits = values.view(np.uint32)
+        bits[:-1] = bits[:-1] & 0x7FFFFFFF if name == "or" else bits[:-1] | 0x80000000
+        bits[-1] = 0x80000000 if name == "or" else 0x7FFFFFFF
+    inputs.from_numpy(values)
+    initial = np.uint32(0xD5123456 if name == "and" else 0x61234567).view(host)
+    total[None] = int(initial)
+    partial = (np.add if name == "sub" else combine).reduce(values, dtype=host)
+    expected = initial
+    for _ in range(2):
+        reduce()
+        expected = combine(expected, partial, dtype=host)
+        assert total[None] == int(expected)
+
+    # A zero initializer for min (or for a negative signed max) is invalid.
+    if name in ("min", "max"):
+        extreme = np.iinfo(host).max if name == "min" else np.iinfo(host).min
+        inputs.fill(int(extreme))
+        total[None] = int(extreme)
+        reduce()
+        assert total[None] == int(extreme)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_integer_reduction_fallbacks(tmp_path):
+    target = ti.field(ti.i32, ())
+    second = ti.field(ti.i32, ())
+    tickets = ti.field(ti.i32, COUNT)
+    bins = ti.field(ti.i32, 2)
+
+    @ti.kernel
+    def issue():
+        for i in range(COUNT):
+            tickets[i] = ti.atomic_add(target[None], 1)
+
+    @ti.kernel
+    def scatter():
+        for i in range(COUNT):
+            bins[i & 1] += 1
+
+    @ti.kernel
+    def two_updates():
+        for i in range(COUNT):
+            target[None] += 1
+            second[None] += i & 1
+
+    @ti.kernel
+    def masked():
+        for i in range(COUNT):
+            if (i & 1) != 0:
+                target[None] += 1
+
+    @ti.kernel
+    def sized(n: ti.template()):
+        for i in range(n):
+            target[None] += 1
+
+    for kernel in (issue, scatter, two_updates, masked):
+        (task,) = export(kernel, tmp_path / kernel.__name__)
+        assert task["advisory_total_num_threads"] == COUNT
+    for n in (4 * GRID - 1, 4 * GRID):
+        (task,) = export(sized, tmp_path / str(n), n)
+        assert task["advisory_total_num_threads"] == (n if n < 4 * GRID else GRID)
+        target[None] = 23
+        sized(n)
+        assert target[None] == n + 23
+
+    target[None] = 0
+    issue()
+    np.testing.assert_array_equal(np.sort(tickets.to_numpy()), np.arange(COUNT))
+    scatter()
+    np.testing.assert_array_equal(bins.to_numpy(), [(COUNT + 1) // 2, COUNT // 2])
+    two_updates()
+    masked()
+    assert target[None] == 2 * COUNT + COUNT // 2
+    assert second[None] == COUNT // 2
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_integer_temporary_grid_reduction(tmp_path):
+    inputs = ti.field(ti.i32, COUNT)
+    target = ti.field(ti.i32, ())
+
+    @ti.kernel
+    def returned(seed: ti.i32) -> ti.i32:
+        result = seed
+        ti.loop_config(block_dim=256)
+        for i in range(COUNT):
+            result += inputs[i]
+        return result
+
+    @ti.kernel
+    def mixed() -> ti.i32:
+        result = 0
+        for i in range(COUNT):
+            result += inputs[i]
+            target[None] += 1
+        return result
+
+    @ti.kernel
+    def dynamic(n: ti.i32) -> ti.i32:
+        result = 31
+        for i in range(n):
+            result += inputs[i]
+        return result
+
+    tasks = export(returned, tmp_path / "returned", 7)
+    assert [task["advisory_total_num_threads"] for task in tasks] == [1, GRID, 1]
+    tasks = export(mixed, tmp_path / "mixed")
+    assert [task["advisory_total_num_threads"] for task in tasks] == [1, COUNT, 1]
+    values = np.arange(COUNT, dtype=np.int32) % 43 - 10
+    inputs.from_numpy(values)
+    for seed in (7, -23):
+        assert returned(seed) == seed + values.sum()
+    assert mixed() == values.sum()
+    assert target[None] == COUNT
+    for n in (0, 29, COUNT):
+        assert dynamic(n) == 31 + values[:n].sum()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_grid_reduction_keeps_other_launches(tmp_path):
+    target = ti.field(ti.i32, ())
+    real = ti.field(ti.f32, ())
+
+    @ti.kernel
+    def random_input():
+        for i in range(COUNT):
+            target[None] += ti.random(ti.i32)
+
+    @ti.kernel
+    def small_block():
+        ti.loop_config(block_dim=16)
+        for i in range(COUNT):
+            target[None] += 1
+
+    @ti.kernel
+    def external(a: ti.types.ndarray(ti.i32, 1)):
+        for i in range(COUNT):
+            target[None] += a[i]
+
+    @ti.kernel
+    def floating():
+        for i in range(COUNT):
+            real[None] += 1.0
+
+    cases = [
+        (random_input, ()),
+        (small_block, ()),
+        (floating, ()),
+        (external, (ti.ndarray(ti.i32, COUNT),)),
+    ]
+    if ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_atomic_int64"):
+        wide = ti.field(ti.i64, ())
+
+        @ti.kernel
+        def wide_add():
+            for i in range(COUNT):
+                wide[None] += ti.i64(1)
+
+        cases.append((wide_add, ()))
+    for kernel, args in cases:
+        (task,) = export(kernel, tmp_path / kernel.__name__, *args)
+        assert task["advisory_total_num_threads"] == COUNT
