@@ -103,7 +103,7 @@ def kernels(side, dynamic_range=False):
     return init, test, expand, advance
 
 
-def build(mode, ops, side, budget, schedule, steps):
+def build(mode, ops, side, budget, schedule, steps, *, maskable=False):
     init, test, expand, advance = ops
     builder = ti.graph.GraphBuilder()
     args = {}
@@ -138,7 +138,7 @@ def build(mode, ops, side, budget, schedule, steps):
         builder.while_loop(
             condition, body, predicate=predicate, max_iterations=budget, counter=depth,
             control_inputs=(active, status), carried_state=(distance, queue, counts, active, status),
-            name="frontier",
+            name="frontier", masked_execution=maskable,
         )
     if mode not in ("hand", "control"):
         total = builder.private_ndarray("total", ti.i32, ())
