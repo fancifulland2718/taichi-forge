@@ -7,6 +7,8 @@ consumer work inside the loop (each ticket in exact, polling every eight
 steps in slow, no polling until the end in latest and snapshot). The
 hold_last control drops all but the newest exact ticket by hand. Completion
 time includes a final ticket wait. Tail time is per batch, not per step.
+Post-batch drain and recovery measurements follow the final wait, outside
+the steady-state window. Recovery includes a new step, its wait and poll.
 """
 
 import argparse
@@ -151,11 +153,16 @@ def main():
             host_bytes_before_drain=memory.observation_host_readback_bytes,
         )
         if mode == "hold_last":
+            start = perf_counter_ns()
             observed = retained.pop().observations()["probe"]
+            row["drain_us"] = (perf_counter_ns() - start) / 1000
             assert observed["generation"] == steps
             np.testing.assert_allclose(observed["total"], expected_mass, rtol=2e-4)
         if mode in ("latest", "slow", "snapshot"):
+            row["pending_before_drain"] = graph.latest_observation_stats()["pending"]
+            start = perf_counter_ns()
             sample = graph.poll_observations()
+            row["drain_us"] = (perf_counter_ns() - start) / 1000
             if sample is None:
                 assert mode == "slow"
             else:
@@ -163,6 +170,7 @@ def main():
                 assert observed["generation"] == sample.index
                 np.testing.assert_allclose(observed["total"], expected_mass, rtol=2e-4)
                 row["received"] = sample.index
+                row["lag_steps"] = steps - sample.index
             row.update(graph.latest_observation_stats())
             assert row["pending"] == 0 and row["delivered"] > 0
             assert row["waits"] == 0
@@ -180,6 +188,19 @@ def main():
         row["position_max_abs"] = float(np.max(np.abs(x - reference)))
         np.testing.assert_allclose(x, reference, atol=1e-4, rtol=0)
     np.testing.assert_allclose(rows["latest"]["vertical"], rows["snapshot"]["vertical"], atol=1e-4)
+    # Do this only after comparing final states at the same physics step.
+    for mode in ("slow", "latest", "snapshot"):
+        graph, binding, _, _ = cases[mode]
+        start = perf_counter_ns()
+        ticket = graph.submit(binding, observations="latest")
+        ticket.wait()
+        fresh = graph.poll_observations()
+        rows[mode]["recovery_us"] = (perf_counter_ns() - start) / 1000
+        assert fresh is not None and fresh.sequence == ticket.sequence
+        assert fresh.values["probe"]["generation"] == fresh.index == steps + 1
+        np.testing.assert_allclose(fresh.values["probe"]["total"], expected_mass, rtol=2e-4)
+        assert graph.latest_observation_stats()["pending"] == 0
+        assert graph.execution_stats().memory.observation_arena_waits == 0
     print(json.dumps(dict(config=vars(args), rows=rows), indent=2))
 
 
