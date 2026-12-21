@@ -3,6 +3,10 @@
 The solver records every terminal state. An optional display counts reached
 cells before the next traversal resets them. A second exact reader makes
 that reduction mandatory. The masked control unrolls the same level kernels.
+Each p50/p95 vector reports submission and completion per traversal, wait
+per batch and full cycle per traversal including the final display poll, in
+microseconds. The dedicated device window disables capture. Level slots are
+logical ranges, not hardware thread or queue counters.
 """
 import argparse
 import json
@@ -229,11 +233,14 @@ def main():
         for mode in modes:
             marked = []
             period = -1 if mode in ("hand", "control") else a.period
-            times[mode].append(batch(cases[mode], 2 + n * a.rounds, a.rounds, period, marked))
+            begin = perf_counter_ns()
+            timing = batch(cases[mode], 2 + n * a.rounds, a.rounds, period, marked)
+            sample = cases[mode][0].poll_observations() if marked else None
+            drained = (perf_counter_ns() - begin) / a.rounds / 1000
+            times[mode].append((*timing, drained))
             if marked:
                 # The comparison requires identical last samples. Fail the
                 # run if the observer fell behind on either implementation.
-                sample = cases[mode][0].poll_observations()
                 generation, sequence = marked[-1]
                 assert sample.sequence == sequence
                 display = sample.values["display"]
@@ -259,12 +266,21 @@ def main():
                 assert m.workspace_lane_acquisitions == row["delivered"] + row["superseded"]
         assert args["generation"][None] == steps
         # Dedicated counter window. Validate the entire distance field after each shape.
-        start = ti.runtime.stats().synchronization.backend_waits
+        before = ti.runtime.stats()
+        start = before.synchronization.backend_waits
         queue = _queue_submission_snapshot()
         ticket = graph.submit(bound, observations=False)
         returned = ti.runtime.stats().synchronization.backend_waits
         ticket.wait()
-        ended = ti.runtime.stats().synchronization.backend_waits
+        finished = ti.runtime.stats()
+        ended = finished.synchronization.backend_waits
+        row["backend_submissions"] = (
+            finished.submission.graph_backend_submissions - before.submission.graph_backend_submissions
+        )
+        row["ordinary_fallbacks"] = finished.graph.ordinary_fallbacks - before.graph.ordinary_fallbacks
+        row["idle_paths"] = [s.last_path for s in graph.execution_stats().segments]
+        if a.arch == "cuda" and mode not in ("hand", "masked"):
+            row["control_lowering"] = graph._spec.structured_while_roots[0]._cuda_control_lowering
         after = _queue_submission_snapshot()
         if queue is not None:
             row["queue"] = {key: after[key] - value for key, value in queue.items()}
