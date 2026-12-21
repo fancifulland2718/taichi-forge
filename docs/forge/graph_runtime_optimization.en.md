@@ -282,9 +282,42 @@ three entries give submission and completion time per traversal and the
 final wait per batch. Check `displayed_kinds`, `superseded` and `host`
 to confirm comparable delivery.
 
+### Comparing CUDA schedules with one loop definition
+
+For loops already safe to run with `masked_execution=True`, keep
+`lowering_mode="auto"` and the default chunk size. Submit the same
+`graph.bind(...)` version repeatedly. Define the condition and body once.
+When both native routes are available, Forge can compare the conditional
+graph and a predicate-latched masked graph at existing batch-end
+`ticket.wait()` calls. Each invocation runs once. Keep the application's
+usual waits and enable masking only for compatible loops.
+
+Current admission requires one automatic workspace lane and one flat WHILE
+with a budget of 1 to 16 and at most 64 condition and body dispatches
+across that budget. Explicit recipes, dictionaries, telemetry, blocking
+wait mode, pinned lanes, paced submissions and other backends retain
+their normal routes. A new binding version resets the comparison.
+Eligible batches have 4 to 128 consecutive submissions with matching
+capture positions and prompt waits. Dropped tickets require no extra polls.
+
+Four baseline batches precede the comparison. The first batch on each
+route is excluded from the decision. At least four of five masked timings
+must improve on the conditional median by more than 10%. The decision
+expires after 48 comparable batches or earlier after repeated slowdowns.
+Timing includes host submission and completion waits, so unrelated host
+delays may affect selection. Trials cost capture time and cache storage.
+The masked route can require additional backend submissions and issue
+masked work up to the budget. Inspect the WHILE segment's `last_path` in
+`execution_stats().segments` for the route just executed.
+
+Run `python benchmarks/graph_frontier_policy_bench.py --schedule phases --samples 144`
+for short, long and short searches on one binding. The post-warmup `mean`
+includes trials. `last_half` is the median of the second half. Manual
+unrolling is a separate comparison and remains outside automatic selection.
+
 ## Opt-in completion tickets
 
-On CUDA, ordinary `submit()` materializes an eligible flat WHILE together with
+On the CUDA conditional route, `submit()` materializes an eligible flat WHILE with
 adjacent plain kernel segments in one CUDA root graph. The prefix and first
 condition evaluation precede the conditional node; the suffix depends on its
 completion. This uses one `cuGraphLaunch`, including for zero iterations, and

@@ -216,9 +216,32 @@ python benchmarks/graph_frontier_bench.py --arch cuda --schedule short --budget 
 前三项依次是每次遍历的提交返回、含完成耗时和整批的尾部等待。检查
 `displayed_kinds`、`superseded` 和 `host`，避免把读到更少结果误当成等量加速。
 
+### 在一份 CUDA 循环定义上比较两种执行方式
+
+对于已经允许 `masked_execution=True` 的循环，使用 `lowering_mode="auto"`，
+保留默认分块，重复提交同一份 `graph.bind(...)` 绑定。应用仍只声明一次条件和循环体。
+两条原生路径都可用时，Forge 可以在已有的批尾 `ticket.wait()` 上比较条件图和设备谓词
+控制的掩码图。每次提交只执行一次。不要为了试选额外等待，也不要给不能安全掩码的
+循环打开此选项。
+
+当前试选限于单通道、单个非嵌套 WHILE、1 至 16 轮，条件与循环体的调度数乘以
+预算不超过 64。保留明确指定的配方。普通字典、遥测、阻塞等待、显式通道、
+带节流的提交和其他后端不参与。绑定更新后重新收集证据。只有长度 4 至 128、
+采样位置相同、及时等待的连续批次可比较。未等待的票据不会触发轮询。
+
+先积累四批，再交错比较，排除各自首批。五次掩码测量至少四次比条件图中位数快
+10% 以上才选掩码，否则继续用条件图。选择最多沿用 48 个可比批次，连续明显变慢时
+提前重测。计时包含主机提交和完成等待，主机干扰可能影响选择。试选会增加首次录制、
+缓存和部分批次的耗时。掩码执行可能需要更多后端提交，并继续发出预算内被屏蔽的工作。
+`execution_stats().segments` 中 WHILE 的 `last_path` 显示刚刚执行的路径。
+
+运行 `python benchmarks/graph_frontier_policy_bench.py --schedule phases --samples 144`
+可在一个绑定上依次验证短程、长程和短程。比较 `mean` 时包括试选批次，
+`last_half` 给出后半段中位数。手写展开对照单独维护，不参与自动选择。
+
 ## 按需完成票据
 
-CUDA 普通 `submit()` 会在物化时将合格的 flat WHILE 与相邻普通 kernel 段
+在 CUDA 条件图路径上，普通 `submit()` 在物化时将合格的 flat WHILE 与相邻普通 kernel 段
 组成同一个 CUDA 根图。前段和首次条件计算先执行，收尾依赖 conditional 节点完成；
 包括零轮循环在内，整个区域只调用一次 `cuGraphLaunch`。Sequential step 嵌入父 Graph
 时同样适用。绑定、物化代次失效、存储 lease 和完成票据保持原合同，应用无需另建提交管理器。
