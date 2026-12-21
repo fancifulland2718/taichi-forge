@@ -178,6 +178,24 @@ def test_indexed_updates_are_local_and_damage_cannot_propagate(tmp_path):
     assert not (tmp_path / "failed").exists()
 
 
+def test_producer_capture_slots_are_private_ordered_and_layout_sensitive():
+    from taichi_forge_build._indexed import CaptureSlots
+
+    pool = CaptureSlots()
+    source = dict(kind="dense_field", name="field", layout_owner_path=["nested"], layout_member="x")
+    first = {"captures": [source, dict(source, layout_member="y")]}
+    second = {"captures": [dict(source, layout_member="y"), source]}
+    pool.retain(first)
+    pool.retain(second)
+    assert pool.statistics() == dict(capture_references=4, distinct_capture_records=2)
+    source["layout_owner_path"].clear()
+    assert first["captures"][0]["layout_owner_path"] == ["nested"]
+    assert first["captures"][0] is second["captures"][1]
+    assert first["captures"][1] is second["captures"][0]
+    assert first["captures"][0] is not first["captures"][1]
+    assert first["captures"] is not second["captures"]
+
+
 def test_indexed_relink_preserves_live_rules_and_detaches_only_used_slots(tmp_path, monkeypatch):
     from taichi_forge_build._indexed import write_production_index
     from taichi_forge_runtime.aot import _package_manifest as wire
@@ -303,7 +321,13 @@ def test_indexed_runtime_without_frontend_or_producer(tmp_path, monkeypatch):
     module = src / "indexed_math.py"
     module.write_text("import taichi_forge as ti\n@ti.func\ndef shift(x):\n    return x + 3\n"
                       "@ti.kernel\ndef first(x: ti.i32) -> ti.i32:\n    return shift(x)\n"
-                      "@ti.kernel\ndef second(x: ti.i32) -> ti.i32:\n    return 2 * shift(x)\n")
+                      "@ti.kernel\ndef second(x: ti.i32) -> ti.i32:\n    return 2 * shift(x)\n"
+                      "@ti.data_oriented\nclass Counter:\n"
+                      "    def __init__(self):\n"
+                      "        scope = ti.experimental.ResourceScope(self)\n"
+                      "        scope.value = scope.field(ti.i32, shape=())\n"
+                      "    @ti.kernel\n    def write(self, x: ti.i32):\n        self.value[None] = x\n"
+                      "    @ti.kernel\n    def read(self) -> ti.i32:\n        return self.value[None]\n")
     old, direct = tmp_path / "old", tmp_path / "direct"
     cache = tmp_path / "cache"
 
@@ -317,6 +341,8 @@ def test_indexed_runtime_without_frontend_or_producer(tmp_path, monkeypatch):
                               build_cache=recipe())
         result = export_indexed_library(app, direct, source_root=src, arch=["x64"], build_cache=recipe())
         assert result == IndexedLibrary(direct).document
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["capture_references"] == 2 and stats["distinct_capture_records"] == 1
         assert IndexedLibrary(direct).unified_document() == json.loads((old / "package.json").read_bytes())
         with monkeypatch.context() as patch:
             patch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("format switch launched producer"))
@@ -336,6 +362,10 @@ sys.path.insert(0, sys.argv[1])
 from taichi_forge_runtime.aot import Runtime, load_package
 with Runtime("cpu") as rt, load_package(rt, Path(sys.argv[2])) as package:
     assert (package.host.first(4), package.host.second(4)) == (7, 14)
+    left, right = package.host.Counter(), package.host.Counter()
+    left.write(17)
+    right.write(31)
+    assert (left.read(), right.read()) == (17, 31)
     assert package.manifest["entries"] and "sources" in package.manifest
     assert package.manifest is package.manifest
     try:

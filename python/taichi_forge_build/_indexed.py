@@ -12,6 +12,36 @@ from taichi_forge_runtime.aot._indexed_library import (
 from ._digests import file_digest
 
 
+class CaptureSlots:
+    """Own completed physical and logical slot records for one indexed producer."""
+
+    def __init__(self):
+        self._slots = {}
+        self.references = 0
+
+    def retain(self, entry):
+        from copy import deepcopy
+
+        captures = entry.get("captures")
+        if not captures:
+            return
+        result = []
+        for slot in captures:
+            self.references += 1
+            raw = encode(slot)
+            stored = self._slots.get(raw)
+            if stored is None:
+                # Break links back to the evolving schema and its field values.
+                stored = self._slots[raw] = deepcopy(slot)
+            # Tuples and lists can have the same wire spelling. Do not
+            # substitute a different Python record during declaration analysis.
+            result.append(stored if stored == slot else slot)
+        entry["captures"] = result
+
+    def statistics(self):
+        return dict(capture_references=self.references, distinct_capture_records=len(self._slots))
+
+
 def build_metadata(directory, document=None):
     """Read just the declared inputs used by the frozen and Host schedulers."""
     if document is None:
@@ -199,7 +229,7 @@ def write_production_index(stage, manifest, targets, capabilities, *, prior=None
     if base is None:
         base = encode_manifest(manifest)
     return write_index(stage, base, targets, capabilities, file_digest(stage / "code.tcm"),
-                       prior=prior, shared=prior is not None)
+                       prior=prior, shared=True)
 
 
 def publish_indexed_library(source, destination, *, previous=None):

@@ -239,6 +239,10 @@ def _worker(request):
         projection = _Projection(directory, Path(request["staging"]),
                                  cache_links=selection is None and cache is not None and cache.object_context is not None,
                                  previous=previous)
+        if "indexed" in request:
+            from taichi_forge_build._indexed import CaptureSlots
+
+            projection.capture_slots = CaptureSlots()
         try:
             manifest, documents = _export_package(
                 directory, declarations, source_root, (), "unified-bc-library", compilation,
@@ -257,6 +261,8 @@ def _worker(request):
         if cache is not None and cache.object_context is not None:
             counts = compilation.module._aot_builder._streaming_export_statistics()
             counts.update(preflight_seconds=preflight - start, compile_and_seal_seconds=time.perf_counter() - preflight)
+            if "indexed" in request:
+                counts.update(projection.capture_slots.statistics())
             counts["unified_archive_reuses"] = int(projection.reused)
             counts["entry_projection_reuses"] = cache.entry_projection_hits
             counts["entry_projection_records"] = len(cache.entry_projections)

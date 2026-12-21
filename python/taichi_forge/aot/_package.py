@@ -2469,6 +2469,9 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     if log:
         log.stage("build numerical entries and resource contracts")
     shared_entries, pyfunc_kernels, closure_kernels = {}, {}, {}
+    # Only completed storage records enter the optional indexed slot pool.
+    # Code identity, binding checks and layout selection remain independent.
+    capture_slots = getattr(projection, "capture_slots", None)
     factory_modules = {fact["definition"].rpartition(".")[0] for fact in manifest["declaration_factories"]}
     for source_index, (name, source_path, relative, text, tree, kind, schemas, definitions) in enumerate(sources):
         imported = imported_modules[name]
@@ -2872,6 +2875,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 if object_key:
                     restored = cache.restore_object(object_key, module)
                     if restored is not None:
+                        if capture_slots is not None:
+                            capture_slots.retain(restored)
                         manifest["entries"][restored["symbol"]] = restored
                         entries[definition["name"]] = restored
                         continue
@@ -3111,6 +3116,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     if cached is not None:
                         entry_manifest, selection, version = cached
                         symbol = entry_manifest["symbol"]
+                        if capture_slots is not None:
+                            capture_slots.retain(entry_manifest)
                         manifest["entries"][symbol] = shared_entries[identity] = entry_manifest
                         manifest["version"] = max(previous_version, version)
                         variants.append(dict(selection=selection, symbol=symbol))
@@ -3393,6 +3400,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         binding_symbol = (
                             "binding_" + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
                         )
+                        if capture_slots is not None:
+                            capture_slots.retain(binding)
                         manifest.setdefault("entry_bindings", {})[binding_symbol] = binding
                         manifest["version"] = max(47, manifest["version"])
                         entry_manifest = {**entry_manifest, "symbol": binding_symbol}
@@ -3431,6 +3440,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     if contract.get("model_blocks"):
                         manifest["version"] = max(29, manifest["version"])
                         entry_manifest["model_blocks"] = contract["model_blocks"]
+                    if capture_slots is not None:
+                        capture_slots.retain(entry_manifest)
                     manifest["entries"][symbol] = entry_manifest
                     shared_entries[identity] = entry_manifest
                 if admission:
