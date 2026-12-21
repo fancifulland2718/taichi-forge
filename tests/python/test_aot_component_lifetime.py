@@ -77,6 +77,57 @@ def test_raw_buffer_commands_reject_interleaved_members_before_replay(tmp_path):
             assert sibling.read() == original[1]
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_shared_reader_replacement_keeps_peer_and_old_input_live(tmp_path):
+    from contextlib import ExitStack, closing
+
+    path = _export_external_inputs(tmp_path)
+    arch = "cpu" if ti.cfg.arch == ti.cpu else "cuda"
+    with ExitStack() as scope:
+        runtime = scope.enter_context(Runtime(arch))
+        loaded = scope.enter_context(runtime.load_module(path))
+        code = loaded.component("reader")
+        old, fresh = [scope.enter_context(_external_source(loaded, 7)) for _ in range(2)]
+        fresh.initialize(dict(payload=struct.pack("<7f", *([17] * 7))))
+
+        def bind(source):
+            item = scope.enter_context(code.instantiate(dict(count=7), inputs={"state": source.borrow("payload")}))
+            item.initialize_state()
+            draw = scope.enter_context(item.prepare())
+            draw.initialize()
+            return item, draw
+
+        first, left = bind(old)
+        peer, right = bind(old)
+        assert first.resource("output") is not peer.resource("output")
+        pending = scope.enter_context(closing(left.submit()))
+        with pytest.raises(RuntimeError, match="cold boundary"):
+            old.initialize(zero=("payload",))
+        with pytest.raises(ValueError, match="owned"):
+            peer.prepare_copy_from(first, ["state"])
+        replacement, draw = bind(fresh)
+        with closing(right.submit()) as ticket:
+            ticket.wait()
+        pending.wait()
+        expected = struct.pack("<7f", *(2 * i for i in range(7)))
+        assert first.resource("output").read() == expected
+        with closing(left.submit()) as last:
+            first.close()
+            last.wait()
+        with pytest.raises(RuntimeError, match="cold boundary"):
+            old.initialize(zero=("payload",))
+        with closing(right.submit()) as reader, closing(draw.submit()) as updated:
+            updated.wait()
+            reader.wait()
+        assert peer.resource("output").read() == expected
+        assert replacement.resource("output").read() == struct.pack("<7f", *([34] * 7))
+        peer.close()
+        old.initialize(zero=("payload",))
+        with closing(draw.submit()) as updated:
+            updated.wait()
+        assert replacement.resource("output").read() == struct.pack("<7f", *([34] * 7))
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_external_field_cold_initializer_rechecks_source_generation(tmp_path, monkeypatch):
     path = _export_external_inputs(tmp_path)
@@ -289,6 +340,66 @@ def _instance(component, capacity, active):
 
 def _x(instance):
     return struct.unpack(f"<{instance.dimensions['capacity']}f", instance.resource("x").read())
+
+
+@pytest.mark.parametrize("domain_mode", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_prepared_state_copy_preserves_bindings_and_initialized_tail(tmp_path, domain_mode):
+    from contextlib import ExitStack, closing
+
+    if domain_mode and ti.cfg.arch != ti.cuda:
+        pytest.skip("independent CUDA execution domain")
+    path = _export(tmp_path)
+    arch = "cpu" if ti.cfg.arch == ti.cpu else "cuda"
+    with ExitStack() as scope:
+        runtime = scope.enter_context(Runtime(arch))
+        module = scope.enter_context(runtime.load_module(path))
+        domain = (scope.enter_context(runtime.execution_domain(capacity=12, instance_capacity=6))
+                  if domain_mode else None)
+        code = module.component("step")
+        old, new, peer = [scope.enter_context(_instance(code, n, 3)) for n in (7, 13, 7)]
+        new.initialize(dict(x=struct.pack("<13f", *([-1] * 13)), y=struct.pack("<13f", *([17] * 13))))
+        steps = [scope.enter_context(item.prepare(values=dict(gravity=[g, 3, 4]), execution_domain=domain))
+                 for item, g in zip((old, new, peer), (2, 5, 9))]
+        for step in steps:
+            step.initialize()
+        before = set(runtime._resources)
+        with pytest.raises(ValueError, match="aliased"):
+            new.prepare_copy_from(old, ["x", "alias_x"], execution_domain=domain)
+        with pytest.raises(ValueError, match="leading extent"):
+            old.prepare_copy_from(new, ["x"], execution_domain=domain)
+        with pytest.raises(ValueError, match="distinct"):
+            old.prepare_copy_from(old, ["x"], execution_domain=domain)
+        if domain_mode:
+            with pytest.raises(ValueError, match="ordered"):
+                new.prepare_copy_from(old, ["x"])
+        assert set(runtime._resources) == before
+
+        transfer = scope.enter_context(new.prepare_copy_from(old, ["alias_x"], execution_domain=domain))
+        transfer.initialize()
+        tickets = []
+        for step in (steps[0], transfer, steps[0], steps[2]):
+            ticket = step.submit()
+            assert ticket is not None
+            tickets.append(scope.enter_context(closing(ticket)))
+        for ticket in reversed(tickets):
+            ticket.wait()
+        assert _x(old) == (4,) * 3 + (0,) * 4
+        assert _x(new) == (2,) * 3 + (0,) * 4 + (-1,) * 6
+        assert new.resource("y").read() == struct.pack("<13f", *([17] * 13))
+        assert _x(peer) == (9,) * 3 + (0,) * 4
+        # Reuse the copy binding with new contents. Source retirement must
+        # invalidate this operation while leaving both other bindings usable.
+        with closing(transfer.submit()) as pending:
+            old.close()
+            pending.wait()
+        with pytest.raises(RuntimeError, match="closed"):
+            transfer.submit()
+        for step in steps[1:]:
+            with closing(step.submit()) as done:
+                done.wait()
+        assert _x(new) == (9,) * 3 + (0,) * 4 + (-1,) * 6
+        assert _x(peer) == (18,) * 3 + (0,) * 4
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)

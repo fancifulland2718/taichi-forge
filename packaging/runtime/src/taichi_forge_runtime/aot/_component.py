@@ -1065,6 +1065,72 @@ class ComponentInstance:
             self._binding_domain = execution_domain
             return call
 
+    def prepare_copy_from(self, source, names, *, execution_domain=None):
+        """Prepare ordered device copies of selected state from a sibling.
+
+        Both instances must use the same loaded Component and have initialized
+        their models. Select each owned packed resource once, by name or alias.
+        Only the leading extent may grow. The destination keeps its initialized
+        tail and all unselected values. No shape conversion or host staging.
+
+        The returned PreparedCall participates in both owners' normal submission
+        order and retirement. Submit it after the last source update and before
+        consuming the destination. Like an ordinary operation this writes live
+        contents, does not snapshot results and does not roll back device errors.
+        For transactional replacement, keep the old instance until the copy
+        completes successfully and discard the candidate on failure.
+        """
+        from ._plan import ExecutionPlan
+        from ._runtime import NdArray
+
+        component = self._component
+        if not isinstance(source, ComponentInstance) or source is self or source._component is not component:
+            raise ValueError("Copy requires distinct instances of the same loaded component")
+        if isinstance(names, str):
+            raise TypeError("Supply a sequence of component resource names")
+        names = tuple(names)
+        if not names:
+            raise ValueError("Select at least one component resource")
+        with component._module._runtime._lock:
+            for instance in (source, self):
+                instance._check()
+                if instance._transfer_active or not instance._model_initialized:
+                    raise RuntimeError("Copy requires initialized instances without an active Field transfer")
+                if instance._has_live_bindings() and execution_domain is not instance._binding_domain:
+                    raise ValueError("Copy requires one ordered execution domain for both instances")
+
+            operations, bindings, constraints = [], {}, []
+            selected = set()
+            for index, name in enumerate(names):
+                key = component._aliases[name]
+                if key in selected:
+                    raise ValueError("Copy repeats an aliased component resource")
+                selected.add(key)
+                if key in self._borrowed or key in source._borrowed:
+                    raise ValueError("Copy requires owned component resources")
+                if key not in source._initialized or key not in self._initialized:
+                    raise ValueError("Copy requires initialized component resources")
+                old, new = source._resources[key], self._resources[key]
+                if not isinstance(old, NdArray) or not isinstance(new, NdArray) or not isinstance(old.dtype, str):
+                    raise ValueError("Copy requires dense scalar or tensor storage")
+                if (old.dtype != new.dtype or old.element_shape != new.element_shape
+                        or old.shape[1:] != new.shape[1:] or len(old.shape) != len(new.shape)
+                        or old.shape and old.shape[0] > new.shape[0]):
+                    raise ValueError(f"Copy only supports growth of the leading extent: {name}")
+                src, dst = f"src{index}", f"dst{index}"
+                bindings[src], bindings[dst] = old, new
+                operations.append(dict(kind="copy", source=src, destination=dst))
+                constraints.append(dict(kind="disjoint", left=src, right=dst))
+
+            plan = ExecutionPlan(operations, constraints=constraints)
+            call = component._module.prepare_execution(plan, bindings, execution_domain=execution_domain)
+            try:
+                self._retain_owners(call, (source, self), execution_domain)
+            except BaseException:
+                call.close()
+                raise
+            return call
+
     def _bindings(self, plan, values, dimensions, arguments):
         from ._runtime import Scalar
 
