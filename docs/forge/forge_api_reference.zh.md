@@ -2714,14 +2714,40 @@ host memory，不会再入队第二次 device readback。observation slot 数量
 显示和监控若允许漏采，可用 `graph.submit(args, observations="latest")`。
 Graph 持有样本。`graph.poll_observations()` 取出当前保留的最新已完成样本，
 暂无可读样本时返回 `None`。返回的 `GraphObservationSnapshot.values` 与
-`ticket.observations()` 具有相同结构。`index` 从 1 开始计算成功提交的 latest 请求，
-包含跳过采样的请求。`sequence` 和 `workspace_lane` 对应后端提交及工作区。
+`ticket.observations()` 具有相同结构。`index` 从 1 开始计算 latest 和 requested 成功提交的总次数，
+包含未请求与槽位不足而跳过的步骤。`sequence` 和 `workspace_lane` 对应后端提交及工作区。
 混用策略时可把业务步号一起写入观测标量。
 
-latest 要求完成时可读的快照。它可回收已完成的旧样本，槽位均不可用时跳过本次采样，
+显示端可能长时间停读时，求解循环可一直使用 `observations="requested"`。
+显示端调用 `graph.request_observation()` 发起一次请求，新请求返回 `True`，
+重复请求合并并返回 `False`。槽位不足或绑定校验失败时请求保持有效。下一次
+requested 或 latest 成功采样后请求解除。逐票精确与关闭模式均不消耗请求。
+新样本仍在执行时，轮询可能取到此前已完成的样本。必须取得指定步或末步时使用精确票据。
+
+```python
+# 显示端需要新数据时
+graph.request_observation()
+
+# 求解端持续按同一种方式提交
+ticket = graph.submit(binding, observations="requested")
+
+# 后续显示事件中
+sample = graph.poll_observations()
+if sample is not None:
+    display(sample.values)
+```
+
+未请求时省去槽位申请、快照打包与回读，显式归约等计算照常执行。
+CUDA、Vulkan 上仅含普通标量与 ndarray 调度的直线图可把计算和快照按原顺序
+录成一次回放，跳过采样时选择仅含计算的回放。每条工作区通道按实际使用的槽位
+延迟创建采样回放缓存。为控制开销，只对不超过 4 槽的环形队列启用合并。
+更大的队列、结构化控制、原生操作和专用配方保留分段执行。
+
+latest 和 requested 都要求完成时可读的快照。可回收已完成的旧样本，槽位均不可用时跳过本次采样，
 照常执行计算。逐票保留的结果不会被覆盖。`graph.latest_observation_stats()` 给出
 提交数 `submitted`、跳过数 `skipped`、被替代数 `superseded`、待处理数 `pending`
-与已交付数 `delivered`。关闭观测和 latest 两种模式下 `ticket.observations()` 均为空。
+与已交付数 `delivered`。`idle` 单独记录未请求步数，`request_pending` 表示是否还有请求待满足。
+关闭观测、latest 和 requested 模式下 `ticket.observations()` 均为空。
 工作区或提交限流仍可能造成等待。当步决策应保留图内依赖或读取对应票的精确结果。
 
 显式 `submit(telemetry="summary")` 会在 device 上记录每个 while region 的进入

@@ -3334,15 +3334,51 @@ For a display or monitor that can miss intermediate samples, use
 `graph.poll_observations()` returns the newest complete retained
 `GraphObservationSnapshot` once, or `None` if none is ready. Its `values`
 have the same shape as `ticket.observations()`. Its one-based `index`
-counts successful latest-only submissions, including skipped samples.
+counts successful latest and requested submissions, including idle and
+capacity-skipped steps.
 `sequence` and `workspace_lane` identify the backend submission and lane.
 Include a step ID among the observed scalars when mixing policies.
 
-Latest-only capture requires completion-attached readback. It may reclaim
-a completed latest-only sample. With no reusable slot it skips capture
-and still runs the payload. It never takes an exact ticket’s result.
+For a display that may stop reading for a long time, submit with
+`observations="requested"` throughout. The consumer calls
+`graph.request_observation()` when it needs another sample. This arms a
+single request and returns `True`, or `False` if already armed. A full
+arena or a rejected binding leaves demand pending. The next successful
+capture in requested or latest mode satisfies it. Exact tickets and
+disabled observations leave it pending. Poll the same Graph to collect
+the newest completed sample. An earlier capture may still be visible
+while a new one is in flight. Use an exact ticket to guarantee a particular
+step, including the final one.
+
+```python
+# Display event
+graph.request_observation()
+
+# Simulation loop, independent of display cadence
+ticket = graph.submit(binding, observations="requested")
+
+# On a later display event
+sample = graph.poll_observations()
+if sample is not None:
+    display(sample.values)
+```
+
+With no request, submission skips the slot, packing and readback.
+Payload kernels, including explicit reductions, still run. Flat CUDA
+and Vulkan Graphs with regular scalar and ndarray dispatches can record
+the payload and ordered snapshots together. The runtime selects a
+payload-only replay when skipping capture. To bound cache cost, each
+workspace lane lazily creates a capture cache per used slot only for
+rings of up to four slots. Larger rings retain separate packing, as do
+structured control, native providers and specialized recipes.
+
+Both Graph-owned modes require completion-attached readback. They may reclaim
+a completed Graph-owned sample. With no reusable slot they skip capture
+and still run the payload. They never take an exact ticket’s result.
 `graph.latest_observation_stats()` reports `submitted`, `skipped`,
-`superseded`, `pending`, and `delivered`. Both opt-in modes leave
+`superseded`, `pending`, `delivered`, `idle` and `request_pending`.
+`idle` counts submissions without demand separately from capacity skips.
+Both Graph-owned modes and disabled capture leave
 `ticket.observations()` empty. Workspaces and submission pacers can still
 apply backpressure. Keep current-step decisions in the computation or
 read the corresponding exact ticket.
