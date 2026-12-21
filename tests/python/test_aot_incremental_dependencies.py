@@ -222,6 +222,9 @@ class Impl:
     try:
         baseline = export("initial", False)
         assert export("edited", True) == export("fresh", True)
+        # Exercise the inverse incremental edit even when a retained tree
+        # could otherwise avoid running the producer altogether.
+        (tmp_path / "initial").rename(tmp_path / "retired")
         assert export("reverted", False) == baseline
     finally:
         ti.reset()

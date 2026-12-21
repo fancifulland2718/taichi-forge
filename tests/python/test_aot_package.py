@@ -36912,6 +36912,8 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     assert not report["compiled_definitions"]
     assert report["unified_root_emissions"] == 0
     source.write_text(host, encoding="utf8")
+    # Force the inverse structural update when the old package is no longer retained.
+    baseline = baseline.rename(tmp_path / "retired")
     reverted, report = export("reverted")
     assert report["rebuilt_public_root"] == "first"
     assert files(reverted) == files(baseline)

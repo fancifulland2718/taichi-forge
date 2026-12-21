@@ -132,3 +132,116 @@ def test_structural_slice_preserves_shared_receiver_domain(tmp_path):
         selection.select_sources(sources, calls, {}, None)
     with pytest.raises(ValueError, match="template calls outside"):
         selection.select_sources(sources, {}, {}, None)
+
+
+def test_retained_history_uses_verified_outputs_and_bounded_receipts(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache, _frozen
+
+    src = tmp_path / "src"
+    src.mkdir()
+    code = src / "code.py"
+    tools = tmp_path / "compiler"
+    tools.write_text("v1")
+    index = tmp_path / "cache"
+
+    def attempt(settings="release"):
+        return FrozenBuildCache(index, inputs=[src], toolchain=[tools], settings=settings)
+
+    def build(label):
+        code.write_text(label)
+        cache = attempt()
+        out = tmp_path / label
+        hit = cache.reuse(out)
+        if not hit:
+            out.mkdir()
+            (out / "code.tcm").write_text(label)
+            cache.record(out)
+        return hit
+
+    assert [build(label) for label in "AABBA"] == [False, True, False, True, True]
+    assert attempt().reuse(tmp_path / "copy")
+    assert (tmp_path / "copy/code.tcm").read_text() == "A"
+    assert not attempt("debug").reuse(tmp_path / "A")
+    tools.write_text("v2")
+    assert not attempt().reuse(tmp_path / "A")
+    tools.write_text("v1")
+    extra = src / "extra.py"
+    extra.touch()
+    assert not attempt().reuse(tmp_path / "A")
+    extra.unlink()
+
+    with monkeypatch.context() as patch:
+        copy = _frozen._copy_verified
+
+        def mutate(*args):
+            ok = copy(*args)
+            code.write_text("changed")
+            return ok
+
+        patch.setattr(_frozen, "_copy_verified", mutate)
+        assert not attempt().reuse(tmp_path / "unstable")
+        assert not (tmp_path / "unstable").exists()
+    code.write_text("A")
+    (tmp_path / "A/code.tcm").write_text("tampered")
+    assert not attempt().reuse(tmp_path / "A")
+    assert not attempt().reuse(tmp_path / "damaged")
+    (tmp_path / "A/code.tcm").write_text("A")
+    next(index.glob("history-*")).write_bytes(b"partial")
+    assert not attempt().reuse(tmp_path / "A")
+    with monkeypatch.context() as patch:
+        patch.setattr(FrozenBuildCache, "_read_history", lambda *_: pytest.fail("hot hit read history"))
+        assert build("B")
+    for label in "CDEFG":
+        assert not build(label)
+    assert len(list(index.glob("history-*"))) == _frozen._HISTORY_LIMIT
+    code.write_text("B")
+    assert not attempt().reuse(tmp_path / "B")
+    assert (tmp_path / "B/code.tcm").read_text() == "B"
+
+
+def test_unified_switch_restores_matching_pins_and_survives_interrupted_publish(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache, _frozen
+
+    src = tmp_path / "src"
+    src.mkdir()
+    module = src / "model.py"
+    module.write_text("value = 1")
+    index = tmp_path / "cache"
+    roots = [("model", str(module))]
+
+    def attempt():
+        return FrozenBuildCache(index / "frozen", inputs=[src], toolchain=[], settings="model",
+                                unified_library=(src, index))
+
+    def build(target):
+        cache = attempt()
+        out = tmp_path / target
+        assert cache.restore_unified_export(out, roots, [target], {}, {}) is None
+        out.mkdir()
+        (out / "package.json").write_text('{"target":"' + target + '"}')
+        for rel in _frozen._PRODUCER_RECORDS:
+            live = index / rel
+            live.parent.mkdir(parents=True, exist_ok=True)
+            live.unlink(missing_ok=True)
+            live.write_text(target)
+        cache.record(out)
+
+    build("x64")
+    build("cuda")
+    with monkeypatch.context() as patch:
+        write = FrozenBuildCache._write_receipt
+
+        def interrupt(cache, name, data):
+            if name == "last-build":
+                raise OSError("simulated interrupted publication")
+            write(cache, name, data)
+
+        patch.setattr(FrozenBuildCache, "_write_receipt", interrupt)
+        build("vulkan")
+    assert all(path.read_text() == "cuda" for path in attempt()._producer_inputs())
+    assert attempt().restore_unified_export(tmp_path / "wrong", roots, ["x64"], {}, {"debug": True}) is None
+    restored = attempt().restore_unified_export(tmp_path / "copy", roots, ["x64"], {}, {})
+    assert restored == {"target": "x64"}
+    assert all(path.read_text() == "x64" for path in attempt()._producer_inputs())
+    assert attempt().restore_unified_export(tmp_path / "other", roots, ["cuda"], {}, {}) == {"target": "cuda"}
+    assert all(path.read_text() == "cuda" for path in attempt()._producer_inputs())

@@ -41,6 +41,8 @@ For incremental exports, keep the previous output and select a new destination. 
 
 With `source_root` and a directory cache, unified exports use the last successful build record by default. An unchanged tree, compiler and request can reuse the package before declaration analysis. Local changes first select affected functions and entries. Adding or removing a module in an isolated, fully exported subpackage can rebuild just that subtree and relink it. Shared dependencies and resource changes can widen the scope. Set `TI_AOT_BUILD_LOG=1` to see the selected path and timings.
 
+When switching configurations, retain a separate output directory for each one. The frozen index checks the latest build and up to three earlier receipts. It verifies the requested tree or copies a retained tree to a fresh destination while checking file digests. The index keeps build metadata and producer references. It cannot restore deleted outputs on its own. Eviction leaves application directories untouched. Local edits still use the latest published baseline.
+
 Direct reuse assumes deterministic inputs from the source tree and active Forge toolchain. Keep the cache and output outside that tree. Use the explicit recipe below for additional configuration files, external installations or generators.
 
 The frozen cache ignores the scratch directory variables `TEMP`, `TMP` and `TMPDIR`, and the stream encoding `PYTHONIOENCODING`. Workers still inherit these settings. If your generator uses any of them to select content, include the values in the recipe's `settings` and declare the files it reads in `inputs`.

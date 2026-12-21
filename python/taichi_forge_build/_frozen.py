@@ -14,6 +14,9 @@ from ._digests import _hash, checked_file_digest, file_digest, unchanged_file_di
 from ._toolchain import WHEEL_ONLY_SOURCES, forge_sources, source_identity
 
 _RECORD_VERSION = 6
+_HISTORY_LIMIT = 3
+# Current, bounded history, and one free slot for atomic publication.
+_SLOTS = range(_HISTORY_LIMIT + 2)
 _PRODUCER_RECORDS = ("unified/latest.json", "portable/declarations/latest.json")
 
 
@@ -94,7 +97,7 @@ class FrozenBuildCache:
     """Reuse a finished output tree of a deterministic local build.
 
     Declare all application/recipe inputs and installed toolchain roots. The
-    caller owns the last published output and any external producer inputs.
+    caller owns retained output trees and any external producer inputs.
     Call reuse() before the ordinary build, then record() only on success.
     Use one instance per attempt. The index belongs outside the input/output
     trees. Source bytecode caches are excluded; use source-based producers.
@@ -189,6 +192,14 @@ class FrozenBuildCache:
                     self.last = record
         except (OSError, ValueError):
             pass
+        self._published = self.last
+        self._history = self.last.get("history", [])
+        if not isinstance(self._history, list) or not all(
+                isinstance(row, dict) and type(row.get("slot")) is int and row["slot"] in _SLOTS
+                and isinstance(row.get("key"), str) and isinstance(row.get("output"), str)
+                for row in self._history):
+            self._history = []
+        self._history = self._history[:_HISTORY_LIMIT]
         self._wheel_only = self.wheel_sources.intersection(self.last.get("wheel_only", ()))
         # Older receipts contain stamps only for the toolchain. Missing source
         # stamps are seeded by the same content read as a new input.
@@ -216,7 +227,7 @@ class FrozenBuildCache:
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
         rebuilt = None
-        if (self._declared_key is None or self.key == self.last.get("key")) and self.reuse(output):
+        if self.reuse(output):
             self._record_copy(output)
         else:
             rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only)
@@ -265,12 +276,14 @@ class FrozenBuildCache:
         self.snapshot_files = files
         return self._key(files)
 
-    def _key(self, files, context=None):
-        if self._wheel_only:
+    def _key(self, files, context=None, *, wheel_only=None):
+        if wheel_only is None:
+            wheel_only = self._wheel_only
+        if wheel_only:
             root = str(self.kernel_root)
             resolved, rows = files[root]
             files = dict(files)
-            files[root] = (resolved, {**rows, **{name: "wheel-source" for name in self._wheel_only
+            files[root] = (resolved, {**rows, **{name: "wheel-source" for name in wheel_only
                                                  if rows.get(name) is not None}})
         h = hashlib.sha256(self.context if context is None else context)
         h.update(_encoded(files))
@@ -464,29 +477,77 @@ class FrozenBuildCache:
         output = Path(output).absolute()
         if self.directory.is_relative_to(output.resolve()):
             raise ValueError("Frozen build cache must be outside the output tree")
-        self.key = None
         try:
-            expected = self.last.get("files")
-            expected_key = self.last.get("key")
-            if self.context == self.recipe_context:
-                expected_key = self.last.get("declared_recipe", expected_key)
-            self.key = self._snapshot()
-            if expected_key != self.key or not isinstance(expected, dict) or not expected:
+            if self._declared_key is None:
+                self.key = None
+                self.key = self._snapshot()
+            for row in (self._published, *self._history):
+                # An exemption belongs to its own completed export, and still
+                # needs to be explicitly declared by the current recipe.
+                projection = self.wheel_sources.intersection(row.get("wheel_only", ()))
+                key = self.key if projection == self._wheel_only else self._key(
+                    self.snapshot_files, wheel_only=projection)
+                expected = row.get("key")
+                if self.context == self.recipe_context:
+                    expected = row.get("declared_recipe", expected)
+                if key != expected:
+                    continue
+                candidate = row if row is self._published else self._read_history(row)
+                if candidate and self._restore_tree(candidate, output, key, projection):
+                    self.last, self._wheel_only, self.key = candidate, projection, key
+                    if self._declared_key is not None:
+                        self._declared_key = self._key(self.snapshot_files, self.recipe_context)
+                    return True
+                # Do not fall through to an older interpretation of the same
+                # declared recipe after its most recent evidence failed.
+                return False
+            return False
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
+
+    def _read_history(self, row):
+        try:
+            raw = (self.directory / f"history-{row['slot']}").read_bytes()
+            if hashlib.sha256(raw).hexdigest() != row["digest"]:
+                return None
+            record = json.loads(raw)
+            if (isinstance(record, dict) and record.get("version") == _RECORD_VERSION
+                    and all(record.get(k) == row.get(k) for k in ("key", "declared_recipe", "wheel_only", "output"))):
+                return record
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+        return None
+
+    def _restore_tree(self, record, output, key, projection):
+        try:
+            expected = record["files"]
+            if not isinstance(expected, dict) or not expected:
                 return False
             # For a retained result this is a read-only lookup at the input
             # snapshot. A rebuild verifies its own baseline and rechecks inputs
             # before publishing, as does the copy to a fresh destination below.
             if output.is_dir():
+                if self._declared_key is not None:
+                    # A pre-import lookup may precede the bound request by
+                    # arbitrary application setup. Recheck its original inputs.
+                    self._snapshot()
+                    if self._key(self.snapshot_files, wheel_only=projection) != key:
+                        self.key = None
+                        return False
                 return _output_files(output) == expected
             if output.exists():
                 return False
-            previous = Path(self.last["output"])
+            previous = Path(record["output"])
             if output.resolve().is_relative_to(previous.resolve()):
                 return False
             output.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
                 stage = Path(tmp) / "result"
-                if not _copy_verified(previous, stage, expected) or self._snapshot() != self.key:
+                if not _copy_verified(previous, stage, expected):
+                    return False
+                self._snapshot()
+                if self._key(self.snapshot_files, wheel_only=projection) != key:
+                    self.key = None
                     return False
                 if output.exists():
                     return False
@@ -712,18 +773,22 @@ class FrozenBuildCache:
     def _producer_inputs(self):
         live = [self.producer_cache / rel for rel in _PRODUCER_RECORDS]
         slot = self.last.get("producer_slot")
-        if slot in (0, 1):
+        if slot in _SLOTS:
             for i in range(len(live)):
                 pinned = self.directory / f"producer-{slot}-{i}"
                 if pinned.is_file():
                     live[i] = pinned
         return live
 
+    def _free_slot(self):
+        occupied = {self._published.get("producer_slot"), *(row["slot"] for row in self._history)}
+        return next(slot for slot in _SLOTS if slot not in occupied)
+
     def _pin_producer_records(self, record):
         # latest.json belongs to the numerical producer. It can advance while
         # the caller still owns the previous completed build. Hold that build's
         # two existing files until last-build atomically selects its successor.
-        slot = 1 - self.last.get("producer_slot", 1)
+        slot = self._free_slot()
         self.directory.mkdir(parents=True, exist_ok=True)
         digests = []
         with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
@@ -746,7 +811,7 @@ class FrozenBuildCache:
         # reuse() just verified the input snapshot and every byte it copied.
         # The native catalog still names the original producer destination.
         try:
-            record = dict(self.last, output=str(output), toolchain=self.memo,
+            record = dict(self.last, output=str(output.resolve()), toolchain=self.memo,
                           producer_output=self.last.get("producer_output", self.last["output"]))
             if self._declared_key is not None:
                 record["declared_recipe"] = self._declared_key
@@ -831,22 +896,48 @@ class FrozenBuildCache:
                 if all((cache / rel).is_file() for rel in _PRODUCER_RECORDS):
                     self._pin_producer_records(record)
             self._save_record(record)
-            if self.last.get("producer_slot") in (0, 1) and self.last["producer_slot"] != record.get("producer_slot"):
-                for i in range(len(_PRODUCER_RECORDS)):
-                    (self.directory / f"producer-{self.last['producer_slot']}-{i}").unlink(missing_ok=True)
         except OSError:
             # An optional cache update must not invalidate a successful build.
             return
 
     def _save_record(self, record):
+        # Keep only lookup keys in the hot receipt. Older source proofs and
+        # output digests are loaded on demand. Tool stamps are just a memo.
+        previous = self._published
+        history = [row for row in self._history
+                   if row["key"] != record["key"] and row["output"] != record["output"]]
+        if previous and previous["key"] != record["key"] and previous["output"] != record["output"]:
+            slot = previous.get("producer_slot")
+            if slot is None:
+                slot = next(i for i in _SLOTS if i != record.get("producer_slot")
+                            and all(i != row["slot"] for row in self._history))
+            raw = _encoded({k: v for k, v in previous.items() if k not in ("toolchain", "history")})
+            self._write_receipt(f"history-{slot}", raw)
+            row = {k: previous[k] for k in ("key", "declared_recipe", "wheel_only", "output") if k in previous}
+            history.insert(0, dict(row, slot=slot, digest=hashlib.sha256(raw).hexdigest()))
+        history = history[:_HISTORY_LIMIT]
+        record.pop("history", None)
+        if history:
+            record["history"] = history
         raw = _encoded(record)
+        self._write_receipt("last-build", hashlib.sha256(raw).hexdigest().encode() + b"\n" + raw)
+        # Do not retire any evidence until the new index is visible.
+        keep = {row["slot"] for row in history}
+        for slot in _SLOTS:
+            if slot not in keep:
+                (self.directory / f"history-{slot}").unlink(missing_ok=True)
+                if slot != record.get("producer_slot"):
+                    for i in range(len(_PRODUCER_RECORDS)):
+                        (self.directory / f"producer-{slot}-{i}").unlink(missing_ok=True)
+
+    def _write_receipt(self, name, data):
         self.directory.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as stream:
             tmp = Path(stream.name)
             try:
-                stream.write(hashlib.sha256(raw).hexdigest().encode() + b"\n" + raw)
+                stream.write(data)
                 stream.close()
-                os.replace(tmp, self.directory / "last-build")
+                os.replace(tmp, self.directory / name)
             finally:
                 stream.close()
                 tmp.unlink(missing_ok=True)
