@@ -220,7 +220,9 @@ i32 尺寸要求指数在 `[0, 30]` 内。`affects_plan` 必须是布尔字面�
 实例构造时会检查当前选项。导出时，Forge 可以在捕获 kernel 前跳过不可达的组合，保留三种合法配置。
 
 条件可以引用此前无条件声明的多个布尔量。例如 `scope.static("grouped", choices=(True,) if self.plastic or self.liquid else (False,))`
-保留四种输入组合，并根据输入决定是否分组。也可以用 `and` 连接多个条件。两个分支都要提供非空、无重复的布尔字面量序列。
+保留四种输入组合，并根据输入决定是否分组。每个条件可用一种连接词（`and` 或 `or`），单个选项或整个条件可用 `not` 取反。
+例如，`scope.static("single", choices=(False, True) if self.enabled and not self.robust else (False,))`
+只允许在功能开启且未启用稳健模式时选择单精度。两个分支都要提供非空、无重复的布尔字面量序列。
 
 用 `scope.source = source` 绑定带类型的输入对象后，消费者可以声明
 `scope.owner_static("source", "storage.adaptive", choices=(False,))`。

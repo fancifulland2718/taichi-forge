@@ -1675,10 +1675,16 @@ def scope_declarations(
                 # Resolve forwarded owner arguments just as for an ordinary
                 # declaration guard. Keep the original Host expression intact.
                 test = expand_local_type(expr.test, {}, kind)
-                disjunction = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or)
+                invert = isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+                if invert:
+                    test = test.operand
                 conjunction = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And)
-                guards = test.values if disjunction or conjunction else (test,)
-                for guard in guards:
+                operands = test.values if isinstance(test, ast.BoolOp) else (test,)
+                guards = {}
+                for guard in operands:
+                    negative = isinstance(guard, ast.UnaryOp) and isinstance(guard.op, ast.Not)
+                    if negative:
+                        guard = guard.operand
                     if not (not scope_paths[scope] and isinstance(guard, ast.Attribute)
                             and isinstance(guard.value, ast.Name) and guard.value.id == "self"
                             and guard.attr != call.args[0].value):
@@ -1687,25 +1693,27 @@ def scope_declarations(
                     if (prior.get("kind") != "static" or prior.get("conditions")
                             or any(tag != "bool" for tag, _ in prior["choices"])):
                         raise ValueError("Conditional choices require an unconditional boolean declaration")
+                    guards[guard.attr, negative] = None
                 arms = [domain_value(arm) for arm in (expr.orelse, expr.body)]
                 if not all(isinstance(arm, (list, tuple)) and arm and all(type(v) is bool for v in arm)
                            and len(set(arm)) == len(arm) for arm in arms):
                     raise ValueError("Conditional choices require distinct boolean literals in each arm")
                 choices = tuple(dict.fromkeys((*arms[0], *arms[1])))
-                # Any true disjunct or false conjunct proves the corresponding
-                # arm. Its complement requires *all* guards simultaneously.
-                # Keep that single clause intact, including for a derived flag
-                # whose two arms are opposite singletons.
-                names = tuple(dict.fromkeys(guard.attr for guard in guards))
+                # The all-true conjunction (or all-false disjunction) needs
+                # one joint proof. Each opposite literal proves the other arm.
+                # Keep signs attached to the original axes through qualification.
+                names = tuple(name for name, _ in guards)
                 excluded_pairs, excluded_groups = [], []
-                for flag, arm in zip((False, True), arms):
+                for flag, arm in zip((invert, not invert), arms):
                     for value in choices:
                         if value in arm:
                             continue
+                        required = tuple(flag != negative for _, negative in guards)
                         if len(names) > 1 and flag == conjunction:
-                            excluded_groups.append((names, flag, value))
+                            when = required[0] if len(set(required)) == 1 else required
+                            excluded_groups.append((names, when, value))
                         else:
-                            excluded_pairs.extend((name, flag, value) for name in names)
+                            excluded_pairs.extend((name, when, value) for name, when in zip(names, required))
             else:
                 choices = domain_value(keywords["choices"])
             kernel_only = ast.literal_eval(keywords.get("kernel_only", ast.Constant(False)))

@@ -31633,32 +31633,44 @@ def test_package_conditional_boolean_choices(tmp_path, monkeypatch, history_with
             loaded.host.Model(3, True, False, False, 0)
 
 
-def test_package_keeps_choices_reachable_on_another_target():
+@pytest.mark.parametrize("mixed", [False, True])
+def test_package_keeps_choices_reachable_on_another_target(mixed):
     from taichi_forge.aot._package_targets import common_resource_schema, device_resource
 
     flag = {"kind": "static", "choices": [("bool", False), ("bool", True)]}
     restricted = {**flag, "excluded_static_pairs": [("adaptive", True, False)],
                   "excluded_static_groups": [(("adaptive", "seed"), False, True)]}
-    views = {"cuda": {"history": restricted}, "x64": {"history": flag}}
+    signed = {**flag, "excluded_static_groups": [[["adaptive", "seed"], [False, True], True]]}
+    views = {"cuda": {"history": restricted}, "x64": {"history": signed if mixed else flag}}
     for schemas in (views, dict(reversed(views.items()))):
         merged = common_resource_schema(schemas, pytest.fail)["history"]
         assert "excluded_static_pairs" not in merged
         assert "excluded_static_groups" not in merged
         assert device_resource(merged, "cuda")["excluded_static_pairs"] == restricted["excluded_static_pairs"]
         assert device_resource(merged, "cuda")["excluded_static_groups"] == restricted["excluded_static_groups"]
+        if mixed:
+            assert device_resource(merged, "x64")["excluded_static_groups"] == signed["excluded_static_groups"]
 
 
 @pytest.mark.parametrize("narrow", [True, False])
 @pytest.mark.parametrize("operator", ["and", "or"])
+@pytest.mark.parametrize("negative", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operator):
+def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operator, negative):
+    second = "not self.second" if negative else "self.second"
+    predicate = f"self.first {operator} {second}"
+    domain = "(False, True)" if narrow else "(True,)"
     if operator == "and":
-        domain = "(False, True)" if narrow else "(True,)"
-        choices = domain + " if (self.first and self.second) else (False,)"
-        forbidden = "not (self.first and self.second)"
+        choices = f"{domain} if ({predicate}) else (False,)"
+        forbidden = f"not ({predicate})"
     else:
-        choices = "(False,) if (self.first or self.second) else " + ("(False, True)" if narrow else "(True,)")
-        forbidden = "self.first or self.second"
+        choices = f"(False,) if ({predicate}) else {domain}"
+        forbidden = predicate
+    if negative and narrow:
+        # Invert the whole condition and exchange arms. Preserve the same
+        # legal assignments, including optional choices on the active arm.
+        choices = (f"(False,) if not ({predicate}) else {domain}" if operator == "and"
+                   else f"{domain} if not ({predicate}) else (False,)")
     source = STATIC_DOMAIN_SOURCE.replace(
         "'third', choices=(False, True), kernel_only=True",
         "'third', choices=" + choices,
@@ -31689,7 +31701,7 @@ def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operato
     with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
         active = operator == "and"
         for first, second in ((False, False), (True, False), (False, True), (True, True)):
-            required = first == second == active
+            required = first == (second != negative) == active
             for third in (False, True):
                 if third != required and (not narrow or third):
                     with pytest.raises(ValueError, match="outside.*domain"):

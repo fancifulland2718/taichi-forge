@@ -148,7 +148,8 @@ def _same_declaration(left, right):
 
 def _exclusion_key(record):
     guards, when, value = record
-    return (tuple(guards) if isinstance(guards, list) else guards, when, value)
+    return (tuple(guards) if isinstance(guards, list) else guards,
+            tuple(when) if isinstance(when, list) else when, value)
 
 
 def common_resource_schema(schemas, fail):
@@ -180,7 +181,7 @@ def common_resource_schema(schemas, fail):
                 if not rules:
                     continue
                 excluded = [
-                    rule for rule in sorted(rules)
+                    rule for rule in sorted(rules, key=repr)
                     if all(view is not None and (
                         not any(tag == "bool" and value == rule[2] for tag, value in view["choices"])
                         or any(_exclusion_key(record) == rule for record in view.get(exclusion, ()))

@@ -275,7 +275,10 @@ unreachable combination before capturing kernels and retain all three legal conf
 A conditional domain can depend on several previously declared unconditional booleans.
 For example, `scope.static("grouped", choices=(True,) if self.plastic or self.liquid else (False,))`
 preserves all four input combinations and derives the grouping flag. A conjunction works
-the same way. Each arm supplies a nonempty sequence of distinct boolean literals.
+the same way. Use `not` on individual flags or the whole condition. For example,
+`scope.static("single", choices=(False, True) if self.enabled and not self.robust else (False,))`
+allows single precision only when enabled and outside robust mode. Each arm supplies a
+nonempty sequence of distinct boolean literals. Keep one connective (`and` or `or`) per condition.
 
 For a typed owner input bound by `scope.source = source`, a consumer can declare
 `scope.owner_static("source", "storage.adaptive", choices=(False,))`.

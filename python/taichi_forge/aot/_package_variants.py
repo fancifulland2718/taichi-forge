@@ -116,7 +116,8 @@ def _static_exclusions(schema, domains, indirect, fixed):
     for name, item in schema.items():
         pairs = (((guard,), when, value) for guard, when, value in item.get("excluded_static_pairs", ()))
         for guards, when, value in (*pairs, *item.get("excluded_static_groups", ())):
-            clause = (*((guard, when) for guard in guards), (name, value))
+            signs = (when,) * len(guards) if type(when) is bool else when
+            clause = (*zip(guards, signs, strict=True), (name, value))
             # A nested owner's conditions can qualify either side. A layout
             # must prove presence before its declaration restricts a choice.
             premises = {p for n, _ in clause for p in schema.get(n, {}).get("conditions", {}).items()}
