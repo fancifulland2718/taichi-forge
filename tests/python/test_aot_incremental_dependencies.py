@@ -146,6 +146,68 @@ class Model:
     assert build("narrow", "i32", -12) == first
 
 
+def test_shared_helper_tracks_caller_types_after_local_signature_change(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    model = src / "typed_callers.py"
+    monkeypatch.delitem(sys.modules, model.stem, raising=False)
+    source = """import taichi_forge as ti
+
+@ti.func
+def scale(x):
+    return 2 * x + BIAS
+
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.offset = scope.field(ti.i32, shape=(), initialization="zero")
+
+    @ti.kernel
+    def first(self, x: ti.TYPE) -> ti.i64:
+        return scale(x) + self.offset[None]
+
+    @ti.kernel
+    def second(self, x: ti.i32) -> ti.i32:
+        return scale(x + 1) - self.offset[None]
+
+    @ti.kernel
+    def other(self, x: ti.i32) -> ti.i32:
+        return x + self.offset[None]
+"""
+    cache = tmp_path / "cache"
+
+    def build(label, dtype, bias):
+        model.write_text(source.replace("TYPE", dtype).replace("BIAS", str(bias)))
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(model.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(model.stem, None)
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            instance = package.module(model.stem).Model()
+            x = 7 if dtype == "i32" else 2**35 + 7
+            assert instance.first(x) == 2 * x + bias
+            assert instance.second(7) == 16 + bias
+            assert instance.other(7) == 7
+        return json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    def check_helper(stats, types):
+        assert stats["rebuilt_helpers"] == ["typed_callers.scale"]
+        assert stats["value_function_emissions"] == types
+        assert stats["unified_root_emissions"] == 0
+        assert not stats["rebuilt_kernels"]
+
+    build("initial", "i32", 1)
+    check_helper(build("shared", "i32", 6), 1)
+    assert build("wide", "i64", 6)["rebuilt_kernel"] == "typed_callers.Model.first"
+    check_helper(build("split", "i64", 9), 2)
+
+
 def test_method_scalar_projection_keeps_calling_convention_and_other_inputs():
     from taichi_forge_build._kernel_edits import source_bodies
 
