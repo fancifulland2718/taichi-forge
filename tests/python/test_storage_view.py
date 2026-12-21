@@ -403,7 +403,9 @@ def test_graph_ndarray_prepares_runtime_storage_without_temporary_allocations():
     builder.dispatch(increment, symbolic)
     builder.dispatch(increment, symbolic)
     graph = builder.compile()
-    graph.execution_stats()
+    # The public snapshot leaves counters disabled. Opt in before both
+    # submissions so the assertions below observe the real replay paths.
+    _ = graph._graph_stats
 
     program = impl.get_runtime().prog
     before = program._debug_dense_storage_binding_stats()
