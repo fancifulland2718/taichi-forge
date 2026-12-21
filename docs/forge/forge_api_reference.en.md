@@ -1283,9 +1283,13 @@ Submit an iterable of `(kernel, args)` pairs. Ordinary void CUDA kernels borrow 
 
 Forge pointer writes bypass Torch version counters. Keep every alias of bytes needed by backward read-only until the last use, including non-gradient inputs. See [when storage can be reused](zero_copy_interop.en.md#when-can-i-write-to-a-view-again).
 
+### `ti.interop.torch_cuda_view(array)`
+
+Prepare a fixed Torch alias of an eligible Forge CUDA ndarray without copying. This pins the original allocation and does not order streams. Use a handoff scope on non-default streams. Prepare a new view after storage replacement. See [lifetime and supported storage](zero_copy_interop.en.md#using-torch-on-forge-owned-arrays).
+
 ### `ti.interop.torch_cuda_access(*tensors)`
 
-Enqueue a Torch consumer between ordinary Forge CUDA submissions. Pass the Torch-owned tensors used in the scope and keep all external work on the current Torch stream. Scope exit orders subsequent Forge work after that stream, including on exceptions.
+Enqueue a Torch consumer between ordinary Forge CUDA submissions. Pass Torch tensors, prepared views or eligible native arrays. With any native array, entry yields a tuple of Torch tensors in argument order. Keep all external work on the current Torch stream. Scope exit orders subsequent Forge work after that stream, including on exceptions.
 
 ### `ti.interop.torch_cuda_pipeline()`
 

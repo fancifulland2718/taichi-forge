@@ -286,6 +286,72 @@ unrelated commands submitted inside it. Close managed views after last use.
 Run `benchmarks/torch_cuda_batch.py` to compare eager, managed and borrowed
 submission at a common completion point.
 
+### Using Torch on Forge-owned arrays
+
+Pass an existing CUDA `ti.ndarray` directly to a handoff. Forge keeps ownership
+of its allocation. This example reuses `add` and `stream` from above. Torch
+updates the right half and later produces a fresh result. The last batch
+still takes native arrays.
+
+```python
+a = ti.ndarray(ti.f32, 32)
+b = ti.ndarray(ti.f32, 32)
+with ti.interop.torch_cuda_access(a) as (t,):
+    t.copy_(torch.arange(32, device=t.device, dtype=t.dtype))
+add(a, b, 1.0)
+
+with torch.cuda.stream(stream), ti.interop.torch_cuda_access(b) as (values,):
+    left, right = values.chunk(2)
+    torch.softmax(left, dim=0, out=right)
+add(b, a, 2.0)
+
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(stream):
+        squared = pipe.apply(torch.square, a)
+        with pipe.access(reads=(squared,), writes=(b,)) as (src, dst):
+            dst.copy_(src)
+    pipe.launch_batch([(add, (b, a, 1.0))])
+
+view = ti.interop.torch_cuda_view(a)
+x = torch.arange(1, 17, device=view.device, dtype=view.dtype)
+expected = (torch.cat((x, x.softmax(0))) + 2).square() + 1
+torch.testing.assert_close(view, expected)
+```
+
+- With at least one native array, `torch_cuda_access` yields all corresponding
+  Torch tensors in argument order. `pipe.access` yields reads followed by
+  writes. Unpack a tuple even for one result. Torch-only scopes still yield
+  `None`. The read-only operation in `pipe.apply` receives resolved inputs.
+- Pass the current array directly when storage changes. The first export
+  stores a private Torch base on the array. Subsequent handoffs share its
+  storage and version counter while returning independent tensor metadata.
+  For repeated use, prepare `ti.interop.torch_cuda_view(a)` once and pass that
+  tensor or compact slices to the handoff methods.
+  Preparation does not order streams. Use the view directly only on the Forge
+  default stream. Use a scope on other streams. Keep shapes and storage fixed
+  during a stage, including when supplying `out=` buffers.
+- A view pins its original allocation. Destroying the array or resetting the
+  runtime invalidates native access. Surviving Torch aliases retain the storage.
+  Replacing an array with one of the same shape does not redirect old views.
+  Release unused aliases, including slices kept across resets. Reuse requires
+  both the last alias and outstanding work to finish. Torch's `record_stream`
+  alone cannot protect a Forge allocation. The pipeline holds borrowed storage
+  through completion or submission of the return dependency.
+- Repeated exports of one native array through these methods share a Torch
+  version counter. In-place Torch writes through any alias can invalidate
+  saved values, even on adjacent slices. Direct Forge kernel writes still
+  bypass version checks. Protect saved values and clone before saving if
+  isolation is required.
+
+Use ordinary nonempty dense arrays without gradients, allocated in stream
+order in the same CUDA primary context. Supported scalar types are
+`f16/f32/f64`, `i8/i16/i32/i64` and `u8`. Vector and matrix components add
+trailing dimensions. Fields, structs, Graph-specific pools, host readback
+storage, legacy cached suballocations and Vulkan CiG are excluded.
+`forge_ndarray_export` indicates that the native export entry exists. Runtime
+checks still apply to each allocation. Ineligible exports raise without
+copying. Account separately for operator workspace and result allocations.
+
 ### Deferring waits until stages conflict
 
 Group related stages in a `torch_cuda_pipeline()` when the next batch can work
@@ -318,7 +384,7 @@ methods. Keep argument generation free of writes. Do not resize or rebind
 storage or switch streams within a stage.
 
 - `pipe.launch_batch(commands)` reuses strict batch binding. Forge derives byte
-  ranges from actual arguments. It treats every Torch argument as a potential
+  ranges from actual arguments. It treats every array argument as a potential
   write because these CUDA kernels lack proven read-only metadata. Forge
   batches run on the same default stream.
 - `pipe.apply(operation, *inputs)` invokes a read-only Torch operation on the
@@ -338,9 +404,9 @@ wait or rollback. Join any other streams explicitly. Use these same methods
 for intermediate consumption since stages do not immediately return control
 of the data to the caller stream.
 
-Use ordinary CUDA submissions and compact Torch-owned tensors on one device
-and one host thread. Do not nest stages, reset the runtime or capture a CUDA
-Graph. The rules for saved values still apply. Each stage records an event.
+Use ordinary CUDA submissions with compact Torch-owned tensors or eligible
+Forge arrays on one device and one host thread. Do not nest stages, reset
+the runtime or capture a CUDA Graph. The rules for saved values still apply. Each stage records an event.
 Checking conflicts costs more as the number of tracked ranges grows. Long
 groups periodically query completion without blocking and retire finished
 entries. Pending work still consumes resources. Scope the group to related
@@ -352,7 +418,8 @@ handoffs, manual double buffering and range-based ordering. The benchmark
 alternates two images and checks the mean of every pooled frame. A separate
 diagnostic counts how often the next write finishes before the previous
 consumer. Timed groups include temporary pooling allocations and a final wait
-on the default stream. Use a window of 2 to examine small-operation overhead.
+on the default stream. Add `--owner forge` to use Forge allocations for both
+images and results. Torch is the default. Use a window of 2 for small operations.
 
 ## Measuring interoperability cost
 

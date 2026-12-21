@@ -1030,9 +1030,13 @@ compiled Graph 可安全绑定两种合格 layout。
 
 Forge 指针写入不会更新 Torch 版本计数。反向所需的字节在最后一次使用前须保持只读，包括无梯度输入与其别名。详见[何时可以复用存储](zero_copy_interop.zh.md#什么时候能再次写入视图)。
 
+### `ti.interop.torch_cuda_view(array)`
+
+为合格的 Forge CUDA ndarray 创建固定的 Torch 别名，绑定原分配，不复制数据。准备视图不安排流等待。非默认流请配合交接作用域，存储替换后重新准备。见[生命周期和支持范围](zero_copy_interop.zh.md#用-torch-处理-forge-自有数组)。
+
 ### `ti.interop.torch_cuda_access(*tensors)`
 
-在普通 Forge CUDA 提交之间使用 Torch 消费结果。传入本次使用的 Torch 自有张量，把全部外部工作提交到当前 Torch 流。退出作用域时，后续 Forge 工作等待该流，包括异常退出前已提交的工作。
+在普通 Forge CUDA 提交之间使用 Torch 消费结果。可传入 Torch 张量、已准备的 Forge 视图或合格的原生数组。若包含原生数组，进入时按参数顺序返回 Torch 张量元组。把全部外部工作提交到当前 Torch 流。退出作用域时，后续 Forge 工作等待该流，包括异常退出前已提交的工作。
 
 ### `ti.interop.torch_cuda_pipeline()`
 
