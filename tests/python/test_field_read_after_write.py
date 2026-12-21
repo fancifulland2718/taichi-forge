@@ -1,10 +1,22 @@
 """Intra-invocation field dependencies, independent of scan and sort."""
 
+import json
+
 import numpy as np
 import pytest
 
 import taichi_forge as ti
 from tests import test_utils
+
+
+def _instructions(path):
+    words = np.fromfile(path, "<u4")
+    i = 5
+    while i < len(words):
+        size, opcode = divmod(int(words[i]), 65536)
+        assert size > 0 and i + size <= len(words)
+        yield opcode, words[i + 1 : i + size]
+        i += size
 
 
 @pytest.mark.parametrize("dtype", [ti.i32, ti.f32])
@@ -87,13 +99,151 @@ def test_dense_coherence_scope(tmp_path):
         ("indirect", True),
     ):
         (path,) = tmp_path.glob(f"{name}*.spv")
-        words = np.fromfile(path, "<u4")
-        i = 5
-        coherent = False
-        while i < len(words):
-            size, opcode = divmod(int(words[i]), 65536)
-            assert size > 0
-            if opcode == 71 and words[i + 2] == 23:  # OpDecorate <id> Coherent
-                coherent = True
-            i += size
+        coherent = any(op == 71 and args[1] == 23 for op, args in _instructions(path))
         assert coherent == required, name
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_mixed_dense_coherence(tmp_path):
+    n = 513
+    src = ti.field(ti.f32)
+    x, y, count = (ti.field(ti.i32) for _ in range(3))
+    v = ti.Vector.field(2, ti.i32)
+    ti.root.dense(ti.i, n).place(src, x, y, count, v)
+
+    @ti.kernel
+    def mixed():
+        for i in range(n):
+            x[i] = i + 1
+            for j in range(3):
+                x[i] = x[i] + 1
+            y[i] = x[i] + ti.cast(src[(i + 1) % n], ti.i32)
+
+    @ti.kernel
+    def atomic():
+        for i in range(n):
+            ti.atomic_add(count[i % 2], ti.cast(src[i], ti.i32))
+            x[i] = i + 1
+            y[i] = x[i]
+
+    @ti.kernel
+    def late_write():
+        for i in range(n):
+            x[i] = i + 1
+            y[i] = x[i] + ti.cast(src[i], ti.i32)
+            if i & 1:
+                src[i] = 7.0
+
+    @ti.kernel
+    def indirect_write():
+        for i in range(n):
+            v[i][i & 1] = i + 1
+            y[i] = v[i][0] + ti.cast(src[i], ti.i32)
+
+    @ti.kernel
+    def initialize(seed: ti.i32):
+        for i in range(n):
+            src[i] = ti.cast(i + seed, ti.f32)
+            x[i] = -1000
+
+    @ti.kernel
+    def gather(out: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+        for i in range(n):
+            out[i] = y[i]
+
+    a = np.arange(n, dtype=np.int32)
+    for seed in (1, 17):
+        src.from_numpy((a + seed).astype(np.float32))
+        x.fill(-1000)
+        mixed()
+        np.testing.assert_array_equal(y.to_numpy(), a + 4 + np.roll(a + seed, -1))
+        count.fill(0)
+        atomic()
+        np.testing.assert_array_equal(count.to_numpy()[:2], [(a[k::2] + seed).sum() for k in (0, 1)])
+        np.testing.assert_array_equal(y.to_numpy(), a + 1)
+        v.fill(-7)
+        indirect_write()
+        np.testing.assert_array_equal(y.to_numpy(), np.where(a & 1, -7, a + 1) + a + seed)
+        late_write()
+        np.testing.assert_array_equal(y.to_numpy(), 2 * a + seed + 1)
+        np.testing.assert_array_equal(src.to_numpy(), np.where(a & 1, 7, a + seed))
+
+    module = ti.aot.Module(ti.vulkan)
+    for kernel in (mixed, atomic, late_write, indirect_write, initialize, gather):
+        module.add_kernel(kernel)
+    module.save(str(tmp_path))
+
+    # Rebind the AOT root and exercise consecutive dispatches. A lost or
+    # incorrectly relocated view can pass the JIT and decoration checks.
+    with ti.aot.borrow_runtime() as runtime, runtime.load_module(str(tmp_path)) as loaded:
+        out = runtime.ndarray("i32", (n,))
+        for seed in (2, 31):
+            loaded.kernel("initialize")(seed)
+            loaded.kernel("mixed")()
+            loaded.kernel("gather")(out)
+            runtime.wait()
+            np.testing.assert_array_equal(np.frombuffer(out.read(), np.int32), a + 4 + np.roll(a + seed, -1))
+
+    metadata = json.loads((tmp_path / "metadata.json").read_text())
+    tasks = {k["name"]: k["tasks_attribs"][0] for k in metadata["kernels"]}
+    for name, split in (("mixed", True), ("atomic", True), ("late_write", False), ("indirect_write", False)):
+        (path,) = tmp_path.glob(f"{name}*.spv")
+        instructions = list(_instructions(path))
+        # OpDecorate, Binding, Coherent, NonWritable. An unrelated input
+        # descriptor is not evidence of a split on the read/write root.
+        flags = [(a[0], a[1]) for op, a in instructions if op == 71]
+        bindings = {a[0]: a[2] for op, a in instructions if op == 71 and a[1] == 33}
+        protected = {v for v, flag in flags if flag == 23}
+        readonly = {v for v, flag in flags if flag == 24}
+        assert protected and not protected & readonly, name
+        descriptors = {b["binding"]: b for b in tasks[name]["buffer_binds"]}
+        assert len(bindings) == len(set(bindings.values())), name
+        assert set(bindings.values()) == set(descriptors), name
+        assert len(readonly) == int(split), name
+        if split:
+            # Different descriptor numbers with a shared block type still
+            # incurred the coherent cost on the affected NVIDIA driver.
+            types = {a[1]: a[0] for op, a in instructions if op == 59}  # OpVariable
+            assert {types[v] for v in readonly}.isdisjoint(types[v] for v in protected)
+            # Both descriptors must still track the same read/write root.
+            root = descriptors[bindings[next(iter(protected))]]["buffer"]
+            for v in protected | readonly:
+                desc = descriptors[bindings[v]]
+                assert desc["access"] == 3
+                assert desc["buffer"] == root
+            # OpAccessChain / OpInBoundsAccessChain, OpLoad, OpStore.
+            pointers = {a[1]: a[2] for op, a in instructions if op in (65, 66)}
+            loads = {pointers.get(a[2]) for op, a in instructions if op == 61}
+            stores = {pointers.get(a[0]) for op, a in instructions if op == 62}
+            assert readonly <= loads and not readonly & stores, name
+            assert protected & loads & stores, name
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_dense_coherence_binding_budget(tmp_path):
+    n = 64
+    x, y, src = (ti.field(ti.i32) for _ in range(3))
+    ti.root.dense(ti.i, n).place(x, y, src)
+    other = []
+    for _ in range(3):
+        ti.sync()
+        other.append(ti.field(ti.i32, n))
+
+    @ti.kernel
+    def crowded():
+        for i in range(n):
+            x[i] = i
+            y[i] = x[i] + src[i] + other[0][i] + other[1][i] + other[2][i]
+
+    src.fill(1)
+    for field in other:
+        field.fill(2)
+    crowded()
+    np.testing.assert_array_equal(y.to_numpy(), np.arange(n) + 7)
+    module = ti.aot.Module(ti.vulkan)
+    module.add_kernel(crowded)
+    module.save(str(tmp_path))
+    (path,) = tmp_path.glob("crowded*.spv")
+    flags = [a[1] for op, a in _instructions(path) if op == 71]
+    assert flags.count(33) == 4  # Binding
+    assert flags.count(23) == 1  # Coherent

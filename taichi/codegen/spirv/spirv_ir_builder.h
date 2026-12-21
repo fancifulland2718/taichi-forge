@@ -411,7 +411,12 @@ class IRBuilder {
                               uint32_t binding,
                               uint32_t array_count,
                               const std::string &name);
-  Value struct_array_access(const SType &res_type, Value buffer, Value index);
+  // For a flat array, optionally return the OpAccessChain for backpatching
+  // before the current function segment is sealed.
+  Value struct_array_access(const SType &res_type,
+                            Value buffer,
+                            Value index,
+                            Instr *access_chain = nullptr);
   // C-2.5: 3-index OpAccessChain on a kChunkedArrayPtr. chunk_idx selects
   // the descriptor-array slot; slot_word_idx is the within-chunk word
   // offset (cell_byte_offset / 4 typically).

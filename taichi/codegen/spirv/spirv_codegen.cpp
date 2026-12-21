@@ -1113,17 +1113,18 @@ class TaskCodegen : public IRVisitor {
     return nullptr;
   }
 
-  void mark_buffer_access(const BufferInfo &buffer,
-                          uint32_t access,
-                          const GetChStmt *direct = nullptr) {
+  const SNode *mark_buffer_access(const BufferInfo &buffer,
+                                  uint32_t access,
+                                  const GetChStmt *direct = nullptr) {
     // Keep the whole-buffer effects for dispatch barriers and bindings.
     buffer_access_map_[buffer] |= access;
-    if (buffer.type != BufferType::Root || coherent_roots_.count(buffer))
-      return;
+    if (buffer.type != BufferType::Root)
+      return nullptr;
 
     // Distinct dense scalar places occupy disjoint storage, even in one
     // interleaved cell. Union effects across the whole task (including loop
-    // backedges). Indirect offsets, packed storage and atomics stay conservative.
+    // backedges), even after discovering an overlap on a different place.
+    // An atomic on a known scalar counts as both a read and a write.
     const auto *leaf = direct ? direct->output_snode : nullptr;
     if (leaf && leaf->is_place() && leaf->is_path_all_dense &&
         !leaf->is_bit_level && !direct->is_bit_vectorized &&
@@ -1132,20 +1133,24 @@ class TaskCodegen : public IRVisitor {
          leaf->dt == PrimitiveType::u32)) {
       auto &effects = dense_place_access_[leaf->id];
       effects |= access;
-      if (effects != BufferBind::kAccessReadWrite)
-        return;
+      if (effects == BufferBind::kAccessReadWrite)
+        coherent_roots_.insert(buffer);
+      return leaf;
     }
     coherent_roots_.insert(buffer);
+    unknown_access_roots_.insert(buffer);
+    return nullptr;
   }
 
-  void mark_pointer_access(const Stmt *ptr,
-                           uint32_t access,
-                           bool scalar_access = false) {
+  const SNode *mark_pointer_access(const Stmt *ptr,
+                                   uint32_t access,
+                                   bool scalar_access = false) {
     auto it = ptr_to_buffers_.find(ptr);
     if (it != ptr_to_buffers_.end()) {
-      mark_buffer_access(it->second, access,
-                         scalar_access ? ptr->cast<GetChStmt>() : nullptr);
+      return mark_buffer_access(it->second, access,
+                                scalar_access ? ptr->cast<GetChStmt>() : nullptr);
     }
+    return nullptr;
   }
 
   spirv::Value bitmasked_activation(ActivationOp op,
@@ -5503,7 +5508,8 @@ class TaskCodegen : public IRVisitor {
       emit_bit_pointer_atomic_add(stmt);
       return;
     }
-    mark_pointer_access(stmt->dest, BufferBind::kAccessReadWrite);
+    mark_pointer_access(stmt->dest, BufferBind::kAccessReadWrite,
+                        /*scalar_access=*/true);
     const auto dt = stmt->dest->element_type().ptr_removed();
 
     spirv::Value data = ir_->query_value(stmt->val->raw_name());
@@ -6096,11 +6102,54 @@ class TaskCodegen : public IRVisitor {
     gen_label_ = false;
   }
 
+  // Keep all stores and possibly dependent reads on the original coherent
+  // variable. Redirect only loads of proven read-only places, after seeing
+  // every write, including writes in other branches. Use buffer_argument to
+  // give the new binding its own block type: reusing the coherent block type
+  // lost the benefit on NVIDIA even with distinct descriptor numbers.
+  void separate_dense_reads(const BufferInfo &buffer,
+                            const spirv::Value &original,
+                            std::vector<spirv::Value> &views) {
+    auto reads = dense_reads_.find(buffer);
+    if (reads == dense_reads_.end() || unknown_access_roots_.count(buffer))
+      return;
+    // Remain within the Vulkan core minimum, including for offline AOT.
+    // Count even uniform and access-only binds against this budget. Skip
+    // arrays and other resource classes with separate descriptor limits.
+    constexpr size_t kPortableStorageBindings = 4;
+    if (task_attribs_.buffer_binds.size() >= kPortableStorageBindings ||
+        !texture_binds_.empty() || !acceleration_structure_binds_.empty() ||
+        std::any_of(task_attribs_.buffer_binds.begin(),
+                    task_attribs_.buffer_binds.end(),
+                    [](const auto &bind) { return bind.chunk_count != 0; }))
+      return;
+    spirv::Value view;
+    for (auto &read : reads->second) {
+      if (dense_place_access_.at(read.place) != BufferBind::kAccessRead)
+        continue;
+      if (!view.id) {
+        const int binding = binding_head_++;
+        view = ir_->buffer_argument(ir_->get_primitive_type(PrimitiveType::u32),
+                                    0, binding,
+                                    buffer_instance_name(buffer) + "_readonly");
+        ir_->decorate(spv::OpDecorate, view, spv::DecorationNonWritable);
+        // Both descriptors point at the same allocation. Preserve its full
+        // effects for runtime barrier planning, like existing typed aliases.
+        task_attribs_.buffer_binds.push_back(
+            BufferBind{buffer, binding, 0, BufferBind::kAccessReadWrite});
+        views.push_back(view);
+      }
+      // OpAccessChain <result type> <result> <base> <member> <index>
+      TI_ASSERT(read.chain[3] == original.id);
+      read.chain[3] = view.id;
+    }
+  }
+
   void emit_headers() {
     // A store followed by a load in the same invocation can otherwise
-    // observe the previous dispatch's value on Vulkan. Decorate all typed
-    // bindings unless the root's reads and writes are provably disjoint.
-    // This adds no control barrier and leaves read-only inputs untouched.
+    // observe the previous dispatch's value on Vulkan. Keep all original
+    // typed aliases coherent whenever reads and writes may overlap.
+    std::vector<spirv::Value> read_views;
     for (const auto &[key, value] : buffer_value_map_) {
       const auto &buffer = key.first;
       if (buffer.type == BufferType::Root && !coherent_roots_.count(buffer))
@@ -6110,6 +6159,10 @@ class TaskCodegen : public IRVisitor {
           buffer.type != BufferType::Rets && access != buffer_access_map_.end() &&
           access->second == BufferBind::kAccessReadWrite) {
         ir_->decorate(spv::OpDecorate, value, spv::DecorationCoherent);
+        if (buffer.type == BufferType::Root && !dense_reads_.empty() &&
+            key.second == ir_->get_primitive_type(PrimitiveType::u32).id) {
+          separate_dense_reads(buffer, value, read_views);
+        }
       }
     }
     std::array<int, 3> group_size = {
@@ -6125,6 +6178,7 @@ class TaskCodegen : public IRVisitor {
     std::vector<spirv::Value> buffers;
     if (caps_->get(DeviceCapability::spirv_version) > 0x10300) {
       buffers = shared_array_binds_;
+      buffers.insert(buffers.end(), read_views.begin(), read_views.end());
       // One buffer can be bound to different bind points but has to be unique
       // in OpEntryPoint interface declarations.
       // From Spec: before SPIR-V version 1.4, duplication of these interface id
@@ -7819,7 +7873,9 @@ class TaskCodegen : public IRVisitor {
     DataType phys_uint_dt = ir_->get_taichi_uint_type(physical_type);
     // This packed RMW bypasses store_buffer. Do not infer disjointness
     // from the other scalar accesses to its root.
-    coherent_roots_.insert(ptr_to_buffers_.at(stmt->ptr));
+    const auto &packed_buffer = ptr_to_buffers_.at(stmt->ptr);
+    coherent_roots_.insert(packed_buffer);
+    unknown_access_roots_.insert(packed_buffer);
     auto buf_ptr = at_buffer(stmt->ptr, phys_uint_dt);
 
     // If total_mask covers the full physical word OR every non-exponent
@@ -7859,7 +7915,10 @@ class TaskCodegen : public IRVisitor {
     }
   }
 
-  spirv::Value at_buffer(const Stmt *ptr, DataType dt, spirv::Value ptr_val) {
+  spirv::Value at_buffer(const Stmt *ptr,
+                         DataType dt,
+                         spirv::Value ptr_val,
+                         const SNode *read_place = nullptr) {
     if (ptr_val.stype.dt == PrimitiveType::u64) {
       spirv::Value paddr_ptr = ir_->make_value(
           spv::OpConvertUToPtr,
@@ -7890,9 +7949,17 @@ class TaskCodegen : public IRVisitor {
       return ir_->struct_array_access_chunked(
           ir_->get_primitive_type(dt), buffer, chunk_it->second, idx_val);
     }
-    spirv::Value ret =
-        ir_->struct_array_access(ir_->get_primitive_type(dt), buffer, idx_val);
-    return ret;
+    // The builder seals its instruction segment when the next function
+    // starts. Only retain access chains for single-function tasks.
+    spirv::Instr *chain = nullptr;
+    if (read_place && arch_ == Arch::vulkan && !current_function_ &&
+        function_units_.empty() && dt == PrimitiveType::u32) {
+      auto &reads = dense_reads_[ptr_to_buffers_.at(ptr)];
+      reads.push_back({read_place->id, {}});
+      chain = &reads.back().chain;
+    }
+    return ir_->struct_array_access(ir_->get_primitive_type(dt), buffer, idx_val,
+                                    chain);
   }
 
   spirv::Value at_buffer(const Stmt *ptr, DataType dt) {
@@ -7921,7 +7988,8 @@ class TaskCodegen : public IRVisitor {
   }
 
   spirv::Value load_buffer(const Stmt *ptr, DataType dt) {
-    mark_pointer_access(ptr, BufferBind::kAccessRead, /*scalar_access=*/true);
+    const auto *place = mark_pointer_access(ptr, BufferBind::kAccessRead,
+                                            /*scalar_access=*/true);
     spirv::Value ptr_val = ir_->query_value(ptr->raw_name());
 
     DataType ti_buffer_type = ir_->get_taichi_uint_type(dt);
@@ -7932,7 +8000,7 @@ class TaskCodegen : public IRVisitor {
       ti_buffer_type = PrimitiveType::i32;
     }
 
-    auto buf_ptr = at_buffer(ptr, ti_buffer_type);
+    auto buf_ptr = at_buffer(ptr, ti_buffer_type, ptr_val, place);
     auto val_bits =
         ir_->load_variable(buf_ptr, ir_->get_primitive_type(ti_buffer_type));
     if (dt->is_primitive(PrimitiveTypeID::u1))
@@ -8383,6 +8451,13 @@ class TaskCodegen : public IRVisitor {
   std::unordered_map<BufferInfo, uint32_t, BufferInfoHasher> buffer_access_map_;
   std::unordered_map<int, uint32_t> dense_place_access_;
   std::unordered_set<BufferInfo, BufferInfoHasher> coherent_roots_;
+  std::unordered_set<BufferInfo, BufferInfoHasher> unknown_access_roots_;
+  struct DenseRead {
+    int place;
+    spirv::Instr chain;
+  };
+  std::unordered_map<BufferInfo, std::vector<DenseRead>, BufferInfoHasher>
+      dense_reads_;
   std::vector<TextureBind> texture_binds_;
   std::set<std::vector<int>> comparison_textures_;
   spirv::Value model_block_x_;

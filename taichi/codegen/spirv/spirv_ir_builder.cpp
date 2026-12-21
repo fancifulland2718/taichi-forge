@@ -1193,7 +1193,8 @@ Value IRBuilder::buffer_argument(const SType &value_type,
 
 Value IRBuilder::struct_array_access(const SType &res_type,
                                      Value buffer,
-                                     Value index) {
+                                     Value index,
+                                     Instr *access_chain) {
   // C-2.5 (2026-05): if the buffer is a chunked descriptor array, this
   // call has historically been used for meta-zone access (freelist head,
   // freelist links, watermark) which all live at fixed offsets in
@@ -1216,9 +1217,11 @@ Value IRBuilder::struct_array_access(const SType &res_type,
 
   SType ptr_type = this->get_pointer_type(res_type, storage_class);
   Value ret = new_value(ptr_type, ValueKind::kVariablePtr);
-  ib_.begin(spv::OpAccessChain)
-      .add_seq(ptr_type, ret, buffer, const_i32_zero_, index)
-      .commit(&function_);
+  auto instr = ib_.begin(spv::OpAccessChain)
+                   .add_seq(ptr_type, ret, buffer, const_i32_zero_, index)
+                   .commit(&function_);
+  if (access_chain)
+    *access_chain = instr;
 
   return ret;
 }
