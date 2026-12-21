@@ -156,6 +156,29 @@ def test_indexed_runtime_retains_verified_provenance_and_private_entry_values(tm
         IndexedLibrary(out).runtime_manifest("x64")
 
 
+def test_opening_an_indexed_projection_keeps_the_reader_reusable(tmp_path):
+    source, doc = _library(tmp_path)
+    base = doc["base"]
+    base.update(version=99, dependencies={"local_roots": ["app"], "visited": ["app.impl"]},
+                entry_contract_records=dict(version=106, fragments=['[{"name":"x"}]'], recipes=[[0]]))
+    base["entries"]["a"]["captures"] = [{"name": "x"}]
+    base["entry_bindings"]["alias"]["captures"] = 0
+    (source / "package.json").write_text(json.dumps(doc))
+    out = tmp_path / "indexed"
+    publish_indexed_library(source, out)
+    reader = IndexedLibrary(out)
+    first, restore = reader.runtime_manifest("x64")
+    assert first["entry_bindings"].binding_header("alias")["captures"] == [{"name": "x"}]
+    restore(first)
+    assert first["dependencies"]["visited"] == ["app.impl"]
+    second, _ = reader.runtime_manifest("x64")
+    assert second["dependencies"] == {"local_roots": ["app"]}
+    assert second["entry_bindings"].headers["alias"]["captures"] == 0
+    linked = reader.relink_manifest()
+    linked["entry_bindings"].binding_header("alias")
+    assert reader.unified_document() == doc
+
+
 def test_indexed_updates_are_local_and_damage_cannot_propagate(tmp_path):
     source, doc = _library(tmp_path)
     old, new = tmp_path / "old", tmp_path / "new"

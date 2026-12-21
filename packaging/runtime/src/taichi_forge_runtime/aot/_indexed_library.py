@@ -73,7 +73,8 @@ def _restore_provenance(base, section):
         raise ValueError("Invalid provenance import boundary")
     base.update((k, v) for k, v in section.items() if k != "dependencies")
     if details:
-        base["dependencies"].update(details)
+        # Context can be cached by a reader shared by several projections.
+        base["dependencies"] = {**base["dependencies"], **details}
 
 
 class _IndexedEntries(_EntryRecords):
@@ -288,6 +289,13 @@ class IndexedLibrary:
             base.update(part)
         if "entries" in base or "module_roots" in base:
             raise ValueError("Duplicate library definitions or exports")
+        if (runtime or shared) and base.get("entry_bindings") and "entry_contract_records" in base:
+            # binding_header resolves compact capture recipes in place. Keep
+            # that memo local to the projection that requested those slots.
+            base["entry_bindings"] = {
+                name: row.copy() if isinstance(row, dict) and type(row.get("captures")) is int else row
+                for name, row in base["entry_bindings"].items()
+            }
         base.update(entries=self._entries(shared=runtime or shared), module_roots=self.document["exports"])
         return dict(kind="forge_unified_definition_library", version=2, base=base,
                     **{key: self.document[key] for key in ("targets", "target_capabilities", "tcm_sha256")})
