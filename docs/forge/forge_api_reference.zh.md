@@ -2447,8 +2447,16 @@ fail closed。
 新的 recorded worklist pipeline 通常不需要该适配器。相邻的
 `DeviceWorklistSequence.finalize_next()` 发布同一 extent 时，Graph lowering 会把
 Graph-instance-owned 的四 u32 packet 交给 producer，不再记录 preparation dispatch，并让后续
-具有相同 capacity/block dimension 的连续 consumer 复用该 packet。中间出现其他 dispatch，
-或 producer 未通过该 specialization 资格时，会保守恢复 standalone preparation。
+具有相同 capacity/block dimension 的连续 consumer 复用该 packet。
+
+默认 Vulkan JIT 策略允许在 finalize 和首个 consumer 之间插入普通标量和 ndarray dispatch。
+编译器检查读写关系，Graph 在回放前核对本次写入与 extent 的存储是否重叠。
+可跨越已证明只读计数的操作。访问关系不明、改写 extent、存储重叠、跨越控制边界或 producer 不符合条件时，
+均保留准备调度。所有业务操作顺序不变。handle 与逻辑调度数描述保守录制，
+`graph.execution_stats().compiled_task_count` 反映上次执行的已编译任务数。
+启用提交遥测时沿用保守录制。构图时设置
+`TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY=reuse_consecutive` 可对照仅相邻复用策略。
+两种录制都用过后，可能各自保留参数存储。
 `DeviceDispatchState` 继续用于显式 packet producer 与向后兼容。
 
 ### Graph-owned 私有 ndarray 存储
@@ -2574,7 +2582,7 @@ index。offset 会先钳制以保证执行安全；显式 snapshot 通过总 `ov
 这些接口只用于 JIT Graph，AOT export 会明确失败。extent、capacity、block dimension 完全
 相同的连续 standalone Vulkan consumer 会共享一个 12-byte Graph-instance packet 和一次
 preparation dispatch；中间出现任何 action 都会保守地重新创建 packet。自动 specialized
-worklist publication 则持有一个共享的 16-byte packet，并完全删除 preparation dispatch。
+worklist publication 持有一个共享的 16-byte packet。需要按绑定判断时，保留一次准备调度供回退。
 Vulkan ordered dispatch 为 32 bytes；CPU/CUDA bounded 不使用 Python-owned workspace，
 ordered 使用 20 bytes。默认 CUDA exact route 每个 payload 使用私有的 16-byte argument
 prefix；12.4+ adaptive 的逐节点 route 每个 payload 使用 32-byte persistent control，
@@ -2699,6 +2707,23 @@ host memory，不会再入队第二次 device readback。observation slot 数量
 `TI_GRAPH_COMPLETION_ATTACHED_OBSERVATION=0` 恢复 deferred readback；
 `Graph.execution_stats().memory.observation_readback_mode` 会报告实际 route。
 
+每次提交可选择观测方式。默认 `observations=True` 为每张保留的票保存独立结果。
+槽位耗尽时可能等待最早一票完成，并把未读结果转存到主机。长期保留所有票会增加
+主机内存占用。`observations=False` 跳过快照打包，计算与输入绑定要求保持不变。
+
+显示和监控若允许漏采，可用 `graph.submit(args, observations="latest")`。
+Graph 持有样本。`graph.poll_observations()` 取出当前保留的最新已完成样本，
+暂无可读样本时返回 `None`。返回的 `GraphObservationSnapshot.values` 与
+`ticket.observations()` 具有相同结构。`index` 从 1 开始计算成功提交的 latest 请求，
+包含跳过采样的请求。`sequence` 和 `workspace_lane` 对应后端提交及工作区。
+混用策略时可把业务步号一起写入观测标量。
+
+latest 要求完成时可读的快照。它可回收已完成的旧样本，槽位均不可用时跳过本次采样，
+照常执行计算。逐票保留的结果不会被覆盖。`graph.latest_observation_stats()` 给出
+提交数 `submitted`、跳过数 `skipped`、被替代数 `superseded`、待处理数 `pending`
+与已交付数 `delivered`。关闭观测和 latest 两种模式下 `ticket.observations()` 均为空。
+工作区或提交限流仍可能造成等待。当步决策应保留图内依赖或读取对应票的精确结果。
+
 显式 `submit(telemetry="summary")` 会在 device 上记录每个 while region 的进入
 counter/status 与终态 counter/predicate/status。
 对于 bounded dispatch，它还会为每个 distinct device extent 追加一个双字 tail snapshot，
@@ -2730,7 +2755,7 @@ measurement-path changed，不能当作正常执行 wall time 发布。
 | `Graph.bind(arguments)` | 从 key 与声明完全一致的字典发布一个 `GraphBindingSet`。发布会快照 Python scalar/matrix 值并资格化当前 device resource identity；失败不会产生可见版本。应通过该工厂构造 BindingSet，而不是直接调用其构造器。 |
 | `Graph.run(args, *, trace=False)` | `args` 必须是 key 与声明参数完全一致的字典，或属于同一个 Graph 的 `GraphBindingSet`；missing/extra key、跨 Graph BindingSet 会抛 `TaichiRuntimeError`。默认返回 `None`，也不分配 dynamic control-flow trace。满足资格的 depth=2 CUDA/Vulkan structured Graph 与 `submit()` 共用 native 单提交路径，并只在 terminal completion 等待一次；它不保留同步 control-flow report。 |
 | `Graph.run(args, *, trace=True)` | 同步运行并返回 immutable `GraphControlFlowTrace`。其中有序 invocation 包含 `sequence`、静态 `definition_path`、动态 `invocation_path`、可选 `parent_iteration` 和本次调用的 while/branch report。与 `control_flow_stats()` 不同，它会保留每一次重复 nested invocation。trace 会绕过严格 Vulkan nested replay，改用精确 portable-parent 执行，使每次 invocation 都可观测。 |
-| `Graph.submit(args, *, pacer=None, lane=None, on_saturation='wait', telemetry=False, workspace_lane=None)` | 与 `run()` 使用相同的精确参数、生命周期、并发和 AD 合同，返回一个 `SubmissionTicket`，并可选择加入共享准入节奏。`lane` 仍表示 pacer lane；`workspace_lane` 可把提交固定到一个 Graph-owned execution/workspace lane。`telemetry="summary"` 增加 while/bounded snapshot、queue/submission accounting 与 lazy pipeline definition，但不插入 backend timestamp marker；`telemetry="timestamps"` 追加 whole-ticket/region GPU timestamp，`True` 是其兼容别名。默认不增加 telemetry buffer/report。结构化提交接受满足资格的 CUDA `native_required` while/if/switch、Vulkan `native_required` while，以及满足资格的 depth=2 multi-inner sequence。portable 控制与不支持的原生组合会明确失败。 |
+| `Graph.submit(args, *, pacer=None, lane=None, on_saturation='wait', telemetry=False, workspace_lane=None, wait_mode='default', observations=True)` | 与 `run()` 使用相同的精确参数、生命周期、并发和 AD 合同，返回一个 `SubmissionTicket`，并可选择加入共享准入节奏。`lane` 仍表示 pacer lane；`workspace_lane` 可把提交固定到一个 Graph-owned execution/workspace lane。`telemetry="summary"` 增加 while/bounded snapshot、queue/submission accounting 与 lazy pipeline definition，但不插入 backend timestamp marker；`telemetry="timestamps"` 追加 whole-ticket/region GPU timestamp，`True` 是其兼容别名。默认不增加 telemetry buffer/report。结构化提交接受满足资格的 CUDA `native_required` while/if/switch、Vulkan `native_required` while，以及满足资格的 depth=2 multi-inner sequence。portable 控制与不支持的原生组合会明确失败。 |
 | `Graph.prepare_telemetry(mode, *, slots=1)` | 在不执行 Graph、也不读取用户资源的前提下，显式分配一个到配置上限数量的有界 telemetry slot，并编译所需 packed snapshot kernel。`mode="timestamps"` 还会执行一次空 instrumented transaction，把 backend event/query 初始化移出首次测量提交。准备覆盖当前已物化 workspace lane；后续 lane 复用 compiled kernel，但自行物化有界 storage。`False` 不执行操作。 |
 | `SubmissionTicket.telemetry()` | 必要时等待，并在请求遥测时返回 immutable schema-v5 `GraphSubmissionTelemetry`；否则返回 `None`。region 报告包含 terminal counter、停止位置和 nested invocation count，`pipeline` 是 ticket-owned `GraphPipelineReport`。nullable GPU duration 不会从 host wall time 推测。 |
 | `SubmissionTicket.pipeline_report()` | 返回与 `ticket.telemetry().pipeline` 相同的 immutable pipeline 对象，必要时等待；未请求 telemetry 时返回 `None`。 |

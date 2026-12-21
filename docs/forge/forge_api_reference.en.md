@@ -2993,9 +2993,20 @@ New recorded worklist pipelines normally do not need that adapter. When an
 adjacent `DeviceWorklistSequence.finalize_next()` publishes the same extent,
 Graph lowering supplies a Graph-instance-owned four-u32 packet to the
 producer, records no preparation dispatch, and reuses that packet for
-consecutive consumers with the same capacity and block dimension. An
-intervening dispatch or an unqualified producer conservatively restores the
-standalone preparation path. `DeviceDispatchState` remains supported for
+consecutive consumers with the same capacity and block dimension.
+
+Under the default Vulkan JIT policy, ordinary scalar/ndarray dispatches
+may separate the recorded finalizer and the first consumer. The compiler
+checks their effects. Before replay, the Graph checks that the actual
+writers cannot alias the extent. A proven read of the count is safe.
+Uncertain effects, extent writes, overlapping storage, control boundaries and unqualified
+producers retain preparation. No payload changes order. The handle and
+logical dispatch count describe the conservative recording. Inspect
+`compiled_task_count` on `graph.execution_stats()` for the last execution.
+Opt-in submission telemetry uses the conservative recording. Set
+`TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY=reuse_consecutive` at build time
+to compare the adjacency-only policy. Both recordings can retain argument
+storage once exercised. `DeviceDispatchState` remains supported for
 explicit packet producers and backward compatibility.
 
 ### Graph-owned private ndarray storage
@@ -3152,7 +3163,7 @@ standalone Vulkan consumers with the same extent, capacity, and block
 dimension share one 12-byte Graph-instance packet and one preparation
 dispatch; an intervening action conservatively starts a new packet. An
 automatically specialized worklist publication instead owns one shared
-16-byte packet and adds no preparation dispatch. Vulkan ordered dispatch uses
+16-byte packet. The guarded case retains one fallback preparation. Vulkan ordered dispatch uses
 32 bytes. CPU/CUDA bounded dispatch uses no Python-owned workspace and ordered
 dispatch uses 20 bytes. The default CUDA exact route adds a private 16-byte
 argument prefix per payload. The 12.4+ adaptive per-node route uses 32
@@ -3312,6 +3323,30 @@ are bounded by `TI_GRAPH_OBSERVATION_SLOTS` (default 4). For diagnosis,
 `Graph.execution_stats().memory.observation_readback_mode` reports the active
 route.
 
+Choose who owns the observation at submission. Default `observations=True`
+preserves a separate result for each retained ticket. A full arena may
+wait and materialize an unread result on the host to free its slot. Keeping
+every ticket can grow host memory. `observations=False` skips packing
+without changing the input schema or payload.
+
+For a display or monitor that can miss intermediate samples, use
+`graph.submit(args, observations="latest")`. The Graph owns these samples.
+`graph.poll_observations()` returns the newest complete retained
+`GraphObservationSnapshot` once, or `None` if none is ready. Its `values`
+have the same shape as `ticket.observations()`. Its one-based `index`
+counts successful latest-only submissions, including skipped samples.
+`sequence` and `workspace_lane` identify the backend submission and lane.
+Include a step ID among the observed scalars when mixing policies.
+
+Latest-only capture requires completion-attached readback. It may reclaim
+a completed latest-only sample. With no reusable slot it skips capture
+and still runs the payload. It never takes an exact ticket’s result.
+`graph.latest_observation_stats()` reports `submitted`, `skipped`,
+`superseded`, `pending`, and `delivered`. Both opt-in modes leave
+`ticket.observations()` empty. Workspaces and submission pacers can still
+apply backpressure. Keep current-step decisions in the computation or
+read the corresponding exact ticket.
+
 Opt-in `submit(telemetry="summary")` records each while region's entry
 counter/status and terminal counter/predicate/status on device.
 For bounded dispatches it also appends one two-word tail snapshot for each
@@ -3350,7 +3385,7 @@ published by the same Graph's `bind()` method.
 | `Graph.bind(arguments)` | Publish a `GraphBindingSet` from a dictionary whose keys exactly match the declarations. Publication snapshots Python scalar/matrix values and qualifies the current device-resource identities; failure publishes no visible version. Construct BindingSets through this factory rather than by calling their constructor directly. |
 | `Graph.run(args, *, trace=False)` | `args` must be a dictionary with exactly the declared keys or a `GraphBindingSet` owned by this Graph; missing or extra keys and cross-Graph BindingSets raise `TaichiRuntimeError`. The default returns `None` and does not allocate a dynamic control-flow trace. Qualified depth-two CUDA/Vulkan structured Graphs use the same native single-submission path as `submit()` and wait once at terminal completion; they do not retain synchronous control-flow reports. |
 | `Graph.run(args, *, trace=True)` | Run synchronously and return an immutable `GraphControlFlowTrace`. Its ordered invocations contain a `sequence`, static `definition_path`, dynamic `invocation_path`, optional `parent_iteration`, and the invocation's while/branch report. Unlike `control_flow_stats()`, it preserves every repeated nested invocation. Tracing bypasses strict Vulkan nested replay and uses exact portable-parent execution so each invocation is observable. |
-| `Graph.submit(args, *, pacer=None, lane=None, on_saturation='wait', telemetry=False, workspace_lane=None)` | Uses the same exact argument, lifecycle, concurrency, and AD contract as `run()`, returns one `SubmissionTicket`, and can opt into shared admission pacing. `lane` remains the pacer lane; `workspace_lane` optionally pins a Graph-owned execution/workspace lane. `telemetry="summary"` adds per-while and bounded-extent snapshots, queue/submission accounting, and the lazy post-optimization pipeline definition without backend timestamp markers. `telemetry="timestamps"` adds whole-ticket/region GPU timestamps; `True` is its compatibility alias. The default adds no telemetry buffers or report. Structured submission accepts qualified CUDA `native_required` while/if/switch regions and qualified Vulkan `native_required` while regions, including multiple ordered regions and qualified depth-two multi-inner sequences. Portable control and unsupported native combinations fail explicitly. |
+| `Graph.submit(args, *, pacer=None, lane=None, on_saturation='wait', telemetry=False, workspace_lane=None, wait_mode='default', observations=True)` | Uses the same exact argument, lifecycle, concurrency, and AD contract as `run()`, returns one `SubmissionTicket`, and can opt into shared admission pacing. `lane` remains the pacer lane; `workspace_lane` optionally pins a Graph-owned execution/workspace lane. `telemetry="summary"` adds per-while and bounded-extent snapshots, queue/submission accounting, and the lazy post-optimization pipeline definition without backend timestamp markers. `telemetry="timestamps"` adds whole-ticket/region GPU timestamps; `True` is its compatibility alias. The default adds no telemetry buffers or report. Structured submission accepts qualified CUDA `native_required` while/if/switch regions and qualified Vulkan `native_required` while regions, including multiple ordered regions and qualified depth-two multi-inner sequences. Portable control and unsupported native combinations fail explicitly. |
 | `Graph.prepare_telemetry(mode, *, slots=1)` | Explicitly allocate one to the configured maximum bounded telemetry slots and compile required packed snapshot kernels without executing the Graph or reading user resources. `mode="timestamps"` additionally performs one empty instrumented transaction to move backend event/query initialization outside the first measured submission. Preparation covers currently materialized workspace lanes; later lanes reuse compiled kernels but materialize their own bounded storage. `False` is a no-op. |
 | `SubmissionTicket.telemetry()` | Wait if needed and return an immutable schema-v5 `GraphSubmissionTelemetry` when telemetry was requested; otherwise return `None`. Region reports include terminal counters, stop positions, nested invocation counts, and `pipeline` is the ticket-owned `GraphPipelineReport`. Nullable GPU duration fields are never inferred from host wall time. |
 | `SubmissionTicket.pipeline_report()` | Return the same immutable pipeline object as `ticket.telemetry().pipeline`, waiting if needed. Returns `None` when telemetry was not requested. |

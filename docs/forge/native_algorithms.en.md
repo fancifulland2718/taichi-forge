@@ -877,8 +877,13 @@ On Vulkan, an adjacent recorded `finalize_next()` and
 `dispatch_bounded()` now automatically share a Graph-owned indirect packet.
 The finalizer publishes count and grid in one dispatch, consecutive matching
 consumers reuse the packet, and no public launch-state object or preparation
-dispatch is required. An intervening action conservatively disables this
-specialization. Passing `worklist.next_extent.dispatch_state(block_dim)` to
+dispatch is required. With the default policy the JIT also checks ordinary
+scalar/ndarray dispatches between the finalizer and the first consumer. It
+can omit preparation when effects are known and all intervening writers
+are proven disjoint from the count at invocation. Rebinding a writer to
+the count or an overlapping view restores preparation. The guarded path
+keeps a conservative recording for telemetry and uncertain bindings.
+Passing `worklist.next_extent.dispatch_state(block_dim)` to
 both sides remains a compatibility route for explicit packet publication.
 CPU and CUDA keep the same source-level composition but do not consume that
 packet. CPU uses exact scheduler chunks, while CUDA uses an exact logical

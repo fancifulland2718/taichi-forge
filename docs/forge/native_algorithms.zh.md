@@ -663,8 +663,11 @@ observation，而不会偷偷物化 telemetry。
 
 Vulkan 上相邻的 recorded `finalize_next()` 与 `dispatch_bounded()` 现在会自动共享
 Graph-owned indirect packet：finalizer 在一次 dispatch 中发布 count 与 grid，连续匹配 consumer
-复用该 packet，无需公共 launch-state 对象或 preparation dispatch。中间插入其他 action 会
-保守禁用该 specialization。把 `worklist.next_extent.dispatch_state(block_dim)` 同时传给两端，
+复用该 packet，无需公共 launch-state 对象或 preparation dispatch。默认策略还检查
+finalize 与首个 consumer 之间的普通标量和 ndarray dispatch。编译器能确定访问关系，
+且本次绑定证明中间写入与计数存储不重叠时，JIT 可省略准备调度。把写入改绑到
+计数存储或重叠视图时恢复准备。启用 telemetry 或无法确定绑定关系时使用保守录制。
+把 `worklist.next_extent.dispatch_state(block_dim)` 同时传给两端，
 仍是显式 packet publication 的兼容路线。CPU/CUDA 使用相同 source-level 组合但不消费该
 packet；CPU 使用 exact scheduler chunk，CUDA 则在所有受支持 driver 上使用 exact logical
 device range，并可在 12.4+ 上选择 device update 进一步缩小物理 grid。应查询
