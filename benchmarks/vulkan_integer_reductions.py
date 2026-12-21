@@ -6,6 +6,7 @@ one native runtime. The parent alternates the order of the timed batches.
 """
 
 import argparse
+from functools import partial
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ def worker(n, batch):
         raise RuntimeError(f"unexpected native runtime {path}")
     src = ti.field(ti.i32, n)
     total = ti.field(ti.i32, ())
+    other = ti.field(ti.i32, ())
     bins = ti.field(ti.i32, 32)
     data = np.random.default_rng(17).integers(-127, 128, n, dtype=np.int32)
     src.from_numpy(data)
@@ -61,6 +63,38 @@ def worker(n, batch):
         for i in range(n):
             bins[i & 31] += src[i]
 
+    @ti.kernel
+    def shifted(k: ti.i32):
+        for i in range(n):
+            total[None] += src[i] + k
+
+    @ti.kernel
+    def fixed():
+        for i in range(n):
+            bins[3] += src[i]
+
+    @ti.kernel
+    def dynamic(size: ti.i32):
+        for i in range(size):
+            total[None] += src[i]
+
+    @ti.kernel
+    def predicate(k: ti.i32):
+        for i in range(n):
+            total[None] += ti.cast(src[i] > k, ti.i32)
+
+    @ti.kernel
+    def branch(k: ti.i32):
+        for i in range(n):
+            if src[i] > k:
+                total[None] += 1
+
+    @ti.kernel
+    def pair():
+        for i in range(n):
+            total[None] += src[i]
+            other[None] += src[i] & 1
+
     cases = {
         "count": (count, n),
         "add": (reduction(ti.atomic_add), data.sum()),
@@ -71,27 +105,42 @@ def worker(n, batch):
         "or": (reduction(ti.atomic_or), np.bitwise_or.reduce(data)),
         "xor": (reduction(ti.atomic_xor), np.bitwise_xor.reduce(data)),
         "returned": (returned, 17 + data.sum()),
+        "shifted": (partial(shifted, 1), data.sum() + n),
+        "fixed": (fixed, data.sum()),
+        "dynamic": (partial(dynamic, n), data.sum()),
+        "dynamic_short": (partial(dynamic, 4096), data[:4096].sum()),
+        "predicate": (partial(predicate, 3), (data > 3).sum()),
+        "branch": (partial(branch, 3), (data > 3).sum()),
+        "rare": (partial(branch, 126), (data > 126).sum()),
+        "pair": (pair, np.array([data.sum(), (data & 1).sum()])),
         "short": (short, data[:4096].sum()),
         "scatter": (scatter, np.bincount(np.arange(n) & 31, weights=data)),
     }
 
     def init(name):
-        if name == "scatter":
+        if name in ("scatter", "fixed"):
             bins.fill(0)
         elif name != "returned":
             total[None] = -1 if name == "and" else 0
+            if name == "pair":
+                other[None] = 0
 
     errors = {}
     for name, (kernel, expected) in cases.items():
         init(name)
         actual = kernel()
-        if name != "returned":
+        if name == "pair":
+            actual = np.array([total[None], other[None]])
+        elif name == "fixed":
+            actual = bins[3]
+        elif name != "returned":
             actual = bins.to_numpy() if name == "scatter" else total[None]
         errors[name] = int(np.count_nonzero(actual != expected))
     print(
         "RESULT",
         json.dumps(
             dict(
+                pid=os.getpid(),
                 path=str(path),
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                 commit=ti._lib.core.get_commit_hash(),
