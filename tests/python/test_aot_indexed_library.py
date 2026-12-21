@@ -63,20 +63,28 @@ def test_indexed_sections_preserve_selection_and_implementation_identity(tmp_pat
 def test_indexed_trace_uses_target_and_logical_layout_overrides(tmp_path):
     source, doc = _library(tmp_path)
     base = doc["base"]
+    from taichi_forge_runtime.aot import open_indexed_library
+
     spec = dict(name="slot", kind="dense_field")
     base["entries"]["a"]["captures"] = [spec]
+    base["entries"]["b"]["captures"] = [dict(kind="value", name="flag", path=["child", "enabled"])]
     base["entry_bindings"]["alias"]["captures"] = [dict(spec, layout_owner_path=["child"], layout_member="data")]
     base.update(owners={"top": {"child": dict(kind="owner", owner_type="child")},
-                        "child": {"data": dict(kind="dense_field", field_group="fields", shape=[1])}},
-                device_resources={"x64": [[["child", "data", "shape"], [4]]]},
+                        "child": {"enabled": dict(kind="static", choices=[["bool", True]]),
+                                  "storage": dict(kind="dense_field", field_group="fields", shape=[1],
+                                                  member_ids={"mass": "data"})}},
+                device_resources={"x64": [[["child", "storage", "shape"], [4]]]},
                 field_groups={"fields": dict(device_field_declarations={"x64": {"data": [0]}})})
     (source / "package.json").write_text(json.dumps(doc))
     out = tmp_path / "indexed"
     publish_indexed_library(source, out)
-    reader = IndexedLibrary(out)
+    reader = open_indexed_library(out)
     trace = reader.trace("a", "cpu", owner="top")
     assert trace["layouts"]["a"][0]["declaration"] is None
+    nested = reader.trace("b", "cpu", owner="top")["layouts"]["b"][0]
+    assert nested["source"]["choices"] == [["bool", True]] and nested["owner"] == "child"
     field = trace["layouts"]["alias"][0]
+    assert (field["field"], field["attribute"]) == ("storage", "mass")
     assert field["providers"] == [{"kind": "owner", "owner_type": "child"}]
     assert (field["owner"], field["member"], field["declaration"]["shape"]) == ("child", "data", [4])
     assert trace["field_groups"]["fields"]["device_members"] == {"data": [0]}

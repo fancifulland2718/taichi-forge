@@ -41,4 +41,11 @@ def load_package(runtime, directory):
     return load(runtime, directory)
 
 
-__all__ += ["load_package"]
+def open_indexed_library(directory):
+    """Inspect experimental definition links without loading Host or initializing a device."""
+    from ._indexed_library import IndexedLibrary
+
+    return IndexedLibrary(directory)
+
+
+__all__ += ["load_package", "open_indexed_library"]

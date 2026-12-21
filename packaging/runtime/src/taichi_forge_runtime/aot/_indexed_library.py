@@ -108,12 +108,27 @@ def _layouts(manifest, owner, contracts):
     owners = manifest["owners"]
     if owner not in owners:
         raise ValueError("Unknown layout owner")
-    slots, groups = {}, {}
+    slots, groups, members = {}, {}, {}
+
+    def layout_member(identity, member):
+        if identity not in members:
+            # Match the runtime field allocator. A borrowed leaf of a struct
+            # uses its declared member ID, not the name of the outer field.
+            index = members[identity] = {}
+            for key, item in owners.get(identity, {}).items():
+                for attr, identifier in item.get("member_ids", {key: key}).items():
+                    index[identifier] = (key, attr, item) if identifier not in index else (None, None, None)
+        return members[identity].get(member, (None, None, None))
+
     for symbol, entry in contracts.items():
         captures = slots[symbol] = []
         for spec in entry.get("captures", ()):
             identity = owner
-            path = tuple(spec.get("layout_owner_path", ()))
+            source = owners[owner].get(spec["name"])
+            # Nested static values use their observation path and have no
+            # separate allocation slot. Explicit layout overrides take priority.
+            observed = spec.get("path") if source is None and "layout_member" not in spec else None
+            path = tuple(observed[:-1] if observed else spec.get("layout_owner_path", ()))
             providers = []
             while path:
                 matches = [(prefix, item) for name, item in owners.get(identity, {}).items()
@@ -126,10 +141,11 @@ def _layouts(manifest, owner, contracts):
                 providers.append(provider)
                 identity = provider.get("owner_type")
                 path = path[len(prefix):]
-            member = spec.get("layout_member", spec["name"])
-            declaration = owners.get(identity, {}).get(member)
-            captures.append(dict(owner=identity, member=member, declaration=declaration, providers=providers,
-                                 source=owners[owner].get(spec["name"])))
+            member = observed[-1] if observed else spec.get("layout_member", spec["name"])
+            field, attribute, declaration = layout_member(identity, member)
+            captures.append(dict(owner=identity, member=member, field=field, attribute=attribute,
+                                 declaration=declaration, providers=providers,
+                                 source=declaration if observed else source))
             group = (declaration or {}).get("field_group")
             if group in manifest.get("field_groups", {}):
                 groups[group] = manifest["field_groups"][group]
