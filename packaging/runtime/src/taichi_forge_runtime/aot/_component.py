@@ -867,6 +867,8 @@ class ComponentInstance:
         self._fixed_state = None
         self._prepared = weakref.WeakSet()
         self._uses = weakref.WeakSet()
+        self._domain_storage = False
+        self._storage_exposed = False
         self._transfer_active = False
         self._close_lock = threading.RLock()
         self._closed = self._retired = False
@@ -988,11 +990,14 @@ class ComponentInstance:
             if resource.get("kind") == "ndarray" and name not in self._borrowed)
 
     def resource(self, name):
-        self._check()
-        key = self._component._aliases[name]
-        if key not in self._resources:
-            raise NotImplementedError("Sparse resources retain SNode storage; use original component entries to initialize/read values")
-        return self._resources[key]
+        with self._component._module._runtime._lock:
+            self._check()
+            key = self._component._aliases[name]
+            if key not in self._resources:
+                raise NotImplementedError("Sparse resources retain SNode storage; use original component entries to initialize/read values")
+            if key not in self._borrowed:
+                self._storage_exposed = True
+            return self._resources[key]
 
     def resource_from_source(self, path, *, member=None):
         """Return this instance's existing resource for a declared source path."""
@@ -1079,6 +1084,7 @@ class ComponentInstance:
             call._retain_binding_owner(use)
             owner._prepared.add(call)
             owner._uses.add(use)
+            owner._domain_storage = use.domain is not None
 
     def _has_live_bindings(self):
         return any(use.live() for use in self._uses)
@@ -1423,7 +1429,13 @@ class ComponentInstance:
             with runtime._lock:
                 if runtime._borrower is not None and runtime._borrower.closed:
                     runtime.close()
-                if any((item._kind, item._handle) in runtime._resources for item in memories):
+                # Only an unexposed standalone array has no other entry
+                # point. Domain call.close() above retired its exact users.
+                # A host-only release can leave an active use in the domain.
+                private = (self._domain_storage and runtime.arch == "cuda" and runtime._borrower is None
+                           and not self._storage_exposed and not self._groups and self._fixed_state is None
+                           and not self._has_live_bindings())
+                if not private and any((item._kind, item._handle) in runtime._resources for item in memories):
                     runtime.wait()
                 for item in memories:
                     item._retire_idle()

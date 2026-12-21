@@ -300,6 +300,61 @@ def test_independent_readers_gate_source_writes_until_last_conflict(tmp_path, re
             second.prepare(execution_domain=right)
 
 
+@pytest.mark.parametrize("mode", ["private", "exposed", "released", "retry"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_private_reader_retirement_does_not_drain_peer_domains(tmp_path, mode, monkeypatch):
+    from contextlib import ExitStack, closing
+
+    path = _export_external_inputs(tmp_path)
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        runtime = enter(Runtime("cuda"))
+        loaded = enter(runtime.load_module(path))
+        first, second = [enter(runtime.execution_domain(capacity=4, instance_capacity=4)) for _ in range(2)]
+        source = enter(_external_source(loaded, 7))
+        reader, peer = [enter(_external_reader(loaded, source, 7)) for _ in range(2)]
+        reader.initialize_state()
+        peer.initialize_state()
+        call = enter(reader.prepare(execution_domain=first))
+        other = enter(peer.prepare(execution_domain=second))
+        call.initialize()
+        other.initialize()
+        if mode == "exposed":
+            raw = reader.resource("output")
+        old = enter(closing(call.submit()))
+        pending = enter(closing(other.submit()))
+        if mode == "released":
+            call.release()
+        waits = []
+        wait = runtime.wait
+        destroy = runtime._destroy_resource
+
+        def fail_free(kind, handle):
+            if kind == "memory":
+                raise RuntimeError("injected free failure")
+            destroy(kind, handle)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "wait", lambda: (waits.append(True), wait())[-1])
+            if mode == "retry":
+                patch.setattr(runtime, "_destroy_resource", fail_free)
+                with pytest.raises(RuntimeError, match="injected free failure"):
+                    reader.close()
+                patch.setattr(runtime, "_destroy_resource", destroy)
+            reader.close()
+            reader.close()
+            assert len(waits) == int(mode in ("exposed", "released"))
+        assert old.done()
+        if mode == "exposed":
+            with pytest.raises(RuntimeError, match="closed"):
+                raw.read()
+        pending.wait()
+        with closing(other.submit()) as latest:
+            latest.wait()
+        assert struct.unpack("<7f", peer.resource("output").read()) == tuple(2 * i for i in range(7))
+        assert second.info["accepting"]
+
+
 @pytest.mark.parametrize("cold_mutation", [False, True], ids=["close", "cold-mutation"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_external_field_source_retirement_and_released_call_owners(tmp_path, cold_mutation):
