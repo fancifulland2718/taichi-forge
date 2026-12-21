@@ -266,7 +266,8 @@ def test_helper_declaration_proof_rejects_other_changes(tmp_path):
 def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch):
     import subprocess
 
-    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build import FrozenBuildCache, publish_indexed_library
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
 
     src, cache = tmp_path / "src", tmp_path / "cache"
     src.mkdir()
@@ -294,7 +295,19 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
         return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
 
     original = export("original", 1)
+    peer = src / "switch_peer.py"
+    standalone = peer.read_text()
+    peer.write_text(standalone + "@ti.kernel\ndef via(x: ti.i32) -> ti.i32:\n    return adjust(x) + 10\n")
+    export("joined", 1)
+    report = cache / "unified/latest.json"
+    assert json.loads(report.read_bytes())["produce"]["rebuilt_kernel"] == "switch_peer.via"
+    export("shared", 3)
+    stats = json.loads(report.read_bytes())["produce"]
+    assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
+    peer.write_text(standalone)
     assert export("changed", 3) != original
+    stats = json.loads(report.read_bytes())["produce"]
+    assert stats["rebuilt_public_root"] == "switch_peer" and not stats["unified_root_emissions"]
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("rollback launched a worker"))
         assert export("rollback", 1) == original
@@ -330,7 +343,34 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
         assert list(routes.values()) == [sorted(entries(edited)[k] for k in callers)]
         direct = json.loads(fresh.read("value_routes.json"))[name][abi]
         assert direct == {digest: sorted(entries(clean)[k] for k in callers)}
-    from taichi_forge_runtime.aot import Runtime, load_package
+    # Reconstruct the same evolving relation from the distribution alone.
+    previous = None
+    selected, peer_units = {}, set()
+    for name, expected in (("original", 6), ("joined", 6), ("shared", 8), ("changed", 8),
+                           ("rollback", 6), ("edited", 12), ("clean", 12)):
+        target = tmp_path / ("indexed-" + name)
+        publish_indexed_library(tmp_path / name, target, previous=previous)
+        library = open_indexed_library(target)
+        joined = name in ("joined", "shared")
+        users = callers | ({"switch_peer.via"} if joined else set())
+        assert set(library.consumers("switch_ops.adjust")) == users
+        assert set().union(*library.source_consumers("switch_ops.adjust").values()) == users
+        (peer_impl,) = library.implementations("switch_peer.run").values()
+        peer_units.add(peer_impl["unit"])
+        selected[name] = {call["selected"] for user in users for row in library.implementations(user).values()
+                          for call in row["calls"] if call["helper"] == "switch_ops.adjust"}
+        with Runtime("cpu") as runtime, load_package(runtime, target) as package:
+            assert package.module("switch_first").run(5) == expected
+            assert package.module("switch_second").run(5) == 2 * expected
+            other = package.module("switch_peer")
+            assert other.run(5) == 4 and hasattr(other, "via") == joined
+            if joined:
+                assert other.via(5) == 10 + expected
+        previous = target
+    assert len(peer_units) == 1
+    assert selected["original"] == selected["joined"] == selected["rollback"]
+    assert selected["changed"] == selected["shared"] != selected["original"]
+    assert selected["edited"] == selected["clean"] == {digest}
 
     for name, expected in (("rollback", 6), ("edited", 12), ("clean", 12)):
         with Runtime("cpu") as runtime, load_package(runtime, tmp_path / name) as package:
