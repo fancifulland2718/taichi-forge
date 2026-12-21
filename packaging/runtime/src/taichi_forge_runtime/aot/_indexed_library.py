@@ -13,6 +13,7 @@ import zipfile
 import zlib
 
 from ._component_storage import _unique_record_fields
+from ._package_manifest import _EntryRecords
 
 KIND = "forge_indexed_definition_library"
 PARTS = {
@@ -44,6 +45,42 @@ def _object(data):
     return result
 
 
+def _restore_provenance(base, section):
+    # Runtime imports use local_roots. All other discovery facts can stay
+    # compressed until an application explicitly asks for the full manifest.
+    if set(section) - set(PARTS["provenance"]) or (set(section) - {"dependencies"}).intersection(base):
+        raise ValueError("Misplaced provenance fields")
+    details = section.get("dependencies", {})
+    if "local_roots" in details or ("dependencies" in section and "dependencies" not in base):
+        raise ValueError("Invalid provenance import boundary")
+    base.update((k, v) for k, v in section.items() if k != "dependencies")
+    if details:
+        base["dependencies"].update(details)
+
+
+class _IndexedEntries(_EntryRecords):
+    """Keep shared interfaces in read-only headers until a symbol is used."""
+
+    def __init__(self, entries):
+        if isinstance(entries, _EntryRecords):
+            self.headers = entries.headers
+            self._sections = entries._sections
+            self._fragments, self._recipes = entries._fragments, entries._recipes
+        else:
+            self.headers = entries
+            self._sections = ()
+            self._fragments, self._recipes = [], []
+        self._cache = {}
+
+    def __getitem__(self, symbol):
+        if symbol not in self._cache:
+            entry = super().__getitem__(symbol)
+            for key in INTERFACE:
+                if key in entry:
+                    entry[key] = deepcopy(entry[key])
+        return self._cache[symbol]
+
+
 class IndexedLibrary:
     """Read independent sections, or restore the full logical contract."""
 
@@ -51,7 +88,8 @@ class IndexedLibrary:
         self.directory = Path(directory).resolve(strict=True)
         if document is None:
             document = _object((self.directory / "package.json").read_bytes())
-        if (document.get("kind") != KIND or document.get("version") != 1
+        if (document.get("kind") != KIND or type(document.get("version")) is not int
+                or document["version"] not in (1, 2)
                 or not isinstance(document.get("sections"), dict)
                 or set(document["sections"]) != SECTIONS):
             raise ValueError("Unsupported indexed definition library")
@@ -79,7 +117,7 @@ class IndexedLibrary:
                 raise ValueError("Invalid compressed library section: " + name) from error
         return self._sections[name]
 
-    def _entries(self, selected=None):
+    def _entries(self, selected=None, *, shared=False):
         interfaces = self.section("interfaces")
         for key, value in interfaces.items():
             if not isinstance(value, dict) or set(value) - set(INTERFACE) or digest(encode(value)) != key:
@@ -99,19 +137,43 @@ class IndexedLibrary:
                 # The public manifest is mutable. No decoded interface can
                 # leak changes from one symbol to a different binding.
                 result[symbol] = dict(pair[1], symbol=symbol, definition=definition,
-                                      **deepcopy(interfaces[pair[0]]))
+                                      **(interfaces[pair[0]] if shared else deepcopy(interfaces[pair[0]])))
         return result
 
+    def runtime_manifest(self, target):
+        from ._unified_library import select_manifest
+
+        document = self._document(runtime=True)
+        manifest = select_manifest(document, target)
+        manifest["entries"] = _IndexedEntries(manifest["entries"])
+        restore = None
+        if self.document["version"] == 2:
+            # Verify at open and retain the checked bytes. A later package
+            # replacement must not change an already loaded manifest.
+            snapshot = self._read("provenance")
+
+            def restore(base):
+                _restore_provenance(base, _object(zlib.decompress(snapshot)))
+
+        return manifest, restore
+
     def unified_document(self):
+        return self._document(runtime=False)
+
+    def _document(self, *, runtime):
         base = dict(self.section("context"))
         for name, fields in PARTS.items():
+            if name == "provenance" and self.document["version"] == 2:
+                if not runtime:
+                    _restore_provenance(base, self.section(name))
+                continue
             part = self.section(name)
             if set(part) - set(fields) or set(part).intersection(base):
                 raise ValueError("Misplaced library fields: " + name)
             base.update(part)
         if "entries" in base or "module_roots" in base:
             raise ValueError("Duplicate library definitions or exports")
-        base.update(entries=self._entries(), module_roots=self.document["exports"])
+        base.update(entries=self._entries(shared=runtime), module_roots=self.document["exports"])
         return dict(kind="forge_unified_definition_library", version=2, base=base,
                     **{key: self.document[key] for key in ("targets", "target_capabilities", "tcm_sha256")})
 

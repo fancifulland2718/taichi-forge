@@ -53,6 +53,35 @@ def test_indexed_sections_preserve_selection_and_implementation_identity(tmp_pat
     assert restored["base"]["entries"]["b"]["arguments"] == [{"dtype": "i32"}]
 
 
+def test_indexed_runtime_retains_verified_provenance_and_private_entry_values(tmp_path):
+    from taichi_forge_runtime.aot._package_manifest import materialize_manifest
+    from taichi_forge_runtime.aot._unified_library import select_manifest
+
+    source, doc = _library(tmp_path)
+    doc["base"].update(target="unified-llvm", sources={"source": "checked"},
+                       dependencies={"local_roots": ["app"], "visited": ["app.impl"]})
+    (source / "package.json").write_text(json.dumps(doc))
+    out = tmp_path / "indexed"
+    result = publish_indexed_library(source, out)
+    reader = IndexedLibrary(out)
+    manifest, restore = reader.runtime_manifest("x64")
+    assert "provenance" not in reader._sections and "sources" not in manifest
+    assert manifest["dependencies"] == {"local_roots": ["app"]}
+    entries = manifest["entries"]
+    assert entries.headers["a"]["arguments"] is entries.headers["b"]["arguments"]
+    assert not entries._cache
+    assert entries["a"]["arguments"] == [{"dtype": "i32"}]
+    assert set(entries._cache) == {"a"}
+    path = out / "objects" / (result["sections"]["provenance"] + ".json.z")
+    path.write_bytes(b"replaced")
+    restore(manifest)
+    assert materialize_manifest(manifest) == select_manifest(doc, "x64")
+    manifest["entries"]["a"]["arguments"].clear()
+    assert manifest["entries"]["b"]["arguments"] == [{"dtype": "i32"}]
+    with pytest.raises(ValueError, match="Changed library section"):
+        IndexedLibrary(out).runtime_manifest("x64")
+
+
 def test_indexed_updates_are_local_and_damage_cannot_propagate(tmp_path):
     source, doc = _library(tmp_path)
     old, new = tmp_path / "old", tmp_path / "new"
@@ -102,6 +131,8 @@ sys.path.insert(0, sys.argv[1])
 from taichi_forge_runtime.aot import Runtime, load_package
 with Runtime("cpu") as rt, load_package(rt, Path(sys.argv[2])) as package:
     assert (package.host.first(4), package.host.second(4)) == (7, 14)
+    assert package.manifest["entries"] and "sources" in package.manifest
+    assert package.manifest is package.manifest
     try:
         package.host.first()
     except TypeError:

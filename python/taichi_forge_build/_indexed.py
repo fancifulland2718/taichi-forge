@@ -15,7 +15,11 @@ def _sections(base):
     context.pop("module_roots")
     entries = context.pop("entries")
     for name, fields in PARTS.items():
-        yield name, {key: context.pop(key) for key in fields if key in context}
+        part = {key: context.pop(key) for key in fields if key in context}
+        if name == "provenance" and "dependencies" in part:
+            details = part["dependencies"] = dict(part["dependencies"])
+            context["dependencies"] = {k: details.pop(k) for k in ("local_roots",) if k in details}
+        yield name, part
     yield "context", context
     definitions, interfaces = {}, {}
     for symbol, row in entries.items():
@@ -45,7 +49,7 @@ def publish_indexed_library(source, destination, *, previous=None):
     except (ValueError, OSError):
         prior = None
     sections = {}
-    document = dict(kind=KIND, version=1, exports=base["module_roots"], sections=sections,
+    document = dict(kind=KIND, version=2, exports=base["module_roots"], sections=sections,
                     **{key: original[key] for key in ("targets", "target_capabilities", "tcm_sha256")})
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:

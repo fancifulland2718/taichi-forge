@@ -2256,6 +2256,14 @@ class _BoundEntry:
         return self.entry._call(self.entry.package, self.owner, *args, **kwargs)
 
 
+def _payload_digest(path):
+    check = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            check.update(block)
+    return check.hexdigest()
+
+
 class LoadedPackage:
     """Own code and allocations while preserving independent Host instances.
 
@@ -2267,10 +2275,14 @@ class LoadedPackage:
     @property
     def manifest(self):
         """Expose the complete mutable manifest when requested by an application."""
+        if self._restore_provenance is not None:
+            self._restore_provenance(self._manifest)
+            self._restore_provenance = None
         return materialize_manifest(self._manifest)
 
     def __init__(self, runtime, directory, *, _projection=None):
         self.runtime, self.directory = runtime, Path(directory).resolve(strict=True)
+        self._restore_provenance = None
         self._public_hybrid_imports = False
         if _projection is not None:
             unified = True
@@ -2280,13 +2292,15 @@ class LoadedPackage:
             if document.get("kind") == "forge_indexed_definition_library":
                 from ._indexed_library import IndexedLibrary
 
-                document = IndexedLibrary(self.directory, document).unified_document()
-            unified = document.get("kind") == "forge_unified_definition_library"
-            if unified:
+                unified = True
+                manifest, self._restore_provenance = IndexedLibrary(self.directory, document).runtime_manifest(runtime.arch)
+            elif document.get("kind") == "forge_unified_definition_library":
+                unified = True
                 from ._unified_library import select_manifest
 
                 manifest = select_manifest(document, runtime.arch)
             else:
+                unified = False
                 manifest = decode_manifest(document)
             del document
         self._manifest = manifest
@@ -2598,7 +2612,7 @@ class LoadedPackage:
             raise ValueError("Package is missing code or Host entry")
         for relative, digest in files.items():
             path = (self.directory / manifest.get("host_paths", {}).get(relative, relative)).resolve(strict=True)
-            if self.directory not in path.parents or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            if self.directory not in path.parents or _payload_digest(path) != digest:
                 raise ValueError("Package payload changed: " + relative)
         actual = {p.relative_to(self.directory).as_posix() for p in (self.directory / "host").rglob("*.py")}
         expected = {p for p in files if p.startswith("host/") and p.endswith(".py")}
