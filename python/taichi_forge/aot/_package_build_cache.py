@@ -437,6 +437,7 @@ class PackageBuildCache:
         self.objects = {}
         self.captures = {}
         self.rejections = {}
+        self.inactive_rejection_hits = 0
         self.unreplayable_callables = set()
         self.layout_records = {}
         self._layout_keys = {}
@@ -777,6 +778,7 @@ class PackageBuildCache:
         from taichi_forge.lang.exception import TaichiCompilationError
         from ._component import _DefinitionMissingResource
         from ._package_capture_cache import matches, matches_variant, thaw_missing
+        from ._package_branch_inputs import restore_inactive
 
         history = self.previous.get("rejections")
         records = history.get(scope.key) if isinstance(history, dict) else None
@@ -802,8 +804,13 @@ class PackageBuildCache:
                     continue
                 facts = _map_layout_facts(facts, self._load_layout)
                 observed = thaw_missing(facts, kernel)
-                prior_syntax = self.relinker.rejected_changes(facts, observed) if self.relinker else None
+                helper_changes = self.relinker.rejected_changes(facts, observed) if self.relinker else None
                 portable = self.build_settings["artifact_format"] == "unified-bc-library"
+                prior_syntax = helper_changes
+                if portable and not helper_changes and facts.get("inactive_thresholds"):
+                    # Only decisions made before the first missing resource
+                    # are available. Revalidate that same absence below.
+                    prior_syntax = restore_inactive(observed, facts, self.capture_syntax)
                 allocation_updates = {} if portable else None
                 if facts["field_inputs"] != scope.field_inputs(observed) or not matches(
                     observed, facts, contract, self.capture_syntax, component, owner, signature, resources, layouts,
@@ -823,8 +830,12 @@ class PackageBuildCache:
                 compressed = zlib.compress(payload, 1)
                 digest = _capture_digest(scope.key, "missing", compressed)
                 record = dict(object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
-                if prior_syntax:
+                if helper_changes:
                     self.relinker.rejections += 1
+                elif prior_syntax and digest not in self.rejections.get(scope.key, ()):
+                    # Family replay can revisit a prefix during exploration.
+                    # Count the verified observation only once.
+                    self.inactive_rejection_hits += 1
             self.rejections.setdefault(scope.key, {})[digest] = record
             # A local holding the raised exception would keep its own traceback
             # and the producer owner alive while automatic GC is disabled.

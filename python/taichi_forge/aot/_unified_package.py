@@ -267,6 +267,7 @@ def _worker(request):
             counts["entry_family_records"] = len(cache.entry_families) - singles
             counts["helper_caller_relinks"] = cache.relinker.restores
             counts["helper_rejection_reuses"] = cache.relinker.rejections
+            counts["inactive_rejection_reuses"] = cache.inactive_rejection_hits
             declarations = cache.declaration_record()
             if cache.resolved_sources:
                 declarations["resolved_sources"] = cache.resolved_sources

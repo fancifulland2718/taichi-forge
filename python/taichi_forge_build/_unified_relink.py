@@ -124,6 +124,9 @@ def dependency_row(scope, record, result, imports, *, compare_body=False):
         # The edited kernel body acquires a new digest. Compare the original
         # callable identity, its full binding and its resource observations.
         observed["entry"] = observed["entry"][:2]
+        # The literal values prove source equivalence during capture replay.
+        # They belong to the edited body, not to its argument or resource ABI.
+        observed.pop("inactive_thresholds", None)
     maps = observed["maps"]
     targets = [ref for _, _, _, ref in maps["functions"]]
     targets.extend(ref for _, ref in maps["methods"])

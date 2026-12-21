@@ -412,11 +412,14 @@ def test_static_arm_edits_recheck_only_reachable_thresholds(tmp_path, monkeypatc
 
 @ti.data_oriented
 class Model:
-    def __init__(self, active: bool):
-        self.active = active
+    def __init__(self, active: bool, ready: bool):
+        self.active, self.ready = active, ready
         scope = ti.experimental.ResourceScope(self)
         scope.static("active", choices=(False, True))
+        scope.static("ready", choices=(False, True))
         scope.base = scope.field(ti.i32, shape=(), initialization="zero")
+        if self.ready:
+            scope.extra = scope.field(ti.i32, shape=(), initialization="zero")
         if self.active:
             scope.bias = scope.field(ti.i32, shape=(), initialization="zero")
 
@@ -428,7 +431,7 @@ class Model:
                 result += 10 + self.bias[None]
         else:
             result -= 1
-        return result
+        return result + self.extra[None]
 """
     if loop:
         source = source.replace("        if ti.static(self.active):", """        for j in ti.static(range(2)):
@@ -438,8 +441,11 @@ class Model:
         if ti.static(self.active):""")
 
     def build(tag, limit, fresh=False):
-        model.write_text(source.replace("LIMIT", str(limit)))
-        dest = tmp_path / tag
+        edited = source.replace("LIMIT", str(limit))
+        if tag == "repaired":
+            edited = edited.replace("return result + self.extra[None]", "return result")
+        model.write_text(edited)
+        dest = tmp_path / (tag + "-reference" if fresh else tag)
         cache = tmp_path / (tag + "-fresh" if fresh else "cache")
         try:
             ti.aot.export_package(importlib.import_module(model.stem), dest, arch=[ti.cpu], source_root=src,
@@ -448,18 +454,33 @@ class Model:
             sys.modules.pop(model.stem, None)
         with Runtime("cpu") as rt, load_package(rt, dest) as package:
             for active in (False, True):
-                model_input = package.module(model.stem).Model(active)
+                cls = package.module(model.stem).Model
                 expected = 5 + (3 if loop and 5 > limit else 0)
-                assert model_input.read(5) == expected + (10 * (5 > limit) if active else -1)
+                expected += 10 * (5 > limit) if active else -1
+                assert cls(active, True).read(5) == expected
+                missing = cls(active, False)
+                if tag == "repaired":
+                    assert missing.read(5) == expected
+                else:
+                    with pytest.raises(ValueError, match="configuration|variant|selection"):
+                        missing.read(5)
         if not fresh and tag != "initial":
             stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
-            assert stats.get("rebuilt_kernel") == "filter_threshold.Model.read" or (
-                stats.get("rebuilt_public_root") == model.stem
-            )
-            assert stats["unified_root_emissions"] == (2 if loop else 1)
-            assert stats["unified_capture_restores"] == (0 if loop else 1)
+            if tag != "repaired":
+                assert stats["rebuilt_kernel"] == "filter_threshold.Model.read"
+            else:
+                history = json.loads((cache / "portable/declarations/latest.json").read_bytes())
+                assert not any(history["rejections"].values())
+            reusable = int(not loop and tag != "repaired")
+            assert stats["unified_root_emissions"] == 2 - reusable
+            assert stats["unified_capture_restores"] == reusable
+            assert stats["inactive_rejection_reuses"] == reusable
         return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
 
     original = build("initial", 4)
     assert build("edited", 6) == build("reference", 6, fresh=True)
     assert build("back", 4) == original
+    # Removal of the missing access and a threshold edit in the same
+    # update must admit both formerly rejected configurations.
+    if not loop:
+        assert build("repaired", 6) == build("repaired", 6, fresh=True)
