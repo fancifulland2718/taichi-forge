@@ -10,7 +10,7 @@ tracked accesses are direct dense scalar field accesses with matching
 types and no place requires ordinary read/write visibility. The eligible
 types are signed and unsigned 8-, 16-, 32- and 64-bit integers and
 16-, 32- and 64-bit floats, subject to device capabilities. Overlap keeps
-the original typed bindings coherent, including across loop iterations.
+all bindings accessing that place coherent, including across loop iterations.
 On Vulkan, a place accessed exclusively by native atomic instructions
 uses their own memory scope. Any ordinary load or store on the same
 place keeps protection, even if it uses another typed alias. CAS loops
@@ -20,7 +20,14 @@ memory barriers and dispatch ordering are unchanged.
 
 ## Mixed roots on Vulkan
 
-When one place overlaps, another place in the same allocation can still
+Codegen checks which scalar places each typed binding actually uses.
+A binding touching only independent places needs neither Coherent nor an
+extra descriptor, even if another binding on the same root has a hazard.
+The decision uses the final effects of each place across all its aliases.
+Indirect or otherwise unclassified access keeps the whole root protected
+when it is read and written.
+
+When one place overlaps, another place on the same binding can still
 be read-only. After seeing the whole task, codegen redirects only direct
 loads of those proven read-only places to a separate NonWritable storage
 binding with its own SPIR-V block type. Each view uses the storage width

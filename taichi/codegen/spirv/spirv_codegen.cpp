@@ -1126,6 +1126,13 @@ class TaskCodegen : public IRVisitor {
             dt == PrimitiveType::u64 || dt == PrimitiveType::f64);
   }
 
+  static constexpr uint32_t kNativeAtomic = 1u << 2;
+
+  static bool needs_coherence(uint32_t effects) {
+    return effects != BufferBind::kAccessRead &&
+           effects != BufferBind::kAccessWrite && effects != kNativeAtomic;
+  }
+
   const SNode *mark_buffer_access(const BufferInfo &buffer,
                                   uint32_t access,
                                   const GetChStmt *direct = nullptr,
@@ -1146,10 +1153,8 @@ class TaskCodegen : public IRVisitor {
         direct->ret_type.ptr_removed() == leaf->dt &&
         supports_dense_place(leaf->dt)) {
       auto &effects = dense_place_access_[leaf->id];
-      constexpr uint32_t kNativeAtomic = 1u << 2;
       effects |= native_atomic ? kNativeAtomic : access;
-      if (effects != BufferBind::kAccessRead &&
-          effects != BufferBind::kAccessWrite && effects != kNativeAtomic)
+      if (needs_coherence(effects))
         coherent_roots_.insert(buffer);
       return leaf;
     }
@@ -5616,14 +5621,14 @@ class TaskCodegen : public IRVisitor {
 
     const bool use_cas = (is_real(dt) && !use_native_float_atomic) ||
                          stmt->op_type == AtomicOpType::mul;
-    mark_pointer_access(stmt->dest, BufferBind::kAccessReadWrite,
-                        /*scalar_access=*/true,
-                        arch_ == Arch::vulkan && !dest_is_ptr && !use_cas);
+    const auto *place = mark_pointer_access(
+        stmt->dest, BufferBind::kAccessReadWrite, /*scalar_access=*/true,
+        arch_ == Arch::vulkan && !dest_is_ptr && !use_cas);
     if (dest_is_ptr) {
       addr_ptr = dest_val;
     } else {
       const auto storage_type = use_cas ? ir_->get_taichi_uint_type(dt) : dt;
-      addr_ptr = at_buffer(stmt->dest, storage_type, dest_val);
+      addr_ptr = at_buffer(stmt->dest, storage_type, dest_val, place);
     }
 
     if (!use_native_float_atomic && !use_subgroup_reduction &&
@@ -6121,6 +6126,22 @@ class TaskCodegen : public IRVisitor {
     gen_label_ = false;
   }
 
+  // Consult the final effects of each place across *all* aliases. For
+  // example an f32 atomic and a u32 load can address the very same place.
+  bool root_binding_needs_coherence(const BufferInfo &buffer,
+                                    uint32_t id) const {
+    if (!coherent_roots_.count(buffer))
+      return false;
+    const auto uses = dense_uses_.find(id);
+    if (uses == dense_uses_.end() || unknown_access_roots_.count(buffer))
+      return true;
+    for (const auto &use : uses->second) {
+      if (needs_coherence(dense_place_access_.at(use.place->id)))
+        return true;
+    }
+    return false;
+  }
+
   // Keep all stores and possibly dependent reads on the original coherent
   // variable. Redirect only loads of proven read-only places, after seeing
   // every write, including writes in other branches. Use buffer_argument to
@@ -6130,8 +6151,8 @@ class TaskCodegen : public IRVisitor {
                             const spirv::Value &original,
                             std::vector<spirv::Value> &views) {
     // Each storage width has its own typed pointer and array stride.
-    auto reads = dense_reads_.find(original.id);
-    if (reads == dense_reads_.end() || unknown_access_roots_.count(buffer))
+    auto uses = dense_uses_.find(original.id);
+    if (uses == dense_uses_.end() || unknown_access_roots_.count(buffer))
       return;
     // Remain within the Vulkan core minimum, including for offline AOT.
     // Count even uniform and access-only binds against this budget. Skip
@@ -6144,8 +6165,9 @@ class TaskCodegen : public IRVisitor {
                     [](const auto &bind) { return bind.chunk_count != 0; }))
       return;
     spirv::Value view;
-    for (auto &read : reads->second) {
-      if (dense_place_access_.at(read.place->id) != BufferBind::kAccessRead)
+    for (auto &read : uses->second) {
+      if (!read.chain.word_count() ||
+          dense_place_access_.at(read.place->id) != BufferBind::kAccessRead)
         continue;
       if (!view.id) {
         const int binding = binding_head_++;
@@ -6172,14 +6194,15 @@ class TaskCodegen : public IRVisitor {
     std::vector<spirv::Value> read_views;
     for (const auto &[key, value] : buffer_value_map_) {
       const auto &buffer = key.first;
-      if (buffer.type == BufferType::Root && !coherent_roots_.count(buffer))
+      if (buffer.type == BufferType::Root &&
+          !root_binding_needs_coherence(buffer, value.id))
         continue;
       const auto access = buffer_access_map_.find(buffer);
       if (buffer.type != BufferType::Args && buffer.type != BufferType::ArgPack &&
           buffer.type != BufferType::Rets && access != buffer_access_map_.end() &&
           access->second == BufferBind::kAccessReadWrite) {
         ir_->decorate(spv::OpDecorate, value, spv::DecorationCoherent);
-        if (buffer.type == BufferType::Root && !dense_reads_.empty()) {
+        if (buffer.type == BufferType::Root && !dense_uses_.empty()) {
           separate_dense_reads(buffer, value, read_views);
         }
       }
@@ -7937,7 +7960,8 @@ class TaskCodegen : public IRVisitor {
   spirv::Value at_buffer(const Stmt *ptr,
                          DataType dt,
                          spirv::Value ptr_val,
-                         const SNode *read_place = nullptr) {
+                         const SNode *place = nullptr,
+                         bool capture_read = false) {
     if (ptr_val.stype.dt == PrimitiveType::u64) {
       spirv::Value paddr_ptr = ir_->make_value(
           spv::OpConvertUToPtr,
@@ -7968,15 +7992,15 @@ class TaskCodegen : public IRVisitor {
       return ir_->struct_array_access_chunked(
           ir_->get_primitive_type(dt), buffer, chunk_it->second, idx_val);
     }
-    // The builder seals its instruction segment when the next function
-    // starts. Only retain access chains for single-function tasks.
     spirv::Instr *chain = nullptr;
-    if (read_place && arch_ == Arch::vulkan && !current_function_ &&
-        function_units_.empty() &&
-        dt == ir_->get_taichi_uint_type(read_place->dt)) {
-      auto &reads = dense_reads_[buffer.id];
-      reads.push_back({read_place, {}});
-      chain = &reads.back().chain;
+    if (place && arch_ == Arch::vulkan) {
+      auto &uses = dense_uses_[buffer.id];
+      uses.push_back({place, {}});
+      // The builder seals its instruction segment at the next function.
+      // Retain patchable chains only for single-function ordinary loads.
+      if (capture_read && !current_function_ && function_units_.empty() &&
+          dt == ir_->get_taichi_uint_type(place->dt))
+        chain = &uses.back().chain;
     }
     return ir_->struct_array_access(ir_->get_primitive_type(dt), buffer, idx_val,
                                     chain);
@@ -8020,7 +8044,8 @@ class TaskCodegen : public IRVisitor {
       ti_buffer_type = PrimitiveType::i32;
     }
 
-    auto buf_ptr = at_buffer(ptr, ti_buffer_type, ptr_val, place);
+    auto buf_ptr = at_buffer(ptr, ti_buffer_type, ptr_val, place,
+                              /*capture_read=*/true);
     auto val_bits =
         ir_->load_variable(buf_ptr, ir_->get_primitive_type(ti_buffer_type));
     if (dt->is_primitive(PrimitiveTypeID::u1))
@@ -8032,7 +8057,8 @@ class TaskCodegen : public IRVisitor {
   }
 
   void store_buffer(const Stmt *ptr, spirv::Value val) {
-    mark_pointer_access(ptr, BufferBind::kAccessWrite, /*scalar_access=*/true);
+    const auto *place = mark_pointer_access(ptr, BufferBind::kAccessWrite,
+                                            /*scalar_access=*/true);
     spirv::Value ptr_val = ir_->query_value(ptr->raw_name());
 
     DataType ti_buffer_type = ir_->get_taichi_uint_type(val.stype.dt);
@@ -8045,7 +8071,7 @@ class TaskCodegen : public IRVisitor {
                             ir_->const_i32_one_, ir_->const_i32_zero_);
     }
 
-    auto buf_ptr = at_buffer(ptr, ti_buffer_type);
+    auto buf_ptr = at_buffer(ptr, ti_buffer_type, ptr_val, place);
     auto val_bits =
         val.stype.dt == ti_buffer_type
             ? val
@@ -8472,11 +8498,11 @@ class TaskCodegen : public IRVisitor {
   std::unordered_map<int, uint32_t> dense_place_access_;
   std::unordered_set<BufferInfo, BufferInfoHasher> coherent_roots_;
   std::unordered_set<BufferInfo, BufferInfoHasher> unknown_access_roots_;
-  struct DenseRead {
+  struct DenseUse {
     const SNode *place;
     spirv::Instr chain;
   };
-  std::unordered_map<uint32_t, std::vector<DenseRead>> dense_reads_;
+  std::unordered_map<uint32_t, std::vector<DenseUse>> dense_uses_;
   std::vector<TextureBind> texture_binds_;
   std::set<std::vector<int>> comparison_textures_;
   spirv::Value model_block_x_;

@@ -200,6 +200,13 @@ def test_mixed_dense_coherence(tmp_path):
         assert len(bindings) == len(set(bindings.values())), name
         assert set(bindings.values()) == set(descriptors), name
         assert len(readonly) == int(split), name
+        if name == "atomic":
+            # The signed atomic uses a distinct alias from the ordinary
+            # unsigned loads/stores. Only x has a store/reload dependency.
+            base = {a[1]: a[2] for op, a in instructions if op in (65, 66)}
+            atomic_vars = {base[a[2]] for op, a in instructions if op == 234}
+            assert atomic_vars and atomic_vars.isdisjoint(protected | readonly)
+            assert all(descriptors[bindings[v]]["access"] == 3 for v in atomic_vars)
         if split:
             # Different descriptor numbers with a shared block type still
             # incurred the coherent cost on the affected NVIDIA driver.
@@ -250,6 +257,13 @@ def test_dense_atomic_coherence(tmp_path, dtype):
             ticket[i] = ti.atomic_add(count[i % 2], 1) + count[i % 2 + 2]
 
     @ti.kernel
+    def late_store():
+        for i in range(n):
+            ti.atomic_add(count[i % 2], 1)
+            if i >= 2:
+                count[i] = 17
+
+    @ti.kernel
     def multiply():
         for i in range(8):
             ticket[i] = ti.atomic_mul(count[0], ti.cast(2, dtype))
@@ -265,20 +279,23 @@ def test_dense_atomic_coherence(tmp_path, dtype):
     mixed()
     for lane in (0, 1):
         np.testing.assert_array_equal(np.sort(ticket.to_numpy()[lane::2]), np.arange(n // 2) + 6)
+    initialize(5)
+    late_store()
+    np.testing.assert_array_equal(count.to_numpy(), np.where(np.arange(n) < 2, 5 + n // 2, 17))
     initialize(1)
     multiply()
     np.testing.assert_array_equal(np.sort(ticket.to_numpy()[:8]), 2 ** np.arange(8))
 
     caps = ["spirv_has_atomic_float_add"] if dtype == ti.f32 else []
     module = ti.aot.Module(ti.vulkan, caps=caps)
-    for kernel in (allocate, mixed, multiply):
+    for kernel in (allocate, mixed, late_store, multiply):
         module.add_kernel(kernel)
     module.save(str(tmp_path))
     metadata = json.loads((tmp_path / "metadata.json").read_text())
     tasks = {k["name"]: k["tasks_attribs"][0] for k in metadata["kernels"]}
     # OpAtomicIAdd, OpAtomicFAddEXT, OpAtomicCompareExchange.
     add = 234 if dtype == ti.i32 else 6035
-    for name, opcode in (("allocate", add), ("mixed", add), ("multiply", 230)):
+    for name, opcode in (("allocate", add), ("mixed", add), ("late_store", add), ("multiply", 230)):
         (path,) = tmp_path.glob(f"{name}*.spv")
         ops = list(_instructions(path))
         assert any(op == opcode for op, _ in ops), name
@@ -292,6 +309,43 @@ def test_dense_atomic_coherence(tmp_path, dtype):
             assert all(base[a[2]] in coherent for op, a in ops if op == opcode), name
             if name == "mixed":
                 assert any(op == 61 and base.get(a[2]) in coherent for op, a in ops)
+            if name == "late_store":
+                assert any(op == 62 and base.get(a[0]) in coherent for op, a in ops)
+
+
+@pytest.mark.parametrize("indirect", [False, True])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_dense_output_alias_coherence(tmp_path, indirect):
+    if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_int64"):
+        pytest.skip("requires 64-bit integer storage")
+    n = 257
+    x = ti.Vector.field(2, ti.i32)
+    y = ti.field(ti.i64)
+    ti.root.dense(ti.i, n).place(x, y)
+
+    @ti.kernel
+    def copy():
+        for i in range(n):
+            x[i] = ti.Vector([i, i + 1])
+            if ti.static(indirect):
+                y[i] = x[i][i % 2]
+            else:
+                y[i] = x[i][0]
+
+    copy()
+    a = np.arange(n)
+    np.testing.assert_array_equal(y.to_numpy(), a + a % 2 if indirect else a)
+    module = ti.aot.Module(ti.vulkan, caps=["spirv_has_int64"])
+    module.add_kernel(copy)
+    module.save(str(tmp_path))
+    (path,) = tmp_path.glob("copy*.spv")
+    ops = list(_instructions(path))
+    base = {a[1]: a[2] for op, a in ops if op in (65, 66)}
+    loads = {base[a[2]] for op, a in ops if op == 61 and a[2] in base}
+    stores = {base[a[0]] for op, a in ops if op == 62 and a[0] in base}
+    protected = {a[0] for op, a in ops if op == 71 and a[1] == 23}
+    assert len(stores) == 2 and len(stores & loads) == 1
+    assert protected == (stores if indirect else stores & loads)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
@@ -407,8 +461,9 @@ def test_packed_physical_word_effects(tmp_path, layout, word_bits):
 
 
 @pytest.mark.parametrize("dtype", [ti.i8, ti.u8, ti.i16, ti.u16, ti.f16, ti.i64, ti.u64, ti.f64])
+@pytest.mark.parametrize("overlap", [False, True])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_dense_coherence_storage_width(tmp_path, dtype):
+def test_dense_coherence_storage_width(tmp_path, dtype, overlap):
     width = 1 if dtype in (ti.i8, ti.u8) else 2 if dtype in (ti.i16, ti.u16, ti.f16) else 8
     caps = ti.lang.impl.get_runtime().prog.get_device_caps()
     required = [f"spirv_has_int{8 * width}"]
@@ -434,11 +489,13 @@ def test_dense_coherence_storage_width(tmp_path, dtype):
         for i in range(n):
             x[i] = ti.cast(i % 31, dtype)
             y[i] = ti.cast(x[i], ti.i32) + ti.cast(src[(i + 1) % n], ti.i32) + bias[i]
+            if ti.static(overlap):
+                y[i] = y[i] + 1
 
     initialize()
     mixed_width()
     a = np.arange(n)
-    np.testing.assert_array_equal(y.to_numpy(), a % 31 + np.roll(a % 61, -1) + 3 * a)
+    np.testing.assert_array_equal(y.to_numpy(), a % 31 + np.roll(a % 61, -1) + 3 * a + int(overlap))
     module = ti.aot.Module(ti.vulkan, caps=required)
     module.add_kernel(mixed_width)
     module.save(str(tmp_path))
@@ -452,6 +509,10 @@ def test_dense_coherence_storage_width(tmp_path, dtype):
     pointee = {a[0]: a[2] for op, a in ops if op == 32}
     members = {a[0]: a[1] for op, a in ops if op == 30 and len(a) == 2}
     strides = {a[0]: a[2] for op, a in ops if op == 71 and a[1] == 6}
+    # A disjoint y/bias pair needs neither protection nor a new view.
+    expected = {width, 4} if overlap else {width}
+    bindings = {a[0] for op, a in ops if op == 71 and a[1] == 33}
+    assert len(bindings) == 2 + len(expected)
     for variables in (coherent, readonly):
-        assert len(variables) == 2
-        assert {strides[members[pointee[types[v]]]] for v in variables} == {width, 4}
+        assert len(variables) == len(expected)
+        assert {strides[members[pointee[types[v]]]] for v in variables} == expected
