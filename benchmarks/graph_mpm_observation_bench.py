@@ -10,7 +10,8 @@ before_clear and disabled cases put the observation between probe and
 clear, with and without a consumer on the same recording topology. The
 segmented controls keep the same commands and bypass inline recording.
 Requested arms one capture every eight steps; idle never arms one until
-recovery. The producer still computes all probe values. Completion
+recovery. Fixed and fixed_segmented retain the same exact generation at
+the start of each eight-step group and consume it at the end of the group. The producer still computes all probe values. Completion
 time includes a final ticket wait. Tail time is per batch, not per step.
 Post-batch drain and recovery measurements follow the final wait, outside
 the steady-state window. Recovery includes a new step, its wait and poll.
@@ -88,18 +89,22 @@ def build(mode, kernels, particles, size):
         for name, dtype in (("total", ti.f32), ("vertical", ti.f32), ("generation", ti.i32)):
             bindings[name] = ti.ndarray(dtype, shape=())
         builder.dispatch(probe, *saved, *readings)
-    if mode in ("before_clear", "disabled", "segmented", "segmented_off", "requested", "idle"):
+    if mode in (
+        "before_clear", "disabled", "segmented", "segmented_off",
+        "requested", "idle", "fixed", "fixed_segmented",
+    ):
         builder.observe(*readings, name="probe")
     if mode != "snapshot":
         builder.dispatch(clear, *grid)
     if mode in ("exact", "hold_last", "slow", "latest", "snapshot"):
         builder.observe(*readings, name="probe")
-    if mode in ("segmented", "segmented_off"):
+    if mode in ("segmented", "segmented_off", "fixed_segmented"):
         with patch.object(_ObservationReplay, "try_create", return_value=None):
             graph = builder.compile()
     else:
         graph = builder.compile()
-    return graph, graph.bind(bindings), bindings, []
+    progress = [0, 0] if mode in ("fixed", "fixed_segmented") else []
+    return graph, graph.bind(bindings), bindings, progress
 
 
 def run(case, mode, rounds):
@@ -110,6 +115,17 @@ def run(case, mode, rounds):
             ticket = graph.submit(binding)
         elif mode in ("disabled", "segmented_off"):
             ticket = graph.submit(binding, observations=False)
+        elif mode in ("fixed", "fixed_segmented"):
+            capture = step % 8 == 0
+            ticket = graph.submit(binding, observations=capture)
+            if capture:
+                saved = ticket
+                generation = retained[0] + step + 1
+            if step % 8 == 7 or step + 1 == rounds:
+                result = saved.observations()["probe"]
+                assert result["generation"] == generation
+                assert np.isfinite(result["vertical"]) and result["total"] > 0
+                retained[1] += 1
         elif mode == "hold_last":
             ticket = graph.submit(binding)
             retained[:] = [ticket]
@@ -128,6 +144,8 @@ def run(case, mode, rounds):
     end = perf_counter_ns()
     ticket.wait()
     done = perf_counter_ns()
+    if mode in ("fixed", "fixed_segmented"):
+        retained[0] += rounds
     return [(end - start) / 1000 / rounds, (done - start) / 1000 / rounds, (done - end) / 1000]
 
 
@@ -146,6 +164,7 @@ def main():
     modes = [
         "off", "manual", "exact", "hold_last", "slow", "latest", "snapshot",
         "before_clear", "disabled", "segmented", "segmented_off", "requested", "idle",
+        "fixed", "fixed_segmented",
     ]
     cases, build_ms = {}, {}
     for mode in modes:
@@ -189,6 +208,10 @@ def main():
             waits=memory.observation_arena_waits,
             host_bytes_before_drain=memory.observation_host_readback_bytes,
         )
+        if mode in ("fixed", "fixed_segmented"):
+            assert retained == [steps, 1 + args.samples * ((args.rounds + 7) // 8)]
+            row["exact_samples"] = retained[1]
+            assert memory.observation_host_readback_bytes == 12 * retained[1]
         if mode == "hold_last":
             start = perf_counter_ns()
             observed = retained.pop().observations()["probe"]
