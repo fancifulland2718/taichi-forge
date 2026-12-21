@@ -1572,6 +1572,13 @@ class ComponentInstance:
         if self._fixed_state is not None:
             self._fixed_state.close()
         self._retired = True
+        # A caller may keep closed instance objects for diagnostics. Only
+        # drop borrowed references after successful teardown, outside the
+        # submission lock: dropping the last owner can itself run close().
+        # Host-released domain calls retain their actual inputs separately.
+        for name in self._borrowed:
+            self._resources.pop(name, None)
+        self._borrowed.clear()
 
     def __enter__(self):
         self._check()

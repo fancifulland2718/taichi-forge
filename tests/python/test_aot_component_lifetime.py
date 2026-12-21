@@ -398,6 +398,57 @@ def test_new_private_reader_zero_fill_does_not_consume_peer_capacity(tmp_path, m
                         latest.wait()
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_closed_consumer_shell_releases_only_its_borrowed_references(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    path = _export_external_inputs(tmp_path)
+    cuda = ti.cfg.arch == ti.cuda
+    with Runtime("cuda" if cuda else "cpu") as rt, rt.load_module(path) as module:
+        baseline = set(rt._resources)
+        source = _external_source(module, 7)
+        ref = weakref.ref(source)
+        first, last = [_external_reader(module, source, 7) for _ in range(2)]
+        first.initialize_state()
+        last.initialize_state()
+        del source
+        first.close()
+        assert ref() is not None
+        with last.prepare() as call, closing(call.submit()) as ticket:
+            ticket.wait()
+        with monkeypatch.context() as patch:
+            def fail(kind, handle):
+                raise RuntimeError("injected teardown failure")
+
+            patch.setattr(rt, "_destroy_resource", fail)
+            with pytest.raises(RuntimeError, match="injected teardown"):
+                last.close()
+        gc.collect()
+        assert ref() is not None
+        last.close()
+        last.close()
+        gc.collect()
+        assert ref() is None and set(rt._resources) == baseline
+
+        if cuda:
+            with rt.execution_domain(capacity=2, instance_capacity=2) as lane:
+                source = _external_source(module, 7)
+                ref = weakref.ref(source)
+                consumer = _external_reader(module, source, 7)
+                consumer.initialize_state()
+                call = consumer.prepare(execution_domain=lane)
+                call.initialize()
+                with closing(call.submit()) as ticket:
+                    call.release()
+                    del source
+                    consumer.close()
+                    ticket.wait()
+                    gc.collect()
+                    assert ref() is not None
+            gc.collect()
+            assert ref() is None and set(rt._resources) == baseline
+
+
 @pytest.mark.parametrize("cold_mutation", [False, True], ids=["close", "cold-mutation"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_external_field_source_retirement_and_released_call_owners(tmp_path, cold_mutation):
