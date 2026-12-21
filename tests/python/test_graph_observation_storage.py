@@ -194,3 +194,34 @@ def test_latest_observation_saturation_preserves_ticket_and_last_reader(monkeypa
     assert total[None] == 44 and value[None] == 0
     assert graph.execution_stats().memory.observation_arena_waits == 0
     graph.close()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_close_retires_unpolled_latest_samples_without_consuming_tickets(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+
+    @ti.kernel
+    def increment(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    value = ti.ndarray(ti.i32, shape=())
+    value.fill(10)
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(increment, x)
+    builder.observe(x, name="snapshot")
+    graph = builder.compile()
+    binding = graph.bind({"x": value})
+    exact = graph.submit(binding)
+    graph.submit(binding, observations="latest")
+    tail = graph.submit(binding, observations="latest")
+    arena = graph._latest_instance._observation_arena
+    assert graph.latest_observation_stats()["pending"] == 2
+    graph.close()
+    graph.close()
+    tail.wait()
+    assert arena.stats["materializations"] == 0
+    assert sum(slot["state"] is not None for slot in arena._slots) == 1
+    assert exact.observations() == {"snapshot": {"x": 11}}
+    assert all(slot["state"] is None for slot in arena._slots)
+    assert value[None] == 13

@@ -967,6 +967,20 @@ class _GraphObservationArena:
             else:
                 min(states, key=lambda item: item.sequence).make_reusable()
 
+    def retire_latest(self):
+        # No future acquire or poll will break these slot/state cycles. Drain
+        # only Graph-owned samples, leaving exact results for their tickets.
+        with self._lock:
+            states = tuple(
+                slot["state"] for slot in self._slots
+                if slot["state"] is not None and slot["state"].latest
+            )
+        if states:
+            program = impl.get_runtime().prog
+            if program is not None and not program._runtime_has_fatal_fault():
+                for state in states:
+                    state.make_reusable()
+
     def _slot_sources(self, slot):
         return [
             storage.arr
@@ -14263,6 +14277,8 @@ class _GraphInstance:
 
     def invalidate_runtime(self, preserve_executables=False):
         try:
+            if not preserve_executables:
+                self._observation_arena.retire_latest()
             if self._backend_executable is not None:
                 invalidate = getattr(self._backend_executable, "invalidate_runtime", None)
                 if invalidate is not None:
