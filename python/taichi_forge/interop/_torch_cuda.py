@@ -239,7 +239,7 @@ def _launch_batch(commands, pipeline):
 
 
 class _TorchCudaPipeline:
-    """One bounded group of stages. Only events and address ranges survive a stage."""
+    """One group of stages. Only events and address ranges survive a stage."""
 
     def __init__(self, owner, default):
         self._owner = owner
@@ -272,8 +272,18 @@ class _TorchCudaPipeline:
                 stream.wait_event(event)
                 seen[src] = seq
 
+    def _retire_completed(self):
+        # A long pipeline can visit a different slice every frame. Query
+        # each distinct event once per sweep, never wait for a slow reader.
+        events = dict(self._history.values())
+        done = {seq for seq, event in events.items() if event.query()}
+        if done:
+            self._history = {span: stamp for span, stamp in self._history.items() if stamp[0] not in done}
+
     @contextmanager
     def _stage(self, stream, ranges):
+        if self._sequence % 32 == 0 and len(self._history) >= 64:
+            self._retire_completed()
         key = stream.cuda_stream
         default = self._default.cuda_stream
         # A later conflict on a source stream covers earlier ones and the

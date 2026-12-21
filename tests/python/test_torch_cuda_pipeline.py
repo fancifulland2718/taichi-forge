@@ -214,3 +214,46 @@ def test_pipeline_apply_rejects_alias_and_unsupported_outputs():
             pipe.apply(lambda t: pipe.apply(torch.neg, t), x)
         out = pipe.apply(torch.neg, x)
     torch.testing.assert_close(out, -x)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_long_pipeline_retires_finished_slices_but_keeps_pending_reader(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def fill(x: ti.types.ndarray(ti.i32, 1)):
+        for i in x:
+            x[i] = -1
+
+    data = torch.arange(512, device="cuda", dtype=torch.int32)
+    saved = torch.empty_like(data[:4])
+    worker = torch.cuda.Stream()
+    default = torch.cuda.default_stream()
+    ti.interop.launch_torch_batch([(fill, (data[-1:],))])
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(worker), pipe.access(reads=(data[:4],), writes=(saved,)):
+            saved.copy_(data[:4])
+        # Hold one event logically pending regardless of GPU speed. The
+        # default stream samples below are known complete at the next sweep.
+        reader = pipe._tails[worker.cuda_stream][1]
+        event_type = type(reader)
+        query = event_type.query
+        monkeypatch.setattr(event_type, "query", lambda event: event is not reader and query(event))
+        for i in range(4, len(data)):
+            with pipe.access(writes=(data[i:i + 1],)):
+                data[i].add_(1)
+            if i % 32 == 0:
+                default.synchronize()
+        assert len(pipe._history) < len(data) // 2
+        waits = []
+        wait = torch.cuda.Stream.wait_event
+
+        def trace(stream, event):
+            waits.append(event)
+            return wait(stream, event)
+
+        monkeypatch.setattr(torch.cuda.Stream, "wait_event", trace)
+        pipe.launch_batch([(fill, (data[3:5],))])
+        assert waits == [reader]
+    torch.testing.assert_close(saved, torch.arange(4, device="cuda", dtype=data.dtype))
+    torch.testing.assert_close(data[3:5], torch.full_like(data[3:5], -1))
