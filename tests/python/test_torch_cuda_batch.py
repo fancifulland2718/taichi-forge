@@ -1,0 +1,272 @@
+"""Public Torch CUDA borrowing: ordinary submission, never capture or autograd."""
+
+import gc
+import weakref
+
+import pytest
+
+import taichi_forge as ti
+from taichi_forge.lang import impl
+from tests import test_utils
+
+
+def _torch():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires Torch CUDA")
+    return torch
+
+
+def _wait_counts():
+    stats = impl.get_runtime().prog._runtime_statistics_snapshot()["synchronization"]
+    return stats["program_syncs"], stats["completion_waits"]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_batch_rebinds_dense_arguments_and_releases_first_storage(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def add(x: ti.types.ndarray(ti.math.vec2, 1), scale: ti.template(), y: ti.types.ndarray(ti.f32, 1), b: ti.f32):
+        for i in x:
+            y[i] = scale * x[i][0] + b
+
+    @ti.kernel
+    def copy(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1)):
+        for i in y:
+            y[i] = x[i]
+
+    stream = torch.cuda.Stream()
+    scratch = ti.ndarray(ti.f32, 64)
+    waits = []
+    wait_stream = torch.cuda.Stream.wait_stream
+
+    def trace(dst, src):
+        waits.append((dst.cuda_stream, src.cuda_stream))
+        return wait_stream(dst, src)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", trace)
+    with torch.cuda.stream(stream):
+        for n, scale in [(64, 2), (31, 2), (31, 3)]:
+            x = torch.arange(2 * n + 2, device="cuda", dtype=torch.float32)[2:].view(n, 2)
+            y = torch.empty(n, device="cuda")
+            for b in (1.0, 3.0):
+                def commands():
+                    x.add_(1)
+                    yield add, (x, scale, scratch, b)
+                    yield copy, (scratch, y)
+
+                waits.clear()
+                ti.interop.launch_torch_batch(commands())
+                assert waits == [(0, stream.cuda_stream), (stream.cuda_stream, 0)]
+                torch.testing.assert_close(y, scale * x[:, 0] + b)
+            ref = weakref.ref(x)
+            del x
+            gc.collect()
+            assert ref() is None
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_batch_strict_validation_precedes_submission():
+    torch = _torch()
+
+    @ti.kernel
+    def fill(x: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            x[i] = 5
+
+    @ti.kernel
+    def result() -> ti.i32:
+        return 7
+
+    out = torch.zeros(8, device="cuda")
+    for bad, error in (
+        (out[::2], BufferError),
+        (out.double(), ValueError),
+        (out.view(2, 4), ValueError),
+        (out.cpu(), ValueError),
+        (out.detach().requires_grad_(), ValueError),
+    ):
+        with pytest.raises(error):
+            ti.interop.launch_torch_batch([(fill, (out,)), (fill, (bad,))])
+    with pytest.raises(TypeError, match="void"):
+        ti.interop.launch_torch_batch([(result, ())])
+    torch.testing.assert_close(out, torch.zeros_like(out))
+    with torch.no_grad():
+        ti.interop.launch_torch_batch([(fill, (out.requires_grad_(),))])
+    torch.testing.assert_close(out, torch.full_like(out, 5))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_batch_allocator_reuse_and_stream_switch():
+    torch = _torch()
+
+    @ti.kernel
+    def take(x: ti.types.ndarray(ti.i32, 1), y: ti.types.ndarray(ti.i32, 1), j: ti.i32):
+        y[j] = x[0]
+
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    out = torch.zeros(512, dtype=torch.int32, device="cuda")
+    ti.interop.launch_torch_batch([(take, (out, out, 0))])
+    ti.sync()
+    before = _wait_counts()
+    baseline = torch.cuda.memory_allocated()
+    for i in range(len(out)):
+        with torch.cuda.stream(streams[i % 2]):
+            x = torch.full((8192,), i, dtype=out.dtype, device="cuda")
+            ti.interop.launch_torch_batch([(take, (x, out, i))])
+            del x
+            torch.empty(8192, dtype=out.dtype, device="cuda").fill_(-1)
+    assert _wait_counts() == before
+    torch.testing.assert_close(out, torch.arange(len(out), device="cuda", dtype=out.dtype))
+    assert torch.cuda.memory_allocated() == baseline
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_forge_torch_forge_delayed_partial_write_and_failure():
+    torch = _torch()
+
+    @ti.kernel
+    def publish(x: ti.types.ndarray(ti.f32, 1), base: ti.f32):
+        for i in x:
+            x[i] = base + i
+
+    @ti.kernel
+    def consume(x: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            out[i] = 2 * x[i]
+
+    storage = torch.empty(32, device="cuda")
+    left, right = storage[:16], storage[16:]
+    view = ti.interop.from_dlpack(storage)
+    result = torch.empty_like(storage)
+    destination = ti.interop.from_dlpack(result)
+    publish(view, 0.0)
+    consume(view, destination)
+    stream = torch.cuda.Stream()
+    before = _wait_counts()
+    for fail in (False, True):
+        publish(view, 1.0)
+        try:
+            with torch.cuda.stream(stream), ti.interop.torch_cuda_access(left, right):
+                torch.cuda._sleep(500000)
+                right.copy_(torch.softmax(left, dim=0))
+                if fail:
+                    raise LookupError("after external enqueue")
+        except LookupError:
+            assert fail
+        consume(view, destination)
+        publish(view, -100.0)
+        assert _wait_counts() == before
+        values = torch.arange(1, 17, dtype=storage.dtype, device="cuda")
+        torch.testing.assert_close(result, 2 * torch.cat((values, values.softmax(dim=0))))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_batch_rejects_stale_ndarray_after_reset():
+    torch = _torch()
+
+    @ti.kernel
+    def store(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1)):
+        y[0] = x[0]
+
+    a = torch.ones(1, device="cuda")
+    old = ti.ndarray(ti.f32, 1)
+    ti.interop.launch_torch_batch([(store, (a, old))])
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    with pytest.raises(RuntimeError, match="reset"):
+        ti.interop.launch_torch_batch([(store, (a, old))])
+    out = torch.zeros_like(a)
+    ti.interop.launch_torch_batch([(store, (a, out))])
+    torch.testing.assert_close(a, out)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_batch_rejects_capture_and_returns_stream_after_partial_failure(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def increment(x: ti.types.ndarray(ti.i32, 1)):
+        for i in x:
+            x[i] += 1
+
+    x = torch.zeros(32, device="cuda", dtype=torch.int32)
+    command = (increment, (x,))
+    ti.interop.launch_torch_batch([command])
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.default_stream())
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+            with pytest.raises(RuntimeError, match="capture"):
+                ti.interop.launch_torch_batch([command])
+            x.add_(10)
+
+        prog_type = type(impl.get_runtime().prog)
+        original = prog_type.compile_and_launch_kernel
+        count = 0
+
+        def fail_second(*args):
+            nonlocal count
+            count += 1
+            if count == 2:
+                raise LookupError("second submission")
+            return original(*args)
+
+        monkeypatch.setattr(prog_type, "compile_and_launch_kernel", fail_second)
+        with pytest.raises(LookupError, match="second submission"):
+            ti.interop.launch_torch_batch([command, command])
+        torch.testing.assert_close(x, torch.full_like(x, 2))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_batch_saved_values_survive_reverse_consumption():
+    torch = _torch()
+
+    @ti.kernel
+    def square(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] = src[i] * src[i]
+
+    @ti.kernel
+    def adjoint(src: ti.types.ndarray(ti.f32, 1), grad: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
+        for i in out:
+            out[i] = 2 * src[i] * grad[i]
+
+    class Square(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            packed = x.contiguous()
+            out = torch.empty_like(packed)
+            ti.interop.launch_torch_batch([(square, (packed, out))])
+            ctx.save_for_backward(packed)
+            return out
+
+        @staticmethod
+        def backward(ctx, grad):
+            (saved,) = ctx.saved_tensors
+            out = torch.empty_like(saved)
+            ti.interop.launch_torch_batch([(adjoint, (saved, grad.contiguous(), out))])
+            return out
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        losses = []
+        for offset in (0, 7):
+            x = (torch.arange(512, device="cuda", dtype=torch.float32) + offset)[::2].requires_grad_()
+            losses.append((Square.apply(x).sum(), x))
+        for loss, x in reversed(losses):
+            (actual,) = torch.autograd.grad(loss, x)
+            torch.testing.assert_close(loss, x.square().sum())
+            torch.testing.assert_close(actual, 2 * x)
+
+
+@test_utils.test(arch=ti.cpu)
+def test_torch_cuda_borrow_requires_cuda_backend():
+    pytest.importorskip("torch")
+    caps = ti.interop.capabilities()["providers"]["torch_cuda"]
+    assert not caps["cuda_backend"]
+    assert not caps["copy_fallback"]
+    assert not caps["cuda_graph_capture"]
+    with pytest.raises(RuntimeError, match="arch=ti.cuda"):
+        with ti.interop.torch_cuda_access():
+            pytest.fail("entered the borrowed scope on CPU")

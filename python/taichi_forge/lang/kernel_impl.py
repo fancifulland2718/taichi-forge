@@ -1523,6 +1523,7 @@ class Kernel:
         # existing diagnostics and the one-comparison steady-state fast path.
         self._ordinary_launch_plan = None
         self._ordinary_launch_plans = []
+        self._torch_batch_layout = None
         self._ordinary_launch_plan_negative_keys = set()
         self._task_launch_policy_manifests = {}
         self._task_launch_auto_failed_records = set()

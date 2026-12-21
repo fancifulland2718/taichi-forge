@@ -22,6 +22,11 @@ from ._vulkan_cuda import (
     current_cuda_device_uuid,
     import_vulkan_cuda_allocation as _import_vulkan_cuda_allocation,
 )
+from ._torch_cuda import (
+    capabilities as _torch_cuda_capabilities,
+    launch_torch_batch,
+    torch_cuda_access,
+)
 from ._vulkan import (
     VulkanExternalAllocation,
     capabilities as _vulkan_capabilities,
@@ -66,6 +71,7 @@ def capabilities():
         "vulkan_cuda": _vulkan_cuda_capabilities(),
         "vulkan": _vulkan_capabilities(),
         "vulkan_readback": _readback_capabilities(),
+        "torch_cuda": _torch_cuda_capabilities(),
         "torch_vulkan": _torch_vulkan_capabilities(),
     }
     return result
@@ -77,6 +83,8 @@ __all__ = [
     "TorchVulkanView",
     "vulkan_access",
     "torch_vulkan_view",
+    "launch_torch_batch",
+    "torch_cuda_access",
     "torch_access",
     "torch_access_session",
     "readback_batch",
