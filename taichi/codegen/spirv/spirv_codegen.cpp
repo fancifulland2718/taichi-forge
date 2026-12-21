@@ -53,6 +53,27 @@ constexpr char kArgPackBufferName[] = "argpack_buffer";
 constexpr char kHashOverflowBufferName[] = "hash_overflow_buffer";
 
 constexpr int kMaxNumThreadsGridStrideLoop = 65536 * 2;
+
+// Aim for eight visits per lane while retaining enough parallel work for
+// the device. Keep the established grid for large inputs and portable AOT.
+constexpr int integer_reduction_grid(int64_t count,
+                                     uint32_t block,
+                                     uint32_t units,
+                                     uint32_t subgroup) {
+  constexpr int64_t cap = kMaxNumThreadsGridStrideLoop;
+  if (!units || !subgroup || subgroup > 128 || (subgroup & (subgroup - 1)) ||
+      !block || block > 1024 || block % subgroup != 0 || count >= 8 * cap)
+    return cap;
+  const int64_t parallelism = std::max<int64_t>(cap / 4, 16LL * units * subgroup);
+  const int64_t threads = std::max(parallelism, (count + 7) / 8);
+  return static_cast<int>(std::min(cap, (threads + block - 1) / block * block));
+}
+
+static_assert(integer_reduction_grid(400000, 128, 0, 32) == 131072);
+static_assert(integer_reduction_grid(400000, 128, 32, 32) == 50048);
+static_assert(integer_reduction_grid(400000, 128, 96, 64) == 98304);
+static_assert(integer_reduction_grid(2000000, 128, 32, 32) == 131072);
+
 constexpr size_t kHashNoOffset = static_cast<size_t>(-1);
 
 using BufferType = TaskAttributes::BufferType;
@@ -472,6 +493,8 @@ class TaskCodegen : public IRVisitor {
     bool omit_value_names{false};
     bool cas32_add_zero{false};
     bool preserve_float_roundtrips{false};
+    uint32_t compute_units{0};
+    uint32_t subgroup_size{0};
   };
 
   const bool use_64bit_pointers = false;
@@ -481,6 +504,8 @@ class TaskCodegen : public IRVisitor {
         caps_(params.caps),
         compact_aot_(params.omit_value_names),
         preserve_float_roundtrips_(params.preserve_float_roundtrips),
+        compute_units_(params.compute_units),
+        subgroup_size_(params.subgroup_size),
         task_ir_(params.task_ir),
         compiled_structs_(params.compiled_structs),
         snode_to_root_(params.snode_to_root),
@@ -5525,6 +5550,7 @@ class TaskCodegen : public IRVisitor {
   // Keep source order for deterministic phi emission. Index both the atomic
   // and its optional guard so checking and lowering many targets stays linear.
   struct IntegerReductionPlan {
+    int grid{kMaxNumThreadsGridStrideLoop};
     std::vector<IntegerReduction> slots;
     std::unordered_map<Stmt *, size_t> sites;
     std::unordered_set<const SNode *> outputs;
@@ -5659,11 +5685,10 @@ class TaskCodegen : public IRVisitor {
     return true;
   }
 
-  // Keep the size floor for static ranges. Dynamic zero-based ranges already
-  // use the capped grid, so fold repeated visits without changing the launch.
+  // Require four visits per lane on average for a static range. Dynamic
+  // zero-based ranges already use the capped grid and keep their launch.
   IntegerReductionPlan find_integer_reductions(
       const OffloadedStmt *task) const {
-    constexpr int min_count = 4 * kMaxNumThreadsGridStrideLoop;
     if (arch_ != Arch::vulkan || !task->const_begin || task->begin_stmt ||
         task->begin_value < 0 ||
         task->one_to_one || task->host_block_dim || task->block_dim < 32 ||
@@ -5671,15 +5696,18 @@ class TaskCodegen : public IRVisitor {
         task->tls_prologue || task->tls_epilogue || task->bls_prologue ||
         task->bls_epilogue || task->mesh_prologue)
       return {};
+    IntegerReductionPlan reductions;
     if (task->const_end) {
+      const int64_t count = int64_t(task->end_value) - task->begin_value;
+      reductions.grid = integer_reduction_grid(
+          count, task->block_dim, compute_units_, subgroup_size_);
       if (task->end_stmt || task->end_value > INT32_MAX / 2 ||
-          int64_t(task->end_value) - task->begin_value < min_count)
+          count < 4 * reductions.grid)
         return {};
     } else if (task->begin_value != 0) {
       return {};
     }
 
-    IntegerReductionPlan reductions;
     for (const auto &owned : task->body->statements) {
       auto *branch = owned->cast<IfStmt>();
       auto *atomic = branch ? predicated_reduction(branch)
@@ -6629,7 +6657,7 @@ class TaskCodegen : public IRVisitor {
       total_elems = ir_->int_immediate_number(ir_->i32_type(), num_elems,
                                               false);  // Named Constant
       task_attribs_.advisory_total_num_threads =
-          integer_reductions_.slots.empty() ? num_elems : kMaxNumThreadsGridStrideLoop;
+          integer_reductions_.slots.empty() ? num_elems : integer_reductions_.grid;
     } else {
       spirv::Value end_expr_value;
       // Each bound can independently be constant, immutable, or a device
@@ -8784,6 +8812,8 @@ class TaskCodegen : public IRVisitor {
   spirv::Value args_buffer_value_;
   bool compact_aot_;
   bool preserve_float_roundtrips_;
+  const uint32_t compute_units_;
+  const uint32_t subgroup_size_;
 
   std::unordered_map<std::vector<int>,
                      spirv::SType,
@@ -9263,6 +9293,8 @@ void KernelCodegen::run(TaichiKernelAttributes &kernel_attribs,
     tp.omit_value_names = params_.omit_value_names;
     tp.cas32_add_zero = params_.cas32_add_zero;
     tp.preserve_float_roundtrips = params_.preserve_float_roundtrips;
+    tp.compute_units = params_.compute_units;
+    tp.subgroup_size = params_.subgroup_size;
 
     TaskCodegen cgen(tp);
     auto task_res = [&]() {

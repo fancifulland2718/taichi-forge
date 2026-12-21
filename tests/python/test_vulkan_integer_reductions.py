@@ -1,5 +1,6 @@
 """Vulkan grid-stride reductions must preserve integer bits and visible atomics."""
 
+import json
 import shutil
 import subprocess
 
@@ -12,6 +13,20 @@ from tests import test_utils
 
 GRID = 131072
 COUNT = 4 * GRID + 3
+
+
+def expected_grid(n, block):
+    cfg = ti.lang.impl.current_cfg()
+    units, lanes = cfg.gpu_compute_unit_count, cfg.gpu_subgroup_size
+    if not units or lanes not in (1, 2, 4, 8, 16, 32, 64, 128) or block % lanes:
+        return GRID
+    threads = max(32768, units * lanes * 16, (n + 7) // 8)
+    return min(GRID, ((threads + block - 1) // block) * block)
+
+
+def check_grid(task, n=COUNT):
+    grid = expected_grid(n, task["advisory_num_threads_per_group"])
+    assert task["advisory_total_num_threads"] == (n if n < 4 * grid else grid)
 
 
 def export(kernel, directory, *args):
@@ -47,7 +62,7 @@ def test_integer_grid_reduction(tmp_path, unsigned, name):
 
     directory = tmp_path / "shader"
     (task,) = export(reduce, directory)
-    assert task["advisory_total_num_threads"] == GRID
+    check_grid(task)
     if shutil.which("spirv-dis"):
         (shader,) = directory.glob("*.spv")
         text = subprocess.check_output(["spirv-dis", str(shader)], text=True)
@@ -120,10 +135,11 @@ def test_integer_reduction_fallbacks(tmp_path):
         assert task["advisory_total_num_threads"] == COUNT
     for kernel in (masked, two_updates):
         (task,) = export(kernel, tmp_path / kernel.__name__)
-        assert task["advisory_total_num_threads"] == GRID
-    for n in (4 * GRID - 1, 4 * GRID):
+        check_grid(task)
+    floor = 4 * expected_grid(0, task["advisory_num_threads_per_group"])
+    for n in sorted({floor - 1, floor, 4 * GRID - 1, 4 * GRID, 8 * GRID + 3}):
         (task,) = export(sized, tmp_path / str(n), n)
-        assert task["advisory_total_num_threads"] == (n if n < 4 * GRID else GRID)
+        check_grid(task, n)
         target[None] = 23
         sized(n)
         assert target[None] == n + 23
@@ -168,9 +184,11 @@ def test_integer_temporary_grid_reduction(tmp_path):
         return result
 
     tasks = export(returned, tmp_path / "returned", 7)
-    assert [task["advisory_total_num_threads"] for task in tasks] == [1, GRID, 1]
+    check_grid(tasks[1])
+    assert [task["advisory_total_num_threads"] for task in tasks[::2]] == [1, 1]
     tasks = export(mixed, tmp_path / "mixed")
-    assert [task["advisory_total_num_threads"] for task in tasks] == [1, GRID, 1]
+    check_grid(tasks[1])
+    assert [task["advisory_total_num_threads"] for task in tasks[::2]] == [1, 1]
     values = np.arange(COUNT, dtype=np.int32) % 43 - 10
     inputs.from_numpy(values)
     for seed in (7, -23):
@@ -269,7 +287,7 @@ def test_uniform_integer_inputs(tmp_path, tier):
 
     for kernel, args in ((shifted, (2,)), (comparison, (3,)), (fixed, ())):
         (task,) = export(kernel, tmp_path / kernel.__name__, *args)
-        assert task["advisory_total_num_threads"] == GRID
+        check_grid(task)
     if tier == "fast" and shutil.which("spirv-dis"):
         (shader,) = (tmp_path / "comparison").glob("*.spv")
         code = subprocess.check_output(["spirv-dis", str(shader)], text=True)
@@ -415,7 +433,7 @@ def test_independent_integer_reductions(tmp_path):
         assert second[None] == max(41, n - 1)
 
     (task,) = export(three, tmp_path / "three")
-    assert task["advisory_total_num_threads"] == GRID
+    check_grid(task)
     first[None] = 0
     second[None] = 0
     three()
@@ -449,7 +467,10 @@ def test_many_integer_reductions(tmp_path, width):
     for repeat in (False, True):
         directory = tmp_path / str(repeat)
         (task,) = export(update, directory, repeat)
-        assert task["advisory_total_num_threads"] == (COUNT if repeat else GRID)
+        if repeat:
+            assert task["advisory_total_num_threads"] == COUNT
+        else:
+            check_grid(task)
         if not repeat and shutil.which("spirv-dis"):
             (shader,) = directory.glob("*.spv")
             code = subprocess.check_output(["spirv-dis", str(shader)], text=True)
@@ -491,3 +512,32 @@ def test_mixed_reduction_values_and_guards(tmp_path):
         assert positives[None] == min(n, 3) - 1
         assert bits[None] == int(np.bitwise_xor.reduce(values, initial=np.uint32(0x80000000)))
         assert maximum[None] == (n - 6 if n else -11)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_portable_integer_grid_does_not_capture_producer(tmp_path):
+    total = ti.field(ti.i32, ())
+
+    @ti.kernel
+    def medium():
+        for i in range(400003):
+            total[None] += i & 3
+
+    @ti.kernel
+    def larger():
+        for i in range(COUNT):
+            total[None] += i & 3
+
+    for kernel, size in ((medium, 400003), (larger, COUNT)):
+        (task,) = export(kernel, tmp_path / kernel.__name__)
+        check_grid(task, size)
+        total[None] = 17
+        kernel()
+        assert total[None] == 17 + int((np.arange(size) & 3).sum())
+    module = ti.aot.Module(ti.vulkan)
+    module.add_kernel(medium)
+    module.add_kernel(larger)
+    module.save(str(tmp_path / "aot"))
+    obj = json.loads((tmp_path / "aot" / "metadata.json").read_text())
+    sizes = {k["name"]: k["tasks_attribs"][0]["advisory_total_num_threads"] for k in obj["kernels"]}
+    assert sizes == {"medium": 400003, "larger": GRID}

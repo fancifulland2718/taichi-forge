@@ -158,6 +158,10 @@ KernelCompiler::CKDPtr KernelCompiler::compile(
   params.compiled_structs = *config_.compiled_struct_data;
   params.arch = compile_config.arch;
   params.caps = device_caps;
+  // The request already includes both launch hints in the GPU cache key
+  // and clears the producer's unit count for portable AOT.
+  params.compute_units = compile_config.gpu_compute_unit_count;
+  params.subgroup_size = compile_config.gpu_subgroup_size;
   params.omit_value_names = compile_config.spirv_omit_value_names;
   params.cas32_add_zero = compile_config.vulkan_cas32_add_zero;
   params.preserve_float_roundtrips =

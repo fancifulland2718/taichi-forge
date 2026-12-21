@@ -90,6 +90,8 @@ class KernelCodegen {
     std::string vulkan_spv_stats_filter{"sparse"};
     int vulkan_spv_stats_capacity{4096};
     bool vulkan_spv_stats_to_stderr{false};
+    uint32_t compute_units{0};
+    uint32_t subgroup_size{0};
   };
 
   explicit KernelCodegen(Params &&params);
