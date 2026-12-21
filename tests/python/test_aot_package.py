@@ -31819,6 +31819,62 @@ class Model:
 """
 
 
+FIXED_AXIS_SOURCE = """
+import taichi_forge as ti
+
+@ti.func
+def stride(data: ti.template()):
+    if ti.static(data.shape[1] >= 8):
+        return ti.static(data.shape[1] // 2)
+    else:
+        return 1
+
+@ti.func
+def model_stride(data: ti.template()):
+    result = 1
+    if ti.static(data.shape[0] >= 8):
+        result = data.shape[1] // 2
+    return result
+
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.a = scope.vector_field(3, ti.f32, shape=(scope.dim("n"), 4))
+        scope.b = scope.vector_field(3, ti.f32, shape=(scope.dim("n"), 8))
+
+    @ti.kernel
+    def run(self) -> ti.i32:
+        value = 100 * stride(self.a) + 10 * stride(self.b)
+        if ti.static(self.a.shape[1] < self.b.shape[1]):
+            value += self.b.shape[0]
+        return value
+
+    @ti.kernel
+    def window(self) -> ti.i32:
+        return 100 * model_stride(self.a) + 10 * model_stride(self.b) + self.b.shape[0]
+"""
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_shape_keeps_only_declared_integer_axes(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, FIXED_AXIS_SOURCE)
+
+    def check(api):
+        # Swapping the model changes the window predicate, never the literal
+        # axis that determines stride. Revisit the first size after rebinding.
+        for size, expected in ((2, 112), (11, 251), (2, 112)):
+            model = api.Model(size)
+            assert model.run() == 140 + size
+            assert model.window() == expected
+
+    check(package)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host)
+
+
 OWNER_CHOICE_SOURCE = OWNER_STATIC_SOURCE.split("class Model:")[0] + """
 class Model:
     def __init__(self, source: Source, use_extra: bool):

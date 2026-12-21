@@ -603,7 +603,8 @@ class DenseField:
         )
         # Preserve Field.dtype (the scalar component type, also for vector and
         # matrix Fields) on its lowered reference. The declaration/ABI already
-        # guards this static metadata; shape and storage stay runtime inputs.
+        # guards this metadata. Static shape queries may also use literal
+        # axes, while model dimensions and storage stay runtime inputs.
         reference.dtype = cook_dtype(self.dtype.dtype if isinstance(self.dtype, MatrixType) else self.dtype)
         reference._component_index_extents = self.shape
         reference._component_field_metadata = {"dtype": reference.dtype}
