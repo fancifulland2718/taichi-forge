@@ -266,7 +266,16 @@ class IndexedLibrary:
     def unified_document(self):
         return self._document(runtime=False)
 
-    def _document(self, *, runtime):
+    def relink_manifest(self):
+        """Keep retained slots shared while a private linker edits individual rows."""
+        from ._package_manifest import decode_manifest
+
+        base = self._document(runtime=False, shared=True)["base"]
+        manifest = decode_manifest(base)
+        manifest["entries"] = _IndexedEntries(manifest["entries"])
+        return manifest
+
+    def _document(self, *, runtime, shared=False):
         base = dict(self.section("context"))
         for name, fields in PARTS.items():
             if name == "provenance" and self.document["version"] >= 2:
@@ -279,7 +288,7 @@ class IndexedLibrary:
             base.update(part)
         if "entries" in base or "module_roots" in base:
             raise ValueError("Duplicate library definitions or exports")
-        base.update(entries=self._entries(shared=runtime), module_roots=self.document["exports"])
+        base.update(entries=self._entries(shared=runtime or shared), module_roots=self.document["exports"])
         return dict(kind="forge_unified_definition_library", version=2, base=base,
                     **{key: self.document[key] for key in ("targets", "target_capabilities", "tcm_sha256")})
 

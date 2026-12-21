@@ -24,11 +24,13 @@ def encoded(value):
     return json.dumps(value, separators=(",", ":")).encode()
 
 
-def write_linked_manifest(document, manifest, out):
+def write_linked_manifest(view, manifest, out):
+    document = view.document
     if "base" not in document:
         from ._indexed import write_production_index
 
-        return write_production_index(out, manifest, document["targets"], document["target_capabilities"])
+        return write_production_index(out, manifest, document["targets"], document["target_capabilities"],
+                                      prior=view.library)
     result = dict(document, base=encode_manifest(manifest), tcm_sha256=file_digest(out / "code.tcm"))
     (out / "package.json").write_bytes(encoded(result))
     return manifest_for_files(result)
@@ -43,8 +45,8 @@ class View:
         else:
             from taichi_forge_runtime.aot._indexed_library import IndexedLibrary
 
-            library = IndexedLibrary(path, self.document)
-            self.manifest = decode_manifest(library.unified_document()["base"])
+            self.library = IndexedLibrary(path, self.document)
+            self.manifest = self.library.relink_manifest()
         if editable:
             materialize_manifest(self.manifest)
         self.archive = linker._CompressedMembers(archive)
@@ -468,4 +470,4 @@ def link_replacements(old, part, mapping, targets, changed_modules, out, deps, c
         shutil.copyfile(src, dest)
     _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm",
                    changed_arguments=changed_arguments, sealed=sealed, additions=additions)
-    return write_linked_manifest(old.document, old.manifest, out)
+    return write_linked_manifest(old, old.manifest, out)

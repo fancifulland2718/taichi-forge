@@ -478,7 +478,7 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
         # A pure Host projection leaves all numerical units and their
         # implementations intact. No archive decode or recompression.
         shutil.copyfile(old.path / "code.tcm", out / "code.tcm")
-        return write_linked_manifest(old.document, m, out), removed
+        return write_linked_manifest(old, m, out), removed
 
     roots = dict(sorted(_replace(old.index["entries"], part.index["entries"], removed, added).items()))
     if any(old.index["entries"].get(k) != v for k, v in part.index["entries"].items() if k not in added):
@@ -516,4 +516,4 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     _write_entries(old, part, roots, m, removed, added, signatures,
                    metadata, deps, current_deps, out / "code.tcm",
                    extra_tables=entry_tables.intersection(part.index["members"]))
-    return write_linked_manifest(old.document, m, out), removed
+    return write_linked_manifest(old, m, out), removed

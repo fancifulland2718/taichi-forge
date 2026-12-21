@@ -67,7 +67,7 @@ def apply_updates(stage, updates):
             path.write_bytes(data)
 
 
-def _sections(base):
+def _sections(base, *, shared=False):
     context = dict(base)
     context.pop("module_roots")
     entries = context.pop("entries")
@@ -82,12 +82,21 @@ def _sections(base):
     definitions, interfaces = {}, {}
     slots, numbers, identities = [], {}, []
 
+    # Retained slots are owned by the input tables for this entire pass.
+    # Object identity avoids serializing the same live record repeatedly.
+    # Newly produced copies still require a byte-for-byte comparison.
+    visited = {}
+
     def intern(slot):
+        if shared and id(slot) in visited:
+            return visited[id(slot)]
         raw = encode(slot)
         if raw not in numbers:
             numbers[raw] = len(slots)
             slots.append(slot)
             identities.append(digest(raw))
+        if shared:
+            visited[id(slot)] = numbers[raw]
         return numbers[raw]
 
     for symbol, row in entries.items():
@@ -106,14 +115,14 @@ def _sections(base):
     yield "definitions", definitions
 
 
-def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=None):
+def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=None, shared=False):
     """Write directly from producer records into a private staging tree."""
     sections = {}
     document = dict(kind=KIND, version=3, exports=base["module_roots"], sections=sections,
                     targets=targets, target_capabilities=target_capabilities, tcm_sha256=tcm_sha256)
     objects = stage / "objects"
     objects.mkdir(parents=True)
-    for name, part in _sections(base):
+    for name, part in _sections(base, shared=shared):
         raw = encode(part)
         if prior is not None:
             # Compare the actual serialized contract. Matching names alone
@@ -138,10 +147,59 @@ def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=
     return document
 
 
-def write_production_index(stage, manifest, targets, capabilities):
+def _retained_pool(manifest, prior):
+    """Keep existing rule ordinals when every recipe is still in use.
+
+    A partial compiler contributes logical records. A new or modified rule,
+    a retired recipe or a mixed pool sends the edit to the general encoder.
+    """
+    from taichi_forge_runtime.aot._package_manifest import _EntryRecords, _POOL, _STORAGE_VERSION
+
+    pool = prior.section("rules").get(_POOL)
+    if not pool or pool["version"] != manifest["version"]:
+        return None
+    seen = set()
+    prior_bindings = prior.section("selection").get("entry_bindings", {})
+    result = dict(manifest, version=_STORAGE_VERSION, **{_POOL: pool})
+    for table in ("entries", "entry_bindings"):
+        records = manifest.get(table)
+        if not records:
+            if table in result:
+                result[table] = {}
+            continue
+        if not isinstance(records, _EntryRecords) or records._recipes is not pool["recipes"]:
+            return None
+        headers = result[table] = {}
+        for symbol, original in records.headers.items():
+            row = records._cache.get(symbol)
+            current = original if row is None else row.copy()
+            for field in records._sections:
+                index = original.get(field)
+                if type(index) is int:
+                    if row is not None:
+                        if encode(row.get(field)) != "".join(records.pieces(index)).encode():
+                            return None
+                        current[field] = index
+                    seen.add(index)
+                elif current.get(field):
+                    # Inline legacy sections are legal. Reconsider storage if
+                    # this is a newly compiled or edited rule.
+                    if row is not None and encode(current[field]) != encode(index):
+                        return None
+                    if table != "entry_bindings" or original is not prior_bindings.get(symbol):
+                        return None
+            headers[symbol] = current
+    return result if seen == set(range(len(pool["recipes"]))) else None
+
+
+def write_production_index(stage, manifest, targets, capabilities, *, prior=None):
     from taichi_forge_runtime.aot._package_manifest import encode_manifest
 
-    return write_index(stage, encode_manifest(manifest), targets, capabilities, file_digest(stage / "code.tcm"))
+    base = _retained_pool(manifest, prior) if prior is not None else None
+    if base is None:
+        base = encode_manifest(manifest)
+    return write_index(stage, base, targets, capabilities, file_digest(stage / "code.tcm"),
+                       prior=prior, shared=prior is not None)
 
 
 def publish_indexed_library(source, destination, *, previous=None):

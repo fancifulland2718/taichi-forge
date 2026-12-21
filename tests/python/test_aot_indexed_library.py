@@ -178,6 +178,56 @@ def test_indexed_updates_are_local_and_damage_cannot_propagate(tmp_path):
     assert not (tmp_path / "failed").exists()
 
 
+def test_indexed_relink_preserves_live_rules_and_detaches_only_used_slots(tmp_path, monkeypatch):
+    from taichi_forge_build._indexed import write_production_index
+    from taichi_forge_runtime.aot import _package_manifest as wire
+
+    source, doc = _library(tmp_path)
+    base = doc["base"]
+    base["version"] = 99
+    base["entry_contract_records"] = dict(version=106, fragments=['{"methods":[]}', '{"enabled":true}'],
+                                          recipes=[[0], [1]])
+    for row in base["entries"].values():
+        row.update(dependencies=0, captures=[{"name": "value", "kind": "dimension"}])
+    base["entries"]["a"]["admission"] = 1
+    (source / "package.json").write_text(json.dumps(doc))
+    old = tmp_path / "old"
+    publish_indexed_library(source, old)
+    prior = IndexedLibrary(old)
+    linked = prior.relink_manifest()
+    table = linked["entries"]
+    assert table.headers["a"]["captures"][0] is table.headers["b"]["captures"][0]
+    table["a"]["captures"][0]["name"] = "other"
+    assert set(table._cache) == {"a"}
+
+    def emit(label):
+        path = tmp_path / label
+        path.mkdir()
+        (path / "code.tcm").write_bytes((old / "code.tcm").read_bytes())
+        write_production_index(path, linked, ["x64"], {}, prior=prior)
+        return IndexedLibrary(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wire, "encode_manifest", lambda *_: pytest.fail("renumbered unchanged rules"))
+        fresh = emit("new")
+    sections = fresh.document["sections"]
+    assert {k for k, v in prior.document["sections"].items() if v != sections[k]} == {"definitions", "interfaces"}
+    rows = fresh.relink_manifest()["entries"]
+    assert rows["a"]["captures"][0]["name"] == "other"
+    assert rows["b"]["captures"][0]["name"] == "value"
+    assert rows["a"]["admission"] == {"enabled": True}
+
+    # An edit to an opened rule must invalidate the old integer reference.
+    table["a"]["admission"]["enabled"] = False
+    assert emit("changed").relink_manifest()["entries"]["a"]["admission"] == {"enabled": False}
+    linked["entries"] = wire.with_entry_headers(table, {"b": table.headers["b"]})
+    linked.pop("entry_bindings")
+    linked.pop("entry_families")
+    retired = emit("retired")
+    assert "enabled" not in json.dumps(retired.section("rules"))
+    assert set(retired.relink_manifest()["entries"]) == {"b"}
+
+
 def test_direct_indexed_updates_do_not_rebuild_untouched_definitions(tmp_path, monkeypatch):
     import importlib
     from taichi_forge_runtime.aot import Runtime, load_package
