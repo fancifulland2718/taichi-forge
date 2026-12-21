@@ -1,0 +1,178 @@
+"""Last grid reader and bounded observations in the Graph MPM replay workload.
+
+Run next to graph_mpm_replay_bench.py. The probe reduces mass and vertical
+momentum after G2P. Compare reading the live grid before clearing it with
+copying the grid, clearing it and reading the copy. Producer time includes
+consumer work inside the loop (each ticket in exact, polling every eight
+steps in slow, no polling until the end in latest and snapshot). Completion
+time includes a final ticket wait. Tail time is per batch, not per step.
+"""
+
+import argparse
+import json
+import random
+from time import perf_counter_ns
+
+import numpy as np
+
+import taichi_forge as ti
+from graph_mpm_replay_bench import _make_arrays, _make_kernels
+
+
+@ti.kernel
+def probe(
+    velocity: ti.types.ndarray(ndim=2),
+    mass: ti.types.ndarray(ndim=2),
+    total: ti.types.ndarray(ti.f32, ndim=0),
+    vertical: ti.types.ndarray(ti.f32, ndim=0),
+    generation: ti.types.ndarray(ti.i32, ndim=0),
+):
+    total[None] = 0.0
+    vertical[None] = 0.0
+    generation[None] += 1
+    for i, j in mass:
+        if mass[i, j] > 0:
+            ti.atomic_add(total[None], mass[i, j])
+            ti.atomic_add(vertical[None], velocity[i, j].y * mass[i, j])
+
+
+@ti.kernel
+def snapshot(
+    velocity: ti.types.ndarray(ndim=2),
+    mass: ti.types.ndarray(ndim=2),
+    saved_v: ti.types.ndarray(ndim=2),
+    saved_m: ti.types.ndarray(ndim=2),
+):
+    for i, j in mass:
+        saved_v[i, j] = velocity[i, j]
+        saved_m[i, j] = mass[i, j]
+
+
+def build(mode, kernels, particles, size):
+    init, clear, p2g, update, g2p, _, _ = kernels
+    arrays = _make_arrays(ti, particles, size)
+    init(*arrays[:4])
+    clear(*arrays[4:6])
+    bindings = dict(zip(("x", "v", "C", "J", "velocity", "mass"), arrays[:6]))
+
+    def port(key, dtype=ti.f32, rank=0):
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, key, dtype=dtype, ndim=rank)
+
+    vec = ti.types.vector(2, ti.f32)
+    state = (port("x", vec, 1), port("v", vec, 1), port("C", ti.types.matrix(2, 2, ti.f32), 1), port("J", ti.f32, 1))
+    grid = (port("velocity", vec, 2), port("mass", ti.f32, 2))
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(p2g, *state, *grid)
+    builder.dispatch(update, *grid)
+    builder.dispatch(g2p, *state, grid[0])
+    if mode == "snapshot":
+        saved = (port("saved_v", vec, 2), port("saved_m", ti.f32, 2))
+        bindings["saved_v"] = ti.Vector.ndarray(2, ti.f32, shape=(size, size))
+        bindings["saved_m"] = ti.ndarray(ti.f32, shape=(size, size))
+        builder.dispatch(snapshot, *grid, *saved)
+        builder.dispatch(clear, *grid)
+    else:
+        saved = grid
+    if mode != "off":
+        readings = (port("total"), port("vertical"), port("generation", ti.i32))
+        for name, dtype in (("total", ti.f32), ("vertical", ti.f32), ("generation", ti.i32)):
+            bindings[name] = ti.ndarray(dtype, shape=())
+        builder.dispatch(probe, *saved, *readings)
+    if mode != "snapshot":
+        builder.dispatch(clear, *grid)
+    if mode not in ("off", "manual"):
+        builder.observe(*readings, name="probe")
+    graph = builder.compile()
+    return graph, graph.bind(bindings), bindings
+
+
+def run(case, mode, rounds):
+    graph, binding, arrays = case
+    start = perf_counter_ns()
+    for step in range(rounds):
+        if mode in ("off", "manual"):
+            ticket = graph.submit(binding)
+        elif mode == "exact":
+            ticket = graph.submit(binding)
+            ticket.observations()
+        else:
+            ticket = graph.submit(binding, observations="latest")
+            if mode == "slow" and step % 8 == 7:
+                sample = graph.poll_observations()
+                if sample is not None:
+                    assert sample.values["probe"]["generation"] == sample.index
+    end = perf_counter_ns()
+    ticket.wait()
+    done = perf_counter_ns()
+    if mode != "off":
+        assert np.isfinite(float(arrays["vertical"][None]))
+    return [(end - start) / 1000 / rounds, (done - start) / 1000 / rounds, (done - end) / 1000]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--particles", type=int, default=4096)
+    p.add_argument("--grid", type=int, default=128)
+    p.add_argument("--rounds", type=int, default=24)
+    p.add_argument("--samples", type=int, default=7)
+    p.add_argument("--arch", choices=("cpu", "cuda", "vulkan"), default="vulkan")
+    args = p.parse_args()
+    if min(args.rounds, args.samples, args.particles) < 1 or args.grid < 80:
+        p.error("choose positive counts and a grid side of at least 80")
+    ti.init(arch=getattr(ti, args.arch), enable_fallback=False, offline_cache=False)
+    kernels = _make_kernels(ti, args.particles, args.grid)
+    modes = ["off", "manual", "exact", "slow", "latest", "snapshot"]
+    cases = {mode: build(mode, kernels, args.particles, args.grid) for mode in modes}
+    samples = {mode: [] for mode in modes}
+    cold = {mode: run(cases[mode], mode, 1)[1] for mode in modes}
+    rng = random.Random(123)
+    for _ in range(args.samples):
+        rng.shuffle(modes)
+        for mode in modes:
+            samples[mode].append(run(cases[mode], mode, args.rounds))
+    steps = 1 + args.rounds * args.samples
+    rows = {}
+    expected_mass = args.particles * (0.5 / args.grid) ** 2
+    for mode, (graph, _, arrays) in cases.items():
+        row = rows[mode] = {
+            "cold_us": cold[mode],
+            "p50_producer_complete_tail_us": np.median(samples[mode], axis=0).tolist(),
+            "p95_producer_complete_tail_us": np.percentile(samples[mode], 95, axis=0).tolist(),
+            "extra_grid_bytes": args.grid**2 * 12 if mode == "snapshot" else 0,
+        }
+        memory = graph.execution_stats().memory
+        row.update(
+            slots=memory.observation_arena_slots,
+            waits=memory.observation_arena_waits,
+            host_bytes_before_drain=memory.observation_host_readback_bytes,
+        )
+        if mode in ("latest", "slow", "snapshot"):
+            sample = graph.poll_observations()
+            if sample is None:
+                assert mode == "slow"
+            else:
+                observed = sample.values["probe"]
+                assert observed["generation"] == sample.index
+                np.testing.assert_allclose(observed["total"], expected_mass, rtol=2e-4)
+                row["received"] = sample.index
+            row.update(graph.latest_observation_stats())
+            assert row["pending"] == 0 and row["delivered"] > 0
+            assert row["waits"] == 0
+        row["host_bytes_after_drain"] = graph.execution_stats().memory.observation_host_readback_bytes
+        if mode != "off":
+            assert arrays["generation"][None] == steps
+            np.testing.assert_allclose(arrays["total"][None], expected_mass, rtol=2e-4)
+            row["vertical"] = float(arrays["vertical"][None])
+        for name in ("velocity", "mass"):
+            assert np.count_nonzero(arrays[name].to_numpy()) == 0
+        x = arrays["x"].to_numpy()
+        reference = cases["off"][2]["x"].to_numpy()
+        assert np.isfinite(x).all()
+        row["position_max_abs"] = float(np.max(np.abs(x - reference)))
+        np.testing.assert_allclose(x, reference, atol=1e-4, rtol=0)
+    np.testing.assert_allclose(rows["latest"]["vertical"], rows["snapshot"]["vertical"], atol=1e-4)
+    print(json.dumps(dict(config=vars(args), rows=rows), indent=2))
+
+
+if __name__ == "__main__":
+    main()
