@@ -868,8 +868,9 @@ def _copy_spans(pairs):
 class _BindingUse:
     """One lifetime edge retained by the call, or by its domain after release."""
 
-    def __init__(self, call, owner, read_only):
+    def __init__(self, call, owner, read_only, inputs):
         self.owner = owner
+        self._inputs = inputs
         self.domain = call._execution_domain
         self.read_only = read_only and self.domain is not None and call._runtime.arch == "cuda"
         self._call = weakref.ref(call)
@@ -889,7 +890,9 @@ class _BindingUse:
         return any(owner is self for owner in owners)
 
     def _check(self):
-        self.owner._check()
+        self.owner._check_local()
+        for binding in self._inputs:
+            binding._check()
 
 
 class ComponentInstance:
@@ -1036,12 +1039,15 @@ class ComponentInstance:
         self._initialized.update(names)
         return True
 
-    def _check(self):
+    def _check_local(self):
         self._component._module._check()
         if self._closed:
             raise RuntimeError("Component instance is closed")
         if self._retiring_bindings:
             raise RuntimeError("Component instance bindings are retiring")
+
+    def _check(self):
+        self._check_local()
         for binding in self._borrowed.values():
             binding._check()
 
@@ -1069,17 +1075,18 @@ class ComponentInstance:
 
     def resource(self, name):
         with self._component._module._runtime._lock:
-            self._check()
+            self._check_local()
             key = self._component._aliases[name]
             if key not in self._resources:
                 raise NotImplementedError("Sparse resources retain SNode storage; use original component entries to initialize/read values")
-            if key not in self._borrowed:
+            if key in self._borrowed:
+                self._borrowed[key]._check()
+            else:
                 self._storage_exposed = True
             return self._resources[key]
 
     def resource_from_source(self, path, *, member=None):
         """Return this instance's existing resource for a declared source path."""
-        self._check()
         return self.resource(self._component.resource_name(path, member=member))
 
     def borrow(self, name):
@@ -1145,10 +1152,23 @@ class ComponentInstance:
         return all(explicit[name][0] not in ("ndarray", "acceleration_structure")
                    for name in plan.argument_names if name in explicit)
 
-    def _input_owners(self, execution_domain, read_only):
-        for binding in self._borrowed.values():
+    def _phase_inputs(self, plan):
+        if not self._borrowed:
+            return (), False
+        # Explicit resources could alias an input through a separate slot.
+        # Keep the whole input set and the original ordering in that case.
+        if not self._read_only_inputs(plan):
+            return tuple(self._borrowed.values()), False
+        bindings = self._component._binding_contract["bindings"]
+        used = {bindings[name]["name"] for name in plan.argument_names
+                if name in bindings and bindings[name]["kind"] == "resource"}
+        return tuple(value for key, value in self._borrowed.items() if key in used), True
+
+    @staticmethod
+    def _input_owners(inputs, execution_domain, read_only):
+        for binding in inputs:
             binding._check()
-        owners = tuple(dict.fromkeys(binding.owner for binding in self._borrowed.values()))
+        owners = tuple(dict.fromkeys(binding.owner for binding in inputs))
         for owner in owners:
             owner._check()
             if not owner._allows(execution_domain, read_only=read_only):
@@ -1156,9 +1176,14 @@ class ComponentInstance:
         return owners
 
     @staticmethod
-    def _retain_owners(call, owners, *, read_only=False):
+    def _retain_owners(call, owners, *, read_only=False, inputs=()):
+        # Recheck the captured generations on binding-epoch changes, without
+        # making an unused input a dependency of every operation.
+        by_owner = {}
+        for binding in inputs:
+            by_owner.setdefault(binding.owner, []).append(binding)
         for owner in owners:
-            use = _BindingUse(call, owner, read_only)
+            use = _BindingUse(call, owner, read_only, by_owner.get(owner, ()))
             call._retain_binding_owner(use)
             owner._prepared.add(call)
             owner._uses.add(use)
@@ -1176,7 +1201,7 @@ class ComponentInstance:
             raise ValueError("Component submission parameters must be explicit operation arguments")
         runtime = self._component._module._runtime
         with runtime._lock:
-            self._check()
+            self._check_local()
             if self._transfer_active:
                 raise RuntimeError("Component Field transfer is in progress")
             if not self._model_initialized:
@@ -1186,8 +1211,8 @@ class ComponentInstance:
             if self._initialized != set(self._resources):
                 raise ValueError("Component resources require explicit consumer initialization before preparation")
             plan = self._component._operation_plan(operation)
-            read_only = bool(self._borrowed) and self._read_only_inputs(plan)
-            input_owners = self._input_owners(execution_domain, read_only)
+            inputs, read_only = self._phase_inputs(plan)
+            input_owners = self._input_owners(inputs, execution_domain, read_only)
             bindings = self._bindings(plan, values, dimensions, arguments)
             plan = self._snapshot_plan(plan, bindings)
             call = self._component._module.prepare_execution(
@@ -1196,7 +1221,7 @@ class ComponentInstance:
             )
             try:
                 self._retain_owners(call, (self,))
-                self._retain_owners(call, input_owners, read_only=read_only)
+                self._retain_owners(call, input_owners, read_only=read_only, inputs=inputs)
             except BaseException:
                 call.close()
                 raise
@@ -1230,7 +1255,7 @@ class ComponentInstance:
             raise ValueError("Select at least one component resource")
         with component._module._runtime._lock:
             for instance in (source, self):
-                instance._check()
+                instance._check_local()
                 if instance._transfer_active or not instance._model_initialized:
                     raise RuntimeError("Copy requires initialized instances without an active Field transfer")
                 if not instance._allows(execution_domain):
@@ -1406,7 +1431,7 @@ class ComponentInstance:
         runtime = component._module._runtime
         with self._close_lock:
             with runtime._lock:
-                self._check()
+                self._check_local()
                 if plan is None:
                     raise ValueError("Component has no registered instance initializer")
                 if type(reset) is not bool:
@@ -1420,6 +1445,9 @@ class ComponentInstance:
                     if symbol in plan.argument_names and binding["kind"] == "resource"})
                 if not required <= self._initialized:
                     raise ValueError("Component resources require explicit consumer initialization before state initialization")
+                inputs, read_only = self._phase_inputs(plan)
+                for binding in inputs:
+                    binding._check()
                 bindings = self._bindings(plan, values, dimensions, arguments)
                 plan = self._snapshot_plan(plan, bindings)
                 self._transfer_active = True
@@ -1427,8 +1455,7 @@ class ComponentInstance:
             try:
                 with ExitStack() as owners:
                     with runtime._lock:
-                        read_only = self._read_only_inputs(plan)
-                        uses = [(use.domain, use.read_only) for binding in self._borrowed.values()
+                        uses = [(use.domain, use.read_only) for binding in inputs
                                 for use in binding.owner._uses if use.live()]
                         domains = {lane for lane, shared in uses if not (read_only and shared)}
                         if len(domains) > 1:
@@ -1445,14 +1472,14 @@ class ComponentInstance:
                     call = owners.enter_context(component._module.prepare_execution(
                         plan, bindings, execution_domain=domain, snode_instance=self._fixed_state))
                     with runtime._lock:
-                        inputs = self._input_owners(domain, read_only)
-                        self._retain_owners(call, inputs, read_only=read_only)
+                        input_owners = self._input_owners(inputs, domain, read_only)
+                        self._retain_owners(call, input_owners, read_only=read_only, inputs=inputs)
                         self._model_initialized = False
                         self._state_generation += 1
                     call.initialize()
                     if domain is None:
                         call.run()
-                        if self._borrowed and runtime.arch == "cuda":
+                        if inputs and runtime.arch == "cuda":
                             runtime.wait()
                     else:
                         ticket = call.submit()
@@ -1487,7 +1514,7 @@ class ComponentInstance:
         runtime = self._component._module._runtime
         with self._close_lock:
             with runtime._lock:
-                self._check()
+                self._check_local()
                 if self._transfer_active:
                     raise RuntimeError("Component Field transfer is in progress")
                 self._retiring_bindings = True

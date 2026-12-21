@@ -246,3 +246,114 @@ def test_host_initialized_operations_keep_required_inputs_and_instance_state(tmp
         with Runtime('cpu') as runtime, runtime.load_module(changed) as loaded:
             with pytest.raises(ValueError, match='Invalid component instance lifecycle'):
                 loaded.component('model')
+
+
+@ti.data_oriented
+class _SplitReader:
+    def __init__(self, first, second):
+        self.count = first.n
+        scope = ti.experimental.ResourceScope(self)
+        mapping = {"n": scope.dim("count")}
+        scope.borrow("left", first.payload, dimensions=mapping, external=True)
+        scope.borrow("right", second.payload, dimensions=mapping, external=True)
+        scope.out = scope.ndarray(ti.f32, shape=scope.dim("count"), initialization="zero")
+
+    @ti.kernel
+    def read_left(self):
+        for i in range(self.count):
+            self.out[i] += self.left[i]
+
+    @ti.kernel
+    def read_both(self):
+        for i in range(self.count):
+            self.out[i] += self.left[i] + self.right[i]
+
+    @ti.kernel
+    def local(self):
+        for i in range(self.count):
+            self.out[i] += 1
+
+    def partial(self, builder):
+        builder.dispatch(self.read_left)
+
+    def record(self, builder):
+        builder.dispatch(self.read_both)
+
+    def private(self, builder):
+        builder.dispatch(self.local)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_named_operation_retains_only_consumed_field_inputs(tmp_path):
+    from contextlib import ExitStack, closing
+    from tests.python.test_aot_component_borrowed import _InputSource
+    from tests.python.test_aot_component_lifetime import _external_source
+
+    primary, secondary = _InputSource(1, 2), _InputSource(1, 2)
+    reader = _SplitReader(primary, secondary)
+    artifact = ti.aot.Module()
+    ti.aot.Component.from_owner(primary).compile_graph(
+        primary.record, host_resources=(primary.neighbor, primary.padding_state)
+    ).export(artifact, "source")
+    ti.aot.Component.from_owner(reader).compile_graph(
+        reader.record, initializer=reader.partial, operations=dict(partial=reader.partial, local=reader.private)
+    ).export(artifact, "consumer")
+    path = tmp_path / "split.tcm"
+    artifact.archive(str(path))
+    cuda = ti.cfg.arch == ti.cuda
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime("cuda" if cuda else "cpu"))
+        module = enter(rt.load_module(path))
+        domain = enter(rt.execution_domain(capacity=8, instance_capacity=8)) if cuda else None
+        left, right = [enter(_external_source(module, 7)) for _ in range(2)]
+        inputs = dict(left=left.borrow("payload"), right=right.borrow("payload"))
+        code = module.component("consumer")
+        item, target = [enter(code.instantiate(dict(count=7), inputs=inputs)) for _ in range(2)]
+        if cuda:
+            # A cold left-only initializer follows the left writer even
+            # when the unrelated right input has a different writer lane.
+            with rt.execution_domain() as foreign, left.prepare(execution_domain=domain) as writer, \
+                    right.prepare(execution_domain=foreign) as other:
+                writer.initialize()
+                other.initialize()
+                item.initialize_state()
+                with pytest.raises(ValueError, match="same ordered"):
+                    item.prepare(execution_domain=domain)
+        else:
+            item.initialize_state()
+        target.initialize_state()
+
+        def prepare(operation=None):
+            call = enter(item.prepare(operation=operation, execution_domain=domain))
+            call.initialize()
+            return call
+
+        partial, local, both = prepare("partial"), prepare("local"), prepare()
+        with closing(both.submit()) as old:
+            right.retire_bindings(invalidate_borrows=True)
+            old.wait()
+        assert both._handle is None
+        assert partial._handle is not None and local._handle is not None
+        right.initialize(zero=("payload",))
+        with pytest.raises(RuntimeError, match="stale"):
+            prepare()
+        with pytest.raises(RuntimeError, match="stale"):
+            item.resource("right")
+        with closing(partial.submit()) as next_read:
+            next_read.wait()
+        right.close()
+        with closing(prepare("partial").submit()) as again:
+            again.wait()
+        left.close()
+        assert partial._handle is None
+        with closing(local.submit()) as final:
+            final.wait()
+        expected = 5 * np.arange(7) + 1
+        np.testing.assert_array_equal(np.frombuffer(item.resource("out").read(), np.float32), expected)
+        # Private migration captures neither revoked input.
+        with target.prepare_copy_from(item, ["out"], execution_domain=domain) as copy:
+            copy.initialize()
+            with closing(copy.submit()) as moved:
+                moved.wait()
+        np.testing.assert_array_equal(np.frombuffer(target.resource("out").read(), np.float32), expected)
