@@ -912,12 +912,18 @@ class ComponentInstance:
                     self._resources[name] = view
                     if view.shape != shape:
                         raise ValueError("Native SNode layout differs from the component extent declaration")
-                # Only the allocation site's explicit model policy supplies
-                # these initial values. Never infer zero from producer bytes,
-                # read/write effects or a resource's name. Reprepare does not
-                # revisit this construction boundary or reset persistent state.
-                self._initialize(None, zero=[name for name, resource in contract["resources"].items()
-                                             if resource["initialization"] == "zero"])
+                # Native dense group creation guarantees zeroed storage.
+                # Credit that only to declared zero members of our fresh
+                # roots. Independent arrays and later resets still need writes.
+                zero = []
+                for name, resource in contract["resources"].items():
+                    if resource["initialization"] != "zero":
+                        continue
+                    if resource.get("kind") is None and name not in self._borrowed:
+                        self._initialized.add(name)
+                    else:
+                        zero.append(name)
+                self._initialize(None, zero=zero)
         except BaseException:
             self.close()
             raise
