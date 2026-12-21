@@ -305,3 +305,70 @@ def test_torch_cuda_access_reenters_forge_before_delayed_read(monkeypatch):
     assert waits == [(stream.cuda_stream, 0), (0, stream.cuda_stream)] * 2
     torch.testing.assert_close(snapshot, torch.full_like(data, 3))
     torch.testing.assert_close(data, torch.full_like(data, 4))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_batch_reads_saved_constant_and_writes_disjoint_sibling():
+    torch = _torch()
+
+    @ti.kernel
+    def add_one(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        for i in src:
+            dst[i] = src[i] + 1
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        storage = torch.arange(24, device="cuda", dtype=torch.float32)
+        saved, output = storage[4:12], storage[12:20]
+        expected = saved.clone()
+        x = torch.ones_like(saved, requires_grad=True)
+        # Multiplication needs the constant even though only x needs gradients.
+        loss = (x * saved).sum()
+        for retain in (True, False):
+            ti.interop.launch_torch_batch([(add_one, (saved.detach(), output))])
+            grad, = torch.autograd.grad(loss, x, retain_graph=retain)
+            torch.testing.assert_close(output, expected + 1)
+            torch.testing.assert_close(grad, expected)
+        # The last backward read is now ordered before this write.
+        ti.interop.launch_torch_batch([(add_one, (output, saved))])
+        torch.testing.assert_close(saved, expected + 2)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_batch_protects_storage_on_a_different_allocation_stream():
+    torch = _torch()
+
+    @ti.kernel
+    def copy_edges(src: ti.types.ndarray(ti.i32, 1), dst: ti.types.ndarray(ti.i32, 1)):
+        dst[0] = src[0]
+        dst[1] = src[8191]
+
+    owner, caller = torch.cuda.Stream(), torch.cuda.Stream()
+    default = torch.cuda.default_stream()
+    with torch.cuda.stream(owner):
+        src = torch.full((8192,), 42, device="cuda", dtype=torch.int32)
+        spare = torch.empty_like(src)
+    out = torch.empty(2, device="cuda", dtype=src.dtype)
+    default.wait_stream(owner)
+    ti.interop.launch_torch_batch([(copy_edges, (src, out))])
+    default.synchronize()  # Exclude first compilation and setup from the probe.
+    del spare
+    with torch.cuda.stream(owner):
+        src.fill_(73)
+    ptr, ref = src.data_ptr(), weakref.ref(src)
+    caller.wait_stream(owner)
+    with torch.cuda.stream(default):
+        torch.cuda._sleep(10000000)
+        before_read = default.record_event()
+    with torch.cuda.stream(caller):
+        ti.interop.launch_torch_batch([(copy_edges, (src, out))])
+    del src
+    assert ref() is None
+    # Only caller has the return dependency. The allocation stream can
+    # immediately request the same size. Avoid depending on scheduler timing.
+    with torch.cuda.stream(owner):
+        replacement = torch.full((8192,), -1, device="cuda", dtype=out.dtype)
+    owner.synchronize()  # Check actual reuse only after the replacement write has run.
+    if not before_read.query():
+        assert replacement.data_ptr() != ptr
+    caller.synchronize()
+    torch.testing.assert_close(out, torch.full_like(out, 73))
