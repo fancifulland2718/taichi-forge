@@ -1,11 +1,12 @@
 """Publish an indexed distribution from a completed unified library."""
-import json
 from pathlib import Path
 import shutil
 import tempfile
 import zlib
 
-from taichi_forge_runtime.aot._indexed_library import KIND, PARTS, INTERFACE, IndexedLibrary, digest, encode
+from taichi_forge_runtime.aot._indexed_library import (
+    INTERFACE, KIND, PARTS, SLOT_FIELDS, IndexedLibrary, _object, digest, encode, interface_key,
+)
 
 from ._digests import file_digest
 
@@ -22,16 +23,29 @@ def _sections(base):
         yield name, part
     yield "context", context
     definitions, interfaces = {}, {}
+    slots, numbers, identities = [], {}, []
+
+    def intern(slot):
+        raw = encode(slot)
+        if raw not in numbers:
+            numbers[raw] = len(slots)
+            slots.append(slot)
+            identities.append(digest(raw))
+        return numbers[raw]
+
     for symbol, row in entries.items():
         contract = row.copy()
         if contract.pop("symbol") != symbol:
             raise ValueError("Physical entry symbol mismatch")
         definition = contract.pop("definition")
         interface = {key: contract.pop(key) for key in INTERFACE if key in contract}
-        key = digest(encode(interface))
+        for field in SLOT_FIELDS:
+            if field in interface:
+                interface[field] = [intern(slot) for slot in interface[field]]
+        key = interface_key(interface, identities)
         interfaces.setdefault(key, interface)
         definitions.setdefault(definition, {})[symbol] = [key, contract]
-    yield "interfaces", interfaces
+    yield "interfaces", dict(rows=interfaces, slots=slots)
     yield "definitions", definitions
 
 
@@ -40,7 +54,7 @@ def publish_indexed_library(source, destination, *, previous=None):
     source, destination = Path(source).resolve(strict=True), Path(destination).resolve()
     if destination.exists() or source in destination.parents:
         raise ValueError("Use a fresh destination outside the source package")
-    original = json.loads((source / "package.json").read_bytes())
+    original = _object((source / "package.json").read_bytes())
     if original.get("kind") != "forge_unified_definition_library" or original.get("version") != 2:
         raise ValueError("Expected a version 2 unified definition library")
     base = original["base"]
@@ -49,7 +63,7 @@ def publish_indexed_library(source, destination, *, previous=None):
     except (ValueError, OSError):
         prior = None
     sections = {}
-    document = dict(kind=KIND, version=2, exports=base["module_roots"], sections=sections,
+    document = dict(kind=KIND, version=3, exports=base["module_roots"], sections=sections,
                     **{key: original[key] for key in ("targets", "target_capabilities", "tcm_sha256")})
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:

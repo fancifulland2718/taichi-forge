@@ -44,7 +44,7 @@ def test_indexed_sections_preserve_selection_and_implementation_identity(tmp_pat
         "a": {"a": ["a"], "common": ["a"]}, "b": {"b": ["b"], "common": ["b"]}}
     assert "interfaces" not in reader._sections and "resources" not in reader._sections
     assert not reader.consumers("m.Class.method")
-    assert len(reader.section("interfaces")) == 1
+    assert len(reader.section("interfaces")["rows"]) == 1
     assert reader.consumers("f") == {"a": ["a"], "common": ["a"]}
     trace = reader.trace("a", "x64")
     assert trace["implementations"]["a"]["calls"][0]["selected"] == "updated"
@@ -83,6 +83,40 @@ def test_indexed_trace_uses_target_and_logical_layout_overrides(tmp_path):
     assert {"host", "provenance"}.isdisjoint(reader._sections)
     with pytest.raises(ValueError, match="Unknown layout owner"):
         reader.trace("a", "cpu", owner="missing")
+
+
+def test_indexed_slots_survive_reordering_without_aliasing_or_wrong_links(tmp_path):
+    from taichi_forge_runtime.aot._indexed_library import digest, encode
+    import zlib
+
+    source, doc = _library(tmp_path)
+    rows = doc["base"]["entries"]
+    rows["a"]["arguments"] *= 2
+    (source / "package.json").write_text(json.dumps(doc))
+    out = tmp_path / "indexed"
+    publish_indexed_library(source, out)
+    reader = IndexedLibrary(out)
+    key = reader.section("definitions")["a"]["a"][0]
+    assert len(reader.section("interfaces")["slots"]) == 1
+    manifest, _ = reader.runtime_manifest("cpu")
+    args = manifest["entries"]["a"]["arguments"]
+    args[0]["dtype"] = "f32"
+    assert args[1] == manifest["entries"]["b"]["arguments"][0] == {"dtype": "i32"}
+    rows["b"]["arguments"].insert(0, {"dtype": "f64"})
+    doc["base"]["entries"] = dict(reversed(list(rows.items())))
+    (source / "package.json").write_text(json.dumps(doc))
+    new = tmp_path / "new"
+    index = publish_indexed_library(source, new, previous=out)
+    changed = IndexedLibrary(new)
+    assert changed.section("definitions")["a"]["a"][0] == key
+    assert changed.unified_document() == doc
+    section = changed.section("interfaces")
+    section["rows"][key]["arguments"][0] = -1
+    data = zlib.compress(encode(section))
+    index["sections"]["interfaces"] = digest(data)
+    (new / "objects" / (digest(data) + ".json.z")).write_bytes(data)
+    with pytest.raises(ValueError, match="Invalid interface slot"):
+        IndexedLibrary(new, index).runtime_manifest("x64")
 
 
 def test_indexed_runtime_retains_verified_provenance_and_private_entry_values(tmp_path):

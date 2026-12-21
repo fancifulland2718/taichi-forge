@@ -38,6 +38,24 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+SLOT_FIELDS = ("arguments", "captures")
+
+
+def interface_key(row, identities):
+    # Slot numbers are local to one table. Keep definition links stable
+    # when introducing a slot ahead of an existing interface.
+    identity = dict(row)
+    for field in SLOT_FIELDS:
+        if field in row:
+            identity[field] = [identities[index] for index in row[field]]
+    return digest(encode(identity))
+
+
+def _private(field, value):
+    # Equal positions must remain independently mutable even within a row.
+    return [deepcopy(slot) for slot in value] if field in SLOT_FIELDS else deepcopy(value)
+
+
 def _object(data):
     result = json.loads(data, object_pairs_hook=_unique_record_fields)
     if not isinstance(result, dict):
@@ -77,7 +95,7 @@ class _IndexedEntries(_EntryRecords):
             entry = super().__getitem__(symbol)
             for key in INTERFACE:
                 if key in entry:
-                    entry[key] = deepcopy(entry[key])
+                    entry[key] = _private(key, entry[key])
         return self._cache[symbol]
 
 
@@ -126,7 +144,7 @@ class IndexedLibrary:
         if document is None:
             document = _object((self.directory / "package.json").read_bytes())
         if (document.get("kind") != KIND or type(document.get("version")) is not int
-                or document["version"] not in (1, 2)
+                or document["version"] not in (1, 2, 3)
                 or not isinstance(document.get("sections"), dict)
                 or set(document["sections"]) != SECTIONS):
             raise ValueError("Unsupported indexed definition library")
@@ -168,12 +186,38 @@ class IndexedLibrary:
                 rows[symbol] = (definition, *pair)
         return rows
 
+    @cached_property
+    def _interfaces(self):
+        data = self.section("interfaces")
+        if self.document["version"] < 3:
+            return data, None, None
+        if (set(data) != {"slots", "rows"} or not isinstance(data["rows"], dict)
+                or not isinstance(data["slots"], list) or not all(isinstance(v, dict) for v in data["slots"])):
+            raise ValueError("Invalid interface slot table")
+        slots = data["slots"]
+        return data["rows"], slots, [digest(encode(slot)) for slot in slots]
+
     def _entries(self, selected=None, *, shared=False):
-        interfaces = self.section("interfaces")
-        keys = interfaces if selected is None else {self._symbols[symbol][1] for symbol in selected}
+        rows, slots, identities = self._interfaces
+        keys = rows if selected is None else {self._symbols[symbol][1] for symbol in selected}
+        interfaces = {}
         for key in keys:
-            value = interfaces.get(key)
-            if not isinstance(value, dict) or set(value) - set(INTERFACE) or digest(encode(value)) != key:
+            value = rows.get(key)
+            if not isinstance(value, dict) or set(value) - set(INTERFACE):
+                raise ValueError("Invalid entry interface")
+            interface = interfaces[key] = value.copy()
+            if slots is not None:
+                for field in SLOT_FIELDS:
+                    if field in value:
+                        indices = value[field]
+                        if not isinstance(indices, list) or any(type(i) is not int or not 0 <= i < len(slots)
+                                                                for i in indices):
+                            raise ValueError("Invalid interface slot")
+                        interface[field] = [slots[i] for i in indices]
+                actual = interface_key(value, identities)
+            else:
+                actual = digest(encode(value))
+            if actual != key:
                 raise ValueError("Invalid entry interface")
         result = {}
         for symbol in self._symbols if selected is None else selected:
@@ -181,8 +225,9 @@ class IndexedLibrary:
             if key not in interfaces:
                 raise ValueError("Invalid definition link")
             interface = interfaces[key]
-            result[symbol] = dict(row, symbol=symbol, definition=definition,
-                                  **(interface if shared else deepcopy(interface)))
+            if not shared:
+                interface = {field: _private(field, value) for field, value in interface.items()}
+            result[symbol] = dict(row, symbol=symbol, definition=definition, **interface)
         return result
 
     def runtime_manifest(self, target):
@@ -192,7 +237,7 @@ class IndexedLibrary:
         manifest = select_manifest(document, target)
         manifest["entries"] = _IndexedEntries(manifest["entries"])
         restore = None
-        if self.document["version"] == 2:
+        if self.document["version"] >= 2:
             # Verify at open and retain the checked bytes. A later package
             # replacement must not change an already loaded manifest.
             snapshot = self._read("provenance")
@@ -208,7 +253,7 @@ class IndexedLibrary:
     def _document(self, *, runtime):
         base = dict(self.section("context"))
         for name, fields in PARTS.items():
-            if name == "provenance" and self.document["version"] == 2:
+            if name == "provenance" and self.document["version"] >= 2:
                 if not runtime:
                     _restore_provenance(base, self.section(name))
                 continue
