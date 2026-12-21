@@ -7,8 +7,10 @@ counters are collected separately and cover the whole device window.
 
 import argparse
 import json
+import os
 import random
 import time
+from unittest.mock import patch
 
 import numpy as np
 
@@ -108,13 +110,15 @@ def main():
     if min(options.rounds, options.samples) < 1:
         parser.error("rounds and samples must be positive")
     ti.init(arch=ti.vulkan, offline_cache=False, enable_fallback=False)
-    modes = ["adjacent", "independent", "explicit", "masked", "write", "alias"]
+    modes = ["adjacent", "independent", "consecutive", "explicit", "masked", "write", "alias"]
     cases = {}
     rows = {}
     results = {}
     for mode in modes:
         start = time.perf_counter_ns()
-        cases[mode] = case = build(mode)
+        policy = "reuse_consecutive" if mode == "consecutive" else "auto"
+        with patch.dict(os.environ, TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY=policy):
+            cases[mode] = case = build(mode)
         row = rows[mode] = {"build_ms": (time.perf_counter_ns() - start) / 1e6}
         row["first_completed_us"] = sample(*case[:2], 1)[1]
         verify(*case)
@@ -135,7 +139,8 @@ def main():
         stats = graph.execution_stats()
         row.update(
             logical_dispatches=stats.dispatch_count,
-            planned_tasks=stats.compiled_task_count,
+            compiled_tasks=stats.compiled_task_count,
+            persistent_argument_bytes=sum(s.persistent_argument_bytes for s in stats.segments),
             path=stats.execution_path,
             reserved_prepare=handle.capabilities.preparation_dispatches if handle else None,
             packet_bytes=handle.workspace_bytes if handle else 0,

@@ -1677,6 +1677,72 @@ def test_vulkan_bounded_publication_falls_back_across_intervening_dispatch():
     assert graph._spec.execution_definition["internal_storage_bytes"] == 12
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_bounded_publication_rechecks_intervening_writers(monkeypatch):
+    monkeypatch.delenv("TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY", raising=False)
+    capacity = 65
+    block_dim = 32
+
+    @ti.kernel
+    def write_side(side: ti.types.ndarray(ti.i32, ndim=1), new_count: ti.i32):
+        for _ in range(1):
+            side[0] = new_count
+
+    @ti.kernel
+    def visit(state: ti.types.ndarray(ti.i32, ndim=1), hits: ti.types.ndarray(ti.i32, ndim=1)):
+        ti.loop_config(block_dim=block_dim)
+        for i in range(capacity):
+            if i < ti.device_extent_count(state):
+                hits[i] += 1
+
+    work = ti.algorithms.DeviceWorklist(capacity, ti.i32)
+    ports = work.graph_args("gap")
+    count = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "count", ti.i32)
+    update = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "update", ti.i32)
+    side, other, hits = (
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=1) for name in ("side", "other", "hits")
+    )
+    builder = ti.graph.GraphBuilder()
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).prepare_next())
+    builder.dispatch(_append_range, *ports.append_arguments(), count)
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).finalize_next())
+    builder.dispatch(write_side, side, update)
+    builder.dispatch(write_side, other, update)
+    for _ in range(2):
+        builder.dispatch_bounded(
+            visit, ports.next_extent, hits, extent=ports.next_extent, capacity=capacity, block_dim=block_dim
+        )
+    graph = builder.compile()
+    output = ti.ndarray(ti.i32, shape=capacity)
+    independent = ti.ndarray(ti.i32, shape=2)
+    other_storage = ti.ndarray(ti.i32, shape=2)
+    for step, (produced, replacement, alias) in enumerate(
+        ((0, 11, None), (1, 65, "other"), (19, 0, None), (65, 1, "view"), (72, 0, None), (5, 7, None))
+    ):
+        output.fill(0)
+        runtime = work.runtime_arguments("gap", include_capacity=True)
+        runtime.update(count=produced, update=replacement, side=independent, other=other_storage, hits=output)
+        if alias == "other":
+            runtime["other"] = work.next_extent.state
+        if alias == "view":
+            runtime["side"] = ti.experimental.ndarray_view(work.next_extent.state)
+        if step % 2:
+            graph.submit(graph.bind(runtime)).wait()
+        else:
+            graph.run(runtime)
+        expected = replacement if alias else min(produced, capacity)
+        np.testing.assert_array_equal(output.to_numpy(), (np.arange(capacity) < expected) * 2)
+        assert work.next_extent.snapshot().count == expected
+        assert work.next_extent.snapshot().overflow == (produced > capacity)
+        assert graph._graph_stats[0].get("publication_prepare_skips", 0) == int(alias is None)
+        stats = graph.execution_stats()
+        assert stats.compiled_task_count == stats.dispatch_count - int(alias is None)
+        if not alias:
+            assert independent.to_numpy()[0] == other_storage.to_numpy()[0] == replacement
+        work.commit_next()
+        assert work.extent.snapshot().count == expected
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_cuda_worklist_publication_packet_fails_closed(monkeypatch):
     probe = dict(ti_core.cuda_bounded_dispatch_probe())

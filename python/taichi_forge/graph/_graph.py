@@ -4723,10 +4723,13 @@ def _execution_report(
         )
         stats_cursor += 1
         known_dispatches = int(stats.get("known_compiled_dispatches", 0))
+        expected_dispatches = stats.get(
+            "publication_physical_dispatches",
+            node.get("physical_dispatch_count", node["dispatch_count"]),
+        )
         tasks = (
             int(stats.get("known_compiled_tasks", 0))
-            if known_dispatches
-            == node.get("physical_dispatch_count", node["dispatch_count"])
+            if known_dispatches == expected_dispatches
             else None
         )
         backend = stats.get("backend", "none")
@@ -5039,18 +5042,75 @@ class _NativeReplayExecutable:
             node.run(context, temporaries)
 
 
+@dataclass(frozen=True)
+class _PublicationVariant:
+    compiled_graph: object
+    disjoint_pairs: tuple
+    skipped: int
+
+
+class _PublicationGuard:
+    """Certify one binding frame before entering the submission transaction."""
+
+    def __init__(self, pairs):
+        self.pairs = tuple(sorted(set(pairs)))
+        self._tokens = None
+
+    def admits(self, arguments):
+        # Cache only successful proofs for ordinary immutable allocations.
+        # Views can change owner or byte range. Re-describe those every time.
+        tokens = []
+        arrays = []
+        for extent, writer in self.pairs:
+            state = arguments[extent].state
+            value = arguments[writer]
+            if type(value) is ScalarNdarray and value.grad is None:
+                tokens.extend((state._runtime_binding_token, value._runtime_binding_token))
+            elif not isinstance(value, DenseNdarrayView):
+                return False
+            arrays.append((state, value))
+        stable = len(tokens) == 2 * len(arrays) and None not in tokens
+        if stable and self._tokens == tokens:
+            return True
+        for state, value in arrays:
+            try:
+                left, right = describe_storage(state), describe_storage(value)
+                if (
+                    validate_storage_owner(left) != "kNone"
+                    or validate_storage_owner(right) != "kNone"
+                    or analyze_storage_alias(left, right) != "kProvenDisjoint"
+                ):
+                    return False
+            except (TypeError, ValueError, RuntimeError):
+                return False
+        if stable:
+            self._tokens = tokens
+        return True
+
+
 class _CGraphJITExecutable:
-    def __init__(self, compiled_graph):
+    def __init__(self, compiled_graph, publication_variant=None):
         self.compiled_graph = compiled_graph
         self._jit_cache = _ti_core.CompiledGraphJITCache()
+        self.publication_variant = publication_variant
+        self._publication_cache = None
+        self._publication_selected = False
 
     def prewarm(self):
         return self
 
     def run(self, context, temporaries=None):
-        self.compiled_graph.jit_run_cached(
-            context.compile_config(), context.flattened_args(), self._jit_cache
-        )
+        args = context.flattened_args(getattr(self, "recording_runtime_arg_names", None))
+        if self.publication_variant is not None and context.reuse_publications:
+            if self._publication_cache is None:
+                self._publication_cache = _ti_core.CompiledGraphJITCache()
+            self.publication_variant.compiled_graph.jit_run_cached(
+                context.compile_config(), args, self._publication_cache
+            )
+            self._publication_selected = True
+            return
+        self.compiled_graph.jit_run_cached(context.compile_config(), args, self._jit_cache)
+        self._publication_selected = False
 
     def run_cuda_concurrent_batch(self, context):
         self.compiled_graph.jit_run_cached_cuda_concurrent_batch(
@@ -5058,18 +5118,45 @@ class _CGraphJITExecutable:
         )
 
     def invalidate_runtime(self, preserve_executables=False):
-        if preserve_executables:
-            self._jit_cache.retire_snode_tree_runtime_state()
+        for cache in (self._jit_cache, self._publication_cache):
+            if cache is not None:
+                if preserve_executables:
+                    cache.retire_snode_tree_runtime_state()
+                else:
+                    cache.clear_runtime_state()
+
+    def _selected_stats(self, diagnostic):
+        ordinary = self._jit_cache._debug_graph_stats(diagnostic)
+        if self._publication_cache is None:
+            return ordinary
+        reused = self._publication_cache._debug_graph_stats(diagnostic)
+        if self._publication_selected:
+            variant = self.publication_variant
+            result, other = reused, ordinary
+            result["publication_prepare_skips"] = variant.skipped
+            result["publication_physical_dispatches"] = variant.compiled_graph._composer_stats[
+                "physical_dispatches"
+            ]
         else:
-            self._jit_cache.clear_runtime_state()
+            result, other = ordinary, reused
+        # Task topology describes the last route. Both caches can retain
+        # storage after rebinding. Per-route counters cannot then be complete.
+        if other["known_compiled_dispatches"]:
+            result["diagnostics_counters_complete"] = False
+        for field in (
+            "known_persistent_argument_bytes", "known_deferred_host_argument_bytes",
+            "known_bounded_control_bytes",
+        ):
+            result[field] += other[field]
+        return result
 
     @property
     def debug_graph_stats(self):
-        return self._jit_cache._debug_graph_stats()
+        return self._selected_stats(True)
 
     @property
     def snapshot_graph_stats(self):
-        return self._jit_cache._debug_graph_stats(False)
+        return self._selected_stats(False)
 
 
 class _GraphRunContext:
@@ -5093,7 +5180,9 @@ class _GraphRunContext:
         *,
         flattened_args=None,
         native_actions=None,
+        reuse_publications=False,
     ):
+        self.reuse_publications = reuse_publications
         if flattened_args is not None and fixed_args:
             raise TaichiRuntimeError(
                 "A preflattened Graph binding frame cannot be merged with fixed bindings"
@@ -5360,7 +5449,7 @@ def _recordable_cuda_capture(action, backend):
     return recipe if isinstance(recipe, _CudaGraphCaptureRecipe) else None
 
 
-class _CompiledCGraphNode:
+class _CompiledCGraphNode(_CGraphJITExecutable):
     needs_runtime_args = True
 
     def __init__(
@@ -5379,8 +5468,9 @@ class _CompiledCGraphNode:
         recipe_operations=(),
         recording_operations=(),
         parallel_dispatch_groups=(),
+        publication_variant=None,
     ):
-        self.compiled_graph = compiled_graph
+        super().__init__(compiled_graph, publication_variant)
         self.dispatch_count = dispatch_count
         composer_stats = dict(getattr(compiled_graph, "_composer_stats", {}))
         self.physical_dispatch_count = int(
@@ -5477,28 +5567,6 @@ class _CompiledCGraphNode:
         self.snode_tree_dependencies = frozenset(
             dependency[:2] for dependency in self.snode_tree_dependency_info
         )
-        self._jit_cache = _ti_core.CompiledGraphJITCache()
-
-    def run(self, context, temporaries=None):
-        self.compiled_graph.jit_run_cached(
-            context.compile_config(),
-            context.flattened_args(self.recording_runtime_arg_names),
-            self._jit_cache,
-        )
-
-    def invalidate_runtime(self, preserve_executables=False):
-        if preserve_executables:
-            self._jit_cache.retire_snode_tree_runtime_state()
-        else:
-            self._jit_cache.clear_runtime_state()
-
-    @property
-    def debug_graph_stats(self):
-        return self._jit_cache._debug_graph_stats()
-
-    @property
-    def snapshot_graph_stats(self):
-        return self._jit_cache._debug_graph_stats(False)
 
     @property
     def debug_info(self):
@@ -9409,6 +9477,8 @@ class _RecordingDispatch:
     kernel: object
     args: tuple
     dispatch_packet: object = None
+    # Only set on the conservative prepare following a specialized producer.
+    publication_gap: int = 0
 
 
 def _normalize_recording_dispatch(dispatch):
@@ -9417,6 +9487,7 @@ def _normalize_recording_dispatch(dispatch):
             dispatch.kernel,
             tuple(dispatch.args),
             dispatch.dispatch_packet,
+            dispatch.publication_gap,
         )
     if len(dispatch) == 2:
         kernel, args = dispatch
@@ -9912,6 +9983,46 @@ def _graph_pipeline_definition(nodes):
     return tuple(stages)
 
 
+def _publication_variant(region, backend):
+    """Re-record one region without redundant prepares, preserving command order."""
+    if backend != "vulkan" or not any(
+        d.publication_gap for _, dispatches in region for d in dispatches
+    ):
+        return None
+    pairs = set()
+    skip = set()
+    commands = []
+    for node, dispatches in region:
+        effects = _recording_dispatch_ir_nodes(node, len(dispatches))
+        for index, (dispatch, ir) in enumerate(zip(dispatches, effects)):
+            gap = dispatch.publication_gap
+            if gap and gap == index:
+                extent = dispatch.args[0].name
+                intervening = effects[:index]
+                if all(
+                    isinstance(step, DispatchNode)
+                    and not step.opaque and not step.synchronization
+                    and not step.side_effects and step.bounded_domain is None
+                    for step in intervening
+                ):
+                    writers = {
+                        effect.resource
+                        for step in intervening for effect in step.effects
+                        if effect.runtime_bound and _effect_publishes_resource(effect)
+                    }
+                    if extent not in writers:
+                        pairs.update((extent, name) for name in writers)
+                        skip.add(len(commands))
+            commands.append((dispatch, ir))
+    if not skip:
+        return None
+    builder = _new_runtime_graph_builder()
+    for index, (dispatch, ir) in enumerate(commands):
+        if index not in skip:
+            _record_backend_dispatch(builder, backend, dispatch, ir)
+    return _PublicationVariant(builder.compile(), tuple(sorted(pairs)), len(skip))
+
+
 def _lower_mixed_backend_regions(nodes):
     backend = _backend_name(_ti_core.arch_name(impl.current_cfg().arch))
     nodes = tuple(nodes)
@@ -10000,6 +10111,7 @@ def _lower_mixed_backend_regions(nodes):
                 fixed_runtime_args=fixed_runtime_args,
                 temporary_actions=_deduplicate_temporary_actions(temporary_actions),
                 native_action_manifests=native_action_manifests,
+                publication_variant=_publication_variant(region, backend),
             )
         )
         mixed_region_count += 1
@@ -10880,6 +10992,7 @@ class _PreparedGraphInvocation:
     flattened_args: object = None
     binding_version: object = None
     native_actions: object = None
+    reuse_publications: bool = False
 
 
 @dataclass(frozen=True)
@@ -11732,6 +11845,14 @@ class _GraphSpec:
             self.pre_optimization_ir_root
         )
         self.nodes, self.optimization = _lower_mixed_backend_regions(source_nodes)
+        variants = tuple(
+            node.publication_variant for node in self.nodes
+            if isinstance(node, _CompiledCGraphNode) and node.publication_variant is not None
+        )
+        self.publication_guard = (
+            _PublicationGuard(pair for variant in variants for pair in variant.disjoint_pairs)
+            if variants else None
+        )
         self._pipeline_definition_cache = None
         applied_groups = sum(
             getattr(node, "composer_applied_groups", 0) for node in self.nodes
@@ -13715,6 +13836,7 @@ class _GraphExecutable:
                 trace_recorder,
                 flattened_args=prepared.flattened_args,
                 native_actions=prepared.native_actions,
+                reuse_publications=prepared.reuse_publications,
             )
         try:
             for node in self.spec.nodes:
@@ -13733,6 +13855,7 @@ class _GraphExecutable:
                 prepared.arguments,
                 flattened_args=prepared.flattened_args,
                 native_actions=prepared.native_actions,
+                reuse_publications=prepared.reuse_publications,
             )
         try:
             if telemetry is None and self._cuda_submission_regions:
@@ -13856,7 +13979,7 @@ class _GraphInstance:
                 "mixed_backend_region" if node.source_native_count else "single_cgraph"
             )
             self._install_backend_executable(
-                _CGraphJITExecutable(node.compiled_graph), kind
+                _CGraphJITExecutable(node.compiled_graph, node.publication_variant), kind
             )
         elif not spec.needs_runtime_args:
             self._native_nodes = spec.nodes
@@ -14086,6 +14209,7 @@ class _GraphInstance:
                 prepared.arguments,
                 flattened_args=prepared.flattened_args,
                 native_actions=prepared.native_actions,
+                reuse_publications=prepared.reuse_publications,
             )
         try:
             self._backend_executable.run(context, temporaries)
@@ -17937,10 +18061,28 @@ class GraphBuilder:
                 active.packet_arg,
                 active.packet,
                 owns_packet,
+                0,
             )
 
         self._active_bounded_publication = None
-        if self._dispatch_count != 0 or not self._nodes:
+        gap = self._dispatch_count
+        if not self._nodes:
+            return None
+        if gap and (
+            _vulkan_bounded_packet_policy()[0] != "auto"
+            or len(self._runtime_graph_recording_operations) != gap
+            or any(op[0] != "dispatch" for op in self._runtime_graph_recording_operations)
+            or any(
+                not isinstance(node, DispatchNode) or node.bounded_domain is not None
+                for node in self._pending_ir_nodes
+            )
+            or any(
+                arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR)
+                or arg.name == extent.name
+                for dispatch in self._runtime_graph_dispatches
+                for arg in dispatch.args
+            )
+        ):
             return None
         producer = self._nodes[-1]
         if not isinstance(producer, _CompiledNativeGraphNode):
@@ -17961,6 +18103,7 @@ class GraphBuilder:
             block_dim=block_dim,
             packet_binding=packet_arg,
             packet_storage=packet,
+            intervening_dispatches=bool(gap),
         )
         action = producer.executable.recordable_bounded_publication(target)
         if action is None:
@@ -17979,7 +18122,7 @@ class GraphBuilder:
             packet=packet,
             packet_claimed=True,
         )
-        return packet_arg, packet, True
+        return packet_arg, packet, True, gap
 
     def _bounded_extent_contract(self, extent_name, capacity, *, expected_extent=None):
         contract = self._bounded_extent_contracts.get(extent_name)
@@ -18225,8 +18368,9 @@ class GraphBuilder:
                 if effective_launch_state is not None
                 else self._vulkan_bounded_publication(extent, capacity, selected_block)
             )
+            gap = 0
             if publication is not None:
-                packet_arg, packet, packet_allocation_owner = publication
+                packet_arg, packet, packet_allocation_owner, gap = publication
                 preparation_dispatches = 0
                 preserve_vulkan_packet = True
             else:
@@ -18242,7 +18386,13 @@ class GraphBuilder:
                     u32,
                     ndim=1,
                 )
-            if effective_launch_state is None and publication is None:
+            if effective_launch_state is None and (publication is None or gap):
+                if gap:
+                    # Keep a complete, alias-safe program for unknown bindings,
+                    # serialization and diagnostic paths. Lowering can elide
+                    # this prepare only after the dispatch effects are known.
+                    unique = next(_bounded_dispatch_ids)
+                    preparation_dispatches = 1
                 capacity_arg = Arg(
                     ArgKind.SCALAR, f"__ti_bounded_capacity_{unique}", i32
                 )
@@ -18252,6 +18402,10 @@ class GraphBuilder:
                     _prepare_bounded_dispatch_packet, prepare_args
                 )
                 self._record_dispatch(prepare_cpp, list(prepare_args))
+                if gap:
+                    self._runtime_graph_dispatches[-1] = replace(
+                        self._runtime_graph_dispatches[-1], publication_gap=gap
+                    )
                 self._bind_internal_runtime_arg(capacity_arg, capacity)
                 self._bind_internal_runtime_arg(block_arg, selected_block)
                 # The packet remains valid for consecutive consumers of the
@@ -20381,6 +20535,10 @@ class Graph:
                         entrypoint="Graph.run",
                         binding_version=binding_version,
                     )
+                    if self._spec.publication_guard is not None and trace_recorder is None:
+                        prepared = replace(
+                            prepared, reuse_publications=self._spec.publication_guard.admits(prepared.arguments)
+                        )
                     runtime.prog._record_runtime_graph_submission()
                     if trace_recorder is None:
                         execution_run(prepared)
@@ -20570,6 +20728,10 @@ class Graph:
                         entrypoint="Graph.submit",
                         binding_version=binding_version,
                     )
+                    if self._spec.publication_guard is not None and not telemetry_enabled:
+                        prepared = replace(
+                            prepared, reuse_publications=self._spec.publication_guard.admits(prepared.arguments)
+                        )
                     if telemetry_lease is not None:
                         submission_instance._structured_telemetry_arena.prepare_snapshots(
                             telemetry_lease.recorder._storage, prepared.arguments
