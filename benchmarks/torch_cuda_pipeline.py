@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--window", type=int, default=2, help="even pooling window at stride two")
+    parser.add_argument("--owner", choices=("torch", "forge"), default="torch")
     options = parser.parse_args()
     if options.frames < 3 or not 2 <= options.window <= min(options.width, options.height) or options.window % 2:
         parser.error("need at least three frames and an even pooling window that fits the image")
@@ -34,10 +35,18 @@ def main():
     ti.init(arch=ti.cuda, enable_fallback=False)
     default = torch.cuda.default_stream()
     worker = torch.cuda.Stream()
-    images = torch.empty((2, 3, options.height, options.width), device="cuda")
-    stats = torch.empty(options.frames, device="cuda")
+    shape = (3, options.height, options.width)
+    if options.owner == "forge":
+        images = [ti.ndarray(ti.f32, shape) for _ in range(2)]
+        views = [ti.interop.torch_cuda_view(image) for image in images]
+        output = ti.ndarray(ti.f32, options.frames)
+        stats = ti.interop.torch_cuda_view(output)
+    else:
+        images = [torch.empty(shape, device="cuda") for _ in range(2)]
+        views = images
+        stats = torch.empty(options.frames, device="cuda")
     expected = (torch.arange(options.frames, device="cuda") % 64) / 128 + 0.25
-    frames = [(images[i % 2], stats[i], (i % 64) / 128) for i in range(options.frames)]
+    frames = [(images[i % 2], views[i % 2], stats[i], (i % 64) / 128) for i in range(options.frames)]
 
     def consume(image, result):
         # Temporary pooled storage belongs to the worker and never escapes.
@@ -49,11 +58,11 @@ def main():
         slots = [None, None]
 
         def submit(pipe=None):
-            for i, (image, result, level) in enumerate(frames):
+            for i, (source, image, result, level) in enumerate(frames):
                 if mode == "manual" and slots[i % 2] is not None:
                     default.wait_event(slots[i % 2])
                 launch = pipe.launch_batch if pipe else ti.interop.launch_torch_batch
-                launch([(publish, (image, level))])
+                launch([(publish, (source, level))])
                 if trace:
                     ready.append(default.record_event(torch.cuda.Event(enable_timing=True)))
                 with torch.cuda.stream(worker):
@@ -65,6 +74,8 @@ def main():
                             consume(image, result)
                     else:
                         worker.wait_stream(default)
+                        # Forge leases stay live through group completion.
+                        # record_stream alone only covers the Torch allocator.
                         image.record_stream(worker)
                         result.record_stream(worker)
                         consume(image, result)
