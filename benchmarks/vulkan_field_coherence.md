@@ -63,6 +63,17 @@ and the SPIR-V decoration on that binding. The mixed-width tests check
 the array strides on the read-only descriptors. The 64-bit packed cases
 require integer atomics at that width.
 
+## Fast Vulkan tensor reads
+
+With fast math enabled, the fast compilation path can fold a dense f32
+vector or matrix field multiplied by a constant tensor of zeros before
+scalarization. This applies the zero-product rule used by the algebraic
+simplifier to expressions such as `ti.zero(v[i])`. Strict floating-point
+mode keeps the multiplication, including its NaN and infinity behavior.
+Index side effects still execute. The regression in
+`tests/python/test_vulkan_dense_tensor_access.py` checks the emitted loads,
+mixed nonzero lanes and an index computed by an atomic operation.
+
 ## Historical measurements on RTX 4060 Laptop
 
 Windows, RTX 4060 Laptop, driver 621.47, Vulkan only, offline cache off.

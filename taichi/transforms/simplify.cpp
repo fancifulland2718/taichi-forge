@@ -9,6 +9,7 @@
 #include "taichi/program/kernel.h"
 #include "taichi/program/program.h"
 #include "taichi/transforms/utils.h"
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <set>
@@ -141,6 +142,36 @@ class BasicBlockSimplify : public IRVisitor {
       }
     }
     return ir_modified;
+  }
+
+  // Fast Vulkan skips AlgSimp. Apply its fast-math zero-product rule
+  // before scalarization, while a whole field read can still be removed.
+  // Keep strict arithmetic and the evaluation of effectful operands intact.
+  void visit(BinaryOpStmt *stmt) override {
+    if (stmt->op_type != BinaryOpType::mul || config.arch != Arch::vulkan ||
+        config.advanced_optimization || !config.fast_math || config.debug ||
+        config.opt_level == 0 || !stmt->ret_type->is<TensorType>() ||
+        stmt->ret_type.get_element_type() != PrimitiveType::f32)
+      return;
+    auto *load = stmt->lhs->cast<GlobalLoadStmt>();
+    auto *zero = stmt->rhs->cast<MatrixInitStmt>();
+    if (!load) {
+      load = stmt->rhs->cast<GlobalLoadStmt>();
+      zero = stmt->lhs->cast<MatrixInitStmt>();
+    }
+    auto *ptr = load ? load->src->cast<GlobalPtrStmt>() : nullptr;
+    if (!ptr || !ptr->snode->is_place() || !ptr->snode->is_path_all_dense ||
+        ptr->is_cell_access || ptr->is_bit_vectorized || ptr->snode->is_bit_level ||
+        ptr->snode->dt != PrimitiveType::f32 || load->ret_type != stmt->ret_type ||
+        !zero || zero->ret_type != stmt->ret_type || zero->values.empty())
+      return;
+    if (std::all_of(zero->values.begin(), zero->values.end(), [](Stmt *s) {
+          auto *c = s->cast<ConstStmt>();
+          return c && c->val.equal_value(0);
+        })) {
+      replace_usages(stmt, zero);
+      modifier.erase(stmt);
+    }
   }
 
   void visit(GlobalLoadStmt *stmt) override {
