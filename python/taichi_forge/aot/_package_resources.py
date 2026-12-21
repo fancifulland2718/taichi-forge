@@ -582,6 +582,82 @@ def _context_dimension_reads(constructor, contexts, operation, stores):
     return {node: target for node, target in reads.items() if node.id in proven}
 
 
+def _choice_predicate(test, constructor, namespace, declarations, earlier):
+    """Read a plain Host predicate without executing it or changing its call."""
+    if not isinstance(test, ast.Call) and not (
+        isinstance(test, ast.BoolOp) and any(isinstance(term, ast.Call) for term in test.values)
+    ):
+        return test
+
+    import inspect
+    from ._package_constants import locally_bound
+    from ._package_factories import factory_source
+
+    def project(call):
+        if not isinstance(call.func, ast.Name) or locally_bound(constructor, call.func.id):
+            return None
+        function = namespace.get(call.func.id)
+        if (
+            not inspect.isfunction(function) or function.__closure__ or call.keywords
+            or function.__qualname__ != function.__name__
+            or "__wrapped__" in vars(function) or "__signature__" in vars(function)
+        ):
+            return None
+        try:
+            _, tree = factory_source(function)
+        except (OSError, TypeError, SyntaxError):
+            return None
+        if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+            return None
+        definition = tree.body[0]
+        args = definition.args
+        params = [arg.arg for arg in (*args.posonlyargs, *args.args)]
+        if (
+            definition.decorator_list or len(definition.body) != 1
+            or not isinstance(definition.body[0], ast.Return) or args.defaults
+            or args.vararg or args.kwarg or args.kwonlyargs or len(params) != len(call.args)
+        ):
+            return None
+        # Python reads ALL arguments before the function can short-circuit.
+        # A single argument can use the enclosing expression's presence proof.
+        # Multiple arguments must each be unconditional direct owner statics.
+        if len(params) > 1:
+            for arg in call.args:
+                if not (isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name)
+                        and arg.value.id == "self"):
+                    return None
+                prior = declarations.get(arg.attr, (earlier or {}).get(arg.attr))
+                if not prior or prior.get("conditions"):
+                    return None
+        actual = dict(zip(params, call.args))
+        result = definition.body[0].value
+        terms = result.values if isinstance(result, ast.BoolOp) else (result,)
+        values = []
+        for term in terms:
+            negate = isinstance(term, ast.UnaryOp) and isinstance(term.op, ast.Not)
+            name = term.operand if negate else term
+            if not isinstance(name, ast.Name) or name.id not in actual:
+                return None
+            value = actual.pop(name.id)
+            if not isinstance(value, ast.Attribute):
+                return None
+            values.append(ast.UnaryOp(ast.Not(), value) if negate else value)
+        if actual:
+            return None
+        return ast.BoolOp(result.op, values) if isinstance(result, ast.BoolOp) else values[0]
+
+    if isinstance(test, ast.Call):
+        return project(test) or test
+    values = []
+    for operand in test.values:
+        replacement = project(operand) if isinstance(operand, ast.Call) else None
+        if isinstance(replacement, ast.BoolOp) and type(replacement.op) is type(test.op):
+            values.extend(replacement.values)
+        else:
+            values.append(replacement or operand)
+    return ast.BoolOp(test.op, values)
+
+
 def scope_declarations(
     module,
     constructor,
@@ -1719,6 +1795,7 @@ def scope_declarations(
                 invert = isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
                 if invert:
                     test = test.operand
+                test = _choice_predicate(test, constructor, namespace, declarations, earlier)
                 conjunction = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And)
                 operands = test.values if isinstance(test, ast.BoolOp) else (test,)
                 guards = {}

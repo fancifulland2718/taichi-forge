@@ -32059,6 +32059,78 @@ def test_package_static_choices_short_circuit_presence(tmp_path, monkeypatch, in
         check(code.host, ValueError)
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_share_host_predicate(tmp_path, monkeypatch):
+    policy = '''def allowed(disabled, present):
+    return present and not disabled
+
+def supported(single):
+    return not single
+
+'''
+    source = 'from .policy import allowed, supported\n' + GUARDED_DOMAIN_SOURCE.replace(
+        '        if self.active:\n            scope.static("soft"', '        scope.static("soft"'
+    ).replace(
+        "self.active and not self.soft and self.storage.present and not self.storage.policy.single",
+        "allowed(self.soft, self.active) and self.storage.present and supported(self.storage.policy.single)",
+    )
+    package = _source_package(
+        tmp_path, monkeypatch, source, initializer="from .model import Model, Storage, allowed\n",
+        extra_modules={"policy": policy},
+    )
+
+    def check(api, error, invert):
+        for active, soft in ((False, False), (False, True), (True, False), (True, True)):
+            storage = api.Storage(True, False)
+            assert api.allowed(soft, active) is ((active != invert) and not soft)
+            if api.allowed(soft, active):
+                obj = api.Model(storage, active, soft, True)
+                obj.run()
+                assert obj.out[None] == 1
+            else:
+                with pytest.raises(error, match="outside.*domain"):
+                    api.Model(storage, active, soft, True)
+        with pytest.raises(error, match="outside.*domain"):
+            api.Model(api.Storage(True, True), not invert, False, True)
+        api.Model(api.Storage(False, False), True, False, False)
+
+    for invert in (False, True):
+        if invert:
+            # Change only the imported rule. Reuse the same source root and build cache.
+            (Path(package.__file__).parent / "policy.py").write_text(
+                policy.replace("return present", "return not present"), encoding="utf8"
+            )
+            for name in ("definition_fixture.policy", "definition_fixture.model", "definition_fixture"):
+                monkeypatch.delitem(sys.modules, name)
+            package = importlib.import_module("definition_fixture")
+        check(package, ti.TaichiCompilationError, invert)
+        target = tmp_path / f"sdk-{int(invert)}"
+        ti.aot.export_package(package, target, build_cache=tmp_path / "cache")
+        with Runtime("cpu") as runtime, load_package(runtime, target) as code:
+            check(code.host, ValueError, invert)
+
+
+@pytest.mark.parametrize("predicate, body", [
+    ("allowed(self.active, self.soft)", "return a and not b"),
+    ("allowed(self.storage.present, self.storage.policy.single)", "return a and not b"),
+    ("allowed(self.active, self.active)", "print(a); return a and not b"),
+    ("allowed(self.active, self.active)", "return a and external"),
+    ("allowed(self.active, self.active)", "return a"),
+    ("allowed(self.active, self.active)", "return a and b()"),
+    ("allowed(self.active, self.active) or self.active", "return a and not b"),
+])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_reject_unproven_helpers(tmp_path, monkeypatch, predicate, body):
+    # Python evaluates both arguments before entering the helper. Its first
+    # argument cannot establish presence for a read in the second argument.
+    source = f"def allowed(a, b):\n    {body}\n\n" + GUARDED_DOMAIN_SOURCE.replace(
+        "self.active and not self.soft and self.storage.present and not self.storage.policy.single", predicate
+    )
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Storage\n")
+    with pytest.raises(ValueError, match="Conditional choices"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+
+
 @pytest.mark.parametrize("predicate", [
     "not self.soft and self.active",
     "not self.active and not self.soft",

@@ -280,10 +280,22 @@ the same way. Use `not` on individual flags or the whole condition. For example,
 allows single precision only when enabled and outside robust mode. Each arm supplies a
 nonempty sequence of distinct boolean literals. Keep one connective (`and` or `or`) per condition.
 
-After binding `scope.source = source`, a condition can also read an unconditional boolean static
+After binding `scope.source = source`, a condition can also read a declared boolean static
 through the input owner. For example, `scope.static("use_extra", choices=(False, True) if self.source.storage.heavy else (False,))`
-allows an optional read only for storage that provides it. Both domains must differ. The input
-path must be unconditional and the restriction applies only to this consumer.
+allows an optional read only for storage that provides it. Both domains must differ. The restriction
+applies only to this consumer. If storage exists only when `self.source.present` is true, use
+`self.source.present and self.source.storage.heavy`. Export checks reads in Python short-circuit
+order and rejects the reverse order because it reads storage before proving its presence.
+
+Planning code and resource declarations can share a plain module-level function. For example, define
+`def allowed(enabled, robust): return enabled and not robust` and declare
+`scope.static("single", choices=(False, True) if allowed(self.enabled, self.robust) else (False,))`.
+Construction calls the function normally. Export analyzes a single return statement under the same
+boolean rules. Call the function by name with positional arguments, use each parameter once and
+omit decorators, defaults and closures. Python evaluates every argument before entering the function.
+For multiple arguments, use unconditional boolean statics directly on the current owner. The first
+argument cannot guard a read in the second. A single argument can follow an input path whose
+presence is already established before the call.
 
 For a fixed restriction on a typed input, a consumer can declare
 `scope.owner_static("source", "storage.adaptive", choices=(False,))`.

@@ -224,9 +224,21 @@ i32 尺寸要求指数在 `[0, 30]` 内。`affects_plan` 必须是布尔字面�
 例如，`scope.static("single", choices=(False, True) if self.enabled and not self.robust else (False,))`
 只允许在功能开启且未启用稳健模式时选择单精度。两个分支都要提供非空、无重复的布尔字面量序列。
 
-用 `scope.source = source` 绑定带类型的输入对象后，可以沿无条件绑定的路径读取已声明的布尔静态选项。
+用 `scope.source = source` 绑定带类型的输入对象后，可以沿输入路径读取已声明的布尔静态选项。
 例如，`scope.static("use_extra", choices=(False, True) if self.source.storage.heavy else (False,))`
 使消费者只在输入存储提供额外字段时才可选择读取它。两个分支的取值集合须有区别。这一限制仅作用于当前消费者。
+
+如果只有 `self.source.present` 为真时才声明存储，条件应写成
+`self.source.present and self.source.storage.heavy`。Forge 按 Python 的短路顺序检查每次读取。
+交换两项会在确认存储存在前读取它，导出会拒绝该声明。
+
+规划代码与资源声明可以共用简单的模块级函数。例如，定义
+`def allowed(enabled, robust): return enabled and not robust`，再用
+`scope.static("single", choices=(False, True) if allowed(self.enabled, self.robust) else (False,))`。
+实例构造时照常调用函数。导出时只分析单条返回语句，沿用上述布尔条件规则。用函数名直接传入位置参数，
+每个形参在条件中使用一次，不带装饰器、默认值或闭包。Python 在调用前就会求值所有实参。
+多个实参须为当前对象无条件声明的布尔静态选项，不能用第一个实参保证第二个实参存在。
+单个实参可以使用调用之前已确认存在的输入路径。
 
 若消费者对输入有固定限制，可以声明
 `scope.owner_static("source", "storage.adaptive", choices=(False,))`。
