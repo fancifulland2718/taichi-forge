@@ -5977,6 +5977,10 @@ def _snapshot_only_dispatches(spec):
     if prove is None or not spec.fixed_runtime_args:
         return set()
 
+    # Materialization shares allocations by declaration identity. An alias
+    # under another internal name invalidates a symbol-only use count.
+    if len({id(v) for v in spec.fixed_runtime_args.values()}) != len(spec.fixed_runtime_args):
+        return set()
     private = {
         name for name, storage in spec.fixed_runtime_args.items()
         if isinstance(storage, GraphOwnedNdarray) and not storage.shape
@@ -6082,6 +6086,12 @@ class _ObservationReplay:
         self.snapshots = []
         skip = _snapshot_only_dispatches(spec)
         self.skipped_producers = len(skip)
+        self.payload_without_workspace = bool(skip) and not any(
+            arg.name in spec.fixed_runtime_args
+            for node in spec.nodes if isinstance(node, _CompiledCGraphNode)
+            for dispatch in node.recording_dispatches if id(dispatch) not in skip
+            for arg in dispatch.args
+        )
         for node in spec.nodes:
             if isinstance(node, _CompiledCGraphNode):
                 effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
@@ -20173,6 +20183,16 @@ class Graph:
         self._instances = {}
         self._workspace_pool = self._workspace_pool_for_current_runtime()
         self._instance = self._workspace_pool.primary
+        replay = self._instance._backend_executable
+        self._optional_snapshot_workspace = (
+            isinstance(replay, _ObservationReplay)
+            and replay.payload_without_workspace
+            and self._workspace_lane_capacity == 1
+            and self._workspace_saturation == "wait"
+            and self._qualified_fusion_selector is None
+            and not self._spec.exclusive_provider_submission
+            and not self._spec.lifetime_leases
+        )
         if self._cuda_concurrent_workspace_pair:
             self._workspace_pool.materialize_pair()
         self._latest_instance = self._instance
@@ -21054,7 +21074,25 @@ class Graph:
                     if self._qualified_fusion_selector is None
                     else self._qualified_execution_instance(runtime_args)
                 )
-                if qualified_instance is self._instance:
+                # Only a successful capture consumes demand. In the single
+                # automatic lane we can decide slot admission before reserving
+                # the workspace. A payload with no references to that storage
+                # must leave an earlier capture's lease and fence untouched.
+                idle = observations == "requested" and not self._latest_samples.request_pending
+                optional_workspace = (
+                    self._optional_snapshot_workspace
+                    and workspace_lane is None
+                    and not telemetry_enabled
+                )
+                early_slot = optional_workspace and latest and not idle
+                if early_slot:
+                    observation_lease = self._instance.acquire_observation_lease(latest=True)
+                skip_workspace = optional_workspace and (
+                    not observations or idle or (early_slot and observation_lease is None)
+                )
+                if skip_workspace:
+                    submission_instance = self._instance
+                elif qualified_instance is self._instance:
                     workspace_lane_index, submission_instance = (
                         self._workspace_pool.acquire(workspace_lane)
                     )
@@ -21068,16 +21106,12 @@ class Graph:
                         )
                     workspace_lane_index = 0
                     submission_instance = qualified_instance
-                internal_storage_lease = (
-                    submission_instance.acquire_exclusive_internal_storage()
-                )
+                if not skip_workspace:
+                    internal_storage_lease = submission_instance.acquire_exclusive_internal_storage()
                 temporary_lease = submission_instance.acquire_temporary_lease()
-                # Check demand after admission under the lifecycle lock.
-                # Only a successfully attached sample satisfies the request.
-                idle = observations == "requested" and not self._latest_samples.request_pending
                 if idle:
                     submission_instance._observation_arena.require_attached_readback()
-                elif observations:
+                elif observations and not early_slot:
                     observation_lease = submission_instance.acquire_observation_lease(latest=latest)
                 telemetry_lease = (
                     submission_instance.acquire_structured_telemetry_lease(telemetry)

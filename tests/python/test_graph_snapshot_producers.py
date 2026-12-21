@@ -1,5 +1,7 @@
 """Only fresh, unobservable Graph-private reductions may disappear."""
 
+import pytest
+
 import taichi_forge as ti
 from tests import test_utils
 
@@ -48,7 +50,7 @@ def _increment(x: VECTOR):
         x[i] += 1
 
 
-def _build(kernel, *, public=False, reader=False, previous=False, capacity=1):
+def _build(kernel, *, public=False, reader=False, previous=False, capacity=1, saturation="wait"):
     x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
     builder = ti.graph.GraphBuilder()
     args = {"x": ti.ndarray(ti.i32, shape=capacity)}
@@ -68,7 +70,7 @@ def _build(kernel, *, public=False, reader=False, previous=False, capacity=1):
         result = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.i32, ndim=0)
         args["result"] = ti.ndarray(ti.i32, shape=())
         builder.dispatch(_read, total, result)
-    return builder.compile(), args
+    return builder.compile(workspace_saturation=saturation), args
 
 
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
@@ -79,12 +81,16 @@ def test_private_reduction_is_only_executed_on_capture(monkeypatch):
     binding = graph.bind(args)
     exact = graph.submit(binding)
     exact.wait()
+    original_fence = graph._instance._exclusive_internal_completion
     assert graph._graph_stats[0]["snapshot_producer_skips"] == 0
     tasks = graph.execution_stats().compiled_task_count
     graph.request_observation()
     graph.submit(binding, observations="requested").wait()
     assert graph._graph_stats[0]["snapshot_producer_skips"] == 1
-    assert graph.execution_stats().compiled_task_count == tasks - 3
+    report = graph.execution_stats()
+    assert report.compiled_task_count == tasks - 3
+    assert report.memory.workspace_lane_acquisitions == 1
+    assert graph._instance._exclusive_internal_completion is original_fence
     assert exact.observations() == {"current": {"total": 130}}
     graph.submit(args, observations="requested").wait()
     assert graph.poll_observations().values == {"current": {"total": 260}}
@@ -92,6 +98,7 @@ def test_private_reduction_is_only_executed_on_capture(monkeypatch):
         tail = graph.submit(binding, observations="requested")
     tail.wait()
     assert args["x"][0] == 17
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == 2
     assert graph._graph_stats[0]["snapshot_producer_skips"] == 1
     graph.submit(binding, observations="latest").wait()
     assert graph.poll_observations().values == {"current": {"total": 1105}}
@@ -128,3 +135,73 @@ def test_live_private_and_external_effects_survive_idle_steps():
         if kernel in (_accumulate, _conditional):
             assert latest["current"]["total"] == first + 3 + 7
         graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_idle_probe_does_not_discard_a_real_workspace_dependency():
+    @ti.kernel
+    def copy(x: VECTOR, workspace: VECTOR):
+        for i in x:
+            workspace[i] = x[i]
+
+    @ti.kernel
+    def restore(workspace: VECTOR, x: VECTOR):
+        for i in x:
+            x[i] = workspace[i] + 1
+
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    builder = ti.graph.GraphBuilder()
+    total = builder.private_ndarray("total", ti.i32, ())
+    scratch = builder.private_ndarray("scratch", ti.i32, 16)
+    builder.dispatch(copy, x, scratch)
+    builder.dispatch(_reset_sum, x, total)
+    builder.observe(total)
+    builder.dispatch(restore, scratch, x)
+    graph = builder.compile()
+    args = {"x": ti.ndarray(ti.i32, shape=16)}
+    args["x"].fill(10)
+    for _ in range(5):
+        ticket = graph.submit(args, observations="requested")
+    ticket.wait()
+    assert graph._graph_stats[0]["snapshot_producer_skips"] == 1
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == 5
+    assert args["x"][0] == 15
+    assert graph.submit(args).observations()["observation"]["total"] == 240
+    graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_idle_probe_preserves_explicit_admission_and_prior_completion():
+    class Pending:
+        def __init__(self):
+            self.waits = 0
+
+        def done(self):
+            return bool(self.waits)
+
+        def wait(self):
+            self.waits += 1
+
+    graph, args = _build(_reset_sum)
+    args["x"].fill(9)
+    pending = Pending()
+    graph._instance._exclusive_internal_completion = pending
+    graph.submit(args, observations=False).wait()
+    graph.submit(args, observations="requested").wait()
+    assert pending.waits == 0
+    assert graph._instance._exclusive_internal_completion is pending
+    assert graph.submit(args).observations()["current"]["total"] == 11
+    assert pending.waits == 1
+    graph.submit(args, observations=False, workspace_lane=0).wait()
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == 2
+    graph.close()
+
+    graph, args = _build(_reset_sum, saturation="raise")
+    args["x"].fill(9)
+    pending = Pending()
+    graph._instance._exclusive_internal_completion = pending
+    with pytest.raises(ti.TaichiRuntimeError, match="workspace lanes are occupied"):
+        graph.submit(args, observations=False)
+    assert args["x"][0] == 9 and pending.waits == 0
+    graph._instance._exclusive_internal_completion = None
+    graph.close()
