@@ -115,9 +115,11 @@ def test_integer_reduction_fallbacks(tmp_path):
         for i in range(n):
             target[None] += 1
 
-    for kernel in (issue, scatter, two_updates, masked):
+    for kernel in (issue, scatter, two_updates):
         (task,) = export(kernel, tmp_path / kernel.__name__)
         assert task["advisory_total_num_threads"] == COUNT
+    (task,) = export(masked, tmp_path / "masked")
+    assert task["advisory_total_num_threads"] == GRID
     for n in (4 * GRID - 1, 4 * GRID):
         (task,) = export(sized, tmp_path / str(n), n)
         assert task["advisory_total_num_threads"] == (n if n < 4 * GRID else GRID)
@@ -283,3 +285,64 @@ def test_uniform_integer_inputs(tmp_path, tier):
     expected[1, 3] += int(data.sum()) + COUNT // 2 + 2 * COUNT
     expected[0, 3] += (COUNT + 1) // 2
     np.testing.assert_array_equal(cells.to_numpy(), expected)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_dynamic_predicated_integer_reduction(tmp_path):
+    total = ti.field(ti.i32, ())
+    values = ti.field(ti.i32, COUNT)
+
+    @ti.kernel
+    def count(n: ti.i32, cutoff: ti.i32):
+        for i in range(n):
+            if i < cutoff:
+                total[None] += 1
+
+    @ti.kernel
+    def guarded_load():
+        for i in range(COUNT):
+            if i > 0:
+                total[None] += values[i - 1]
+
+    @ti.kernel
+    def with_else():
+        for i in range(COUNT):
+            if i & 1:
+                total[None] += 1
+            else:
+                total[None] += 2
+
+    @ti.kernel
+    def isolated(n: ti.i32):
+        for i in range(n):
+            total[None] += values[i]
+
+    for kernel, args in ((count, (COUNT, 2)), (isolated, (COUNT,))):
+        directory = tmp_path / kernel.__name__
+        (task,) = export(kernel, directory, *args)
+        # Both the original and folded dynamic shaders advertise GRID.
+        # Check for the loop-carried partial in addition to the index.
+        if shutil.which("spirv-dis"):
+            (shader,) = directory.glob("*.spv")
+            code = subprocess.check_output(["spirv-dis", str(shader)], text=True)
+            assert code.count("OpPhi") >= 2
+            assert code.count("OpAtomicIAdd") == 1
+            assert "OpMemoryBarrier" in code
+    values.fill(3)
+    for n in (0, 1, 63, GRID - 1, GRID, GRID + 1, COUNT):
+        for cutoff in (0, 2, GRID, COUNT):
+            total[None] = 7
+            count(n, cutoff)
+            assert total[None] == 7 + min(n, cutoff)
+        total[None] = 5
+        isolated(n)
+        assert total[None] == 5 + 3 * n
+
+    for kernel in (guarded_load, with_else):
+        (task,) = export(kernel, tmp_path / kernel.__name__)
+        assert task["advisory_total_num_threads"] == COUNT
+    total[None] = 0
+    guarded_load()
+    assert total[None] == 3 * (COUNT - 1)
+    with_else()
+    assert total[None] == 3 * (COUNT - 1) + COUNT + (COUNT + 1) // 2
