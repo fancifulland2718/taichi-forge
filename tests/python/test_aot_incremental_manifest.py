@@ -122,3 +122,49 @@ def test_retained_rules_are_remapped_once_per_pool(monkeypatch):
     assert encode_manifest(first) == encode_manifest(left)
     assert list(visits.values()) == [1, 1]
     assert not first["entries"]._cache and not first["entry_bindings"]._cache
+
+
+def test_open_validates_shared_binding_sections_without_retaining_rows(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    import pytest
+    from taichi_forge_runtime.aot._package import LoadedPackage
+
+    (tmp_path / "host").mkdir()
+    files = {}
+    for name in ("code.tcm", "host/__init__.py"):
+        (tmp_path / name).write_bytes(b"")
+        files[name] = hashlib.sha256(b"").hexdigest()
+    runtime = SimpleNamespace(arch="x64", load_module=lambda _: object())
+
+    def manifest(rule='{"paths":{"body":[]}}', version=106):
+        return decode_manifest(dict(
+            version=99, kind="forge_definition_package_prototype", target="x64", files=files,
+            entries={"physical": dict(symbol="physical", arguments=[], captures=[], dependencies=1)},
+            entry_bindings={str(i): dict(code="physical", admission=0) for i in range(256)},
+            entry_contract_records=dict(version=version, fragments=[rule, "{}"], recipes=[[0], [1]]),
+            owners={}, field_groups={},
+        ))
+
+    for version in (98, 106):
+        doc = manifest(version=version)
+        rows = doc["entry_bindings"]
+        visits = []
+        pieces = rows.pieces
+        monkeypatch.setattr(rows, "pieces", lambda i: visits.append(i) or pieces(i))
+        package = LoadedPackage(runtime, tmp_path, _projection=doc)
+        assert visits == [0]
+        assert not rows._cache and not doc["entries"]._cache
+        rows["1"]["admission"]["paths"].clear()
+        assert rows["2"]["admission"]["paths"] == {"body": []}
+        assert package.manifest["entry_bindings"]["1"]["admission"]["paths"] == {}
+
+    with pytest.raises(ValueError, match="contract object"):
+        LoadedPackage(runtime, tmp_path, _projection=manifest("[]"))
+    with pytest.raises(ValueError, match="static assertions"):
+        LoadedPackage(runtime, tmp_path, _projection=manifest('{"static_assertions":[1]}', 105))
+    broken = manifest(version=98)
+    broken["entries"].headers["physical"]["dependencies"] = 999
+    with pytest.raises(ValueError, match="contract reference"):
+        LoadedPackage(runtime, tmp_path, _projection=broken)

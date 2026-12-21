@@ -23,7 +23,7 @@ import threading
 import weakref
 from types import SimpleNamespace
 
-from ._package_manifest import _EntryRecords, decode_manifest, entry_headers, materialize_manifest
+from ._package_manifest import _EntryRecords, checked_admissions, decode_manifest, entry_headers, materialize_manifest
 from ._runtime import NdArray, Scalar
 from ._package_values import StructField, capture_value, path_value, dimension_value, check_admission
 from .._dimensions import Extent, evaluate_extent, local_workspace_shape, check_model_static_ranges
@@ -2570,11 +2570,13 @@ class LoadedPackage:
             contract.get("shapes") for contract in manifest.get("field_groups", {}).values()
         ):
             raise ValueError("Field shape selection requires definition package format 70")
-        if manifest["version"] < 106 and any(
-            (contract.get("admission") or {}).get("static_assertions")
-            for contract in (*manifest["entries"].values(), *bindings.values())
-        ):
-            raise ValueError("Prepared static assertions require definition package format 106")
+        # Legacy contracts need a static-assertion gate. Logical bindings
+        # also require eager section validation before specialization checks.
+        tables = (manifest["entries"], bindings) if manifest["version"] < 106 else (bindings,)
+        for table in tables:
+            for admission in checked_admissions(table):
+                if manifest["version"] < 106 and (admission or {}).get("static_assertions"):
+                    raise ValueError("Prepared static assertions require definition package format 106")
         if manifest["version"] < 80 and any(
             (contract.get("admission") or {}).get("input_guard_values")
             for contract in (*manifest["entries"].values(), *bindings.values())
@@ -2603,9 +2605,13 @@ class LoadedPackage:
         self._specialization_entries = specialization_entries(
             self.directory / "code.tcm", runtime.arch, headers, unified=unified
         )
+        # Capture overrides were checked above. Keep admission trees out
+        # of the specialization scan, including when a row is already open.
+        binding_headers = ((bindings.binding_header(s) for s in bindings)
+                           if isinstance(bindings, _EntryRecords) else bindings.values())
         if any(
             name not in self._specialization_entries and any("prepare_static" in c for c in entry.get("captures", ()))
-            for name, entry in itertools.chain(headers.items(), ((b["code"], b) for b in bindings.values()))
+            for name, entry in itertools.chain(headers.items(), ((b["code"], b) for b in binding_headers))
         ):
             raise ValueError("Prepared static inputs require a specialization-capable numerical entry")
         self._module = runtime.load_module(self.directory / "code.tcm")

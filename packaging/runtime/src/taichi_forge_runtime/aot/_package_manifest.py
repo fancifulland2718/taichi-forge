@@ -247,6 +247,36 @@ def entry_dependencies(manifest, exclude=()):
             yield dependencies
 
 
+def checked_admissions(records):
+    """Check the same sections as values() without retaining every logical row.
+
+    A pool index is local to the table and may occur with different expected
+    types. Decoded or replaced rows always participate with their live values.
+    """
+    if not isinstance(records, _EntryRecords):
+        for row in records.values():
+            yield row.get("admission")
+        return
+    seen = set()
+    for symbol, header in records.headers.items():
+        if symbol in records._cache:
+            yield records._cache[symbol].get("admission")
+            continue
+        for field in records._sections:
+            value = header.get(field)
+            expected = list if field == "captures" else dict
+            if type(value) is int:
+                key = field, value
+                if key in seen:
+                    continue
+                seen.add(key)
+                value = records.section(value, expected)
+            elif value is not None and not isinstance(value, expected):
+                raise ValueError("Invalid package entry contract reference")
+            if field == "admission":
+                yield value
+
+
 def materialize_manifest(manifest):
     for table in ("entries", "entry_bindings"):
         if isinstance(manifest.get(table), _EntryRecords):
