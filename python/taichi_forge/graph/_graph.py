@@ -4780,6 +4780,8 @@ def _execution_report(
                     )
                 )
             )
+            if lifecycle_state == "ready" and kind == "while":
+                path = node.get("control_path", path)
             segments.append(
                 GraphExecutionSegmentReport(
                     node_index=index,
@@ -4794,8 +4796,8 @@ def _execution_report(
                     fallback_reason=(
                         lifecycle_state if lifecycle_state != "ready" else "none"
                     ),
-                    backend_graph_path=False,
-                    backend_replay_path=False,
+                    backend_graph_path=path in _BACKEND_GRAPH_PATHS,
+                    backend_replay_path=path in _BACKEND_REPLAY_PATHS,
                     zero_arg_eligible=False,
                     persistent_argument_bytes=0,
                     persistent_bounded_control_bytes=0,
@@ -14043,6 +14045,7 @@ class _CudaWhileSubmissionRegion:
         self.nodes = (*before, control, *after)
         self.control = control
         self.last_combined = False
+        self.last_masked = False
         self.policy = None
         # Keep retry/capture state separate from the standalone loop: failed
         # preparation of a prefix must not poison a valid fallback body.
@@ -14076,6 +14079,7 @@ class _CudaWhileSubmissionRegion:
         ):
             control._last_report = None
             self.last_combined = True
+            self.last_masked = False
             return
         self.last_combined = False
         # The masked route and a declined combined capture both execute
@@ -14083,8 +14087,20 @@ class _CudaWhileSubmissionRegion:
         for node in self.nodes:
             if node is control:
                 node.run_for_submission(context, temporaries, trial=trial)
+                self.last_masked = trial is not None and not trial.disabled
             else:
                 node.run(context, temporaries)
+
+    def control_path(self):
+        # A completed batch may already have chosen the next route. Attribute
+        # the submission just executed, never that pending decision.
+        if self.last_combined:
+            cache = self.control._native_region_jit_cache
+        elif self.last_masked:
+            cache = self.control._trial_masked_cache
+        else:
+            cache = self.control._native_jit_cache
+        return cache._debug_graph_stats(False)["last_path"]
 
 
 def _control_policy_for_submission(spec, executable):
@@ -21942,15 +21958,19 @@ class Graph:
             definition = self._execution_definition
             if lifecycle_state == "ready" and instance_kind == "observation_replay":
                 definition = self._latest_instance._backend_executable.execution_definition(definition)
-            elif (
-                lifecycle_state == "ready"
-                and self._latest_instance._executable is not None
-                and self._latest_instance._executable.last_snapshot_skipped
-            ):
-                definition = dict(definition, nodes=tuple(
-                    dict(node, skipped=True) if node["kind"] == "observation" else node
-                    for node in definition["nodes"]
-                ))
+            elif lifecycle_state == "ready" and self._latest_instance._executable is not None:
+                executable = self._latest_instance._executable
+                if executable.last_snapshot_skipped or self._control_policy is not None:
+                    nodes = list(definition["nodes"])
+                    for i, node in enumerate(nodes):
+                        if node["kind"] == "observation" and executable.last_snapshot_skipped:
+                            nodes[i] = dict(node, skipped=True)
+                        elif node["kind"] == "while" and self._control_policy is not None:
+                            for region in executable.last_regions:
+                                if isinstance(region, _CudaWhileSubmissionRegion):
+                                    nodes[i] = dict(node, control_path=region.control_path())
+                                    break
+                    definition = dict(definition, nodes=tuple(nodes))
             return _execution_report(
                 definition,
                 self._execution_arch,

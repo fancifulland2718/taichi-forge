@@ -191,6 +191,9 @@ def test_switch_and_decline_never_repeat_prefix_or_condition(monkeypatch, declin
         assert args["starts"][None] == i
         assert args["checks"][None] == total + i
         assert args["predicate"][None] == int(limit > 8)
+        segment = next(s for s in graph.execution_stats().segments if s.kind == "while")
+        assert segment.last_path.startswith("cuda_masked_") == (not decline)
+        assert segment.backend_graph_path
     assert policy.disabled == decline
     assert control._trial_masked_cache is not None
     graph.close()
