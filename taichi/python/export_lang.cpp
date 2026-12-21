@@ -8081,6 +8081,13 @@ void export_lang(py::module &m) {
            &LaunchContextBuilder::set_struct_arg<double>)
       .def("set_arg_external_array_with_shape",
            &LaunchContextBuilder::set_arg_external_array_with_shape)
+      .def("_set_arg_cuda_array",
+           [](LaunchContextBuilder &ctx, const std::vector<int> &arg_id,
+              uintptr_t ptr, uint64 size, const std::vector<int64> &shape) {
+             ctx.set_arg_external_array_with_shape(arg_id, ptr, size, shape, 0);
+             ctx.set_array_device_allocation_type(
+                 arg_id, LaunchContextBuilder::DevAllocType::kCudaDevicePointer);
+           })
       .def("set_arg_external_array_fortran",
            &LaunchContextBuilder::set_arg_external_array_fortran)
       .def("set_arg_argpack", &LaunchContextBuilder::set_arg_argpack)

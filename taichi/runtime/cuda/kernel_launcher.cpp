@@ -1773,8 +1773,11 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
       grad_ptr_idx.push_back(TypeFactory::GRAD_PTR_POS_IN_NDARRAY);
 
       auto grad_ptr = ctx.array_ptrs[grad_ptr_idx];
-      if (ctx.device_allocation_type[key] ==
-          LaunchContextBuilder::DevAllocType::kNone) {
+      const auto allocation_type = ctx.device_allocation_type[key];
+      const bool cuda_borrow =
+          allocation_type == LaunchContextBuilder::DevAllocType::kCudaDevicePointer;
+      if (allocation_type == LaunchContextBuilder::DevAllocType::kNone ||
+          cuda_borrow) {
         // External array
         // Note: assuming both data & grad are on the same device
         if (on_cuda_device(data_ptr)) {
@@ -1782,6 +1785,8 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
           device_ptrs[data_ptr_idx] = data_ptr;
           device_ptrs[grad_ptr_idx] = grad_ptr;
         } else {
+          TI_ERROR_IF(cuda_borrow,
+                      "Strict CUDA borrowing requires CUDA device memory");
           device_ptrs[data_ptr_idx] = stage_host_span(data_ptr, arr_sz);
           device_ptrs[grad_ptr_idx] = stage_host_span(grad_ptr, arr_sz);
         }
