@@ -10,6 +10,7 @@ import json
 import zlib
 from collections.abc import Mapping
 from copy import copy
+from functools import lru_cache
 
 
 _SECTIONS = ("admission", "dependencies")
@@ -57,12 +58,10 @@ def encode_manifest(manifest):
     """Select compact storage when its table and references pay for themselves."""
     fragments = {}
     recipes = {}
-    original = zlib.compressobj(1)
-    original_size = 0
+    retained = {}
     references = []
 
     def encode_table(records, sections):
-        nonlocal original_size
         headers = {}
         lazy = isinstance(records, _EntryRecords)
         for symbol, entry in (records.headers if lazy else records).items():
@@ -71,7 +70,15 @@ def encode_manifest(manifest):
             header = entry.copy()
             for field in sections:
                 section = entry.get(field)
+                source = None
                 if lazy and type(section) is int:
+                    # Entries and logical bindings may share a pool. Independent
+                    # relink inputs can also use the same number for different rules.
+                    source = (id(records._recipes), section)
+                    if source in retained:
+                        header[field] = retained[source]
+                        references.append(header[field])
+                        continue
                     # Retained declarations already have ordered fragments.
                     pieces = records.pieces(section)
                 elif isinstance(section, dict) and section:
@@ -85,7 +92,8 @@ def encode_manifest(manifest):
                 index = recipes.setdefault(recipe, len(recipes))
                 header[field] = index
                 references.append(index)
-                original_size += len(original.compress("".join(pieces).encode("ascii")))
+                if source is not None:
+                    retained[source] = index
             headers[symbol] = header
         return headers
 
@@ -96,7 +104,19 @@ def encode_manifest(manifest):
         return materialize_manifest(manifest)
     pool = dict(version=manifest["version"], fragments=list(fragments), recipes=[list(recipe) for recipe in recipes])
     storage_cost = len(zlib.compress(_json({_POOL: pool, "references": references}).encode("ascii"), 1))
-    if storage_cost >= original_size + len(original.flush()):
+    # Preserve the original, order-sensitive compression comparison. Cache
+    # only a small working set of joined rules and stop once compact wins.
+    @lru_cache(maxsize=8)
+    def encoded(index):
+        return "".join(pool["fragments"][i] for i in pool["recipes"][index]).encode("ascii")
+
+    original = zlib.compressobj(1)
+    original_size = 0
+    for index in references:
+        original_size += len(original.compress(encoded(index)))
+        if original_size > storage_cost:
+            break
+    if original_size <= storage_cost and storage_cost >= original_size + len(original.flush()):
         return materialize_manifest(manifest)
     return {**manifest, **tables, "version": _STORAGE_VERSION, _POOL: pool}
 

@@ -89,3 +89,36 @@ def test_binding_recipes_share_rules_without_sharing_mutable_state():
     row["captures"][0]["dtype"] = "i32"
     with pytest.raises(ValueError, match="numerical parameter contract"):
         _entry_contract(manifest, "0")
+
+
+def test_retained_rules_are_remapped_once_per_pool(monkeypatch):
+    from collections import Counter
+    from taichi_forge_runtime.aot import _package_manifest as storage
+
+    def package(prefix):
+        rule = {"paths": {prefix + str(k): [k] for k in range(400)}}
+        entries = {str(i): dict(admission=rule) for i in range(64)}
+        bindings = {"alias": dict(code="1", admission=rule)}
+        return dict(version=98, entries=entries, entry_bindings=bindings)
+
+    left, right = package("a"), package("b")
+    first = decode_manifest(encode_manifest(left))
+    second = decode_manifest(encode_manifest(right))
+    pieces = storage._EntryRecords.pieces
+    visits = Counter()
+
+    def count(table, index):
+        visits[id(table._recipes), index] += 1
+        return pieces(table, index)
+
+    monkeypatch.setattr(storage._EntryRecords, "pieces", count)
+    first["entries"].headers["0"]["definition"] = "edited"
+    left["entries"]["0"]["definition"] = "edited"
+    assert encode_manifest(first) == encode_manifest(left)
+    assert list(visits.values()) == [1]
+    visits.clear()
+    first["entry_bindings"] = second["entry_bindings"]
+    left["entry_bindings"] = right["entry_bindings"]
+    assert encode_manifest(first) == encode_manifest(left)
+    assert list(visits.values()) == [1, 1]
+    assert not first["entries"]._cache and not first["entry_bindings"]._cache
