@@ -6,7 +6,8 @@ that reduction mandatory. The masked control unrolls the same level kernels.
 Each p50/p95 vector reports submission and completion per traversal, wait
 per batch and full cycle per traversal including the final display poll, in
 microseconds. The dedicated device window disables capture. Level slots are
-logical ranges, not hardware thread or queue counters.
+the loop domains for logically executed levels. Unrolled slots additionally
+include masked steps after overflow. Neither counts physical GPU threads.
 """
 import argparse
 import json
@@ -45,7 +46,7 @@ def finish(generation: S, depth: S, active: S, status: S, history: V):
     generation[None] += 1
 
 
-def kernels(side):
+def kernels(side, dynamic_range=False):
     size = side * side
 
     @ti.kernel
@@ -76,7 +77,7 @@ def kernels(side):
 
     @ti.kernel
     def expand(distance: V, queue: V, counts: V, depth: S, active: S, limit: S, status: S):
-        for i in range(size):
+        for i in range(active[None] if ti.static(dynamic_range) else size):
             if i < active[None] and status[None] == 0:
                 current = depth[None] % 2
                 node = queue[size * current + i]
@@ -203,6 +204,7 @@ def main():
     p.add_argument("--rounds", type=int, default=16)
     p.add_argument("--period", type=int, default=8)
     p.add_argument("--schedule", choices=("mixed", "short", "long"), default="mixed")
+    p.add_argument("--device-range", action="store_true", help="Read the expansion bound from the active frontier")
     a = p.parse_args()
     if a.side < 4 or min(a.samples, a.rounds, a.budget) < 1 or a.period < 0:
         p.error("use positive sizes, a side of at least four and a nonnegative period")
@@ -210,7 +212,7 @@ def main():
     schedule = dict(mixed=[0, 1, 2, 3, 4, 5, 6], short=[0, 3, 4], long=[1, 2, 1])[a.schedule]
     refs = [reference(a.side, a.budget, k) for k in schedule]
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
-    ops = kernels(a.side)
+    ops = kernels(a.side, a.device_range)
     modes = ["hand", "control", "masked", "probe", "retained", "reader"]
     cases, times, rows = {}, {}, {}
     delivered = {mode: [] for mode in modes}
@@ -306,9 +308,10 @@ def main():
         # Each reached cell except the unexpanded terminal frontier was
         # processed once. On overflow the sole expanded point is the seed.
         useful = 1 if status else terminal[3] - active
+        logical = useful if a.device_range else depth * a.side**2
+        extra = (a.budget - depth) * (active if a.device_range else a.side**2)
         work.append(dict(kind=kind, depth=depth, active=active, overflow=status,
-                         expanded=useful, level_slots=depth * a.side**2,
-                         unrolled_slots=a.budget * a.side**2))
+                         expanded=useful, level_slots=logical, unrolled_slots=logical + extra))
     print(json.dumps(dict(config=vars(a), work=work, rows=rows), indent=2))
 
 
