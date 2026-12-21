@@ -220,3 +220,33 @@ def test_scoped_conversion_follows_the_current_owner_and_keeps_old_aliases():
             reads=(source,), writes=(ti.ndarray(ti.f32, 16, needs_grad=True),)
         ):
             pytest.fail("invalid second argument must prevent entry")
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_forge_spectral_update_between_two_external_transforms():
+    torch = _torch()
+
+    @ti.kernel
+    def attenuate(z: ti.types.ndarray(ti.math.vec2, 2)):
+        for i, j in z:
+            if j > 0:
+                z[i, j] *= 0.25
+
+    # The zero-frequency column is the row mean. A real FFT represents
+    # the other frequencies with pairs of contiguous floats.
+    shape = (16, 32)
+    source = ti.ndarray(ti.f32, shape)
+    spectrum = ti.ndarray(ti.math.vec2, (16, 17))
+    output = ti.ndarray(ti.f32, shape)
+    alias = _view(source)
+    signal = torch.arange(512, dtype=alias.dtype, device=alias.device).view(shape)
+    alias.copy_(signal)
+    first, second = torch.cuda.Stream(), torch.cuda.Stream()
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(first), pipe.access(reads=(source,), writes=(spectrum,)) as (x, packed):
+            torch.fft.rfft2(x, out=torch.view_as_complex(packed))
+        pipe.launch_batch([(attenuate, (spectrum,))])
+        with torch.cuda.stream(second), pipe.access(reads=(spectrum,), writes=(output,)) as (packed, y):
+            torch.fft.irfft2(torch.view_as_complex(packed), s=shape, out=y)
+    expected = signal * 0.25 + signal.mean(dim=1, keepdim=True) * 0.75
+    torch.testing.assert_close(_view(output), expected, atol=1e-4, rtol=1e-5)
