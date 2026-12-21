@@ -4780,7 +4780,7 @@ def _execution_report(
                     )
                 )
             )
-            if lifecycle_state == "ready" and kind == "while":
+            if lifecycle_state == "ready" and kind in ("while", "structured_sequence"):
                 path = node.get("control_path", path)
             segments.append(
                 GraphExecutionSegmentReport(
@@ -14115,8 +14115,12 @@ def _control_policy_for_submission(spec, executable):
         or spec.structured_control_count != 1
         or spec.native_count or spec.lifetime_leases or spec.temporary_actions
         or getattr(spec, "_complete_recipe_id", None) is not None
-        or not all(isinstance(n, (_CompiledCGraphNode, _CompiledObservationGraphNode, _CompiledWhileGraphNode))
-                   for n in spec.nodes)
+        # A semantic sequence is transparent only if the existing native
+        # planner reduced the entire step to one region. This excludes host
+        # actions, nested control and any other surviving boundary.
+        or (len(executable._cuda_submission_regions) != 1
+            and not all(isinstance(n, (_CompiledCGraphNode, _CompiledObservationGraphNode, _CompiledWhileGraphNode))
+                        for n in spec.nodes))
         or impl.current_cfg().debug or impl.current_cfg().kernel_profiler
     ):
         return None
@@ -21988,13 +21992,20 @@ class Graph:
                 definition = self._latest_instance._backend_executable.execution_definition(definition)
             elif lifecycle_state == "ready" and self._latest_instance._executable is not None:
                 executable = self._latest_instance._executable
-                if executable.last_snapshot_skipped or self._control_policy is not None:
+                regions = executable.last_regions
+                # Only attribute a semantic container if a single executed
+                # region covered the whole payload, including parent work.
+                single = (len(regions) == 1 and isinstance(regions[0], _CudaWhileSubmissionRegion)
+                          and regions[0].last_combined)
+                if executable.last_snapshot_skipped or self._control_policy is not None or single:
                     nodes = list(definition["nodes"])
                     for i, node in enumerate(nodes):
                         if node["kind"] == "observation" and executable.last_snapshot_skipped:
                             nodes[i] = dict(node, skipped=True)
+                        elif single and node["kind"] in ("while", "structured_sequence"):
+                            nodes[i] = dict(node, control_path=regions[0].control_path())
                         elif node["kind"] == "while" and self._control_policy is not None:
-                            for region in executable.last_regions:
+                            for region in regions:
                                 if isinstance(region, _CudaWhileSubmissionRegion):
                                     nodes[i] = dict(node, control_path=region.control_path())
                                     break

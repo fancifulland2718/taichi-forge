@@ -153,6 +153,11 @@ def test_cuda_while_region_telemetry_and_invalidation():
     graph = _build_step(4, embedded=True)
     arguments = _arguments([0, 2, 5, -1])
     graph.submit(arguments).wait()
+    embedded, publish = graph.execution_stats().segments
+    assert embedded.last_path == publish.last_path
+    assert embedded.last_path == "cuda_capture"
+    graph.submit(arguments).wait()
+    assert graph.execution_stats().segments[0].last_path == "cuda_exact_replay"
     # Telemetry retains before/after snapshots at the original boundaries.
     report = graph.submit(arguments, telemetry="summary").telemetry()
     assert len(report.regions) == 1
@@ -260,12 +265,13 @@ def test_cuda_while_region_field_dependencies_and_vector_control():
         graph.submit(arguments)
 
 
+@pytest.mark.parametrize("embedded", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_masked_region_reduction_and_rebinding(monkeypatch):
+def test_masked_region_reduction_and_rebinding(monkeypatch, embedded):
     _require_conditional()
     if not dict(ti_core.cuda_conditional_graph_capabilities())["internal_masked_graph_available"]:
         pytest.skip("CUDA masked graphs are unavailable")
-    graph = _build_step(4, lowering_mode="auto", maskable=True)
+    graph = _build_step(4, embedded=embedded, lowering_mode="auto", maskable=True)
     policy = graph._control_policy
     begin = policy.begin
 
@@ -288,13 +294,17 @@ def test_masked_region_reduction_and_rebinding(monkeypatch):
         before = ti.runtime.stats().submission.graph_backend_submissions
         graph.submit(bound).wait()
         assert ti.runtime.stats().submission.graph_backend_submissions == before + 1
-        path = graph.execution_stats().segments[0].last_path
+        segments = graph.execution_stats().segments
+        path = segments[0].last_path
         assert path.startswith("cuda_masked_")
+        assert segments[-1].last_path == path
+        if embedded:
+            assert segments[0].kind == "structured_sequence"
         values = np.minimum(args["targets"].to_numpy(), 16)
         count = (int(values.max()) + 3) // 4
         assert args["counter"][None] == count
         assert args["predicate"][None] == int(args is old)
-        np.testing.assert_array_equal(args["result"].to_numpy(), values * args["scale"] + count)
+        np.testing.assert_array_equal(args["result"].to_numpy(), values * args["scale"] + count + 1000 * embedded)
         if args is old:
             old_output = args["result"].to_numpy()
         else:
