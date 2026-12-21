@@ -127,7 +127,23 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 
 ### 检索和交付索引库（实验性）
 
-在构建机上使用匹配的 Runtime，从已经完成的第 2 版统一库生成独立目录。原统一库可继续用于增量生产、对照和回退。目标目录须为新路径。
+在构建机上使用匹配的 Runtime，任选以下一种方式生成独立目录。目标目录须为新路径。常规导出的默认格式保持不变。
+
+**直接构建。** 让构建进程可以导入上文的示例模块。生产端在本次构建中共享已完成的捕获记录，直接写出索引，无需先生成统一库交付目录。
+
+```python
+import small_engine
+from taichi_forge_build import export_indexed_library
+
+export_indexed_library(
+    small_engine, "dist/indexed", source_root="src",
+    arch=["x64"], build_cache="build/indexed-cache",
+)
+```
+
+修改后在新进程中使用同一缓存和新的输出路径。保留之前的输出目录，以便校验后复用整包。若还有其他配方输入，使用 `FrozenBuildCache.for_unified` 声明。构建请求区分存储格式。仅修改 Host 调用实参时，可能只需更新 Host 文件和来源记录。类型兼容的函数改动可以更新归档和来源记录，保留调用入口的定义。绑定改变时可能需要重编调用方。局部编译可使用临时统一库切片。局部更新不成立时，生产端可回退到完整构建。设置 `TI_AOT_BUILD_LOG=1` 可以区分这些路径。
+
+**迁移旧包。** 已有完整的第 2 版统一库时，也可以直接从它发布索引库。保留原目录用于对照和回退。
 
 ```python
 from taichi_forge_build import publish_indexed_library
@@ -151,7 +167,7 @@ print(entry["implementations"], entry["contracts"])
 
 描述文件通过摘要引用八个分区。定义按顺序引用共享的参数和捕获槽位，逻辑绑定保留各自的覆盖项。打开时校验文件，源码发现信息保持压缩。读取 `package.manifest` 会展开完整的可变清单，可能明显增加内存占用。
 
-更新时，从新完成的统一库发布到另一个新路径，传入 `previous="dist/indexed"`。发布器逐个比较旧分区与本次序列化记录，缺失或损坏的部分重新生成。仍需读取统一清单、核对还原结果并复制交付文件。新目录可独立消费，确认消费者切换后即可移除旧发行目录。若输入只是局部编译切片，转换无法补齐缺少的应用模块。
+更新迁移得到的发行目录时，从新完成的统一库发布到另一个新路径，传入 `previous="dist/indexed"`。发布器逐个比较旧分区与本次序列化记录，缺失或损坏的部分重新生成。仍需读取统一清单、核对还原结果并复制交付文件。新目录可独立消费，确认消费者切换后即可移除旧发行目录。若输入只是局部编译切片，转换无法补齐缺少的应用模块。
 
 ### x64、CUDA 和 Vulkan 共用一个 LLVM 库
 

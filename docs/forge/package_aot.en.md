@@ -127,7 +127,23 @@ See [Producing and consuming a package](#producing-and-consuming-a-package) for 
 
 ### Inspect and deliver an indexed library (experimental)
 
-Use a completed unified version 2 directory as the authoritative input. Keep it for the producer, comparison and fallback. Publish to a fresh sibling directory on a build machine with the matching runtime.
+Choose one of the following paths on a build machine with a matching runtime. Both write a self-contained indexed directory at a fresh path. The regular export defaults are unchanged.
+
+**Direct build.** Make the example module above importable. The producer shares completed capture records within this build and writes the index directly. It needs no intermediate unified distribution.
+
+```python
+import small_engine
+from taichi_forge_build import export_indexed_library
+
+export_indexed_library(
+    small_engine, "dist/indexed", source_root="src",
+    arch=["x64"], build_cache="build/indexed-cache",
+)
+```
+
+For a subsequent edit, run in a fresh process with the same cache and a new output path. Retain previous outputs for verified whole-package hits. Declare additional recipe inputs with `FrozenBuildCache.for_unified` when required. Storage format is part of the request. A Host argument change can update only Host files and provenance. A compatible typed edit can update the archive and provenance while preserving the caller definitions. A changed binding can require rebuilding callers. The selected compiler may use a temporary unified slice. If a local update is declined, the producer can rebuild the full package. Set `TI_AOT_BUILD_LOG=1` to distinguish those paths.
+
+**Migration.** If you already have a complete unified version 2 directory, keep it for comparison and rollback and publish from it instead.
 
 ```python
 from taichi_forge_build import publish_indexed_library
@@ -151,7 +167,7 @@ For a method, pass the concrete schema name as `owner=` to inspect target layout
 
 The descriptor addresses eight sections by digest. Definitions use ordered references to shared argument and capture slots. Logical bindings retain their overrides. Opening verifies the payloads and keeps source discovery data compressed until `package.manifest` is requested. That property materializes the complete mutable view and may use substantially more memory.
 
-To update, publish a completed export to another fresh path with `previous="dist/indexed"`. Publication checks each previous section against the new serialized records and regenerates missing or damaged objects. It still reads the unified manifest, checks the round trip and copies the payloads. The new directory is self-contained. Retire an older distribution only after consumers have switched. Publishing an incomplete producer slice cannot supply missing application modules.
+To update a migrated distribution, publish a completed export to another fresh path with `previous="dist/indexed"`. Publication checks each previous section against the new serialized records and regenerates missing or damaged objects. It still reads the unified manifest, checks the round trip and copies the payloads. The new directory is self-contained. Retire an older distribution only after consumers have switched. Publishing an incomplete producer slice cannot supply missing application modules.
 
 ### One LLVM library for x64, CUDA and Vulkan
 
