@@ -172,3 +172,93 @@ def test_dense_tensor_reuse_boundaries(effect):
         expected += 3
     np.testing.assert_array_equal(out.to_numpy(), -7 if effect == "offset" else expected)
     np.testing.assert_array_equal(v.to_numpy()[:n], expected)
+
+
+@pytest.mark.parametrize("dtype", [ti.i32, ti.f32])
+@test_utils.test(arch=ti.vulkan, compile_tier="fast", advanced_optimization=False, offline_cache=False)
+def test_unrolled_dense_reads_across_independent_atomics(tmp_path, dtype):
+    n = 257
+    src = ti.Vector.field(3, dtype, n)
+    grid = ti.Vector.field(3, dtype, n)
+    a = np.arange(3 * n, dtype=np.int32).reshape(n, 3) % 7
+
+    @ti.kernel
+    def scatter():
+        for i in range(n):
+            for j in ti.static(range(5)):
+                grid[(i + j) % n] += src[i] * ti.cast(j + 1, dtype)
+
+    for seed in (0, 13):
+        src.from_numpy((a + seed).astype(np.float32 if dtype == ti.f32 else np.int32))
+        grid.fill(0)
+        scatter()
+        expected = sum((j + 1) * np.roll(a + seed, j, axis=0) for j in range(5))
+        np.testing.assert_array_equal(grid.to_numpy(), expected)
+    # One load per source lane. Each destination still gets its own update.
+    assert _storage_loads(tmp_path, scatter) == 3
+
+
+@pytest.mark.parametrize("effect", ["store", "atomic", "component", "branch", "loop", "index"])
+@test_utils.test(arch=ti.vulkan, compile_tier="fast", advanced_optimization=False, offline_cache=False)
+def test_unrolled_dense_reads_invalidation(effect):
+    n = 257
+    v = ti.Vector.field(2, ti.i32, n * 2)
+    out = ti.Vector.field(2, ti.i32, n)
+
+    @ti.kernel
+    def update():
+        for i in range(n):
+            first = v[i]
+            if ti.static(effect == "store"):
+                v[i] = ti.Vector([3, 4])
+            elif ti.static(effect == "atomic"):
+                ti.atomic_add(v[i % n][1], 9)
+            elif ti.static(effect == "component"):
+                v[i][i & 1] = 4
+            elif ti.static(effect == "branch"):
+                if i & 1:
+                    v[i] = ti.Vector([7, 8])
+            elif ti.static(effect == "loop"):
+                for j in range(2):
+                    v[i][0] += 1
+            if ti.static(effect == "index"):
+                out[i] = first + v[i + n]
+            else:
+                out[i] = first + v[i]
+
+    src = np.arange(4 * n, dtype=np.int32).reshape(2 * n, 2)
+    v.from_numpy(src)
+    update()
+    expected = src[:n].copy()
+    if effect == "store":
+        expected[:] = [3, 4]
+    elif effect == "atomic":
+        expected[:, 1] += 9
+    elif effect == "component":
+        expected[np.arange(n), np.arange(n) & 1] = 4
+    elif effect == "branch":
+        expected[1::2] = [7, 8]
+    elif effect == "loop":
+        expected[:, 0] += 2
+    else:
+        expected = src[n:]
+    np.testing.assert_array_equal(out.to_numpy(), src[:n] + expected)
+
+
+@test_utils.test(arch=ti.vulkan, compile_tier="fast", advanced_optimization=False, offline_cache=False)
+def test_dense_scalar_read_across_store(tmp_path):
+    n = 257
+    src, other, out = (ti.field(ti.i32, n) for _ in range(3))
+
+    @ti.kernel
+    def copy():
+        for i in range(n):
+            other[i] = src[i] + 1
+            out[i] = src[i] - 1
+
+    a = np.arange(n, dtype=np.int32)
+    src.from_numpy(a)
+    copy()
+    np.testing.assert_array_equal(other.to_numpy(), a + 1)
+    np.testing.assert_array_equal(out.to_numpy(), a - 1)
+    assert _storage_loads(tmp_path, copy) == 1

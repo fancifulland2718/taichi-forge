@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <map>
 #include <set>
 #include <typeindex>
 #include <unordered_set>
@@ -62,6 +63,7 @@ class BasicBlockSimplify : public IRVisitor {
   // One still-valid representative per address and result type. An intervening
   // write invalidates all older representatives of that address as well.
   std::unordered_map<Stmt *, std::vector<LoadCandidate>> global_loads_;
+  std::map<std::vector<int>, GlobalPtrStmt *> dense_read_keys_;
 
   BasicBlockSimplify(Block *block,
                      std::set<int> &visited,
@@ -115,6 +117,7 @@ class BasicBlockSimplify : public IRVisitor {
     // A no-op iteration does not need to rebuild any use information.
     uses_.invalidate();
     global_loads_.clear();
+    dense_read_keys_.clear();
     linearized_block_ = false;
     for (int i = 0; i < (int)block->statements.size(); i++) {
       current_stmt_id = i;
@@ -224,18 +227,64 @@ class BasicBlockSimplify : public IRVisitor {
     return nullptr;
   }
 
+  static GlobalPtrStmt *direct_dense_ptr(Stmt *addr) {
+    auto *ptr = addr->cast<GlobalPtrStmt>();
+    if (!ptr || !ptr->snode->is_place() || !ptr->snode->is_path_all_dense ||
+        ptr->snode->is_bit_level || ptr->is_cell_access ||
+        ptr->is_bit_vectorized || !ptr->snode->parent)
+      return nullptr;
+    auto dt = ptr->ret_type.ptr_removed();
+    if (dt->is<TensorType>())
+      dt = dt.get_element_type();
+    if (dt != ptr->snode->dt || (dt != PrimitiveType::f32 &&
+                                 dt != PrimitiveType::i32 &&
+                                 dt != PrimitiveType::u32))
+      return nullptr;
+    return ptr;
+  }
+
+  // Unrolling creates fresh GlobalPtrStmts for the same field and SSA
+  // indices. Share only the lookup key, never rewrite an activating pointer.
+  GlobalPtrStmt *dense_read_key(GlobalLoadStmt *load) {
+    if (config.arch != Arch::vulkan || config.advanced_optimization ||
+        config.debug || config.opt_level == 0 || !block->parent_stmt() ||
+        !block->parent_stmt()->is<OffloadedStmt>())
+      return nullptr;
+    auto *ptr = direct_dense_ptr(load->src);
+    if (!ptr || ptr->ret_type.ptr_removed() != load->ret_type)
+      return nullptr;
+    std::vector<int> key{ptr->snode->id};
+    for (auto *index : ptr->indices)
+      key.push_back(index->instance_id);
+    return dense_read_keys_.emplace(std::move(key), ptr).first->second;
+  }
+
+  static bool independent_dense_write(GlobalPtrStmt *read, Stmt *stmt) {
+    Stmt *dest = nullptr;
+    if (auto *atomic = stmt->cast<AtomicOpStmt>())
+      dest = atomic->dest;
+    else if (auto *store = stmt->cast<GlobalStoreStmt>())
+      dest = store->dest;
+    auto *write = dest ? direct_dense_ptr(dest) : nullptr;
+    // A whole tensor can span sibling places. Keep every write within
+    // the same parent, including writes to individual components, a fence.
+    return write && write->snode->parent != read->snode->parent;
+  }
+
   void visit(GlobalLoadStmt *stmt) override {
     if (auto *value = updated_dense_tensor(stmt)) {
       replace_usages(stmt, value);
       modifier.erase(stmt);
       return;
     }
-    auto &candidates = global_loads_[stmt->src];
+    auto *dense = dense_read_key(stmt);
+    auto &candidates = global_loads_[dense ? dense : stmt->src];
     for (auto &candidate : candidates) {
       if (candidate.load->ret_type != stmt->ret_type) {
         continue;
       }
-      bool has_store = is_done(stmt) || candidate.load->src != stmt->src;
+      bool has_store = is_done(stmt) ||
+                       (!dense && candidate.load->src != stmt->src);
       // Reused loads extend the checked interval. Never rescan its prefix on
       // the next load; this state is discarded after every delayed IR edit.
       for (int j = candidate.checked_through + 1;
@@ -246,7 +295,8 @@ class BasicBlockSimplify : public IRVisitor {
                                         intervening->is<MatrixOfGlobalPtrStmt>();
           has_store = intervening->is_container_statement() ||
                       (intervening->has_global_side_effect() &&
-                       !abstract_pointer);
+                       !abstract_pointer &&
+                       !(dense && independent_dense_write(dense, intervening)));
         } else {
           has_store = irpass::analysis::any_statement(intervening, [&](Stmt *s) {
             if (auto store = s->cast<GlobalStoreStmt>())

@@ -96,6 +96,18 @@ search. The initial read and field store are preserved. Plain overwrites
 keep the original reload path. Remaining reads and writes still
 go through the usual coherence and dispatch dependency analysis.
 
+## Repeated dense reads in fast Vulkan kernels
+
+Static loop expansion can create a new global pointer at every use of a
+particle field. Before lowering, the non-advanced Vulkan path matches an
+exact field, SSA index tuple and load type in the outer offloaded block.
+For direct dense f32, i32 and u32 accesses it can reuse a read across
+stores and atomic updates under a different dense parent. Siblings may
+be components of the same tensor and remain conservative. Control flow,
+unknown side effects and indirect writes end reuse. The pass preserves
+the first load and all atomic instructions, including their return values.
+Debug and unoptimized compilation keep the existing lookup policy.
+
 ## Historical measurements on RTX 4060 Laptop
 
 Windows, RTX 4060 Laptop, driver 621.47, Vulkan only, offline cache off.
