@@ -33,12 +33,15 @@ Use the documentation at your release tag for version-specific API details.
 
 Forge 0.7.3 brings shared mesh, curve and differential geometry tools to simulation and rendering. Unified AOT libraries can leave more choices to model preparation and reuse compiled code after local edits. Execution diagnostics distinguish host submission, Graph replay and device work.
 
+[Detailed changelog](changelog_0_7_3.en.md) · [Commit index](changes_0_7_3.md)
+
 ### Geometry, meshes and numerics
 
 - **Meshes and spatial queries.** [`ti.geometry`](geometry_integration.md) brings together Mesh, cell connectivity and position bindings while retaining `ti.Mesh`. Bulk transfers of reordered fields preserve logical vertex order. Fixed topologies can reuse surface extraction, triangle bindings, material interpolation and load transfer. Closest-point, finite ray and occlusion queries can use a Morton BVH. Refit the bounds after moving vertices.
 - **Curve and surface differentials.** [`ti.geometry.curve`](geometry_integration.md#discrete-curves) provides oriented 3D segments, turning vectors and their forward and reverse products. At a straight segment the vector remains differentiable although the unsigned angle has no unique derivative. `turning_angle` remains available. [Signed dihedrals](geometry_integration.md#local-geometry) distinguish raw and relative angle branches. Principal stretches recover the smaller stretch from the area and the larger stretch.
 - **Projection and sampling.** New tools cover fixed-side cylinder paths, forward lens distortion, perspective correction, box intervals, grid rays and trilinear interpolation. Local projections can explicitly select double precision. Inverse projection, sliding, Tri3 and hinge caches, and world surfaces remain [experimental](geometry_integration.md#experimental-geometry-inventory). Terrain, convex decomposition and continuous collision research includes internal prototypes. See the [geometry guide](geometry_integration.md#other-opt-in-functions) for scope.
 - **Numerical tools.** Kernels can reuse [rotations and poses](rotation.md), [small matrix operators](small_operators.md) and stable increments. These include scalar-first quaternions, fixed-size factorizations and solves, signed SVD, quadratic roots and small changes to norms and determinants.
+- **Precision and autodiff.** Two explicit rounding rules handle ties. Fixes cover complex arithmetic, integer remainder, bit operations, negative bases with integral exponents and small matrices at extreme scales. Tape preserves value arguments and changed ArgPacks. Repeated reverse passes and branch gradients are corrected. Vulkan adds loop histories for reverse mode, 64-bit random words and double sampling. Seed mixing has changed, so sequences may differ after upgrading.
 
 ### Sparse solvers, parallel algorithms and Graphs
 
@@ -46,6 +49,7 @@ Forge 0.7.3 brings shared mesh, curve and differential geometry tools to simulat
 - New operations cover workgroup scans, whole-run and partial-prefix reservations on device worklists, batched vector-row packing and grouped reductions. CUDA reductions and Vulkan scans, radix sorting and sparse node recycling have been updated. Vulkan selects eligible paths according to device subgroup capabilities.
 - Vulkan prefix sums and Graph radix sorting no longer assume 32-lane subgroups. Devices without native floating-point atomic add can also run f32 scatter-add and grouped sums on the GPU. See [native algorithms](native_algorithms.en.md) for ordinary and standalone AOT paths. Dedicated `GraphBuilder` recipes for `reduce`, `segmented_scan`, `segmented_reduce` and `keyed_reduce` still require CUDA.
 - Graphs and frozen plans track array signatures, task parameters and resource lifetimes. Fixes cover sparse Graph reuse, dynamic extent binding and retirement during asynchronous submission. Borrowed objects keep required parents alive.
+- Fixed residual verification at batched CG completion and BiCGSTAB warm starts. Vulkan Graphs can run eligible flat branches and masked loops on device. Synchronous CUDA host uploads complete before nonblocking Graph consumers run.
 
 ### JIT, AOT and standalone deployment
 
@@ -56,11 +60,12 @@ Forge 0.7.3 brings shared mesh, curve and differential geometry tools to simulat
 - Fixed a Vulkan shader compilation failure when a conditional branch calls an empty helper in a unified AOT library. Live assignments in the same branch are preserved.
 - For eligible incremental builds, the exporter relinks affected callers when you extract or rename a local device helper in a bound kernel family.
 
-### Window input
+### Window input and graphics
 
 - GGUI events expose the device, physical code, scancode and modifier state at the time of the event. More function keys, keypad keys and mouse buttons are available. Opt in to text and repeated keys with `window.set_input_events(text=True, repeat=True)`.
 - If `window.show()` polls events for your loop, call `window.get_events(poll=False)` once per frame to avoid polling twice. Use `window.is_pressed()` for continuous movement.
 - Fixed the lifetime of the Linux display connection when a visible window follows a headless Vulkan session.
+- Fixed widget retention and depth readback on compatible resizes, particle projection, texture channels and upload ordering. PIL uploads and NumPy vertex staging for direct raster passes are available.
 
 ### Backend reliability and diagnostics
 

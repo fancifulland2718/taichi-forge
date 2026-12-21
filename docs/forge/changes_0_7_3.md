@@ -1,0 +1,553 @@
+# Taichi Forge 0.7.3 · 提交索引 / Commit index
+
+[中文变更记录](changelog_0_7_3.zh.md) · [English changelog](changelog_0_7_3.en.md)
+
+从 0.7.2 标签到 0.7.3 Runtime 源码的全部 545 个提交，含合并、测试和文档。标题保留原文。发行标签还包含本次文档汇总，见[标签对比](https://github.com/fancifulland2718/taichi-forge/compare/forge-v0.7.2...forge-v0.7.3)。
+
+All 545 commits from the 0.7.2 tag through the 0.7.3 Runtime source, including merges, tests and documentation. Titles follow the original commits. The [tag comparison](https://github.com/fancifulland2718/taichi-forge/compare/forge-v0.7.2...forge-v0.7.3) also includes this documentation update.
+
+- [fa1cd36251](https://github.com/fancifulland2718/taichi-forge/commit/fa1cd36251c1ef2a24d78fb22a70d3eb3e01896b) Document the full scope of the 0.7.2 release
+- [c7b83365dc](https://github.com/fancifulland2718/taichi-forge/commit/c7b83365dc72a2e1e33cf0b1fd0e1e283c3ccb2a) Support transactional rebinding of independent AOT owner sequences
+- [0eea6066cc](https://github.com/fancifulland2718/taichi-forge/commit/0eea6066cc76a41680383cfaf4d34bf1315d44b4) Preserve AOT owner identities required by typed host sequences
+- [f4ae49c194](https://github.com/fancifulland2718/taichi-forge/commit/f4ae49c194dff3450d5abacb82a916f3d12577a9) Preserve static exclusions shared across target domains
+- [1c37ec0442](https://github.com/fancifulland2718/taichi-forge/commit/1c37ec0442b62eacd779de5c830519095ff837ad) Prune static choices ruled out by any declared boolean guard
+- [bb37f536fb](https://github.com/fancifulland2718/taichi-forge/commit/bb37f536fbfc9771524808deacf0593e0f975270) Honor static exclusions within fixed AOT layouts
+- [03fc204b08](https://github.com/fancifulland2718/taichi-forge/commit/03fc204b084239e7bfb36a2531e3e31670a13ef0) Relink complete method families after helper configuration changes
+- [332143dc7e](https://github.com/fancifulland2718/taichi-forge/commit/332143dc7e218992831e0c190877a1e15e3b5b21) Reuse unaffected AOT captures when owner options move to prepare
+- [34e41b56c6](https://github.com/fancifulland2718/taichi-forge/commit/34e41b56c6e8bad35884b131d3fc7f2f13e23959) Relink captured AOT method callers after scalar coefficient edits
+- [34de354ae7](https://github.com/fancifulland2718/taichi-forge/commit/34de354ae7f7475d8a9325706731735e53c5da75) Reuse AOT missing-resource decisions after proven method formula edits
+- [89ce06af8b](https://github.com/fancifulland2718/taichi-forge/commit/89ce06af8b30babf25e1dfb85decc81dfcb1ec60) Pass rank-zero array padding as a typed constant to real functions
+- [0bc2af3ce1](https://github.com/fancifulland2718/taichi-forge/commit/0bc2af3ce125bf54d08f3030d4d171e0ff8b10ab) Compile outlined AOT method bodies from their recorded call interfaces
+- [74738ea670](https://github.com/fancifulland2718/taichi-forge/commit/74738ea6708562d547c6d64b7c28785cafe84540) Update outlined AOT methods without relinking their callers
+- [94a1f797f7](https://github.com/fancifulland2718/taichi-forge/commit/94a1f797f77099aa8c411be1be732cc954afad4c) Generalize BSR block operations and support nonsymmetric block preconditioning
+- [f59b36461e](https://github.com/fancifulland2718/taichi-forge/commit/f59b36461e6a007b4154bb670cf0ceb7c083beed) Align CUDA library discovery and the warp instruction PTX target
+- [87f356d85e](https://github.com/fancifulland2718/taichi-forge/commit/87f356d85e8d7242252acf6b9874c19f1c8cfbe7) Prepare the paired 0.7.3 release candidate
+- [2fd783214a](https://github.com/fancifulland2718/taichi-forge/commit/2fd783214a8160a73222e82a86e944e636d33dd8) Document tested sparse-solver hardware and the Radeon pipeline limitation
+- [b91c1f68fe](https://github.com/fancifulland2718/taichi-forge/commit/b91c1f68fe6cd69e0832de61a7698f0f41c5e83c) Keep block inverse pivot bounds data-dependent for Radeon Vulkan
+- [393572b52b](https://github.com/fancifulland2718/taichi-forge/commit/393572b52b598d349ee6737640ab94271b2c86ee) Reject overlapping CPU array bindings that require independent staging
+- [1d3ff615cb](https://github.com/fancifulland2718/taichi-forge/commit/1d3ff615cb69c25e8a0beeb0a6293634bc5c06ef) Propagate Vulkan compute pipeline errors to the requesting caller
+- [6a008d6f47](https://github.com/fancifulland2718/taichi-forge/commit/6a008d6f47dc5fdc507aa097cc776382e616ea14) Preserve AOT owner and per-entry scalar contracts through graph binding
+- [50bb075c5a](https://github.com/fancifulland2718/taichi-forge/commit/50bb075c5a592b791830bad98e94652afc78d8c7) Preserve reads across aliased array arguments on GPU targets
+- [92a3924216](https://github.com/fancifulland2718/taichi-forge/commit/92a3924216e32dc64c4d1146817973a7905dcbd7) Share GPU transfers for equivalent NumPy views
+- [ac7a780934](https://github.com/fancifulland2718/taichi-forge/commit/ac7a7809340294d7c1fc37c09c986af8a26e205b) Report Vulkan creation failures at the originating operation and kernel task
+- [73ae9199bd](https://github.com/fancifulland2718/taichi-forge/commit/73ae9199bda5139f99aaa6ef1ac9baba2ec1bbe3) Preserve Vulkan failures through setup, command recording and submission
+- [f9f54f5203](https://github.com/fancifulland2718/taichi-forge/commit/f9f54f520365d4fca26ca5c905d48a4b94afe7ad) Include task and launch dimensions in CUDA driver errors
+- [49bc671f4e](https://github.com/fancifulland2718/taichi-forge/commit/49bc671f4e47eeb50eaa20850bc34eccc8d47a3d) Report DSL assertion locations and preserve formatted messages on Python 3.14
+- [ecc9ba2599](https://github.com/fancifulland2718/taichi-forge/commit/ecc9ba2599d33ed4837e6d297dedd10f29fe642f) Identify the exported kernel and argument in AOT array ABI errors
+- [59615c6922](https://github.com/fancifulland2718/taichi-forge/commit/59615c69223831745ab6491151713c031b4f6888) Preserve driver errors and unwind failed host transfers
+- [5a59f82a5f](https://github.com/fancifulland2718/taichi-forge/commit/5a59f82a5f8b25cdc8e31e84de251e05aa1a3771) Profile CUDA launches on their submission stream
+- [fe64c77d06](https://github.com/fancifulland2718/taichi-forge/commit/fe64c77d068d71164e66e85af19db79e286d156c) Expose Vulkan probe failures and allow retry
+- [1972b4b114](https://github.com/fancifulland2718/taichi-forge/commit/1972b4b114d31790db21004a07193796416f3cf0) Carry GFX archive validation errors to AOT consumers
+- [0ec809a769](https://github.com/fancifulland2718/taichi-forge/commit/0ec809a7698b1fa9c5778ae5384629390d9473b8) Report LLVM errors during CPU JIT and AOT setup
+- [5e3f22885a](https://github.com/fancifulland2718/taichi-forge/commit/5e3f22885acfd1a37a7ab52a3f377936a7e757dc) Propagate command failures through the CLI entry points
+- [d0fcc32790](https://github.com/fancifulland2718/taichi-forge/commit/d0fcc32790c1b0b07400b231b6d18b90ad8ce932) Report strict Vulkan initialization and optional CUDA provider failures
+- [1401f97fe8](https://github.com/fancifulland2718/taichi-forge/commit/1401f97fe860c18150e2031f6e14ba01d3406b0a) Keep batched solver sessions pending until work is drained
+- [f4b16d80a3](https://github.com/fancifulland2718/taichi-forge/commit/f4b16d80a3c842969b2d00e3ad3358e171c1499e) Avoid reentrant collection and layout mutation during submission
+- [0b29bb23ea](https://github.com/fancifulland2718/taichi-forge/commit/0b29bb23ea7cc6d20fb18ea1ad82cde24aebacb1) Preserve allocation and transfer errors across the device and C APIs
+- [7f3002315e](https://github.com/fancifulland2718/taichi-forge/commit/7f3002315e5dc2b72adf96cc2cd64b5372d2ca94) Distinguish invalid AOT artifacts from retryable device failures
+- [7f8e9ae2fa](https://github.com/fancifulland2718/taichi-forge/commit/7f8e9ae2fadc493142500fde24e71a8d0654668e) Keep the Vulkan allocator alive for quarantined graphics resources
+- [0f0b1a1336](https://github.com/fancifulland2718/taichi-forge/commit/0f0b1a1336e0cf085fda1d0aafdebb6936982d9d) Sample eligible tasks and reuse CUDA event pairs across profiling windows
+- [b75bc56626](https://github.com/fancifulland2718/taichi-forge/commit/b75bc56626892c8b4ea76da437fad10fb30ff66f) Batch Vulkan profiler timestamps within each command list
+- [18fc2d67b9](https://github.com/fancifulland2718/taichi-forge/commit/18fc2d67b94b10815d349254782a9742bfa33e60) Expose unscaled profiler intervals and report partial timing coverage
+- [315375fd4f](https://github.com/fancifulland2718/taichi-forge/commit/315375fd4ff2c88608cfa66a4ceb0a0490bcbdda) Trace host preparation, submission and completion with bounded correlation tags
+- [f12fb533b3](https://github.com/fancifulland2718/taichi-forge/commit/f12fb533b387517d3852d8207f8c85032d7e67dc) Report observed faults and task provenance in JIT and standalone AOT
+- [65190eb5f8](https://github.com/fancifulland2718/taichi-forge/commit/65190eb5f8ec0813b95ca30c10b8612002150098) Exercise Graph and native trace boundaries and frontend error context
+- [54696ce8bb](https://github.com/fancifulland2718/taichi-forge/commit/54696ce8bbabd412d67441da374bfb9950d3206a) Document execution diagnostics and reproduce measurement overhead
+- [3e8abe63a2](https://github.com/fancifulland2718/taichi-forge/commit/3e8abe63a241207ae93a7805bd97e5351613b068) Preserve first-fault evidence and ticket ownership in JIT and AOT reports
+- [7e6ded0097](https://github.com/fancifulland2718/taichi-forge/commit/7e6ded009708b8308a53edeafc241ad330886684) Expose measured profiler intervals, sampling opportunities and coverage gaps
+- [5fd67fe13a](https://github.com/fancifulland2718/taichi-forge/commit/5fd67fe13ae4ea05fe4aa8d0f0d042b3908b65bb) Benchmark periodic tasks and Graph replay with collection costs separated
+- [b6648abc71](https://github.com/fancifulland2718/taichi-forge/commit/b6648abc71d5d9b81dad5c9565c4419d9e027ee3) Document profiler coverage and diagnostic report boundaries
+- [2e7fa38dda](https://github.com/fancifulland2718/taichi-forge/commit/2e7fa38dda4e84c6421c6a6f9432c685cf99364e) Cover short-window sampling resets at stride sixteen
+- [f45b2f2cf6](https://github.com/fancifulland2718/taichi-forge/commit/f45b2f2cf60f8a07a68b73d9ed85aa44d4a6b1ad) Compare Graph replay and ticket telemetry in isolated benchmark processes
+- [2329fd93d1](https://github.com/fancifulland2718/taichi-forge/commit/2329fd93d128155421bbafc0f1425df6114e43ca) Document how to qualify Vulkan replay and interpret ticket timing
+- [ea5200636d](https://github.com/fancifulland2718/taichi-forge/commit/ea5200636d5f45bfdc871d91b938ea1f0d04f813) Validate flat Graph submission totals without double-counting recaptures
+- [5f6ec1ac57](https://github.com/fancifulland2718/taichi-forge/commit/5f6ec1ac575e2c987ba98ebc1ad6ae40db681f18) Document field-based Graph diagnosis and contributor checks
+- [cec9581c62](https://github.com/fancifulland2718/taichi-forge/commit/cec9581c626628e4284909209d2550c1f0d9d796) Verify Vulkan qualification targets independently of NVIDIA telemetry
+- [fdb6bcecca](https://github.com/fancifulland2718/taichi-forge/commit/fdb6bcecca3695c4313873e870404aff370d23a9) Gate Vulkan radix passes on full subgroups, scratch capacity and logical lane order
+- [9c0e0b7fb0](https://github.com/fancifulland2718/taichi-forge/commit/9c0e0b7fb00c056e8d57ff747a624a153d81750c) Isolate Vulkan scan prefixes from future inputs and use one block sum writer
+- [4534792768](https://github.com/fancifulland2718/taichi-forge/commit/45347927681316d773c4cf7417aa95c09aa11dcf) Expose Vulkan primitive eligibility and verify profiled and standalone routes
+- [42427a20e0](https://github.com/fancifulland2718/taichi-forge/commit/42427a20e0e3ec763d129ce12e90aff552ca5875) Preserve Vulkan transfer failures during sparse diagnostic readback
+- [9f4763f9a0](https://github.com/fancifulland2718/taichi-forge/commit/9f4763f9a0211401950368341ce78ddf93f48e68) Report enabled Vulkan compute capabilities and expose shuffle levels to AOT
+- [a09159ebfd](https://github.com/fancifulland2718/taichi-forge/commit/a09159ebfdcdbc410da03eaa95c111bf2052bd30) Check subgroup exchange against active lanes and exercise floating-point minimum
+- [532159d638](https://github.com/fancifulland2718/taichi-forge/commit/532159d638762960fb35bd90985ccb918eb61bca) Probe Vulkan graph compaction with changing masks and out-of-order readback
+- [0f42254ba9](https://github.com/fancifulland2718/taichi-forge/commit/0f42254ba9906e7a2ad46e289f9197a0e5657f99) tests: account for existing public APIs before introducing geometry
+- [aaaf9c92cf](https://github.com/fancifulland2718/taichi-forge/commit/aaaf9c92cf5b8958edef8fb9ae6f80da4043cef2) geometry: unify the Mesh entry point and share fixed topology across position bindings
+- [ccea06ef93](https://github.com/fancifulland2718/taichi-forge/commit/ccea06ef93029b7ffe79815bc43e5b6233dd5353) geometry: extract oriented surfaces and share closest-point weights across gather, scatter and graph replay
+- [24c2ccac91](https://github.com/fancifulland2718/taichi-forge/commit/24c2ccac9137cf3ad85cf0e9ddd3e332316f5e8e) mesh: propagate backing Field lifetime to reordered scalar and matrix proxies
+- [ea481c8d36](https://github.com/fancifulland2718/taichi-forge/commit/ea481c8d368f165423140562d411d1d67797f3af) geometry: import logical connectivity from MeshTaichi and borrow reordered vertex fields
+- [6c631ed364](https://github.com/fancifulland2718/taichi-forge/commit/6c631ed3646d2355807a4bf5c77c49fff9570aa3) mesh: preserve logical vertex order across bulk transfers and field copies
+- [1856928dc9](https://github.com/fancifulland2718/taichi-forge/commit/1856928dc950d321b8bd9b60d188ae41e126c808) geometry: prepare primary cell connectivity and validate live position bindings
+- [82016ebe82](https://github.com/fancifulland2718/taichi-forge/commit/82016ebe82f771f9d44d6dc4fbb8e9279aa7dd08) docs: show tetrahedral contact, binding lifetimes and geometry extension points
+- [9812859f36](https://github.com/fancifulland2718/taichi-forge/commit/9812859f36ebe8715ceaa979be413e3757f6a271) tests: require native CUDA and Vulkan replays of cell and contact dispatches
+- [e21445bef0](https://github.com/fancifulland2718/taichi-forge/commit/e21445bef015f9a0e5c3d98572ea16c17106ac23) geometry: stabilize thin triangle hits and audit projection and weight errors
+- [12fe32c115](https://github.com/fancifulland2718/taichi-forge/commit/12fe32c115c96ef8ba343ab0db0dac889ea86279) geometry: map cell rows and verify contended scatter and live Graph bindings
+- [e2ee295182](https://github.com/fancifulland2718/taichi-forge/commit/e2ee2951822dbd938c277c11e68697057f92fa43) geometry: add opt-in Morton BVH with device refit and bounded nearest queries
+- [76d64cc348](https://github.com/fancifulland2718/taichi-forge/commit/76d64cc3482d81c6bdc8379802556f34c626cfd9) geometry: compensate ill-conditioned triangle projections under fast math
+- [f8e0753215](https://github.com/fancifulland2718/taichi-forge/commit/f8e0753215de5963cc477bed85fc226ee1cb0076) geometry: schedule BVH refit in graphs and support native Morton rebuilds
+- [69e70658d9](https://github.com/fancifulland2718/taichi-forge/commit/69e70658d9a3e21adcc31378e9910caffc487eec) geometry: share BVH traversal between finite rays and dynamic contact
+- [bd0b820545](https://github.com/fancifulland2718/taichi-forge/commit/bd0b82054535306009b4e87b7d5bd0778fd13f5f) Measure finite ray boundary failures against exact dyadic determinants
+- [d126dd59bc](https://github.com/fancifulland2718/taichi-forge/commit/d126dd59bc8352dd4b1231ee4f9560543c8afdac) Separate closed segment predicates from rounded ray depth and traversal order
+- [936f4e2279](https://github.com/fancifulland2718/taichi-forge/commit/936f4e22792586de668139b92c759383c9ae0824) Add early-exit opaque segment queries to surface scans and BVH walks
+- [920d78c708](https://github.com/fancifulland2718/taichi-forge/commit/920d78c70815765b3d9b17db88f320044bd95d05) Validate local ray attributes and fixed-hit surface reactions with replayable consumers
+- [f844d32bf8](https://github.com/fancifulland2718/taichi-forge/commit/f844d32bf816d4d23031d363e4c166e9ab481272) Exercise resettable folded contact and visibility graphs against round three
+- [edb8717b7b](https://github.com/fancifulland2718/taichi-forge/commit/edb8717b7bdb56f740e1a4fcc32659d34992864d) Replay compact geometry inputs across backends and localize mapping failures
+- [8cbedec493](https://github.com/fancifulland2718/taichi-forge/commit/8cbedec493db8c98621e7ae7ceb44eb1b1f92e5f) Pin off-lattice closed ray failures with quantized integer references
+- [147b39597b](https://github.com/fancifulland2718/taichi-forge/commit/147b39597b7f80408660bac25166546310c2a570) Filter uncertain rays through compensated device f64 predicates
+- [bc18fa61e2](https://github.com/fancifulland2718/taichi-forge/commit/bc18fa61e275f8eae352812e1f78f17302406d7e) Specialize surface and BVH rays with independent precision masks and tie checks
+- [a3c0a8ef38](https://github.com/fancifulland2718/taichi-forge/commit/a3c0a8ef38a23ce5b71fb90db427e33471c2766f) Distinguish contact arithmetic from storage loss and replay mixed rays
+- [c5f17dccc6](https://github.com/fancifulland2718/taichi-forge/commit/c5f17dccc6181ccf07e608996bc83e46f56a9628) Measure clustered precision costs and interleave three complete frame policies
+- [4ea58f2bb5](https://github.com/fancifulland2718/taichi-forge/commit/4ea58f2bb5b893c6de97347fb283c0466cdfd1a2) Trace folded frame work and compare one explicit device reorder
+- [b4e487246b](https://github.com/fancifulland2718/taichi-forge/commit/b4e487246b52de280260c4a645385a333811e29c) Preserve resolved finite-ray depths through ties and BVH pruning
+- [a924fe7d04](https://github.com/fancifulland2718/taichi-forge/commit/a924fe7d041eaf1f85250e9e71ac2ad461a47b2f) Filter sensitive closest-point comparisons and retain wide gaps until selection
+- [dc9a0fc319](https://github.com/fancifulland2718/taichi-forge/commit/dc9a0fc3198e33ba4b7f2130fb65196198f43d70) Compare finite hits and filtered contact against both previous frame paths
+- [cf1a81aa71](https://github.com/fancifulland2718/taichi-forge/commit/cf1a81aa7155f37480937f17343d07de99e73535) Split portable geometry into storage, mesh, query and BVH modules
+- [300fbe3bf5](https://github.com/fancifulland2718/taichi-forge/commit/300fbe3bf5e2478ff1f2d9444800a588cb17c63c) Add closed segment witnesses and signed triangle contacts with independent feature checks
+- [da6ad2c631](https://github.com/fancifulland2718/taichi-forge/commit/da6ad2c631a95d0a4fb1a0ac33a585e1a97cfec6) Expose local Euclidean SDFs and optional surface points and outward normals
+- [996925597d](https://github.com/fancifulland2718/taichi-forge/commit/996925597daea4aac5c541c311cbf03525903a15) Add finite local surface rays and conservative solid clipping with f64 checks
+- [3f70ab2ffd](https://github.com/fancifulland2718/taichi-forge/commit/3f70ab2ffd693ae4659e1ff4b844800833ea27fc) Demonstrate resident capsule motion and exercise geometry in archived execution plans
+- [a335c33f80](https://github.com/fancifulland2718/taichi-forge/commit/a335c33f80f8d6a3dfd53e6a6c651162e99f4929) Keep API assertions exact after running the resident example
+- [c38d894685](https://github.com/fancifulland2718/taichi-forge/commit/c38d8946854e9f6e174d33d7b3eedd53fc0aaf27) Stabilize overlap witnesses under contracted cross products on GPU
+- [90589cc03f](https://github.com/fancifulland2718/taichi-forge/commit/90589cc03f35e67ac1ae0bb1d74de14bbaa9a040) Measure resident primitives and compare identical mesh shadow queries across package layouts
+- [0f675e6846](https://github.com/fancifulland2718/taichi-forge/commit/0f675e684636528029f850b1bd3284f9cbd9d919) Document local geometry contracts, numerical limits and measured workload costs
+- [5a8760c293](https://github.com/fancifulland2718/taichi-forge/commit/5a8760c293988097c80cf85a313889687d1c2912) Generate closed parametric shells with independent corner charts and logical incidence
+- [c9e4278fe7](https://github.com/fancifulland2718/taichi-forge/commit/c9e4278fe71603a15da0280de3bf9e55a140f3c1) Refresh optional corner and feature normals on device and gather indexed attributes in Graph and AOT
+- [96e6db794d](https://github.com/fancifulland2718/taichi-forge/commit/96e6db794dca2df0662da31a887b39b9bf33c6fc) Check shell convergence, finite seam witnesses and virtual work against independent references
+- [975f5165d0](https://github.com/fancifulland2718/taichi-forge/commit/975f5165d09e631512f19e35cf59f1dcf94f43e5) Measure shared and expanded corner updates in interleaved contact and visibility frames
+- [a443e96b71](https://github.com/fancifulland2718/taichi-forge/commit/a443e96b718c86c63ec5444aeec1442ded8de871) Document shell ownership, error budgets and full-frame cost boundaries
+- [e952a7fd50](https://github.com/fancifulland2718/taichi-forge/commit/e952a7fd5026fc9787ae03b61c13ad7a197b011b) Diagnose triangle links, connectivity and orientability separately from frame geometry
+- [2752ad80c2](https://github.com/fancifulland2718/taichi-forge/commit/2752ad80c2a4ad700c640d18970fa28799aae962) Expose opt-in f32 grouping candidates with reversible provenance and feature changes
+- [37caaecdc5](https://github.com/fancifulland2718/taichi-forge/commit/37caaecdc5d0110ecc96f83cdb48ec522a82a273) Demonstrate source-based seam recovery and per-layer virtual work on three backends
+- [eac4a3099e](https://github.com/fancifulland2718/taichi-forge/commit/eac4a3099ed86eff7b76981ee8d623c598df615a) Avoid repeated hash scans at high-valence features and benchmark host diagnostics
+- [0e566a2a6a](https://github.com/fancifulland2718/taichi-forge/commit/0e566a2a6afc8598101d2901cc53e418386d5044) Keep nonzero thin host triangles distinct from exact degeneracy
+- [e14c895754](https://github.com/fancifulland2718/taichi-forge/commit/e14c895754dd804d1a8459af3ecb9a134963fe8d) Document topology contracts, identity limits and host validation costs
+- [94c09de57c](https://github.com/fancifulland2718/taichi-forge/commit/94c09de57cb2626e649033b45aaaa28e3f3dfaeb) Demonstrate guarded shell signs from closest hits and geometric feature normals
+- [407ef28a36](https://github.com/fancifulland2718/taichi-forge/commit/407ef28a36a44e0b816417a92472fdcaa13212bc) Check shell side and ray witnesses against exhaustive distance and solid angle after remapping and refit
+- [1fa3908ebf](https://github.com/fancifulland2718/taichi-forge/commit/1fa3908ebf348281772cb44101ecacadcf48b27a) Record scope, fallback and measured limits for the shell sign example
+- [d9651abc71](https://github.com/fancifulland2718/taichi-forge/commit/d9651abc711ed13238cf75b087e3418978018d23) Add optional trilinear stencils and independently validated physical derivatives for scalar grids
+- [92e148b147](https://github.com/fancifulland2718/taichi-forge/commit/92e148b147ae6cd2aec88b5ce09ac263bd02318f) Compare sample bands and corner distance bounds with explicit sign fallback
+- [7d0e202e49](https://github.com/fancifulland2718/taichi-forge/commit/7d0e202e49cc4cce1bcc8343d4c96829653ad670) Document regular grid ownership, derivative and sign fallback conditions
+- [fe46a9a368](https://github.com/fancifulland2718/taichi-forge/commit/fe46a9a3689e1ad14f3a2daeb41a3728737799bf) Recover grid weights from local node offsets and reject unresolved dependencies
+- [98abc2b46a](https://github.com/fancifulland2718/taichi-forge/commit/98abc2b46af0d86acf0cb859abeea3f1cb21c6aa) Build a bounded dense mesh grid with explicit revisions and independent clearance checks
+- [7246af973a](https://github.com/fancifulland2718/taichi-forge/commit/7246af973ab98ac9cf7b44f28e8f2cd15bf47cba) Audit shell distances, feature witnesses and clearance reuse on synthetic solids
+- [f49454b1c8](https://github.com/fancifulland2718/taichi-forge/commit/f49454b1c87f56cad6c19824f14a352f91a58025) \[geometry\] Demonstrate conservative rigid instances sharing one local mesh BVH
+- [056ddd7ce8](https://github.com/fancifulland2718/taichi-forge/commit/056ddd7ce8dbb8a636d363275973b87c46aecd14) \[geometry\] Check rebased rays, affine controls and synchronized instance queries against expanded geometry
+- [d69dc4e7bf](https://github.com/fancifulland2718/taichi-forge/commit/d69dc4e7bf118e7934790bbe73aa39c0fb26ad47) \[geometry\] Share heap storage and Morton ordering with an internal streaming AABB index
+- [2ba3762337](https://github.com/fancifulland2718/taichi-forge/commit/2ba3762337d72e42ca93a7040d12dedb3c8e4a07) \[geometry\] Stream all rigid ray candidates and retry bounded swept-face output
+- [6292e90b5e](https://github.com/fancifulland2718/taichi-forge/commit/6292e90b5efde79718781e385b04b6bbe9f3507a) \[benchmarks\] Measure refit, explicit reorder and complete shared-mesh batches
+- [b908e060fb](https://github.com/fancifulland2718/taichi-forge/commit/b908e060fb5309beda4b47b82bfe29802ac40417) \[geometry\] Demonstrate bounded linear vertex-face contact with guarded supporting planes
+- [04358ba8e4](https://github.com/fancifulland2718/taichi-forge/commit/04358ba8e4413d6390ac35ca8d4890c813a62ba5) \[geometry\] Bound turning triangles with interpolated area vectors
+- [2e442a97da](https://github.com/fancifulland2718/taichi-forge/commit/2e442a97da20746d7634ae273f8277a41c3b5708) \[benchmarks\] Exercise linear vertex-face sweeps against analytic roots
+- [506a907355](https://github.com/fancifulland2718/taichi-forge/commit/506a907355ae9bc96851c130e6825d4b41538826) \[geometry\] Compute closed segment witnesses from boundary and interior projections
+- [1ccc64bd15](https://github.com/fancifulland2718/taichi-forge/commit/1ccc64bd15633215176a52531d136af44aa3af33) \[geometry\] Bracket linear segment contacts with four supporting projections
+- [94545a08f4](https://github.com/fancifulland2718/taichi-forge/commit/94545a08f45099f7bc0662a7a44a4be9fdbc57f2) \[geometry\] Certify longer prefixes for rotating interior segment pairs
+- [412bda588b](https://github.com/fancifulland2718/taichi-forge/commit/412bda588b640beaa9fa7a4c54314675b76c6c3d) \[benchmarks\] Check analytic segment sweeps and input precision limits
+- [f6ba23b668](https://github.com/fancifulland2718/taichi-forge/commit/f6ba23b6684839eb6c01e7923b9b6895b2aa960c) \[geometry\] Integrate signed surface moments in local frames on the host
+- [63b0202b5a](https://github.com/fancifulland2718/taichi-forge/commit/63b0202b5a91c82d49dcae4518e48aabed5bea7c) \[geometry\] Check signed composition, seam mapping and affine inertia against analytic solids
+- [7f1ad9e30a](https://github.com/fancifulland2718/taichi-forge/commit/7f1ad9e30a55e47ca45fd601fb5271af9ab328e7) \[benchmarks\] Separate coordinate, product and output errors in host surface integrals
+- [5169d1fcc6](https://github.com/fancifulland2718/taichi-forge/commit/5169d1fcc612a6b75b0ffafedfb051f12404e4f4) \[geometry\] Check stored volume representatives and retain positive support on failed groups
+- [64b15025b6](https://github.com/fancifulland2718/taichi-forge/commit/64b15025b644b80e426163c64675055bf87821d5) \[benchmarks\] Measure quadrature and compression losses on solid and perforated blocks
+- [d58b746ad6](https://github.com/fancifulland2718/taichi-forge/commit/d58b746ad6c65cbc6977df90f2cb3cdc0398d51b) \[geometry\] Check open-start material visibility with exact host segment predicates
+- [7bfc28971d](https://github.com/fancifulland2718/taichi-forge/commit/7bfc28971dbfcaf52e855360b0f6eb2fd9175e5a) \[benchmarks\] Contrast surface-origin BVH intervals on a washer and a sub-offset gap
+- [93761ecc19](https://github.com/fancifulland2718/taichi-forge/commit/93761ecc195c682e371895856534b927d980b3f7) \[geometry\] Filter finite segment contacts from stored endpoints with exact row fallback
+- [5b1784bbea](https://github.com/fancifulland2718/taichi-forge/commit/5b1784bbea404f39bd96e5a013fea7104b91ba06) \[benchmarks\] Check integer endpoint predicates through the streaming box index
+- [fbcb989d86](https://github.com/fancifulland2718/taichi-forge/commit/fbcb989d863c30c73d7631904e7e15bff0f800f2) \[geometry\] Partition an oriented solid with exact clipped cells and bounded optional fill
+- [1679db3c94](https://github.com/fancifulland2718/taichi-forge/commit/1679db3c94dd7ac215c2609a17cd4bd8a524b843) \[geometry\] Plan bounded convex splits and query occupied distance in portable Taichi kernels
+- [6f21e39cbd](https://github.com/fancifulland2718/taichi-forge/commit/6f21e39cbd2a1a47cd6416e72139155009e85de8) \[geometry\] Screen packed shared cuts and check flat pin clearance through the full stroke
+- [973b3720e8](https://github.com/fancifulland2718/taichi-forge/commit/973b3720e8018a354dd8a43aec3bb44d7dadacbc) \[benchmarks\] Document collision clearance gates and the cost of portable cut planning
+- [0f3f0ad1bf](https://github.com/fancifulland2718/taichi-forge/commit/0f3f0ad1bf23857b85489911f773ecdd251f0d0d) \[geometry\] Prune exact intersection work and share signs across clipped convex patches
+- [533c678e20](https://github.com/fancifulland2718/taichi-forge/commit/533c678e202f61879a9a5094f644bfbc7d47b5c4) \[geometry\] Split plane scoring over integer strips with deterministic device reduction
+- [c804340124](https://github.com/fancifulland2718/taichi-forge/commit/c804340124f4fa9f46da09fb638a4e40c5798daa) \[geometry\] Reuse strict simplicial hulls after conservative support and packing checks
+- [ff43ea6e31](https://github.com/fancifulland2718/taichi-forge/commit/ff43ea6e31228131d5f3eb790c0da4d00c6c75ee) \[benchmarks\] Compare validated CoACD builds and capture bounded Forge plans with Nsight Systems
+- [f860c97689](https://github.com/fancifulland2718/taichi-forge/commit/f860c976896e74020b698bf809b162df9c60337b) \[geometry\] Preserve stored cap boundaries with an opt-in exact prism partition
+- [96a3b74c64](https://github.com/fancifulland2718/taichi-forge/commit/96a3b74c64517f9eb88b0e4e2aff965ce5a0c45f) \[benchmarks\] Explain oriented coverage and the spherical probe counterexample at a prism seam
+- [f58858ff8f](https://github.com/fancifulland2718/taichi-forge/commit/f58858ff8fa0978933618a4d0fa9c19537adaa7d) \[geometry\] Certify bounded convex fills across shared local mesh sections
+- [57651a9c0a](https://github.com/fancifulland2718/taichi-forge/commit/57651a9c0adf342a9636a7ca29093d5168ab4df8) \[benchmarks\] Audit occupied distances, outside surfaces and eccentric fits on synthetic assemblies
+- [c8eb1640f8](https://github.com/fancifulland2718/taichi-forge/commit/c8eb1640f81e54d22674aba8d12d4ff2f166d2d4) \[geometry\] Reuse source admission and certified local hulls across section plans
+- [9a4261e96d](https://github.com/fancifulland2718/taichi-forge/commit/9a4261e96dbef40ceaec70cd1b1244c0e701dd49) \[geometry\] Select section plans under independent full-stroke passage and stop constraints
+- [7c9c0a1394](https://github.com/fancifulland2718/taichi-forge/commit/7c9c0a1394489eed49bbf7fe246b7041ccd5052f) \[benchmarks\] Compare gauge scoring on Forge backends and charge complete certified builds
+- [94c8888db8](https://github.com/fancifulland2718/taichi-forge/commit/94c8888db834709cc031baf09d9456289d7819f5) \[geometry\] Certify virtual sections across planar triangles and retain exact source patches
+- [89195d1386](https://github.com/fancifulland2718/taichi-forge/commit/89195d13864a9d2aeddbeb0f1a2dc809074159c2) \[benchmarks\] Verify source attribution and isolate a four-point projection ambiguity
+- [8a4f8215f6](https://github.com/fancifulland2718/taichi-forge/commit/8a4f8215f60eb33a6085f4c62104f9564478e1d8) \[geometry\] Bound batched convex union witnesses and resolve ambiguous sphere queries on budget
+- [62e5720e8d](https://github.com/fancifulland2718/taichi-forge/commit/62e5720e8d9f02bb35e10ff67fcb365ab5ce25d2) \[geometry\] Reproduce compound projection failures and measure witness quality and batch costs
+- [a259d7582e](https://github.com/fancifulland2718/taichi-forge/commit/a259d7582e565cb1b5f778100b18ca4392d03bf6) \[geometry\] Query occupied source solids and keep original shell witnesses through BVH placement
+- [703046e697](https://github.com/fancifulland2718/taichi-forge/commit/703046e6973d12396b88fe0855b669babb09edad) \[geometry\] Bind two-sided section certificates and compact unresolved source contacts
+- [5d3fbfc7c5](https://github.com/fancifulland2718/taichi-forge/commit/5d3fbfc7c5e88887fad90c5d9333f9f5d681b006) \[geometry\] Compare direct shell queries, certificate reuse and local review on stored inputs
+- [baca48c54b](https://github.com/fancifulland2718/taichi-forge/commit/baca48c54ba7ea9ef6b5e83e55f30c25742a05f8) \[geometry\] Bracket linear sphere contact on source BVHs with budgeted exact events
+- [c3254df158](https://github.com/fancifulland2718/taichi-forge/commit/c3254df158e4f3c1226447bb8f1e8684ed934932) \[geometry\] Isolate swept roots independently and benchmark assembly paths and tangencies
+- [aced4cdcfb](https://github.com/fancifulland2718/taichi-forge/commit/aced4cdcfb8008a88776a4c31b15f65ac0d2daee) \[geometry\] Stream shared source BVHs for world sphere sweeps and finite picking
+- [9df29e4df2](https://github.com/fancifulland2718/taichi-forge/commit/9df29e4df221ee85d43729c82c97747758d51a6e) \[geometry\] Certify strict initial overlaps during the shared traversal
+- [8f7618833f](https://github.com/fancifulland2718/taichi-forge/commit/8f7618833ff5b4eff61f4b76936b2fbb45be83c6) \[geometry\] Measure repeated placements against expanded queries and audit stored sweep positions
+- [e3eebaf62a](https://github.com/fancifulland2718/taichi-forge/commit/e3eebaf62aae0738a8904aaac4e13d945c77e390) \[geometry\] Check affine placements against integer sweeps and exhaustive picking
+- [a019e4aa94](https://github.com/fancifulland2718/taichi-forge/commit/a019e4aa940db7b4dec0582959a1f83fae80d65d) \[geometry\] Add bounded ordered ray pages, filtered nearest and early occlusion on shared instances
+- [cc07f2bed9](https://github.com/fancifulland2718/taichi-forge/commit/cc07f2bed9d9ef15bb40b6c119adee67bda4baec) \[geometry\] Measure layer continuation, counterexamples and held-out perforated instances
+- [2d22b97b38](https://github.com/fancifulland2718/taichi-forge/commit/2d22b97b382eeb45f0a4554c9a1774b621b51d39) \[geometry\] Bound convex compound distances and fixed-direction strokes with support witnesses
+- [b3225c5d0d](https://github.com/fancifulland2718/taichi-forge/commit/b3225c5d0d04e8714e78210770a02270f4e3eac4) \[geometry\] Cross-check assembly strokes with feature enumeration and stored-pose controls
+- [80bdd6d38b](https://github.com/fancifulland2718/taichi-forge/commit/80bdd6d38b0b553b912ea015e338a3a06d5bb11a) \[geometry\] Resolve static convex block exits and clip paired support anchors
+- [f96253a84d](https://github.com/fancifulland2718/taichi-forge/commit/f96253a84da2cb35623a0c0adc2ed7add3d271d4) \[geometry\] Audit convex contact regions against Minkowski hulls and pressure supports
+- [9483c65649](https://github.com/fancifulland2718/taichi-forge/commit/9483c656493d2b5b66d4292cecfa6d4ceaee9dfd) \[geometry\] Clip current-pose directional gaps against exposed interval layers
+- [7f3ef3d767](https://github.com/fancifulland2718/taichi-forge/commit/7f3ef3d7675103aa142f926cf3b32de4b59fb4d9) \[geometry\] Verify ramp sections, corner loads and rigid work across a slot
+- [c672f58768](https://github.com/fancifulland2718/taichi-forge/commit/c672f5876809b78705efce2ea675ad591aa48312) \[geometry\] Map directional normal impulses to paired source triangle corners
+- [d4febf2e4f](https://github.com/fancifulland2718/taichi-forge/commit/d4febf2e4fbbef3e3a455293bc4146fa9b200fc0) \[geometry\] Audit grouped moment feasibility and virtual work with slot controls
+- [e1ff629435](https://github.com/fancifulland2718/taichi-forge/commit/e1ff629435c422fa35e5184f1524d5c3256a146f) \[geometry\] Bind material points and clipped surface corners to Tet4 mesh cells
+- [e05405a08e](https://github.com/fancifulland2718/taichi-forge/commit/e05405a08e3be2c88e01897d327c7a8c7df1541f) \[geometry\] Compare material embedding, corner interpolation and spatial relocation
+- [1c15f4ee32](https://github.com/fancifulland2718/taichi-forge/commit/1c15f4ee32560401b66bdd4c7af20912bf8741c8) \[geometry\] Pull frozen embedded witnesses back to physical Tet4 nodes
+- [41e40c80bd](https://github.com/fancifulland2718/taichi-forge/commit/41e40c80bd9d4900bb4307fcaa96ef8c8084f309) \[geometry\] Exercise contact incidence, constrained work and folded surface replay
+- [e17dfe1ae2](https://github.com/fancifulland2718/taichi-forge/commit/e17dfe1ae2e8a474448ac48d2bd18b8d0a64565f) \[geometry\] Index grouped point snapshots and bound radius neighbor caches
+- [bfef4c9e17](https://github.com/fancifulland2718/taichi-forge/commit/bfef4c9e174611e435c95bb28df69a9014320da2) \[geometry\] Compare radius traversal, cached moments and graph replay
+- [bfda6e057c](https://github.com/fancifulland2718/taichi-forge/commit/bfda6e057ca9f5b63a59447124431f83d674f4b2) \[geometry\] Share surface queries and stamped impulse transfers across world layouts
+- [ec1b570064](https://github.com/fancifulland2718/taichi-forge/commit/ec1b570064605fb30111ccbf36ddd88d99014e60) \[geometry\] Benchmark world surface scans, block reductions and graph replay
+- [82b5b8a08c](https://github.com/fancifulland2718/taichi-forge/commit/82b5b8a08c6f95043b7e3cdfa54e7d7cbfe93489) \[geometry\] Keep mixed support ties ambiguous across surface partitions
+- [5d0c7a1a4c](https://github.com/fancifulland2718/taichi-forge/commit/5d0c7a1a4c2c5d4abc191422a3fe5006ced4a064) \[geometry\] Reuse physical material rows across worlds for interpolation and impulse transfer
+- [3f00dddd6f](https://github.com/fancifulland2718/taichi-forge/commit/3f00dddd6f8469327aec8681073acf604d20b415) \[geometry\] Compare direct and ordered material transfer including support changes
+- [5e89f36b75](https://github.com/fancifulland2718/taichi-forge/commit/5e89f36b75f8ae0686a2f7cbb266398e7b43495e) \[geometry\] Exclude warmups and isolate synchronized material readback costs
+- [603be158c9](https://github.com/fancifulland2718/taichi-forge/commit/603be158c9e32bd5e0594cec6db4a9bbb6d05bf1) \[geometry\] Track material coordinates and sphere witnesses on open Segment2 chains
+- [d0532b6eea](https://github.com/fancifulland2718/taichi-forge/commit/d0532b6eeaa808d2d8692748a217f370b0f044c1) \[geometry\] Transport shared tube rings and recover material coordinates from ray hits
+- [8d665a8b9f](https://github.com/fancifulland2718/taichi-forge/commit/8d665a8b9f42588c1462f006e181ce5c62ef0d88) \[geometry\] Refit optional chain boxes and cross-check indexed witnesses against exhaustive scans
+- [8449bce172](https://github.com/fancifulland2718/taichi-forge/commit/8449bce172667cbced58578860bf06e32f4078b5) \[geometry\] Measure chain transfer and tube picking with reproducible open-chain examples
+- [15158448f9](https://github.com/fancifulland2718/taichi-forge/commit/15158448f9b3b6f352ee27936d55e310fadf82a5) \[geometry\] Enumerate closed box pairs with checked per-query ranges and stable source keys
+- [4c5592aea6](https://github.com/fancifulland2718/taichi-forge/commit/4c5592aea60feacdc9e09b5beb65ce5c79c6619d) \[geometry\] Retain distinct sphere and self contact witnesses with two-sided transfer checks
+- [a304e2534f](https://github.com/fancifulland2718/taichi-forge/commit/a304e2534f79faf53488e751f034cb518b7c4016) \[geometry\] Benchmark sparse and folded joins and document checked multi-contact replay
+- [1170a78e15](https://github.com/fancifulland2718/taichi-forge/commit/1170a78e151bd234b74139c08cc638b5725c66af) \[geometry\] Keep uncertain chain candidates and recheck near-parallel separation locally
+- [759e1f420f](https://github.com/fancifulland2718/taichi-forge/commit/759e1f420f8e7b5b61d0d3bcb8f2c817f0346823) \[geometry\] Share Tri3 reference and current metrics across gradients, adjoints and result projection
+- [a72b6f6403](https://github.com/fancifulland2718/taichi-forge/commit/a72b6f64031a66c2099ba89c562ae962905ad178) \[geometry\] Compare fused and cached Tri3 frames and measure open cylinder curvature
+- [2fae906c62](https://github.com/fancifulland2718/taichi-forge/commit/2fae906c6286ccf3836a69fbd6fb0ce7fd54dad5) \[geometry\] Differentiate local oriented faces and hinges with independent angle cut guards
+- [1307b8f560](https://github.com/fancifulland2718/taichi-forge/commit/1307b8f560e63b7230ebb6370861b8d1f21df1ba) \[geometry\] Backpropagate fixed corner normal observations through incident physical triangles
+- [85677f94d7](https://github.com/fancifulland2718/taichi-forge/commit/85677f94d7ebeccdfce0fa8725825ea9b146c7bd) \[geometry\] Measure fused and cached fold derivatives with one and eight directions
+- [d1d4a8c7ac](https://github.com/fancifulland2718/taichi-forge/commit/d1d4a8c7ac2e73ac1d0b48a1ff01983809c27f08) Differentiate sliding sphere and ray hits on fixed active supports
+- [f6db46a76a](https://github.com/fancifulland2718/taichi-forge/commit/f6db46a76a787959508ce1b37070669ae6262ace) Compare inline and saved hit derivatives for paired queries
+- [44a674e2af](https://github.com/fancifulland2718/taichi-forge/commit/44a674e2af129ff41b8446b639f0f9f45ab594b9) Resolve tied physical supports and certify linear motion with exact signs
+- [fe8ae3deb5](https://github.com/fancifulland2718/taichi-forge/commit/fe8ae3deb5b8df3a8628c34ae80277cd7431ffb6) Measure full and certified support replay on a moving fold
+- [e574b1cf86](https://github.com/fancifulland2718/taichi-forge/commit/e574b1cf86ad63761e462ce909c49334c6fa0fed) Extract shared indexed contours from XYZ grids with explicit unresolved cells
+- [c996a866b8](https://github.com/fancifulland2718/taichi-forge/commit/c996a866b8da2b469bfb8df7ae702dbd8d8e74c8) Exercise contour integration and finite picking with dense and blocked grid costs
+- [16d2e8eea2](https://github.com/fancifulland2718/taichi-forge/commit/16d2e8eea2a5131643dcebff18b0c139e74a5395) Traverse finite trilinear grid rays and classify ordered threshold events
+- [d893b150f3](https://github.com/fancifulland2718/taichi-forge/commit/d893b150f3052aeea3c3bee6817ccdff2d7b7f5d) Check grid events against rational isolation and sampling phase counterexamples
+- [0f6f715ff1](https://github.com/fancifulland2718/taichi-forge/commit/0f6f715ff15a4af9f381f611242457a6fe5dace8) Order instance and trilinear pointer hits with rational mesh bounds
+- [21cff37c16](https://github.com/fancifulland2718/taichi-forge/commit/21cff37c16b1769c40d5897d9aa53d1c799d9bd8) Demonstrate mixed hit continuation and measure full pointer updates
+- [d40e38d2e0](https://github.com/fancifulland2718/taichi-forge/commit/d40e38d2e0c35043e5696dc80197e9f6b09b704a) Certify source-vertex collision shell reductions by oriented planar coverage
+- [9d8d139a8e](https://github.com/fancifulland2718/taichi-forge/commit/9d8d139a8eaa32a6157462578c08ed40557cc9fe) Exercise bore clearance, source lookup and the cost of rejected curved trials
+- [00d2aed8ae](https://github.com/fancifulland2718/taichi-forge/commit/00d2aed8ae34b42d12d00bf1a483fcbac9cfcbe6) Integrate fixed projected P1 surface windows and scatter work-conjugate loads
+- [4c3ec20ad9](https://github.com/fancifulland2718/taichi-forge/commit/4c3ec20ad96675e7bccb7a0588d528528ef82cb2) Check window coverage, nonlinear readings and virtual work against independent references
+- [55e7d796af](https://github.com/fancifulland2718/taichi-forge/commit/55e7d796af4e23ed5194538943749b7f5a508042) Add private finite height graphs with device sampling and bounded sphere witnesses
+- [c655e09285](https://github.com/fancifulland2718/taichi-forge/commit/c655e09285446614916fbe63cbd3e3a10d33af3a) Check height graph roots, neighboring cells and contact decisions against independent references
+- [214d657bf9](https://github.com/fancifulland2718/taichi-forge/commit/214d657bf9cd8ea3288b2ff0bdfcdc9c80af0e04) Compare stored heightfield knots before rounding local coordinates
+- [3075c4b2b4](https://github.com/fancifulland2718/taichi-forge/commit/3075c4b2b4a7612b469405b3c4f376d73ff50ca6) Screen bilinear sphere thresholds with guarded corner bounds and compact unresolved rows
+- [27342708ac](https://github.com/fancifulland2718/taichi-forge/commit/27342708ac688cd3f3f74c6d7661a2f6c864921f) Measure resident and end-to-end heightfield decisions including ambiguous batches
+- [86ae7b2019](https://github.com/fancifulland2718/taichi-forge/commit/86ae7b2019e66097779f632410830104ae17cfda) Bound bilinear contact witnesses across competing cells and withhold ambiguous axes
+- [4dcb6faef7](https://github.com/fancifulland2718/taichi-forge/commit/4dcb6faef77957219ed7e6fb33b368994d25fd55) Compare compact heightfield witnesses with full CPU review at two tolerances
+- [13fd199d98](https://github.com/fancifulland2718/taichi-forge/commit/13fd199d980f6b88018d7dac47c0183e401e6118) Bound closed capsule axes against finite height graphs and separate side from clearance
+- [2d41ff43a3](https://github.com/fancifulland2718/taichi-forge/commit/2d41ff43a34666005231c13bf5e0a8a90e40298b) Screen axis thresholds on device with strict side checks and compact CPU review
+- [cee2a49dc4](https://github.com/fancifulland2718/taichi-forge/commit/cee2a49dc4495049fb4d14ce559e1077fb187aa9) Document axis witness limits and benchmark complete capsule batches
+- [4f8ac70b0f](https://github.com/fancifulland2718/taichi-forge/commit/4f8ac70b0f41533c8ed702b61b1fb5f63abb06c9) Refine unresolved bilinear axis thresholds with guarded subpatch bounds and bounded review
+- [d0627fc10b](https://github.com/fancifulland2718/taichi-forge/commit/d0627fc10b7bd480dcd4d55f3466b0eedd555f9f) Measure axis threshold costs and diagnose whole-cell separation failures
+- [a276d2dec5](https://github.com/fancifulland2718/taichi-forge/commit/a276d2dec5db5199bdc0791f4d4f5c70beae695a) Bound first sphere contact on finite height graphs and verify stored advances
+- [346613ca5a](https://github.com/fancifulland2718/taichi-forge/commit/346613ca5ad91e2302471b31793b35da70a86658) Check event prefixes independently and measure complete height graph sweeps
+- [5d24777c63](https://github.com/fancifulland2718/taichi-forge/commit/5d24777c63b323fc1258569e5bc29b4f0699a899) Bound sphere entry with shared-time terrain products and verify rounded advances
+- [9e8d49f9b8](https://github.com/fancifulland2718/taichi-forge/commit/9e8d49f9b8f76bb2bac1ff4924993ccde40b4980) Audit stored chords and measure complete entry-only batches against integer sweeps
+- [15ef1ab1cd](https://github.com/fancifulland2718/taichi-forge/commit/15ef1ab1cdea26ef24cf30c5314801da16a88755) Enclose first terrain sites, normal speed and sphere support on request
+- [31e4a2cc81](https://github.com/fancifulland2718/taichi-forge/commit/31e4a2cc81bb08315a0faf10bef51da58ce63008) Check first witnesses against high precision roots and measure full queries
+- [ac607510ce](https://github.com/fancifulland2718/taichi-forge/commit/ac607510ce4a657692c2115ecc31e99fe44f3a34) Build conforming display meshes with certified stored height error
+- [b887387c6d](https://github.com/fancifulland2718/taichi-forge/commit/b887387c6daeb833efc4811f0fcdb933ea65d780) Audit display bounds and compare finite picks and sphere entries
+- [b7a2b63700](https://github.com/fancifulland2718/taichi-forge/commit/b7a2b63700fc0aa886f06ed1d6faf75b4c1c4e77) Filter finite bilinear terrain rays in cell order and review ambiguous rows
+- [e1002f1ec9](https://github.com/fancifulland2718/taichi-forge/commit/e1002f1ec9fba0fabe2cf781dd7b378a9e6fa1e9) Check terrain first hits against independent rational slab enumeration
+- [43f88bef62](https://github.com/fancifulland2718/taichi-forge/commit/43f88bef6285e7b04148d761f485e76efc971a4d) Bind triangle material samples by exact physical support and reuse checked rows
+- [89dd78cf0a](https://github.com/fancifulland2718/taichi-forge/commit/89dd78cf0a118099d056059df40876cfe4aef328) Verify layered triangle bindings with exhaustive QR and document transfer semantics
+- [3b5aca94d5](https://github.com/fancifulland2718/taichi-forge/commit/3b5aca94d59e8cc1e3a9c55440b49c5f5a95b521) Check grouped force, moment and virtual work against explicit source rows
+- [9932f1e4fc](https://github.com/fancifulland2718/taichi-forge/commit/9932f1e4fcf235a1e1b513f20c8cdbf6f4488778) Document the limits of reconstructing point loads from grouped moments
+- [ee0ff6e4b6](https://github.com/fancifulland2718/taichi-forge/commit/ee0ff6e4b6a34a9fdbdcb77bcb644a13f7c1379b) Compare packed and checked active-row snapshots on synthetic geometry fields
+- [374f2ddc16](https://github.com/fancifulland2718/taichi-forge/commit/374f2ddc16b9db5e6c8a16501789560a6a4547f1) Describe snapshot ownership, transfer sizes and fallback costs
+- [f51cfdb3e8](https://github.com/fancifulland2718/taichi-forge/commit/f51cfdb3e86ee2f1d2e235d7b22d233db56431db) Separate geometry foundations, queries, processing and material dependencies
+- [924ed81376](https://github.com/fancifulland2718/taichi-forge/commit/924ed81376b3ede5c88a27d4610b47716c858360) Share scalar-first rotations and pose composition across Python and kernels
+- [66def83937](https://github.com/fancifulland2718/taichi-forge/commit/66def83937b02fd7c9400641d443b3582475d7b0) Share stable increments, analytic roots and fixed-size matrix operators
+- [9e48a7cc77](https://github.com/fancifulland2718/taichi-forge/commit/9e48a7cc776e8c16d02cb070489681ab8b2eff38) Add cooperative scans, whole-run reservations and opt-in ranked prefix graphs
+- [d0b853aa37](https://github.com/fancifulland2718/taichi-forge/commit/d0b853aa373d09304a8dd759fdac6d33a506ecef) Expose experimental support and shell APIs with camera and perspective differentials
+- [bcf46a0d7f](https://github.com/fancifulland2718/taichi-forge/commit/bcf46a0d7f92f174ac4e427edf6182905b8d6bd2) Track accepted material witnesses across independently packed world poses
+- [574644e37d](https://github.com/fancifulland2718/taichi-forge/commit/574644e37dd79b304b843661534bdc2e7bb53df7) Add fixed-side cylindrical paths and moving-guide derivatives
+- [952998224a](https://github.com/fancifulland2718/taichi-forge/commit/952998224a1608eb3693bf7f745f2ab7ac88a67d) Select one-sided grid stencils and specialize cell ray traversal for f32
+- [0b0f6b7ca9](https://github.com/fancifulland2718/taichi-forge/commit/0b0f6b7ca9c1ccb63649bc2910f9a0ac5b303442) Share physical and corner interpolation and report flat segment support intervals
+- [ad31468771](https://github.com/fancifulland2718/taichi-forge/commit/ad31468771c095b90991f900a3f291aa19e71ba7) Exercise rotation, regularized twist solve and small trial increments together
+- [462441c525](https://github.com/fancifulland2718/taichi-forge/commit/462441c525259d38c024947a64dab927940d912f) Centralize numbering and remove convex decomposition from closed-shell admission
+- [fcb43287d1](https://github.com/fancifulland2718/taichi-forge/commit/fcb43287d116c965c6bc15b26980f16bf8cacdcb) Check source and physical support before binding markers to device rows
+- [c224ac8b1b](https://github.com/fancifulland2718/taichi-forge/commit/c224ac8b1b5ec1d846474df86b158c35c8663d02) Verify whole-run publication with direct device worklists
+- [efb787faed](https://github.com/fancifulland2718/taichi-forge/commit/efb787faed870f6fa674dcfd309324d93e720d2d) Document geometry migration, ownership, execution paths and verification
+- [8b17080e6a](https://github.com/fancifulland2718/taichi-forge/commit/8b17080e6a1b8e3f39ce9818d402f5783ddc3b61) Separate mesh orchestration and scene queries from geometry foundations
+- [f13d047ec8](https://github.com/fancifulland2718/taichi-forge/commit/f13d047ec8d30a5e63cc8caf9c1b521a4be395cf) Define numerical exports and expose opt-in precision queries without eager scene imports
+- [74393c6c0f](https://github.com/fancifulland2718/taichi-forge/commit/74393c6c0f9b47f7aa897dfd8c295e5bd0fc3faa) Record API boundaries, lazy imports and follow-up verification
+- [0d61bb0677](https://github.com/fancifulland2718/taichi-forge/commit/0d61bb0677bdf709b7b813bc8973c4079ada7dad) Make Geometry own Mesh and native MeshTaichi, preserving language aliases
+- [8f00a030b7](https://github.com/fancifulland2718/taichi-forge/commit/8f00a030b717bff4e08be592aa275c0eef85285b) Move dense algebra, normal sampling and matrix rotations to their numerical owners
+- [eb306a4a6e](https://github.com/fancifulland2718/taichi-forge/commit/eb306a4a6e4d40552327668c1b8829cff934840c) Type literal tensor component offsets independently of the default integer width
+- [1f3ec2be7e](https://github.com/fancifulland2718/taichi-forge/commit/1f3ec2be7ef0c6095bcd49813db0e385f0f3f073) Move the inclusive scan executor and sort network behind the original algorithm entries
+- [bd9f8261c7](https://github.com/fancifulland2718/taichi-forge/commit/bd9f8261c72279673fae1bdff0893b07ee66e138) Document the Taichi 1.7.4 API migration and retain standalone compatibility probes
+- [b96b8b7852](https://github.com/fancifulland2718/taichi-forge/commit/b96b8b78528132f73b8b9864cbba80850635da6c) Resolve configured matrix and vector signature widths at declaration
+- [1c6522d281](https://github.com/fancifulland2718/taichi-forge/commit/1c6522d281b98e8028ee3c1dbbb7aeb990e9ef86) Compose temporary tensor view indices before pointer lowering
+- [e912fe3d4d](https://github.com/fancifulland2718/taichi-forge/commit/e912fe3d4d578af40966320f916a368e8a823ac2) Preserve read-after-write dependencies in SPIR-V storage buffers
+- [f8f5c72f24](https://github.com/fancifulland2718/taichi-forge/commit/f8f5c72f240d10b979da65c01ddf8118b99b638f) Document native compatibility fixes and retained reproducers
+- [90f5169e04](https://github.com/fancifulland2718/taichi-forge/commit/90f5169e049818171c2f081134a26b2d4b520cfe) Omit SPIR-V coherence only for proven disjoint dense field accesses
+- [2cc5a96baf](https://github.com/fancifulland2718/taichi-forge/commit/2cc5a96baf0a47c1912be505981a02708e7ea011) Measure Vulkan field coherence across isolated runtimes and Jacobi dispatches
+- [c21c997ceb](https://github.com/fancifulland2718/taichi-forge/commit/c21c997ceb1d4f692490e10e96b533b2ab38cea2) Merge feature/geometry-core into master with numerical, Mesh and Vulkan integration
+- [c98ea5dc49](https://github.com/fancifulland2718/taichi-forge/commit/c98ea5dc49723d2cc7f24633b4bb95d00fef642a) Check sparse Graph cold registration, reuse and retirement against the right lifetimes
+- [0d190b04f0](https://github.com/fancifulland2718/taichi-forge/commit/0d190b04f08e9bab7cc7c9f34701b3d7722fe7d7) Validate sparse AOT shader aliases and shared function payloads
+- [d2d2f54933](https://github.com/fancifulland2718/taichi-forge/commit/d2d2f549335f7343649cc5103b2f2d33b47b8286) Qualify frozen launch plans with the Graph ndarray signature
+- [bdbb3d9f15](https://github.com/fancifulland2718/taichi-forge/commit/bdbb3d9f15be60bef979dd48e4a8c74cf98eb8ef) Inventory experimental geometry exports and review stability boundaries
+- [a0ab9612e4](https://github.com/fancifulland2718/taichi-forge/commit/a0ab9612e4681a053d28db45ae08c356235fd173) Promote fixed supports, perspective derivatives and segment-box intervals to ti.geometry
+- [dc06bea7d4](https://github.com/fancifulland2718/taichi-forge/commit/dc06bea7d41b5e737fd5903abacf8bc9acbb76d0) Remove unreleased experimental aliases for stable geometry operations
+- [e87ce8640d](https://github.com/fancifulland2718/taichi-forge/commit/e87ce8640d479a4f54d09e573a6bc081be3a5674) Select native precision on segment and triangle projections and retain far witnesses
+- [8e824d805f](https://github.com/fancifulland2718/taichi-forge/commit/8e824d805f4da6bdb3f69cfe9e46f5d0bacebc78) Stabilize box traversal and grid events with one public entry per index
+- [3a59e995e7](https://github.com/fancifulland2718/taichi-forge/commit/3a59e995e74fe0ee8622a287eaae596b18472cb6) Stabilize triangle bindings and material samples on live physical fields
+- [2533a3dbc3](https://github.com/fancifulland2718/taichi-forge/commit/2533a3dbc3b3daa822300beab6cfa78331105f57) Keep promoted chain endpoints in f64 through near-parallel rechecks
+- [efe76dcb6c](https://github.com/fancifulland2718/taichi-forge/commit/efe76dcb6c348876f45fecf0fe702a72521a42a1) Migrate geometry walkthroughs to the consolidated public API
+- [2b9aa4e3f3](https://github.com/fancifulland2718/taichi-forge/commit/2b9aa4e3f38bb34617ff4374005e786bacb74b84) Document geometry API boundaries and probe lens ambiguity and epoch exhaustion
+- [35d2a7ed50](https://github.com/fancifulland2718/taichi-forge/commit/35d2a7ed50405c1c81b68ebf9483297d3d305152) Verify sm\_37 and sm\_60 warp PTX targets and CUDA local reductions
+- [0d4e03a955](https://github.com/fancifulland2718/taichi-forge/commit/0d4e03a955698dc08d03865a1894f4bfb8193578) Report the CUDA artifact target and JIT diagnostic hints on load failure
+- [c7479549da](https://github.com/fancifulland2718/taichi-forge/commit/c7479549dad8a5aa5a3d3d6347f7b99c47e3293d) Demonstrate and test precision-sensitive CUDA arithmetic
+- [bf71b224f3](https://github.com/fancifulland2718/taichi-forge/commit/bf71b224f3fd62df02ab3851550f337a1e51d6d9) Add finite increments and higher-order remainders for 3x3 determinants and test small perturbations
+- [f1bf7f8335](https://github.com/fancifulland2718/taichi-forge/commit/f1bf7f83353f43cee4362cbc42a47d4e5e1e6e94) Retain managed parents of borrowed objects and test standalone package loading
+- [a6fa59de55](https://github.com/fancifulland2718/taichi-forge/commit/a6fa59de5537a6d5a590dfa8616dabef2af0b56d) feat(geometry): expose triangle plane projection and residuals with unclamped barycentric weights
+- [fbf76fa3c9](https://github.com/fancifulland2718/taichi-forge/commit/fbf76fa3c9f6f9b2cb3e04b73ecbdff30ab1fb0f) feat(geometry): share host and device Morton interleaving with BVH builders
+- [c92c10c5f5](https://github.com/fancifulland2718/taichi-forge/commit/c92c10c5f57b4f06a65a64a4951fd892de45382a) feat(algorithms): reserve contiguous writable prefixes with wide demand counters
+- [f47f7e156f](https://github.com/fancifulland2718/taichi-forge/commit/f47f7e156f5f84312c2002f853fd9a5ed645f163) feat(geometry): add unpadded box intervals for rays with precomputed reciprocals
+- [a0e521383d](https://github.com/fancifulland2718/taichi-forge/commit/a0e521383d30acd656d3f5024e20adb0c8db05c2) feat(geometry): expose clamped trilinear corners for fused attribute queries
+- [4d77cc5074](https://github.com/fancifulland2718/taichi-forge/commit/4d77cc507411cc0ff1a8fb7ef4c53824f35b2925) docs: describe geometry primitives and partial worklist reservations
+- [7fdeaa3b5e](https://github.com/fancifulland2718/taichi-forge/commit/7fdeaa3b5e41381ba4e2bd79b0d9da0f87e6425f) Merge geometry, numerics and worklist primitives shared by physics and rendering
+- [6567d83231](https://github.com/fancifulland2718/taichi-forge/commit/6567d83231c854635f1b9a7e2de4cbe8a8518591) Reuse the four-warp CUDA scan for workgroup exclusive prefixes and test repeated calls and AOT replay
+- [b915283891](https://github.com/fancifulland2718/taichi-forge/commit/b91528389133d16ea8cd456f9e64394c63cb9c81) Add near-orthogonal residuals and stable increments that reuse the original norm
+- [9c05673bc6](https://github.com/fancifulland2718/taichi-forge/commit/9c05673bc6f2f10559d1ef0b1819b2c66f16ceec) Share CUDA full-warp sums with two-stage graph reductions
+- [fab0753370](https://github.com/fancifulland2718/taichi-forge/commit/fab075337084098ab363a71c23446a20f55e8e18) Add composable batched vector row packing and test strided writes, repeated indices and cross-batch selection
+- [777d1c0a65](https://github.com/fancifulland2718/taichi-forge/commit/777d1c0a65c041e3be12dd8a2b56770b1d5f5185) Merge batched observation packing with the shared physics reduction and device read interfaces
+- [f7f6a85f7f](https://github.com/fancifulland2718/taichi-forge/commit/f7f6a85f7f733af50f9a7fbe9bb074f4aad24946) Cover stable increments and near-orthogonal residuals in geometry export tests
+- [3c8be8985e](https://github.com/fancifulland2718/taichi-forge/commit/3c8be8985ea5623292a75dab325999eae6496e80) Promote fixed-side cylinder paths and four- and five-coefficient lens projection with AOT parameter replay
+- [f41c528770](https://github.com/fancifulland2718/taichi-forge/commit/f41c52877032886f97862683a1d88706e71df8e9) Expose local hinge, chain and surface differentials with AOT replay
+- [2df25abf43](https://github.com/fancifulland2718/taichi-forge/commit/2df25abf43d3d36b9c87910fa7c76f360abfa21b) Document geometry contracts and 0.7.3 candidate compatibility
+- [0e289a48c5](https://github.com/fancifulland2718/taichi-forge/commit/0e289a48c51089aa94539ce85e2c2d9cb4301938) Add local 3D curve geometry and smooth turning-vector differentials with Graph and AOT replay
+- [3309f7afb1](https://github.com/fancifulland2718/taichi-forge/commit/3309f7afb15bc14b4c59c1b2f5a2157d67efceba) Restore hinge and Tri3 benchmarks using supported geometry entry points
+- [2d58cfbf2f](https://github.com/fancifulland2718/taichi-forge/commit/2d58cfbf2f55fb4ee493280eb536b3c9a3c5d335) Align bilingual homepages, installation and API guides with the Forge 0.7.3 candidate
+- [041f28883e](https://github.com/fancifulland2718/taichi-forge/commit/041f28883e8c7837397b02b94cbd087a32de6532) Preserve conditional shapes and owner references in AOT declaration helpers
+- [8e1a75b50c](https://github.com/fancifulland2718/taichi-forge/commit/8e1a75b50c7c8aa3a251419f7136aabb495377b1) Track imported Forge kernels and qualified device functions in AOT packages
+- [15adbf6941](https://github.com/fancifulland2718/taichi-forge/commit/15adbf69417558dcaf94a09e822f47babd4f804a) Keep AOT dependency keys stable across lazy geometry imports
+- [aca29ebd6a](https://github.com/fancifulland2718/taichi-forge/commit/aca29ebd6ae320bf959629820849b666af25aa4b) Bind symbolic graph depth at preparation and guard recorded dimensions
+- [21e664de63](https://github.com/fancifulland2718/taichi-forge/commit/21e664de6315e9f2545c89c60bf9ff9152becac3) Preserve cached operation sources for prepared graph write inventories
+- [c9e69a8b89](https://github.com/fancifulland2718/taichi-forge/commit/c9e69a8b89912528dc705873deae979efc111611) Resolve inherited owner inputs and conditional layout guards by source
+- [140a735571](https://github.com/fancifulland2718/taichi-forge/commit/140a735571383e85c6a2db8a0f379fd5c30cd0a5) Keep AOT field presence with its owner and defer warp admission to the target
+- [f8e757543a](https://github.com/fancifulland2718/taichi-forge/commit/f8e757543acd618c9cbf34ed4b483566383315b1) Resolve inherited device helpers in their defining module
+- [13124887d9](https://github.com/fancifulland2718/taichi-forge/commit/13124887d97405da2048c55c7c9e865769fb7cd0) Fold target-dependent boolean short circuits before backend lowering
+- [e6e5b2d87e](https://github.com/fancifulland2718/taichi-forge/commit/e6e5b2d87e152214b1a6c8ad5f2dd537745f0643) Resolve definition package signatures through typed Host calls and inherited constructors
+- [4e7a031a95](https://github.com/fancifulland2718/taichi-forge/commit/4e7a031a957d573a9dd1667fcceee44b5fa9060c) Publish shared sparse storage for the input contexts that built it
+- [5211767eb5](https://github.com/fancifulland2718/taichi-forge/commit/5211767eb54f210977830044a13828a1f0bdec75) Bind symbolic extents and static ranges to component plan snapshots
+- [3401608d76](https://github.com/fancifulland2718/taichi-forge/commit/3401608d7618b21959103ffaff0393451d7a5569) Preserve absent inline arguments and resolve qualified DSL helpers during capture
+- [3efa82d045](https://github.com/fancifulland2718/taichi-forge/commit/3efa82d045058f71d588c10eed5fa72dacebc5b6) Prepare terminal value branches and project queries through typed owner calls
+- [b20ddd631a](https://github.com/fancifulland2718/taichi-forge/commit/b20ddd631a723d82587615e493fffc2b4cfc4e55) Prepare guarded static assertions across imported numerical helpers
+- [97f9b03051](https://github.com/fancifulland2718/taichi-forge/commit/97f9b030516e72e8afce9e28fc81f6bfdac079c3) Expose live Dense group allocation facts per loaded package
+- [7f0d835983](https://github.com/fancifulland2718/taichi-forge/commit/7f0d835983cc0c24a5130b0318f7aa536649ba61) Preserve optional owner paths and declared None keys through inlined calls
+- [8602c883b1](https://github.com/fancifulland2718/taichi-forge/commit/8602c883b1e8e8c218a4b3c56dc31e995d6f8bcf) Respect conditional owner aliases and fixed subclass domains in AOT capture
+- [e0def7e092](https://github.com/fancifulland2718/taichi-forge/commit/e0def7e09206f38a1e66e96d6268b3bef793a06f) Preserve absent branches for guarded owner aliases in nested queries
+- [3903aeab33](https://github.com/fancifulland2718/taichi-forge/commit/3903aeab33f11aafe208be1f5a22a5eaf91eebd4) Resolve device calls by owner and module before propagating task requirements
+- [2049b11f21](https://github.com/fancifulland2718/taichi-forge/commit/2049b11f216669b956948a5f63181f5fba58608b) Keep early Host skips outside optional-record preparation and test active bindings
+- [d3024a9174](https://github.com/fancifulland2718/taichi-forge/commit/d3024a91744a7fdcf17e2cb0986f0679b9b5ff15) Reuse model-sized scratch and static loops across compatible Dense placements
+- [11b34124a9](https://github.com/fancifulland2718/taichi-forge/commit/11b34124a988ed298efdd8ef7fd6c90b25d0afdb) Compact ordered input guards without changing member admission or code identity
+- [332d00f673](https://github.com/fancifulland2718/taichi-forge/commit/332d00f673d9842bbab0cc3e59d9b359e3a24d12) Collect young lowering cycles before retiring private AOT definitions
+- [fe89214b56](https://github.com/fancifulland2718/taichi-forge/commit/fe89214b56921c078607db4402f4568247d59ebe) Preserve AOT static choice dependencies across helpers, slices and owner references
+- [42b0598c23](https://github.com/fancifulland2718/taichi-forge/commit/42b0598c231c9866986e7ab5642e58b2ed33dcb0) Prune compound Boolean choice domains before capturing AOT variants
+- [83821a680d](https://github.com/fancifulland2718/taichi-forge/commit/83821a680d13af2aadb25ff60abb689e34485b5b) Constrain AOT owner inputs at the consuming scope before Prepare projection
+- [fb460071c4](https://github.com/fancifulland2718/taichi-forge/commit/fb460071c4e5bde2888659ccb2feaa365092c756) Preserve inherited resource guards when expanding AOT template methods
+- [1422e0d322](https://github.com/fancifulland2718/taichi-forge/commit/1422e0d322bf81f095c9f401cddd70027caae70b) Index conditional owner members once per AOT resource projection
+- [8eafd49c37](https://github.com/fancifulland2718/taichi-forge/commit/8eafd49c370a8fc9e52d930e9f858b5ae733ade1) Reuse method syntax and lexical parents in AOT dependency analysis
+- [17e630827b](https://github.com/fancifulland2718/taichi-forge/commit/17e630827bb63d7a2adbe8fb4018cc09307b7799) Reuse Python signatures within each AOT discovery pass
+- [7571c053bf](https://github.com/fancifulland2718/taichi-forge/commit/7571c053bf2f5c6d24f9fd1bf1dc8dbf59cff54f) Keep Vulkan storage buffer bindings aligned for 64-bit atomics
+- [d303b35d3c](https://github.com/fancifulland2718/taichi-forge/commit/d303b35d3c415a8ae62fe852a9816e63df6c39b4) Qualify 256-packet single-pass Vulkan control and check AOT targets
+- [6dd26fa429](https://github.com/fancifulland2718/taichi-forge/commit/6dd26fa42903b1f6cc3bab7023da0b9866a3a6b3) Keep unchanged entry contracts lazy through unified AOT relinking
+- [c288f55a25](https://github.com/fancifulland2718/taichi-forge/commit/c288f55a255bee7f5b0eabe8db5de74f95d0c1d2) Project unified dependency rows during initial AOT publication
+- [0850fb8e76](https://github.com/fancifulland2718/taichi-forge/commit/0850fb8e760e60f3723d5e500644442c202df22d) Scope unified capture invalidation to Forge lowering and observed numerical dependencies
+- [1e64e732ba](https://github.com/fancifulland2718/taichi-forge/commit/1e64e732bac8efa274aa0985b6c9935f28a7dc02) Preserve per-lane Vulkan freelist results and boolean SNode queries
+- [1028bff7ce](https://github.com/fancifulland2718/taichi-forge/commit/1028bff7ce4435eb594a66f25c8289345bf0ef85) Replay resolved receiver declarations for frozen AOT kernel body edits
+- [f2334e3c0a](https://github.com/fancifulland2718/taichi-forge/commit/f2334e3c0a58c9e73c690b5139b235abef5cd595) Reuse frozen receiver declarations for typed bound helper updates
+- [10c0f42c9b](https://github.com/fancifulland2718/taichi-forge/commit/10c0f42c9bca77c8362557c271cc24ed2782e38a) Align package tests with prepare-time choices and scalar frame reuse
+- [65db992d17](https://github.com/fancifulland2718/taichi-forge/commit/65db992d17f729957d7b7220d0edddb4e60a90e8) Pool logical AOT bindings and keep untouched contracts lazy during relinking
+- [d0ec368b06](https://github.com/fancifulland2718/taichi-forge/commit/d0ec368b063dbc690f1eb82630c42ffe580db5bb) Reuse package capture topology across source choices and rejected prefixes
+- [db3dd88b20](https://github.com/fancifulland2718/taichi-forge/commit/db3dd88b20a09ba493ee2ebd56308110c4ecc3df) Defer unrelated private owner sequences during numerical slice preflight
+- [15da01dcb2](https://github.com/fancifulland2718/taichi-forge/commit/15da01dcb2117cd3683d00f3eabde466587dbbe6) Retain the published archive digest for packed AOT slice cache hits
+- [0b3c0d1c8d](https://github.com/fancifulland2718/taichi-forge/commit/0b3c0d1c8d81312e084d62b9f39550298337249b) Select local unified rebuilds by default and relink isolated subpackage edits
+- [ad8154f91c](https://github.com/fancifulland2718/taichi-forge/commit/ad8154f91c9b932899f031d4fb08139a9fc4e00c) Share helper syntax analysis and reuse eligible scalar IR by default in JIT
+- [870119d489](https://github.com/fancifulland2718/taichi-forge/commit/870119d489197101f5884ae33324a61423d1636b) Keep import discovery and contract grouping lazy during unified relinks
+- [47d0bb8afb](https://github.com/fancifulland2718/taichi-forge/commit/47d0bb8afbd247007007c121ee2c0d28af91263b) Use per-argument stride proofs before lowering deferred unified kernels
+- [abc950218f](https://github.com/fancifulland2718/taichi-forge/commit/abc950218f82df6a66dfdb2f314e87140dc42ee8) Read only referenced shape and selected scalar facts in unified prepare
+- [b4611600e5](https://github.com/fancifulland2718/taichi-forge/commit/b4611600e58cca8747ed7299708490e5a8c18b95) Reuse Vulkan prepared code across layouts ignored by the selected shader tasks
+- [97f1816e7f](https://github.com/fancifulland2718/taichi-forge/commit/97f1816e7f1f597010ab366876746b6ba7fe9e7a) Enable the existing Vulkan offline cache for standalone unified runtimes
+- [b1c87cd6b5](https://github.com/fancifulland2718/taichi-forge/commit/b1c87cd6b5beef559154a0acf78f84e415fd6ab5) Resolve Vulkan prepare inputs from verified helper calls before restoring numerical IR
+- [4ca4866fe6](https://github.com/fancifulland2718/taichi-forge/commit/4ca4866fe637de48cd40f81459b450ab69e3b52e) Show five runnable simulation and rendering demos in both READMEs
+- [ebb9deb759](https://github.com/fancifulland2718/taichi-forge/commit/ebb9deb75988c9abf5d24802e01cb7fe260d17b1) Cover both local helper updates and producer recovery in unified AOT tests
+- [473014c417](https://github.com/fancifulland2718/taichi-forge/commit/473014c4175b1dec2ecbafdd750b6db73e5f8f03) Explain default JIT reuse and unified AOT cache behavior in the 0.7.3 notes
+- [c85998f36e](https://github.com/fancifulland2718/taichi-forge/commit/c85998f36e3e8820a798ce66bbeaf31136a25d5c) Publish the bilingual Forge 0.7.3 upgrade guide and release notes
+- [5b6db86f9f](https://github.com/fancifulland2718/taichi-forge/commit/5b6db86f9fb7e4a780ff0e49a8eb02ff99ae7e8c) Avoid pointer lookups for dead predicated stores in compact Vulkan AOT
+- [4587d2e156](https://github.com/fancifulland2718/taichi-forge/commit/4587d2e15676b6bdd49fcbf445e69adb75803352) Use workgroup-order Vulkan prefix scans for padded fields and Graph radix sort
+- [124092f0bb](https://github.com/fancifulland2718/taichi-forge/commit/124092f0bbe1ca4ce985ec14fad8771baf537b0c) Support Vulkan f32 scatter-add and grouped sum without native float atomics
+- [bcddfecf36](https://github.com/fancifulland2718/taichi-forge/commit/bcddfecf360529f8ccffa661ad37dfbd829744df) Keep Vulkan compute available when the Windows NVIDIA driver has no visible CUDA ordinal
+- [75fd8e80eb](https://github.com/fancifulland2718/taichi-forge/commit/75fd8e80eb64e3450dda290f7578f1af7f0fc340) Handle hidden CUDA devices in Vulkan setup on NVIDIA Linux and Windows drivers
+- [10483d326b](https://github.com/fancifulland2718/taichi-forge/commit/10483d326b127bb3d6e4e58e075e735be13b6947) Preserve shared atomic multiply types and old values on Vulkan and CPU
+- [21559ca523](https://github.com/fancifulland2718/taichi-forge/commit/21559ca5232979dc4295f3d2546a4ce886fe86a4) Keep Vulkan task identity and descriptor limits in AOT preparation errors
+- [9b7394f868](https://github.com/fancifulland2718/taichi-forge/commit/9b7394f8688bfdaee8d8892842d001d59e6efff3) Offer an opt-in Vulkan SSBO CAS32 seed and reuse failed exchange values
+- [2a6a46f9ca](https://github.com/fancifulland2718/taichi-forge/commit/2a6a46f9cab34c6071c093bed3109cfb28d480c6) Report missing AOT capabilities and Vulkan float atomic feature evidence
+- [0bbb883f42](https://github.com/fancifulland2718/taichi-forge/commit/0bbb883f42a923f694eaa6e02bad66bcbbc93dd2) Guard actual Vulkan Workgroup 64-bit atomics on LX PRO before pipeline creation
+- [ef1381897a](https://github.com/fancifulland2718/taichi-forge/commit/ef1381897a71844a8a992bead52c7d17847aad73) Document Vulkan atomic policy controls and outstanding LX PRO validation
+- [2941fa05d7](https://github.com/fancifulland2718/taichi-forge/commit/2941fa05d759df9a5a76ada06fad90fa72c33895) Make Vulkan atomic workarounds opt-in on every adapter
+- [e886ff35d7](https://github.com/fancifulland2718/taichi-forge/commit/e886ff35d76bd928750f139eda947967648b8dc1) Let deployments disable Vulkan ray tracing when creating the runtime
+- [9a530b3a45](https://github.com/fancifulland2718/taichi-forge/commit/9a530b3a45c1afffc27510f285f2363895d81946) Select Vulkan interop candidates by enabled features and queue support
+- [5627b89591](https://github.com/fancifulland2718/taichi-forge/commit/5627b89591701c4c01cd96105572795e458ae2c5) Preserve unsigned ndarray host writes and upload complete tensor elements
+- [a5ac5166ea](https://github.com/fancifulland2718/taichi-forge/commit/a5ac5166eafe9d589976fe9a019d49d934efb540) Cover short Vulkan sort readback with and without preceding device checks
+- [f118a83f78](https://github.com/fancifulland2718/taichi-forge/commit/f118a83f78c8e153c1cab0e73998d4f7d9e7d771) Offer explicit half-even and half-away rounding without changing native defaults
+- [53a479e57c](https://github.com/fancifulland2718/taichi-forge/commit/53a479e57c1b9fc322b11d8a9d6ee6fb5f1e40a7) Preserve scalar types and floating-point bits in JIT template cache keys
+- [b81b41a07f](https://github.com/fancifulland2718/taichi-forge/commit/b81b41a07f82da3ab0bddd5d7be17df3236b9dcf) Bind 64-bit field fills as typed runtime arguments on non-native paths
+- [c5bc23032d](https://github.com/fancifulland2718/taichi-forge/commit/c5bc23032d5ecaa006d22396e2eb64d29f61291d) Reset recorded ndarray adjoints once per Tape across mixed loss storage
+- [25ba6e22d6](https://github.com/fancifulland2718/taichi-forge/commit/25ba6e22d6ec003d5da5d7fdd1ec972cbd7d1587) Select Vulkan segmented reduction by the available atomic provider
+- [72e8b1c41f](https://github.com/fancifulland2718/taichi-forge/commit/72e8b1c41fa5e70838832c1c2fe82abca2829139) Preserve Tape index maps and dispatch gather adjoints by scatter-add capability
+- [42c7a24174](https://github.com/fancifulland2718/taichi-forge/commit/42c7a2417461e81738ac58305770d7f5f5131a09) Differentiate tangent in forward and reverse mode using its primal value
+- [db3616e10e](https://github.com/fancifulland2718/taichi-forge/commit/db3616e10e0e5e39cc87ff226d30b1477bc4ff2c) Validate ndarray access on Tape with separate device markers and restore modes before replay
+- [20f5db66c6](https://github.com/fancifulland2718/taichi-forge/commit/20f5db66c627d06dd1d8e2d8cbb95a140a397fe5) Classify infinities and NaNs at the input element precision
+- [5584cdea9e](https://github.com/fancifulland2718/taichi-forge/commit/5584cdea9e040548e7ed995c790a816befc4095a) Preserve integer remainder signedness and unordered float inequality across JIT and unified AOT
+- [f165b2fffe](https://github.com/fancifulland2718/taichi-forge/commit/f165b2fffedba839cdc6ee46d349f694d75a9bc9) Stabilize small eigensystems and 2D SVD with scaled roots and Jacobi rotations
+- [dca03ad751](https://github.com/fancifulland2718/taichi-forge/commit/dca03ad751170b6da9b911e69e6f52271b79164a) Count leading zeros on 32-bit patterns and document Vulkan math precision limits
+- [43b0aab568](https://github.com/fancifulland2718/taichi-forge/commit/43b0aab5689ad98fdc5c2199b34f7accf8a02de5) Scale complex division, reciprocal, square root and logarithm before forming products
+- [05547f4200](https://github.com/fancifulland2718/taichi-forge/commit/05547f4200a63d2ab2223524d5dc4aad75342420) Map Euler angles to the documented axes in rotation3d
+- [8155e8aa36](https://github.com/fancifulland2718/taichi-forge/commit/8155e8aa36107672819c82ed06e0feee2d82629c) Balance small matrix inverses and preserve integer precision in math.mod
+- [7ebdefc916](https://github.com/fancifulland2718/taichi-forge/commit/7ebdefc9165d2f0516537d92db03fab976ba1111) Preserve frexp pairs in JIT and unified AOT and lower wide Vulkan popcounts
+- [02266ef81a](https://github.com/fancifulland2718/taichi-forge/commit/02266ef81a0f05d3224fe4eef830f015c0a42cc8) Preserve signed zero at the complex square root origin and document the branch cut
+- [af70e5a047](https://github.com/fancifulland2718/taichi-forge/commit/af70e5a047aefb9287a2a8b9d8d6e48ecfe0426a) Cover local and expression operands in frexp pair regressions
+- [f57c31be2a](https://github.com/fancifulland2718/taichi-forge/commit/f57c31be2ae9887caf50a8f8a66e398bd4566516) Propagate LLVM offload errors without verifying incomplete functions
+- [74563810c7](https://github.com/fancifulland2718/taichi-forge/commit/74563810c724d9a316cb701b8736ae1272057a9f) Lower narrow integer absolute values and byte extrema with signedness-aware comparisons
+- [fe7744b983](https://github.com/fancifulland2718/taichi-forge/commit/fe7744b983cd0e22f4ae01266b5b15b4555fe4ec) Preserve popcount widths and lower packed Vulkan bit operations portably
+- [945b8f92d7](https://github.com/fancifulland2718/taichi-forge/commit/945b8f92d70763b11346598dd3a6860bad8f7569) Clamp integer smoothstep inputs and isolate matrix product overflow
+- [2da049b8b9](https://github.com/fancifulland2718/taichi-forge/commit/2da049b8b932bd70e83eae989041514adf18064a) Preserve adjacent Vulkan float round trips when fast math is disabled
+- [03e1b99d48](https://github.com/fancifulland2718/taichi-forge/commit/03e1b99d48c7f444095558f1eabdb993cb094b00) Preserve image channels and support PIL uploads, disjoint mip transfers and paired raster readbacks
+- [3b62fb3ad8](https://github.com/fancifulland2718/taichi-forge/commit/3b62fb3ad8a87569f7934f02618960943d6d526e) Preserve integer distances, logical offsets and field reduction identities
+- [a22d005cc1](https://github.com/fancifulland2718/taichi-forge/commit/a22d005cc1fde34b10700a61a0bec82840cf841e) Verify field Krylov convergence against stored solutions and recover from scale breakdown
+- [c1d2fe2d7e](https://github.com/fancifulland2718/taichi-forge/commit/c1d2fe2d7ea3b2bfc7aebb1252fdcc6103cea17c) Bind typed graph values, textures and texture collections through the classic AOT runtime
+- [734c616592](https://github.com/fancifulland2718/taichi-forge/commit/734c6165920378ac7b7cd74a3e8bd093a147226e) Enable per-submission float parameters on independent Vulkan domains
+- [770dd4f582](https://github.com/fancifulland2718/taichi-forge/commit/770dd4f582dd7c2edf5be2aa4a1dae575f5f8c5c) Prepare rank-specific telemetry before submission and dispatch flat Vulkan graph branches on device
+- [f383c6f58a](https://github.com/fancifulland2718/taichi-forge/commit/f383c6f58a3ffb423379215c4c735fe5e5853628) Include all partial sums and histogram bins on narrow Vulkan sort subgroups
+- [c9f77567ef](https://github.com/fancifulland2718/taichi-forge/commit/c9f77567efb1d12ea3c8adb72a232f955f79b140) Use Vulkan storage update-after-bind for independent SSBO bindings
+- [f9269aaf58](https://github.com/fancifulland2718/taichi-forge/commit/f9269aaf5823cf952ab0d6eb996c6674fae56bb9) Test Vulkan atomic contention, partial workgroups and observable old values
+- [0f1e67aa2e](https://github.com/fancifulland2718/taichi-forge/commit/0f1e67aa2e64fd43e7d65be98cbfce9e35337d97) Match Vulkan buffer plans to reflected slots after shader pruning
+- [8581d84180](https://github.com/fancifulland2718/taichi-forge/commit/8581d841808c3078010a89711d56fca270bd06e9) Reduce Vulkan f64 device metrics without shared atomics
+- [5024c8cc9e](https://github.com/fancifulland2718/taichi-forge/commit/5024c8cc9e37351463a42137dcb0df43e1ad6c43) Document Vulkan precision, atomic safeguards and fractional index bounds
+- [66e2845820](https://github.com/fancifulland2718/taichi-forge/commit/66e2845820ebbbf4c5a7d62046c86dd7fc5310cc) Rescale signed 3D SVD and diagnose both singular pivots in debug 2D solves
+- [b558d67fe3](https://github.com/fancifulland2718/taichi-forge/commit/b558d67fe3aa0014a6bbd72ae6f491f13929a587) Preserve f64 angle factors and rescale extreme vector norms in strict kernels
+- [a627f18862](https://github.com/fancifulland2718/taichi-forge/commit/a627f18862a28f04affa964bdefdfbcf8338cad5) Preserve fractional index bounds for native checks, graph replay and AOT export
+- [40d2111995](https://github.com/fancifulland2718/taichi-forge/commit/40d2111995dd42ebcef18c66b498a43e019bd601) Relink shared module edits and retain numerical code for Host-only AOT updates
+- [c5f8a5391d](https://github.com/fancifulland2718/taichi-forge/commit/c5f8a5391d1d0e2dcc08901b4c6b23bff2e3838c) Preserve grid slopes, near-tangent ray signs and interior triangle gaps
+- [0337aa0faf](https://github.com/fancifulland2718/taichi-forge/commit/0337aa0faff797aae8af8d887a243a6df9a70088) Retain explicit precision in stable math, quaternion operations and small matrix solves
+- [2b897b5892](https://github.com/fancifulland2718/taichi-forge/commit/2b897b589281c23fb99fb5f3de8b78c891bdda56) Match host and static raw integer division and remainder to truncating device operations
+- [8dede8c735](https://github.com/fancifulland2718/taichi-forge/commit/8dede8c735af967540397da02db1bb30a96f93a8) Stabilize quotient and atan2 derivatives and propagate tangents through masked expressions
+- [3fed94a803](https://github.com/fancifulland2718/taichi-forge/commit/3fed94a803547414f8872f44db373631ca52cc20) Preserve Vulkan vector rounding and lower integral floating powers at negative bases
+- [f666036d09](https://github.com/fancifulland2718/taichi-forge/commit/f666036d09a66454e340e51ccf36878e349bc68a) Keep rotation and distinct-spectrum derivatives at zero perturbation
+- [2a1b93d011](https://github.com/fancifulland2718/taichi-forge/commit/2a1b93d011966a6363cf177e0243c282fddf0bb0) Bound second-order rounding in the parallel increment regression
+- [b4025249ca](https://github.com/fancifulland2718/taichi-forge/commit/b4025249ca0e386db2d92e10400aa2bdf86201e8) Consume shared branch output gradients once and treat integer bit views as discrete
+- [8e62a69eeb](https://github.com/fancifulland2718/taichi-forge/commit/8e62a69eeb14b43d3a1bd27bfbb70a92b6ced054) Check norm increments across the origin and double precision under float defaults
+- [12855ec56e](https://github.com/fancifulland2718/taichi-forge/commit/12855ec56efa23e2d85fee83c00aa9d11f44fbd6) Stabilize complex powers and preserve smooth derivatives across coordinate axes
+- [42709a4318](https://github.com/fancifulland2718/taichi-forge/commit/42709a431844d23aad9a0c22ccb58b24de761dfa) Limit kernel-only plan guards to component and package graphs that consume the value
+- [fdf8f94c36](https://github.com/fancifulland2718/taichi-forge/commit/fdf8f94c367d403eaaa89982c8dae2068d630e4c) Keep ordinary complex powers on the direct path and consolidate numerical regressions
+- [cbc9386a34](https://github.com/fancifulland2718/taichi-forge/commit/cbc9386a34f5d162f137df0781c089bfed5a61fe) Resolve shallow segment witnesses and near-surface ray roots in f32
+- [5b8159511e](https://github.com/fancifulland2718/taichi-forge/commit/5b8159511e6e5ca2030c0e4ebadffb1964540729) Initialize the BiCGSTAB shadow vector from the warm-start residual
+- [38ceef45f7](https://github.com/fancifulland2718/taichi-forge/commit/38ceef45f7083d9e9047dcda8ec1701efa02b198) Preserve AOT aliases and generate C++ scalar bindings from the actual result ABI
+- [0e6c5bda24](https://github.com/fancifulland2718/taichi-forge/commit/0e6c5bda24454bce0b6ebb2815c7650a4de9338d) Resolve the classic GUI font from the frontend package
+- [1d695c0be0](https://github.com/fancifulland2718/taichi-forge/commit/1d695c0be0854e2c961737d09c6abc62cf856881) Preserve frozen graph bindings and isolate VkFFT shared array types
+- [74926441ff](https://github.com/fancifulland2718/taichi-forge/commit/74926441ffdaa3b283b6b3b50fff03a4ded8bce7) Keep wall time out of LLVM AOT identities and preserve trace precision
+- [1dc0bc6d84](https://github.com/fancifulland2718/taichi-forge/commit/1dc0bc6d84de99c2c38f02fc0f5fb79f984540e2) Differentiate mesh vertex loops and preserve logical gradient indexing
+- [bccfcc50f3](https://github.com/fancifulland2718/taichi-forge/commit/bccfcc50f30d80ed8e7d896ab42a0f4d78805898) Preserve cancellation order in compensated triangle cross products
+- [a918d17c45](https://github.com/fancifulland2718/taichi-forge/commit/a918d17c452f36e7ae051f516382f3d2bf94c214) Share fluid buffers and display the just-written graph frame in both examples
+- [c41fa7a34a](https://github.com/fancifulland2718/taichi-forge/commit/c41fa7a34ad98af393918359352cf7de0b3cf1e7) Stage NumPy vertex attributes for direct RasterPass execution
+- [39086bbf74](https://github.com/fancifulland2718/taichi-forge/commit/39086bbf744e82c06e8058f6f549a9ff70b4be3a) Lower reverse-mode loop histories to invocation-local Vulkan stacks
+- [920158169e](https://github.com/fancifulland2718/taichi-forge/commit/920158169e1f5986687d8342c60813bc4f26de1e) Preserve prefix record shapes and bitwise payloads and decouple AOT sort from JIT thresholds
+- [9c5aa02dcd](https://github.com/fancifulland2718/taichi-forge/commit/9c5aa02dcd6f2268fe1688cc689a481b300eb0b9) Expose Vulkan graphics availability to packaged host code
+- [3b8a6cfff3](https://github.com/fancifulland2718/taichi-forge/commit/3b8a6cfff30df459f2a915442c17e31d961b4aba) Verify repeated nonlinear adjoints with nonzero prior gradients and signed seeds
+- [4338b54e39](https://github.com/fancifulland2718/taichi-forge/commit/4338b54e39e5f0cd71143e27f1a5715bbffcb53f) Expose live ndarray storage signatures and honor package scratch allocation policy
+- [df2a28f6bb](https://github.com/fancifulland2718/taichi-forge/commit/df2a28f6bb4b94924c33809a673f5bd13fe46611) Limit Linux VkFFT provider exports to the four public C entry points
+- [0649f4ef33](https://github.com/fancifulland2718/taichi-forge/commit/0649f4ef33aa6dc29ddce9561ae0cb37b48bf403) Retry contended hash tombstones after a full probe instead of reporting overflow
+- [c677042c53](https://github.com/fancifulland2718/taichi-forge/commit/c677042c53453646dc01a7c50f228ad27335c7e9) Gather dynamic local tensor components from scalarized adjoint stacks
+- [3f70089b04](https://github.com/fancifulland2718/taichi-forge/commit/3f70089b04131139b14cfee5ae68f27f3cf49b1d) Decorrelate early parallel SPIR-V random draws by mixing the invocation seed
+- [206fbee02e](https://github.com/fancifulland2718/taichi-forge/commit/206fbee02e6155bfcedeecce56a94221ce63c916) Generate 64-bit random words and double uniform and polar normal samples on Vulkan
+- [50c4a01525](https://github.com/fancifulland2718/taichi-forge/commit/50c4a01525790d028f334ec6ed2a0722a060d68f) Preserve kernel value arguments and snapshot changed ArgPacks on Tape
+- [ad851811bb](https://github.com/fancifulland2718/taichi-forge/commit/ad851811bb8d29332a1e40aa8e19ac5f4d138941) Lower explicit value-only real functions through the SPIR-V function ABI
+- [5fc2011782](https://github.com/fancifulland2718/taichi-forge/commit/5fc20117824270be37f36fe5846f6b0c8e2760a7) Cache native compiler outputs across manual runtime wheel builds
+- [2542559b51](https://github.com/fancifulland2718/taichi-forge/commit/2542559b518c6cc816c9df4b8f88748d37c4bf8a) Refresh only RNG-bearing offline kernels for the new invocation seeding
+- [181e218684](https://github.com/fancifulland2718/taichi-forge/commit/181e21868450809c33080170d7c7873fdb6c2289) Order Vulkan ArgPack writes after previously recorded consumers
+- [e35885b37e](https://github.com/fancifulland2718/taichi-forge/commit/e35885b37e0e57a16089c1c9db0f8390e3d727d1) Validate native graph recordings against their own bindings
+- [39eb80ba45](https://github.com/fancifulland2718/taichi-forge/commit/39eb80ba45430f274060fcddd7e652a05a07d1db) Verify batched CG residuals at completion and pin approved PCG generations
+- [744611ae62](https://github.com/fancifulland2718/taichi-forge/commit/744611ae6243126f3c73fb2c9f964d71797b7f71) Recognize static frontend capability probes during AOT factory analysis
+- [b27d867f04](https://github.com/fancifulland2718/taichi-forge/commit/b27d867f040a7f39cf5d01c820b66553e4a283ce) Preserve branch predicates through differentiation and Vulkan AD history
+- [b1552a1e69](https://github.com/fancifulland2718/taichi-forge/commit/b1552a1e69fd6f24681de501388911ee5870506d) Handle integral runtime f32 powers of negative bases on Vulkan
+- [357c1167e2](https://github.com/fancifulland2718/taichi-forge/commit/357c1167e2113e4f3abd02dbdd97fcaecc501deb) Preserve compensated cross products and resolve near-tangent round rays
+- [1e70cf7a67](https://github.com/fancifulland2718/taichi-forge/commit/1e70cf7a674809dce743eecac1276922f438b801) Preserve grid crossings across field scales and refine stationary contacts
+- [673d1f41a0](https://github.com/fancifulland2718/taichi-forge/commit/673d1f41a068b384147396d79098f3c1924cc4e5) Declare the u64 buffer storage used by the Vulkan shared FP64 guard test
+- [8b1e91fef7](https://github.com/fancifulland2718/taichi-forge/commit/8b1e91fef7cd9db9a8a2dae6bf92349323f7ac44) Expose flat package control capabilities and chunk Vulkan masked loops without host polling
+- [20731c14e8](https://github.com/fancifulland2718/taichi-forge/commit/20731c14e83fb2a8ca23993ac508b1f648d8d85e) Keep frozen AOT requests stable across scratch paths and source setup
+- [fdfe2e5383](https://github.com/fancifulland2718/taichi-forge/commit/fdfe2e53838b839d7df4cfb41b88378ca58f7fe4) F125 Preserve graphics initialization errors during GGUI teardown
+- [0e8434c154](https://github.com/fancifulland2718/taichi-forge/commit/0e8434c154152c42856bf83813ab55135cff8b65) F127 Rotate Vulkan descriptor pools at the declared set limit
+- [f33c3a506e](https://github.com/fancifulland2718/taichi-forge/commit/f33c3a506ea764ff8d8257683fbecb892bca4c9d) F126 Project particle radii in view space for orthographic and perspective cameras
+- [987e0d7b59](https://github.com/fancifulland2718/taichi-forge/commit/987e0d7b591432a934d2a864a5bb5b69f4193ab5) F124 Document Vulkan texture upload ordering and verify coordinate writes
+- [4d89c2fc64](https://github.com/fancifulland2718/taichi-forge/commit/4d89c2fc6444253400523ded091f35c6d3208deb) Release the GIL for shared display operations and serve GGUI from borrowed AOT programs (F128, G129)
+- [dc0295cc83](https://github.com/fancifulland2718/taichi-forge/commit/dc0295cc833a7ac12c6959dbc67542d27eeea088) Retire temporary AOT storage and dependent calls in one completion boundary (G133)
+- [9745b4d7b2](https://github.com/fancifulland2718/taichi-forge/commit/9745b4d7b2e2fa1b6b409641036ca7483d0525b4) Preserve pending GGUI widgets across compatible window resizes (G134)
+- [6f36eab9ba](https://github.com/fancifulland2718/taichi-forge/commit/6f36eab9ba541222ae7de9491f9991710a64abb4) Exercise AOT view storage retirement on CUDA (G133)
+- [1b503a416a](https://github.com/fancifulland2718/taichi-forge/commit/1b503a416af2ae04f33144a97c1cfd2c7ef68bf6) Relink inherited AOT methods after verifying callers, resources and layouts
+- [29d0f7fdfa](https://github.com/fancifulland2718/taichi-forge/commit/29d0f7fdfa824eb1893677269b07eb4785dabf84) Prune convex union distance queries with packed hull bounds
+- [8f38cf7cb4](https://github.com/fancifulland2718/taichi-forge/commit/8f38cf7cb42dbb09fab36c5d18cc92db9b4df1c4) Reuse convex union buffers across submitted distance batches
+- [b96e4e3505](https://github.com/fancifulland2718/taichi-forge/commit/b96e4e350501c91cdd122a1e98f1fad2d3b10fd3) Expose the winning projection residual in mesh and BVH closest-point queries
+- [6ba04fb5b8](https://github.com/fancifulland2718/taichi-forge/commit/6ba04fb5b882b931371258d756463ef76ec6c1fd) Skip empty BVH levels during CUDA and Vulkan closest-point backtracking
+- [6f3d2c0197](https://github.com/fancifulland2718/taichi-forge/commit/6f3d2c0197c1fb92146327b9b776dd44821212e4) Skip empty BVH levels for CUDA rays and Vulkan closest hits
+- [6e20cd4149](https://github.com/fancifulland2718/taichi-forge/commit/6e20cd414902f4bfa77107bc2dede1b9337dfa22) Skip completed right branches in GPU BoxIndex traversal
+- [d96e3cbf9e](https://github.com/fancifulland2718/taichi-forge/commit/d96e3cbf9efd092b8ee1488894a9e02179d62010) Report uncertain f32 grid ray knots when off-level samples cancel
+- [18bc6e0ab6](https://github.com/fancifulland2718/taichi-forge/commit/18bc6e0ab62ec941229c7e3f2aeb5544fa2032f9) Batch upper BVH and BoxIndex refit levels on CPU and GPU
+- [15a461576f](https://github.com/fancifulland2718/taichi-forge/commit/15a461576f538a9e3e2b311b339d6609b4e38467) Keep curve differentials below the public geometry API
+- [911ab17f85](https://github.com/fancifulland2718/taichi-forge/commit/911ab17f85c5c87dcfa931c33f312c8d662a2e35) Refit small GPU trees in one workgroup including leaf bounds
+- [d1e94f4bbc](https://github.com/fancifulland2718/taichi-forge/commit/d1e94f4bbc5a0b41f0666c4baceab0e707ef2db5) Skip redundant sibling bounds for GPU occlusion queries
+- [b147635a80](https://github.com/fancifulland2718/taichi-forge/commit/b147635a80d9a0c75100ff2166609a5078e70508) Derive GPU refit grouping from tree depth and configured block size
+- [36baa11186](https://github.com/fancifulland2718/taichi-forge/commit/36baa11186980b1e98762754fb28a7f2ca204cf2) Resize GGUI depth readback storage with the framebuffer (F129)
+- [390de90b2c](https://github.com/fancifulland2718/taichi-forge/commit/390de90b2c9e5e95e11dd29137735e48d00cd422) Validate conditional borrow dimensions against the selected allocation (G140)
+- [ede78aa4ce](https://github.com/fancifulland2718/taichi-forge/commit/ede78aa4ce865861ba54d0eb05961f9097cddb6a) Expose supported package Graph execution queues to graphics consumers (G136)
+- [2e8900d5fd](https://github.com/fancifulland2718/taichi-forge/commit/2e8900d5fd6921958bb54d61934516aa0c519a76) Mask parallel slab axes in Vulkan BVH ray traversal
+- [922a65d39f](https://github.com/fancifulland2718/taichi-forge/commit/922a65d39fbc9a198a44b77e616c0c3c50c93d34) Coalesce heightfield sample writes by component
+- [c7d60a3858](https://github.com/fancifulland2718/taichi-forge/commit/c7d60a3858b4bb763c075304347c434b929535c0) Reuse one-way CUDA transfers for recurring heightfield sample batches
+- [a16a14b1d4](https://github.com/fancifulland2718/taichi-forge/commit/a16a14b1d45b0fb7a35f90decdd4842dacace5fe) Publish storage writes and preserve array stride proofs across SPIR-V workgroup barriers
+- [2a04585186](https://github.com/fancifulland2718/taichi-forge/commit/2a0458518644cc5534a78e44a09c5427de3a914c) Keep CUDA heightfield sampling on one device-array signature across batch changes
+- [4968ad5d33](https://github.com/fancifulland2718/taichi-forge/commit/4968ad5d33994f7c81beedb94aca2a31f0ead6c6) Reuse radius index ranges for motion within unchanged cells
+- [82e209f4fd](https://github.com/fancifulland2718/taichi-forge/commit/82e209f4fd652cbccd1397691e8bc6ea48ccbcef) Build ordered 3D radius caches cooperatively and combine validation readbacks
+- [87db53e259](https://github.com/fancifulland2718/taichi-forge/commit/87db53e2591561445645c3d266def9dc39102e41) Document radius cache invalidation, traversal order and baseline scope
+- [4d92b52482](https://github.com/fancifulland2718/taichi-forge/commit/4d92b524826f37add172394b2d5aaed3d8107a52) Restrict indexed overlap joins to world-local BVH subtrees
+- [3a6989ab21](https://github.com/fancifulland2718/taichi-forge/commit/3a6989ab21aa42baf8acbd2f71b9ad402a0afa6d) Compute long chain segment lengths in parallel before ordered GPU prefix accumulation
+- [8d1c9e7d6c](https://github.com/fancifulland2718/taichi-forge/commit/8d1c9e7d6c667bf9e7b4164cebcf6b758b466282) Describe world-local overlap traversal and ordered chain updates
+- [ec2b1f6fc7](https://github.com/fancifulland2718/taichi-forge/commit/ec2b1f6fc72eb3fb1f33843e893190b31d9c3e3e) Run pair validation in the emit and impulse calls before writing results
+- [21f06daf89](https://github.com/fancifulland2718/taichi-forge/commit/21f06daf89efcf0417833f55e6541574e1e076a4) Stream triangle centroids by axis and reuse Morton bit patterns for host BVH builds
+- [196789360d](https://github.com/fancifulland2718/taichi-forge/commit/196789360d5381d8048d1bf712f1812b6abf8cdd) Reuse fixed BVH sort bindings and sort complete leaf rows in place
+- [bae5a0a39e](https://github.com/fancifulland2718/taichi-forge/commit/bae5a0a39e4952eeb51c9f89cfbcda9520ce6dbe) Reduce BVH extents in GPU workgroups before Morton sorting
+- [e02e011dfd](https://github.com/fancifulland2718/taichi-forge/commit/e02e011dfde3285ad769323fe70f2acf2c885209) Carry packed CUDA radix payloads directly through unsigned key passes
+- [4457f26db1](https://github.com/fancifulland2718/taichi-forge/commit/4457f26db12c2ab64a8fb606ea6e54d5733a308a) Scan CUDA radix chunks in parallel and share scatter offsets per block
+- [d098e5b4ef](https://github.com/fancifulland2718/taichi-forge/commit/d098e5b4ef82f1ec528a2a9061ac5e0359826478) Record device BVH rebuilds and box reorders in simulation graphs
+- [3bff0d811b](https://github.com/fancifulland2718/taichi-forge/commit/3bff0d811b5bce3f8b9f5b30b1473d2d42f373d3) Publish fixed Vulkan sort and compact bindings for whole-graph replay
+- [e7ec7ff357](https://github.com/fancifulland2718/taichi-forge/commit/e7ec7ff357a783224dd00c81618636722178285d) Group GPU BVH descents before closest-point projection
+- [e9c0188471](https://github.com/fancifulland2718/taichi-forge/commit/e9c01884712258e2ac2ba924c6a3caae83d4de59) Build reusable device-side Morton orders for independent geometry queries
+- [6808d5f24c](https://github.com/fancifulland2718/taichi-forge/commit/6808d5f24cc9b9b3f1135f1156aab505a94ecfd6) Record query order updates and active array prefixes in root graphs
+- [32fc35cd37](https://github.com/fancifulland2718/taichi-forge/commit/32fc35cd37f96a438555ffd7477b4ed2929e4fcb) Bound device convex distances at two explicit poses with support witnesses
+- [2c3e760d45](https://github.com/fancifulland2718/taichi-forge/commit/2c3e760d4531e8fc96b4da7a424cc27e54d6abd6) Stage active Compound query rows when they reduce transfer cost
+- [9719492700](https://github.com/fancifulland2718/taichi-forge/commit/97194927003d22489c9c5d455918c771e587b1c1) Bind the CUDA context for the retired address test stream wait
+- [dbfc97cc21](https://github.com/fancifulland2718/taichi-forge/commit/dbfc97cc217b52f79ed242047f3e9b8eb521a55a) Complete synchronous CUDA host uploads before nonblocking graph consumers
+- [0c3cf96e46](https://github.com/fancifulland2718/taichi-forge/commit/0c3cf96e4616dff2b8078991e9ebd8666af10d14) Reserve three CUDA replay slots in triple-submit component tests
+- [646afaed8f](https://github.com/fancifulland2718/taichi-forge/commit/646afaed8fe46e170ef9fbe1d3473942c3cd68c7) Filter bounded placement orientations before exact integer validation
+- [cfffdfaef5](https://github.com/fancifulland2718/taichi-forge/commit/cfffdfaef5a26e23f1f394ee44f10449af622b72) Resolve contiguous placement updates in stable storage order
+- [56b381e9af](https://github.com/fancifulland2718/taichi-forge/commit/56b381e9afeff51ac789a838d1d2ce485a55f87d) Stop posed GJK when a discarded endpoint would rebuild the same simplex
+- [0a23ee5c1c](https://github.com/fancifulland2718/taichi-forge/commit/0a23ee5c1c249658de2521959e9d1e6afbeb28de) Restore ArgPack storage and value types by nested argument path in unified LLVM kernels
+- [c2394e5554](https://github.com/fancifulland2718/taichi-forge/commit/c2394e5554b03df04776f2d75374724e6892dcdd) Reuse classic graph metadata loading and bind dispatches in unified AOT modules
+- [a6aadfa805](https://github.com/fancifulland2718/taichi-forge/commit/a6aadfa8056b8dd496f83f9134121df524f136aa) Separate forward and reverse entry points in unified bitcode
+- [b3cf8e2784](https://github.com/fancifulland2718/taichi-forge/commit/b3cf8e278405e305d37f9d1d9d76a37d07f12e35) Short-circuit empty material row checks and reuse default world IDs
+- [a1a966e420](https://github.com/fancifulland2718/taichi-forge/commit/a1a966e420cc7b3601e09fbf6eb161852c934072) Upload complete CUDA material rows directly to dense fields
+- [0ac97cb9bc](https://github.com/fancifulland2718/taichi-forge/commit/0ac97cb9bcab7e4ace55d8f683ac863624497791) Keep Morton table initialization in Python during lazy kernel imports
+- [580a8ef50c](https://github.com/fancifulland2718/taichi-forge/commit/580a8ef50c5c0ae1cf095a5ea9da141cabd36c98) Track convex distance bounds in experimental geometry exports
+- [785fdd64fe](https://github.com/fancifulland2718/taichi-forge/commit/785fdd64fe9a318f05e2d37303537a520963c456) Reuse completed unified AOT captures after recoverable export errors
+- [7e350877f5](https://github.com/fancifulland2718/taichi-forge/commit/7e350877f5c5040a44a4732a3f56d3ca8be1880d) Prune nested AOT choices when fixed layouts prove their guards
+- [2deacaa192](https://github.com/fancifulland2718/taichi-forge/commit/2deacaa1928f899d4fd2d5ea2c625ecce832cb1a) Include owner sequence lengths in AOT component family admission
+- [317a421667](https://github.com/fancifulland2718/taichi-forge/commit/317a421667ba49686f5cc57d84842cacb2aa1500) Keep nested AOT dtype choices when only the borrowed owner is visible
+- [30f827628c](https://github.com/fancifulland2718/taichi-forge/commit/30f827628cea70f2b06da63d151cf2d1fefa7ddb) Keep qualified device calls and derived dimensions stable in incremental AOT builds
+- [5650062ee3](https://github.com/fancifulland2718/taichi-forge/commit/5650062ee3c67a49a0b24fefe68bf24af63f99c1) Allow package storage inventories to exclude independent view scopes
+- [9c498d50b5](https://github.com/fancifulland2718/taichi-forge/commit/9c498d50b5ded968eca385eb5cc9d23440f144c5) Expose Home and recognize either Shift key in GGUI window input
+- [b42f9b132e](https://github.com/fancifulland2718/taichi-forge/commit/b42f9b132ed35d37262c5af18aa5cdefc889d37a) Relink bound kernel families after local device helper extraction and renames
+- [553512f21f](https://github.com/fancifulland2718/taichi-forge/commit/553512f21f94fb604f871da020807d60669f9b8c) Keep the Linux GLFW display alive through Vulkan device teardown
+- [69b77f3bab](https://github.com/fancifulland2718/taichi-forge/commit/69b77f3bab3fe5907ee1f3d4eb3bb72126da4fe6) Expose physical keyboard and mouse input with optional text and repeat events
+- [5c9283e5d0](https://github.com/fancifulland2718/taichi-forge/commit/5c9283e5d03c364874a9dce1e7c39db3c58f9a68) Drain GGUI input once per frame in interactive examples
+- [dfe1c8dc17](https://github.com/fancifulland2718/taichi-forge/commit/dfe1c8dc172941a4031c779240f8a894378a0f0e) Document GGUI input and incremental relinking in the 0.7.3 release notes
