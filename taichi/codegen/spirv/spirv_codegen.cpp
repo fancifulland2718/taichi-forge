@@ -5517,17 +5517,30 @@ class TaskCodegen : public IRVisitor {
 
   struct IntegerReduction {
     AtomicOpStmt *update;
-    const SNode *output;  // Null for an aligned global temporary.
     spirv::PhiValue accumulator{};
     spirv::Value partial{};
     spirv::Value mask{};
+  };
+
+  // Keep source order for deterministic phi emission. Index both the atomic
+  // and its optional guard so checking and lowering many targets stays linear.
+  struct IntegerReductionPlan {
+    std::vector<IntegerReduction> slots;
+    std::unordered_map<Stmt *, size_t> sites;
+    std::unordered_set<const SNode *> outputs;
+    std::unordered_set<size_t> temporary_offsets;
+
+    IntegerReduction *find(Stmt *site) {
+      auto it = sites.find(site);
+      return it == sites.end() ? nullptr : &slots[it->second];
+    }
   };
 
   // Fast lowering of a comparison can use a private boolean slot and an
   // if-statement. Check both arms without speculating their loads or stores.
   static bool isolated_reduction_body(
       const Block *body,
-      const std::vector<IntegerReduction> &reductions) {
+      const IntegerReductionPlan &reductions) {
     if (!body)
       return true;
     const auto private_scalar = [](Stmt *ptr) {
@@ -5545,16 +5558,14 @@ class TaskCodegen : public IRVisitor {
           return false;
       }
       if (item->is<AtomicOpStmt>()) {
-        if (std::none_of(reductions.begin(), reductions.end(),
-                         [&](const auto &r) { return item == r.update; }))
+        if (!reductions.sites.count(item))
           return false;
         continue;
       }
 
       if (auto *load = item->cast<GlobalLoadStmt>()) {
         auto *src = dense_reduction_place(load->src);
-        if (!src || std::any_of(reductions.begin(), reductions.end(),
-                                [&](const auto &r) { return src == r.output; }))
+        if (!src || reductions.outputs.count(src))
           return false;
       } else if (auto *lookup = item->cast<SNodeLookupStmt>()) {
         if (!lookup->snode->is_path_all_dense)
@@ -5610,22 +5621,22 @@ class TaskCodegen : public IRVisitor {
     return update;
   }
 
-  static bool add_integer_reduction(
-      AtomicOpStmt *update,
-      std::vector<IntegerReduction> &reductions) {
-    // Bound extra loop-carried values. Never fold a subset of a task.
-    if (reductions.size() >= 2 || update->is_reduction)
+  static bool add_integer_reduction(AtomicOpStmt *update,
+                                    IfStmt *guard,
+                                    IntegerReductionPlan &reductions) {
+    if (update->is_reduction)
       return false;
     auto dt = update->dest->element_type().ptr_removed();
     if (dt != PrimitiveType::i32 && dt != PrimitiveType::u32)
       return false;
-    const SNode *output = nullptr;
     if (auto *slot = update->dest->cast<GlobalTemporaryStmt>()) {
-      if (slot->offset % 4 != 0)
+      if (slot->offset % 4 != 0 ||
+          !reductions.temporary_offsets.insert(slot->offset).second)
         return false;
     } else {
-      output = dense_reduction_place(update->dest);
-      if (!output || (!output->is_scalar() && !constant_dense_address(update->dest)))
+      auto *output = dense_reduction_place(update->dest);
+      if (!output || !reductions.outputs.insert(output).second ||
+          (!output->is_scalar() && !constant_dense_address(update->dest)))
         return false;
     }
     switch (update->op_type) {
@@ -5640,23 +5651,17 @@ class TaskCodegen : public IRVisitor {
       default:
         return false;
     }
-    for (const auto &r : reductions) {
-      if (output) {
-        if (r.output == output)
-          return false;
-      } else if (!r.output &&
-                 r.update->dest->as<GlobalTemporaryStmt>()->offset ==
-                     update->dest->as<GlobalTemporaryStmt>()->offset) {
-        return false;
-      }
-    }
-    reductions.push_back({update, output});
+    const auto index = reductions.slots.size();
+    reductions.sites.emplace(update, index);
+    if (guard)
+      reductions.sites.emplace(guard, index);
+    reductions.slots.push_back({update});
     return true;
   }
 
   // Keep the size floor for static ranges. Dynamic zero-based ranges already
   // use the capped grid, so fold repeated visits without changing the launch.
-  std::vector<IntegerReduction> find_integer_reductions(
+  IntegerReductionPlan find_integer_reductions(
       const OffloadedStmt *task) const {
     constexpr int min_count = 4 * kMaxNumThreadsGridStrideLoop;
     if (arch_ != Arch::vulkan || !task->const_begin || task->begin_stmt ||
@@ -5674,15 +5679,15 @@ class TaskCodegen : public IRVisitor {
       return {};
     }
 
-    std::vector<IntegerReduction> reductions;
+    IntegerReductionPlan reductions;
     for (const auto &owned : task->body->statements) {
-      auto *atomic = owned->cast<AtomicOpStmt>();
-      if (auto *branch = owned->cast<IfStmt>())
-        atomic = predicated_reduction(branch);
-      if (atomic && !add_integer_reduction(atomic, reductions))
+      auto *branch = owned->cast<IfStmt>();
+      auto *atomic = branch ? predicated_reduction(branch)
+                            : owned->cast<AtomicOpStmt>();
+      if (atomic && !add_integer_reduction(atomic, branch, reductions))
         return {};
     }
-    if (!reductions.empty() &&
+    if (!reductions.slots.empty() &&
         !isolated_reduction_body(task->body.get(), reductions))
       return {};
     return reductions;
@@ -5943,10 +5948,8 @@ class TaskCodegen : public IRVisitor {
         }
 
         spirv::Label done;
-        auto reduction = std::find_if(
-            integer_reductions_.begin(), integer_reductions_.end(),
-            [&](const auto &r) { return r.update == stmt; });
-        if (reduction != integer_reductions_.end()) {
+        auto *reduction = integer_reductions_.find(stmt);
+        if (reduction) {
           // Only the last visit publishes. Retain the original pointer,
           // barrier, device scope and atomic opcode on that path.
           auto &r = *reduction;
@@ -5972,7 +5975,7 @@ class TaskCodegen : public IRVisitor {
         val = ir_->make_value(op, ret_type, addr_ptr,
                               /*scope=*/ir_->const_i32_one_,
                               /*semantics=*/ir_->const_i32_zero_, data);
-        if (reduction != integer_reductions_.end()) {
+        if (reduction) {
           ir_->make_inst(spv::OpBranch, done);
           ir_->start_label(done);
           return;
@@ -6020,14 +6023,12 @@ class TaskCodegen : public IRVisitor {
   void visit(IfStmt *if_stmt) override {
     spirv::Value cond_v = ir_->cast(
         ir_->bool_type(), ir_->query_value(if_stmt->cond->raw_name()));
-    for (auto &r : integer_reductions_) {
-      if (r.update->parent == if_stmt->true_statements.get()) {
-        r.mask = cond_v;
-        if_stmt->true_statements->accept(this);
-        return;
-      }
+    if (auto *r = integer_reductions_.find(if_stmt)) {
+      r->mask = cond_v;
+      if_stmt->true_statements->accept(this);
+      return;
     }
-    if (!integer_reductions_.empty() && initial_comparison_guard(if_stmt)) {
+    if (!integer_reductions_.slots.empty() && initial_comparison_guard(if_stmt)) {
       if_stmt->true_statements->accept(this);
       return;
     }
@@ -6628,7 +6629,7 @@ class TaskCodegen : public IRVisitor {
       total_elems = ir_->int_immediate_number(ir_->i32_type(), num_elems,
                                               false);  // Named Constant
       task_attribs_.advisory_total_num_threads =
-          integer_reductions_.empty() ? num_elems : kMaxNumThreadsGridStrideLoop;
+          integer_reductions_.slots.empty() ? num_elems : kMaxNumThreadsGridStrideLoop;
     } else {
       spirv::Value end_expr_value;
       // Each bound can independently be constant, immutable, or a device
@@ -6730,7 +6731,7 @@ class TaskCodegen : public IRVisitor {
     ir_->register_value("ii", loop_var);
     loop_var.set_incoming(0, begin_, init_label);
     // All OpPhi instructions must precede the first ordinary instruction.
-    for (auto &r : integer_reductions_) {
+    for (auto &r : integer_reductions_.slots) {
       auto dt = r.update->dest->element_type().ptr_removed();
       auto type = ir_->get_primitive_type(dt);
       auto op = r.update->op_type;
@@ -6745,7 +6746,7 @@ class TaskCodegen : public IRVisitor {
       r.accumulator.set_incoming(
           0, ir_->int_immediate_number(type, identity), init_label);
     }
-    if (!integer_reductions_.empty()) {
+    if (!integer_reductions_.slots.empty()) {
       // For an active lane, 0 <= i < end. Test the remaining distance
       // instead of comparing a potentially wrapping next index.
       integer_last_ = ir_->ge(total_invocs, ir_->sub(end_, loop_var));
@@ -6769,10 +6770,10 @@ class TaskCodegen : public IRVisitor {
     ir_->start_label(continue_label);
     spirv::Value next_value =
         stmt->one_to_one ? end_ : ir_->add(loop_var, total_invocs);
-    if (!integer_reductions_.empty() && !stmt->const_end)
+    if (!integer_reductions_.slots.empty() && !stmt->const_end)
       next_value = ir_->select(integer_last_, end_, next_value);
     loop_var.set_incoming(1, next_value, ir_->current_label());
-    for (auto &r : integer_reductions_)
+    for (auto &r : integer_reductions_.slots)
       r.accumulator.set_incoming(1, r.partial, ir_->current_label());
     ir_->make_inst(spv::OpBranch, head_label);
 
@@ -8866,7 +8867,7 @@ class TaskCodegen : public IRVisitor {
   OffloadedStmt *const task_ir_;  // not owned
   bool scalar_reduction_checked_{false};
   AtomicOpStmt *scalar_reduction_{nullptr};
-  std::vector<IntegerReduction> integer_reductions_;
+  IntegerReductionPlan integer_reductions_;
   spirv::Value integer_last_;
   const std::vector<CompiledSNodeStructs> &compiled_structs_;
   const std::unordered_map<int, int> &snode_to_root_;

@@ -414,13 +414,80 @@ def test_independent_integer_reductions(tmp_path):
         assert first[None] == min(n, 5) - 5
         assert second[None] == max(41, n - 1)
 
-    for kernel in (dependent, same, three, read_destination):
+    (task,) = export(three, tmp_path / "three")
+    assert task["advisory_total_num_threads"] == GRID
+    first[None] = 0
+    second[None] = 0
+    three()
+    assert (first[None], second[None], third[None]) == (COUNT, COUNT, 2 * COUNT)
+    for kernel in (dependent, same, read_destination):
         (task,) = export(kernel, tmp_path / kernel.__name__)
         assert task["advisory_total_num_threads"] == COUNT
 
     first[None] = 0
+    third[None] = 0
     dependent()
     assert first[None] == COUNT
     assert third[None] == (COUNT * (COUNT - 1) // 2) % (2**32)
     same()
     assert first[None] == 4 * COUNT
+
+
+@pytest.mark.parametrize("width", [4, 8, 16])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_many_integer_reductions(tmp_path, width):
+    totals = [ti.field(ti.i32, ()) for _ in range(width)]
+
+    @ti.kernel
+    def update(repeat: ti.template()):
+        for i in range(COUNT):
+            for j in ti.static(range(width)):
+                totals[j][None] += (i & 7) + j
+            if ti.static(repeat):
+                totals[0][None] += 1
+
+    for repeat in (False, True):
+        directory = tmp_path / str(repeat)
+        (task,) = export(update, directory, repeat)
+        assert task["advisory_total_num_threads"] == (COUNT if repeat else GRID)
+        if not repeat and shutil.which("spirv-dis"):
+            (shader,) = directory.glob("*.spv")
+            code = subprocess.check_output(["spirv-dis", str(shader)], text=True)
+            assert code.count("OpPhi") >= width + 1
+            assert code.count("OpAtomicIAdd") == width
+        for j, field in enumerate(totals):
+            field[None] = -j
+        update(repeat)
+        base = (np.arange(COUNT, dtype=np.int32) & 7).sum()
+        for j, field in enumerate(totals):
+            extra = COUNT if repeat and j == 0 else 0
+            assert field[None] == base + j * (COUNT - 1) + extra
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_mixed_reduction_values_and_guards(tmp_path):
+    positives = ti.field(ti.i32, ())
+    bits = ti.field(ti.u32, ())
+    maximum = ti.field(ti.i32, ())
+
+    @ti.kernel
+    def mixed(n: ti.i32) -> ti.i32:
+        total = -17
+        for i in range(n):
+            if i < 3:
+                positives[None] += 1
+            ti.atomic_max(maximum[None], i - 5)
+            ti.atomic_xor(bits[None], ti.cast(i, ti.u32))
+            total += i & 15
+        return total
+
+    export(mixed, tmp_path / "mixed", COUNT)
+    for n in (0, 5, GRID + 1, COUNT):
+        positives[None] = -1
+        bits[None] = 0x80000000
+        maximum[None] = -11
+        values = np.arange(n, dtype=np.uint32)
+        assert mixed(n) == int((values & 15).sum()) - 17
+        assert positives[None] == min(n, 3) - 1
+        assert bits[None] == int(np.bitwise_xor.reduce(values, initial=np.uint32(0x80000000)))
+        assert maximum[None] == (n - 6 if n else -11)
