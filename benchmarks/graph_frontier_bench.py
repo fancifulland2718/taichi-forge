@@ -8,9 +8,11 @@ import argparse
 import json
 import random
 from time import perf_counter_ns
+from unittest.mock import patch
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.graph import _graph
 from taichi_forge.graph._graph import _queue_submission_snapshot
 
 S = ti.types.ndarray(ti.i32, ndim=0)
@@ -46,6 +48,7 @@ def kernels(side):
     def init(schedule: V, generation: S, distance: V, queue: V, counts: V,
              depth: S, active: S, limit: S, status: S):
         # 0 empty, 1 point, 2 stripe, 3 all cells, 4 point with capacity one.
+        # 5 periodic stripes and 6 periodic points converge at different depths.
         kind = schedule[generation[None] % schedule.shape[0]]
         limit[None] = ti.select(kind == 4, 1, size)
         depth[None] = 0
@@ -55,6 +58,8 @@ def kernels(side):
         for i in range(size):
             distance[i] = size
             if (kind == 3 or (kind == 2 and i % side == side // 2)
+                    or (kind == 5 and i % side % 8 == 0)
+                    or (kind == 6 and i % side % 8 == 0 and i // side % 8 == 0)
                     or ((kind == 1 or kind == 4) and i == (side // 2) * (side + 1))):
                 distance[i] = 0
                 slot = ti.atomic_add(counts[0], 1)
@@ -137,7 +142,12 @@ def build(mode, ops, side, budget, schedule, steps):
         if mode == "reader":
             builder.dispatch(save, total, generation, history)
     builder.dispatch(finish, generation, depth, active, status, history)
-    graph = builder.compile()
+    if mode == "retained":
+        # Same control graph and exclusive storage, prior scheduling policy.
+        with patch.object(_graph, "_optional_control_segments", return_value=()):
+            graph = builder.compile()
+    else:
+        graph = builder.compile()
     return graph, graph.bind(args), args
 
 def reference(side, budget, kind):
@@ -145,6 +155,14 @@ def reference(side, budget, kind):
     d = np.abs(y - side // 2)
     if kind in (1, 4):
         d += np.abs(x - side // 2)
+    elif kind in (5, 6):
+        def nearest(z):
+            lower = z % 8
+            return np.where(z - lower + 8 < side, np.minimum(lower, 8 - lower), lower)
+
+        d = nearest(y)
+        if kind == 6:
+            d += nearest(x)
     elif kind == 3:
         d.fill(0)
     elif kind == 0:
@@ -184,12 +202,14 @@ def main():
     a = p.parse_args()
     if a.side < 4 or min(a.samples, a.rounds, a.budget) < 1 or a.period < 0:
         p.error("use positive sizes, a side of at least four and a nonnegative period")
-    schedule = dict(mixed=[0, 1, 2, 3, 4, 2, 1, 0], short=[0, 3, 4, 0], long=[1, 2])[a.schedule]
+    # Odd periods keep the default display cadence from sampling only empty traversals.
+    schedule = dict(mixed=[0, 1, 2, 3, 4, 5, 6], short=[0, 3, 4], long=[1, 2, 1])[a.schedule]
     refs = [reference(a.side, a.budget, k) for k in schedule]
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
     ops = kernels(a.side)
-    modes = ["hand", "control", "masked", "probe", "reader"]
+    modes = ["hand", "control", "masked", "probe", "retained", "reader"]
     cases, times, rows = {}, {}, {}
+    delivered = {mode: [] for mode in modes}
     steps = 2 + a.samples * a.rounds
     for mode in modes:
         start = perf_counter_ns()
@@ -217,6 +237,7 @@ def main():
                 generation, sequence = marked[-1]
                 assert sample.sequence == sequence
                 display = sample.values["display"]
+                delivered[mode].append(generation)
                 assert display["generation"] == generation
                 assert tuple(display[key] for key in ("depth", "active", "status", "total")) == refs[generation % len(refs)][0]
 
@@ -229,6 +250,13 @@ def main():
                    slots=m.observation_arena_slots, host=m.observation_host_readback_bytes, known=m.persistent_bytes)
         if mode not in ("hand", "control"):
             row.update(graph.latest_observation_stats())
+            assert delivered[mode] == delivered["masked"]
+            row["displayed_kinds"] = sorted({schedule[i % len(schedule)] for i in delivered[mode]})
+            if mode in ("reader", "retained"):
+                assert m.workspace_lane_acquisitions == steps
+            elif mode in ("probe", "masked"):
+                assert row["pending"] == 0
+                assert m.workspace_lane_acquisitions == row["delivered"] + row["superseded"]
         assert args["generation"][None] == steps
         # Dedicated counter window. Validate the entire distance field after each shape.
         start = ti.runtime.stats().synchronization.backend_waits
@@ -256,7 +284,16 @@ def main():
         if mode != "reader":
             expected[:, 3] = -1
         np.testing.assert_array_equal(records, expected)
-    print(json.dumps(dict(config=vars(a), rows=rows), indent=2))
+    work = []
+    for kind, (terminal, _) in zip(schedule, refs):
+        depth, active, status, _ = terminal
+        # Each reached cell except the unexpanded terminal frontier was
+        # processed once. On overflow the sole expanded point is the seed.
+        useful = 1 if status else terminal[3] - active
+        work.append(dict(kind=kind, depth=depth, active=active, overflow=status,
+                         expanded=useful, level_slots=depth * a.side**2,
+                         unrolled_slots=a.budget * a.side**2))
+    print(json.dumps(dict(config=vars(a), work=work, rows=rows), indent=2))
 
 
 if __name__ == "__main__":
