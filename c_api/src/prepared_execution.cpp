@@ -2014,10 +2014,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
     uint64_t element_bytes;
   };
   auto native_arrays = std::move(resource_bindings.native_arrays);
-  auto storage = [&](const std::string &name, uint64_t offset) {
-    if (const auto native = native_arrays.find(name);
-        native != native_arrays.end() && native->second.strides)
-      throw MemoryBindingError("Execution memory operation requires packed storage: " + name);
+  auto array_argument = [&](const std::string &name) -> const TiNdArray & {
     const auto found = arguments.find(name);
     if (found == arguments.end())
       throw MemoryBindingError(
@@ -2025,7 +2022,13 @@ static TiPreparedExecution prepare_execution_plan_impl(
     const auto &arg = *found->second;
     if (arg.type != TI_ARGUMENT_TYPE_NDARRAY)
       throw MemoryBindingError("Execution memory operations require ndarrays");
-    const auto &array = arg.value.ndarray;
+    return arg.value.ndarray;
+  };
+  auto storage = [&](const std::string &name, uint64_t offset) {
+    if (const auto native = native_arrays.find(name);
+        native != native_arrays.end() && native->second.strides)
+      throw MemoryBindingError("Execution memory operation requires packed storage: " + name);
+    const auto &array = array_argument(name);
     uint64_t element_bytes = 0;
     uint64_t bytes;
     if (array.elem_type == TI_DATA_TYPE_UNKNOWN) {
@@ -2044,6 +2047,10 @@ static TiPreparedExecution prepare_execution_plan_impl(
       throw MemoryBindingError(
           "Execution memory offset exceeds ndarray extent");
     const auto allocation = rt.get_memory(array.memory, prepared_external_access);
+    // External dense members carry strides on the allocation even before
+    // a native operation or constraint has populated native_arrays.
+    if (allocation.dense_layout)
+      throw MemoryBindingError("Execution memory operation requires packed storage: " + name);
     prepared->memories.push_back(array.memory);
     return Storage{
         allocation.allocation.get_ptr(allocation.byte_offset + offset),
@@ -2053,8 +2060,10 @@ static TiPreparedExecution prepare_execution_plan_impl(
       [&](const std::string &slot) -> const NativeArrayBinding & {
     auto found = native_arrays.find(slot);
     if (found == native_arrays.end()) {
-      storage(slot, 0);
-      const auto &array = arguments.at(slot)->value.ndarray;
+      // Native operands retain their affine mapping. Only raw byte
+      // operations require a single contiguous storage range.
+      const auto &array = array_argument(slot);
+      prepared->memories.push_back(array.memory);
       found =
           native_arrays
               .emplace(slot, capi::bind_native_array(rt, array, prepared_external_access))
@@ -2480,7 +2489,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
             throw MemoryBindingError("Exact bounded launch backend mismatch");
           const auto &extent = array_binding(range.extent);
           validate_native_array_layout(extent, {{2}, {}, 4, 4, true, "i32"});
-          if (extent.scalar_type != PrimitiveType::i32 || extent.bytes != 8)
+          if (extent.strides || extent.scalar_type != PrimitiveType::i32 || extent.bytes != 8)
             throw MemoryBindingError(
                 "Exact bounded extent requires a packed i32[2]");
           bounded_extent = extent.pointer;
@@ -2505,7 +2514,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
           if (rt.arch != taichi::Arch::vulkan)
             throw MemoryBindingError("Vulkan indirect launch requires Vulkan");
           const auto &packet = array_binding(*kernel->indirect_packet);
-          if (packet.scalar_type != PrimitiveType::u32 || !packet.element_shape.empty() ||
+          if (packet.strides || packet.scalar_type != PrimitiveType::u32 || !packet.element_shape.empty() ||
               packet.shape.size() != 1 || packet.shape[0] < 3 ||
               packet.bytes < 3 * sizeof(std::uint32_t) || packet.pointer.offset % 4)
             throw MemoryBindingError(

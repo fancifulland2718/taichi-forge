@@ -47,6 +47,36 @@ def _external_reader(loaded, source, n):
     )
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_raw_buffer_commands_reject_interleaved_members_before_replay(tmp_path):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import AotError, ExecutionPlan
+
+    path = _export_external_inputs(tmp_path)
+    arch = "cpu" if ti.cfg.arch == ti.cpu else "cuda"
+    with Runtime(arch) as runtime, runtime.load_module(path) as loaded:
+        with _external_source(loaded, 7) as source, closing(runtime.ndarray("f32", 7)) as packed:
+            field = source.resource("payload")
+            sibling = source.resource("neighbor")
+            packed.write(struct.pack("<7f", *([42] * 7)))
+            original = [array.read() for array in (field, sibling, packed)]
+            # No preceding constraints or native operators have resolved
+            # strides. A byte copy here would also overwrite the sibling.
+            copy = ExecutionPlan([dict(kind="copy", source="src", destination="dst")])
+            for src, dst in ((field, packed), (packed, field)):
+                with pytest.raises(AotError, match="packed storage"):
+                    loaded.prepare_execution(copy, dict(src=src, dst=dst))
+            fill = ExecutionPlan([dict(kind="fill32", destination="dst", value=0)])
+            with pytest.raises(AotError, match="packed storage"):
+                loaded.prepare_execution(fill, dict(dst=field))
+            assert [array.read() for array in (field, sibling, packed)] == original
+            # The same allocation still admits its stride-aware kernel.
+            with source.prepare() as call:
+                call.run()
+            assert struct.unpack("<7f", field.read()) == tuple(range(1, 8))
+            assert sibling.read() == original[1]
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_external_field_cold_initializer_rechecks_source_generation(tmp_path, monkeypatch):
     path = _export_external_inputs(tmp_path)
