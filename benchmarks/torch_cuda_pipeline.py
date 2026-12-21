@@ -1,0 +1,107 @@
+"""Time two alternating Forge CUDA buffers with an asynchronous Torch image consumer.
+
+Each group ends at a common stream completion point. A separate diagnostic
+run counts later frame writes that finished before the prior image statistic.
+This measures ordering on this device, not simultaneous kernel execution.
+"""
+
+import argparse
+from statistics import median
+from time import perf_counter_ns
+
+import torch
+import torch.nn.functional as functional
+
+import taichi_forge as ti
+
+
+@ti.kernel
+def publish(image: ti.types.ndarray(ti.f32, 3), level: ti.f32):
+    for c, i, j in image:
+        image[c, i, j] = level + 0.5 * (j % 2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--frames", type=int, default=16)
+    parser.add_argument("--width", type=int, default=1920)
+    parser.add_argument("--height", type=int, default=1080)
+    parser.add_argument("--window", type=int, default=2, help="even pooling window at stride two")
+    options = parser.parse_args()
+    if options.frames < 3 or not 2 <= options.window <= min(options.width, options.height) or options.window % 2:
+        parser.error("need at least three frames and an even pooling window that fits the image")
+
+    ti.init(arch=ti.cuda, enable_fallback=False)
+    default = torch.cuda.default_stream()
+    worker = torch.cuda.Stream()
+    images = torch.empty((2, 3, options.height, options.width), device="cuda")
+    stats = torch.empty(options.frames, device="cuda")
+    expected = (torch.arange(options.frames, device="cuda") % 64) / 128 + 0.25
+    frames = [(images[i % 2], stats[i], (i % 64) / 128) for i in range(options.frames)]
+
+    def consume(image, result):
+        # Temporary pooled storage belongs to the worker and never escapes.
+        pooled = functional.avg_pool2d(image, options.window, stride=2)
+        torch.mean(pooled, dim=(0, 1, 2), out=result)
+
+    def run(mode, trace=False):
+        ready, done = [], []
+        slots = [None, None]
+
+        def submit(pipe=None):
+            for i, (image, result, level) in enumerate(frames):
+                if mode == "manual" and slots[i % 2] is not None:
+                    default.wait_event(slots[i % 2])
+                launch = pipe.launch_batch if pipe else ti.interop.launch_torch_batch
+                launch([(publish, (image, level))])
+                if trace:
+                    ready.append(default.record_event(torch.cuda.Event(enable_timing=True)))
+                with torch.cuda.stream(worker):
+                    if pipe:
+                        with pipe.access(reads=(image,), writes=(result,)):
+                            consume(image, result)
+                    elif mode == "immediate":
+                        with ti.interop.torch_cuda_access(image, result):
+                            consume(image, result)
+                    else:
+                        worker.wait_stream(default)
+                        image.record_stream(worker)
+                        result.record_stream(worker)
+                        consume(image, result)
+                        slots[i % 2] = worker.record_event()
+                    if trace:
+                        done.append(worker.record_event(torch.cuda.Event(enable_timing=True)))
+
+        if mode == "pipeline":
+            with ti.interop.torch_cuda_pipeline() as pipe:
+                submit(pipe)
+        elif mode == "manual":
+            try:
+                submit()
+            finally:
+                default.wait_stream(worker)
+        else:
+            submit()
+        default.synchronize()
+        if trace:
+            return sum(ready[0].elapsed_time(a) < ready[0].elapsed_time(b) for a, b in zip(ready[1:], done[:-1]))
+
+    modes = ("immediate", "manual", "pipeline")
+    for mode in modes:
+        run(mode)
+        stats.fill_(-1)
+        early = run(mode, trace=True)
+        torch.testing.assert_close(stats, expected)
+        print(f"{mode:10} next frame ready before previous consumer finished: {early}/{options.frames - 1}")
+    for mode in (*modes, *reversed(modes)):
+        samples = []
+        for _ in range(7):
+            start = perf_counter_ns()
+            run(mode)
+            samples.append((perf_counter_ns() - start) / 1e6 / options.frames)
+        torch.testing.assert_close(stats, expected)
+        print(f"{mode:10} {median(samples):.3f} ms/frame")
+
+
+if __name__ == "__main__":
+    main()

@@ -347,6 +347,13 @@ entries. Pending work still consumes resources. Scope the group to related
 work. For immediate use, `launch_torch_batch` and `torch_cuda_access` avoid
 range tracking.
 
+Run `python benchmarks/torch_cuda_pipeline.py --window 8` to compare immediate
+handoffs, manual double buffering and range-based ordering. The benchmark
+alternates two images and checks the mean of every pooled frame. A separate
+diagnostic counts how often the next write finishes before the previous
+consumer. Timed groups include temporary pooling allocations and a final wait
+on the default stream. Use a window of 2 to examine small-operation overhead.
+
 ## Measuring interoperability cost
 
 Zero-copy describes a storage path, not a latency guarantee. Include ownership
