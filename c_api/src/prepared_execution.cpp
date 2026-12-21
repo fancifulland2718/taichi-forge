@@ -137,7 +137,15 @@ struct PreparedDomainInstance final : RuntimeClient {
   }
 };
 
+// Only the decoded document is independent of buffers, submissions and
+// backend admission. Its lifetime is bounded by the live module bindings.
+struct ParsedExecutionPlan {
+  std::string document;
+  aot::ExecutionPlan plan;
+};
+
 struct PreparedExecution {
+  std::shared_ptr<const ParsedExecutionPlan> parsed;
   AotModule *owner{nullptr};
   std::shared_ptr<ExecutionBindingFamily> family;
   std::vector<TiMemory> memories;
@@ -1049,6 +1057,21 @@ class PreparedExecutionRegistry {
  public:
   explicit PreparedExecutionRegistry(Runtime &runtime) : runtime_(runtime) {
   }
+  std::shared_ptr<const ParsedExecutionPlan> find_plan(
+      AotModule *module, const char *text, std::size_t size) const {
+    // Reuse the module's existing live set, under the submission lock. No
+    // history of retired shapes or second index of owning strings is needed.
+    auto found = modules_.find(module);
+    if (found != modules_.end()) {
+      for (auto handle : found->second) {
+        const auto &parsed = entries_.at(handle)->parsed;
+        if (parsed && parsed->document.size() == size &&
+            parsed->document.compare(0, size, text, size) == 0)
+          return parsed;
+      }
+    }
+    return {};
+  }
   TiPreparedExecution publish(std::unique_ptr<PreparedExecution> execution) {
     prune_released();
     const auto handle =
@@ -1306,6 +1329,7 @@ class PreparedExecutionRegistry {
     for (auto resource : entry.external_resources)
       remove_edge(resources_, resource, handle);
     entry.owner = nullptr;
+    entry.parsed.reset();
     entry.memories.clear();
     entry.external_resources.clear();
   }
@@ -1516,25 +1540,30 @@ static TiPreparedExecution prepare_execution_plan_impl(
         "Execution plan module belongs to another runtime");
   using namespace taichi::lang;
   const bool rebinding = bool(family);
-  aot::ExecutionPlan parsed;
+  std::shared_ptr<const capi::ParsedExecutionPlan> parsed;
   if (family) {
     if (family->runtime != &rt || family->module != &mod || family->failed)
       throw MemoryBindingError("Binding family owner is invalid or failed");
-  } else {
+  } else if (!(parsed = rt.prepared_registry().find_plan(
+                   &mod, description, description_size))) {
     try {
-      parsed =
-          aot::ExecutionPlan::parse(std::string(description, description_size));
-      if (domain && parsed.cuda_binding_frames)
+      std::string text(description, description_size);
+      auto decoded = aot::ExecutionPlan::parse(text);
+      if (domain && decoded.cuda_binding_frames)
         throw MemoryBindingError(
             "Independent execution domains require independent bindings");
-      if (parsed.cuda_binding_frames)
+      if (decoded.cuda_binding_frames) {
         family = std::make_shared<capi::ExecutionBindingFamily>(
-            rt, mod, std::move(parsed));
+            rt, mod, std::move(decoded));
+      } else {
+        parsed = std::make_shared<const capi::ParsedExecutionPlan>(
+            capi::ParsedExecutionPlan{std::move(text), std::move(decoded)});
+      }
     } catch (const std::invalid_argument &error) {
       throw MemoryBindingError(error.what());
     }
   }
-  const auto &plan = family ? family->plan : parsed;
+  const auto &plan = family ? family->plan : parsed->plan;
   // External storage is admitted only by recipes which install a complete
   // acquire/work/release epoch. Binding-frame families retain their original
   // exclusion; default CUDA support is checked by FixedExecution before use.
@@ -1636,6 +1665,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
   auto prepared = std::make_unique<capi::PreparedExecution>();
   prepared->owner = &mod;
   prepared->family = family;
+  prepared->parsed = parsed;
   prepared->domain = domain;
   if (snode_instance) {
     prepared->snode_instance = std::dynamic_pointer_cast<capi::SNodeInstance>(
