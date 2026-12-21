@@ -541,3 +541,59 @@ def test_portable_integer_grid_does_not_capture_producer(tmp_path):
     obj = json.loads((tmp_path / "aot" / "metadata.json").read_text())
     sizes = {k["name"]: k["tasks_attribs"][0]["advisory_total_num_threads"] for k in obj["kernels"]}
     assert sizes == {"medium": 400003, "larger": GRID}
+
+
+@pytest.mark.parametrize("tier", ["fast", "balanced", "full"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_flat_integer_reduction_cells(tmp_path, tier):
+    ti.init(arch=ti.vulkan, offline_cache=False, enable_fallback=False,
+            compile_tier=tier, advanced_optimization=tier != "fast")
+    cells = ti.field(ti.i32, 8)
+
+    @ti.kernel
+    def counters():
+        for i in range(COUNT):
+            cells[0] += i & 3
+            ti.atomic_max(cells[3], i - 5)
+            ti.atomic_min(cells[7], -i)
+            ti.atomic_xor(cells[2], i)
+
+    @ti.kernel
+    def repeated():
+        for i in range(COUNT):
+            cells[2] += 1
+            cells[5] += i & 1
+            ti.atomic_max(cells[2], i)
+
+    @ti.kernel
+    def indexed():
+        for i in range(COUNT):
+            cells[5] += 1
+            cells[i & 3] += 1
+
+    @ti.kernel
+    def ordinary_read():
+        for i in range(COUNT):
+            cells[2] += cells[4]
+            cells[5] += 1
+
+    (task,) = export(counters, tmp_path / "counters")
+    check_grid(task)
+    for kernel in (repeated, indexed, ordinary_read):
+        (task,) = export(kernel, tmp_path / kernel.__name__)
+        assert task["advisory_total_num_threads"] == COUNT
+
+    values = np.arange(COUNT, dtype=np.int32)
+    initial = np.arange(8, dtype=np.int32) + 7
+    cells.from_numpy(initial)
+    counters()
+    expected = initial.copy()
+    expected[0] += int((values & 3).sum())
+    expected[2] ^= np.bitwise_xor.reduce(values)
+    expected[3] = COUNT - 6
+    expected[7] = 1 - COUNT
+    np.testing.assert_array_equal(cells.to_numpy(), expected)
+    ordinary_read()
+    expected[2] += COUNT * int(initial[4])
+    expected[5] += COUNT
+    np.testing.assert_array_equal(cells.to_numpy(), expected)

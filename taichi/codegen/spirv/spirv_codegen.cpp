@@ -5540,6 +5540,38 @@ class TaskCodegen : public IRVisitor {
     return true;
   }
 
+  // Fast lowering may leave a literal cell as (0 + index * stride).
+  // Accept only bounded, nonnegative i32 arithmetic. The sentinel means
+  // that the update needs exclusive use of its entire place.
+  static int reduction_cell_index(Stmt *index, int depth = 0) {
+    if (depth > 8 || index->ret_type != PrimitiveType::i32)
+      return -1;
+    if (auto *constant = index->cast<ConstStmt>()) {
+      const int value = constant->val.val_int();
+      return value >= 0 ? value : -1;
+    }
+    auto *expr = index->cast<BinaryOpStmt>();
+    if (!expr || (expr->op_type != BinaryOpType::add &&
+                  expr->op_type != BinaryOpType::mul))
+      return -1;
+    const int64_t lhs = reduction_cell_index(expr->lhs, depth + 1);
+    const int64_t rhs = reduction_cell_index(expr->rhs, depth + 1);
+    if (lhs < 0 || rhs < 0)
+      return -1;
+    const int64_t value =
+        expr->op_type == BinaryOpType::add ? lhs + rhs : lhs * rhs;
+    return value <= INT32_MAX ? static_cast<int>(value) : -1;
+  }
+
+  static int flat_reduction_cell(Stmt *dest) {
+    auto *ptr = dest->as<GetChStmt>()->input_ptr->cast<SNodeLookupStmt>();
+    if (!ptr || ptr->snode->type != SNodeType::dense ||
+        ptr->snode->parent->type != SNodeType::root || !ptr->input_index)
+      return -1;
+    const int index = reduction_cell_index(ptr->input_index);
+    return index >= 0 && index < ptr->snode->num_cells_per_container ? index : -1;
+  }
+
   struct IntegerReduction {
     AtomicOpStmt *update;
     spirv::PhiValue accumulator{};
@@ -5553,7 +5585,7 @@ class TaskCodegen : public IRVisitor {
     int grid{kMaxNumThreadsGridStrideLoop};
     std::vector<IntegerReduction> slots;
     std::unordered_map<Stmt *, size_t> sites;
-    std::unordered_set<const SNode *> outputs;
+    std::unordered_map<const SNode *, std::unordered_set<int>> outputs;
     std::unordered_set<size_t> temporary_offsets;
 
     IntegerReduction *find(Stmt *site) {
@@ -5661,8 +5693,15 @@ class TaskCodegen : public IRVisitor {
         return false;
     } else {
       auto *output = dense_reduction_place(update->dest);
-      if (!output || !reductions.outputs.insert(output).second ||
+      if (!output ||
           (!output->is_scalar() && !constant_dense_address(update->dest)))
+        return false;
+      // Each independent constant cell may have a different operator. A
+      // read of any cell of this place still disqualifies the whole task.
+      const int index = output->is_scalar() ? -1 : flat_reduction_cell(update->dest);
+      auto &cells = reductions.outputs[output];
+      if ((!cells.empty() && index < 0) || cells.count(-1) ||
+          !cells.insert(index).second)
         return false;
     }
     switch (update->op_type) {
