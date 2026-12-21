@@ -1277,6 +1277,22 @@ Imports a qualified DLPack producer as a managed, strict zero-copy `ExternalDens
 
 The returned view can be used as a compatible ndarray kernel argument and supports `close()` plus the context-manager protocol. It keeps the DLPack capsule owner alive through in-flight work and remains safe to close after runtime reset.
 
+### `ti.interop.launch_torch_batch(commands)`
+
+Submit an iterable of `(kernel, args)` pairs. Ordinary void CUDA kernels borrow compact Torch-owned tensors on the current device. Each batch orders the caller stream and the Forge default stream in both directions. The caller handles packing, autograd and saved values. Unsupported layouts and capture raise.
+
+### `ti.interop.torch_cuda_access(*tensors)`
+
+Enqueue a Torch consumer between ordinary Forge CUDA submissions. Pass the Torch-owned tensors used in the scope and keep all external work on the current Torch stream. Scope exit orders subsequent Forge work after that stream, including on exceptions.
+
+### `ti.interop.launch_torch_batch(commands)`
+
+Submit an iterable of `(kernel, args)` pairs. Ordinary void CUDA kernels borrow compact Torch-owned tensors on the current device. Each batch orders the caller stream and the Forge default stream in both directions. The caller handles packing, autograd and saved values. Unsupported layouts and capture raise.
+
+### `ti.interop.torch_cuda_access(*tensors)`
+
+Enqueue a Torch consumer between ordinary Forge CUDA submissions. Pass the Torch-owned tensors used in the scope and keep all external work on the current Torch stream. Scope exit orders subsequent Forge work after that stream, including on exceptions.
+
 ### `ti.interop.from_external(source, *, provider=None, element_shape=(), access="readwrite", copy=False)`
 
 Provider-neutral managed-tensor entry point. `provider=None` and

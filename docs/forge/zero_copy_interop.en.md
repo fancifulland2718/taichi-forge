@@ -172,6 +172,81 @@ finally:
 result = out.sum()  # enqueued on caller
 ```
 
+## Borrowing a batch of Torch CUDA tensors
+
+For a manual forward or backward pass, supply pairs of free, void kernels and
+positional arguments. Inputs must already be ready on the current Torch
+stream. Forge checks the batch, records allocator use, orders its ordinary
+default-stream launches and returns the dependency to that same caller stream.
+A non-default caller pays one event wait in each direction per batch. There is
+no extra host wait for the handoff. A submission error can leave a prefix of
+the batch enqueued. The return dependency also covers that prefix.
+
+```python
+import torch
+import taichi_forge as ti
+
+
+@ti.kernel
+def add(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1), b: ti.f32):
+    for i in x:
+        y[i] = x[i] + b
+
+ti.init(arch=ti.cuda, enable_fallback=False)
+stream = torch.cuda.Stream()
+with torch.cuda.stream(stream):
+    x = torch.arange(32, device="cuda", dtype=torch.float32)
+    tmp, out = torch.empty_like(x), torch.empty_like(x)
+    ti.interop.launch_torch_batch([(add, (x, tmp, 1.0)), (add, (tmp, out, 2.0))])
+    result = out.sum()
+```
+
+Use compact Torch-allocated CUDA tensors on the current device (matched by
+UUID), dense Forge ndarrays without gradients, numeric scalars and scalar
+templates. Pointers, logical extents and scalar values are rebound on every
+call. Specialization metadata can be reused after a storage replacement.
+Noncompact tensors raise. Pack inputs explicitly if appropriate and account
+for the copy. A packed output requires an explicit writeback. For externally
+owned memory use its managed interop protocol. Torch's allocator cannot
+protect an independent owner's lifetime.
+
+The caller owns differentiation. Pass detached tensors or run under
+`torch.no_grad()`, save required values with `ctx.save_for_backward` and
+supply the backward computation. Ordinary pointer writes do not update
+Torch version counters. Use fresh outputs and avoid overwriting saved values.
+Forge AD, printing, returned scalars and CUDA Graph capture are excluded.
+Inspect `ti.interop.capabilities()["providers"]["torch_cuda"]` for the
+backend and native binding requirements. Runtime checks still apply.
+
+### Letting Torch consume a Forge result
+
+With the same tensors and stream, import managed views once and enqueue all
+external work on the current Torch stream inside the scope. The two views
+of `out` below alias one allocation. Forge can immediately enqueue the next
+ordinary kernel after the scope. It waits on the device for the external
+update, including work enqueued before an exception.
+
+```python
+with torch.cuda.stream(stream):
+    shared = ti.interop.from_dlpack(out)
+    source = ti.interop.from_dlpack(x)
+    add(source, shared, 3.0)
+    with ti.interop.torch_cuda_access(out):
+        out[16:].copy_(out[:16].softmax(dim=0))
+    add(shared, source, 1.0)
+    # Finish any additional use on the Forge stream before reusing x on Torch.
+    with ti.interop.torch_cuda_access(x):
+        consumed = x.sum()
+    shared.close()
+    source.close()
+```
+
+The ordering covers the two named streams. Join any other producers or
+consumers explicitly. The scope orders the whole stream, including any
+unrelated commands submitted inside it. Close managed views after last use.
+Run `benchmarks/torch_cuda_batch.py` to compare eager, managed and borrowed
+submission at a common completion point.
+
 ## Measuring interoperability cost
 
 Zero-copy describes a storage path, not a latency guarantee. Include ownership

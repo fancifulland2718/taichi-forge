@@ -160,6 +160,54 @@ finally:
 result = out.sum()  # 在 caller 上提交
 ```
 
+## 批量借用 Torch CUDA 张量
+
+手写前向或反向时，把无返回值的独立内核与位置参数配对提交。调用前，输入需在当前 Torch 流就绪。Forge 检查整批参数，向 Torch 分配器登记存储使用，在默认流执行普通内核，再把完成依赖交还同一调用流。非默认流每批每个方向各排一次事件等待，交接本身无需 Host 等待。提交中途出错时，已经入队的命令仍会执行，返回依赖覆盖这部分工作。
+
+```python
+import torch
+import taichi_forge as ti
+
+
+@ti.kernel
+def add(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1), b: ti.f32):
+    for i in x:
+        y[i] = x[i] + b
+
+ti.init(arch=ti.cuda, enable_fallback=False)
+stream = torch.cuda.Stream()
+with torch.cuda.stream(stream):
+    x = torch.arange(32, device="cuda", dtype=torch.float32)
+    tmp, out = torch.empty_like(x), torch.empty_like(x)
+    ti.interop.launch_torch_batch([(add, (x, tmp, 1.0)), (add, (tmp, out, 2.0))])
+    result = out.sum()
+```
+
+支持当前设备上由 Torch 分配的连续 CUDA 张量、无梯度的稠密 Forge ndarray、数值标量及标量模板。设备按 UUID 匹配。每次重新绑定地址、逻辑尺寸和标量值，替换存储后可复用特化信息。非连续张量会报错。需要打包时由调用方显式转换并计入复制成本，打包的输出还需显式写回。独立所有者管理的外部存储请使用对应的受管互操作协议，Torch 分配器无法控制其寿命。
+
+微分由调用方负责。传入已分离的张量或使用 `torch.no_grad()`，用 `ctx.save_for_backward` 保存所需值，并提供反向计算。直接写指针不会更新 Torch 版本计数，请使用独立输出，避免覆盖已保存的数据。不支持 Forge 自动微分、打印、标量返回或 CUDA Graph 捕获。可从 `ti.interop.capabilities()["providers"]["torch_cuda"]` 查询后端和原生绑定条件，提交时仍需通过运行时检查。
+
+### 让 Torch 消费 Forge 的结果
+
+沿用上面的张量和流，导入受管视图后可重复使用。在作用域内把外部工作提交到当前 Torch 流。下例中 `out` 的两个切片共享同一分配。退出后，Forge 可以立即提交下一个普通内核，设备会等待外部更新完成。异常前已提交的更新也受保护。
+
+```python
+with torch.cuda.stream(stream):
+    shared = ti.interop.from_dlpack(out)
+    source = ti.interop.from_dlpack(x)
+    add(source, shared, 3.0)
+    with ti.interop.torch_cuda_access(out):
+        out[16:].copy_(out[:16].softmax(dim=0))
+    add(shared, source, 1.0)
+    # 在 Torch 再次使用 x 前，先接收 Forge 的完成依赖。
+    with ti.interop.torch_cuda_access(x):
+        consumed = x.sum()
+    shared.close()
+    source.close()
+```
+
+交接覆盖这两条流。其他生产者或消费者的完成依赖需自行接入。作用域会等待该流中排在交接前的全部工作，包括穿插的无关命令。最后一次使用后关闭受管视图。运行 `benchmarks/torch_cuda_batch.py` 可在相同完成边界下对照 eager、受管视图及批量借用。
+
 ## 测量互通成本
 
 零拷贝描述的是存储路径，不保证更低延迟。测量实际应用时应包含所有权交接、packing、
