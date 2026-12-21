@@ -76,6 +76,47 @@ runtime 的 host 内存统计反映当前执行器，不计入独立 AOT owner �
 
 使用 `taichi_forge_runtime.aot.Runtime` 选择后端，通过 `runtime.load_module(path)` 加载 TCM。使用 `module.kernel(name)(*args)` 或 `module.graph(name)(args_by_name)` 提交入口。在需要结果时等待完成，保留所有在途调用所依赖的绑定资源。`runtime.ndarray(dtype, shape)` 分配设备数组，`write` 和 `read_into` 在连续 Host 缓冲与数组之间同步传输。CPU/CUDA 可在开发时选择 `Runtime(arch, debug=True)` 检查已有设备断言。[执行域与完成票据](cuda_execution_domains.zh.md)
 
+### 替换实例状态与归还工作区
+
+保留 `module.component(name)` 返回的组件，为每个模型分别创建实例。每个实例独占
+可写存储。同一运行时内，描述和尺寸匹配的存活稠密组可以共享已编译布局。
+地址改变后仍须重新准备受影响的绑定。冷检查和加载后的组件都可以通过
+`contract_sections("configuration", "host_resource_sets")` 复制指定且存在的顶层字段，
+也可以通过 `input_sources()` 查询输入来源。
+
+扩容时先初始化候选实例，按应用的回滚规则选择要保留的状态。下面两个实例由同一个
+已加载组件创建，使用默认有序队列。
+
+```python
+from contextlib import closing
+
+with candidate.prepare_copy_from(current, ["position", "velocity"]) as transfer:
+    transfer.initialize()
+    ticket = transfer.submit()
+    if ticket is None:
+        raise RuntimeError("State transfer was not submitted")
+    with closing(ticket):
+        ticket.wait()
+```
+
+在源状态最后一次更新后提交复制。复制成功后发布候选实例，再退役旧实例。
+若提交或完成失败，保留旧实例并关闭候选实例。设备故障仍可能导致整个运行时失效。
+复制直接写入目标，不提供回滚。关闭任一实例都会让复制调用退役，另一个实例上原有的
+独立调用仍可使用。若使用独立执行域，两个实例的调用和复制须传入同一个
+`execution_domain`。
+
+仅能选择已初始化、归实例所有且紧密排列的数组，同一数组的多个别名只能选一次。
+数据类型、元素形状、维数和后续各维长度必须相同。只有第一维可增长。新增尾部保留
+初始化值，未选中的数组保持原值。交错排列的成员需要能处理步长的操作。
+外借输入仍归原所有者管理，不能用该接口迁移。
+
+通过 `module.prepare_workspace_pool(...)` 借用的工作区在执行完成后仍由消费者持有。
+消费后用 `release()` 归还，放弃结果可用 `discard()`，无须等待执行完成。
+有空槽时 `acquire()` 不查询完成票据。无空槽时，它按提交顺序最多检查一个
+未被其他线程认领的已放弃结果，即使放弃顺序相反也适用。没有可用槽位时抛出
+`WorkspaceBusyError`。`acquire(wait=True)` 可等待已放弃的工作，始终保留消费者
+仍在使用的结果。
+
 ### 统一位码的计算图与反向求导
 
 在 `Module(artifact_format="unified-bitcode-library")` 中用 `add_graph()` 导出经典计算图。

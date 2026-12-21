@@ -95,6 +95,54 @@ the current executor, excluding independent AOT owners.
 
 Select the backend with `taichi_forge_runtime.aot.Runtime` and load a TCM with `runtime.load_module(path)`. Submit an entry with `module.kernel(name)(*args)` or `module.graph(name)(args_by_name)`. Wait when results are needed and retain resources required by outstanding submissions. Use `runtime.ndarray(dtype, shape)` to allocate a device array. The `write` and `read_into` methods synchronously transfer contiguous host buffers. On CPU and CUDA, `Runtime(arch, debug=True)` enables checks of existing device assertions during development. [Execution domains and completion](cuda_execution_domains.en.md)
 
+### Replacing prepared state and releasing results
+
+Keep the object returned by `module.component(name)` and instantiate it for each
+model. Instances own separate writable storage. A live dense group can share
+compiled layout metadata with a matching schema and dimensions in the same
+runtime. Replacing an address still requires preparing the affected bindings.
+For cold inspection, `contract_sections("configuration", "host_resource_sets")`
+copies the requested top-level keys that are present. Both inspected and loaded
+components also expose `input_sources()` for input provenance.
+
+To grow state, initialize a candidate instance first. Choose the values to keep
+according to the application’s rollback rules. In this example both instances
+use the same loaded component and the ordinary ordered queue.
+
+```python
+from contextlib import closing
+
+with candidate.prepare_copy_from(current, ["position", "velocity"]) as transfer:
+    transfer.initialize()
+    ticket = transfer.submit()
+    if ticket is None:
+        raise RuntimeError("State transfer was not submitted")
+    with closing(ticket):
+        ticket.wait()
+```
+
+Submit after the last source update. Publish the candidate after the copy
+succeeds, then retire the old instance. If submission or completion fails,
+keep the old owner and close the candidate. A device failure can still fault
+the runtime. The transfer writes live data and provides no rollback. Closing
+either owner retires the transfer. Existing prepared calls on the other
+instance remain bound. With an independent execution domain, pass the same
+`execution_domain` to both instances’ calls and the transfer.
+
+Select each initialized, owned, packed array only once, including aliases.
+The dtype, element shape, rank and trailing extents must match. Only the first
+extent can grow. The initialized tail and unselected arrays remain unchanged.
+Use a stride-aware operation for interleaved members. Borrowed inputs belong
+to their original owners and cannot be migrated through this copy.
+
+For `module.prepare_workspace_pool(...)`, completion alone leaves a result
+leased. Use `release()` after consumption or `discard()` to give up the result
+without waiting. An available slot needs no ticket query. With no free slot,
+`acquire()` checks at most one unclaimed discarded submission in queue order,
+even after reverse discard. It raises `WorkspaceBusyError` if none is ready.
+`acquire(wait=True)` can wait for discarded work. A result still held by a
+consumer is never reassigned.
+
 ### Classic graphs and reverse mode in unified bitcode
 
 Use `add_graph()` on a `Module(artifact_format="unified-bitcode-library")`.
