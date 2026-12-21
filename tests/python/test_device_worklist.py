@@ -1743,6 +1743,61 @@ def test_vulkan_bounded_publication_rechecks_intervening_writers(monkeypatch):
         assert work.extent.snapshot().count == expected
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_publication_keeps_current_reader_and_rebuilds_changed_grid(monkeypatch):
+    monkeypatch.delenv("TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY", raising=False)
+    capacity = 97
+
+    @ti.kernel
+    def record_count(state: ti.types.ndarray(ti.i32, ndim=1), log: ti.types.ndarray(ti.i32, ndim=1)):
+        for _ in range(1):
+            log[0] = ti.device_extent_count(state)
+
+    def consumer(block):
+        @ti.kernel
+        def visit(state: ti.types.ndarray(ti.i32, ndim=1), counts: ti.types.ndarray(ti.i32, ndim=1)):
+            ti.loop_config(block_dim=block)
+            for i in range(capacity):
+                ti.atomic_add(counts[0], 1)
+                if i < ti.device_extent_count(state):
+                    ti.atomic_add(counts[1], 1)
+
+        return visit
+
+    work = ti.algorithms.DeviceWorklist(capacity, ti.i32)
+    ports = work.graph_args("readers")
+    count = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "count", ti.i32)
+    log, first, second = (
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=1)
+        for name in ("log", "first", "second")
+    )
+    builder = ti.graph.GraphBuilder()
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).prepare_next())
+    builder.dispatch(_append_range, *ports.append_arguments(), count)
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).finalize_next())
+    builder.dispatch(record_count, ports.next_extent, log)
+    for block, output in ((32, first), (16, second)):
+        builder.dispatch_bounded(
+            consumer(block), ports.next_extent, output, extent=ports.next_extent, capacity=capacity, block_dim=block
+        )
+    graph = builder.compile()
+    args = work.runtime_arguments("readers", include_capacity=True)
+    args.update(log=ti.ndarray(ti.i32, shape=1), first=ti.ndarray(ti.i32, shape=2), second=ti.ndarray(ti.i32, shape=2))
+    for n, telemetry in ((33, False), (1, "summary"), (0, False), (65, False)):
+        args.update(count=n)
+        args["first"].fill(0)
+        args["second"].fill(0)
+        ticket = graph.submit(args, telemetry=telemetry)
+        ticket.wait()
+        assert args["log"].to_numpy()[0] == n
+        for block, key in ((32, "first"), (16, "second")):
+            lanes = ((n + block - 1) // block) * block
+            np.testing.assert_array_equal(args[key].to_numpy(), [lanes, n])
+        assert graph._graph_stats[0].get("publication_prepare_skips", 0) == int(not telemetry)
+        if telemetry:
+            assert ticket.pipeline_report().bounded_dispatch_count == 2
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_cuda_worklist_publication_packet_fails_closed(monkeypatch):
     probe = dict(ti_core.cuda_bounded_dispatch_probe())

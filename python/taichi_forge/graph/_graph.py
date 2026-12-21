@@ -5148,6 +5148,8 @@ class _PublicationGuard:
         for extent, writer in self.pairs:
             state = arguments[extent].state
             value = arguments[writer]
+            if value is state:
+                return False
             if type(value) is ScalarNdarray and value.grad is None:
                 tokens.extend((state._runtime_binding_token, value._runtime_binding_token))
             elif not isinstance(value, DenseNdarrayView):
@@ -18134,6 +18136,29 @@ class GraphBuilder:
             self._runtime_graph_lifetime_leases.append(lease)
         self._aot_graph_plan.mark_internal_fixed_bindings()
 
+    @staticmethod
+    def _reads_published_extent(dispatch, extent):
+        # Keep direct writers on their original three-word path, including
+        # opaque kernels and stores that lower to a no-op. The final compiled
+        # region still has to prove all other writers disjoint at replay.
+        indices = {i for i, arg in enumerate(dispatch.args) if arg.name == extent.name}
+        if not indices:
+            return True
+        query = getattr(impl.get_runtime().prog, "_kernel_resource_effects", None)
+        if query is None:
+            return False
+        metadata = query(dispatch.kernel)
+        if not metadata.get("available") or metadata.get("opaque", True):
+            return False
+        reads = set()
+        for effect in metadata.get("effects", ()):
+            path = effect.get("arg_id", ())
+            if effect.get("resource_kind") == "argument" and path and path[0] in indices:
+                if effect.get("access") != "read":
+                    return False
+                reads.add(path[0])
+        return reads == indices
+
     def _vulkan_bounded_publication(self, extent, capacity, block_dim):
         if _vulkan_bounded_packet_policy()[1] == "per_consumer":
             self._active_bounded_publication = None
@@ -18152,7 +18177,7 @@ class GraphBuilder:
 
         self._active_bounded_publication = None
         gap = self._dispatch_count
-        if not self._nodes:
+        if not self._nodes or not isinstance(self._nodes[-1], _CompiledNativeGraphNode):
             return None
         if gap and (
             _vulkan_bounded_packet_policy()[0] != "auto"
@@ -18164,16 +18189,16 @@ class GraphBuilder:
             )
             or any(
                 arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR)
-                or arg.name == extent.name
                 for dispatch in self._runtime_graph_dispatches
                 for arg in dispatch.args
+            )
+            or not all(
+                self._reads_published_extent(dispatch, extent)
+                for dispatch in self._runtime_graph_dispatches
             )
         ):
             return None
         producer = self._nodes[-1]
-        if not isinstance(producer, _CompiledNativeGraphNode):
-            return None
-
         unique = next(_bounded_dispatch_ids)
         packet = _GraphInternalNdarraySpec(u32, (4,), 4)
         packet_arg = Arg(
