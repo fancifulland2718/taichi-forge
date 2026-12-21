@@ -205,3 +205,65 @@ def test_idle_probe_preserves_explicit_admission_and_prior_completion():
     assert args["x"][0] == 9 and pending.waits == 0
     graph._instance._exclusive_internal_completion = None
     graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_dynamic_prefix_only_skips_the_unconsumed_reduction():
+    @ti.kernel
+    def publish(raw: ti.i32, count: SCALAR, overflow: SCALAR, x: VECTOR, y: VECTOR):
+        count[None] = ti.min(raw, x.shape[0])
+        overflow[None] = raw - count[None]
+        for i in x:
+            x[i] = raw + i
+            y[i] = raw - i
+
+    @ti.kernel
+    def reduce_prefix(count: SCALAR, values: VECTOR, total: SCALAR):
+        total[None] = 0
+        for i in values:
+            if i < count[None]:
+                total[None] += values[i]
+
+    @ti.kernel
+    def clear(x: VECTOR, y: VECTOR):
+        for i in x:
+            x[i] = 0
+            y[i] = 0
+
+    builder = ti.graph.GraphBuilder()
+    raw = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "raw", ti.i32)
+    count, overflow, current = (
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, key, ti.i32, ndim=0) for key in ("count", "overflow", "current")
+    )
+    x, y = (ti.graph.Arg(ti.graph.ArgKind.NDARRAY, key, ti.i32, ndim=1) for key in ("x", "y"))
+    live, probe = (builder.private_ndarray(key, ti.i32, ()) for key in ("live", "probe"))
+    builder.dispatch(publish, raw, count, overflow, x, y)
+    builder.dispatch(reduce_prefix, count, x, live)
+    builder.dispatch(reduce_prefix, count, y, probe)
+    builder.observe(live, probe, count, overflow, name="prefix")
+    builder.dispatch(_read, live, current)
+    builder.dispatch(clear, x, y)
+    graph = builder.compile()
+    args = {key: ti.ndarray(ti.i32, shape=()) for key in ("count", "overflow", "current")}
+    args.update({key: ti.ndarray(ti.i32, shape=65) for key in ("x", "y")})
+    for requested, size in ((True, 0), (False, 3), (True, 65), (False, 71), (True, 70), (False, 0), (True, 7)):
+        if requested:
+            graph.request_observation()
+        ticket = graph.submit(dict(args, raw=size), observations="requested")
+        ticket.wait()
+        n = min(size, 65)
+        expected = n * size + n * (n - 1) // 2
+        assert graph._graph_stats[0]["snapshot_producer_skips"] == int(not requested)
+        assert args["current"][None] == expected
+        assert args["count"][None] == n and args["overflow"][None] == size - n
+        assert all(not args[k].to_numpy().any() for k in ("x", "y"))
+        sample = graph.poll_observations()
+        if requested:
+            assert sample.sequence == ticket.sequence
+            assert sample.values["prefix"] == {
+                "live": expected, "probe": n * size - n * (n - 1) // 2, "count": n, "overflow": size - n,
+            }
+        else:
+            assert sample is None
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == 7
+    graph.close()
