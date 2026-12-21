@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from taichi_forge_build import publish_indexed_library
+from taichi_forge_build import FrozenBuildCache, export_indexed_library, publish_indexed_library
 from taichi_forge_runtime.aot._indexed_library import IndexedLibrary
 
 
@@ -178,6 +178,70 @@ def test_indexed_updates_are_local_and_damage_cannot_propagate(tmp_path):
     assert not (tmp_path / "failed").exists()
 
 
+def test_direct_indexed_updates_do_not_rebuild_untouched_definitions(tmp_path, monkeypatch):
+    import importlib
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src, index = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "direct_indexed.py"
+    previous = None
+
+    def build(label, literal, offset, extra=False):
+        nonlocal previous
+        text = ("import taichi_forge as ti\n"
+                f"@ti.func\ndef shift(x):\n    return x + {offset}\n"
+                "@ti.kernel\ndef first(x: ti.i32) -> ti.i32:\n    return shift(x)\n"
+                f"def frame():\n    return first({literal})\n")
+        if extra:
+            text += "@ti.kernel\ndef second(x: ti.i32) -> ti.i32:\n    return shift(x) * 2\n"
+        path.write_text(text)
+        cache = FrozenBuildCache(index / "frozen", inputs=[src], toolchain=[], settings="updates",
+                                 unified_library=(src, index))
+        out = tmp_path / label
+        try:
+            doc = export_indexed_library(importlib.import_module(path.stem), out, source_root=src,
+                                         arch=["cpu"], build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        assert doc == IndexedLibrary(out).document
+        sections = doc["sections"]
+        assert {f.name for f in (out / "objects").iterdir()} == {key + ".json.z" for key in sections.values()}
+        changed = {key for key in sections if previous and sections[key] != previous[key]}
+        previous = sections
+        with Runtime("cpu") as rt, load_package(rt, out) as package:
+            assert package.host.frame() == literal + offset
+            assert hasattr(package.host, "second") == extra
+            if extra:
+                assert package.host.second(5) == (5 + offset) * 2
+        return changed, json.loads((index / "unified/latest.json").read_bytes())["produce"]
+
+    build("seed", 2, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("Host edit launched producer"))
+        changes, _ = build("host", 4, 1)
+    assert changes == {"host", "provenance"}
+    changes, stats = build("joined", 4, 1, True)
+    assert stats["rebuilt_kernel"] == "direct_indexed.second"
+    assert changes == {"definitions", "host", "provenance"}
+    changes, stats = build("helper", 4, 3, True)
+    assert changes == {"provenance"}
+    assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
+    changes, stats = build("withdraw", 4, 3)
+    assert stats["rebuilt_public_root"] == "direct_indexed"
+    assert changes == {"definitions", "host", "provenance"}
+    # The remaining kernel is itself a caller in this rebuilt module.
+    # Its new direct call must select the same body as the prior override.
+    def selected(label):
+        reader = IndexedLibrary(tmp_path / label)
+        impl, = reader.implementations("direct_indexed.first").values()
+        call, = impl["calls"]
+        return call["selected"]
+
+    assert selected("helper") == selected("withdraw") != selected("seed")
+
+
 def test_indexed_runtime_without_frontend_or_producer(tmp_path, monkeypatch):
     import importlib
     import taichi_forge as ti
@@ -190,10 +254,27 @@ def test_indexed_runtime_without_frontend_or_producer(tmp_path, monkeypatch):
     module.write_text("import taichi_forge as ti\n@ti.func\ndef shift(x):\n    return x + 3\n"
                       "@ti.kernel\ndef first(x: ti.i32) -> ti.i32:\n    return shift(x)\n"
                       "@ti.kernel\ndef second(x: ti.i32) -> ti.i32:\n    return 2 * shift(x)\n")
-    old = tmp_path / "old"
+    old, direct = tmp_path / "old", tmp_path / "direct"
+    cache = tmp_path / "cache"
+
+    def recipe():
+        return FrozenBuildCache(cache / "frozen", inputs=[src], toolchain=[], settings="formats",
+                                unified_library=(src, cache))
+
     try:
-        ti.aot.export_package(importlib.import_module(module.stem), old, source_root=src,
-                              arch=["x64"], artifact_format="unified-bc-library", build_cache=tmp_path / "cache")
+        app = importlib.import_module(module.stem)
+        ti.aot.export_package(app, old, source_root=src, arch=["x64"], artifact_format="unified-bc-library",
+                              build_cache=recipe())
+        result = export_indexed_library(app, direct, source_root=src, arch=["x64"], build_cache=recipe())
+        assert result == IndexedLibrary(direct).document
+        assert IndexedLibrary(direct).unified_document() == json.loads((old / "package.json").read_bytes())
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("format switch launched producer"))
+            back = ti.aot.export_package(app, tmp_path / "back", source_root=src, arch=["x64"],
+                                         artifact_format="unified-bc-library", build_cache=recipe())
+            assert back == json.loads((old / "package.json").read_bytes())
+            assert export_indexed_library(app, tmp_path / "again", source_root=src, arch=["x64"],
+                                          build_cache=recipe()) == result
     finally:
         sys.modules.pop(module.stem, None)
     new = tmp_path / "new"
@@ -216,5 +297,5 @@ with Runtime("cpu") as rt, load_package(rt, Path(sys.argv[2])) as package:
 assert not {"taichi_forge", "taichi_forge_build"} & sys.modules.keys()
 """
     path = Path(taichi_forge_runtime.__file__).resolve().parent.parent
-    for package in (old, new):
+    for package in (old, new, direct):
         subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script, str(path), str(package)], check=True)

@@ -9,4 +9,21 @@ def publish_indexed_library(source, destination, *, previous=None):
     return publish(source, destination, previous=previous)
 
 
-__all__ = ["FrozenBuildCache", "publish_indexed_library"]
+def export_indexed_library(package, output, *, source_root, arch=None, caps=None, build_cache=None):
+    """Produce an experimental indexed distribution directly, without a unified directory."""
+    from pathlib import Path
+
+    from taichi_forge.aot._unified_package import export_library
+
+    root, out = Path(source_root).resolve(strict=True), Path(output).resolve()
+    if out.exists():
+        raise FileExistsError(out)
+    if out.is_relative_to(root):
+        raise ValueError("Package output must be outside its application source root")
+    cache = build_cache.producer_cache if isinstance(build_cache, FrozenBuildCache) else build_cache
+    if cache is not None and Path(cache).resolve().is_relative_to(out):
+        raise ValueError("Build cache index must be outside the package output")
+    return export_library(package, out, arch, caps, root, build_cache, indexed=True)
+
+
+__all__ = ["FrozenBuildCache", "publish_indexed_library", "export_indexed_library"]

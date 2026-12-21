@@ -344,7 +344,15 @@ def _worker(request):
         if host_queries is not None:
             statistics["host_queries"] = host_queries.record
         (directory.parent / "portable-statistics.json").write_bytes(_bytes(statistics))
-    (directory / "view.json").write_bytes(_bytes(manifest))
+    if "indexed" in request:
+        from taichi_forge_build._indexed import write_production_index
+
+        # The worker owns the live declarations. Move only the descriptor
+        # across the process boundary, never an expanded portable view.
+        del manifest["frontend_target"]
+        write_production_index(projection.staging, manifest, *request["indexed"])
+    else:
+        (directory / "view.json").write_bytes(_bytes(manifest))
     if log:
         log.finish()
 
@@ -766,7 +774,7 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
 
 
 def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None,
-                   files_only=False):
+                   files_only=False, indexed=False):
     from taichi_forge._lib import core
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_build._digests import file_digest
@@ -805,7 +813,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
         # One recipe can request different roots, targets or compiler settings.
         build_cache = frozen.producer_cache
         restored = frozen.restore_unified_export(output, root_files, targets, capability_sets, options,
-                                                 files_only=files_only)
+                                                 files_only=files_only, indexed=indexed)
         if restored is not None:
             if log:
                 log.finish()
@@ -824,6 +832,8 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             request["toolchain_files"] = source_records(frozen.memo)
         if numerical_slice is not None:
             request["numerical_slice"] = numerical_slice
+        if indexed:
+            request["indexed"] = [targets, capability_sets]
         request_path = workspace / "request.json"
         env = os.environ.copy()
         if frozen is not None:
@@ -854,12 +864,16 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 result.check_returncode()
             if log:
                 log.stage("publish package and cache")
-            base = json.loads((workspace / "portable" / "view.json").read_bytes())
-            del base["frontend_target"]
-            digest = file_digest(staging / "code.tcm")
-            document = dict(kind="forge_unified_definition_library", version=2, base=encode_manifest(base),
-                            targets=targets, target_capabilities=capability_sets, tcm_sha256=digest)
-            (staging / "package.json").write_bytes(_bytes(document))
+            if indexed:
+                document = json.loads((staging / "package.json").read_bytes())
+                digest = document["tcm_sha256"]
+            else:
+                base = json.loads((workspace / "portable" / "view.json").read_bytes())
+                del base["frontend_target"]
+                digest = file_digest(staging / "code.tcm")
+                document = dict(kind="forge_unified_definition_library", version=2, base=encode_manifest(base),
+                                targets=targets, target_capabilities=capability_sets, tcm_sha256=digest)
+                (staging / "package.json").write_bytes(_bytes(document))
             complete = True
             _publish_package(staging, output)
             if build_cache is not None:

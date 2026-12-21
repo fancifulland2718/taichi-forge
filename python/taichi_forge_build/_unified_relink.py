@@ -25,6 +25,10 @@ def encoded(value):
 
 
 def write_linked_manifest(document, manifest, out):
+    if "base" not in document:
+        from ._indexed import write_production_index
+
+        return write_production_index(out, manifest, document["targets"], document["target_capabilities"])
     result = dict(document, base=encode_manifest(manifest), tcm_sha256=file_digest(out / "code.tcm"))
     (out / "package.json").write_bytes(encoded(result))
     return manifest_for_files(result)
@@ -34,7 +38,13 @@ class View:
     def __init__(self, path, archive, *, editable=False):
         self.path = path
         self.document = json.loads((path / "package.json").read_bytes())
-        self.manifest = decode_manifest(self.document["base"])
+        if "base" in self.document:
+            self.manifest = decode_manifest(self.document["base"])
+        else:
+            from taichi_forge_runtime.aot._indexed_library import IndexedLibrary
+
+            library = IndexedLibrary(path, self.document)
+            self.manifest = decode_manifest(library.unified_document()["base"])
         if editable:
             materialize_manifest(self.manifest)
         self.archive = linker._CompressedMembers(archive)

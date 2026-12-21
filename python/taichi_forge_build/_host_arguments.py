@@ -241,7 +241,9 @@ def projected_kernel_calls(raw, previous, filename, old_syntax):
                 return None
             module = ".".join(Path(filename).with_suffix("").parts).removesuffix(".__init__")
             if import_edges is None:
-                import_edges = json.loads((previous / "package.json").read_bytes())["base"]["dependencies"]["import_edges"]
+                from ._indexed import build_metadata
+
+                import_edges = build_metadata(previous)["dependencies"]["import_edges"]
             if any(edge["module"] == module and edge["importer"] for edge in import_edges):
                 return None
             removed.pop(binding.targets[0].id, None)
@@ -370,8 +372,14 @@ def projected_argument_files(previous, root, changes, manifest_digest):
     raw_manifest = (previous / "package.json").read_bytes()
     if hashlib.sha256(raw_manifest).hexdigest() != manifest_digest:
         return None
+    from ._indexed import IndexedLibrary, build_metadata, metadata_updates
+
     document = json.loads(raw_manifest)
-    base = document["base"]
+    base = build_metadata(previous, document)
+    reader = None
+    if "base" not in document:
+        reader = IndexedLibrary(previous, document)
+        base.update(reader.section("host"))
     updates = {}
     for filename, (old_digest, new_digest, proof, outline) in changes.items():
         path = Path(filename)
@@ -392,6 +400,8 @@ def projected_argument_files(previous, root, changes, manifest_digest):
                     return None
                 dependency["sha256"] = new_digest
             continue
+        if reader is not None and "declaration_factories" not in base:
+            base["declaration_factories"] = reader.section("resources").get("declaration_factories", ())
         if (module in base.get("host_contexts", {}) or any(row["definition"].rpartition(".")[0] == module
                                                           for row in base.get("declaration_factories", ()))):
             return None
@@ -415,6 +425,10 @@ def projected_argument_files(previous, root, changes, manifest_digest):
                 tree.body = [next(ordered) if n in nodes.values() else n for n in tree.body]
             projected = (ast.unparse(tree) + "\n").encode()
         else:
+            if reader is not None:
+                # Only the kernel arguments used by this Host file are needed.
+                symbols = set(kernel_bindings(ast.parse(host).body).values())
+                base["entries"] = reader._entries(symbols.intersection(reader._symbols), shared=True)
             projected = _project(raw, proof, old_digest, base["sources"][module], host, module, base["entries"], outline)
         if projected is None:
             return None
@@ -423,5 +437,5 @@ def projected_argument_files(previous, root, changes, manifest_digest):
         base["sources"][module] = _source_digest(raw)
         if dependency is not None:
             dependency["sha256"] = new_digest
-    updates["package.json"] = json.dumps(document, separators=(",", ":")).encode()
+    updates.update(metadata_updates(document, base, host=bool(updates)))
     return updates

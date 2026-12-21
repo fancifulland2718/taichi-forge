@@ -184,7 +184,7 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
     from taichi_forge.aot._unified_package import _CompressedMembers, _bytes, _write_member
     from ._frozen import manifest_for_files
     from ._host_arguments import _source_digest
-    from ._unified_relink import encoded, file_digest
+    from ._unified_relink import file_digest
 
     stage.mkdir()
     for p in baseline.iterdir():
@@ -230,8 +230,10 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
             if member not in changed and not member.startswith("value_functions/"):
                 members.copy_to(dst, member)
         write_implementations(dst, members, implementations, units)
+    from ._indexed import apply_updates, build_metadata, metadata_updates
+
     doc = json.loads((baseline / "package.json").read_bytes())
-    base = doc["base"]
+    base = build_metadata(baseline, doc)
     for module in modules or {name.rpartition(".")[0] for name in compiled}:
         dependency = base["dependencies"]["missing_modules"].get(module)
         relative = dependency["path"] if dependency else Path(*module.split(".")).with_suffix(".py")
@@ -241,7 +243,7 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
         if dependency is not None:
             dependency["sha256"] = hashlib.sha256(raw).hexdigest()
     doc["tcm_sha256"] = file_digest(stage / "code.tcm")
-    (stage / "package.json").write_bytes(encoded(doc))
+    apply_updates(stage, metadata_updates(doc, base))
     return manifest_for_files(doc)
 
 

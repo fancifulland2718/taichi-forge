@@ -26,6 +26,10 @@ def _encoded(value):
 
 def manifest_for_files(document):
     """Project the published manifest fields needed to verify and package its files."""
+    if document.get("kind") == "forge_indexed_definition_library":
+        # The descriptor already is the complete file-level result, including
+        # the TCM digest needed to publish a subsequent producer receipt.
+        return document
     base = document.get("base", document)
     keys = ("version", "kind", "target", "target_capabilities", "artifact_format",
             "module_roots", "files", "host_paths")
@@ -214,16 +218,19 @@ class FrozenBuildCache:
         settings, cwd, _, *runtime = json.loads(self.recipe_context)
         return _encoded([settings, cwd, sys.path, *runtime])
 
-    def restore_unified_export(self, output, roots, targets, capabilities, options, *, files_only=False):
+    def restore_unified_export(self, output, roots, targets, capabilities, options, *, files_only=False, indexed=False):
         """Restore or update a complete unified export for this compiler request."""
         # A deterministic build script may already have checked its retained
         # output before importing the frontend. Bind that same input snapshot
         # to the actual request. Direct exporters always check their request.
         if self.context == self.recipe_context:
-            self._declared_key = self.key
+            # A pre-import check does not declare the experimental storage
+            # format. Indexed hits must always be bound to the actual request.
+            self._declared_key = None if indexed else self.key
         worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
         self.context = self._unified_recipe_context() + _encoded(
-            ["unified-bc-library", roots, targets, capabilities, options, worker_path, build_environment()])
+            ["indexed-v3" if indexed else "unified-bc-library", roots, targets, capabilities, options,
+             worker_path, build_environment()])
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
         rebuilt = None
@@ -560,7 +567,9 @@ class FrozenBuildCache:
         """Recognize edits confined to an existing independent public source tree."""
         if not self.kernel_root or not self.snapshot_files or not previous.is_dir():
             return None
-        base = json.loads((previous / "package.json").read_bytes())["base"]
+        from ._indexed import build_metadata
+
+        base = build_metadata(previous)
         report = base["dependencies"]
         resolved, current = self.snapshot_files[str(self.kernel_root)]
         prior = current.copy()
@@ -728,8 +737,9 @@ class FrozenBuildCache:
             updates = projected_argument_files(previous, self.kernel_root, changes, self.last["files"]["package.json"])
             if not updates or not _copy_verified(previous, stage, self.last["files"]):
                 return False
-            for name, data in updates.items():
-                (stage / name).write_bytes(data)
+            from ._indexed import apply_updates
+
+            apply_updates(stage, updates)
             return True
         except (ValueError, SyntaxError, OSError, KeyError, TypeError):
             return False
@@ -832,7 +842,9 @@ class FrozenBuildCache:
                                                      or self._wheel_only and snapshot != self.snapshot_files)):
                 return
             if self.wheel_sources and not inputs_verified:
-                manifest = json.loads((output / "package.json").read_bytes())["base"]
+                from ._indexed import build_metadata
+
+                manifest = build_metadata(output)
                 sources = {os.path.normcase(module) for module in manifest["sources"]}
                 self._wheel_only = {name for name in self.wheel_sources
                                     if os.path.normcase(".".join(Path(name).with_suffix("").parts)
