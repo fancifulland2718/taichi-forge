@@ -27502,6 +27502,62 @@ def _resource_context_fixture(
     return package, source
 
 
+@pytest.mark.parametrize("change", ["separate", "reassigned", "missing", "leaked"])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_context_dimensions_bind_at_each_allocation(tmp_path, monkeypatch, change):
+    source = '''
+import taichi_forge as ti
+from resource_contexts import resource_group
+
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, m: int, active: bool):
+        self.n, self.m, self.active = n, m, active
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("active", choices=(False, True))
+        with resource_group(self, "base", initialization="zero") as fields:
+            count = fields.dim("n")
+            fields.a = fields.field(ti.i32, shape=count)
+        if self.active:
+            with resource_group(self, "extra", initialization="zero") as other:
+                count = other.dim("m")
+                other.b = other.field(ti.i32, shape=count * 2)
+
+    @ti.kernel
+    def step(self):
+        for i in self.a:
+            self.a[i] = i + 1
+        if ti.static(self.active):
+            for i in self.b:
+                self.b[i] = i + 3
+'''
+    if change == "reassigned":
+        source = source.replace('count = other.dim("m")', 'count = other.dim("m")\n                count = 2')
+    elif change == "missing":
+        source = source.replace('                count = other.dim("m")\n', '').replace(
+            'shape=count * 2)', 'shape=count * 2)\n                count = other.dim("m")')
+    elif change == "leaked":
+        source = source.replace("    @ti.kernel", "        scope.c = scope.field(ti.i32, shape=count)\n    @ti.kernel")
+    package, _ = _resource_context_fixture(tmp_path, monkeypatch, model=source)
+    if change != "separate":
+        with pytest.raises(ti.aot.PackageExportError, match="shape requires declared dimensions"):
+            ti.aot.export_package(package, tmp_path / "sdk")
+        return
+
+    def check(api):
+        for n, m, active in ((3, 7, True), (6, 2, False), (7, 3, True)):
+            model = api.Model(n, m, active)
+            model.step()
+            np.testing.assert_array_equal(model.a.to_numpy(), np.arange(n) + 1)
+            if active:
+                np.testing.assert_array_equal(model.b.to_numpy(), np.arange(2 * m) + 3)
+
+    check(package)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host)
+
+
 @pytest.mark.parametrize("extra_group", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_caller_guarded_workspace(tmp_path, monkeypatch, extra_group):

@@ -548,6 +548,40 @@ def normalize_resource_declarations(module, constructor, kind, fail, namespace):
     _normalize_field_loops(module, constructor, kind, fail, namespace)
 
 
+def _context_dimension_reads(constructor, contexts, operation, stores):
+    """Bind repeated local dim names only inside their own allocation group."""
+    if len(contexts) < 2:
+        return {}
+    from ._package_constants import locally_bound
+
+    assignments, reads = {}, {}
+    for group in ast.walk(constructor):
+        scope = contexts.get(id(group))
+        if scope is None:
+            continue
+        # A with block does not create a Python scope. Require one direct
+        # definition per group and use it only for subsequent allocations
+        # in that same block. Never infer the binding after a conditional.
+        local = {}
+        for statement in group.body:
+            if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+                continue
+            receiver, method = operation(statement.value)
+            if receiver != scope:
+                continue
+            target = statement.targets[0]
+            if method == "dim" and isinstance(target, ast.Name) and stores[target.id] > 1:
+                local[target.id] = target
+                assignments.setdefault(target.id, {})[scope] = target
+            elif isinstance(target, ast.Attribute):
+                for node in ast.walk(statement.value):
+                    if isinstance(node, ast.Name) and node.id in local:
+                        reads[node] = local[node.id]
+    proven = {name for name, targets in assignments.items() if len(targets) == stores[name]
+              and not locally_bound(constructor, name, ignore=targets.values())}
+    return {node: target for node, target in reads.items() if node.id in proven}
+
+
 def scope_declarations(
     module,
     constructor,
@@ -939,6 +973,9 @@ def scope_declarations(
                 if isinstance(root, ast.Name) and stores.get(root.id) == 1 and root.id not in deleted:
                     source_aliases[target.attr] = statement
 
+    context_reads = _context_dimension_reads(constructor, contexts, operation, stores)
+    context_extents = {}
+
     def dimension(node, bindings=None, selection_scope=None):
         """Only the already-declared dimension algebra; no model-value evaluation."""
         bindings = bindings or {}
@@ -962,6 +999,8 @@ def scope_declarations(
         if isinstance(node, ast.Name):
             if node.id in bindings:
                 return bindings[node.id]
+            if node in context_reads:
+                return context_extents.get(context_reads[node])
             if any(
                 current_conditions.get(key) is not value for key, value in alias_conditions.get(node.id, {}).items()
             ):
@@ -2988,6 +3027,8 @@ def scope_declarations(
                     # once. Reuse the existing proof; do not run the generator.
                     expression = ast.Call(ast.Name("tuple", ast.Load()), [expression], [])
                 value = dimension(expression)
+                if context_reads and isinstance(target, ast.Name) and isinstance(value, Extent):
+                    context_extents[target] = value
                 # Local integer aliases are often read before the resource
                 # helper declares their dimensions. Retain only expression
                 # provenance, then resolve against declarations at use. No
