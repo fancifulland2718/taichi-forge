@@ -55,6 +55,49 @@ class DenseSNodeGroup:
     def nbytes(self):
         return self._memory.size
 
+    def _flat_spans(self, members):
+        """Recognize whole flat Dense children from the native layout only.
+
+        Each selected field must occupy its own complete cell in lane
+        order. Higher ranks, projections, padding inside a cell and
+        interleaved fields stay on the native per-member validation path.
+        """
+        if self.nbytes > 0xffffffff:
+            return None
+        layout = self.layout
+        if layout.get("version") != 1:
+            return None
+        nodes = layout["nodes"]
+        children = {}
+        for node in nodes:
+            children.setdefault(node["parent"], []).append(node)
+        roots = [i for i, node in enumerate(nodes) if node["parent"] == 0]
+        spans = []
+        for paths, array in members:
+            array._memory._check()
+            if not paths or len(array.shape) > 1 or len(paths[0]) != 2:
+                return None
+            child = paths[0][0]
+            if paths != [[child, lane] for lane in range(len(paths))]:
+                return None
+            index = roots[child]
+            cell = nodes[index]
+            leaves = children.get(index, ())
+            width = _dtype(array.dtype)[2]
+            if (cell["type"] != 1 or tuple(cell["shape"]) != array.shape
+                    or len(leaves) != len(paths) or cell["cell_size"] != len(paths) * width
+                    or any(leaf["type"] != 6 or leaf["offset"] != lane * width
+                           for lane, leaf in enumerate(leaves))):
+                return None
+            offset = cell["offset"]
+            if offset < 0 or not array.nbytes or offset + array.nbytes > self.nbytes:
+                return None
+            spans.append((offset, array.nbytes))
+        return spans
+
+    def _byte_binding(self):
+        return NdArray(self._memory, "u8", _dtype("u8")[0], (self.nbytes,), ())
+
     def member(self, paths, dtype, *, element_shape=(), scalar_axes=False):
         """Bind native member paths, optionally promoting element axes to indices."""
         if (

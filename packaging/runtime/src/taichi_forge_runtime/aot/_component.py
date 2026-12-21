@@ -826,6 +826,45 @@ class _FieldInputBinding:
         return self.owner._resources[self.name]
 
 
+class _CopyMembers:
+    """Keep the original revocation boundary when replay binds a root."""
+
+    def __init__(self, arrays):
+        self._memories = tuple(array._memory for array in arrays)
+
+    def _check(self):
+        for memory in self._memories:
+            memory._check()
+
+
+def _copy_spans(pairs):
+    if len(pairs) < 2 or not hasattr(pairs[0][1], "_group_owner"):
+        return None
+    source = pairs[0][1]._group_owner
+    target = pairs[0][2]._group_owner
+    before = source._flat_spans((paths, old) for paths, old, _ in pairs)
+    if before is None:
+        return None
+    after = target._flat_spans((paths, new) for paths, _, new in pairs)
+    if after is None:
+        return None
+    # The two instances own distinct roots. Reorder only whole, disjoint
+    # children. A gap on either side (including a grown tail) ends a run.
+    runs = []
+    for (src, size), (dst, capacity) in sorted(zip(before, after)):
+        if size > capacity:
+            return None
+        if runs:
+            x, y, length = runs[-1]
+            if src < x + length or dst < y + length:
+                return None
+            if src == x + length and dst == y + length:
+                runs[-1] = (x, y, length + size)
+                continue
+        runs.append((src, dst, size))
+    return source._byte_binding(), target._byte_binding(), runs
+
+
 class _BindingUse:
     """One lifetime edge retained by the call, or by its domain after release."""
 
@@ -1199,7 +1238,8 @@ class ComponentInstance:
 
             operations, bindings, constraints = [], {}, []
             selected = set()
-            for index, name in enumerate(names):
+            groups = {}
+            for name in names:
                 key = component._aliases[name]
                 if key in selected:
                     raise ValueError("Copy repeats an aliased component resource")
@@ -1215,15 +1255,39 @@ class ComponentInstance:
                         or old.shape[1:] != new.shape[1:] or len(old.shape) != len(new.shape)
                         or old.shape and old.shape[0] > new.shape[0]):
                     raise ValueError(f"Copy only supports growth of the leading extent: {name}")
+                resource = component._binding_contract["resources"][key]
+                group = getattr(old, "_group_owner", old)
+                groups.setdefault(group, []).append((resource.get("paths"), old, new))
+
+            def bind(old, new):
+                index = len(constraints)
                 src, dst = f"src{index}", f"dst{index}"
                 bindings[src], bindings[dst] = old, new
-                operations.append(dict(kind="copy", source=src, destination=dst))
                 constraints.append(dict(kind="disjoint", left=src, right=dst))
+                return src, dst
+
+            members = []
+            for pairs in groups.values():
+                compact = _copy_spans(pairs)
+                if compact is None:
+                    for _, old, new in pairs:
+                        src, dst = bind(old, new)
+                        operations.append(dict(kind="copy", source=src, destination=dst))
+                else:
+                    old_root, new_root, runs = compact
+                    src, dst = bind(old_root, new_root)
+                    for offset, destination, size in runs:
+                        operations.append(dict(kind="copy", source=src, destination=dst,
+                                               source_offset=offset, destination_offset=destination,
+                                               size_bytes=size))
+                    members.extend(array for _, old, new in pairs for array in (old, new))
 
             plan = ExecutionPlan(operations, constraints=constraints)
             call = component._module.prepare_execution(plan, bindings, execution_domain=execution_domain)
             try:
                 self._retain_owners(call, (source, self))
+                if members:
+                    call._retain_binding_owner(_CopyMembers(members))
             except BaseException:
                 call.close()
                 raise

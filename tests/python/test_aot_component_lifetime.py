@@ -507,6 +507,107 @@ def _x(instance):
     return struct.unpack(f"<{instance.dimensions['capacity']}f", instance.resource("x").read())
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_component_copy_coalesces_only_contiguous_selected_spans(tmp_path, monkeypatch):
+    import json
+    from contextlib import ExitStack, closing
+
+    backend = "cpu" if ti.cfg.arch == ti.cpu else "domain"
+    path = _export(tmp_path)
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime("cpu" if backend == "cpu" else "cuda"))
+        module = enter(rt.load_module(path))
+        domain = enter(rt.execution_domain(capacity=4, instance_capacity=4)) if backend == "domain" else None
+        code = module.component("step")
+        source, same, grown = [enter(_instance(code, n, 3)) for n in (7, 7, 13)]
+        names = ["y", "alias_x", "m", "v"]
+        data = {name: bytes([i + 1]) * source.resource(name).nbytes for i, name in enumerate(names)}
+        source.initialize(data)
+        prepare = module.prepare_execution
+        batches = []
+
+        def record(plan, arguments, **options):
+            batches.append((len(arguments), len(json.loads(plan.to_json())["operations"])))
+            return prepare(plan, arguments, **options)
+
+        monkeypatch.setattr(module, "prepare_execution", record)
+        for target in (same, grown):
+            target.initialize({name: b"z" * target.resource(name).nbytes for name in names})
+            with target.prepare_copy_from(source, names, execution_domain=domain) as copy:
+                copy.initialize()
+                with closing(copy.submit()) as done:
+                    done.wait()
+                for name, prefix in data.items():
+                    dst = target.resource(name)
+                    assert dst.read() == prefix + b"z" * (dst.nbytes - len(prefix))
+        assert batches == [(4, 2), (4, 4)]
+        with same.prepare_copy_from(source, ["x", "y"], execution_domain=domain) as copy:
+            copy.initialize()
+            with closing(copy.submit()) as accepted:
+                source.resource("x").close()
+                accepted.wait()
+            with pytest.raises(RuntimeError, match="closed"):
+                copy.submit()
+        with pytest.raises(RuntimeError, match="closed"):
+            grown.prepare_copy_from(source, ["x", "y"], execution_domain=domain)
+
+
+@ti.data_oriented
+class _SelectedState:
+    def __init__(self, n):
+        self.n = n
+        builder = ti.FieldsBuilder()
+        scope = ti.experimental.ResourceScope(self, builder=builder, initialization="zero")
+        scope.left = scope.field(ti.i32, shape=scope.dim("n"))
+        scope.gap = scope.field(ti.i32, shape=scope.dim("n"))
+        scope.right = scope.field(ti.i32, shape=scope.dim("n"))
+        self.tree = builder.finalize()
+
+    @ti.kernel
+    def step(self):
+        for i in self.left:
+            self.gap[i] += self.left[i] + self.right[i]
+
+    def record(self, builder):
+        builder.dispatch(self.step)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_component_copy_preserves_unselected_gap_and_rejects_interleaving(tmp_path):
+    from contextlib import closing
+
+    model = _SelectedState(3)
+    compiled = ti.aot.Component.from_owner(model).compile_graph(model.record)
+    artifact = ti.aot.Module()
+    compiled.export(artifact, "state")
+    path = tmp_path / "gap.tcm"
+    artifact.archive(str(path))
+    arch = "cpu" if ti.cfg.arch == ti.cpu else "cuda"
+    with Runtime(arch) as rt, rt.load_module(path) as module:
+        code = module.component("state")
+        with code.instantiate(dict(n=7)) as a, code.instantiate(dict(n=7)) as b:
+            assert len(a._groups) == 1
+            a.initialize(dict(left=b"l" * 28, gap=b"x" * 28, right=b"r" * 28))
+            b.initialize(dict(gap=b"g" * 28))
+            with b.prepare_copy_from(a, ["right", "left"]) as move:
+                move.initialize()
+                a.resource("gap").close()
+                with closing(move.submit()) as done:
+                    done.wait()
+            assert [b.resource(k).read() for k in ("left", "gap", "right")] == [
+                b"l" * 28, b"g" * 28, b"r" * 28]
+
+    path = _export_external_inputs(tmp_path)
+    with Runtime(arch) as rt, rt.load_module(path) as module:
+        source = module.component("source")
+        with source.instantiate(dict(n=7, padding=3)) as a, source.instantiate(dict(n=7, padding=3)) as b:
+            for item in (a, b):
+                item.initialize(zero=("neighbor", "payload", "padding_state"))
+            with pytest.raises(RuntimeError, match="packed storage"):
+                b.prepare_copy_from(a, ["payload", "neighbor"])
+
+
 @pytest.mark.parametrize("domain_mode", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_prepared_state_copy_preserves_bindings_and_initialized_tail(tmp_path, domain_mode):
