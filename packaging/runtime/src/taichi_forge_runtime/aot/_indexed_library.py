@@ -4,7 +4,7 @@ Storage identity is separate from numerical identity. Only the TCM can say
 which implementation an entry or typed call uses.
 """
 from copy import deepcopy
-from functools import cached_property
+from functools import cached_property, lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -77,6 +77,72 @@ def _restore_provenance(base, section):
         base["dependencies"] = {**base["dependencies"], **details}
 
 
+def _validation_reader(records):
+    """Decode complete named rules for the read-only package-open checks.
+
+    Recognize only the separators emitted by _fragments. Each leaf is still
+    parsed by the JSON decoder. Old or differently split recipes use the
+    ordinary decoder, including its diagnostics for malformed contracts.
+    """
+    @lru_cache(maxsize=1024)
+    def member(piece):
+        row = json.loads("{" + piece + "}")
+        if len(row) != 1:
+            raise ValueError
+        return next(iter(row.items()))
+
+    @lru_cache(maxsize=1024)
+    def item(piece):
+        return json.loads(piece)
+
+    def decode(pieces):
+        if len(pieces) < 2 or pieces[0] != "{" or pieces[-1] != "}":
+            raise ValueError
+        result = {}
+        pos = 1
+        end = len(pieces) - 1
+        while pos < end:
+            name = pieces[pos]
+            if not name.endswith(":"):
+                raise ValueError
+            key = item(name[:-1])
+            if type(key) is not str:
+                raise ValueError
+            pos += 1
+            token = pieces[pos]
+            pos += 1
+            if token in ("{", "["):
+                close = "}" if token == "{" else "]"
+                stop = pieces.index(close, pos)
+                group = pieces[pos:stop]
+                if group and (len(group) % 2 == 0 or any(s != "," for s in group[1::2])):
+                    raise ValueError
+                leaves = group[::2]
+                values = dict(map(member, leaves)) if token == "{" else list(map(item, leaves))
+                pos = stop + 1
+            else:
+                values = item(token)
+            result[key] = values
+            if pos == end:
+                return result
+            if pieces[pos] != "," or pos + 1 >= end:
+                raise ValueError
+            pos += 1
+        if pos != end:
+            raise ValueError
+        return result
+
+    def read(index, expected):
+        if expected is dict:
+            try:
+                return decode(records.pieces(index))
+            except (IndexError, ValueError):
+                pass
+        return records.section(index, expected)
+
+    return read
+
+
 class _IndexedEntries(_EntryRecords):
     """Keep shared interfaces in read-only headers until a symbol is used."""
 
@@ -90,6 +156,9 @@ class _IndexedEntries(_EntryRecords):
             self._sections = ()
             self._fragments, self._recipes = [], []
         self._cache = {}
+
+    def validation_reader(self):
+        return _validation_reader(self)
 
     def __getitem__(self, symbol):
         if symbol not in self._cache:
@@ -253,6 +322,8 @@ class IndexedLibrary:
         document = self._document(runtime=True)
         manifest = select_manifest(document, target)
         manifest["entries"] = _IndexedEntries(manifest["entries"])
+        if isinstance(manifest.get("entry_bindings"), _EntryRecords):
+            manifest["entry_bindings"] = _IndexedEntries(manifest["entry_bindings"])
         restore = None
         if self.document["version"] >= 2:
             # Verify at open and retain the checked bytes. A later package

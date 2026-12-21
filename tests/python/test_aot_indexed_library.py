@@ -156,6 +156,45 @@ def test_indexed_runtime_retains_verified_provenance_and_private_entry_values(tm
         IndexedLibrary(out).runtime_manifest("x64")
 
 
+def test_indexed_validation_reuses_named_fragments_only_during_the_scan(monkeypatch):
+    from taichi_forge_runtime.aot import _package_manifest as wire
+    from taichi_forge_runtime.aot._indexed_library import _IndexedEntries
+
+    shared = {"nested": [{"path": ["a", "b"]}]}
+    rules = [dict(inputs=shared, methods=[["call", i]], empty={}, scalar=None,
+                  static_assertions=[i] if i else []) for i in range(2)]
+    groups = [list(wire._fragments(rule)) for rule in rules]
+    # Alternate valid legacy splits, then malformed section, member, array
+    # and separator boundaries. All must retain the ordinary decoder's result.
+    groups.extend([['{"in', 'puts":{}}'], ["[]"], ["{", '"x":', "{", "", ",", '"b":2', "}", "}"],
+                   ["{", '"x":', "[", "1", ",", "]", "}"], ["{", '"x":', "true", ",", "}"]])
+    fragments, recipes = [], []
+    for pieces in groups:
+        recipes.append(list(range(len(fragments), len(fragments) + len(pieces))))
+        fragments.extend(pieces)
+    rows = _IndexedEntries(wire._EntryRecords({"a": dict(admission=0), "b": dict(admission=1)},
+                                             dict(fragments=fragments, recipes=recipes)))
+    original = json.loads
+    visits = []
+
+    def count(data):
+        if "nested" in data:
+            visits.append(data)
+        return original(data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "loads", count)
+        assert list(wire.checked_admissions(rows)) == rules
+        assert len(visits) == 1 and not rows._cache
+    read = rows.validation_reader()
+    assert read(2, dict) == {"inputs": {}}
+    for index in range(3, len(groups)):
+        with pytest.raises(ValueError):
+            read(index, dict)
+    rows["a"]["admission"]["inputs"]["nested"].clear()
+    assert rows["b"]["admission"] == rules[1]
+
+
 def test_opening_an_indexed_projection_keeps_the_reader_reusable(tmp_path):
     source, doc = _library(tmp_path)
     base = doc["base"]

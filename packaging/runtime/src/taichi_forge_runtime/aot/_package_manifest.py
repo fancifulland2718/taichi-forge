@@ -155,6 +155,10 @@ class _EntryRecords(Mapping):
             raise ValueError("Expected a definition package contract object")
         return value
 
+    def validation_reader(self):
+        """Return a reader scoped to one read-only admission scan."""
+        return self.section
+
     def binding_header(self, symbol):
         # Linking needs code and capture slots, but not the admission tree.
         if symbol in self._cache:
@@ -257,6 +261,7 @@ def checked_admissions(records):
         for row in records.values():
             yield row.get("admission")
         return
+    read = records.validation_reader()
     seen = set()
     for symbol, header in records.headers.items():
         if symbol in records._cache:
@@ -270,7 +275,7 @@ def checked_admissions(records):
                 if key in seen:
                     continue
                 seen.add(key)
-                value = records.section(value, expected)
+                value = read(value, expected)
             elif value is not None and not isinstance(value, expected):
                 raise ValueError("Invalid package entry contract reference")
             if field == "admission":
