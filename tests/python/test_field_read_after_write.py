@@ -247,3 +247,85 @@ def test_dense_coherence_binding_budget(tmp_path):
     flags = [a[1] for op, a in _instructions(path) if op == 71]
     assert flags.count(33) == 4  # Binding
     assert flags.count(23) == 1  # Coherent
+
+
+@pytest.mark.parametrize("word_bits", [32, 64])
+@pytest.mark.parametrize("layout", ["packed", "packed_cas", "array"])
+@test_utils.test(arch=ti.vulkan, vulkan_quant_experimental=True, offline_cache=False)
+def test_packed_physical_word_effects(tmp_path, layout, word_bits):
+    caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+    if word_bits == 64 and not caps.get("spirv_has_atomic_int64"):
+        pytest.skip("64-bit packed atomics require device integer atomics")
+    ti.cfg.quant_opt_atomic_demotion = layout == "packed"
+    n = 512
+    x = ti.field(ti.types.quant.int(7, signed=True))
+    neighbor = ti.field(ti.types.quant.int(9, signed=True)) if layout != "array" else None
+    if layout == "array":
+        ti.root.dense(ti.i, n // 4).quant_array(ti.i, 4, max_num_bits=word_bits).place(x)
+    else:
+        packed = ti.BitpackedFields(max_num_bits=word_bits)
+        packed.place(x, neighbor)
+        ti.root.dense(ti.i, n).place(packed)
+    # A normal store to the same root would hide a missing packed write.
+    ti.sync()
+    y, later = ti.field(ti.i32, n), ti.field(ti.i32, n)
+    untouched = ti.field(ti.i32, n) if neighbor is not None else None
+
+    @ti.kernel
+    def seed_word():
+        for i in range(n):
+            x[i] = -63
+            if ti.static(layout != "array"):
+                neighbor[i] = 117
+
+    @ti.kernel
+    def copyback(seed: ti.i32):
+        for i in range(n):
+            x[i] = (i + seed) % 64 - 32
+            y[i] = x[i]
+
+    @ti.kernel
+    def partial_store():
+        # No explicit read of x. A partial store still reads the word.
+        for i in range(n):
+            if i % 4 == 1:
+                x[i] = -61
+
+    @ti.kernel
+    def gather():
+        for i in range(n):
+            later[i] = x[i]
+            if ti.static(layout != "array"):
+                untouched[i] = neighbor[i]
+
+    for seed in (3, 27):
+        seed_word()
+        copyback(seed)
+        gather()  # No host fence before the next dispatch.
+        expected = (np.arange(n) + seed) % 64 - 32
+        np.testing.assert_array_equal(y.to_numpy(), expected)
+        np.testing.assert_array_equal(later.to_numpy(), expected)
+        if untouched is not None:
+            np.testing.assert_array_equal(untouched.to_numpy(), 117)
+        partial_store()
+        gather()
+        expected[1::4] = -61
+        np.testing.assert_array_equal(later.to_numpy(), expected)
+        if untouched is not None:
+            np.testing.assert_array_equal(untouched.to_numpy(), 117)
+
+    required = ["spirv_has_int64", "spirv_has_atomic_int64"] if word_bits == 64 else []
+    module = ti.aot.Module(ti.vulkan, caps=required)
+    module.add_kernel(seed_word)
+    module.add_kernel(copyback)
+    module.add_kernel(partial_store)
+    module.save(str(tmp_path))
+    for kernel in json.loads((tmp_path / "metadata.json").read_text())["kernels"]:
+        (task,) = kernel["tasks_attribs"]
+        (packed_bind,) = (b for b in task["buffer_binds"] if b["buffer"]["root_id"] == [0])
+        assert packed_bind["access"] == 3  # physical read + write
+        ops = list(_instructions(tmp_path / (task["name"] + ".spv")))
+        (var,) = (a[0] for op, a in ops if op == 71 and a[1] == 33 and a[2] == packed_bind["binding"])
+        assert any(op == 71 and a[0] == var and a[1] == 23 for op, a in ops)
+        if kernel["name"] == "copyback":
+            assert any(op == 230 for op, _ in ops) == (layout != "packed")  # OpAtomicCompareExchange

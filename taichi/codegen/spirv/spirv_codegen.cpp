@@ -3653,11 +3653,11 @@ class TaskCodegen : public IRVisitor {
     // optimize_bit_struct_stores does NOT rewrite this store (it only
     // fires for bit_struct parents, see
     // taichi/transforms/optimize_bit_struct_stores.cpp:30), so we get a
-    // raw GlobalStoreStmt with `is_bit_pointer()` dest.  Implementation
-    // is non-atomic read-modify-write of the single physical word.
+    // raw GlobalStoreStmt with `is_bit_pointer()` dest. Even a logical
+    // store reads the physical word to preserve neighboring cells.
     if (auto *pt = stmt->dest->ret_type->cast<PointerType>();
         pt && pt->is_bit_pointer()) {
-      mark_pointer_access(stmt->dest, BufferBind::kAccessWrite);
+      mark_pointer_access(stmt->dest, BufferBind::kAccessReadWrite);
       emit_bit_pointer_store(stmt);
       return;
     }
@@ -7871,11 +7871,11 @@ class TaskCodegen : public IRVisitor {
     }
 
     DataType phys_uint_dt = ir_->get_taichi_uint_type(physical_type);
-    // This packed RMW bypasses store_buffer. Do not infer disjointness
-    // from the other scalar accesses to its root.
-    const auto &packed_buffer = ptr_to_buffers_.at(stmt->ptr);
-    coherent_roots_.insert(packed_buffer);
-    unknown_access_roots_.insert(packed_buffer);
+    // Both the CAS loop and the demoted store read and write the physical
+    // word. Record the effect for dispatch barriers as well as Coherent,
+    // even when no ordinary store in this task references the same root.
+    mark_buffer_access(ptr_to_buffers_.at(stmt->ptr),
+                       BufferBind::kAccessReadWrite);
     auto buf_ptr = at_buffer(stmt->ptr, phys_uint_dt);
 
     // If total_mask covers the full physical word OR every non-exponent
