@@ -7821,7 +7821,7 @@ class _CompiledWhileGraphNode:
     def supports_native_submission(self):
         return self._supports_native_submission
 
-    def run_for_submission(self, context, temporaries=None, *, trial=None):
+    def run_for_submission(self, context, temporaries=None):
         if not self.supports_native_submission:
             raise TaichiRuntimeError(
                 "Graph while submission requires a submission-capable "
@@ -8003,18 +8003,6 @@ class _CompiledWhileGraphNode:
             raise TaichiRuntimeError(
                 "Native CUDA Graph while submission requires an ndarray predicate"
             )
-        if trial is not None:
-            # Only a declined capture can fall back. The prefix and initial
-            # condition have already executed, so resume at the body only.
-            if self._trial_masked_cache is None:
-                self._trial_masked_cache = _ti_core.CompiledGraphJITCache()
-            if self._chunks[1].compiled_graph.jit_run_bounded_cuda_masked_cached(
-                context.compile_config(),
-                context.flattened_args(self.recording_runtime_arg_names),
-                self._trial_masked_cache, predicate_ndarray, self.max_iterations, True,
-            ):
-                return
-            trial.interrupt(disable=True)
         native_run = (
             self._chunks[1].compiled_graph.jit_run_bounded_cuda_masked_cached
             if self._cuda_control_lowering == "cuda_masked_bounded_graph"
@@ -14067,37 +14055,42 @@ class _CudaWhileSubmissionRegion:
     def run(self, context, temporaries=None):
         control = self.control
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
-        trial = self.policy if self.policy is not None and self.policy.masked else None
-        if trial is None and predicate is not None and self.compiled_graph.jit_submit_bounded_cuda_region_cached(
-            context.compile_config(),
-            context.flattened_args(self.runtime_arg_names),
-            control._native_region_jit_cache,
-            predicate,
-            control.max_iterations,
-            self.prefix_count,
-            self.suffix_count,
-        ):
-            control._last_report = None
-            self.last_combined = True
-            self.last_masked = False
-            return
-        self.last_combined = False
-        # The masked route and a declined combined capture both execute
-        # the prefix and suffix exactly once at their original boundaries.
+        self.last_combined = self.last_masked = False
+        if predicate is not None:
+            config = context.compile_config()
+            args = context.flattened_args(self.runtime_arg_names)
+            bounds = predicate, control.max_iterations, self.prefix_count, self.suffix_count
+            if self.policy is not None and self.policy.masked:
+                if control._trial_masked_cache is None:
+                    control._trial_masked_cache = _ti_core.CompiledGraphJITCache()
+                if self.compiled_graph.jit_submit_masked_cuda_region_cached(
+                    config, args, control._trial_masked_cache, *bounds
+                ):
+                    control._last_report = None
+                    self.last_combined = self.last_masked = True
+                    return
+                # A declined capture launched nothing. Never catch and retry
+                # an exception from a potentially submitted graph.
+                self.policy.interrupt(disable=True)
+            if self.compiled_graph.jit_submit_bounded_cuda_region_cached(
+                config, args, control._native_region_jit_cache, *bounds
+            ):
+                control._last_report = None
+                self.last_combined = True
+                return
         for node in self.nodes:
             if node is control:
-                node.run_for_submission(context, temporaries, trial=trial)
-                self.last_masked = trial is not None and not trial.disabled
+                node.run_for_submission(context, temporaries)
             else:
                 node.run(context, temporaries)
 
     def control_path(self):
         # A completed batch may already have chosen the next route. Attribute
         # the submission just executed, never that pending decision.
-        if self.last_combined:
-            cache = self.control._native_region_jit_cache
-        elif self.last_masked:
+        if self.last_masked:
             cache = self.control._trial_masked_cache
+        elif self.last_combined:
+            cache = self.control._native_region_jit_cache
         else:
             cache = self.control._native_jit_cache
         return cache._debug_graph_stats(False)["last_path"]
@@ -14121,6 +14114,7 @@ def _control_policy_for_submission(spec, executable):
     # of the native capability limit. Never replace an explicit recipe.
     if (
         control.lowering_mode != "auto" or not control.masked_execution
+        or not hasattr(region.compiled_graph, "jit_submit_masked_cuda_region_cached")
         or control._definition_chunk_size is not None
         or not 1 <= control.max_iterations <= 16
         or control.max_iterations * control.dispatch_count > 64
@@ -14783,7 +14777,7 @@ class _GraphInstance:
         combined = {}
         for region in regions:
             if isinstance(region, _CudaWhileSubmissionRegion) and region.last_combined:
-                path = region.control._native_region_jit_cache._debug_graph_stats(False)["last_path"]
+                path = region.control_path()
                 for child in region.nodes:
                     combined[child] = path
         for node in self.spec.nodes:

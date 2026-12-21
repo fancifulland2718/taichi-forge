@@ -7,7 +7,7 @@ from taichi_forge.lang import impl
 from tests import test_utils
 
 
-def _build_step(budget, *, embedded=False, lowering_mode="native_required"):
+def _build_step(budget, *, embedded=False, lowering_mode="native_required", maskable=False):
     @ti.kernel
     def initialize(state: ti.types.ndarray(ti.i32, 1), counter: ti.types.ndarray(ti.i32, 0)):
         counter[None] = 0
@@ -69,6 +69,7 @@ def _build_step(budget, *, embedded=False, lowering_mode="native_required"):
         control_inputs=(state, targets),
         carried_state=(state,),
         max_iterations=budget,
+        masked_execution=maskable,
         lowering_mode=lowering_mode,
         name="solver",
     )
@@ -257,3 +258,45 @@ def test_cuda_while_region_field_dependencies_and_vector_control():
     tree.destroy()
     with pytest.raises(RuntimeError, match="destroy|invalid"):
         graph.submit(arguments)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_masked_region_reduction_and_rebinding(monkeypatch):
+    _require_conditional()
+    if not dict(ti_core.cuda_conditional_graph_capabilities())["internal_masked_graph_available"]:
+        pytest.skip("CUDA masked graphs are unavailable")
+    graph = _build_step(4, lowering_mode="auto", maskable=True)
+    policy = graph._control_policy
+    begin = policy.begin
+
+    def trial(*args):
+        serial = begin(*args)
+        policy.masked = True
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+    old = _arguments([0, 1, 5, 19])
+    new = _arguments([0, 0, 0, 0])
+    old_output = None
+    for index, args in enumerate((old, old, new, new, old)):
+        if index == 1:
+            old["scale"] = 7
+        if index == 3:
+            graph._spec.invalidate_runtime()
+            new["targets"].from_numpy(np.array([5, 8, 1, 2], dtype=np.int32))
+        bound = graph.bind(args)
+        before = ti.runtime.stats().submission.graph_backend_submissions
+        graph.submit(bound).wait()
+        assert ti.runtime.stats().submission.graph_backend_submissions == before + 1
+        path = graph.execution_stats().segments[0].last_path
+        assert path.startswith("cuda_masked_")
+        values = np.minimum(args["targets"].to_numpy(), 16)
+        count = (int(values.max()) + 3) // 4
+        assert args["counter"][None] == count
+        assert args["predicate"][None] == int(args is old)
+        np.testing.assert_array_equal(args["result"].to_numpy(), values * args["scale"] + count)
+        if args is old:
+            old_output = args["result"].to_numpy()
+        else:
+            np.testing.assert_array_equal(old["result"].to_numpy(), old_output)
+    graph.close()

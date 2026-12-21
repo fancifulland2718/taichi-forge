@@ -172,16 +172,20 @@ def test_switch_and_decline_never_repeat_prefix_or_condition(monkeypatch, declin
     monkeypatch.setattr(policy, "begin", trial)
     control = graph._spec.structured_while_roots[0]
     if decline:
-        original = control._chunks[1].compiled_graph
+        region = graph._instance._executable._cuda_submission_regions[0]
+        original = region.compiled_graph
 
         class Declined:
-            def jit_run_bounded_cuda_masked_cached(self, *args):
-                return False
+            def jit_submit_masked_cuda_region_cached(self, config, args, cache, pred, limit, prefix, suffix):
+                # An empty repeated span must decline before running the prefix.
+                return original.jit_submit_masked_cuda_region_cached(
+                    config, args, cache, pred, limit, prefix + control._chunks[1].dispatch_count, suffix
+                )
 
             def __getattr__(self, name):
                 return getattr(original, name)
 
-        monkeypatch.setattr(control._chunks[1], "compiled_graph", Declined())
+        monkeypatch.setattr(region, "compiled_graph", Declined())
     total = 0
     for i, limit in enumerate((0, 2, 8, 12, 1), 1):
         args["limit"].fill(limit)
@@ -191,9 +195,53 @@ def test_switch_and_decline_never_repeat_prefix_or_condition(monkeypatch, declin
         assert args["starts"][None] == i
         assert args["checks"][None] == total + i
         assert args["predicate"][None] == int(limit > 8)
-        segment = next(s for s in graph.execution_stats().segments if s.kind == "while")
+        segments = graph.execution_stats().segments
+        segment = next(s for s in segments if s.kind == "while")
+        assert segments[0].last_path == segment.last_path == segments[2].last_path
         assert segment.last_path.startswith("cuda_masked_") == (not decline)
         assert segment.backend_graph_path
     assert policy.disabled == decline
     assert control._trial_masked_cache is not None
+    graph.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_region_launch_exception_does_not_repeat_work(monkeypatch):
+    require_routes()
+    graph, args = build()
+    bound = graph.bind(args)
+    region = graph._instance._executable._cuda_submission_regions[0]
+    original = region.compiled_graph
+    args["limit"].fill(3)
+    # Force just the first attempted submission, independent of host timing.
+    policy = graph._control_policy
+    begin = policy.begin
+
+    def trial(*args):
+        serial = begin(*args)
+        policy.masked = True
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+
+    class AfterLaunch:
+        def jit_submit_masked_cuda_region_cached(self, *args):
+            assert original.jit_submit_masked_cuda_region_cached(*args)
+            raise RuntimeError("after masked launch")
+
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+    monkeypatch.setattr(region, "compiled_graph", AfterLaunch())
+    with pytest.raises(RuntimeError, match="after masked launch"):
+        graph.submit(bound, observations=False)
+    ti.sync()
+    assert args["starts"][None] == 1
+    assert args["checks"][None] == 4
+    assert args["total"][None] == 3
+    assert not policy.masked
+    monkeypatch.setattr(policy, "begin", begin)
+    graph.submit(bound, observations=False).wait()
+    assert args["starts"][None] == 2
+    assert args["total"][None] == 6
     graph.close()

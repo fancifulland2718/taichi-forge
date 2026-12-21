@@ -7,13 +7,14 @@ import sys
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.aot.utils import produce_injected_args_for_graph
 from taichi_forge.lang._offload_execution_plan import _bind_offload_execution_plan
 from tests import test_utils
 from tests.python.test_device_range_plan import select
 from tests.python.test_graph_cuda_while_region import _require_conditional
 
 
-def build_step(budget, *, embedded=True):
+def build_step(budget, *, embedded=True, adaptive=False):
     @ti.kernel
     def initialize(limits: ti.types.ndarray(ti.i32, 1), out: ti.types.ndarray(ti.i32, 1),
                    counter: ti.types.ndarray(ti.i32, 1)):
@@ -46,13 +47,16 @@ def build_step(budget, *, embedded=True):
 
     arrays = dict(limits=ti.ndarray(ti.i32, 3), out=ti.ndarray(ti.i32, 66),
                   predicate=ti.ndarray(ti.i32, 1), counter=ti.ndarray(ti.i32, 1))
-    bound = []
-    for kernel in (initialize, advance):
-        _, selection = select(kernel, arrays["limits"], arrays["out"], arrays["counter"])
-        assert len(selection.device_range_tasks) == 1
-        bound.append(_bind_offload_execution_plan(kernel, selection))
     limits, out, predicate, counter = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=1)
                                         for name in ("limits", "out", "predicate", "counter")]
+    bound = []
+    for kernel in (initialize, advance):
+        # Select against the Graph specialization. Direct ndarray calls use
+        # canonical strides and their task identities cannot certify a Graph.
+        exemplars = produce_injected_args_for_graph(kernel._primal, (limits, out, counter))
+        _, selection = select(kernel, *exemplars)
+        assert len(selection.device_range_tasks) == 1
+        bound.append(_bind_offload_execution_plan(kernel, selection))
     scale = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "scale", ti.i32)
     builder = ti.graph.GraphBuilder()
     step = builder.create_sequential() if embedded else builder
@@ -61,7 +65,8 @@ def build_step(budget, *, embedded=True):
     cond.dispatch(condition, limits, predicate)
     body.dispatch(bound[1], limits, out, counter)
     step.while_loop(cond, body, predicate=predicate, counter=counter, max_iterations=budget,
-                    lowering_mode="native_required", name="range_solver")
+                    lowering_mode="auto" if adaptive else "native_required",
+                    masked_execution=adaptive, name="range_solver")
     step.dispatch(finalize, limits, out, scale)
     if embedded:
         builder.append(step)
@@ -107,6 +112,32 @@ def test_cuda_range_while_single_submission_and_rebinding(budget):
     assert current["captures"] == previous["captures"]
     assert current["known_bounded_control_bytes"] == previous["known_bounded_control_bytes"]
     np.testing.assert_array_equal(arrays["out"].to_numpy(), expected_step(n, target, budget, scale))
+    graph.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_selected_range_declines_masked_region_before_prefix(monkeypatch):
+    _require_conditional()
+    graph, arrays = build_step(4, embedded=False, adaptive=True)
+    policy = graph._control_policy
+    if policy is None:
+        pytest.skip("Masked control unavailable")
+    begin = policy.begin
+
+    def trial(*args):
+        serial = begin(*args)
+        policy.masked = True
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+    arrays["limits"].from_numpy(np.array([65, 2, -99], dtype=np.int32))
+    arrays["out"].fill(-1)
+    bound = graph.bind({**arrays, "scale": 3})
+    before = ti.runtime.stats().submission.graph_backend_submissions
+    graph.submit(bound).wait()
+    assert policy.disabled
+    assert ti.runtime.stats().submission.graph_backend_submissions == before + 1
+    np.testing.assert_array_equal(arrays["out"].to_numpy(), expected_step(65, 2, 4, 3, embedded=False))
     graph.close()
 
 
