@@ -1,32 +1,48 @@
 # Vulkan grid-stride integer reductions
 
-A large static range can update a single integer many times. Forge now
-carries a private accumulator along each invocation's grid-stride loop.
+Forge carries a private accumulator for each independent integer destination
+along an invocation's grid-stride loop.
 Only the last iteration on that lane executes the original memory barrier
 and device-scope atomic. A 32-bit sum wraps modulo 2^32. Subtraction adds
 the operands locally and subtracts the combined operand once. Min and max
 use signed or unsigned comparisons and the corresponding type limits.
 Bitwise AND starts with all bits set. OR and XOR start at zero.
 
-The minimum static length is 524,288. The advisory grid has 131,072 threads and
-the shader advances by the actual grid size. The logical range and field
-layout stay intact. The contribution of a partial last stride is included.
-There is no new subgroup feature requirement. The Vulkan cache key includes
-the new lowering.
+## Static launch selection
+
+JIT compilation uses the device hints already included in the GPU cache key.
+For a static range of N elements, start with the largest of 32,768 threads,
+16 subgroups per compute unit, and N / 8 rounded up. Round up to a whole
+workgroup and cap the result at 131,072. Require N to be at least four times
+that advisory grid size. This leaves the larger ranges at the previous cap.
+The actual dispatch size determines the shader stride, including the last
+partial traversal. No subgroup instruction or new hardware feature is needed.
+
+Unknown compute unit counts, invalid subgroup widths, incompatible block
+sizes and portable AOT use the original 131,072-thread grid with a minimum
+length of 524,288. Portable exports discard the producer's unit count. On a
+device reporting 170 units and 32 lanes with 128-thread blocks the minimum
+JIT length is 348,160 and the corresponding grid has 87,040 threads.
 
 ## Eligibility
 
-Each loop may have one or two independent native i32 or u32 updates with
-unused old values. Each target must be a separate dense place at a constant
-address or a distinct aligned temporary. All dimensions of a literal address
-are checked. Reading any part of a target place, even at another index,
-disqualifies the loop. Other direct dense loads, scalar arguments, arithmetic
+Each loop may have multiple independent native i32 or u32 updates with
+unused old values. The plan indexes each update and guard while preserving
+source order. Any overlap rejects the entire plan. Destinations may be
+distinct aligned temporaries, separate dense places at constant addresses,
+or provably distinct in-range cells of a single flat dense place. Index
+arithmetic for distinct cells must be statically resolvable without overflow.
+All dimensions of a literal address are checked. Reading any part of a
+target place, even at another index, disqualifies the loop. Other direct
+dense loads, scalar arguments, arithmetic
 and private scalar expressions are supported. The compiler checks both arms
 of private conditions and preserves data-dependent decisions.
 
-A simple one-sided condition can predicate a reduction if the guarded arm
-only materializes constants and an address before updating the destination.
-Loads inside that arm retain their original guard on the fallback path.
+A one-sided condition may guard a single terminal update. The compiler
+materializes only the safe destination on both paths. For guarded source
+loads and arithmetic, a conditional block computes the contribution and
+a phi carries it to the masked update. Nested control flow inside the
+guarded arm and ambiguous destination calculations keep the original loop.
 A false last predicate still publishes earlier contributions. A lane with
 no contributions can publish the identity because no other access observes
 the intermediate state.
@@ -59,11 +75,38 @@ warm rounds. Times include Python dispatch and the batch-ending sync.
 The returned scalar also synchronizes every call. Compare the same case
 across builds. Neither metric isolates GPU execution time.
 
-Use 524287 and 524288 for the size boundary. The 4096-element sum and the
+For a 170-unit, 32-lane device with 128-thread blocks, use 348159 and 348160
+to check the JIT threshold, and 400003 to compare the adaptive and fixed
+grids. Use 524287 and 524288 for portable AOT. The 4096-element sum and the
 32-bin scatter are controls. For shader inspection, install spirv-dis and
 spirv-val on PATH before running the tests.
 
-## Extended coverage on the RTX 5090
+## Adaptive grid comparison on the RTX 5090
+
+The comparison below isolates the launch policy. Both builds support
+multiple independent destinations. The fixed-grid build is 970675a7 and
+the adaptive build is 20b1173a. Each used 400,003 elements, batches of
+24 and 18 measured rounds. Run the command above with those values.
+The first build keeps one update per iteration at this size. The second
+uses an 87,040-thread grid on the test device. Times are microseconds per
+call including dispatch. Each cell shows fixed / adaptive medians in that
+order, regardless of process launch order.
+
+| Case | Fixed first | Adaptive first | Paired time changes |
+| --- | ---: | ---: | ---: |
+| Single sum | 27.03 / 24.35 | 28.26 / 24.70 | −12.9%, −14.3% |
+| Two targets | 33.20 / 25.11 | 32.75 / 25.55 | −25.0%, −22.6% |
+| Sixteen targets | 110.91 / 48.45 | 112.14 / 48.90 | −56.5%, −56.7% |
+
+The median paired time change is the median of per-round ratios, which
+can differ from the ratio of medians. The rare predicate took 3.1% and
+2.6% longer by this measure in the two runs. The benchmark also
+records false predicates, guarded array reads, fixed cells, and 3, 4, 8
+and 16 independent targets. More targets require more live accumulators.
+Measure register pressure and timing on the intended device before
+extrapolating to larger counts. These data cover a single GPU model.
+
+## Earlier extended coverage on the RTX 5090
 
 The following runs compare 9361be57 with ea0591ae, both on the same
 Windows machine with driver 610.88. Each run used new processes, 8,388,611

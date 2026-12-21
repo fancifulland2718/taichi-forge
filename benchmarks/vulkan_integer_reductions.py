@@ -30,6 +30,8 @@ def worker(n, batch):
     total = ti.field(ti.i32, ())
     other = ti.field(ti.i32, ())
     bins = ti.field(ti.i32, 32)
+    outputs = [ti.field(ti.i32) for _ in range(16)]
+    ti.root.place(*outputs)
     data = np.random.default_rng(17).integers(-127, 128, n, dtype=np.int32)
     src.from_numpy(data)
 
@@ -90,10 +92,29 @@ def worker(n, batch):
                 total[None] += 1
 
     @ti.kernel
+    def masked():
+        for i in range(n):
+            if i & 1:
+                total[None] += src[i - 1]
+
+    @ti.kernel
     def pair():
         for i in range(n):
             total[None] += src[i]
             other[None] += src[i] & 1
+
+    @ti.kernel
+    def many(width: ti.template()):
+        for i in range(n):
+            value = src[i]
+            for j in ti.static(range(width)):
+                outputs[j][None] += value + j
+
+    @ti.kernel
+    def cells():
+        for i in range(n):
+            for j in ti.static(range(4)):
+                bins[j] += src[i] + j
 
     cases = {
         "count": (count, n),
@@ -112,13 +133,24 @@ def worker(n, batch):
         "predicate": (partial(predicate, 3), (data > 3).sum()),
         "branch": (partial(branch, 3), (data > 3).sum()),
         "rare": (partial(branch, 126), (data > 126).sum()),
+        "never": (partial(branch, 127), 0),
+        "masked": (masked, data[: n - 1 : 2].sum()),
+        "cells": (cells, data.sum() + n * np.arange(4, dtype=np.int64)),
         "pair": (pair, np.array([data.sum(), (data & 1).sum()])),
         "short": (short, data[:4096].sum()),
         "scatter": (scatter, np.bincount(np.arange(n) & 31, weights=data)),
     }
 
+    for width in (3, 4, 8, 16):
+        expected = data.sum() + n * np.arange(width, dtype=np.int64)
+        cases[f"targets_{width}"] = (partial(many, width), expected)
+
     def init(name):
-        if name in ("scatter", "fixed"):
+        if name.startswith("targets_"):
+            for field in outputs[: len(cases[name][1])]:
+                field[None] = 0
+            return
+        if name in ("scatter", "fixed", "cells"):
             bins.fill(0)
         elif name != "returned":
             total[None] = -1 if name == "and" else 0
@@ -129,10 +161,14 @@ def worker(n, batch):
     for name, (kernel, expected) in cases.items():
         init(name)
         actual = kernel()
-        if name == "pair":
+        if name.startswith("targets_"):
+            actual = np.array([field[None] for field in outputs[: len(expected)]])
+        elif name == "pair":
             actual = np.array([total[None], other[None]])
         elif name == "fixed":
             actual = bins[3]
+        elif name == "cells":
+            actual = bins.to_numpy()[:4]
         elif name != "returned":
             actual = bins.to_numpy() if name == "scatter" else total[None]
         errors[name] = int(np.count_nonzero(actual != expected))
