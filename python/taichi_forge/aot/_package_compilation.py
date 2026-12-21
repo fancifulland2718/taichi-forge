@@ -25,6 +25,11 @@ class PackageCompilation(FunctionLibrary):
     their exported payload independently of the source-definition lease.
     """
 
+    # Bound both lookup work for a typed call and extra native definitions
+    # across the whole build, counting shared descendants only once.
+    _prior_choice_limit = 4
+    _prior_definition_limit = 64
+
     def __init__(self, *, portable=False):
         super().__init__()
         self.portable = portable
@@ -46,6 +51,7 @@ class PackageCompilation(FunctionLibrary):
         self.field_trees = []
         self._automatic_gc = None
         self._retained_functions = {}
+        self._prior_functions = {}
         self._released = False
         self.object_kernel = None
         self.capture_cache = None
@@ -132,13 +138,45 @@ class PackageCompilation(FunctionLibrary):
         state = self._retained_functions.get(identity)
         if state is not None and state["dependencies"].matches(context):
             return state
+        for prior in self._prior_functions.get(identity, ()):
+            if prior["dependencies"].matches(context):
+                return prior
         return None
+
+    def _remember_choices(self, previous):
+        # Portable discovery can alternate static choices across adjacent
+        # entries. Keep only displaced, already validated implementations.
+        # A parent needs every callee it references, even if another entry
+        # has replaced that callee in the current working set.
+        recent = {}
+        for identity, state in previous.items():
+            if state is not self._retained_functions.get(identity) and state["dependencies"].static:
+                recent[identity] = [state]
+        for identity, states in self._prior_functions.items():
+            recent.setdefault(identity, []).extend(states)
+
+        prior = {}
+        leased = set()
+        for identity, states in recent.items():
+            active = self._retained_functions.get(identity)
+            kept = []
+            for state in states:
+                if state is active or any(s is state for s in kept):
+                    continue
+                needed = leased | state["definitions"]
+                if len(needed) <= self._prior_definition_limit:
+                    kept.append(state)
+                    leased = needed
+                    if len(kept) == self._prior_choice_limit:
+                        break
+            if kept:
+                prior[identity] = kept
+        self._prior_functions = prior
 
     def _retain_functions(self, code):
         # Each typed function family owns the variants needed by its latest
-        # successful entry. Unrelated entries do not evict that working set;
-        # revisiting a family replaces its historical owner/static/tier variants
-        # rather than accumulating every definition explored by the build.
+        # successful entry. Unrelated entries do not evict that working set.
+        # Portable builds separately bound the additional history below.
         # A single entry may legitimately need several variants of one family.
         states, code._function_states = code._function_states, {}
         owned = {function for function in self.functions.values() if function is not None}
@@ -156,16 +194,23 @@ class PackageCompilation(FunctionLibrary):
         # parent that still calls it, including parents absent from this entry.
         # Reused parents carry their descendants even when those callees were
         # not visited separately by this capture.
+        previous = self._retained_functions
         self._retained_functions = {
             identity: state for identity, state in available.items()
             if (identity[0], state["key"].instance_id) in eligible and state["definitions"] <= eligible
         }
+        if self.portable:
+            self._remember_choices(previous)
         return self._retained_definitions()
 
     def _retained_definitions(self):
-        return {
+        keep = {
             definition for state in self._retained_functions.values() for definition in state["definitions"]
         }
+        for states in self._prior_functions.values():
+            for state in states:
+                keep.update(state["definitions"])
+        return keep
 
     def _release_functions(self, keep=()):
         for function in self.functions.values():
@@ -271,6 +316,7 @@ class PackageCompilation(FunctionLibrary):
         self.exported.clear()
         self.resource_effects.clear()
         self._retained_functions.clear()
+        self._prior_functions.clear()
         self._release_functions()
         self.functions.clear()
         self._function_variants.clear()
