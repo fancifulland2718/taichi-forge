@@ -241,7 +241,8 @@ def _launch_batch(commands, pipeline):
 class _TorchCudaPipeline:
     """One bounded group of stages. Only events and address ranges survive a stage."""
 
-    def __init__(self, default):
+    def __init__(self, owner, default):
+        self._owner = owner
         self._thread = get_ident()
         self._generation = impl.runtime_generation()
         self._default = default
@@ -307,6 +308,42 @@ class _TorchCudaPipeline:
     @contextmanager
     def access(self, *, reads=(), writes=()):
         """Enqueue a Torch stage on the current stream. Declare in-place uses as writes."""
+        with self._access(reads, writes):
+            yield
+
+    def apply(self, operation, *inputs):
+        """Call a read-only Torch operation producing one fresh compact tensor.
+
+        Pass all shared inputs explicitly. For existing output buffers and
+        in-place operations use access(writes=...) before submitting work.
+        """
+        import torch
+
+        with self._access(inputs, ()) as (device, ranges):
+            result = operation(*inputs)
+            # Only a new allocation needs no dependency before the write.
+            # Reject views even if their logical extent differs from the input.
+            self._track(result, device, self._owner, True, ranges, torch)
+            storage = result.untyped_storage().data_ptr()
+            if storage and any(t.untyped_storage().data_ptr() == storage for t in inputs):
+                raise ValueError("Torch CUDA apply requires a fresh output, not an input alias")
+            if self._owner.cuda_stream != self._default.cuda_stream:
+                result.record_stream(self._default)
+            return result
+
+    @staticmethod
+    def _track(tensor, device, stream, write, ranges, torch):
+        if not isinstance(tensor, torch.Tensor) or tensor.device != device:
+            raise TypeError(f"Expected Torch tensors on {device}")
+        if tensor.layout != torch.strided or not tensor.is_contiguous():
+            raise BufferError("Torch CUDA pipeline requires compact tensors")
+        tensor.record_stream(stream)
+        if tensor.nbytes:
+            ptr = tensor.data_ptr()
+            ranges.append((ptr, ptr + tensor.nbytes, write))
+
+    @contextmanager
+    def _access(self, reads, writes):
         import torch
 
         with self._submission():
@@ -319,16 +356,9 @@ class _TorchCudaPipeline:
             ranges = []
             for tensors, write in ((reads, False), (writes, True)):
                 for tensor in tensors:
-                    if not isinstance(tensor, torch.Tensor) or tensor.device != device:
-                        raise TypeError(f"Expected Torch tensors on {device}")
-                    if tensor.layout != torch.strided or not tensor.is_contiguous():
-                        raise BufferError("Torch CUDA pipeline requires compact tensors")
-                    tensor.record_stream(stream)
-                    if tensor.nbytes:
-                        ptr = tensor.data_ptr()
-                        ranges.append((ptr, ptr + tensor.nbytes, write))
+                    self._track(tensor, device, stream, write, ranges, torch)
             with self._stage(stream, ranges):
-                yield
+                yield device, ranges
 
     def _close(self):
         self._thread = None
@@ -342,12 +372,12 @@ def torch_cuda_pipeline():
     """Order a step of strict Forge batches and declared Torch operations.
 
     Bring storage ready on the entering stream. Within the scope use only
-    launch_batch and access stages for shared data. On exit both Forge and
+    launch_batch, apply and access stages for shared data. On exit both Forge and
     the entering stream can reuse all results without a host wait.
     """
     _, _, owner, default = _streams()
     with _handoff(owner, default):
-        pipeline = _TorchCudaPipeline(default)
+        pipeline = _TorchCudaPipeline(owner, default)
         try:
             yield pipeline
         finally:

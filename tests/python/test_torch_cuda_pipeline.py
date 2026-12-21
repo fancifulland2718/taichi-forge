@@ -164,3 +164,53 @@ def test_pipeline_releases_storage_and_orders_repeated_consumers():
         torch.testing.assert_close(out, torch.arange(1, 129, device="cuda", dtype=out.dtype))
         gc.collect()
         assert torch.cuda.memory_allocated() == baseline
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_tracks_new_torch_outputs_across_streams_and_forge():
+    torch = _torch()
+
+    @ti.kernel
+    def scale(src: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
+        for i in src:
+            out[i] = 2 * src[i]
+
+    def delayed_sum(a, b):
+        torch.cuda._sleep(1000000)
+        return a + b
+
+    owner, producer, consumer = (torch.cuda.Stream() for _ in range(3))
+    with torch.cuda.stream(owner):
+        x = torch.arange(1024, device="cuda", dtype=torch.float32)
+        y = torch.ones_like(x)
+        out = torch.empty_like(x)
+        with ti.interop.torch_cuda_pipeline() as pipe:
+            with torch.cuda.stream(producer):
+                value = pipe.apply(delayed_sum, x, y)
+            with torch.cuda.stream(consumer):
+                squared = pipe.apply(torch.square, value)
+            pipe.launch_batch([(scale, (squared, out))])
+            ref = weakref.ref(squared)
+            del squared
+            assert ref() is None
+            with torch.cuda.stream(consumer):
+                torch.empty_like(x).fill_(-1)
+        torch.testing.assert_close(value, x + y)
+        torch.testing.assert_close(out, 2 * (x + y).square())
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_apply_rejects_alias_and_unsupported_outputs():
+    torch = _torch()
+    x = torch.ones((8, 8), device="cuda")
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pytest.raises(ValueError, match="fresh"):
+            pipe.apply(lambda t: t.detach()[1:], x)
+        with pytest.raises(BufferError, match="compact"):
+            pipe.apply(lambda t: t.clone().T, x)
+        with pytest.raises(TypeError, match="tensors"):
+            pipe.apply(lambda t: (t, t), x)
+        with pytest.raises(RuntimeError, match="nested"):
+            pipe.apply(lambda t: pipe.apply(torch.neg, t), x)
+        out = pipe.apply(torch.neg, x)
+    torch.testing.assert_close(out, -x)
