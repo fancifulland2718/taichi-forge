@@ -74,6 +74,16 @@ Index side effects still execute. The regression in
 `tests/python/test_vulkan_dense_tensor_access.py` checks the emitted loads,
 mixed nonzero lanes and an index computed by an atomic operation.
 
+The fast path can also reuse a whole dense f32, i32 or u32 tensor after
+an in-place binary update in the outer block of an offloaded task.
+The update must read the same field, tensor type and index operands
+as the store and the following load. Only pure
+arithmetic, constants, tensor construction and inactive pointer creation
+may intervene. A branch, loop, call, atomic or component store ends the
+search. The initial read and field store are preserved. Plain overwrites
+keep the original reload path. Remaining reads and writes still
+go through the usual coherence and dispatch dependency analysis.
+
 ## Historical measurements on RTX 4060 Laptop
 
 Windows, RTX 4060 Laptop, driver 621.47, Vulkan only, offline cache off.

@@ -174,7 +174,62 @@ class BasicBlockSimplify : public IRVisitor {
     }
   }
 
+  // Forward a whole dense tensor only after an in-place update. On
+  // Vulkan, forwarding a plain overwrite also removes the last read
+  // from the binding and can make the resulting store-only shader slower.
+  Stmt *updated_dense_tensor(GlobalLoadStmt *load) {
+    if (config.arch != Arch::vulkan || config.advanced_optimization ||
+        config.debug || config.opt_level == 0 ||
+        !load->ret_type->is<TensorType>() || !block->parent_stmt() ||
+        !block->parent_stmt()->is<OffloadedStmt>())
+      return nullptr;
+    auto *ptr = load->src->cast<GlobalPtrStmt>();
+    if (!ptr || !ptr->snode->is_place() || !ptr->snode->is_path_all_dense ||
+        ptr->snode->is_bit_level || ptr->is_bit_vectorized ||
+        ptr->is_cell_access || ptr->ret_type.ptr_removed() != load->ret_type)
+      return nullptr;
+    const auto dt = ptr->snode->dt;
+    if (dt != load->ret_type.get_element_type() ||
+        (dt != PrimitiveType::f32 && dt != PrimitiveType::i32 &&
+         dt != PrimitiveType::u32))
+      return nullptr;
+
+    auto same_cell = [ptr](Stmt *addr) {
+      auto *p = addr->cast<GlobalPtrStmt>();
+      return p && p->snode == ptr->snode && p->ret_type == ptr->ret_type &&
+             !p->is_cell_access && !p->is_bit_vectorized &&
+             p->indices == ptr->indices;
+    };
+    // Stop at the first possible effect, including any branch, atomic,
+    // component write or call. The search never crosses another load.
+    for (int j = current_stmt_id - 1; j >= 0; --j) {
+      auto *s = block->statements[j].get();
+      if (s->is<ConstStmt>() || s->is<MatrixInitStmt>() ||
+          s->is<BinaryOpStmt>() || s->is<UnaryOpStmt>() ||
+          (s->is<GlobalPtrStmt>() && !s->as<GlobalPtrStmt>()->activate))
+        continue;
+      auto *store = s->cast<GlobalStoreStmt>();
+      if (!store || !same_cell(store->dest))
+        break;
+      auto *op = store->val->cast<BinaryOpStmt>();
+      if (!op || op->ret_type != load->ret_type)
+        break;
+      for (auto *input : {op->lhs, op->rhs}) {
+        auto *read = input->cast<GlobalLoadStmt>();
+        if (read && same_cell(read->src))
+          return op;
+      }
+      break;
+    }
+    return nullptr;
+  }
+
   void visit(GlobalLoadStmt *stmt) override {
+    if (auto *value = updated_dense_tensor(stmt)) {
+      replace_usages(stmt, value);
+      modifier.erase(stmt);
+      return;
+    }
     auto &candidates = global_loads_[stmt->src];
     for (auto &candidate : candidates) {
       if (candidate.load->ret_type != stmt->ret_type) {

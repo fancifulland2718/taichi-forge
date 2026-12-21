@@ -172,6 +172,8 @@
       CACHE_VALUE(std::string("vulkan-packed-word-effects-v1"));
       if (config.fast_math && !config.advanced_optimization)
         CACHE_VALUE(std::string("vulkan-dense-tensor-zero-v1"));
+      if (!config.advanced_optimization)
+        CACHE_VALUE(std::string("vulkan-dense-tensor-update-v1"));
       CACHE_VALUE(std::string("vulkan-whole-workgroup-launch-v1"));
       CACHE_OPTIONAL_FLAG(vulkan_cas32_add_zero);
       if (!config.fast_math) {

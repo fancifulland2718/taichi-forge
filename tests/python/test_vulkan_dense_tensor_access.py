@@ -79,3 +79,96 @@ def test_zero_product_keeps_effectful_index():
     clear()
     np.testing.assert_array_equal(out.to_numpy(), 0)
     assert visits[None] == 64
+
+
+@pytest.mark.parametrize("dtype", [ti.f32, ti.i32, ti.u32])
+@test_utils.test(arch=ti.vulkan, compile_tier="fast", advanced_optimization=False, offline_cache=False)
+def test_dense_tensor_reuse(tmp_path, dtype):
+    n = 257
+    v = ti.Vector.field(3, dtype, n)
+    out = ti.Vector.field(3, dtype, n)
+
+    @ti.kernel
+    def update():
+        for i in range(n):
+            v[i] = v[i] + ti.cast(1, dtype)
+            out[i] = ti.cast(2, dtype) * v[i]
+
+    @ti.kernel
+    def overwrite():
+        for i in range(n):
+            v[i] = ti.Vector([i, i + 1, i + 2], dt=dtype)
+            out[i] = ti.cast(2, dtype) * v[i]
+
+    expected = np.arange(n)[:, None] + np.arange(3)
+    v.fill(77)
+    overwrite()
+    np.testing.assert_array_equal(v.to_numpy(), expected)
+    np.testing.assert_array_equal(out.to_numpy(), 2 * expected)
+    update()
+    np.testing.assert_array_equal(v.to_numpy(), expected + 1)
+    np.testing.assert_array_equal(out.to_numpy(), 2 * (expected + 1))
+    assert _storage_loads(tmp_path / "update", update) == 3
+    assert _storage_loads(tmp_path / "overwrite", overwrite) == 3
+
+
+@test_utils.test(arch=ti.vulkan, compile_tier="fast", advanced_optimization=False, offline_cache=False)
+def test_dense_matrix_reload(tmp_path):
+    n = 65
+    m = ti.Matrix.field(2, 3, ti.i32, n)
+    out = ti.Matrix.field(2, 3, ti.i32, n)
+
+    @ti.kernel
+    def forward_matrix():
+        for i in range(n):
+            m[i] = m[i] + ti.Matrix([[i, i + 1, i + 2], [i + 3, i + 4, i + 5]])
+            out[i] = m[i] + 7
+
+    m.fill(5)
+    forward_matrix()
+    expected = 5 + np.arange(n)[:, None, None] + np.arange(6).reshape(2, 3)
+    np.testing.assert_array_equal(m.to_numpy(), expected)
+    np.testing.assert_array_equal(out.to_numpy(), expected + 7)
+    assert _storage_loads(tmp_path, forward_matrix) == 6
+
+
+@pytest.mark.parametrize("effect", ["offset", "branch", "component", "atomic", "loop"])
+@test_utils.test(arch=ti.vulkan, compile_tier="fast", advanced_optimization=False, offline_cache=False)
+def test_dense_tensor_reuse_boundaries(effect):
+    n = 257
+    v = ti.Vector.field(2, ti.i32, 2 * n)
+    out = ti.Vector.field(2, ti.i32, n)
+
+    @ti.kernel
+    def update():
+        for i in range(n):
+            v[i] = v[i] + ti.Vector([i + 7, i + 8])
+            if ti.static(effect == "offset"):
+                out[i] = v[i + n]
+            else:
+                if ti.static(effect == "branch"):
+                    if i & 1:
+                        v[i] = ti.Vector([17, 23])
+                elif ti.static(effect == "component"):
+                    v[i][i & 1] = 42
+                elif ti.static(effect == "atomic"):
+                    ti.atomic_add(v[i][0], 3)
+                else:
+                    for j in range(3):
+                        v[i] = v[i] + 1
+                out[i] = v[i]
+
+    v.fill(-7)
+    update()
+    a = np.arange(n)
+    expected = np.stack([a, a + 1], axis=1)
+    if effect == "branch":
+        expected[1::2] = [17, 23]
+    elif effect == "component":
+        expected[a, a & 1] = 42
+    elif effect == "atomic":
+        expected[:, 0] += 3
+    elif effect == "loop":
+        expected += 3
+    np.testing.assert_array_equal(out.to_numpy(), -7 if effect == "offset" else expected)
+    np.testing.assert_array_equal(v.to_numpy()[:n], expected)
