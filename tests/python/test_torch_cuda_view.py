@@ -175,3 +175,44 @@ def test_cuda_view_refuses_cpu_program():
     pytest.importorskip("torch")
     with pytest.raises(RuntimeError, match="CUDA"):
         ti.interop.torch_cuda_view(ti.ndarray(ti.f32, 8))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_scoped_conversion_follows_the_current_owner_and_keeps_old_aliases():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+
+    @ti.kernel
+    def fill(x: ti.types.ndarray(ti.f32, 1), val: ti.f32):
+        for i in x:
+            x[i] = val
+
+    original = ti.ndarray(ti.f32, 128)
+    saved = _view(original)
+    scratch = torch.empty_like(saved)
+    fill(original, 3.0)
+    with torch.cuda.stream(worker), ti.interop.torch_cuda_access(original, scratch) as (src, dst):
+        assert src.data_ptr() == saved.data_ptr() and dst is scratch
+        dst.copy_(src)
+    del original, src
+    for val in (5.0, 9.0):
+        source = ti.ndarray(ti.f32, 128)
+        result = ti.ndarray(ti.f32, 128)
+        with ti.interop.torch_cuda_pipeline() as pipe:
+            pipe.launch_batch([(fill, (source, val))])
+            with torch.cuda.stream(worker):
+                squared = pipe.apply(torch.square, source)
+                with pipe.access(reads=(squared, scratch), writes=(result,)) as (a, b, out):
+                    torch.add(a, b, out=out)
+            pipe.launch_batch([(fill, (source, -1.0))])
+        torch.testing.assert_close(_view(result), torch.full_like(saved, val * val + 3))
+        torch.testing.assert_close(saved, torch.full_like(saved, 3))
+    with ti.interop.torch_cuda_access(scratch) as unchanged:
+        assert unchanged is None
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pipe.access(reads=(scratch,)) as unchanged:
+            assert unchanged is None
+        with pytest.raises(TypeError, match="gradients"), pipe.access(
+            reads=(source,), writes=(ti.ndarray(ti.f32, 16, needs_grad=True),)
+        ):
+            pytest.fail("invalid second argument must prevent entry")

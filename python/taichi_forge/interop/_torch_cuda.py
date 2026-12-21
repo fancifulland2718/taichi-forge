@@ -15,6 +15,8 @@ from taichi_forge.types.utils import is_signed
 
 from ._vulkan_cuda import current_cuda_device_uuid
 
+_DENSE_ARRAYS = (ScalarNdarray, VectorNdarray, MatrixNdarray)
+
 
 @lru_cache(maxsize=1)
 def _device(generation):
@@ -39,6 +41,7 @@ def capabilities():
         "cuda_graph_capture": False,
         "scoped_byte_dependencies": True,
         "forge_ndarray_export": hasattr(_ti_core, "_torch_cuda_array_capsule"),
+        "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
     }
 
 
@@ -83,9 +86,13 @@ def torch_cuda_view(array):
     import torch
 
     prog, device, _, _ = _streams()
+    return _export(array, prog, device, torch)
+
+
+def _export(array, prog, device, torch):
     if not hasattr(_ti_core, "_torch_cuda_array_capsule"):
         raise RuntimeError("The installed Forge extension lacks CUDA ndarray export")
-    if not isinstance(array, (ScalarNdarray, VectorNdarray, MatrixNdarray)):
+    if not isinstance(array, _DENSE_ARRAYS):
         raise TypeError("Expected a dense Forge ndarray")
     _check_dense(array)
     capsule = _ti_core._torch_cuda_array_capsule(prog, array.arr, device.index)
@@ -93,6 +100,18 @@ def torch_cuda_view(array):
     if tensor.untyped_storage().resizable():
         raise RuntimeError("Expected fixed DLPack storage for a Forge CUDA view")
     return tensor
+
+
+def _resolve_arrays(values, prog, device, torch):
+    # Preserve the original tuple (and the old context manager result) for
+    # Torch-only calls. Never cache an alias across a storage replacement.
+    converted = None
+    for i, value in enumerate(values):
+        if isinstance(value, _DENSE_ARRAYS):
+            if converted is None:
+                converted = list(values)
+            converted[i] = _export(value, prog, device, torch)
+    return tuple(converted) if converted is not None else values
 
 
 def _check_dense(array):
@@ -105,20 +124,22 @@ def _check_dense(array):
 def torch_cuda_access(*tensors):
     """Order a Torch operation between ordinary Forge CUDA submissions.
 
-    Use Torch-owned tensors or Forge CUDA views. Enqueue all external work
+    With any Forge ndarray, yield the corresponding Torch tensors in
+    argument order. Torch-only scopes yield None. Enqueue all external work
     on the current Torch stream inside the scope. On exit the Forge default
     stream waits for that work, including on exceptions. No host wait.
     """
     import torch
 
-    _, device, current, default = _streams()
-    for tensor in tensors:
+    prog, device, current, default = _streams()
+    resolved = _resolve_arrays(tensors, prog, device, torch)
+    for tensor in resolved:
         if not isinstance(tensor, torch.Tensor) or tensor.device != device or tensor.layout != torch.strided:
             raise TypeError(f"Expected strided Torch tensors on {device}")
         tensor.record_stream(current)
         tensor.record_stream(default)
     with _handoff(default, current):
-        yield
+        yield None if resolved is tensors else resolved
 
 
 class _Layout:
@@ -175,7 +196,7 @@ class _Layout:
                 signature.append((value.dtype, rank, shape[rank:]))
                 bindings.append((slot, value, shape[:rank]))
                 value.record_stream(default)
-            elif isinstance(value, (ScalarNdarray, VectorNdarray, MatrixNdarray)):
+            elif isinstance(value, _DENSE_ARRAYS):
                 _check_dense(value)
                 signature.append((kernel.mapper._make_cache_key(value.element_type), len(value.shape)))
                 bindings.append((slot, value, None))
@@ -350,9 +371,11 @@ class _TorchCudaPipeline:
 
     @contextmanager
     def access(self, *, reads=(), writes=()):
-        """Enqueue a Torch stage on the current stream. Declare in-place uses as writes."""
-        with self._access(reads, writes):
-            yield
+        """Declare in-place uses as writes. With any Forge ndarray, yield
+        all resolved Torch tensors in reads-then-writes order.
+        """
+        with self._access(reads, writes) as (_, _, resolved):
+            yield resolved
 
     def apply(self, operation, *inputs):
         """Call a read-only Torch operation producing one fresh compact tensor.
@@ -362,7 +385,9 @@ class _TorchCudaPipeline:
         """
         import torch
 
-        with self._access(inputs, ()) as (device, ranges):
+        with self._access(inputs, ()) as (device, ranges, resolved):
+            if resolved is not None:
+                inputs = resolved
             result = operation(*inputs)
             # Only a new allocation needs no dependency before the write.
             # Reject views even if their logical extent differs from the input.
@@ -395,7 +420,11 @@ class _TorchCudaPipeline:
             reads, writes = tuple(reads), tuple(writes)
             if not reads and not writes:
                 raise ValueError("Declare the tensors read or written by this stage")
-            _, device, stream, _ = _streams()
+            prog, device, stream, _ = _streams()
+            sources = _resolve_arrays(reads, prog, device, torch)
+            targets = _resolve_arrays(writes, prog, device, torch)
+            converted = sources is not reads or targets is not writes
+            reads, writes = sources, targets
             ranges = []
             for tensors, write in ((reads, False), (writes, True)):
                 for tensor in tensors:
@@ -412,7 +441,7 @@ class _TorchCudaPipeline:
                             if not storage.resizable() and tensor.nbytes:
                                 ptr = tensor.data_ptr()
                                 self._loans[stream.cuda_stream, ptr, ptr + tensor.nbytes, write] = storage
-                yield device, ranges
+                yield device, ranges, reads + writes if converted else None
 
     def _close(self):
         self._thread = None
