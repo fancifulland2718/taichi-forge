@@ -22,7 +22,7 @@ def _library(tmp_path):
         z.writestr("value_implementations.json", json.dumps({"f": {"i32": "updated"}}))
     entries = {name: dict(symbol=name, definition=name, arguments=[{"dtype": "i32"}], captures=[],
                           definitions=[name, "common"], dependencies={"methods": []}) for name in "ab"}
-    base = dict(kind="forge_definition_package_prototype", version=106, module_roots=["app"],
+    base = dict(kind="forge_definition_package_prototype", version=106, target="unified-llvm", module_roots=["app"],
                 files={"host/__init__.py": hashlib.sha256(b"").hexdigest()}, entries=entries,
                 entry_bindings={"alias": dict(code="a", admission={"conditions": {}})},
                 entry_families={"choice": dict(variants=[dict(symbol="alias", selection={"active": True})])})
@@ -34,9 +34,16 @@ def _library(tmp_path):
 
 def test_indexed_sections_preserve_selection_and_implementation_identity(tmp_path):
     source, doc = _library(tmp_path)
+    for key in "ab":
+        doc["base"]["entries"][key]["dependencies"]["methods"] = [["call", ["m", "Class.method", key]]]
+    (source / "package.json").write_text(json.dumps(doc))
     out = tmp_path / "distribution"
     publish_indexed_library(source, out)
     reader = IndexedLibrary(out)
+    assert reader.source_consumers("m.Class.method") == {
+        "a": {"a": ["a"], "common": ["a"]}, "b": {"b": ["b"], "common": ["b"]}}
+    assert "interfaces" not in reader._sections and "resources" not in reader._sections
+    assert not reader.consumers("m.Class.method")
     assert len(reader.section("interfaces")) == 1
     assert reader.consumers("f") == {"a": ["a"], "common": ["a"]}
     trace = reader.trace("a", "x64")
@@ -51,6 +58,31 @@ def test_indexed_sections_preserve_selection_and_implementation_identity(tmp_pat
     assert restored == doc
     restored["base"]["entries"]["a"]["arguments"].clear()
     assert restored["base"]["entries"]["b"]["arguments"] == [{"dtype": "i32"}]
+
+
+def test_indexed_trace_uses_target_and_logical_layout_overrides(tmp_path):
+    source, doc = _library(tmp_path)
+    base = doc["base"]
+    spec = dict(name="slot", kind="dense_field")
+    base["entries"]["a"]["captures"] = [spec]
+    base["entry_bindings"]["alias"]["captures"] = [dict(spec, layout_owner_path=["child"], layout_member="data")]
+    base.update(owners={"top": {"child": dict(kind="owner", owner_type="child")},
+                        "child": {"data": dict(kind="dense_field", field_group="fields", shape=[1])}},
+                device_resources={"x64": [[["child", "data", "shape"], [4]]]},
+                field_groups={"fields": dict(device_field_declarations={"x64": {"data": [0]}})})
+    (source / "package.json").write_text(json.dumps(doc))
+    out = tmp_path / "indexed"
+    publish_indexed_library(source, out)
+    reader = IndexedLibrary(out)
+    trace = reader.trace("a", "cpu", owner="top")
+    assert trace["layouts"]["a"][0]["declaration"] is None
+    field = trace["layouts"]["alias"][0]
+    assert field["providers"] == [{"kind": "owner", "owner_type": "child"}]
+    assert (field["owner"], field["member"], field["declaration"]["shape"]) == ("child", "data", [4])
+    assert trace["field_groups"]["fields"]["device_members"] == {"data": [0]}
+    assert {"host", "provenance"}.isdisjoint(reader._sections)
+    with pytest.raises(ValueError, match="Unknown layout owner"):
+        reader.trace("a", "cpu", owner="missing")
 
 
 def test_indexed_runtime_retains_verified_provenance_and_private_entry_values(tmp_path):

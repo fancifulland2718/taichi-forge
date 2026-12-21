@@ -81,6 +81,43 @@ class _IndexedEntries(_EntryRecords):
         return self._cache[symbol]
 
 
+def _layouts(manifest, owner, contracts):
+    """Follow layout checks for a caller-specified concrete owner schema.
+
+    Dynamic or unknown owners leave an unresolved slot. The actual owner,
+    optional-resource presence and admission are determined at prepare time.
+    """
+    owners = manifest["owners"]
+    if owner not in owners:
+        raise ValueError("Unknown layout owner")
+    slots, groups = {}, {}
+    for symbol, entry in contracts.items():
+        captures = slots[symbol] = []
+        for spec in entry.get("captures", ()):
+            identity = owner
+            path = tuple(spec.get("layout_owner_path", ()))
+            providers = []
+            while path:
+                matches = [(prefix, item) for name, item in owners.get(identity, {}).items()
+                           if item["kind"] in ("owner", "owner_input")
+                           and (prefix := tuple(item.get("path", (name,)))) and path[:len(prefix)] == prefix]
+                if len(matches) != 1:
+                    identity = None
+                    break
+                prefix, provider = matches[0]
+                providers.append(provider)
+                identity = provider.get("owner_type")
+                path = path[len(prefix):]
+            member = spec.get("layout_member", spec["name"])
+            declaration = owners.get(identity, {}).get(member)
+            captures.append(dict(owner=identity, member=member, declaration=declaration, providers=providers,
+                                 source=owners[owner].get(spec["name"])))
+            group = (declaration or {}).get("field_group")
+            if group in manifest.get("field_groups", {}):
+                groups[group] = manifest["field_groups"][group]
+    return slots, groups
+
+
 class IndexedLibrary:
     """Read independent sections, or restore the full logical contract."""
 
@@ -117,27 +154,35 @@ class IndexedLibrary:
                 raise ValueError("Invalid compressed library section: " + name) from error
         return self._sections[name]
 
-    def _entries(self, selected=None, *, shared=False):
-        interfaces = self.section("interfaces")
-        for key, value in interfaces.items():
-            if not isinstance(value, dict) or set(value) - set(INTERFACE) or digest(encode(value)) != key:
-                raise ValueError("Invalid entry interface")
-        result = {}
+    @cached_property
+    def _symbols(self):
+        rows = {}
         for definition, variants in self.section("definitions").items():
             if not isinstance(variants, dict):
                 raise ValueError("Invalid definition variants")
             for symbol, pair in variants.items():
-                if (symbol in result or not isinstance(pair, list) or len(pair) != 2
-                        or not isinstance(pair[0], str) or pair[0] not in interfaces
-                        or not isinstance(pair[1], dict)
+                if (symbol in rows or not isinstance(pair, list) or len(pair) != 2
+                        or not isinstance(pair[0], str) or not isinstance(pair[1], dict)
                         or set(pair[1]).intersection(("definition", "symbol", *INTERFACE))):
                     raise ValueError("Invalid definition link")
-                if selected is not None and symbol not in selected:
-                    continue
-                # The public manifest is mutable. No decoded interface can
-                # leak changes from one symbol to a different binding.
-                result[symbol] = dict(pair[1], symbol=symbol, definition=definition,
-                                      **(interfaces[pair[0]] if shared else deepcopy(interfaces[pair[0]])))
+                rows[symbol] = (definition, *pair)
+        return rows
+
+    def _entries(self, selected=None, *, shared=False):
+        interfaces = self.section("interfaces")
+        keys = interfaces if selected is None else {self._symbols[symbol][1] for symbol in selected}
+        for key in keys:
+            value = interfaces.get(key)
+            if not isinstance(value, dict) or set(value) - set(INTERFACE) or digest(encode(value)) != key:
+                raise ValueError("Invalid entry interface")
+        result = {}
+        for symbol in self._symbols if selected is None else selected:
+            definition, key, row = self._symbols[symbol]
+            if key not in interfaces:
+                raise ValueError("Invalid definition link")
+            interface = interfaces[key]
+            result[symbol] = dict(row, symbol=symbol, definition=definition,
+                                  **(interface if shared else deepcopy(interface)))
         return result
 
     def runtime_manifest(self, target):
@@ -181,26 +226,36 @@ class IndexedLibrary:
     def _names(self):
         # A single physical symbol can stand for several proven definitions.
         names = {}
-        for name, variants in self.section("definitions").items():
-            for symbol, (_, row) in variants.items():
-                for identity in (name, *row.get("definitions", ())):
-                    names.setdefault(identity, set()).add(symbol)
+        for symbol, (name, _, row) in self._symbols.items():
+            for identity in (name, *row.get("definitions", ())):
+                names.setdefault(identity, set()).add(symbol)
         return names
 
-    def trace(self, definition, target):
+    @cached_property
+    def _bindings(self):
+        result = {}
+        for key, binding in self.section("selection").get("entry_bindings", {}).items():
+            result.setdefault(binding["code"], {})[key] = binding
+        return result
+
+    def trace(self, definition, target, *, owner=None):
         """Trace entry choices without importing Host modules or preparing code."""
         from ._package import _entry_contract
-        from ._package_manifest import decode_manifest
+        from ._unified_library import select_manifest
 
+        target = "x64" if target == "cpu" else target
         if target not in self.document["targets"]:
             raise ValueError("Unavailable library target")
         variants = self.implementations(definition)
         selection = self.section("selection")
-        bindings = {key: row for key, row in selection.get("entry_bindings", {}).items()
-                    if row["code"] in variants}
+        bindings = {key: row for symbol in variants for key, row in self._bindings.get(symbol, {}).items()}
         entries = self._entries(variants)
-        projected = decode_manifest(dict(version=self.section("context")["version"], entries=entries,
-                                          entry_bindings=bindings, **self.section("rules")))
+        base = dict(self.section("context"), entries=entries, entry_bindings=bindings, files={},
+                    **self.section("rules"))
+        if owner is not None:
+            base.update(self.section("resources"))
+        projected = select_manifest(dict(self.document, base=base, version=2,
+                                         kind="forge_unified_definition_library"), target)
         contracts = {key: _entry_contract(projected, key) for key in (*entries, *bindings)}
         families = {}
         symbols = set(contracts)
@@ -214,8 +269,11 @@ class IndexedLibrary:
             for key in linked:
                 families[key] = pending.pop(key)
             symbols.update(linked)
-        return deepcopy(dict(implementations=variants, contracts=contracts, families=families,
-                             capabilities=self.document["target_capabilities"].get(target, [])))
+        result = dict(implementations=variants, contracts=contracts, families=families,
+                      capabilities=projected["target_capabilities"])
+        if owner is not None:
+            result["layouts"], result["field_groups"] = _layouts(projected, owner, contracts)
+        return deepcopy(result)
 
     @cached_property
     def _native(self):
@@ -255,9 +313,41 @@ class IndexedLibrary:
         return {symbol: dict(unit=entries[symbol], calls=deepcopy(calls.get(symbol, [])))
                 for symbol in sorted(self._names[definition])}
 
+    @cached_property
+    def _dependencies(self):
+        # Source observations include inlined methods without a standalone
+        # native route. Resolve each recipe once, without opening admission.
+        from ._package_manifest import decode_manifest
+
+        rows = {symbol: row for symbol, (_, _, row) in self._symbols.items()}
+        entries = decode_manifest(dict(version=self.section("context")["version"], entries=rows,
+                                       **self.section("rules")))["entries"]
+        grouped, result = {}, {}
+
+        def record(symbols, dependencies):
+            for refs in dependencies.values():
+                for _, ref in refs:
+                    result.setdefault(".".join(ref[:2]), {}).setdefault(ref[2], set()).update(symbols)
+
+        for symbol, row in rows.items():
+            value = row.get("dependencies")
+            if type(value) is int and isinstance(entries, _EntryRecords):
+                grouped.setdefault(value, set()).add(symbol)
+            elif value:
+                record((symbol,), value)
+        for index, symbols in grouped.items():
+            record(symbols, entries.section(index))
+        return result
+
+    def source_consumers(self, helper):
+        """Group observed source users by revision, including inlined calls."""
+        return {key: self._users(symbols) for key, symbols in self._dependencies.get(helper, {}).items()}
+
     def consumers(self, helper):
         """Reverse lookup for the typed routes present in this archive."""
         _, by_helper = self._calls
-        symbols = by_helper.get(helper, set())
+        return self._users(by_helper.get(helper, set()))
+
+    def _users(self, symbols):
         return {name: sorted(symbols.intersection(variants))
                 for name, variants in self._names.items() if not symbols.isdisjoint(variants)}
