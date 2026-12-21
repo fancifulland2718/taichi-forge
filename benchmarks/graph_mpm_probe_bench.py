@@ -11,10 +11,12 @@ import argparse
 import json
 import random
 from time import perf_counter_ns
+from unittest.mock import patch
 
 import numpy as np
 
 import taichi_forge as ti
+from taichi_forge.graph import _graph
 from graph_mpm_replay_bench import _make_arrays, _make_kernels
 
 
@@ -79,7 +81,12 @@ def build(mode, kernels, particles, size):
         if mode == "reader":
             builder.dispatch(use_mass, total, port("history"))
     builder.dispatch(clear, *grid)
-    graph = builder.compile()
+    if mode == "retained":
+        # Same graph, private storage and exclusive policy, without pruning.
+        with patch.object(_graph, "_snapshot_only_dispatches", return_value=set()):
+            graph = builder.compile()
+    else:
+        graph = builder.compile()
     return graph, graph.bind(args), args
 
 
@@ -107,6 +114,22 @@ def batch(case, start, length, period, collected, requested=False):
     return [(submitted - begin) / 1000 / length, (end - begin) / 1000 / length, (end - submitted) / 1000]
 
 
+def diagnose(graph, binding, policy):
+    before = _graph._queue_submission_snapshot()
+    waits = ti.runtime.stats().synchronization.backend_waits
+    ticket = graph.submit(binding, observations=policy)
+    returned = ti.runtime.stats().synchronization.backend_waits
+    ticket.wait()
+    complete = ti.runtime.stats().synchronization.backend_waits
+    after = _graph._queue_submission_snapshot()
+    counters = {}
+    if before is not None and after is not None:
+        counters.update({key: after[key] - value for key, value in before.items()})
+    if None not in (waits, returned, complete):
+        counters.update(submit_waits=returned - waits, tail_waits=complete - returned)
+    return ticket, counters
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
@@ -121,7 +144,9 @@ def main():
         parser.error("use a grid of at least 80, a nonnegative period and positive counts")
     ti.init(arch=getattr(ti, opts.arch), enable_fallback=False, offline_cache=False)
     kernels = _make_kernels(ti, opts.particles, opts.grid)
-    modes = ["hand", "public", "private", "reader"]
+    modes = ["hand", "public", "retained", "private", "reader"]
+    warm_steps = 1 + int(opts.period > 0)
+    warmed = {}
     rows, cases, samples, values = {}, {}, {}, {}
     for mode in modes:
         begin = perf_counter_ns()
@@ -129,16 +154,28 @@ def main():
         rows[mode] = {"build_ms": (perf_counter_ns() - begin) / 1e6}
         samples[mode], values[mode] = [], []
         rows[mode]["cold_us"] = batch(cases[mode], 1, 1, 0, values[mode])[1]
+        if opts.period:
+            first = []
+            duration = batch(
+                cases[mode], 2, 1, 0 if mode == "hand" else 1, first,
+                requested=opts.requested and mode != "hand",
+            )[1]
+            if mode != "hand":
+                rows[mode]["first_capture_us"] = duration
+                if mode == "public":
+                    baseline = first
+                np.testing.assert_allclose(first, baseline, rtol=2e-4, atol=1e-5)
+        warmed[mode] = cases[mode][0].execution_stats().memory
     rng = random.Random(123)
     for iteration in range(opts.samples):
         rng.shuffle(modes)
         for mode in modes:
             period = 0 if mode == "hand" else opts.period
             samples[mode].append(batch(
-                cases[mode], 2 + iteration * opts.rounds, opts.rounds, period, values[mode],
+                cases[mode], warm_steps + 1 + iteration * opts.rounds, opts.rounds, period, values[mode],
                 requested=opts.requested and mode != "hand",
             ))
-    steps = 1 + opts.samples * opts.rounds
+    steps = warm_steps + opts.samples * opts.rounds
     expected = opts.particles * (0.5 / opts.grid) ** 2
     reference = cases["hand"][2]["x"].to_numpy()
     for mode, (graph, binding, args) in cases.items():
@@ -165,18 +202,24 @@ def main():
             assert np.isfinite(values[mode]).all()
             np.testing.assert_allclose(values[mode], values["public"], rtol=2e-4, atol=1e-5)
         memory = graph.execution_stats().memory
-        row.update(samples=len(values[mode]), host_bytes=memory.observation_host_readback_bytes,
-                   waits=memory.observation_arena_waits, persistent_bytes=memory.persistent_bytes,
-                   internal_waits=memory.internal_storage_waits, internal_reuses=memory.internal_storage_reuses,
-                   workspace_acquisitions=memory.workspace_lane_acquisitions)
+        previous = warmed[mode]
+        if mode != "hand":
+            expected_count = steps // opts.period - warm_steps // opts.period if opts.period else 0
+            assert len(values[mode]) == expected_count
+        row.update(samples=len(values[mode]), host_bytes=memory.observation_host_readback_bytes - previous.observation_host_readback_bytes,
+                   waits=memory.observation_arena_waits - previous.observation_arena_waits, persistent_bytes=memory.persistent_bytes,
+                   internal_waits=memory.internal_storage_waits - previous.internal_storage_waits, internal_reuses=memory.internal_storage_reuses - previous.internal_storage_reuses,
+                   workspace_acquisitions=memory.workspace_lane_acquisitions - previous.workspace_lane_acquisitions)
         assert row["host_bytes"] == 12 * len(values[mode])
         # Separate diagnostic window. Check both paths on the same executable.
-        graph.submit(binding, observations=False).wait()
+        _, row["idle_window"] = diagnose(graph, binding, False)
         row["idle_tasks"] = graph.execution_stats().compiled_task_count
+        if mode in ("private", "retained"):
+            acquired = len(values[mode]) if mode == "private" else steps - warm_steps
+            assert row["workspace_acquisitions"] == acquired
         if mode != "hand":
             graph.request_observation()
-            ticket = graph.submit(binding, observations="requested")
-            ticket.wait()
+            ticket, row["capture_window"] = diagnose(graph, binding, "requested")
             sample = graph.poll_observations()
             assert sample.sequence == ticket.sequence and sample.values["probe"]["step"] == steps + 2
             np.testing.assert_allclose(sample.values["probe"]["total"], expected, rtol=2e-4)
