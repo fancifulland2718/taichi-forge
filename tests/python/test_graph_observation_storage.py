@@ -151,3 +151,46 @@ def test_observation_recipe_instances_own_their_execution_cache():
         "observation": {**expected, "value_0": 37}
     }
     second.close()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_latest_observation_saturation_preserves_ticket_and_last_reader(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "1")
+
+    @ti.kernel
+    def increment(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    @ti.kernel
+    def consume_and_clear(x: ti.types.ndarray(ti.i32, ndim=0), result: ti.types.ndarray(ti.i32, ndim=0)):
+        result[None] += x[None]
+        x[None] = 0
+
+    value = ti.ndarray(ti.i32, shape=())
+    total = ti.ndarray(ti.i32, shape=())
+    value.fill(40)
+    total.fill(0)
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0)
+    result = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(increment, x)
+    builder.observe(x, name="before_clear")
+    builder.dispatch(consume_and_clear, x, result)
+    graph = builder.compile()
+    binding = graph.bind({"x": value, "result": total})
+    saved = graph.submit(binding)
+    saved.wait()
+    skipped = graph.submit(binding, observations="latest")
+    skipped.wait()
+    assert graph.poll_observations() is None
+    assert graph.latest_observation_stats()["skipped"] == 1
+    assert graph.execution_stats().memory.observation_materializations == 0
+    assert saved.observations() == {"before_clear": {"x": 41}}
+    graph.submit(binding, observations="latest").wait()
+    sample = graph.poll_observations()
+    assert sample.index == 2 and sample.values == {"before_clear": {"x": 1}}
+    graph.submit(binding, observations=False).wait()
+    assert graph.poll_observations() is None
+    assert total[None] == 44 and value[None] == 0
+    assert graph.execution_stats().memory.observation_arena_waits == 0
+    graph.close()

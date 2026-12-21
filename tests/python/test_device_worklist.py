@@ -1943,3 +1943,82 @@ def test_device_worklist_rejects_stale_generation():
         worklist.prepare_next()
     with pytest.raises(ti.TaichiRuntimeError, match="stale"):
         claims.reset()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_latest_observations_never_replace_current_worklist_inputs(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    capacity = 65
+    block_dim = 32
+
+    @ti.kernel
+    def consume(state: ti.types.ndarray(ti.i32, ndim=1), counts: ti.types.ndarray(ti.i32, ndim=1), step: ti.i32):
+        ti.loop_config(block_dim=block_dim)
+        for i in range(capacity):
+            if i < ti.device_extent_count(state):
+                ti.atomic_add(counts[step], 1)
+
+    work = ti.algorithms.DeviceWorklist(capacity, ti.i32)
+    ports = work.graph_args("active")
+    count = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "count", ti.i32)
+    step = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "step", ti.i32)
+    counts = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "counts", ti.i32, ndim=1)
+    builder = ti.graph.GraphBuilder()
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).prepare_next())
+    builder.dispatch(_append_range, *ports.append_arguments(), count)
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).finalize_next())
+    builder.dispatch_bounded(
+        consume, ports.next_extent, counts, step, extent=ports.next_extent, capacity=capacity, block_dim=block_dim
+    )
+    ports.observe(builder, name="telemetry")
+    graph = builder.compile()
+    requests = [0, 19, 65, 72, 1, 33, 0] * 5
+    exact = ti.ndarray(ti.i32, shape=len(requests))
+    exact.fill(0)
+    args = work.runtime_arguments("active", include_capacity=True)
+    args["counts"] = exact
+    args.update(step=0, count=requests[0])
+    assert graph.poll_observations() is None
+    with pytest.raises(ValueError, match="observations"):
+        graph.submit(args, observations="lossy")
+    off = graph.submit(args, observations=False)
+    assert off.observations() == {}
+    assert graph.execution_stats().memory.observation_arena_slots == 0
+    args.update(step=1, count=requests[1])
+    retained = graph.submit(args)
+    for i in range(2, len(requests) - 1):
+        args.update(step=i, count=requests[i])
+        tail = graph.submit(args, observations="latest")
+        assert tail.observations() == {}
+    tail.wait()
+    memory = graph.execution_stats().memory
+    assert memory.observation_arena_slots == 2
+    assert memory.observation_arena_waits == memory.observation_materializations == 0
+    assert memory.observation_host_readback_bytes == 0
+    # The marked result must retain its own version through a stalled observer.
+    saved = ports.decode_observation(retained.observations()["telemetry"])
+    assert saved.generated == saved.accepted == requests[1]
+    assert not saved.overflow
+    sample = graph.poll_observations()
+    assert sample is not None
+    observed = ports.decode_observation(sample.values["telemetry"])
+    requested = requests[sample.index + 1]
+    assert observed.generated == requested
+    assert observed.accepted == min(requested, capacity)
+    assert observed.rejected == max(0, requested - capacity)
+    assert observed.overflow == (requested > capacity)
+    assert graph.poll_observations() is None
+    # When production catches up, recovery takes just the next submission.
+    args.update(step=len(requests) - 1, count=requests[-1])
+    last = graph.submit(args, observations="latest")
+    last.wait()
+    recovered = graph.poll_observations()
+    assert recovered.index == len(requests) - 2
+    assert recovered.workspace_lane == last.workspace_lane
+    assert recovered.sequence == last.sequence
+    assert ports.decode_observation(recovered.values["telemetry"]).generated == requests[-1]
+    status = graph.latest_observation_stats()
+    assert status["pending"] == 0
+    assert status["delivered"] == 2
+    assert status["skipped"] + status["superseded"] == len(requests) - 4
+    np.testing.assert_array_equal(exact.to_numpy(), np.minimum(requests, capacity))

@@ -658,6 +658,63 @@ def _observation_readback_mode():
     return "deferred_device_copy"
 
 
+_SKIP_OBSERVATION = object()
+
+
+@dataclass(frozen=True)
+class GraphObservationSnapshot:
+    """A complete, independently owned result from a latest-only submission."""
+
+    index: int
+    sequence: object
+    workspace_lane: int
+    values: dict
+
+
+class _LatestObservations:
+    """One Graph's bounded consumer. All access holds the Graph lifecycle lock."""
+
+    def __init__(self):
+        self.pending = []
+        self.submitted = 0
+        self.captured = 0
+        self.delivered = 0
+
+    def _prune(self):
+        self.pending = [item for item in self.pending if not item[-1]._released]
+
+    def publish(self, state, completion, lane):
+        self.submitted += 1
+        self._prune()
+        if state is not None:
+            state.latest = True
+            self.captured += 1
+            self.pending.append((self.submitted, completion.sequence, lane, state))
+
+    def poll(self):
+        self._prune()
+        for position in reversed(range(len(self.pending))):
+            index, sequence, lane, state = self.pending[position]
+            if state.ready():
+                values = state.materialize()
+                for older in self.pending[:position]:
+                    older[-1].discard()
+                del self.pending[:position + 1]
+                self.delivered += 1
+                return GraphObservationSnapshot(index, sequence, lane, values)
+        return None
+
+    def statistics(self):
+        self._prune()
+        return {
+            "submitted": self.submitted,
+            "skipped": self.submitted - self.captured,
+            "superseded": self.captured - self.delivered - len(self.pending),
+            "pending": len(self.pending),
+            "delivered": self.delivered,
+        }
+
+
 class _GraphObservationState:
     def __init__(self, arena, slot, sequence):
         self._arena = arena
@@ -667,6 +724,7 @@ class _GraphObservationState:
         self._attached = False
         self._tail_readback_attached = False
         self._result = None
+        self.latest = False
         self._discarded = False
         self._released = False
         self._lock = threading.Lock()
@@ -752,13 +810,32 @@ class _GraphObservationState:
         if release:
             self._arena._release(self._slot, self)
 
+    def ready(self):
+        with self._lock:
+            return self._attached and (
+                self._completion is None or self._completion.done()
+            )
+
+    def try_reclaim(self):
+        # Never wait, read back an old snapshot, or steal a ticket's result.
+        with self._lock:
+            if self._released:
+                return True
+            if not self._attached or not (self.latest or self._discarded):
+                return False
+            if self._completion is not None and not self._completion.done():
+                return False
+            self._released = True
+        self._arena._release(self._slot, self)
+        return True
+
     def make_reusable(self):
         release = False
         with self._lock:
             if self._released:
                 return
             self._wait_locked()
-            if not self._discarded:
+            if not self._discarded and not self.latest:
                 self._result = self._arena._read_slot(
                     self._slot,
                     tail_readback_attached=self._tail_readback_attached,
@@ -857,9 +934,13 @@ class _GraphObservationArena:
         self._allocations += 1
         return slot
 
-    def acquire(self):
+    def acquire(self, *, latest=False):
         if not self.nodes:
             return None
+        if latest and not self.readback_mode.startswith("completion_attached_"):
+            raise TaichiRuntimeError(
+                "Latest observations require completion-attached readback"
+            )
         while True:
             with self._lock:
                 allocated = False
@@ -877,11 +958,14 @@ class _GraphObservationArena:
                     self._next_sequence += 1
                     slot["state"] = state
                     return _GraphObservationArenaLease(state)
-                oldest = min(
-                    (item["state"] for item in self._slots),
-                    key=lambda state: state.sequence,
-                )
-            oldest.make_reusable()
+                states = tuple(item["state"] for item in self._slots)
+            # State methods may re-enter _release(). Never call them under
+            # the arena lock, including when a ticket is read concurrently.
+            if latest:
+                if not any(state.try_reclaim() for state in sorted(states, key=lambda item: item.sequence)):
+                    return None
+            else:
+                min(states, key=lambda item: item.sequence).make_reusable()
 
     def _slot_sources(self, slot):
         return [
@@ -6020,6 +6104,8 @@ class _CompiledObservationGraphNode:
                 )
 
     def run(self, context, temporaries=None):
+        if self._active_buffers is _SKIP_OBSERVATION:
+            return
         if self._active_buffers is None:
             raise TaichiRuntimeError("Graph observation snapshot slot was not bound")
         frame = context.flattened_args(self.runtime_arg_names)
@@ -14121,14 +14207,14 @@ class _GraphInstance:
     def temporary_arena_stats(self):
         return self._temporary_arena.stats
 
-    def acquire_observation_lease(self):
-        return self._observation_arena.acquire()
+    def acquire_observation_lease(self, *, latest=False):
+        return self._observation_arena.acquire(latest=latest)
 
     def bind_observation_buffers(self, bindings):
-        if bindings is None:
-            return
         for node in self._observation_nodes:
-            node.bind_snapshot_buffers(bindings[node.name])
+            node.bind_snapshot_buffers(
+                _SKIP_OBSERVATION if bindings is _SKIP_OBSERVATION else bindings[node.name]
+            )
 
     def clear_observation_buffers(self):
         for node in self._observation_nodes:
@@ -19786,6 +19872,7 @@ class Graph:
             self._spec.native_execution_observer_leases
         )
         self._last_observations = {}
+        self._latest_samples = _LatestObservations()
         self._latest_control_flow_was_async = False
         self._submission_lane = _new_submission_lane("graph")
         self._execution_definition = self._spec.execution_definition
@@ -20575,6 +20662,7 @@ class Graph:
         telemetry=False,
         workspace_lane=None,
         wait_mode="default",
+        observations=True,
     ):
         """Submit one Graph invocation and return a ``SubmissionTicket``.
 
@@ -20594,7 +20682,19 @@ class Graph:
         CUDA uses a blocking event, Vulkan uses its fence wait, and CPU is
         already complete. The default CUDA event retains its low-latency
         busy wait. Select the mode at submission; event flags are immutable.
+
+        By default each ticket retains its own observations. False omits
+        snapshot commands. "latest" offers a complete snapshot to
+        poll_observations() without waiting for a slot. Both opt-in modes
+        leave ticket.observations() empty. Neither changes the payload.
         """
+        if type(observations) is not bool and not (
+            isinstance(observations, str) and observations == "latest"
+        ):
+            raise ValueError('observations must be True, False or "latest"')
+        latest = observations == "latest"
+        if latest and not self._contains_observations_value:
+            raise ValueError("latest requires a Graph with observations")
         if not isinstance(wait_mode, str) or wait_mode not in ("default", "blocking"):
             raise ValueError("wait_mode must be 'default' or 'blocking'")
         if wait_mode == "blocking":
@@ -20694,7 +20794,8 @@ class Graph:
                     submission_instance.acquire_exclusive_internal_storage()
                 )
                 temporary_lease = submission_instance.acquire_temporary_lease()
-                observation_lease = submission_instance.acquire_observation_lease()
+                if observations:
+                    observation_lease = submission_instance.acquire_observation_lease(latest=latest)
                 telemetry_lease = (
                     submission_instance.acquire_structured_telemetry_lease(telemetry)
                     if telemetry_enabled
@@ -20709,7 +20810,7 @@ class Graph:
                     submission_instance.bind_observation_buffers(
                         observation_lease.bindings
                         if observation_lease is not None
-                        else None
+                        else _SKIP_OBSERVATION
                     )
                     # Native-only Graphs may never have compiled a kernel.
                     # Finish cold root/AOT storage transitions before the
@@ -20824,6 +20925,9 @@ class Graph:
                     if internal_storage_lease is not None:
                         internal_storage_lease.attach(completion)
                         internal_storage_lease = None
+                    if latest:
+                        self._latest_samples.publish(observation_state, completion, workspace_lane_index)
+                        observation_state = None
                     self._latest_instance = submission_instance
                 finally:
                     submission_instance.clear_observation_buffers()
@@ -21147,6 +21251,7 @@ class Graph:
                 self._spec.invalidate_runtime()
             self._instance = None
             self._latest_instance = None
+            self._latest_samples = None
             self._instances.clear()
             self._qualified_fusion_selector = None
             # Definition nodes currently own mixed-graph JIT caches and native
@@ -21232,6 +21337,23 @@ class Graph:
                 for node in control_nodes
                 if node.last_report is not None
             )
+
+    def poll_observations(self):
+        """Take the newest completed latest-only sample, or None without waiting.
+
+        Indexes count successful latest-only submissions, including samples
+        skipped because the arena was full. Newer in-flight samples remain
+        eligible. This never consumes a ticket-owned observation.
+        """
+        with self._lifecycle_lock:
+            self._check_runtime_valid()
+            return self._latest_samples.poll()
+
+    def latest_observation_stats(self):
+        """Return lifetime latest-only sample counts and the current backlog."""
+        with self._lifecycle_lock:
+            self._check_runtime_valid()
+            return self._latest_samples.statistics()
 
     def latest_observations(self):
         """Return the most recent synchronous ``run()`` snapshot."""
@@ -21585,6 +21707,7 @@ __all__ = [
     "NativeActionManifest",
     "VulkanBufferCommand",
     "VulkanBufferCommandRecording",
+    "GraphObservationSnapshot",
     "GraphExecutionCounters",
     "GraphReplayAttribution",
     "GraphExecutionSegmentReport",
