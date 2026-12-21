@@ -270,3 +270,38 @@ def test_torch_cuda_borrow_requires_cuda_backend():
     with pytest.raises(RuntimeError, match="arch=ti.cuda"):
         with ti.interop.torch_cuda_access():
             pytest.fail("entered the borrowed scope on CPU")
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_cuda_access_reenters_forge_before_delayed_read(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def bump(data: ti.types.ndarray(ti.i32, 1)):
+        for i in data:
+            data[i] += 1
+
+    data = torch.zeros(64, dtype=torch.int32, device="cuda")
+    command = (bump, (data,))
+    ti.interop.launch_torch_batch([command])
+    stream = torch.cuda.Stream()
+    waits = []
+    original = torch.cuda.Stream.wait_stream
+
+    def trace(dst, src):
+        waits.append((dst.cuda_stream, src.cuda_stream))
+        return original(dst, src)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", trace)
+    before = _wait_counts()
+    with torch.cuda.stream(stream), ti.interop.torch_cuda_access(data):
+        data.mul_(2)
+        ti.interop.launch_torch_batch([command])
+        torch.cuda._sleep(500000)
+        snapshot = data.clone()
+        snapshot.record_stream(torch.cuda.default_stream())
+    ti.interop.launch_torch_batch([command])
+    assert _wait_counts() == before
+    assert waits == [(stream.cuda_stream, 0), (0, stream.cuda_stream)] * 2
+    torch.testing.assert_close(snapshot, torch.full_like(data, 3))
+    torch.testing.assert_close(data, torch.full_like(data, 4))
