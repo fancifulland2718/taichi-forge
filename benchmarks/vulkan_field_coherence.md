@@ -1,4 +1,4 @@
-# Vulkan field coherence on RTX 4060 Laptop
+# Vulkan field coherence
 
 Read/write qualifiers cost the most in this test when neighboring threads
 repeatedly read the same dense input. The old qualifier covered an entire
@@ -6,16 +6,64 @@ SNode root even when the kernel wrote only a separate output field.
 
 The compiler now records the union of accesses to each scalar place in an
 offloaded task. It omits Coherent on a read/write root only when all
-tracked accesses are direct dense f32, i32 or u32 field accesses with
-matching types and the read and write sets are disjoint. One overlapping
-place keeps every typed binding of the root coherent. This includes
-dependencies across loop iterations. Indirect components, packed and
-sparse storage, unknown accesses and atomics retain conservative handling.
-Other buffer classes and runtime barrier metadata are unchanged. A SPIR-V
-cache key revision prevents reuse of the earlier shaders. Existing AOT
-packages need re-export to gain the optimization.
+tracked accesses are direct dense scalar field accesses with matching
+types and the read and write sets are disjoint. On Vulkan the eligible
+types are signed and unsigned 8-, 16-, 32- and 64-bit integers and
+16-, 32- and 64-bit floats, subject to device capabilities. Overlap keeps
+the original typed bindings coherent, including across loop iterations.
+A direct atomic counts as both a read and a write to its place.
 
-## Measurements
+## Mixed roots on Vulkan
+
+When one place overlaps, another place in the same allocation can still
+be read-only. After seeing the whole task, codegen redirects only direct
+loads of those proven read-only places to a separate NonWritable storage
+binding with its own SPIR-V block type. Each view uses the storage width
+and array stride of the original typed binding. Both reference the same
+allocation and retain the root's full read/write effects for dispatch
+barriers. There is no buffer copy or extra dispatch.
+
+An unclassified access to the root, including an indirect component,
+packed or sparse access, disables splitting. Tasks with separate helper
+functions, textures, acceleration structures or chunked descriptors also
+keep the original bindings. For JIT and portable AOT the pass counts all
+buffer binds against the Vulkan core minimum of four storage descriptors
+per stage and skips a new view when the budget is full. This places no new
+limit on the original kernel. The Vulkan cache key covers the new binding
+and shader together. Re-export AOT packages to enable this optimization.
+
+On an RTX 5090 with Windows driver 610.88, giving a second descriptor
+the same block type as the coherent variable left the application slowdown
+in place. A fresh block type restored the benefit without a Restrict
+decoration. In the `mixed` microbenchmark, nine neighboring reads of x
+feed an in-place update of y. The shared-type and distinct-type variants
+both retained one Coherent decoration and matched NumPy. Median batch
+means were 33.86 and 26.58 µs respectively, versus 26.48 and 26.71 µs
+for the store/reload control. This comparison used 2,097,152 elements,
+20 measured rounds and 64 calls per batch. These are local measurements.
+
+The mixed-root test checks the load and store targets, descriptor metadata,
+late writes, atomics, dynamic components and the descriptor budget. It
+also reloads an AOT module and checks results across multiple dispatches.
+
+## Packed storage and regression coverage
+
+Bit-structure and quantized-array stores preserve other bits in the same
+physical word. Both plain read-modify-write and atomic compare-exchange
+therefore record a read and a write, even for a kernel that only assigns
+one subfield. This keeps Coherent on the typed root and tells the runtime
+about the write when planning dependencies across dispatches. Rebuild
+existing AOT modules to update their access metadata and shaders.
+
+Run `TI_WANTED_ARCHS=vulkan python -m pytest tests/python/test_field_read_after_write.py`
+in a Vulkan-enabled build. The packed tests keep the observer in another
+root so an ordinary store cannot mask a missing write. They verify immediate
+reloads, a later dispatch, untouched neighbors, the binding's access mask
+and the SPIR-V decoration on that binding. The mixed-width tests check
+the array strides on the read-only descriptors. The 64-bit packed cases
+require integer atomics at that width.
+
+## Historical measurements on RTX 4060 Laptop
 
 Windows, RTX 4060 Laptop, driver 621.47, Vulkan only, offline cache off.
 Three resident Python workers loaded the pre-fix runtime (2329fd93),

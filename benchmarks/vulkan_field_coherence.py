@@ -71,6 +71,16 @@ def worker(n, batch):
             y[i] = s
 
     @ti.kernel
+    def mixed():
+        # Same nine reads, plus a read/write sibling in the same SNode root.
+        # A correct split still has a Coherent decoration for y.
+        for i in range(n):
+            s = 0.0
+            for j in ti.static(range(-4, 5)):
+                s += x[(i + j) & (n - 1)]
+            y[i] = y[i] + s
+
+    @ti.kernel
     def gather():
         for i in range(n):
             y[i] = x[(i * 997) & (n - 1)]
@@ -113,6 +123,7 @@ def worker(n, batch):
         separate=separate,
         copy=copy,
         stencil=stencil,
+        mixed=mixed,
         gather=gather,
         inplace=inplace,
         reload=reload,
@@ -128,6 +139,7 @@ def worker(n, batch):
         gather=initial[(a * 997) & (n - 1)],
         reload=a,
     )
+    ref["mixed"] = ref["stencil"] + 1
     grid = initial.reshape(-1, width)
     for _ in range(2):
         grid = 0.5 * grid + 0.125 * sum(
@@ -137,6 +149,8 @@ def worker(n, batch):
     errors = {}
     for name, kernel in kernels.items():
         x.from_numpy(initial if name != "reload" else np.full(n, -1, "f"))
+        if name == "mixed":
+            y.fill(1)
         kernel()
         out = x if name in ("inplace", "pingpong") else z if name == "separate" else y
         errors[name] = int(np.count_nonzero(out.to_numpy() != ref[name]))
@@ -154,6 +168,8 @@ def worker(n, batch):
         name = line.strip()
         kernel = kernels[name]
         x.from_numpy(initial)
+        if name == "mixed":
+            y.fill(1)
         kernel()
         ti.sync()
         t = time.perf_counter_ns()

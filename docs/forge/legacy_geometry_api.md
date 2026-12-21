@@ -78,7 +78,12 @@ the storage buffer coherent reduced mismatches to zero.
 
 SPIR-V generation marks typed descriptors of read/write storage buffers
 coherent. A dense root can omit this decoration when direct scalar reads
-and writes target disjoint fields. The [Vulkan comparison](../../benchmarks/vulkan_field_coherence.md)
+and writes target disjoint fields. For mixed roots, Vulkan can route
+proven read-only fields through a separate binding of the same allocation.
+Fields with possible dependencies keep their coherent accesses.
+Bit-structure and quantized-array stores read and update a physical
+word. Even a partial assignment records both effects for dispatch barriers.
+The [Vulkan comparison](../../benchmarks/vulkan_field_coherence.md)
 describes the exclusions and measurements. No dispatch split or workgroup
 barrier is inserted. This preserves single-invocation dependencies. It provides
 no synchronization for races between threads. Regenerate affected AOT
