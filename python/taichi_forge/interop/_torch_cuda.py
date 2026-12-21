@@ -1,4 +1,4 @@
-"""Strict borrowing for ordinary CUDA kernels with Torch-owned storage."""
+"""Strict borrowing for ordinary CUDA kernels and Torch operations."""
 
 from contextlib import contextmanager
 from functools import lru_cache
@@ -38,6 +38,7 @@ def capabilities():
         "copy_fallback": False,
         "cuda_graph_capture": False,
         "scoped_byte_dependencies": True,
+        "forge_ndarray_export": hasattr(_ti_core, "_torch_cuda_array_capsule"),
     }
 
 
@@ -72,11 +73,39 @@ def _handoff(source, target):
         source.wait_stream(target)
 
 
+def torch_cuda_view(array):
+    """Prepare a zero-copy Torch alias of an ordinary Forge CUDA ndarray.
+
+    The alias pins the original allocation, including across runtime reset.
+    Prepare once and reuse. Creation does not transfer stream ownership.
+    On non-default streams use torch_cuda_access or torch_cuda_pipeline.
+    """
+    import torch
+
+    prog, device, _, _ = _streams()
+    if not hasattr(_ti_core, "_torch_cuda_array_capsule"):
+        raise RuntimeError("The installed Forge extension lacks CUDA ndarray export")
+    if not isinstance(array, (ScalarNdarray, VectorNdarray, MatrixNdarray)):
+        raise TypeError("Expected a dense Forge ndarray")
+    _check_dense(array)
+    capsule = _ti_core._torch_cuda_array_capsule(prog, array.arr, device.index)
+    tensor = torch.from_dlpack(capsule)
+    if tensor.untyped_storage().resizable():
+        raise RuntimeError("Expected fixed DLPack storage for a Forge CUDA view")
+    return tensor
+
+
+def _check_dense(array):
+    array._check_runtime()
+    if array.grad is not None or array._runtime_affine_exemplar or array._graph_runtime_affine_exemplar:
+        raise TypeError("Expected a dense Forge ndarray without gradients")
+
+
 @contextmanager
 def torch_cuda_access(*tensors):
     """Order a Torch operation between ordinary Forge CUDA submissions.
 
-    Use Torch-owned tensors on the active device. Enqueue all external work
+    Use Torch-owned tensors or Forge CUDA views. Enqueue all external work
     on the current Torch stream inside the scope. On exit the Forge default
     stream waits for that work, including on exceptions. No host wait.
     """
@@ -147,9 +176,7 @@ class _Layout:
                 bindings.append((slot, value, shape[:rank]))
                 value.record_stream(default)
             elif isinstance(value, (ScalarNdarray, VectorNdarray, MatrixNdarray)):
-                value._check_runtime()
-                if value.grad is not None or value._runtime_affine_exemplar or value._graph_runtime_affine_exemplar:
-                    raise TypeError("Expected a dense Forge ndarray without gradients")
+                _check_dense(value)
                 signature.append((kernel.mapper._make_cache_key(value.element_type), len(value.shape)))
                 bindings.append((slot, value, None))
             else:
@@ -176,6 +203,10 @@ class _Layout:
         for slot, value, shape in bindings:
             if shape is None:
                 context.set_arg_ndarray(slot, value.arr)
+                if ranges is not None and hasattr(_ti_core, "_cuda_ndarray_span"):
+                    ptr, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
+                    if size:
+                        ranges.append((ptr, ptr + size, True))
             else:
                 ptr, size = value.data_ptr(), value.nbytes
                 context._set_arg_cuda_array(slot, ptr, size, shape)
@@ -239,7 +270,7 @@ def _launch_batch(commands, pipeline):
 
 
 class _TorchCudaPipeline:
-    """One group of stages. Only events and address ranges survive a stage."""
+    """Track stage events, byte ranges and outstanding foreign storage loans."""
 
     def __init__(self, owner, default):
         self._owner = owner
@@ -250,6 +281,7 @@ class _TorchCudaPipeline:
         self._sequence = 0
         self._seen = {}
         self._history = {}
+        self._loans = {}
         self._tails = {}
         self._busy = False
 
@@ -279,6 +311,7 @@ class _TorchCudaPipeline:
         done = {seq for seq, event in events.items() if event.query()}
         if done:
             self._history = {span: stamp for span, stamp in self._history.items() if stamp[0] not in done}
+            self._loans = {span: loan for span, loan in self._loans.items() if span in self._history}
 
     @contextmanager
     def _stage(self, stream, ranges):
@@ -368,12 +401,24 @@ class _TorchCudaPipeline:
                 for tensor in tensors:
                     self._track(tensor, device, stream, write, ranges, torch)
             with self._stage(stream, ranges):
+                if stream.cuda_stream != self._default.cuda_stream:
+                    # record_stream protects Torch allocator blocks only. A
+                    # DLPack storage owns the independent CUDA lease instead.
+                    # Keep the storage, not its mutable Tensor wrapper, until
+                    # completion or a return edge to the deallocation stream.
+                    for tensors, write in ((reads, False), (writes, True)):
+                        for tensor in tensors:
+                            storage = tensor.untyped_storage()
+                            if not storage.resizable() and tensor.nbytes:
+                                ptr = tensor.data_ptr()
+                                self._loans[stream.cuda_stream, ptr, ptr + tensor.nbytes, write] = storage
                 yield device, ranges
 
     def _close(self):
         self._thread = None
         self._wait(self._default, self._tails)
         self._history.clear()
+        self._loans.clear()
         self._tails.clear()
 
 

@@ -1,0 +1,177 @@
+"""Torch aliases of ordinary Forge CUDA arrays, including after owner retirement."""
+
+import gc
+from threading import Thread
+import weakref
+
+import pytest
+
+import taichi_forge as ti
+from taichi_forge._lib import core
+from taichi_forge.lang import impl
+from tests import test_utils
+
+
+def _torch():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires Torch CUDA")
+    return torch
+
+
+def _view(array):
+    try:
+        return ti.interop.torch_cuda_view(array)
+    except ValueError as exc:
+        if "stream-ordered runtime storage" in str(exc):
+            pytest.skip("requires CUDA stream-ordered allocations")
+        raise
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_view_reuses_native_storage_and_tracks_element_shape():
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["forge_ndarray_export"]
+    for dtype, expected in (
+        (ti.f16, torch.float16), (ti.f32, torch.float32), (ti.f64, torch.float64),
+        (ti.i8, torch.int8), (ti.i16, torch.int16), (ti.i32, torch.int32),
+        (ti.i64, torch.int64), (ti.u8, torch.uint8),
+    ):
+        a = ti.ndarray(dtype, (2, 3))
+        t = _view(a)
+        assert t.dtype == expected and t.shape == (2, 3)
+        assert t.data_ptr() == impl.get_runtime().prog.get_ndarray_data_ptr_as_int(a.arr)
+        assert not t.untyped_storage().resizable()
+        t.fill_(7)
+        assert (a.to_numpy() == 7).all()
+    for dtype, shape in ((ti.math.vec3, (5, 3)), (ti.types.matrix(2, 3, ti.f32), (5, 2, 3))):
+        a = ti.ndarray(dtype, 5)
+        t = _view(a)
+        assert t.is_contiguous() and tuple(t.shape) == shape
+        t.copy_(torch.arange(t.numel(), device="cuda", dtype=t.dtype).view(shape))
+        torch.testing.assert_close(torch.from_numpy(a.to_numpy()), t.cpu())
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_view_alias_outlives_owner_reset_and_replacement():
+    torch = _torch()
+    a = ti.ndarray(ti.i32, 64)
+    x = _view(a)
+    other = _view(a)
+    x.copy_(torch.arange(64, device="cuda", dtype=x.dtype))
+    assert x.data_ptr() == other.data_ptr()
+    alias = other[8:32].detach()
+    address = x.data_ptr()
+    ref = weakref.ref(a)
+    del a, x, other
+    gc.collect()
+    assert ref() is None
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    replacement = ti.ndarray(ti.i32, 64)
+    y = _view(replacement)
+    assert y.data_ptr() != address
+    y.fill_(-1)
+    torch.testing.assert_close(alias, torch.arange(8, 32, device="cuda", dtype=y.dtype))
+    alias.add_(9)
+    torch.testing.assert_close(y, torch.full_like(y, -1))
+    last = [alias]
+    del alias
+    thread = Thread(target=last.clear)
+    thread.start()
+    thread.join()
+    assert not last
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_view_pipeline_joins_native_and_torch_aliases_on_failure(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def fill(x: ti.types.ndarray(ti.f32, 1), val: ti.f32):
+        for i in x:
+            x[i] = val + i
+
+    @ti.kernel
+    def copy(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            y[i] = x[i]
+
+    a = ti.ndarray(ti.f32, 32)
+    first, second = _view(a), _view(a)
+    b = ti.ndarray(ti.f32, 32)
+    result = _view(b)
+    worker = torch.cuda.Stream()
+    default = torch.cuda.default_stream()
+    waits = []
+    wait = torch.cuda.Stream.wait_event
+
+    def trace(stream, event):
+        waits.append(stream.cuda_stream)
+        return wait(stream, event)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", trace)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        pipe.launch_batch([(fill, (a, 2.0))])
+        with pytest.raises(LookupError, match="partial"):
+            with torch.cuda.stream(worker), pipe.access(reads=(first[:16],), writes=(second[16:],)):
+                torch.cuda._sleep(1000000)
+                second[16:].copy_(first[:16].softmax(dim=0))
+                raise LookupError("partial")
+        waits.clear()
+        pipe.launch_batch([(copy, (a, b)), (fill, (a, -10.0))])
+        assert waits == [default.cuda_stream]
+    left = torch.arange(2, 18, device="cuda", dtype=torch.float32)
+    torch.testing.assert_close(result, torch.cat((left, left.softmax(0))))
+    torch.testing.assert_close(first, torch.arange(-10, 22, device="cuda", dtype=torch.float32))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_last_foreign_alias_cannot_free_before_pipeline_return():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    a = ti.ndarray(ti.i32, 8192)
+    alias = _view(a)[4:].detach()
+    alias.fill_(71)
+    out = torch.empty_like(alias)
+    ti.sync()
+    del a
+    gc.collect()
+    ref = weakref.ref(alias)
+    before = core.query_int64("cuda_async_free_calls")
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(worker), pipe.access(reads=(alias,), writes=(out,)):
+            torch.cuda._sleep(3000000)
+            out.copy_(alias)
+        del alias
+        assert ref() is None
+        assert core.query_int64("cuda_async_free_calls") == before
+    assert core.query_int64("cuda_async_free_calls") == before + 1
+    torch.testing.assert_close(out, torch.full_like(out, 71))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_view_refuses_grad_stale_capture_and_unqualified_storage():
+    torch = _torch()
+    with pytest.raises(TypeError, match="dense Forge"):
+        ti.interop.torch_cuda_view(torch.empty(8, device="cuda"))
+    with pytest.raises(TypeError, match="gradients"):
+        ti.interop.torch_cuda_view(ti.ndarray(ti.f32, 8, needs_grad=True))
+    with pytest.raises(TypeError, match="scalar type"):
+        ti.interop.torch_cuda_view(ti.ndarray(ti.u32, 8))
+    stale = ti.ndarray(ti.f32, 8)
+    with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=torch.cuda.Stream()):
+        with pytest.raises(RuntimeError, match="capture"):
+            ti.interop.torch_cuda_view(stale)
+        torch.empty(8, device="cuda").fill_(1)
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    with pytest.raises(RuntimeError, match="reset"):
+        ti.interop.torch_cuda_view(stale)
+
+
+@test_utils.test(arch=ti.cpu)
+def test_cuda_view_refuses_cpu_program():
+    pytest.importorskip("torch")
+    with pytest.raises(RuntimeError, match="CUDA"):
+        ti.interop.torch_cuda_view(ti.ndarray(ti.f32, 8))
