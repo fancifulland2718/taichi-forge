@@ -309,6 +309,33 @@ def test_unified_host_projection_preserves_external_bytecode_cache(tmp_path, mon
     assert (cached.read_bytes(), cached.stat().st_mtime_ns) == before
 
 
+def test_unified_declaration_publication_preserves_identical_pins(tmp_path):
+    import json
+    from taichi_forge.aot._unified_package import _publish_declarations
+    from taichi_forge_build._toolchain import source_records
+
+    stamp = dict(stamp=[2, 3], sha256="tool", forge_syntax_v1=["source", "capture"])
+    memo = {"tool.py": stamp}
+    reloaded = json.loads(json.dumps(memo, sort_keys=True))
+    assert json.dumps(source_records(memo)) == json.dumps(source_records(reloaded))
+
+    latest, staged, pin = (tmp_path / name for name in ("latest", "staged", "pin"))
+    data = b"x" * (1 << 20) + b"1"
+    latest.write_bytes(data)
+    pin.hardlink_to(latest)
+    staged.write_bytes(data)
+    _publish_declarations(staged, latest)
+    assert latest.samefile(pin)
+    # Equal length, with a difference after the first comparison block.
+    updated = data[:-1] + b"2"
+    staged.write_bytes(updated)
+    _publish_declarations(staged, latest)
+    assert latest.read_bytes() == updated and pin.read_bytes() == data
+    staged.write_bytes(data)
+    _publish_declarations(staged, latest)
+    assert latest.read_bytes() == data
+
+
 def test_incremental_catalog_publication_repairs_only_changed_files(tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package as producer
 

@@ -699,6 +699,23 @@ def _publish_cache_file(source, target):
                 temp.unlink(missing_ok=True)
 
 
+def _publish_declarations(source, target):
+    # A target-only switch can reuse every declaration. Keep the existing
+    # inode and its hard-linked frozen pins only after exact byte comparison.
+    try:
+        if source.stat().st_size == target.stat().st_size:
+            with source.open("rb") as new, target.open("rb") as old:
+                while True:
+                    block = new.read(1 << 20)
+                    if block != old.read(1 << 20):
+                        break
+                    if not block:
+                        return
+    except OSError:
+        pass
+    _publish_cache_file(source, target)
+
+
 def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
     directory = Path(cache_dir) / "unified"
     receipt = workspace / "portable-statistics.json"
@@ -731,7 +748,7 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
             record[field] = digest
         declarations = directory.parent / "portable" / "declarations"
         declarations.mkdir(parents=True, exist_ok=True)
-        _publish_cache_file(workspace / "portable-declarations.json", declarations / "latest.json")
+        _publish_declarations(workspace / "portable-declarations.json", declarations / "latest.json")
         if record.get("dependency_rows"):
             _publish_cache_file(workspace / "dependency-rows.json", directory / "dependency-rows.json")
         receipt.write_bytes(_bytes(record))
