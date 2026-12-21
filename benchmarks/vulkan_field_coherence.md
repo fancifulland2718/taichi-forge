@@ -18,6 +18,13 @@ may issue ordinary loads and still count as both reads and writes. The
 runtime always sees both effects for every atomic. Atomic instructions,
 memory barriers and dispatch ordering are unchanged.
 
+Vulkan random draws claim a reserved counter word with a device-scope
+atomic increment. A task using the global temporary buffer exclusively
+for this counter drops Coherent. Any other use of the temporary buffer
+in that task, including a dynamic loop bound or cross-task spill, keeps
+the previous policy on every alias. The dispatch still has read/write
+effects and the random sequence is unchanged.
+
 ## Mixed roots on Vulkan
 
 Codegen checks which scalar places each typed binding actually uses.

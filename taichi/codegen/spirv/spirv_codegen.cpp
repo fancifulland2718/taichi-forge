@@ -3547,8 +3547,8 @@ class TaskCodegen : public IRVisitor {
   void visit(RandStmt *stmt) override {
     spirv::Value val;
     mark_buffer_access(BufferType::GlobalTmps, BufferBind::kAccessReadWrite);
-    spirv::Value global_tmp =
-        get_buffer_value(BufferType::GlobalTmps, PrimitiveType::u32);
+    spirv::Value global_tmp = get_buffer_value(
+        BufferType::GlobalTmps, PrimitiveType::u32, /*random_counter=*/true);
     if (stmt->element_type()->is_primitive(PrimitiveTypeID::i32)) {
       val = ir_->rand_i32(global_tmp);
     } else if (stmt->element_type()->is_primitive(PrimitiveTypeID::u32)) {
@@ -6197,6 +6197,11 @@ class TaskCodegen : public IRVisitor {
       if (buffer.type == BufferType::Root &&
           !root_binding_needs_coherence(buffer, value.id))
         continue;
+      // init_random_function only increments a reserved word atomically.
+      // Any compiler temporary or runtime range bound disables this shortcut.
+      if (arch_ == Arch::vulkan && buffer.type == BufferType::GlobalTmps &&
+          random_counter_only_)
+        continue;
       const auto access = buffer_access_map_.find(buffer);
       if (buffer.type != BufferType::Args && buffer.type != BufferType::ArgPack &&
           buffer.type != BufferType::Rets && access != buffer_access_map_.end() &&
@@ -8080,7 +8085,12 @@ class TaskCodegen : public IRVisitor {
     ir_->store_variable(buf_ptr, val_bits);
   }
 
-  spirv::Value get_buffer_value(BufferInfo buffer, DataType dt) {
+  spirv::Value get_buffer_value(BufferInfo buffer,
+                                DataType dt,
+                                bool random_counter = false) {
+    // Include cache hits and other typed aliases of the same allocation.
+    if (buffer.type == BufferType::GlobalTmps && !random_counter)
+      random_counter_only_ = false;
     if ((dt->is_primitive(PrimitiveTypeID::i8) ||
          dt->is_primitive(PrimitiveTypeID::u8)) &&
         !caps_->get(DeviceCapability::spirv_has_int8_storage)) {
@@ -8495,6 +8505,7 @@ class TaskCodegen : public IRVisitor {
                      BufferInfoTypeTupleHasher>
       buffer_binding_map_;
   std::unordered_map<BufferInfo, uint32_t, BufferInfoHasher> buffer_access_map_;
+  bool random_counter_only_{true};
   std::unordered_map<int, uint32_t> dense_place_access_;
   std::unordered_set<BufferInfo, BufferInfoHasher> coherent_roots_;
   std::unordered_set<BufferInfo, BufferInfoHasher> unknown_access_roots_;
