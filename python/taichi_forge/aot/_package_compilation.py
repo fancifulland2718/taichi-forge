@@ -27,7 +27,9 @@ class PackageCompilation(FunctionLibrary):
 
     # Bound both lookup work for a typed call and extra native definitions
     # across the whole build, counting shared descendants only once.
-    _prior_choice_limit = 4
+    # Keep enough choices for a second traversal of a small product of
+    # static flags without letting one identity consume the whole budget.
+    _prior_choice_limit = 16
     _prior_definition_limit = 64
 
     def __init__(self, *, portable=False):

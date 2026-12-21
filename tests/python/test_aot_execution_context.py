@@ -290,7 +290,7 @@ def test_same_vulkan_task_name_can_have_different_payloads(tmp_path):
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False, compile_tier="full")
-@pytest.mark.parametrize("definition_limit, max_live", [(4, 6), (64, 10)])
+@pytest.mark.parametrize("definition_limit, max_live", [(4, 6), (64, 34)])
 def test_portable_helper_history_counts_descendants_and_survives_failed_capture(
     tmp_path, monkeypatch, definition_limit, max_live
 ):
@@ -307,7 +307,7 @@ def test_portable_helper_history_counts_descendants_and_survives_failed_capture(
             def __init__(self, bias):
                 self.bias = bias
                 scope = ti.experimental.ResourceScope(self)
-                scope.static('bias', choices=tuple(range(16)))
+                scope.static('bias', choices=tuple(range(32)))
                 scope.out = scope.field(ti.i32, shape=1)
 
             @ti.func
@@ -367,12 +367,17 @@ def test_portable_helper_history_counts_descendants_and_survives_failed_capture(
         assert all(not native._definition_retired() for native in first)
         emit(0, "retry")
         assert calls == {"leaf": 2, "parent": 2}
-        for bias in range(2, 12):
-            # Two current definitions plus up to four prior pairs, also
+        for bias in range(2, 22):
+            # Two current definitions plus up to sixteen prior pairs, also
             # limited by the budget for transitive definitions.
             live = emit(bias, "first")
             assert len(live) <= max_live
         assert len(live) == max_live
+        # A second traversal can reach the same choice after fifteen
+        # intervening variants, if the transitive budget permits.
+        before = calls.copy()
+        emit(6, "retry")
+        assert calls - before == ({} if definition_limit == 64 else {"leaf": 1, "parent": 1})
         assert all(native._definition_retired() for native in first)
         before = calls.copy()
         last = emit(0, "retry_after_eviction")
