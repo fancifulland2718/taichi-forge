@@ -36546,9 +36546,20 @@ def test_frozen_upstream_body_reuses_downstream_kernel(tmp_path, monkeypatch):
             assert "[AOT producer]" not in run.stderr
         with zipfile.ZipFile(output / "code.tcm") as archive:
             code[name] = json.loads(archive.read("unified_llvm.json"))["entries"]
-        receipts = json.loads((cache / "portable/declarations/latest.json").read_bytes())
+        declaration_file = cache / "portable/declarations/latest.json"
+        if name == "back":
+            # A restored tree has its own pinned rejection proofs. The live
+            # producer still describes the last actual compilation.
+            from taichi_forge_build import FrozenBuildCache
+
+            restored = FrozenBuildCache(tmp_path / "frozen", inputs=[src], toolchain=[], settings="pipeline",
+                                        unified_library=(src, cache))
+            assert restored.is_recorded_output(output)
+            assert Path(restored.last["producer_output"]) == tmp_path / "seed"
+            _, declaration_file = restored._producer_inputs()
+        receipts = json.loads(declaration_file.read_bytes())
         rejections[name] = {digest for group in receipts["rejections"].values() for digest in group}
-        if name in ("edited", "back"):
+        if name == "edited":
             stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
             assert stats["rebuilt_kernel"] == "pipeline.Pipeline.write"
         with Runtime("cpu") as runtime, load_package(runtime, output) as package:

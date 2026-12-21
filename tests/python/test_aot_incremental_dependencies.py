@@ -261,3 +261,79 @@ def test_helper_declaration_proof_rejects_other_changes(tmp_path):
     assert private_helpers(tmp_path, manifest, names)
     scope.pop()  # Legacy receipts have no proof for helper additions.
     assert classify(update) is None
+
+
+def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch):
+    import subprocess
+
+    from taichi_forge_build import FrozenBuildCache
+
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    helper = src / "switch_ops.py"
+    for name, expr in (("switch_first", "adjust(x)"), ("switch_second", "adjust(x) * 2"),
+                       ("switch_peer", "x - 1")):
+        (src / (name + ".py")).write_text(
+            "import taichi_forge as ti\nfrom switch_ops import adjust\n"
+            "@ti.kernel\ndef run(x: ti.i32) -> ti.i32:\n    return " + expr + "\n"
+        )
+
+    def export(label, offset, directory=cache):
+        helper.write_text("import taichi_forge as ti\n@ti.func\ndef adjust(x):\n    return x + " + str(offset) + "\n")
+        modules = [importlib.import_module(name) for name in ("switch_first", "switch_second", "switch_peer")]
+        recipe = FrozenBuildCache(directory / "frozen", inputs=[src], toolchain=[], settings="switch",
+                                  unified_library=(src, directory))
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(modules, dest, arch=["x64"], source_root=src, files_only=True,
+                                  artifact_format="unified-bc-library", build_cache=recipe)
+        finally:
+            for path in src.glob("*.py"):
+                sys.modules.pop(path.stem, None)
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    original = export("original", 1)
+    assert export("changed", 3) != original
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("rollback launched a worker"))
+        assert export("rollback", 1) == original
+    edited = export("edited", 7)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["rebuilt_helpers"] == ["switch_ops.adjust"]
+    # The unchanged scalar ABI permits an implementation-only replacement.
+    assert stats["standalone_value_functions"] == ["switch_ops.adjust"]
+    assert stats["value_function_emissions"] == 1
+    assert not stats["rebuilt_kernels"] and not stats["unified_root_emissions"]
+    clean = export("clean", 7, tmp_path / "fresh")
+    # A clean build embeds the new helper directly. Incremental delivery
+    # routes the original symbols to that same typed implementation.
+    import hashlib
+    import zipfile
+    from pathlib import Path
+
+    def entries(files):
+        rows = json.loads(files[Path("package.json")])["base"]["entries"]
+        return {row["definition"]: symbol for symbol, row in rows.items()}
+
+    callers = {"switch_first.run", "switch_second.run"}
+    assert entries(edited) == entries(original)
+    assert entries(clean).keys() == entries(edited).keys() == callers | {"switch_peer.run"}
+    assert entries(clean)["switch_peer.run"] == entries(edited)["switch_peer.run"]
+    with zipfile.ZipFile(tmp_path / "edited/code.tcm") as incremental, zipfile.ZipFile(
+            tmp_path / "clean/code.tcm") as fresh:
+        name = "switch_ops.adjust"
+        (abi, digest), = json.loads(incremental.read("value_implementations.json"))[name].items()
+        body = incremental.read("value_functions/" + digest + ".bc")
+        assert hashlib.sha256(body).hexdigest() == digest
+        routes = json.loads(incremental.read("value_routes.json"))[name][abi]
+        assert list(routes.values()) == [sorted(entries(edited)[k] for k in callers)]
+        direct = json.loads(fresh.read("value_routes.json"))[name][abi]
+        assert direct == {digest: sorted(entries(clean)[k] for k in callers)}
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    for name, expected in (("rollback", 6), ("edited", 12), ("clean", 12)):
+        with Runtime("cpu") as runtime, load_package(runtime, tmp_path / name) as package:
+            assert package.module("switch_first").run(5) == expected
+            assert package.module("switch_second").run(5) == 2 * expected
+            assert package.module("switch_peer").run(5) == 4
