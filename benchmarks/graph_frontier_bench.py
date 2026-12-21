@@ -1,0 +1,263 @@
+"""Level-synchronous grid BFS with a device schedule and two consumers.
+
+The solver records every terminal state. An optional display counts reached
+cells before the next traversal resets them. A second exact reader makes
+that reduction mandatory. The masked control unrolls the same level kernels.
+"""
+import argparse
+import json
+import random
+from time import perf_counter_ns
+
+import numpy as np
+import taichi_forge as ti
+from taichi_forge.graph._graph import _queue_submission_snapshot
+
+S = ti.types.ndarray(ti.i32, ndim=0)
+V = ti.types.ndarray(ti.i32, ndim=1)
+
+
+@ti.kernel
+def reached(distance: V, total: S):
+    total[None] = 0
+    for i in distance:
+        if distance[i] < distance.shape[0]:
+            total[None] += 1
+
+
+@ti.kernel
+def save(total: S, generation: S, history: V):
+    history[4 * generation[None] + 3] = total[None]
+
+
+@ti.kernel
+def finish(generation: S, depth: S, active: S, status: S, history: V):
+    row = 4 * generation[None]
+    history[row] = depth[None]
+    history[row + 1] = active[None]
+    history[row + 2] = status[None]
+    generation[None] += 1
+
+
+def kernels(side):
+    size = side * side
+
+    @ti.kernel
+    def init(schedule: V, generation: S, distance: V, queue: V, counts: V,
+             depth: S, active: S, limit: S, status: S):
+        # 0 empty, 1 point, 2 stripe, 3 all cells, 4 point with capacity one.
+        kind = schedule[generation[None] % schedule.shape[0]]
+        limit[None] = ti.select(kind == 4, 1, size)
+        depth[None] = 0
+        status[None] = 0
+        counts[0] = 0
+        counts[1] = 0
+        for i in range(size):
+            distance[i] = size
+            if (kind == 3 or (kind == 2 and i % side == side // 2)
+                    or ((kind == 1 or kind == 4) and i == (side // 2) * (side + 1))):
+                distance[i] = 0
+                slot = ti.atomic_add(counts[0], 1)
+                queue[slot] = i
+        active[None] = counts[0]
+
+    @ti.kernel
+    def test(active: S, status: S, predicate: S):
+        predicate[None] = ti.cast(active[None] > 0 and status[None] == 0, ti.i32)
+
+    @ti.kernel
+    def expand(distance: V, queue: V, counts: V, depth: S, active: S, limit: S, status: S):
+        for i in range(size):
+            if i < active[None] and status[None] == 0:
+                current = depth[None] % 2
+                node = queue[size * current + i]
+                x, y = node // side, node % side
+                for dx, dy in ti.static(((1, 0), (-1, 0), (0, 1), (0, -1))):
+                    if 0 <= x + dx < side and 0 <= y + dy < side:
+                        adjacent = (x + dx) * side + y + dy
+                        if ti.atomic_min(distance[adjacent], depth[None] + 1) == size:
+                            slot = ti.atomic_add(counts[1 - current], 1)
+                            if slot < limit[None]:
+                                queue[size * (1 - current) + slot] = adjacent
+
+    @ti.kernel
+    def advance(counts: V, depth: S, active: S, limit: S, status: S):
+        if active[None] > 0 and status[None] == 0:
+            current = depth[None] % 2
+            counts[current] = 0
+            n = counts[1 - current]
+            active[None] = ti.min(n, limit[None])
+            status[None] = ti.cast(n > limit[None], ti.i32)
+            depth[None] += 1
+
+    return init, test, expand, advance
+
+
+def build(mode, ops, side, budget, schedule, steps):
+    init, test, expand, advance = ops
+    builder = ti.graph.GraphBuilder()
+    args = {}
+
+    def port(name, length=None):
+        args[name] = ti.ndarray(ti.i32, shape=() if length is None else length)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=int(length is not None))
+
+    plan = port("schedule", len(schedule))
+    generation, depth, active, limit, status = (port(key) for key in ("generation", "depth", "active", "limit", "status"))
+    size = side * side
+    distance, queue, counts = port("distance", size), port("queue", size * 2), port("counts", 2)
+    history = port("history", steps * 4)
+    args["schedule"].from_numpy(np.array(schedule, np.int32))
+    args["generation"].fill(0)
+    args["history"].fill(-1)
+    builder.dispatch(init, plan, generation, distance, queue, counts, depth, active, limit, status)
+
+    def level(sequence):
+        sequence.dispatch(expand, distance, queue, counts, depth, active, limit, status)
+        sequence.dispatch(advance, counts, depth, active, limit, status)
+
+    if mode in ("hand", "masked"):
+        for _ in range(budget):
+            level(builder)
+    else:
+        predicate = port("predicate")
+        condition = builder.create_sequential()
+        condition.dispatch(test, active, status, predicate)
+        body = builder.create_sequential()
+        level(body)
+        builder.while_loop(
+            condition, body, predicate=predicate, max_iterations=budget, counter=depth,
+            control_inputs=(active, status), carried_state=(distance, queue, counts, active, status),
+            name="frontier",
+        )
+    if mode not in ("hand", "control"):
+        total = builder.private_ndarray("total", ti.i32, ())
+        builder.dispatch(reached, distance, total)
+        builder.observe(generation, depth, active, status, total, name="display")
+        if mode == "reader":
+            builder.dispatch(save, total, generation, history)
+    builder.dispatch(finish, generation, depth, active, status, history)
+    graph = builder.compile()
+    return graph, graph.bind(args), args
+
+def reference(side, budget, kind):
+    x, y = np.indices((side, side))
+    d = np.abs(y - side // 2)
+    if kind in (1, 4):
+        d += np.abs(x - side // 2)
+    elif kind == 3:
+        d.fill(0)
+    elif kind == 0:
+        d.fill(side * side)
+    depth = 0 if kind == 0 else 1 if kind == 4 else min(int(d.max()) + 1, budget)
+    n = int(np.count_nonzero(d == depth))
+    return (depth, min(n, 1) if kind == 4 else n, int(kind == 4), int((d <= depth).sum())), np.where(
+        d <= depth, d, side * side
+    ).reshape(-1)
+
+
+def batch(case, start, length, period, samples):
+    graph, bound, _ = case
+    begin = perf_counter_ns()
+    for index in range(start, start + length):
+        capture = period > 0 and index % period == 0
+        if capture:
+            graph.request_observation()
+        ticket = graph.submit(bound, observations="requested" if period >= 0 else False)
+        if capture:
+            samples.append((index, ticket.sequence))
+    returned = perf_counter_ns()
+    ticket.wait()
+    complete = perf_counter_ns()
+    return ((returned - begin) / length / 1000, (complete - begin) / length / 1000, (complete - returned) / 1000)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
+    p.add_argument("--side", type=int, default=128)
+    p.add_argument("--budget", type=int, default=16)
+    p.add_argument("--samples", type=int, default=9)
+    p.add_argument("--rounds", type=int, default=16)
+    p.add_argument("--period", type=int, default=8)
+    p.add_argument("--schedule", choices=("mixed", "short", "long"), default="mixed")
+    a = p.parse_args()
+    if a.side < 4 or min(a.samples, a.rounds, a.budget) < 1 or a.period < 0:
+        p.error("use positive sizes, a side of at least four and a nonnegative period")
+    schedule = dict(mixed=[0, 1, 2, 3, 4, 2, 1, 0], short=[0, 3, 4, 0], long=[1, 2])[a.schedule]
+    refs = [reference(a.side, a.budget, k) for k in schedule]
+    ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
+    ops = kernels(a.side)
+    modes = ["hand", "control", "masked", "probe", "reader"]
+    cases, times, rows = {}, {}, {}
+    steps = 2 + a.samples * a.rounds
+    for mode in modes:
+        start = perf_counter_ns()
+        cases[mode] = build(mode, ops, a.side, a.budget, schedule, steps + len(schedule) + 1)
+        rows[mode] = dict(build_ms=(perf_counter_ns() - start) / 1e6)
+        times[mode] = []
+        rows[mode]["cold_us"] = batch(cases[mode], 0, 1, -1, [])[1]
+        capture = mode not in ("hand", "control") and a.period > 0
+        duration = batch(cases[mode], 1, 1, 1 if capture else -1, [])[1]
+        if capture:
+            rows[mode]["first_capture_us"] = duration
+            first = cases[mode][0].poll_observations()
+            assert first.values["display"]["generation"] == 1
+    rng = random.Random(217)
+    for n in range(a.samples):
+        rng.shuffle(modes)
+        for mode in modes:
+            marked = []
+            period = -1 if mode in ("hand", "control") else a.period
+            times[mode].append(batch(cases[mode], 2 + n * a.rounds, a.rounds, period, marked))
+            if marked:
+                # The comparison requires identical last samples. Fail the
+                # run if the observer fell behind on either implementation.
+                sample = cases[mode][0].poll_observations()
+                generation, sequence = marked[-1]
+                assert sample.sequence == sequence
+                display = sample.values["display"]
+                assert display["generation"] == generation
+                assert tuple(display[key] for key in ("depth", "active", "status", "total")) == refs[generation % len(refs)][0]
+
+    for mode, (graph, bound, args) in cases.items():
+        row = rows[mode]
+        row["p50"], row["p95"] = np.percentile(times[mode], (50, 95), axis=0).tolist()
+        stats = graph.execution_stats()
+        m = stats.memory
+        row.update(path=stats.execution_path, leases=m.workspace_lane_acquisitions, waits=m.internal_storage_waits,
+                   slots=m.observation_arena_slots, host=m.observation_host_readback_bytes, known=m.persistent_bytes)
+        if mode not in ("hand", "control"):
+            row.update(graph.latest_observation_stats())
+        assert args["generation"][None] == steps
+        # Dedicated counter window. Validate the entire distance field after each shape.
+        start = ti.runtime.stats().synchronization.backend_waits
+        queue = _queue_submission_snapshot()
+        ticket = graph.submit(bound, observations=False)
+        returned = ti.runtime.stats().synchronization.backend_waits
+        ticket.wait()
+        ended = ti.runtime.stats().synchronization.backend_waits
+        after = _queue_submission_snapshot()
+        if queue is not None:
+            row["queue"] = {key: after[key] - value for key, value in queue.items()}
+        if None not in (start, returned, ended):
+            row.update(submit_waits=returned - start, tail_waits=ended - returned)
+        for generation in range(steps + 1, steps + len(schedule) + 1):
+            ref, field = refs[generation % len(refs)]
+            ticket = graph.submit(bound, observations=mode not in ("hand", "control"))
+            ticket.wait()
+            np.testing.assert_array_equal(args["distance"].to_numpy(), field)
+            if mode not in ("hand", "control"):
+                display = ticket.observations()["display"]
+                assert display["generation"] == generation
+                assert tuple(display[key] for key in ("depth", "active", "status", "total")) == ref
+        records = args["history"].to_numpy().reshape(-1, 4)
+        expected = np.array([refs[i % len(refs)][0] for i in range(len(records))])
+        if mode != "reader":
+            expected[:, 3] = -1
+        np.testing.assert_array_equal(records, expected)
+    print(json.dumps(dict(config=vars(a), rows=rows), indent=2))
+
+
+if __name__ == "__main__":
+    main()
