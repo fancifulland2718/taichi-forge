@@ -16,6 +16,22 @@ import taichi_forge as ti
 from graph_frontier_bench import batch, build, kernels, reference
 
 
+def counters():
+    stats = ti.runtime.stats()
+    return dict(
+        backend_submissions=stats.submission.graph_backend_submissions,
+        completion_waits=stats.synchronization.completion_waits,
+        completion_polls=stats.synchronization.completion_polls,
+        backend_waits=stats.synchronization.backend_waits,
+        program_syncs=stats.synchronization.program_syncs,
+        captures=stats.graph.captures,
+        recaptures=stats.graph.recaptures,
+        replays=stats.graph.replays,
+        fallbacks=stats.graph.ordinary_fallbacks,
+        device_to_host_bytes=stats.transfer.device_to_host_bytes,
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--side", type=int, default=128)
@@ -26,6 +42,8 @@ def main():
     p.add_argument("--schedule", choices=("mixed", "short", "long", "phases"), default="mixed")
     p.add_argument("--reader", action="store_true")
     p.add_argument("--device-range", action="store_true")
+    p.add_argument("--counters", action="store_true",
+                   help="Collect per-mode counter deltas in a separate run from timing comparisons")
     a = p.parse_args()
     if min(a.budget, a.rounds, a.samples) < 1 or a.side < 4 or a.period < 0:
         p.error("use positive sizes, a side of at least four and a nonnegative period")
@@ -70,10 +88,18 @@ def main():
         rng.shuffle(modes)
         for mode in modes:
             marked = []
+            if a.counters:
+                before = counters()
             start = perf_counter_ns()
             timing = batch(cases[mode], 2 + i * a.rounds, a.rounds, a.period, marked)
             sample = cases[mode][0].poll_observations() if marked else None
             cycle = (perf_counter_ns() - start) / a.rounds / 1000
+            if a.counters:
+                # Only this variant is active between the two snapshots.
+                totals = rows[mode].setdefault("counters", {})
+                for key, value in counters().items():
+                    if value is not None and before[key] is not None:
+                        totals[key] = totals.get(key, 0) + value - before[key]
             times[mode].append((*timing, cycle))
             if marked:
                 index, sequence = marked[-1]
