@@ -149,6 +149,103 @@ def test_discard_wait_leaves_submission_and_other_slots_available():
     pool.close()
 
 
+@pytest.mark.parametrize("wait", [False, True])
+def test_discarded_slots_follow_submission_not_lease_or_discard_order(wait):
+    pool, module = _pool(65)
+    leases = [pool.acquire() for _ in module.calls]
+    order = [37, *range(37), *range(38, 65)]
+    for index in order:
+        leases[index].submit()
+    for index in reversed(order):
+        leases[index].discard()
+    try:
+        if not wait:
+            with pytest.raises(WorkspaceBusyError, match="in flight"):
+                pool.acquire()
+            assert sum(call.ticket.queries for call in module.calls) == 1
+        module.calls[37].ticket.complete.set()
+        first = pool.acquire(wait=wait)
+        assert first.index == 37
+        assert all(not call.ticket.waiting.is_set() for call in module.calls[:37])
+        assert sum(call.ticket.queries for call in module.calls) == (0 if wait else 2)
+        with pytest.raises(RuntimeError, match="released"):
+            leases[37].submit()
+        for call in module.calls:
+            call.ticket.complete.set()
+        rest = [pool.acquire() for _ in order[1:]]
+        assert [item.index for item in rest] == order[1:]
+        assert all(call.ticket.closed for call in module.calls)
+        first.release()
+        for item in rest:
+            item.release()
+    finally:
+        for call in module.calls:
+            call.ticket.complete.set()
+        pool.close()
+
+
+def test_waiter_does_not_hide_a_late_discard_of_an_earlier_submission():
+    pool, module = _pool(2)
+    early, late = pool.acquire().submit(), pool.acquire().submit()
+    late.discard()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        waiting = executor.submit(pool.acquire, wait=True)
+        try:
+            assert module.calls[1].ticket.waiting.wait(2)
+            module.calls[0].ticket.complete.set()
+            early.discard()
+            lease = executor.submit(pool.acquire).result(timeout=2)
+            assert lease.index == 0
+            with pytest.raises(WorkspaceBusyError, match="reclaiming"):
+                pool.acquire()
+        finally:
+            module.calls[1].ticket.complete.set()
+        other = waiting.result(timeout=2)
+        assert other.index == 1
+    lease.release()
+    other.release()
+    pool.close()
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_reverse_discard_propagates_earliest_failed_submission(wait):
+    pool, module = _pool(2)
+    first, second = pool.acquire().submit(), pool.acquire().submit()
+    second.discard()
+    first.discard()
+    error = module.calls[0].ticket.error = ValueError("earlier failure")
+    module.calls[1].ticket.complete.set()
+    with pytest.raises(ValueError, match="earlier failure"):
+        pool.acquire(wait=wait)
+    with pytest.raises(RuntimeError, match="pool failed") as failed:
+        pool.acquire()
+    assert failed.value.__cause__ is error
+    with pytest.raises(ValueError, match="earlier failure"):
+        pool.close()
+    assert all(call.ticket.closed for call in module.calls)
+    pool.close()
+
+
+def test_close_drains_a_reserved_discard_before_retiring_its_ticket():
+    pool, module = _pool(1)
+    pool.acquire().submit().discard()
+    ticket = module.calls[0].ticket
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        waiting = executor.submit(pool.acquire, wait=True)
+        assert ticket.waiting.wait(2)
+        closing = executor.submit(pool.close)
+        try:
+            with pool._lock:
+                assert pool._reclaimed.wait_for(lambda: pool._closed, timeout=2)
+            assert not ticket.closed
+        finally:
+            ticket.complete.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            waiting.result(timeout=2)
+        closing.result(timeout=2)
+    assert ticket.closed and module.calls[0].closed
+
+
 def test_prepare_failure_retires_created_calls_and_partial_arrays():
     module = _Module(fail_prepare=2)
     with pytest.raises(ValueError, match="injected prepare"):
@@ -435,6 +532,20 @@ def test_complete_workspaces_keep_private_state_gradients_and_terminal(tmp_path)
                         lease.release()
                     assert wide.info["array_bytes"] == 65 * 4 * 4
                     assert module.kernel("square")._handle == shared_kernel
+            # Discard in reverse order. Only the earlier submission has
+            # been observed complete. Its slot must be immediately reusable,
+            # regardless of whether the second submission has caught up.
+            with module.prepare_workspace_pool("step", 2, arrays=specs) as pair:
+                pair.initialize()
+                early, late = pair.acquire().submit(), pair.acquire().submit()
+                early.wait()
+                expected = early.index
+                late.discard()
+                early.discard()
+                with pair.acquire() as replacement:
+                    assert replacement.index == expected
+                    replacement.submit().wait()
+                    assert _values(replacement, "dx")[0] == 4
             # Closing a module invalidates its prepared work, preserving safe
             # cleanup of a pool whose slots have already been acquired.
             pool = module.prepare_workspace_pool("step", 1, arrays=specs)
