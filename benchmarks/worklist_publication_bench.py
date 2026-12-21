@@ -132,8 +132,15 @@ def main():
     for mode, (graph, args, _, handle) in cases.items():
         row = rows[mode]
         before = _queue_submission_snapshot()
-        graph.submit(args).wait()
+        initial_waits = ti.runtime.stats().synchronization.backend_waits
+        ticket = graph.submit(args)
+        submitted_waits = ti.runtime.stats().synchronization.backend_waits
+        ticket.wait()
+        completed_waits = ti.runtime.stats().synchronization.backend_waits
         after = _queue_submission_snapshot()
+        if None not in (initial_waits, submitted_waits, completed_waits):
+            row["submit_backend_waits"] = submitted_waits - initial_waits
+            row["tail_backend_waits"] = completed_waits - submitted_waits
         if before is not None and after is not None:
             row["device_window"] = {k: after[k] - v for k, v in before.items()}
         stats = graph.execution_stats()

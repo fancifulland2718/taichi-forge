@@ -4,7 +4,8 @@ Run next to graph_mpm_replay_bench.py. The probe reduces mass and vertical
 momentum after G2P. Compare reading the live grid before clearing it with
 copying the grid, clearing it and reading the copy. Producer time includes
 consumer work inside the loop (each ticket in exact, polling every eight
-steps in slow, no polling until the end in latest and snapshot). Completion
+steps in slow, no polling until the end in latest and snapshot). The
+hold_last control drops all but the newest exact ticket by hand. Completion
 time includes a final ticket wait. Tail time is per batch, not per step.
 """
 
@@ -83,15 +84,18 @@ def build(mode, kernels, particles, size):
     if mode not in ("off", "manual"):
         builder.observe(*readings, name="probe")
     graph = builder.compile()
-    return graph, graph.bind(bindings), bindings
+    return graph, graph.bind(bindings), bindings, []
 
 
 def run(case, mode, rounds):
-    graph, binding, arrays = case
+    graph, binding, _, retained = case
     start = perf_counter_ns()
     for step in range(rounds):
         if mode in ("off", "manual"):
             ticket = graph.submit(binding)
+        elif mode == "hold_last":
+            ticket = graph.submit(binding)
+            retained[:] = [ticket]
         elif mode == "exact":
             ticket = graph.submit(binding)
             ticket.observations()
@@ -104,8 +108,6 @@ def run(case, mode, rounds):
     end = perf_counter_ns()
     ticket.wait()
     done = perf_counter_ns()
-    if mode != "off":
-        assert np.isfinite(float(arrays["vertical"][None]))
     return [(end - start) / 1000 / rounds, (done - start) / 1000 / rounds, (done - end) / 1000]
 
 
@@ -121,7 +123,7 @@ def main():
         p.error("choose positive counts and a grid side of at least 80")
     ti.init(arch=getattr(ti, args.arch), enable_fallback=False, offline_cache=False)
     kernels = _make_kernels(ti, args.particles, args.grid)
-    modes = ["off", "manual", "exact", "slow", "latest", "snapshot"]
+    modes = ["off", "manual", "exact", "hold_last", "slow", "latest", "snapshot"]
     cases = {mode: build(mode, kernels, args.particles, args.grid) for mode in modes}
     samples = {mode: [] for mode in modes}
     cold = {mode: run(cases[mode], mode, 1)[1] for mode in modes}
@@ -133,7 +135,7 @@ def main():
     steps = 1 + args.rounds * args.samples
     rows = {}
     expected_mass = args.particles * (0.5 / args.grid) ** 2
-    for mode, (graph, _, arrays) in cases.items():
+    for mode, (graph, _, arrays, retained) in cases.items():
         row = rows[mode] = {
             "cold_us": cold[mode],
             "p50_producer_complete_tail_us": np.median(samples[mode], axis=0).tolist(),
@@ -143,9 +145,15 @@ def main():
         memory = graph.execution_stats().memory
         row.update(
             slots=memory.observation_arena_slots,
+            observation_bytes=memory.persistent_observation_bytes,
+            persistent_bytes=memory.persistent_bytes,
             waits=memory.observation_arena_waits,
             host_bytes_before_drain=memory.observation_host_readback_bytes,
         )
+        if mode == "hold_last":
+            observed = retained.pop().observations()["probe"]
+            assert observed["generation"] == steps
+            np.testing.assert_allclose(observed["total"], expected_mass, rtol=2e-4)
         if mode in ("latest", "slow", "snapshot"):
             sample = graph.poll_observations()
             if sample is None:
@@ -163,6 +171,7 @@ def main():
             assert arrays["generation"][None] == steps
             np.testing.assert_allclose(arrays["total"][None], expected_mass, rtol=2e-4)
             row["vertical"] = float(arrays["vertical"][None])
+            assert np.isfinite(row["vertical"])
         for name in ("velocity", "mass"):
             assert np.count_nonzero(arrays[name].to_numpy()) == 0
         x = arrays["x"].to_numpy()
