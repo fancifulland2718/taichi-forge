@@ -171,8 +171,10 @@
       CACHE_VALUE(std::string("vulkan-dense-readonly-bindings-v2"));
       CACHE_VALUE(std::string("vulkan-dense-native-atomics-v1"));
       CACHE_VALUE(std::string("vulkan-dense-typed-effects-v1"));
-      if (!config.advanced_optimization && !config.debug && config.opt_level > 0)
+      if (!config.advanced_optimization && !config.debug && config.opt_level > 0) {
         CACHE_VALUE(std::string("vulkan-dense-read-reuse-v1"));
+        CACHE_VALUE(std::string("vulkan-local-address-cse-no-rand-v1"));
+      }
       CACHE_VALUE(std::string("vulkan-packed-word-effects-v1"));
       if (config.fast_math && !config.advanced_optimization)
         CACHE_VALUE(std::string("vulkan-dense-tensor-zero-v1"));

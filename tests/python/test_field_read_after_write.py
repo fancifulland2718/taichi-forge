@@ -348,6 +348,71 @@ def test_dense_output_alias_coherence(tmp_path, indirect):
     assert protected == (stores if indirect else stores & loads)
 
 
+@pytest.mark.parametrize("randomized", [False, True])
+@test_utils.test(arch=ti.vulkan, compile_tier="fast", advanced_optimization=False, offline_cache=False)
+def test_dense_index_reuse(tmp_path, randomized):
+    n = 256
+    x, y = ti.field(ti.f32, n), ti.field(ti.f32, n)
+
+    @ti.kernel
+    def fill():
+        for i in range(n):
+            bias = 13.625
+            if ti.static(randomized):
+                bias += ti.random()
+            x[(i * 13 + 5) & 255] = ti.cast(i, ti.f32) + bias
+            y[(i * 13 + 5) & 255] = ti.cast(i, ti.f32) - 13.625
+
+    fill()
+    a = np.arange(n)
+    idx = (a * 13 + 5) & 255
+    delta = x.to_numpy()[idx] - (a + 13.625)
+    if randomized:
+        assert np.all((delta >= 0) & (delta <= 1)) and np.any(delta > 0)
+    else:
+        np.testing.assert_array_equal(delta, 0)
+    np.testing.assert_array_equal(y.to_numpy()[idx], a - 13.625)
+    module = ti.aot.Module(ti.vulkan)
+    module.add_kernel(fill)
+    module.save(str(tmp_path))
+    (path,) = tmp_path.glob("fill*.spv")
+    ops = list(_instructions(path))
+    # The two fields still require different stores. Only the integer
+    # expression forming the common index can share an SSA value.
+    thirteen = {a[1] for op, a in ops if op == 43 and len(a) == 3 and a[2] == 13}
+    multiplies = sum(op == 132 and bool(thirteen.intersection(a[2:])) for op, a in ops)
+    assert multiplies == (2 if randomized else 1)
+    assert sum(op == 62 for op, _ in ops) >= 2
+
+
+@test_utils.test(
+    arch=ti.vulkan, compile_tier="fast", advanced_optimization=False, offline_cache=False, fast_math=False
+)
+def test_dense_index_reuse_preserves_bits_and_branches():
+    n = 257
+    result = ti.Vector.field(4, ti.u32, n)
+
+    @ti.kernel
+    def fill():
+        for i in range(n):
+            j = (i * 13 + 5) % n
+            value = ti.u32(0)
+            if i & 1:
+                value = ti.cast((i * 13 + 5) % n, ti.u32)
+            else:
+                value = ti.cast((i * 13 + 7) % n, ti.u32)
+            result[j] = ti.Vector([ti.bit_cast(0.0, ti.u32), ti.bit_cast(-0.0, ti.u32), value, ti.u32(0xFFFFFFFF)])
+
+    fill()
+    a = np.arange(n)
+    idx = (a * 13 + 5) % n
+    values = result.to_numpy()[idx]
+    np.testing.assert_array_equal(values[:, 0], 0)
+    np.testing.assert_array_equal(values[:, 1], 0x80000000)
+    np.testing.assert_array_equal(values[:, 2], np.where(a & 1, idx, (idx + 2) % n))
+    np.testing.assert_array_equal(values[:, 3], 0xFFFFFFFF)
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_dense_coherence_binding_budget(tmp_path):
     n = 64

@@ -712,13 +712,15 @@ class Simplify : public IRVisitor {
 
 const PassID FullSimplifyPass::id = "FullSimplifyPass";
 
-// Cheap value numbering after LLVM access lowering in the non-advanced pipeline.
+// Cheap value numbering after access lowering in the non-advanced pipeline.
 // Access lowering emits the same address/activation chain for each component.
 // Leaving those copies to LLVM also leaves repeated activation code for the
 // CUDA driver to compile. Rewrite operands as we walk the SSA def-use order,
 // rather than searching the whole IR for every eliminated statement.
 class LocalCSE : public BasicStmtVisitor {
  private:
+  bool vulkan_;
+
   static uint64 constant_bits(const ConstStmt *stmt) {
     uint64 bits = 0;
     // f16 constants are stored as f32; narrower integer constructors need not
@@ -777,7 +779,41 @@ class LocalCSE : public BasicStmtVisitor {
     }
   }
 
-  static bool eligible(Stmt *stmt) {
+  // Limit Vulkan sharing to dense address formation, a small set of index
+  // arithmetic and common scalar literals. Avoid lengthening the live ranges
+  // of floating-point computations or merging sparse activation operations.
+  static bool vulkan_eligible(Stmt *stmt) {
+    if (auto *lookup = stmt->cast<SNodeLookupStmt>())
+      return lookup->snode->is_path_all_dense && !lookup->snode->is_bit_level;
+    if (auto *ch = stmt->cast<GetChStmt>())
+      return ch->output_snode && ch->output_snode->is_path_all_dense &&
+             !ch->output_snode->is_bit_level && !ch->is_bit_vectorized;
+    if (stmt->is<GetRootStmt>() || stmt->is<LinearizeStmt>())
+      return true;
+    const bool index = stmt->ret_type == PrimitiveType::i32 ||
+                       stmt->ret_type == PrimitiveType::u32;
+    if (stmt->is<ConstStmt>())
+      return index || stmt->ret_type == PrimitiveType::f32;
+    auto *binary = stmt->cast<BinaryOpStmt>();
+    if (!index || !binary)
+      return false;
+    switch (binary->op_type) {
+      case BinaryOpType::add:
+      case BinaryOpType::sub:
+      case BinaryOpType::mul:
+      case BinaryOpType::bit_and:
+      case BinaryOpType::bit_shl:
+      case BinaryOpType::bit_shr:
+      case BinaryOpType::bit_sar:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  bool eligible(Stmt *stmt) const {
+    if (vulkan_)
+      return vulkan_eligible(stmt);
     if (auto lookup = stmt->cast<SNodeLookupStmt>()) {
       // A read of an inactive sparse node can return a different pointer after
       // activation. Only activating (idempotent) or dense lookups are reusable.
@@ -793,7 +829,7 @@ class LocalCSE : public BasicStmtVisitor {
   }
 
  public:
-  LocalCSE() {
+  explicit LocalCSE(bool vulkan) : vulkan_(vulkan) {
     invoke_default_visitor = true;
   }
 
@@ -829,9 +865,14 @@ class LocalCSE : public BasicStmtVisitor {
     }
   }
 
-  static bool run(IRNode *root) {
+  static bool run(IRNode *root, bool vulkan) {
     TI_AUTO_PROF;
-    LocalCSE pass;
+    // Sharing can change invocation timing and the order in which random
+    // counters are claimed. Keep stochastic kernels on their original path.
+    if (vulkan && irpass::analysis::any_statement(
+                      root, [](Stmt *s) { return s->is<RandStmt>(); }))
+      return false;
+    LocalCSE pass(vulkan);
     // full_simplify can also receive a single offloaded statement.
     pass.available_.emplace_back();
     root->accept(&pass);
@@ -1035,10 +1076,11 @@ static bool full_simplify_impl(IRNode *root,
   if (simplify(root, config))
     any_modified = true;
   print("simplify");
-  // SPIR-V has a different downstream optimization/driver cost balance; early
-  // CSE increased pipeline creation time there on the motivating workloads.
-  if (args.after_lower_access && arch_uses_llvm(config.arch) &&
-      config.opt_level > 0 && LocalCSE::run(root))
+  // General early CSE increased SPIR-V pipeline creation cost. Use only
+  // the restricted post-lowering subset for non-debug Vulkan kernels.
+  const bool vulkan = config.arch == Arch::vulkan && !config.debug;
+  if (args.after_lower_access && config.opt_level > 0 &&
+      (arch_uses_llvm(config.arch) || vulkan) && LocalCSE::run(root, vulkan))
     any_modified = true;
   print("local_cse");
   if (die(root))

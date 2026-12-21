@@ -108,6 +108,22 @@ unknown side effects and indirect writes end reuse. The pass preserves
 the first load and all atomic instructions, including their return values.
 Debug and unoptimized compilation keep the existing lookup policy.
 
+## Local address and literal reuse
+
+After access lowering, the fast Vulkan path shares repeated dense lookups,
+linearized indices and a subset of i32 and u32 arithmetic inside one basic
+block. It compares f32, i32 and u32 constants by type and bit pattern, so
+positive and negative floating-point zero remain distinct. This pass never
+merges floating-point computations, loads or atomics. Control flow and
+unknown effects clear available expressions.
+
+Debug, opt-level zero and advanced optimization retain their existing
+policies. Kernels containing a random draw skip this local pass. Changes
+in invocation timing can affect how the random counter is distributed.
+The Vulkan cache key versions this policy separately from read reuse.
+The tests in `test_field_read_after_write.py` check repeated indices,
+branch results, signed zeros and the random draw exclusion.
+
 ## Historical measurements on RTX 4060 Laptop
 
 Windows, RTX 4060 Laptop, driver 621.47, Vulkan only, offline cache off.
