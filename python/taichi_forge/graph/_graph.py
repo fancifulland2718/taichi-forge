@@ -679,14 +679,20 @@ class _LatestObservations:
         self.submitted = 0
         self.captured = 0
         self.delivered = 0
+        self.idle = 0
+        self.request_pending = False
 
     def _prune(self):
         self.pending = [item for item in self.pending if not item[-1]._released]
 
-    def publish(self, state, completion, lane):
+    def publish(self, state, completion, lane, *, idle):
         self.submitted += 1
+        if idle:
+            self.idle += 1
+            return
         self._prune()
         if state is not None:
+            self.request_pending = False
             state.latest = True
             self.captured += 1
             self.pending.append((self.submitted, completion.sequence, lane, state))
@@ -708,7 +714,9 @@ class _LatestObservations:
         self._prune()
         return {
             "submitted": self.submitted,
-            "skipped": self.submitted - self.captured,
+            "skipped": self.submitted - self.captured - self.idle,
+            "idle": self.idle,
+            "request_pending": self.request_pending,
             "superseded": self.captured - self.delivered - len(self.pending),
             "pending": len(self.pending),
             "delivered": self.delivered,
@@ -20883,16 +20891,17 @@ class Graph:
 
         By default each ticket retains its own observations. False omits
         snapshot commands. "latest" offers a complete snapshot to
-        poll_observations() without waiting for a slot. Both opt-in modes
-        leave ticket.observations() empty. Neither changes the payload.
+        poll_observations() without waiting for a slot. "requested" does
+        the same only after request_observation(). These opt-in modes
+        leave ticket.observations() empty and preserve all payload work.
         """
         if type(observations) is not bool and not (
-            isinstance(observations, str) and observations == "latest"
+            isinstance(observations, str) and observations in ("latest", "requested")
         ):
-            raise ValueError('observations must be True, False or "latest"')
-        latest = observations == "latest"
+            raise ValueError('observations must be True, False, "latest" or "requested"')
+        latest = isinstance(observations, str)
         if latest and not self._contains_observations_value:
-            raise ValueError("latest requires a Graph with observations")
+            raise ValueError(f"{observations} requires a Graph with observations")
         if not isinstance(wait_mode, str) or wait_mode not in ("default", "blocking"):
             raise ValueError("wait_mode must be 'default' or 'blocking'")
         if wait_mode == "blocking":
@@ -20992,7 +21001,10 @@ class Graph:
                     submission_instance.acquire_exclusive_internal_storage()
                 )
                 temporary_lease = submission_instance.acquire_temporary_lease()
-                if observations:
+                # Check demand after admission under the lifecycle lock.
+                # Only a successfully attached sample satisfies the request.
+                idle = observations == "requested" and not self._latest_samples.request_pending
+                if observations and not idle:
                     observation_lease = submission_instance.acquire_observation_lease(latest=latest)
                 telemetry_lease = (
                     submission_instance.acquire_structured_telemetry_lease(telemetry)
@@ -21124,7 +21136,9 @@ class Graph:
                         internal_storage_lease.attach(completion)
                         internal_storage_lease = None
                     if latest:
-                        self._latest_samples.publish(observation_state, completion, workspace_lane_index)
+                        self._latest_samples.publish(
+                            observation_state, completion, workspace_lane_index, idle=idle
+                        )
                         observation_state = None
                     self._latest_instance = submission_instance
                 finally:
@@ -21536,11 +21550,29 @@ class Graph:
                 if node.last_report is not None
             )
 
+    def request_observation(self):
+        """Ask for the next available Graph-owned snapshot.
+
+        A producer using observations="requested" skips capture until asked.
+        Requests coalesce until a requested or latest submission captures a
+        sample. Return True only when arming a new request. A full arena
+        leaves it armed. This never launches work or waits for the device.
+        """
+        with self._lifecycle_lock:
+            self._check_runtime_valid()
+            if not self._contains_observations_value:
+                raise ValueError("request_observation requires a Graph with observations")
+            samples = self._latest_samples
+            if samples.request_pending:
+                return False
+            samples.request_pending = True
+            return True
+
     def poll_observations(self):
         """Take the newest completed latest-only sample, or None without waiting.
 
-        Indexes count successful latest-only submissions, including samples
-        skipped because the arena was full. Newer in-flight samples remain
+        Indexes count successful latest and requested submissions, including
+        idle and capacity-skipped steps. Newer in-flight samples remain
         eligible. This never consumes a ticket-owned observation.
         """
         with self._lifecycle_lock:

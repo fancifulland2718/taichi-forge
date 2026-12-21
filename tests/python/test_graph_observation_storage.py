@@ -285,3 +285,65 @@ def test_inline_observation_replay_respects_aliases_and_in_place_clear(monkeypat
     assert a[None] == 0
     assert len(graph._instance._backend_executable.capture_caches) == 2
     graph.close()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_requested_snapshot_survives_saturation_and_failure_then_stops(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "1")
+
+    @ti.kernel
+    def advance(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(advance, x)
+    builder.observe(x, name="state")
+    builder.dispatch(advance, x)
+    graph = builder.compile()
+    value = ti.ndarray(ti.i32, shape=())
+    value.fill(0)
+    binding = graph.bind({"x": value})
+    for _ in range(6):
+        idle = graph.submit(binding, observations="requested")
+    idle.wait()
+    assert graph.poll_observations() is None
+    assert graph.execution_stats().memory.observation_arena_slots == 0
+    assert value[None] == 12
+    held = graph.submit(binding)
+    held.wait()
+    assert graph.request_observation()
+    assert not graph.request_observation()
+    graph.submit(binding, observations="requested").wait()
+    assert graph.latest_observation_stats()["request_pending"]
+    assert held.observations()["state"]["x"] == 13
+    wrong = ti.ndarray(ti.i32, shape=2)
+    with pytest.raises(RuntimeError, match="scalar ndarray"):
+        graph.submit({"x": wrong}, observations="requested")
+    graph.submit(binding, observations=False).wait()
+    assert graph.latest_observation_stats()["request_pending"]
+    captured = graph.submit(binding, observations="requested")
+    # Stop asking. Unrequested invocations must neither allocate nor overwrite
+    # the completed snapshot, even though there is only one available slot.
+    for _ in range(16):
+        tail = graph.submit(binding, observations="requested")
+    tail.wait()
+    assert captured.observations() == {}
+    sample = graph.poll_observations()
+    assert sample.index == 8 and sample.sequence == captured.sequence
+    assert sample.values == {"state": {"x": 19}}
+    assert value[None] == 52
+    assert graph.poll_observations() is None
+    stats = graph.latest_observation_stats()
+    assert stats["submitted"] == 24 and stats["idle"] == 22
+    assert not stats["request_pending"] and stats["skipped"] == 1
+    assert stats["delivered"] == 1 and stats["pending"] == 0
+    assert graph.request_observation()
+    graph.submit(binding, observations="requested", telemetry="summary").wait()
+    assert graph.poll_observations().values["state"]["x"] == 53
+    memory = graph.execution_stats().memory
+    assert memory.observation_arena_waits == 0
+    assert memory.observation_materializations == 3
+    graph.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        graph.request_observation()

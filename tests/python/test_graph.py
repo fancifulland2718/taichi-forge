@@ -8911,3 +8911,40 @@ def test_timed_submission_abort_does_not_depend_on_traceback_destruction(monkeyp
     assert retained.traceback
     ti.reset()
     graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_requested_observation_keeps_native_loop_budget_and_terminal_state():
+    device = ti.graph.structured_control_capabilities()["device_control"]
+    if not device["structured_submit"]:
+        pytest.skip(device["structured_submit_reason"])
+
+    graph = _build_structured_while_graph(
+        observe=True, max_iterations=8, chunk_size=4, lowering_mode="native_required"
+    )
+    # Vary the trip count and termination cause, independently of demand.
+    cases = [
+        (0, False, True, 0),
+        (5, False, False, 5),
+        (13, False, True, 8),
+        (6, True, False, 0),
+        (3, False, True, 3),
+    ]
+    for index, (target, breakdown, request, expected) in enumerate(cases, 1):
+        args = _structured_while_args(target=target, breakdown=breakdown)
+        if request:
+            graph.request_observation()
+        ticket = graph.submit(args, observations="requested")
+        ticket.wait()
+        sample = graph.poll_observations()
+        assert args["state"][None] == args["counter"][None] == expected
+        if request:
+            assert sample.index == index and sample.sequence == ticket.sequence
+            assert sample.values["terminal"] == {
+                "state": expected, "counter": expected, "predicate": int(target > 8)
+            }
+        else:
+            assert sample is None
+    assert graph.latest_observation_stats()["idle"] == 2
+    assert graph.execution_stats().memory.observation_materializations == 3
+    graph.close()
