@@ -23,15 +23,26 @@ def main():
     p.add_argument("--rounds", type=int, default=16)
     p.add_argument("--samples", type=int, default=48)
     p.add_argument("--period", type=int, default=8)
-    p.add_argument("--schedule", choices=("mixed", "short", "long"), default="mixed")
+    p.add_argument("--schedule", choices=("mixed", "short", "long", "phases"), default="mixed")
     p.add_argument("--reader", action="store_true")
     p.add_argument("--device-range", action="store_true")
     a = p.parse_args()
     if min(a.budget, a.rounds, a.samples) < 1 or a.side < 4 or a.period < 0:
         p.error("use positive sizes, a side of at least four and a nonnegative period")
     ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
-    schedule = dict(mixed=[0, 1, 2, 3, 4, 5, 6], short=[0, 3, 4], long=[1, 2, 1])[a.schedule]
-    refs = [reference(a.side, a.budget, kind) for kind in schedule]
+    patterns = dict(mixed=[0, 1, 2, 3, 4, 5, 6], short=[0, 3, 4], long=[1, 2, 1])
+    if a.schedule == "phases":
+        if a.samples % 3:
+            p.error("phases requires three equal groups of batches")
+        # No rebind, CPU progress query or change in the observer cadence.
+        schedule = [0, 1]
+        for name in ("short", "long", "short"):
+            pattern = patterns[name]
+            schedule.extend(pattern[i % len(pattern)] for i in range(a.rounds * (a.samples // 3)))
+    else:
+        schedule = patterns[a.schedule]
+    fields = {k: reference(a.side, a.budget, k) for k in set(schedule)}
+    refs = [fields[k] for k in schedule]
     ops = kernels(a.side, a.device_range)
     modes = ["conditional", "latched", "auto"]
     if not a.reader:
@@ -70,6 +81,17 @@ def main():
                 display = sample.values["display"]
                 assert display["generation"] == index
                 assert tuple(display[k] for k in ("depth", "active", "status", "total")) == refs[index % len(refs)][0]
+
+            if a.schedule == "phases" and (i + 1) % (a.samples // 3) == 0:
+                phase = times[mode][-(a.samples // 3):]
+                policy = cases[mode][0]._control_policy
+                rows[mode].setdefault("phases", []).append(dict(
+                    mean_us=float(np.mean([item[3] for item in phase])),
+                    end_us=float(np.median([item[3] for item in phase[-8:]])),
+                    decisions=policy.decisions if policy else None,
+                    selected=policy.selected if policy else None,
+                    masked_batches=policy.masked_batches if policy else None,
+                ))
 
     expected = np.array([refs[i % len(refs)][0] for i in range(steps)])
     if not a.reader:
