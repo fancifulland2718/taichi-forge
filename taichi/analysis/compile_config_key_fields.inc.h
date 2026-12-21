@@ -169,6 +169,7 @@
     if (config.arch == Arch::vulkan) {
       // The shader and its extra read-only root binding must travel together.
       CACHE_VALUE(std::string("vulkan-dense-readonly-bindings-v2"));
+      CACHE_VALUE(std::string("vulkan-dense-native-atomics-v1"));
       CACHE_VALUE(std::string("vulkan-packed-word-effects-v1"));
       if (config.fast_math && !config.advanced_optimization)
         CACHE_VALUE(std::string("vulkan-dense-tensor-zero-v1"));

@@ -219,6 +219,81 @@ def test_mixed_dense_coherence(tmp_path):
             assert protected & loads & stores, name
 
 
+@pytest.mark.parametrize("dtype", [ti.i32, ti.f32])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_dense_atomic_coherence(tmp_path, dtype):
+    n = 8192
+    count, src, ticket = (ti.field(dtype) for _ in range(3))
+    ti.root.dense(ti.i, n).place(count, src, ticket)
+
+    @ti.kernel
+    def initialize(seed: ti.i32):
+        for i in range(n):
+            count[i] = seed
+            src[i] = 1
+
+    @ti.kernel
+    def allocate():
+        for i in range(n):
+            ticket[i] = ti.atomic_add(count[i % 2], src[i])
+
+    @ti.kernel
+    def gather(out: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+        for i in range(n):
+            out[i] = ti.cast(ticket[i] + count[i % 2], ti.i32)
+
+    @ti.kernel
+    def mixed():
+        for i in range(n):
+            # Disjoint indices avoid a data race. The same place still has
+            # both access kinds, potentially through different typed aliases.
+            ticket[i] = ti.atomic_add(count[i % 2], 1) + count[i % 2 + 2]
+
+    @ti.kernel
+    def multiply():
+        for i in range(8):
+            ticket[i] = ti.atomic_mul(count[0], ti.cast(2, dtype))
+
+    out = np.empty(n, dtype=np.int32)
+    for seed in (1, 39):
+        initialize(seed)
+        allocate()
+        gather(out)
+        for lane in (0, 1):
+            np.testing.assert_array_equal(np.sort(out[lane::2]), np.arange(n // 2) + 2 * seed + n // 2)
+    initialize(3)
+    mixed()
+    for lane in (0, 1):
+        np.testing.assert_array_equal(np.sort(ticket.to_numpy()[lane::2]), np.arange(n // 2) + 6)
+    initialize(1)
+    multiply()
+    np.testing.assert_array_equal(np.sort(ticket.to_numpy()[:8]), 2 ** np.arange(8))
+
+    caps = ["spirv_has_atomic_float_add"] if dtype == ti.f32 else []
+    module = ti.aot.Module(ti.vulkan, caps=caps)
+    for kernel in (allocate, mixed, multiply):
+        module.add_kernel(kernel)
+    module.save(str(tmp_path))
+    metadata = json.loads((tmp_path / "metadata.json").read_text())
+    tasks = {k["name"]: k["tasks_attribs"][0] for k in metadata["kernels"]}
+    # OpAtomicIAdd, OpAtomicFAddEXT, OpAtomicCompareExchange.
+    add = 234 if dtype == ti.i32 else 6035
+    for name, opcode in (("allocate", add), ("mixed", add), ("multiply", 230)):
+        (path,) = tmp_path.glob(f"{name}*.spv")
+        ops = list(_instructions(path))
+        assert any(op == opcode for op, _ in ops), name
+        assert {b["access"] for b in tasks[name]["buffer_binds"]} == {3}, name
+        coherent = {a[0] for op, a in ops if op == 71 and a[1] == 23}
+        if name == "allocate":
+            assert not coherent
+            assert not any(op == 71 and a[1] == 24 for op, a in ops)
+        else:
+            base = {a[1]: a[2] for op, a in ops if op in (65, 66)}
+            assert all(base[a[2]] in coherent for op, a in ops if op == opcode), name
+            if name == "mixed":
+                assert any(op == 61 and base.get(a[2]) in coherent for op, a in ops)
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_dense_coherence_binding_budget(tmp_path):
     n = 64

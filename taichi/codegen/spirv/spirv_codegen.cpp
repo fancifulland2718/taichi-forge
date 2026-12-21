@@ -1128,7 +1128,8 @@ class TaskCodegen : public IRVisitor {
 
   const SNode *mark_buffer_access(const BufferInfo &buffer,
                                   uint32_t access,
-                                  const GetChStmt *direct = nullptr) {
+                                  const GetChStmt *direct = nullptr,
+                                  bool native_atomic = false) {
     // Keep the whole-buffer effects for dispatch barriers and bindings.
     buffer_access_map_[buffer] |= access;
     if (buffer.type != BufferType::Root)
@@ -1137,15 +1138,18 @@ class TaskCodegen : public IRVisitor {
     // Distinct dense scalar places occupy disjoint storage, even in one
     // interleaved cell. Union effects across the whole task (including loop
     // backedges), even after discovering an overlap on a different place.
-    // An atomic on a known scalar counts as both a read and a write.
+    // Native atomics carry their own visibility scope. Only an exclusively
+    // atomic place can rely on it. CAS loops may contain ordinary loads.
     const auto *leaf = direct ? direct->output_snode : nullptr;
     if (leaf && leaf->is_place() && leaf->is_path_all_dense &&
         !leaf->is_bit_level && !direct->is_bit_vectorized &&
         direct->ret_type.ptr_removed() == leaf->dt &&
         supports_dense_place(leaf->dt)) {
       auto &effects = dense_place_access_[leaf->id];
-      effects |= access;
-      if (effects == BufferBind::kAccessReadWrite)
+      constexpr uint32_t kNativeAtomic = 1u << 2;
+      effects |= native_atomic ? kNativeAtomic : access;
+      if (effects != BufferBind::kAccessRead &&
+          effects != BufferBind::kAccessWrite && effects != kNativeAtomic)
         coherent_roots_.insert(buffer);
       return leaf;
     }
@@ -1156,11 +1160,13 @@ class TaskCodegen : public IRVisitor {
 
   const SNode *mark_pointer_access(const Stmt *ptr,
                                    uint32_t access,
-                                   bool scalar_access = false) {
+                                   bool scalar_access = false,
+                                   bool native_atomic = false) {
     auto it = ptr_to_buffers_.find(ptr);
     if (it != ptr_to_buffers_.end()) {
       return mark_buffer_access(it->second, access,
-                                scalar_access ? ptr->cast<GetChStmt>() : nullptr);
+                                scalar_access ? ptr->cast<GetChStmt>() : nullptr,
+                                native_atomic);
     }
     return nullptr;
   }
@@ -5520,8 +5526,6 @@ class TaskCodegen : public IRVisitor {
       emit_bit_pointer_atomic_add(stmt);
       return;
     }
-    mark_pointer_access(stmt->dest, BufferBind::kAccessReadWrite,
-                        /*scalar_access=*/true);
     const auto dt = stmt->dest->element_type().ptr_removed();
 
     spirv::Value data = ir_->query_value(stmt->val->raw_name());
@@ -5610,11 +5614,14 @@ class TaskCodegen : public IRVisitor {
         "atomic-float feature.",
         atomic_op_type_name(stmt->op_type));
 
+    const bool use_cas = (is_real(dt) && !use_native_float_atomic) ||
+                         stmt->op_type == AtomicOpType::mul;
+    mark_pointer_access(stmt->dest, BufferBind::kAccessReadWrite,
+                        /*scalar_access=*/true,
+                        arch_ == Arch::vulkan && !dest_is_ptr && !use_cas);
     if (dest_is_ptr) {
       addr_ptr = dest_val;
     } else {
-      const bool use_cas = (is_real(dt) && !use_native_float_atomic) ||
-                           stmt->op_type == AtomicOpType::mul;
       const auto storage_type = use_cas ? ir_->get_taichi_uint_type(dt) : dt;
       addr_ptr = at_buffer(stmt->dest, storage_type, dest_val);
     }

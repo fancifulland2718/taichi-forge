@@ -7,11 +7,16 @@ SNode root even when the kernel wrote only a separate output field.
 The compiler now records the union of accesses to each scalar place in an
 offloaded task. It omits Coherent on a read/write root only when all
 tracked accesses are direct dense scalar field accesses with matching
-types and the read and write sets are disjoint. On Vulkan the eligible
+types and no place requires ordinary read/write visibility. The eligible
 types are signed and unsigned 8-, 16-, 32- and 64-bit integers and
 16-, 32- and 64-bit floats, subject to device capabilities. Overlap keeps
 the original typed bindings coherent, including across loop iterations.
-A direct atomic counts as both a read and a write to its place.
+On Vulkan, a place accessed exclusively by native atomic instructions
+uses their own memory scope. Any ordinary load or store on the same
+place keeps protection, even if it uses another typed alias. CAS loops
+may issue ordinary loads and still count as both reads and writes. The
+runtime always sees both effects for every atomic. Atomic instructions,
+memory barriers and dispatch ordering are unchanged.
 
 ## Mixed roots on Vulkan
 
