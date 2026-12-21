@@ -218,6 +218,45 @@ Forge AD, printing, returned scalars and CUDA Graph capture are excluded.
 Inspect `ti.interop.capabilities()["providers"]["torch_cuda"]` for the
 backend and native binding requirements. Runtime checks still apply.
 
+### When can I write to a view again?
+
+Before submitting, identify the **bytes each kernel can write**, including
+writes through other views and any prefix that could run before an error.
+Stream order protects pending reads. Allocator tracking delays reuse after
+release. Neither preserves the value for a future backward pass.
+
+Treat every range needed by a live backward pass as read-only, even for
+a constant with `requires_grad=False`. For compact tensors on the same
+device, compare the half-open ranges `[data_ptr(), data_ptr() + nbytes)`.
+Different start addresses can still overlap. Reading the saved range or
+writing a disjoint output with Forge is safe when stream order is satisfied.
+Using `add` and `stream` from above, multiplication saves the weights for
+the derivative with respect to `u`.
+
+```python
+with torch.cuda.stream(stream):
+    buf = torch.arange(16, device="cuda", dtype=torch.float32)
+    weights = buf[:8]
+    u = torch.ones_like(weights, requires_grad=True)
+    loss = (u * weights).sum()
+    ti.interop.launch_torch_batch([(add, (u.detach(), buf[8:], 1.0))])
+    (du,) = torch.autograd.grad(loss, u)
+    torch.testing.assert_close(du, torch.arange(8, device="cuda", dtype=u.dtype))
+```
+
+An output of `buf[4:12]` would overwrite four saved weights, even though
+the kernel reads from a separate source. Forge cannot detect this dependency.
+The loss can stay unchanged while gradients silently change. `detach()`,
+`no_grad()` and `contiguous()` on an already compact view offer no isolation.
+Torch in-place operations can instead invalidate a shared version counter
+even for disjoint slices.
+
+Reuse the bytes only after the final consumer has been ordered before
+the write. Include repeated backward calls with `retain_graph=True` and
+other live graphs. If uncertain, use independent output storage or defer
+the write. If overwriting is essential, explicitly clone the value **before**
+the operation that saves it and use that snapshot in the operation.
+
 ### Letting Torch consume a Forge result
 
 With the same tensors and stream, import managed views once and enqueue all

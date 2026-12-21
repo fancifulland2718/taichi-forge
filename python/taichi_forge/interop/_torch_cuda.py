@@ -196,6 +196,10 @@ def launch_torch_batch(commands):
     dense Forge ndarrays and scalar parameters are supported. No conversion,
     implicit differentiation or CUDA Graph capture. Torch callers provide
     ready inputs on their current stream and may consume results there.
+
+    Pointer writes bypass Torch version counters. Keep all bytes needed by
+    backward read-only through the last use, including through detached
+    aliases and inputs without gradients. Use a separate output if unsure.
     """
     import torch
 

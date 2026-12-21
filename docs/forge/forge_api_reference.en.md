@@ -1281,6 +1281,8 @@ The returned view can be used as a compatible ndarray kernel argument and suppor
 
 Submit an iterable of `(kernel, args)` pairs. Ordinary void CUDA kernels borrow compact Torch-owned tensors on the current device. Each batch orders the caller stream and the Forge default stream in both directions. The caller handles packing, autograd and saved values. Unsupported layouts and capture raise.
 
+Forge pointer writes bypass Torch version counters. Keep every alias of bytes needed by backward read-only until the last use, including non-gradient inputs. See [when storage can be reused](zero_copy_interop.en.md#when-can-i-write-to-a-view-again).
+
 ### `ti.interop.torch_cuda_access(*tensors)`
 
 Enqueue a Torch consumer between ordinary Forge CUDA submissions. Pass the Torch-owned tensors used in the scope and keep all external work on the current Torch stream. Scope exit orders subsequent Forge work after that stream, including on exceptions.

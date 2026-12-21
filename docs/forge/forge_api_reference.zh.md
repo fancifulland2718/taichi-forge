@@ -1028,6 +1028,8 @@ compiled Graph 可安全绑定两种合格 layout。
 
 按顺序提交一组 `(kernel, args)`。无返回值的普通 CUDA 内核借用当前设备上由 Torch 分配的连续张量。每批在调用流与 Forge 默认流间建立双向依赖。调用方负责打包、自动微分和保存反向所需状态。不支持的布局和图捕获会报错。
 
+Forge 指针写入不会更新 Torch 版本计数。反向所需的字节在最后一次使用前须保持只读，包括无梯度输入与其别名。详见[何时可以复用存储](zero_copy_interop.zh.md#什么时候能再次写入视图)。
+
 ### `ti.interop.torch_cuda_access(*tensors)`
 
 在普通 Forge CUDA 提交之间使用 Torch 消费结果。传入本次使用的 Torch 自有张量，把全部外部工作提交到当前 Torch 流。退出作用域时，后续 Forge 工作等待该流，包括异常退出前已提交的工作。

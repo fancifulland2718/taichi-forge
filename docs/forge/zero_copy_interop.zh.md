@@ -187,6 +187,27 @@ with torch.cuda.stream(stream):
 
 微分由调用方负责。传入已分离的张量或使用 `torch.no_grad()`，用 `ctx.save_for_backward` 保存所需值，并提供反向计算。直接写指针不会更新 Torch 版本计数，请使用独立输出，避免覆盖已保存的数据。不支持 Forge 自动微分、打印、标量返回或 CUDA Graph 捕获。可从 `ti.interop.capabilities()["providers"]["torch_cuda"]` 查询后端和原生绑定条件，提交时仍需通过运行时检查。
 
+### 什么时候能再次写入视图？
+
+提交前先确定每个内核**可能写入哪些字节**，包括经其他视图写入的范围，以及报错前可能执行的命令前缀。流依赖保护已提交的读取，分配器登记防止释放后过早复用。两者都不会为未来的反向计算保留旧值。
+
+只要反向还需要某段数据，就把该范围视为只读，包括 `requires_grad=False` 的常量。同一设备上的连续张量可比较半开区间 `[data_ptr(), data_ptr() + nbytes)`，起始地址不同仍可能重叠。流顺序满足时，Forge 可以读取保存区，也可以写入与之不重叠的输出。沿用上面的 `add` 和 `stream`，这里乘法会保存权重，供计算 `u` 的梯度使用。
+
+```python
+with torch.cuda.stream(stream):
+    buf = torch.arange(16, device="cuda", dtype=torch.float32)
+    weights = buf[:8]
+    u = torch.ones_like(weights, requires_grad=True)
+    loss = (u * weights).sum()
+    ti.interop.launch_torch_batch([(add, (u.detach(), buf[8:], 1.0))])
+    (du,) = torch.autograd.grad(loss, u)
+    torch.testing.assert_close(du, torch.arange(8, device="cuda", dtype=u.dtype))
+```
+
+若把输出改成 `buf[4:12]`，虽然内核从独立输入读取，仍会覆盖四个已保存的权重。Forge 看不到这项反向依赖，损失不变时梯度也可能静默改变。`detach()`、`no_grad()` 和对连续视图调用 `contiguous()` 都不能隔离存储。Torch 自身的原位写入还可能递增共享版本号，即使写的是相邻区间，也可能导致反向报错。
+
+只有在最后一次消费已排在写入之前，且没有其他计算图再需要旧值时，才能复用这段存储。使用 `retain_graph=True` 时要计入后续反向。无法证明安全时，请改用独立输出或推迟写入。确需提前覆盖时，可以在保存旧值的操作**之前**显式克隆，并让该操作使用快照。
+
 ### 让 Torch 消费 Forge 的结果
 
 沿用上面的张量和流，导入受管视图后可重复使用。在作用域内把外部工作提交到当前 Torch 流。下例中 `out` 的两个切片共享同一分配。退出后，Forge 可以立即提交下一个普通内核，设备会等待外部更新完成。异常前已提交的更新也受保护。
