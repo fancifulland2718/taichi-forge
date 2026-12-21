@@ -4753,7 +4753,7 @@ def _execution_report(
                 "unavailable"
                 if lifecycle_state != "ready"
                 else (
-                    "asynchronous_snapshot"
+                    ("snapshot_skipped" if node.get("skipped") else "asynchronous_snapshot")
                     if kind == "observation"
                     else (
                         "portable_host_control"
@@ -5959,6 +5959,155 @@ def _observation_pack_batch_kernel(dtypes, indices):
     return pack_snapshot_batch
 
 
+class _ObservationReplay:
+    """Record an ordered payload with and without its inline snapshot dispatches."""
+
+    @classmethod
+    def try_create(cls, spec, capacity):
+        # Larger retention rings keep the segmented path: do not multiply
+        # the whole payload cache by an arbitrary user-selected ring size.
+        if (
+            not spec.observation_count
+            or capacity > 4
+            or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
+            or not isinstance(spec.nodes[0], _CompiledCGraphNode)
+            or getattr(spec, "_complete_recipe_id", None) is not None
+            or spec.fixed_runtime_args
+        ):
+            return None
+        for node in spec.nodes:
+            if isinstance(node, _CompiledObservationGraphNode):
+                continue
+            if (
+                not isinstance(node, _CompiledCGraphNode)
+                or node.source_native_count
+                or node.parallel_dispatch_groups
+                or node.composer_applied_groups
+                or not node.recording_dispatches
+                or len(node.recording_dispatches) != node.dispatch_count
+                or any(
+                    not isinstance(ir, DispatchNode) or ir.bounded_domain is not None
+                    for ir in _recording_dispatch_ir_nodes(node, node.dispatch_count)
+                )
+                or any(
+                    dispatch.dispatch_packet is not None
+                    or any(arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR) for arg in dispatch.args)
+                    for dispatch in node.recording_dispatches
+                )
+            ):
+                return None
+        return cls(spec)
+
+    def __init__(self, spec):
+        # Keep source order, including snapshots between two writes. Never
+        # introduce new map fusion or use the public name of a slot binding.
+        capture = _new_runtime_graph_builder(())
+        payload = _new_runtime_graph_builder(())
+        reserved = set(spec.runtime_arg_names)
+        self.snapshots = []
+        for node in spec.nodes:
+            if isinstance(node, _CompiledCGraphNode):
+                effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+                for dispatch, ir in zip(node.recording_dispatches, effects):
+                    capture.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
+                    payload.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
+                continue
+            remap = dict(node._pack_inputs)
+            private = {}
+            for kernel, args, label in node._pack_dispatches:
+                for arg in args:
+                    if arg.name in remap:
+                        continue
+                    key = f"__ti_snapshot_{len(self.snapshots)}_{arg.name}"
+                    while key in reserved:
+                        key += "_"
+                    reserved.add(key)
+                    private[key] = arg.name
+                    remap[arg.name] = (
+                        Arg(ArgKind.SCALAR, key, arg.dtype())
+                        if arg.tag == ArgKind.SCALAR
+                        else Arg(ArgKind.NDARRAY, key, arg.dtype(), ndim=1)
+                    )
+                capture.dispatch(kernel, tuple(remap[arg.name] for arg in args), label)
+            self.snapshots.append((node, tuple(private.items())))
+        self.graphs = (payload.compile(), capture.compile())
+        # A snapshot ring rotates its destinations even with fixed payload
+        # bindings. Reusing one cache would patch the entire replay each step.
+        self.payload_cache = _ti_core.CompiledGraphJITCache()
+        self.capture_caches = {}
+        self.selected = self.payload_cache
+
+    def run(self, context, temporaries=None):
+        frame = context.flattened_args()
+        capture = self.snapshots[0][0]._active_buffers is not _SKIP_OBSERVATION
+        if capture:
+            frame = dict(frame)
+            for node, bindings in self.snapshots:
+                arguments = node._active_buffers.arguments
+                for key, source in bindings:
+                    frame[key] = arguments[source]
+            slot = id(self.snapshots[0][0]._active_buffers)
+            cache = self.capture_caches.get(slot)
+            if cache is None:
+                cache = _ti_core.CompiledGraphJITCache()
+                self.capture_caches[slot] = cache
+        else:
+            cache = self.payload_cache
+        self.graphs[capture].jit_run_cached(context.compile_config(), frame, cache)
+        self.selected = cache
+
+    @property
+    def capturing(self):
+        return self.selected is not self.payload_cache
+
+    @property
+    def caches(self):
+        return (self.payload_cache, *self.capture_caches.values())
+
+    def invalidate_runtime(self, preserve_executables=False):
+        for cache in self.caches:
+            if preserve_executables:
+                cache.retire_snode_tree_runtime_state()
+            else:
+                cache.clear_runtime_state()
+
+    def _stats(self, diagnostic):
+        selected = self.selected._debug_graph_stats(diagnostic)
+        for cache in self.caches:
+            if cache is self.selected:
+                continue
+            other = cache._debug_graph_stats(diagnostic)
+            if other["known_compiled_dispatches"]:
+                selected["diagnostics_counters_complete"] = False
+            for key in ("known_persistent_argument_bytes", "known_deferred_host_argument_bytes"):
+                selected[key] += other[key]
+        return selected
+
+    @property
+    def debug_graph_stats(self):
+        return self._stats(True)
+
+    @property
+    def snapshot_graph_stats(self):
+        return self._stats(False)
+
+    def execution_definition(self, definition):
+        # One physical replay. Preserve logical observations for attribution
+        # without counting the packing tasks again.
+        payload = dict(
+            definition["nodes"][0],
+            dispatch_count=definition["dispatch_count"],
+            physical_dispatch_count=self.graphs[self.capturing]._composer_stats["physical_dispatches"],
+            dependency_info=definition["dependency_info"],
+            runtime_arg_count=definition["runtime_arg_count"],
+        )
+        observations = tuple(
+            dict(node, skipped=not self.capturing)
+            for node in definition["nodes"] if node["kind"] == "observation"
+        )
+        return dict(definition, nodes=(payload, *observations))
+
+
 class _CompiledObservationGraphNode:
     needs_runtime_args = True
     snode_tree_dependencies = frozenset()
@@ -6011,6 +6160,8 @@ class _CompiledObservationGraphNode:
         # generation-qualified storage frame as payload kernels, including dense
         # fields, without falling back through Python kernel argument conversion.
         builder = _new_runtime_graph_builder(())
+        self._pack_inputs = tuple((f"source_{i}", value) for i, value in enumerate(values))
+        pack_dispatches = []
         self._pack_sources = []
         self._pack_destinations = {}
         self._pack_indices = {}
@@ -6050,7 +6201,10 @@ class _CompiledObservationGraphNode:
                     ),
                     args,
                 )
-            builder.dispatch(kernel, args, f"{name}:snapshot:{start // 4}")
+            label = f"{name}:snapshot:{start // 4}"
+            builder.dispatch(kernel, args, label)
+            pack_dispatches.append((kernel, args, label))
+        self._pack_dispatches = tuple(pack_dispatches)
         self._pack_sources = tuple(self._pack_sources)
         self._pack_graph = builder.compile()
         self._jit_cache = _ti_core.CompiledGraphJITCache()
@@ -14083,6 +14237,9 @@ class _GraphInstance:
             self._install_backend_executable(
                 _CGraphJITExecutable(node.compiled_graph, node.publication_variant), kind
             )
+        elif (observation_replay := _ObservationReplay.try_create(spec, self._observation_arena.capacity)) is not None:
+            self._run_context = _GraphRunContext()
+            self._install_backend_executable(observation_replay, "observation_replay")
         elif not spec.needs_runtime_args:
             self._native_nodes = spec.nodes
             self._kind = "native_only"
@@ -21459,8 +21616,11 @@ class Graph:
             from taichi_forge.graph._recipes.runtime_storage import storage_pool_reports
 
             storage_pools = storage_pool_reports(self._workspace_pool.instances) if lifecycle_state == "ready" else ()
+            definition = self._execution_definition
+            if lifecycle_state == "ready" and instance_kind == "observation_replay":
+                definition = self._latest_instance._backend_executable.execution_definition(definition)
             return _execution_report(
-                self._execution_definition,
+                definition,
                 self._execution_arch,
                 lifecycle_state,
                 instance_kind,

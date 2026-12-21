@@ -225,3 +225,63 @@ def test_close_retires_unpolled_latest_samples_without_consuming_tickets(monkeyp
     assert exact.observations() == {"snapshot": {"x": 11}}
     assert all(slot["state"] is None for slot in arena._slots)
     assert value[None] == 13
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_inline_observation_replay_respects_aliases_and_in_place_clear(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+
+    @ti.kernel
+    def update(value: ti.types.ndarray(ti.i32, ndim=0), amount: ti.i32):
+        value[None] += amount
+
+    @ti.kernel
+    def clear(value: ti.types.ndarray(ti.i32, ndim=0)):
+        value[None] = 0
+
+    # Even a user-chosen name resembling the private slot must be independent.
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "__ti_snapshot_0_destination_0", ti.i32, ndim=0)
+    y = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "y", ti.i32, ndim=0)
+    amount = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "amount", ti.i32)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(update, x, amount)
+    builder.observe(x, name="first")
+    builder.dispatch(update, y, amount)
+    builder.observe(x, y, name="second")
+    builder.dispatch(clear, x)
+    graph = builder.compile()
+    assert graph._instance_debug_info["kind"] == "observation_replay"
+    a, b = (ti.ndarray(ti.i32, shape=()) for _ in range(2))
+    a.fill(0)
+    b.fill(10)
+    args = {x.name: a, "y": a, "amount": 3}
+    first = graph.submit(graph.bind(args))
+    args.update(y=b, amount=5)
+    second = graph.submit(args)
+    args.update(amount=1)
+    skipped = graph.submit(args, observations="latest")
+    skipped.wait()
+    stats = graph.execution_stats()
+    assert stats.cgraph_segment_count == 1
+    assert stats.compiled_task_count == 3
+    assert stats.segments[-1].last_path == "snapshot_skipped"
+    assert graph.latest_observation_stats()["skipped"] == 1
+    assert second.observations() == {"first": {x.name: 5}, "second": {x.name: 5, "y": 15}}
+    assert first.observations() == {"first": {x.name: 3}, "second": {x.name: 6, "y": 6}}
+    assert a[None] == 0 and b[None] == 16
+    for step in range(1, 7):
+        args.update(y=a, amount=step)
+        graph.submit(args, observations="latest").wait()
+        stats = graph.execution_stats()
+        assert stats.cgraph_segment_count == 1
+        assert stats.compiled_task_count == 5
+        sample = graph.poll_observations()
+        assert sample.values == {
+            "first": {x.name: step},
+            "second": {x.name: 2 * step, "y": 2 * step},
+        }
+        assert graph.submit(args, observations=False).observations() == {}
+        assert graph.poll_observations() is None
+    assert a[None] == 0
+    assert len(graph._instance._backend_executable.capture_caches) == 2
+    graph.close()
