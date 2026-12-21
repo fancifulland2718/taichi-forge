@@ -5475,6 +5475,101 @@ class TaskCodegen : public IRVisitor {
     ir_->register_value(stmt->raw_name(), val);
   }
 
+  static const SNode *dense_reduction_place(Stmt *ptr) {
+    auto *field = ptr->cast<GetChStmt>();
+    const auto *leaf = field ? field->output_snode : nullptr;
+    if (!leaf || !leaf->is_place() || !leaf->is_path_all_dense ||
+        leaf->is_bit_level || field->is_bit_vectorized ||
+        field->ret_type.ptr_removed() != leaf->dt)
+      return nullptr;
+    return leaf;
+  }
+
+  // Even a literal index can reach SPIR-V as a tree of offset arithmetic.
+  // Prove every lookup constant, including outer dimensions of tiled layouts.
+  static bool constant_dense_address(Stmt *ptr) {
+    std::vector<Stmt *> pending{ptr};
+    std::unordered_set<Stmt *> seen;
+    while (!pending.empty()) {
+      auto *item = pending.back();
+      pending.pop_back();
+      if (!item || !seen.insert(item).second)
+        continue;
+      if (item->is<ConstStmt>() || item->is<GetRootStmt>())
+        continue;
+      if (auto *field = item->cast<GetChStmt>()) {
+        pending.push_back(field->input_ptr);
+      } else if (auto *lookup = item->cast<SNodeLookupStmt>()) {
+        if (!lookup->snode->is_path_all_dense || !lookup->input_index)
+          return false;
+        pending.push_back(lookup->input_snode);
+        pending.push_back(lookup->input_index);
+      } else if (item->is<UnaryOpStmt>() || item->is<BinaryOpStmt>() ||
+                 item->is<LinearizeStmt>()) {
+        for (int i = 0; i < item->num_operands(); ++i)
+          pending.push_back(item->operand(i));
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Fast lowering of a comparison can use a private boolean slot and an
+  // if-statement. Check both arms without speculating their loads or stores.
+  static bool isolated_reduction_body(const Block *body,
+                                      const AtomicOpStmt *update,
+                                      const SNode *output) {
+    if (!body)
+      return true;
+    const auto private_scalar = [](Stmt *ptr) {
+      auto *slot = ptr->cast<AllocaStmt>();
+      return slot && !slot->is_shared &&
+             slot->ret_type.ptr_removed()->is<PrimitiveType>();
+    };
+    for (const auto &owned : body->statements) {
+      auto *item = owned.get();
+      if (item == update)
+        continue;
+      for (int i = 0; i < item->num_operands(); ++i)
+        if (item->operand(i) == update)
+          return false;
+
+      if (auto *load = item->cast<GlobalLoadStmt>()) {
+        auto *src = dense_reduction_place(load->src);
+        if (!src || src == output)
+          return false;
+      } else if (auto *lookup = item->cast<SNodeLookupStmt>()) {
+        if (!lookup->snode->is_path_all_dense)
+          return false;
+      } else if (auto *arg = item->cast<ArgLoadStmt>()) {
+        if (arg->is_ptr || !arg->create_load || arg->arg_depth != 0 ||
+            !arg->ret_type->is<PrimitiveType>())
+          return false;
+      } else if (auto *branch = item->cast<IfStmt>()) {
+        if (!isolated_reduction_body(branch->true_statements.get(), update, output) ||
+            !isolated_reduction_body(branch->false_statements.get(), update, output))
+          return false;
+      } else if (item->is<AllocaStmt>()) {
+        if (!private_scalar(item))
+          return false;
+      } else if (auto *read = item->cast<LocalLoadStmt>()) {
+        if (!private_scalar(read->src))
+          return false;
+      } else if (auto *write = item->cast<LocalStoreStmt>()) {
+        if (!private_scalar(write->dest))
+          return false;
+      } else if (!item->is<ConstStmt>() && !item->is<LoopIndexStmt>() &&
+                 !item->is<GetRootStmt>() && !item->is<GetChStmt>() &&
+                 !item->is<GlobalTemporaryStmt>() && !item->is<LinearizeStmt>() &&
+                 !item->is<UnaryOpStmt>() && !item->is<BinaryOpStmt>() &&
+                 !item->is<TernaryOpStmt>()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // Each physical invocation can combine its grid-stride iterations before
   // publishing a single atomic. Require at least four iterations per lane and
   // leave headroom for the final signed index increment, including rounding
@@ -5491,59 +5586,29 @@ class TaskCodegen : public IRVisitor {
         task->bls_epilogue || task->mesh_prologue)
       return nullptr;
 
-    const auto dense_place = [](Stmt *ptr) -> const SNode * {
-      auto *field = ptr->cast<GetChStmt>();
-      const auto *leaf = field ? field->output_snode : nullptr;
-      if (!leaf || !leaf->is_place() || !leaf->is_path_all_dense ||
-          leaf->is_bit_level || field->is_bit_vectorized ||
-          field->ret_type.ptr_removed() != leaf->dt)
-        return nullptr;
-      return leaf;
-    };
     AtomicOpStmt *update = nullptr;
     for (const auto &owned : task->body->statements) {
-      auto *item = owned.get();
-      if (auto *atomic = item->cast<AtomicOpStmt>()) {
+      if (auto *atomic = owned->cast<AtomicOpStmt>()) {
         if (update || atomic->is_reduction)
           return nullptr;
-        auto dt = atomic->dest->element_type().ptr_removed();
-        if (dt != PrimitiveType::i32 && dt != PrimitiveType::u32)
-          return nullptr;
-        if (auto *slot = atomic->dest->cast<GlobalTemporaryStmt>()) {
-          if (slot->offset % 4 != 0)
-            return nullptr;
-        } else {
-          auto *target = dense_place(atomic->dest);
-          if (!target || !target->is_scalar())
-            return nullptr;
-        }
         update = atomic;
-        continue;
-      }
-      // Neither the old value nor an intermediate result may be observed.
-      // Only direct loads of non-scalar dense places are allowed, so neither
-      // a scalar field nor a global temporary can alias any input.
-      for (int i = 0; i < item->num_operands(); ++i) {
-        if (item->operand(i) && item->operand(i)->is<AtomicOpStmt>())
-          return nullptr;
-      }
-      if (auto *load = item->cast<GlobalLoadStmt>()) {
-        const auto *src = dense_place(load->src);
-        if (!src || src->is_scalar())
-          return nullptr;
-      } else if (auto *lookup = item->cast<SNodeLookupStmt>()) {
-        if (!lookup->snode->is_path_all_dense)
-          return nullptr;
-      } else if (!item->is<ConstStmt>() && !item->is<LoopIndexStmt>() &&
-                 !item->is<GetRootStmt>() && !item->is<GetChStmt>() &&
-                 !item->is<GlobalTemporaryStmt>() && !item->is<LinearizeStmt>() &&
-                 !item->is<UnaryOpStmt>() && !item->is<BinaryOpStmt>() &&
-                 !item->is<TernaryOpStmt>()) {
-        // Reject control flow, stores, calls, random or lane-sensitive ops.
-        return nullptr;
       }
     }
     if (!update)
+      return nullptr;
+    auto dt = update->dest->element_type().ptr_removed();
+    if (dt != PrimitiveType::i32 && dt != PrimitiveType::u32)
+      return nullptr;
+    const SNode *output = nullptr;
+    if (auto *slot = update->dest->cast<GlobalTemporaryStmt>()) {
+      if (slot->offset % 4 != 0)
+        return nullptr;
+    } else {
+      output = dense_reduction_place(update->dest);
+      if (!output || (!output->is_scalar() && !constant_dense_address(update->dest)))
+        return nullptr;
+    }
+    if (!isolated_reduction_body(task->body.get(), update, output))
       return nullptr;
     switch (update->op_type) {
       case AtomicOpType::add:

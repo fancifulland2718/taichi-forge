@@ -222,3 +222,64 @@ def test_grid_reduction_keeps_other_launches(tmp_path):
     for kernel, args in cases:
         (task,) = export(kernel, tmp_path / kernel.__name__, *args)
         assert task["advisory_total_num_threads"] == COUNT
+
+
+@pytest.mark.parametrize("tier", ["fast", "balanced", "full"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_uniform_integer_inputs(tmp_path, tier):
+    ti.init(arch=ti.vulkan, offline_cache=False, enable_fallback=False,
+            compile_tier=tier, advanced_optimization=tier != "fast")
+    values = ti.field(ti.i32, COUNT)
+    total = ti.field(ti.i32, ())
+    cells = ti.field(ti.i32)
+    ti.root.dense(ti.i, 2).dense(ti.j, 4).place(cells)
+
+    @ti.kernel
+    def shifted(k: ti.i32):
+        for i in range(COUNT):
+            total[None] += values[i] + k
+
+    @ti.kernel
+    def comparison(k: ti.i32):
+        for i in range(COUNT):
+            total[None] += ti.cast(values[i] > k, ti.i32)
+
+    @ti.kernel
+    def fixed():
+        for i in range(COUNT):
+            cells[1, 3] += values[i]
+
+    @ti.kernel
+    def varying():
+        for i in range(COUNT):
+            cells[i & 1, 3] += 1
+
+    @ti.kernel
+    def same_place():
+        for i in range(COUNT):
+            cells[1, 3] += cells[0, 0]
+
+    for kernel, args in ((shifted, (2,)), (comparison, (3,)), (fixed, ())):
+        (task,) = export(kernel, tmp_path / kernel.__name__, *args)
+        assert task["advisory_total_num_threads"] == GRID
+    for kernel in (varying, same_place):
+        (task,) = export(kernel, tmp_path / kernel.__name__)
+        assert task["advisory_total_num_threads"] == COUNT
+
+    data = np.arange(COUNT, dtype=np.int32) % 9
+    values.from_numpy(data)
+    for k in (-1, 3, 9):
+        total[None] = 13
+        shifted(k)
+        assert total[None] == 13 + (data + k).sum()
+        comparison(k)
+        assert total[None] == 13 + (data + k).sum() + (data > k).sum()
+
+    cells.fill(2)
+    fixed()
+    varying()
+    same_place()
+    expected = np.full((2, 4), 2, dtype=np.int32)
+    expected[1, 3] += int(data.sum()) + COUNT // 2 + 2 * COUNT
+    expected[0, 3] += (COUNT + 1) // 2
+    np.testing.assert_array_equal(cells.to_numpy(), expected)
