@@ -370,9 +370,10 @@ def test_dynamic_predicated_integer_reduction(tmp_path):
         isolated(n)
         assert total[None] == 5 + 3 * n
 
-    for kernel in (guarded_load, with_else):
-        (task,) = export(kernel, tmp_path / kernel.__name__)
-        assert task["advisory_total_num_threads"] == COUNT
+    (task,) = export(guarded_load, tmp_path / "guarded_load")
+    check_grid(task)
+    (task,) = export(with_else, tmp_path / "with_else")
+    assert task["advisory_total_num_threads"] == COUNT
     total[None] = 0
     guarded_load()
     assert total[None] == 3 * (COUNT - 1)
@@ -597,3 +598,43 @@ def test_flat_integer_reduction_cells(tmp_path, tier):
     expected[2] += COUNT * int(initial[4])
     expected[5] += COUNT
     np.testing.assert_array_equal(cells.to_numpy(), expected)
+
+
+@pytest.mark.parametrize("tier", ["fast", "balanced", "full"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_guarded_contributions(tmp_path, tier):
+    ti.init(arch=ti.vulkan, offline_cache=False, enable_fallback=False,
+            compile_tier=tier, advanced_optimization=tier != "fast")
+    src = ti.field(ti.i32, COUNT)
+    total = ti.field(ti.i32, ())
+    minimum = ti.field(ti.i32, ())
+
+    @ti.kernel
+    def reduce(limit: ti.i32):
+        for i in range(COUNT):
+            if i > limit:
+                total[None] += src[i - 1] // i
+            if i < limit:
+                ti.atomic_min(minimum[None], src[i] + 2)
+
+    directory = tmp_path / "conditional"
+    (task,) = export(reduce, directory, 1)
+    check_grid(task)
+    if tier == "fast" and shutil.which("spirv-dis"):
+        (shader,) = directory.glob("*.spv")
+        code = subprocess.check_output(["spirv-dis", str(shader)], text=True)
+        # The divisor can be zero on the untaken edge. The division must
+        # still be inside a conditional block preceding the input phi.
+        division = code.index("OpSDiv")
+        guard = code.rindex("OpBranchConditional", 0, division)
+        taken = code[guard:].splitlines()[0].split()[2]
+        assert code.rindex(taken + " = OpLabel", 0, division) > guard
+        assert code.index("OpPhi", division) < code.index("OpAtomicIAdd", division)
+    data = np.arange(1, COUNT + 1, dtype=np.int32) * 3
+    src.from_numpy(data)
+    for limit in (0, 1, 7, GRID + 1, COUNT):
+        total[None] = 23
+        minimum[None] = 999
+        reduce(limit)
+        assert total[None] == 23 + 3 * max(0, COUNT - limit - 1)
+        assert minimum[None] == (5 if limit else 999)

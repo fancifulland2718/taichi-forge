@@ -5577,6 +5577,9 @@ class TaskCodegen : public IRVisitor {
     spirv::PhiValue accumulator{};
     spirv::Value partial{};
     spirv::Value mask{};
+    spirv::Value guarded_input{};
+    bool guard_input{false};
+    std::unordered_set<Stmt *> address;
   };
 
   // Keep source order for deterministic phi emission. Index both the atomic
@@ -5656,27 +5659,47 @@ class TaskCodegen : public IRVisitor {
     return true;
   }
 
-  // Only a single predicated update may leave its branch. Materializing a
-  // dense scalar address or temporary is safe on both paths. Never speculate
-  // a source load, arithmetic, or an effect from the guarded arm.
+  // Only a single terminal update may leave its branch. The full effect
+  // check still applies to every statement computing the contribution.
   static AtomicOpStmt *predicated_reduction(IfStmt *branch) {
     if (!branch->true_statements ||
         (branch->false_statements && !branch->false_statements->statements.empty()))
       return nullptr;
-    AtomicOpStmt *update = nullptr;
-    for (auto &owned : branch->true_statements->statements) {
-      auto *item = owned.get();
-      if (auto *atomic = item->cast<AtomicOpStmt>()) {
-        if (update)
-          return nullptr;
-        update = atomic;
-      } else if (!item->is<ConstStmt>() && !item->is<GetRootStmt>() &&
-                 !item->is<GetChStmt>() && !item->is<SNodeLookupStmt>() &&
-                 !item->is<GlobalTemporaryStmt>()) {
-        return nullptr;
-      }
+    auto &arm = branch->true_statements->statements;
+    return arm.empty() ? nullptr : arm.back()->cast<AtomicOpStmt>();
+  }
+
+  static bool address_materialization(Stmt *item) {
+    return item->is<ConstStmt>() || item->is<GetRootStmt>() ||
+           item->is<GetChStmt>() || item->is<SNodeLookupStmt>() ||
+           item->is<GlobalTemporaryStmt>();
+  }
+
+  static bool plan_guarded_input(IntegerReduction &r, Block *arm) {
+    for (auto &item : arm->statements) {
+      if (item->is_container_statement())
+        return false;
+      if (item.get() != r.update && !address_materialization(item.get()))
+        r.guard_input = true;
     }
-    return update;
+    if (!r.guard_input)
+      return true;
+
+    // Only materialize the proven destination on both paths. In particular,
+    // do not evaluate a possibly out-of-bounds source or a division unless
+    // the original predicate holds.
+    std::vector<Stmt *> pending{r.update->dest};
+    while (!pending.empty()) {
+      auto *item = pending.back();
+      pending.pop_back();
+      if (!item || item->parent != arm || !r.address.insert(item).second)
+        continue;
+      if (!address_materialization(item))
+        return false;
+      for (int i = 0; i < item->num_operands(); ++i)
+        pending.push_back(item->operand(i));
+    }
+    return true;
   }
 
   static bool add_integer_reduction(AtomicOpStmt *update,
@@ -5721,7 +5744,8 @@ class TaskCodegen : public IRVisitor {
     if (guard)
       reductions.sites.emplace(guard, index);
     reductions.slots.push_back({update});
-    return true;
+    return !guard || plan_guarded_input(reductions.slots.back(),
+                                        guard->true_statements.get());
   }
 
   // Require four visits per lane on average for a static range. Dynamic
@@ -5841,7 +5865,10 @@ class TaskCodegen : public IRVisitor {
     }
     const auto dt = stmt->dest->element_type().ptr_removed();
 
-    spirv::Value data = ir_->query_value(stmt->val->raw_name());
+    auto *reduction = integer_reductions_.find(stmt);
+    spirv::Value data = reduction && reduction->guard_input
+                            ? reduction->guarded_input
+                            : ir_->query_value(stmt->val->raw_name());
     spirv::Value val;
     bool use_subgroup_reduction = false;
 
@@ -6015,7 +6042,6 @@ class TaskCodegen : public IRVisitor {
         }
 
         spirv::Label done;
-        auto *reduction = integer_reductions_.find(stmt);
         if (reduction) {
           // Only the last visit publishes. Retain the original pointer,
           // barrier, device scope and atomic opcode on that path.
@@ -6087,12 +6113,43 @@ class TaskCodegen : public IRVisitor {
            initial->val.val_uint() != 0;
   }
 
+  void emit_guarded_input(IntegerReduction &r, Block *arm) {
+    for (auto &item : arm->statements) {
+      if (r.address.count(item.get()))
+        item->accept(this);
+    }
+    auto entry = ir_->current_label();
+    auto taken = ir_->new_label();
+    auto merge = ir_->new_label();
+    ir_->make_inst(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, r.mask, taken, merge);
+    ir_->start_label(taken);
+    for (auto &item : arm->statements) {
+      if (item.get() != r.update && !r.address.count(item.get()))
+        item->accept(this);
+    }
+    auto value = ir_->query_value(r.update->val->raw_name());
+    auto exit = ir_->current_label();
+    ir_->make_inst(spv::OpBranch, merge);
+    ir_->start_label(merge);
+    auto input = ir_->make_phi(value.stype, 2);
+    // The masked combine keeps the old partial on the untaken edge, even
+    // for operators whose identity is not zero.
+    input.set_incoming(0, ir_->get_zero(value.stype), entry);
+    input.set_incoming(1, value, exit);
+    r.guarded_input = input;
+    r.update->accept(this);
+  }
+
   void visit(IfStmt *if_stmt) override {
     spirv::Value cond_v = ir_->cast(
         ir_->bool_type(), ir_->query_value(if_stmt->cond->raw_name()));
     if (auto *r = integer_reductions_.find(if_stmt)) {
       r->mask = cond_v;
-      if_stmt->true_statements->accept(this);
+      if (r->guard_input)
+        emit_guarded_input(*r, if_stmt->true_statements.get());
+      else
+        if_stmt->true_statements->accept(this);
       return;
     }
     if (!integer_reductions_.slots.empty() && initial_comparison_guard(if_stmt)) {
