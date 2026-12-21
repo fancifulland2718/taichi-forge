@@ -196,12 +196,36 @@ Vulkan另覆盖65×1、1×65、64×20（4097个编码dispatch）和1×513，含�
 `control_flow_stats()`、显式 trace/terminal observation 说明逻辑进度；
 逻辑早停不能证明 device 已停止 issue 所有编码工作。
 
+### 动态前沿与显示采样
+
+`benchmarks/graph_frontier_bench.py` 在设备上轮换空队列、单源、条带、满载、
+容量不足和周期多源网格。每层先处理当前前沿，再发布下一层有效数量并回收旧队列。
+溢出时停止遍历并记录失败，下一次搜索重新初始化。达到预算时保留深度和剩余前沿。
+求解端每次保存终态，显示端按需统计已到达的网格。增加一个读取统计值的当步命令，
+即使停读显示也必须执行归约。
+
+```sh
+python benchmarks/graph_frontier_bench.py --arch vulkan --samples 11 --rounds 16 --period 8
+python benchmarks/graph_frontier_bench.py --arch cuda --schedule short --budget 64 --period 8
+```
+
+按相同参数对照两个后端。切换 `--device-range` 可让每层循环直接读取设备上的有效数量。
+`probe` 和 `retained` 是同一张控制图的两种调度，后者强制保留归约。
+`masked` 用同样的采样请求展开全部层，`hand` 和 `control` 都不提供显示结果。
+`reader` 额外保存每次搜索的统计值。比较 `p50` 和 `p95` 的第四项可计入批末取样时间。
+前三项依次是每次遍历的提交返回、含完成耗时和整批的尾部等待。检查
+`displayed_kinds`、`superseded` 和 `host`，避免把读到更少结果误当成等量加速。
+
 ## 按需完成票据
 
 CUDA 普通 `submit()` 会在物化时将合格的 flat WHILE 与相邻普通 kernel 段
 组成同一个 CUDA 根图。前段和首次条件计算先执行，收尾依赖 conditional 节点完成；
 包括零轮循环在内，整个区域只调用一次 `cuGraphLaunch`。Sequential step 嵌入父 Graph
 时同样适用。绑定、物化代次失效、存储 lease 和完成票据保持原合同，应用无需另建提交管理器。
+
+可选的外部探针单独保留提交边界，以便在采样与停读间复用同一条件区域。
+联合回放的前后段沿用所在区域的执行路径，不能单独拆出任务数时报告未知。
+控制区缓存仍计入常驻字节。
 
 当前要求 conditional Graph 路线及普通 kernel dispatch。原生 provider 命令、
 indirect/bounded dispatch、嵌套控制，以及显式选择融合或并行的段保留原执行边界。

@@ -256,6 +256,32 @@ not a fixed speed threshold. `control_flow_stats()` and explicit trace/terminal
 observation describe logical progress; logical early exit alone does not prove
 that the device stopped issuing all encoded work.
 
+### Dynamic frontiers and display sampling
+
+`benchmarks/graph_frontier_bench.py` cycles through empty, point, stripe,
+full, overflowing and periodic multisource grids on the device. Each level
+expands the current frontier, publishes the next count and recycles the old
+queue. Overflow stops traversal with an error flag. The next search starts
+fresh. At the iteration limit, depth and remaining count stay visible.
+The solver records every terminal state. The display counts reached cells
+on demand. A current-step reader of that count keeps the reduction live.
+
+```sh
+python benchmarks/graph_frontier_bench.py --arch vulkan --samples 11 --rounds 16 --period 8
+python benchmarks/graph_frontier_bench.py --arch cuda --schedule short --budget 64 --period 8
+```
+
+Compare both backends with matching arguments. Add `--device-range` to
+read each level's loop bound directly from the active count on device.
+`probe` and `retained` schedule the same control graph, with the latter
+forcing the reduction to run. `masked` unrolls every level with the same
+display requests. `hand` and `control` supply no display results.
+`reader` saves the count on every traversal. Compare the fourth entry of
+`p50` and `p95` to include polling at the end of each batch. The first
+three entries give submission and completion time per traversal and the
+final wait per batch. Check `displayed_kinds`, `superseded` and `host`
+to confirm comparable delivery.
+
 ## Opt-in completion tickets
 
 On CUDA, ordinary `submit()` materializes an eligible flat WHILE together with
@@ -265,6 +291,11 @@ completion. This uses one `cuGraphLaunch`, including for zero iterations, and
 also applies when a sequential step is embedded in a parent Graph. Existing
 bindings, generation invalidation, storage leases and completion tickets retain
 their contracts; applications need no additional submission manager.
+
+An optional external probe stays separate so capture and idle steps can
+reuse the same conditional region. Combined prefixes and suffixes report
+the region's path with unknown individual task counts. Control caches
+still contribute to persistent bytes.
 
 This currently requires the conditional-Graph route and ordinary kernel
 dispatches. Native provider commands, indirect/bounded dispatch, nested control,

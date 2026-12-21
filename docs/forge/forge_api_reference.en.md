@@ -3384,6 +3384,16 @@ reader keeps the producer live. For example, a grid probe may disappear
 while the grid clear after it still runs. Adding a solver read of the probe
 restores the reduction even when display requests stop.
 
+Ordinary `submit()` on flat native CUDA and Vulkan control graphs can
+also omit a separate probe segment outside control. Every dispatch in
+the segment must qualify. A reference in a condition, loop body or any
+branch keeps the producer live even on steps that bypass that branch.
+Segments containing mandatory writes, native actions and specialized
+recipes retain their original execution. Synchronous `run()` and telemetry
+submissions keep these external probe segments. In
+`execution_stats().segments`, an omitted reduction segment reports
+`snapshot_skipped` and zero compiled tasks.
+
 If the remaining commands use no private workspace, the default single
 automatic lane can skip acquisition on that step. The next capture still
 respects the previous owner's completion. Explicit lane selection,
