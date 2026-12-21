@@ -245,6 +245,9 @@ def main():
             assert np.isfinite(row["vertical"])
         for name in ("velocity", "mass"):
             assert np.count_nonzero(arrays[name].to_numpy()) == 0
+        for name in ("v", "C", "J"):
+            if not np.isfinite(arrays[name].to_numpy()).all():
+                raise ValueError(f"Non-finite MPM {name} in {mode} at grid {args.grid}")
         x = arrays["x"].to_numpy()
         reference = cases["off"][2]["x"].to_numpy()
         assert np.isfinite(x).all()

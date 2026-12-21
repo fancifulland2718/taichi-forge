@@ -3,6 +3,8 @@
 Use --period 0 for a stopped consumer, 1 for every step, or 8 for
 sparse reads. All observed cases retain the same exact generations.
 The hand baseline always omits the probe and cannot serve a reader.
+Use the original 128 grid with the replay kernels' fixed time step. A
+finer grid can become unstable even when clamped positions agree.
 """
 
 import argparse
@@ -101,7 +103,7 @@ def batch(case, start, length, period, collected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
-    parser.add_argument("--grid", type=int, default=256)
+    parser.add_argument("--grid", type=int, default=128)
     parser.add_argument("--particles", type=int, default=4096)
     parser.add_argument("--period", type=int, default=8)
     parser.add_argument("--samples", type=int, default=9)
@@ -138,7 +140,12 @@ def main():
         assert args["step"][None] == steps
         for name in ("mass", "velocity"):
             assert not np.count_nonzero(args[name].to_numpy())
+        # Clamped coordinates alone can hide a divergent step.
+        for name in ("v", "C", "J"):
+            if not np.isfinite(args[name].to_numpy()).all():
+                raise ValueError(f"Non-finite MPM {name} in {mode} at grid {opts.grid}")
         position = args["x"].to_numpy()
+        assert np.isfinite(position).all()
         np.testing.assert_allclose(position, reference, atol=1e-4, rtol=0)
         row["max_abs"] = float(np.max(np.abs(position - reference)))
         if mode == "reader":
@@ -146,6 +153,7 @@ def main():
         if mode == "public":
             np.testing.assert_allclose(args["total"][None], expected, rtol=2e-4)
         if mode != "hand":
+            assert np.isfinite(values[mode]).all()
             np.testing.assert_allclose(values[mode], values["public"], rtol=2e-4, atol=1e-5)
         memory = graph.execution_stats().memory
         row.update(samples=len(values[mode]), host_bytes=memory.observation_host_readback_bytes,
