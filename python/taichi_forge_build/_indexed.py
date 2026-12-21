@@ -177,20 +177,64 @@ def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=
     return document
 
 
-def _retained_pool(manifest, prior):
-    """Keep existing rule ordinals when every recipe is still in use.
+def _extend_pool(pool, seen, edits):
+    """Keep live ordinals and fill abandoned ones with genuinely new rules."""
+    from taichi_forge_runtime.aot._package_manifest import _array_fragments, _fragments
 
-    A partial compiler contributes logical records. A new or modified rule,
-    a retired recipe or a mixed pool sends the edit to the general encoder.
-    """
+    fragments = {piece: i for i, piece in enumerate(pool["fragments"])}
+    if len(fragments) != len(pool["fragments"]):
+        return None
+    recipes = pool["recipes"]
+    known = {tuple(recipe): i for i, recipe in enumerate(recipes)}
+    additions = {}
+    for header, field in edits:
+        value = header[field]
+        pieces = _array_fragments(value) if field == "captures" else _fragments(value)
+        recipe = tuple(fragments.setdefault(piece, len(fragments)) for piece in pieces)
+        if recipe in known:
+            index = header[field] = known[recipe]
+            seen.add(index)
+        else:
+            additions.setdefault(recipe, []).append((header, field))
+
+    free = [i for i in range(len(recipes)) if i not in seen]
+    if len(free) > len(additions):
+        # A shrinking pool may no longer pay for itself. Let the general
+        # encoder reconsider compact storage rather than carry dead rules.
+        return None
+    if not additions:
+        return pool
+    updated = recipes.copy()
+    for i, (recipe, users) in enumerate(additions.items()):
+        if i < len(free):
+            index = free[i]
+            updated[index] = list(recipe)
+        else:
+            index = len(updated)
+            updated.append(list(recipe))
+        for header, field in users:
+            header[field] = index
+    if free:
+        # Fragment numbers are private to this object. Drop retired input
+        # facts without disturbing references in definitions or bindings.
+        live = {i for recipe in updated for i in recipe}
+        if len(live) != len(fragments):
+            remap = {old: new for new, old in enumerate(sorted(live))}
+            updated = [[remap[i] for i in recipe] for recipe in updated]
+            fragments = [s for s, i in fragments.items() if i in live]
+    return dict(pool, fragments=list(fragments), recipes=updated)
+
+
+def _retained_pool(manifest, prior):
+    """Reconcile changed logical rules against the verified input dictionary."""
     from taichi_forge_runtime.aot._package_manifest import _EntryRecords, _POOL, _STORAGE_VERSION
 
     pool = prior.section("rules").get(_POOL)
     if not pool or pool["version"] != manifest["version"]:
         return None
-    seen = set()
+    seen, edits = set(), []
     prior_bindings = prior.section("selection").get("entry_bindings", {})
-    result = dict(manifest, version=_STORAGE_VERSION, **{_POOL: pool})
+    result = dict(manifest, version=_STORAGE_VERSION)
     for table in ("entries", "entry_bindings"):
         records = manifest.get(table)
         if not records:
@@ -205,21 +249,34 @@ def _retained_pool(manifest, prior):
             current = original if row is None else row.copy()
             for field in records._sections:
                 index = original.get(field)
+                value = current.get(field)
                 if type(index) is int:
-                    if row is not None:
-                        if encode(row.get(field)) != "".join(records.pieces(index)).encode():
-                            return None
-                        current[field] = index
-                    seen.add(index)
-                elif current.get(field):
-                    # Inline legacy sections are legal. Reconsider storage if
-                    # this is a newly compiled or edited rule.
-                    if row is not None and encode(current[field]) != encode(index):
+                    if not 0 <= index < len(pool["recipes"]):
+                        raise ValueError("Invalid retained recipe reference")
+                    if row is None or encode(value) == "".join(records.pieces(index)).encode():
+                        if row is not None:
+                            current[field] = index
+                        seen.add(index)
+                        continue
+                elif table == "entry_bindings" and original is prior_bindings.get(symbol):
+                    if row is None or encode(value) == encode(index):
+                        continue
+                if value:
+                    if not isinstance(value, list if field == "captures" else dict):
                         return None
-                    if table != "entry_bindings" or original is not prior_bindings.get(symbol):
-                        return None
+                    if current is original:
+                        current = original.copy()
+                    edits.append((current, field))
             headers[symbol] = current
-    return result if seen == set(range(len(pool["recipes"]))) else None
+    if not edits:
+        if len(seen) != len(pool["recipes"]):
+            return None
+    else:
+        pool = _extend_pool(pool, seen, edits)
+        if pool is None:
+            return None
+    result[_POOL] = pool
+    return result
 
 
 def write_production_index(stage, manifest, targets, capabilities, *, prior=None):

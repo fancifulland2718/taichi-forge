@@ -237,7 +237,25 @@ def test_indexed_relink_preserves_live_rules_and_detaches_only_used_slots(tmp_pa
 
     # An edit to an opened rule must invalidate the old integer reference.
     table["a"]["admission"]["enabled"] = False
-    assert emit("changed").relink_manifest()["entries"]["a"]["admission"] == {"enabled": False}
+    with monkeypatch.context() as patch:
+        patch.setattr(wire, "encode_manifest", lambda *_: pytest.fail("rewrote unrelated rules"))
+        changed = emit("changed")
+    assert changed.relink_manifest()["entries"]["a"]["admission"] == {"enabled": False}
+    assert changed.document["sections"]["selection"] == sections["selection"]
+    assert "true" not in json.dumps(changed.section("rules"))
+    assert prior.relink_manifest()["entries"]["a"]["admission"] == {"enabled": True}
+
+    # A shared rule that still has a consumer must stay at its original
+    # ordinal, even when two new callers use the same revised declaration.
+    table["a"]["dependencies"]["methods"].append("added")
+    extra = dict(table["a"], symbol="c", definition="c")
+    linked["entries"] = wire.with_entry_headers(table, dict(table.headers, c=extra))
+    extended = emit("extended").relink_manifest()["entries"]
+    assert extended.headers["b"]["dependencies"] == 0
+    assert extended.headers["a"]["dependencies"] == extended.headers["c"]["dependencies"] != 0
+    assert extended["a"]["dependencies"] == extended["c"]["dependencies"] == {"methods": ["added"]}
+    assert extended["b"]["dependencies"] == {"methods": []}
+    assert extra["dependencies"] == {"methods": ["added"]}
     linked["entries"] = wire.with_entry_headers(table, {"b": table.headers["b"]})
     linked.pop("entry_bindings")
     linked.pop("entry_families")
