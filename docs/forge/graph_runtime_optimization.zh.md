@@ -232,12 +232,36 @@ python benchmarks/graph_frontier_bench.py --arch cuda --schedule short --budget 
 先积累四批，再交错比较，排除各自首批。五次掩码测量至少四次比条件图中位数快
 10% 以上才选掩码，否则继续用条件图。选择最多沿用 48 个可比批次，连续明显变慢时
 提前重测。计时包含主机提交和完成等待，主机干扰可能影响选择。试选会增加首次录制、
-缓存和部分批次的耗时。掩码执行可能需要更多后端提交，并继续发出预算内被屏蔽的工作。
-`execution_stats().segments` 中 WHILE 的 `last_path` 显示刚刚执行的路径。
+缓存和部分批次的耗时。首次试选可能需要编译带门控的内核。即使后续回放更快，
+短作业也可能来不及收回成本。无法接受偶发长批次时，保留固定路径。
+
+自动选择的掩码路径在一次录制中先执行前缀和首次条件。每一轮先锁存设备谓词，
+由它一起控制循环体和下一次条件检查。即使立即退出，后缀也执行一次。嵌入父图的
+顺序步骤在整个计算能合并为一个 CUDA 区域时也可参与。显式选择过设备范围调度的
+执行计划保留条件图。启动前拒绝时可以回退，启动抛错时直接传播异常，避免重复执行。
+
+有快照时，复制仍在后续写入之前完成。无需复制或没有空槽时，可单独录制跨过该位置的
+剩余工作。当步读者依赖的归约继续执行。只有已证明可选的生产者可以省略。两份录制
+可能增加常驻存储，掩码命令仍可发到预算上限。`execution_stats().segments` 中
+WHILE 或整段被覆盖的顺序步骤通过 `last_path` 显示刚执行的路径。
 
 运行 `python benchmarks/graph_frontier_policy_bench.py --schedule phases --samples 144`
 可在一个绑定上依次验证短程、长程和短程。比较 `mean` 时包括试选批次，
 `last_half` 给出后半段中位数。手写展开对照单独维护，不参与自动选择。
+
+分别在独立进程加 `--only auto`、`--only conditional` 和 `--only hand`，
+避免其他路径先付编译成本。前沿基准另跑 `--counters`，区分后端提交次数、实际
+传输量和交付给应用的快照数量。
+
+```sh
+python benchmarks/graph_projected_solve_bench.py --samples 48 --only auto
+python benchmarks/graph_projected_solve_bench.py --samples 240 --only auto
+```
+
+嵌入父图的红黑投影迭代逐次记录迭代数、检查次数、终态谓词和中点值。手写版将
+条件并入初始化和第二次分色更新。比较首步后的 `mean_us`（含试选）、额外计入
+构建和首步的 `inclusive_us` 以及最长整批 `worst_batch_ms`。单看分位数可能漏掉
+代价最高的一次录制。
 
 ## 按需完成票据
 

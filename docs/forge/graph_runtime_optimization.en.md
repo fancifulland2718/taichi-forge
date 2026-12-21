@@ -306,14 +306,45 @@ must improve on the conditional median by more than 10%. The decision
 expires after 48 comparable batches or earlier after repeated slowdowns.
 Timing includes host submission and completion waits, so unrelated host
 delays may affect selection. Trials cost capture time and cache storage.
-The masked route can require additional backend submissions and issue
-masked work up to the budget. Inspect the WHILE segment's `last_path` in
-`execution_stats().segments` for the route just executed.
+The first trial may compile gated variants. This can dominate short runs
+even when subsequent replay wins. Keep a fixed route if an occasional
+long batch would be unacceptable.
+
+The adaptive masked route records the prefix and first condition once,
+then latches the device predicate before each body and its next condition.
+The suffix executes once even on immediate exit. A sequence embedded in a
+parent qualifies when the whole payload fits one CUDA region. A selected
+device-range launch plan retains the conditional route. A pre-launch
+decline may fall back. A launch exception propagates without replay.
+
+An active snapshot keeps its position before later writes. When no copy
+is admitted, a separate recording can combine the remaining work across
+that position. A reduction used by the current step still runs. Only
+proven optional producers can disappear. The two recordings can consume
+additional memory, and masked commands can issue up to the budget. Inspect
+`execution_stats().segments` for the WHILE or covered sequence's `last_path`.
 
 Run `python benchmarks/graph_frontier_policy_bench.py --schedule phases --samples 144`
 for short, long and short searches on one binding. The post-warmup `mean`
 includes trials. `last_half` is the median of the second half. Manual
 unrolling is a separate comparison and remains outside automatic selection.
+
+Use `--only auto`, `--only conditional` and `--only hand` in separate
+processes to measure cold costs. Run `--counters` separately on the
+frontier benchmark to distinguish backend submissions and actual transfers
+from the number of snapshots delivered.
+
+```sh
+python benchmarks/graph_projected_solve_bench.py --samples 48 --only auto
+python benchmarks/graph_projected_solve_bench.py --samples 240 --only auto
+```
+
+The embedded red-black solver records the iteration count, check count,
+terminal predicate and midpoint for each solve. The hand version folds
+the condition into initialization and the second sweep. Compare
+`mean_us` (includes trials after one solve), `inclusive_us` (also includes
+construction and the first solve) and `worst_batch_ms`. A percentile can
+miss the single most expensive capture.
 
 ## Opt-in completion tickets
 
