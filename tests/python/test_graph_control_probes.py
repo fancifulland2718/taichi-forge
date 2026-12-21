@@ -86,16 +86,28 @@ def test_control_probe_respects_held_slots_and_exact_terminal_state(monkeypatch)
         assert args["x"][0] == -1
         assert args["producer_predicate"][None] == int(limit > 4)
         assert graph._instance._exclusive_internal_completion is fence
+    prefix, _, reduction, capture, suffix = graph.execution_stats().segments
+    assert prefix.last_path != "not_run"
+    assert reduction.last_path == capture.last_path == "snapshot_skipped"
+    assert reduction.compiled_task_count == 0
+    assert suffix.last_path != "not_run" and suffix.compiled_task_count == 1
     assert graph.latest_observation_stats()["request_pending"]
     assert graph.execution_stats().memory.workspace_lane_acquisitions == 1
     assert held.observations()["sample"] == dict(total=3, counter=2)
     graph.submit(bound, observations="requested").wait()
     assert graph.poll_observations().values["sample"] == dict(total=2, counter=1)
+    _, _, reduction, capture, suffix = graph.execution_stats().segments
+    assert reduction.compiled_task_count == 2
+    assert capture.last_path == "asynchronous_snapshot"
+    assert suffix.compiled_task_count == 1
     graph.submit(bound, observations=False).wait()
     assert graph.execution_stats().memory.workspace_lane_acquisitions == 2
     graph.prepare_telemetry("summary")
     report = graph.submit(bound, observations=False, telemetry="summary").telemetry()
     assert report.regions[0].logical_iterations == 1
+    _, _, reduction, capture, _ = graph.execution_stats().segments
+    assert reduction.compiled_task_count == 2
+    assert capture.last_path == "snapshot_skipped"
     assert graph.execution_stats().memory.workspace_lane_acquisitions == 3
     graph.close()
 

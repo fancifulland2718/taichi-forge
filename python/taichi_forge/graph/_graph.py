@@ -4846,6 +4846,8 @@ def _execution_report(
         if backend == "none":
             backend = _backend_name(arch)
         path = stats.get("last_path", "none")
+        if path == "snapshot_skipped":
+            tasks = 0
         if lifecycle_state != "ready":
             path = "unavailable"
         elif path == "none" and tasks is not None:
@@ -14023,6 +14025,7 @@ class _CudaWhileSubmissionRegion:
     def __init__(self, before, control, after):
         self.nodes = (*before, control, *after)
         self.control = control
+        self.last_combined = False
         # Keep retry/capture state separate from the standalone loop: failed
         # preparation of a prefix must not poison a valid fallback body.
         if control._native_region_jit_cache is None:
@@ -14053,7 +14056,9 @@ class _CudaWhileSubmissionRegion:
             self.suffix_count,
         ):
             control._last_report = None
+            self.last_combined = True
             return
+        self.last_combined = False
         # Failed preparation has not launched user work; retain the original
         # submission contract when this device/binding cannot capture a region.
         for node in self.nodes:
@@ -14158,6 +14163,10 @@ class _GraphExecutable:
         # Keep the conditional region's cache and capture topology invariant.
         # Only an optional external segment may be absent on a submission.
         optional = _optional_control_segments(spec)
+        self._optional_segments = optional
+        self.last_skipped = ()
+        self.last_regions = ()
+        self.last_snapshot_skipped = False
         self._cuda_submission_regions = _cuda_while_submission_regions(flattened, optional)
         self._idle_regions = ()
         self._idle_steps = ()
@@ -14250,6 +14259,8 @@ class _GraphExecutable:
         try:
             for node in self.spec.nodes:
                 node.run(context, temporaries)
+            self.last_skipped = self.last_regions = ()
+            self.last_snapshot_skipped = False
         finally:
             if context is not None:
                 context.end()
@@ -14267,16 +14278,21 @@ class _GraphExecutable:
                 reuse_publications=prepared.reuse_publications,
             )
         try:
-            idle = (
-                telemetry is None and (self._idle_regions or self._idle_steps)
+            skip_capture = (
+                self.spec.observation_count > 0
                 and self.spec.observation_nodes[0]._active_buffers is _SKIP_OBSERVATION
             )
+            idle = skip_capture and telemetry is None and self._optional_segments
             if telemetry is None and self._cuda_submission_regions:
-                for node in (self._idle_regions if idle else self._cuda_submission_regions):
+                regions = self._idle_regions if idle else self._cuda_submission_regions
+                for node in regions:
                     if _is_structured_control_node(node):
                         node.run_for_submission(context, temporaries)
                     else:
                         node.run(context, temporaries)
+                self.last_skipped = idle or ()
+                self.last_regions = regions
+                self.last_snapshot_skipped = skip_capture
                 return
             for (
                 run,
@@ -14293,6 +14309,9 @@ class _GraphExecutable:
                 finally:
                     for index, telemetry_node in reversed_telemetry_entries:
                         telemetry.end_region(index, telemetry_node, context)
+            self.last_skipped = idle or ()
+            self.last_regions = ()
+            self.last_snapshot_skipped = skip_capture
         finally:
             if context is not None:
                 context.end()
@@ -14693,22 +14712,35 @@ class _GraphInstance:
         backend_stats = getattr(self._backend_executable, "snapshot_graph_stats", None)
         if backend_stats is not None:
             return [backend_stats]
-        result = []
+        # _execution_report consumes one entry per top-level CGraph. Nested
+        # caches own memory, but must never occupy a later segment's position.
+        direct, nested = [], []
+        skipped = self._executable.last_skipped if self._executable is not None else ()
+        regions = self._executable.last_regions if self._executable is not None else ()
+        combined = {}
+        for region in regions:
+            if isinstance(region, _CudaWhileSubmissionRegion) and region.last_combined:
+                path = region.control._native_region_jit_cache._debug_graph_stats(False)["last_path"]
+                for child in region.nodes:
+                    combined[child] = path
         for node in self.spec.nodes:
             if isinstance(node, _CompiledCGraphNode):
-                result.append(node.snapshot_graph_stats)
-            elif isinstance(
-                node,
-                (
-                    _CompiledWhileGraphNode,
-                    _CompiledIfGraphNode,
-                    _CompiledSwitchGraphNode,
-                ),
-            ):
-                result.extend(node.snapshot_graph_stats)
-            elif isinstance(node, _CompiledSequentialRegionNode):
-                result.extend(node.snapshot_graph_stats)
-        return result
+                stats = node.snapshot_graph_stats
+                if node in skipped or node in combined:
+                    # Keep resident bytes and historical counters. Do not
+                    # attribute the region's entire task count to each child.
+                    stats = dict(
+                        stats,
+                        last_path="snapshot_skipped" if node in skipped else combined[node],
+                        last_fallback_reason="none",
+                        known_compiled_dispatches=0,
+                        known_compiled_tasks=0,
+                        diagnostics_counters_complete=False,
+                    )
+                direct.append(stats)
+            elif _is_structured_control_node(node) or isinstance(node, _CompiledSequentialRegionNode):
+                nested.extend(node.snapshot_graph_stats)
+        return direct + nested
 
 
 class _GraphWorkspaceLanePool:
@@ -21830,6 +21862,15 @@ class Graph:
             definition = self._execution_definition
             if lifecycle_state == "ready" and instance_kind == "observation_replay":
                 definition = self._latest_instance._backend_executable.execution_definition(definition)
+            elif (
+                lifecycle_state == "ready"
+                and self._latest_instance._executable is not None
+                and self._latest_instance._executable.last_snapshot_skipped
+            ):
+                definition = dict(definition, nodes=tuple(
+                    dict(node, skipped=True) if node["kind"] == "observation" else node
+                    for node in definition["nodes"]
+                ))
             return _execution_report(
                 definition,
                 self._execution_arch,
