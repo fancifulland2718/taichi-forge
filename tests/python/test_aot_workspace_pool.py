@@ -96,6 +96,28 @@ def _pool(capacity=3, module=None):
     )
 
 
+def test_busy_submission_preserves_lease_and_submission_order():
+    pool, module = _pool(2)
+    with pool:
+        left, right = pool.acquire(), pool.acquire()
+        first, second = module.calls
+        ticket, first.ticket = first.ticket, None
+        with pytest.raises(WorkspaceBusyError, match="retry"):
+            left.submit()
+        with pytest.raises(RuntimeError, match="no submitted"):
+            left.wait()
+        right.submit()
+        first.ticket = ticket
+        left.submit()
+        left.discard()
+        right.discard()
+        second.ticket.complete.set()
+        ticket.complete.set()
+        with pool.acquire() as reclaimed:
+            assert reclaimed.index == 1
+        assert ticket.queries == 0
+
+
 def test_completed_results_remain_leased_and_stale_leases_cannot_submit():
     pool, module = _pool()
     leases = [pool.acquire() for _ in range(3)]
@@ -605,3 +627,40 @@ def test_workspace_failure_retires_all_slots_after_owner_reset(tmp_path):
     lease.release()
     module.close()
     runtime.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_domain_reverse_discard_and_retirement(tmp_path, monkeypatch):
+    artifact = tmp_path / "domain-workspaces.tcm"
+    _archive(artifact, "cuda")
+    specs = {name: dict(dtype="f32", shape=257) for name in ("x", "y", "dx", "dy")}
+    with Runtime("cuda") as runtime, runtime.load_module(artifact) as module:
+        with runtime.execution_domain(capacity=4, instance_capacity=3) as domain:
+            baseline = set(runtime._resources)
+            with pytest.raises(RuntimeError, match="instance capacity"):
+                module.prepare_workspace_pool("step", 4, arrays=specs, execution_domain=domain)
+            assert set(runtime._resources) == baseline
+            with module.prepare_workspace_pool("step", 3, arrays=specs, execution_domain=domain) as pool:
+                pool.initialize()
+                first, kept, last = [pool.acquire().submit() for _ in range(3)]
+                first.wait()
+                last.discard()
+                first.discard()
+                with pool.acquire() as again:
+                    assert again.index == 0
+                    again.submit().wait()
+                    assert _values(again, "dx")[0] == 4
+                kept.wait()
+                assert _values(kept, "dx")[0] == 2
+                kept.release()
+            assert set(runtime._resources) == baseline
+            assert domain.info["accepting"]
+            with module.prepare_workspace_pool("step", 2, arrays=specs, execution_domain=domain) as pool:
+                pool.initialize()
+                for _ in range(2):
+                    pool.acquire().submit().discard()
+                with monkeypatch.context() as patch:
+                    patch.setattr(runtime, "wait", lambda: pytest.fail("drained unrelated domains"))
+                    pool.close()
+            assert set(runtime._resources) == baseline
+            assert domain.info["accepting"]

@@ -110,6 +110,17 @@ with candidate.prepare_copy_from(current, ["position", "velocity"]) as transfer:
 初始化值，未选中的数组保持原值。交错排列的成员需要能处理步长的操作。
 外借输入仍归原所有者管理，不能用该接口迁移。
 
+多个 CUDA 执行域可读取同一份借用的组件 Field。编译器须能证明只读，且计划中
+没有显式数组或加速结构参数。写入必须与所有存活读者有序。关闭调用可退役其使用关系，
+只释放主机句柄时该关系仍保留至执行域退役。调用者仍须管理自行取得的原始别名。
+主机传输仍会等待本运行时的先前工作。
+
+给 `module.prepare_workspace_pool` 传入 `execution_domain=domain` 可让全部槽位
+使用同一个已有执行域。每槽预留一个执行实例，并在借用前调用 `pool.initialize()`。
+执行域暂时不能接收提交时，`lease.submit()` 抛出 `WorkspaceBusyError`，可以用原租约
+重试或归还。先关闭池，再关闭所属执行域。不同池可以使用不同执行域，共享的可写参数
+仍须由调用者安排顺序。
+
 通过 `module.prepare_workspace_pool(...)` 借用的工作区在执行完成后仍由消费者持有。
 消费后用 `release()` 归还，放弃结果可用 `discard()`，无须等待执行完成。
 有空槽时 `acquire()` 不查询完成票据。无空槽时，它按提交顺序最多检查一个

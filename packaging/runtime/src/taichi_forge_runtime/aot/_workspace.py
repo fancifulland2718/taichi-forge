@@ -20,19 +20,21 @@ class _Slot:
     state: str = "free"
     ticket: object = None
     submission: int = 0
+    exposed: bool = False
 
 
 class WorkspacePool:
     """One module's code, independently prepared private resources per slot.
 
     Create through ``Module.prepare_workspace_pool``. Arrays are allocated once
-    per slot; shared arguments retain their identity. All submissions use the
-    runtime's existing ordered queue. A completed result remains leased until
-    release/discard; this API does not introduce concurrent device streams.
+    per slot. Shared arguments retain their identity. All submissions use
+    one ordered queue, either the ordinary runtime queue or the supplied
+    execution domain. A completed result remains leased until release/discard.
     """
 
     def __init__(
-        self, module, plan, capacity, *, arguments=None, arrays=None, gradients=None
+        self, module, plan, capacity, *, arguments=None, arrays=None, gradients=None,
+        execution_domain=None,
     ):
         from ._plan import ExecutionPlan
 
@@ -54,6 +56,7 @@ class WorkspacePool:
         descriptions = {name: dict(spec) for name, spec in descriptions.items()}
         gradient_names = dict(gradients or {})
         self._module = module
+        self._execution_domain = execution_domain
         self._lock = threading.RLock()
         self._reclaimed = threading.Condition(self._lock)
         self._reclaiming = 0
@@ -77,7 +80,7 @@ class WorkspacePool:
                     # Each prepare rebuilds the full private resource DAG. A
                     # binding-family sibling would incorrectly share state.
                     call = module.prepare_execution(
-                        plan, bindings, gradients=bound_gradients
+                        plan, bindings, gradients=bound_gradients, execution_domain=execution_domain
                     )
                     self._slots.append(_Slot(call, MappingProxyType(owned)))
                     self._free.append(index)
@@ -252,13 +255,23 @@ class WorkspacePool:
                 except BaseException as error:
                     if failure is None:
                         failure = error
-            actions = (
-                slot.call.close,
-                *(array.close for array in slot.arrays.values()),
-            )
-            for action in actions:
+            try:
+                slot.call.close()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+            # Only this slot could use an unexposed private array. The
+            # domain call has just retired its exact last submission.
+            private = (failure is None and self._execution_domain is not None
+                       and not slot.exposed and self._module._runtime.arch == "cuda"
+                       and self._module._runtime._borrower is None)
+            for array in slot.arrays.values():
                 try:
-                    action()
+                    if private:
+                        with self._module._runtime._lock:
+                            array._memory._retire_idle()
+                    else:
+                        array.close()
                 except BaseException as error:
                     if failure is None:
                         failure = error
@@ -308,7 +321,9 @@ class WorkspaceLease:
     @property
     def arrays(self):
         with self._pool._lock:
-            return self._slot().arrays
+            slot = self._slot()
+            slot.exposed = True
+            return slot.arrays
 
     @property
     def index(self):
@@ -318,20 +333,24 @@ class WorkspaceLease:
             return self._index
 
     def submit(self):
+        """Submit once. A busy domain leaves this lease available for retry."""
         with self._lock, self._pool._lock:
             self._pool._admit()
             slot = self._slot()
             if slot.state != "leased":
                 raise RuntimeError("A workspace lease can submit only once")
             try:
-                slot.ticket = slot.call.submit()
-                self._pool._submitted += 1
-                slot.submission = self._pool._submitted
-                slot.state = "submitted"
+                ticket = slot.call.submit()
             except BaseException as error:
                 slot.state = "failed"
                 self._pool._record_failure(error)
                 raise
+            if ticket is None:
+                raise WorkspaceBusyError("Workspace submission was not accepted; retry this lease")
+            slot.ticket = ticket
+            self._pool._submitted += 1
+            slot.submission = self._pool._submitted
+            slot.state = "submitted"
         return self
 
     def _completion(self):

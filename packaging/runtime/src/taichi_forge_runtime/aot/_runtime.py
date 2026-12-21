@@ -1284,18 +1284,21 @@ class Module(_Resource):
         return plan.prepare(self, arguments, gradients=gradients, execution_domain=execution_domain,
                             mutable_parameters=mutable_parameters, snode_instance=snode_instance)
 
-    def prepare_workspace_pool(self, plan, capacity, *, arguments=None, arrays=None, gradients=None):
+    def prepare_workspace_pool(self, plan, capacity, *, arguments=None, arrays=None, gradients=None,
+                               execution_domain=None):
         """Share code while preparing independent resources and result leases.
 
         ``arguments`` are shared external bindings. ``arrays`` maps each private
         binding name to Runtime.ndarray keyword arguments; ``gradients`` maps
         primal binding names to gradient binding names. Private resources in the
-        plan are also rebuilt for each slot. No additional device streams are
-        created and shared external providers retain their existing contracts.
+        plan are also rebuilt for each slot. Optionally use one caller-owned
+        execution_domain for all slots and call pool.initialize() before use.
+        Shared external providers retain their existing contracts.
         """
         from ._workspace import WorkspacePool
 
-        return WorkspacePool(self, plan, capacity, arguments=arguments, arrays=arrays, gradients=gradients)
+        return WorkspacePool(self, plan, capacity, arguments=arguments, arrays=arrays, gradients=gradients,
+                             execution_domain=execution_domain)
 
     def kernel(self, name):
         with self._runtime._lock:

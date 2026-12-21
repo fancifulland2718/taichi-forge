@@ -135,6 +135,20 @@ extent can grow. The initialized tail and unselected arrays remain unchanged.
 Use a stride-aware operation for interleaved members. Borrowed inputs belong
 to their original owners and cannot be migrated through this copy.
 
+Separate CUDA domains can read the same borrowed component Field when
+the compiler proves read-only access and the plans have no explicit array
+or acceleration structure arguments. Order writes with every live reader.
+Closing a call retires its use. Host-only release keeps it until domain
+retirement. Raw aliases remain the caller's responsibility. Host transfers
+still wait for earlier work on the runtime.
+
+Pass `execution_domain=domain` to `module.prepare_workspace_pool` to put
+all slots on one existing ordered domain. Reserve one execution instance per
+slot and call `pool.initialize()` before leasing. If the domain declines a
+submission, `lease.submit()` raises `WorkspaceBusyError`. Retry the same
+lease or return it. Close the pool before closing its domain. Separate pools
+may use different domains. Order any shared writable arguments explicitly.
+
 For `module.prepare_workspace_pool(...)`, completion alone leaves a result
 leased. Use `release()` after consumption or `discard()` to give up the result
 without waiting. An available slot needs no ticket query. With no free slot,
