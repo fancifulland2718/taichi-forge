@@ -179,6 +179,27 @@ def test_packed_struct_field_members_preserve_offsets_and_record_stride():
         np.testing.assert_array_equal(record.after.to_numpy(), np.full(shape, 456))
 
 
+@pytest.mark.parametrize("origins, supported", [((None, 0), True), ((-3, -3), True), ((2, 3), False)])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_dense_tensor_storage_requires_consistent_logical_origins(origins, supported):
+    vector = ti.Vector.field(2, ti.f32)
+    builder = ti.FieldsBuilder()
+    node = builder.dense(ti.i, 5)
+    for lane, origin in enumerate(origins):
+        node.place(vector.get_scalar_field(lane), offset=None if origin is None else (origin,))
+    tree = builder.finalize()
+    try:
+        view = describe_storage(vector)
+        assert view.supported == supported
+        if supported:
+            assert view.descriptor.byte_offset == 0
+            assert view.properties["reachable_end"] == 5 * 2 * 4
+        else:
+            assert view.failure_reason == "kUnsupportedLayout"
+    finally:
+        tree.destroy()
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_packed_field_description_still_rejects_noncontiguous_lanes():
     vector = ti.Vector.field(3, ti.f32)
