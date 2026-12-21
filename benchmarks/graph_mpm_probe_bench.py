@@ -5,6 +5,9 @@ sparse reads. All observed cases retain the same exact generations.
 The hand baseline always omits the probe and cannot serve a reader.
 Use the original 128 grid with the replay kernels' fixed time step. A
 finer grid can become unstable even when clamped positions agree.
+Use --backlog to keep all exact tickets while a new request is pending.
+The additional 172 steps with three slots follow the numerical comparison.
+Resource counters cover known Graph allocations, excluding driver memory.
 """
 
 import argparse
@@ -130,6 +133,69 @@ def diagnose(graph, binding, policy):
     return ticket, counters
 
 
+def backlog(case, steps, expected):
+    """Hold every exact result while a display request remains pending."""
+    graph, binding, args = case
+    capacity = graph.execution_stats().memory.observation_arena_capacity
+    held = []
+    for _ in range(capacity):
+        held.append(graph.submit(binding))
+        held[-1].wait()
+    graph.request_observation()
+    windows = []
+    previous = graph.execution_stats().memory
+    for length in (8, 32, 64, 64):
+        before = ti.runtime.stats().graph
+        start = perf_counter_ns()
+        for _ in range(length):
+            last = graph.submit(binding, observations="requested")
+        returned = perf_counter_ns()
+        after = ti.runtime.stats().graph
+        queued = graph.execution_stats().memory
+        last.wait()
+        stats = graph.latest_observation_stats()
+        assert stats["request_pending"] and stats["pending"] == 0
+        assert queued.observation_arena_slots == capacity
+        assert queued.observation_arena_waits == previous.observation_arena_waits
+        assert queued.observation_host_readback_bytes == previous.observation_host_readback_bytes
+        windows.append(dict(
+            steps=length, return_us=(returned - start) / 1000 / length,
+            argument_bytes=queued.persistent_argument_bytes,
+            snapshot_bytes=queued.persistent_observation_bytes,
+            known_bytes=queued.persistent_bytes,
+            saturation=after.replay_slot_saturation_fallbacks - before.replay_slot_saturation_fallbacks,
+            fallbacks=after.ordinary_fallbacks - before.ordinary_fallbacks,
+            acquisitions=queued.workspace_lane_acquisitions - previous.workspace_lane_acquisitions,
+            waits=queued.internal_storage_waits - previous.internal_storage_waits,
+        ))
+        previous = queued
+
+    # Free just one slot. The outstanding request should capture the next
+    # generation while the remaining exact tickets still own older results.
+    start = perf_counter_ns()
+    first = held[0].observations()["probe"]
+    released = perf_counter_ns()
+    fresh = graph.submit(binding, observations="requested")
+    fresh.wait()
+    sample = graph.poll_observations()
+    end = perf_counter_ns()
+    final_step = steps + capacity + sum(w["steps"] for w in windows) + 1
+    assert sample.sequence == fresh.sequence
+    assert sample.values["probe"]["step"] == args["step"][None] == final_step
+    assert not graph.latest_observation_stats()["request_pending"]
+    originals = [first] + [ticket.observations()["probe"] for ticket in held[1:]]
+    assert [old["step"] for old in originals] == list(range(steps + 1, steps + capacity + 1))
+    results = originals + [sample.values["probe"]]
+    np.testing.assert_allclose([v["total"] for v in results], expected, rtol=2e-4)
+    assert np.isfinite([v["vertical"] for v in results]).all()
+    for name in ("mass", "velocity"):
+        assert not args[name].to_numpy().any()
+    for name in ("v", "C", "J", "x"):
+        assert np.isfinite(args[name].to_numpy()).all()
+    return dict(slots=capacity, windows=windows, drain_us=(released - start) / 1000,
+                recovery_us=(end - released) / 1000, generation=final_step)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
@@ -139,6 +205,7 @@ def main():
     parser.add_argument("--requested", action="store_true", help="Arm demand on the same exact schedule")
     parser.add_argument("--samples", type=int, default=9)
     parser.add_argument("--rounds", type=int, default=24)
+    parser.add_argument("--backlog", action="store_true", help="Stress pending demand with every exact slot held")
     opts = parser.parse_args()
     if opts.grid < 80 or opts.period < 0 or min(opts.rounds, opts.samples, opts.particles) < 1:
         parser.error("use a grid of at least 80, a nonnegative period and positive counts")
@@ -215,7 +282,8 @@ def main():
         _, row["idle_window"] = diagnose(graph, binding, False)
         row["idle_tasks"] = graph.execution_stats().compiled_task_count
         if mode in ("private", "retained"):
-            acquired = len(values[mode]) if mode == "private" else steps - warm_steps
+            combined = memory.observation_arena_capacity <= 4
+            acquired = len(values[mode]) if mode == "private" and combined else steps - warm_steps
             assert row["workspace_acquisitions"] == acquired
         if mode != "hand":
             graph.request_observation()
@@ -224,6 +292,18 @@ def main():
             assert sample.sequence == ticket.sequence and sample.values["probe"]["step"] == steps + 2
             np.testing.assert_allclose(sample.values["probe"]["total"], expected, rtol=2e-4)
             row["capture_tasks"] = graph.execution_stats().compiled_task_count
+    if opts.backlog:
+        for mode in ("retained", "private", "reader"):
+            result = backlog(cases[mode], steps + 2, expected)
+            rows[mode]["backlog"] = result
+            idle = mode == "private" and result["slots"] <= 4
+            for window in result["windows"]:
+                assert window["acquisitions"] == (0 if idle else window["steps"])
+        reference = cases["retained"][2]["x"].to_numpy()
+        for mode in ("private", "reader"):
+            np.testing.assert_allclose(cases[mode][2]["x"].to_numpy(), reference, atol=1e-4, rtol=0)
+        final_step = rows["reader"]["backlog"]["generation"]
+        np.testing.assert_allclose(cases["reader"][2]["history"][None], expected * final_step, rtol=2e-4)
     print(json.dumps({"config": vars(opts), "rows": rows}, indent=2))
 
 
