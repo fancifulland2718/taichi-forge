@@ -125,6 +125,34 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 
 ## 生产与消费
 
+### 检索和交付索引库（实验性）
+
+在构建机上使用匹配的 Runtime，从已经完成的第 2 版统一库生成独立目录。原统一库可继续用于增量生产、对照和回退。目标目录须为新路径。
+
+```python
+from taichi_forge_build import publish_indexed_library
+
+publish_indexed_library("dist/small-engine", "dist/indexed")
+```
+
+交付时保留整个新目录，包括 `objects/`、`host/` 和 `code.tcm`。使用支持第 3 版索引库的 Runtime，仍然通过 `load_package(runtime, "dist/indexed")` 上下文加载。已有统一库可直接加载。旧版 Runtime 和直接解析原清单的工具可继续使用原目录。
+
+在打开设备前也能查询入口。
+
+```python
+from taichi_forge_runtime.aot import open_indexed_library
+
+library = open_indexed_library("dist/indexed")
+entry = library.trace("small_engine.twice", "x64")
+print(entry["implementations"], entry["contracts"])
+```
+
+查询方法时可以通过 `owner=` 指定具体的所有者声明，查看目标设备上的布局、提供者路径和字段组。动态绑定或外部提供的资源可能缺少对应声明。实际输入和资源是否存在仍由准备阶段检查。`source_consumers(qualified_name)` 按源码版本返回已记录的依赖者，`consumers(qualified_name)` 返回归档中记录的类型化调用关系。源码依赖可能已内联或没有单独的实现记录。替换类型化实现后，入口仍可能保留原来的源码观测。实际采用的函数体以 `implementations` 中的 `selected` 摘要为准。两种查询都不能单独证明允许复用。
+
+描述文件通过摘要引用八个分区。定义按顺序引用共享的参数和捕获槽位，逻辑绑定保留各自的覆盖项。打开时校验文件，源码发现信息保持压缩。读取 `package.manifest` 会展开完整的可变清单，可能明显增加内存占用。
+
+更新时，从新完成的统一库发布到另一个新路径，传入 `previous="dist/indexed"`。发布器逐个比较旧分区与本次序列化记录，缺失或损坏的部分重新生成。仍需读取统一清单、核对还原结果并复制交付文件。新目录可独立消费，确认消费者切换后即可移除旧发行目录。若输入只是局部编译切片，转换无法补齐缺少的应用模块。
+
 ### x64、CUDA 和 Vulkan 共用一个 LLVM 库
 
 实验性的统一格式接受已导入的应用根模块和目标列表。下面的两次导出共用生产缓存。

@@ -125,6 +125,34 @@ See [Producing and consuming a package](#producing-and-consuming-a-package) for 
 
 ## Producing and consuming a package
 
+### Inspect and deliver an indexed library (experimental)
+
+Use a completed unified version 2 directory as the authoritative input. Keep it for the producer, comparison and fallback. Publish to a fresh sibling directory on a build machine with the matching runtime.
+
+```python
+from taichi_forge_build import publish_indexed_library
+
+publish_indexed_library("dist/small-engine", "dist/indexed")
+```
+
+Ship the resulting directory including `objects/`, `host/` and `code.tcm`. Use the normal `load_package(runtime, "dist/indexed")` context with a runtime that supports indexed version 3. Existing unified packages still load directly. Older runtimes and tools that parse the unified JSON structure should use the original directory.
+
+The runtime can also inspect the package before opening a device.
+
+```python
+from taichi_forge_runtime.aot import open_indexed_library
+
+library = open_indexed_library("dist/indexed")
+entry = library.trace("small_engine.twice", "x64")
+print(entry["implementations"], entry["contracts"])
+```
+
+For a method, pass the concrete schema name as `owner=` to inspect target layouts, provider paths and field groups. A missing declaration can indicate an external or dynamic binding. Actual inputs and resource presence are checked during preparation. `source_consumers(qualified_name)` groups recorded source dependencies by revision. `consumers(qualified_name)` reports typed routes in the archive. A source observation can be inlined or have no separately recorded implementation. After a typed replacement the original source observation can remain intact. Check the selected digest under `implementations` for the effective typed body. Neither query authorizes incremental reuse.
+
+The descriptor addresses eight sections by digest. Definitions use ordered references to shared argument and capture slots. Logical bindings retain their overrides. Opening verifies the payloads and keeps source discovery data compressed until `package.manifest` is requested. That property materializes the complete mutable view and may use substantially more memory.
+
+To update, publish a completed export to another fresh path with `previous="dist/indexed"`. Publication checks each previous section against the new serialized records and regenerates missing or damaged objects. It still reads the unified manifest, checks the round trip and copies the payloads. The new directory is self-contained. Retire an older distribution only after consumers have switched. Publishing an incomplete producer slice cannot supply missing application modules.
+
 ### One LLVM library for x64, CUDA and Vulkan
 
 For the experimental unified format, pass the imported application roots and
