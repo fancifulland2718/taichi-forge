@@ -170,7 +170,7 @@
       // The shader and its extra read-only root binding must travel together.
       CACHE_VALUE(std::string("vulkan-dense-readonly-bindings-v2"));
       CACHE_VALUE(std::string("vulkan-dense-native-atomics-v1"));
-      CACHE_VALUE(std::string("vulkan-grid-integer-reduction-v3"));
+      CACHE_VALUE(std::string("vulkan-grid-integer-reduction-v4"));
       CACHE_VALUE(std::string("vulkan-dense-typed-effects-v1"));
       if (!config.advanced_optimization && !config.debug && config.opt_level > 0) {
         CACHE_VALUE(std::string("vulkan-dense-read-reuse-v1"));

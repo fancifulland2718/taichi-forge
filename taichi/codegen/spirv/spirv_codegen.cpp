@@ -5515,11 +5515,19 @@ class TaskCodegen : public IRVisitor {
     return true;
   }
 
+  struct IntegerReduction {
+    AtomicOpStmt *update;
+    const SNode *output;  // Null for an aligned global temporary.
+    spirv::PhiValue accumulator{};
+    spirv::Value partial{};
+    spirv::Value mask{};
+  };
+
   // Fast lowering of a comparison can use a private boolean slot and an
   // if-statement. Check both arms without speculating their loads or stores.
-  static bool isolated_reduction_body(const Block *body,
-                                      const AtomicOpStmt *update,
-                                      const SNode *output) {
+  static bool isolated_reduction_body(
+      const Block *body,
+      const std::vector<IntegerReduction> &reductions) {
     if (!body)
       return true;
     const auto private_scalar = [](Stmt *ptr) {
@@ -5529,15 +5537,24 @@ class TaskCodegen : public IRVisitor {
     };
     for (const auto &owned : body->statements) {
       auto *item = owned.get();
-      if (item == update)
-        continue;
-      for (int i = 0; i < item->num_operands(); ++i)
-        if (item->operand(i) == update)
+      // Also check the operands of each admitted update. A second atomic
+      // consuming the first one's old value is not an independent reduction.
+      for (int i = 0; i < item->num_operands(); ++i) {
+        auto *value = item->operand(i);
+        if (value && value->is<AtomicOpStmt>())
           return false;
+      }
+      if (item->is<AtomicOpStmt>()) {
+        if (std::none_of(reductions.begin(), reductions.end(),
+                         [&](const auto &r) { return item == r.update; }))
+          return false;
+        continue;
+      }
 
       if (auto *load = item->cast<GlobalLoadStmt>()) {
         auto *src = dense_reduction_place(load->src);
-        if (!src || src == output)
+        if (!src || std::any_of(reductions.begin(), reductions.end(),
+                                [&](const auto &r) { return src == r.output; }))
           return false;
       } else if (auto *lookup = item->cast<SNodeLookupStmt>()) {
         if (!lookup->snode->is_path_all_dense)
@@ -5547,8 +5564,8 @@ class TaskCodegen : public IRVisitor {
             !arg->ret_type->is<PrimitiveType>())
           return false;
       } else if (auto *branch = item->cast<IfStmt>()) {
-        if (!isolated_reduction_body(branch->true_statements.get(), update, output) ||
-            !isolated_reduction_body(branch->false_statements.get(), update, output))
+        if (!isolated_reduction_body(branch->true_statements.get(), reductions) ||
+            !isolated_reduction_body(branch->false_statements.get(), reductions))
           return false;
       } else if (item->is<AllocaStmt>()) {
         if (!private_scalar(item))
@@ -5593,52 +5610,24 @@ class TaskCodegen : public IRVisitor {
     return update;
   }
 
-  // Keep the size floor for static ranges. Dynamic zero-based ranges already
-  // use the capped grid, so fold repeated visits without changing the launch.
-  AtomicOpStmt *find_integer_reduction(const OffloadedStmt *task) const {
-    constexpr int min_count = 4 * kMaxNumThreadsGridStrideLoop;
-    if (arch_ != Arch::vulkan || !task->const_begin || task->begin_stmt ||
-        task->begin_value < 0 ||
-        task->one_to_one || task->host_block_dim || task->block_dim < 32 ||
-        task->reversed || task->is_bit_vectorized || task->external_shared_staged ||
-        task->tls_prologue || task->tls_epilogue || task->bls_prologue ||
-        task->bls_epilogue || task->mesh_prologue)
-      return nullptr;
-    if (task->const_end) {
-      if (task->end_stmt || task->end_value > INT32_MAX / 2 ||
-          int64_t(task->end_value) - task->begin_value < min_count)
-        return nullptr;
-    } else if (task->begin_value != 0) {
-      return nullptr;
-    }
-
-    AtomicOpStmt *update = nullptr;
-    for (const auto &owned : task->body->statements) {
-      auto *atomic = owned->cast<AtomicOpStmt>();
-      if (auto *branch = owned->cast<IfStmt>())
-        atomic = predicated_reduction(branch);
-      if (atomic) {
-        if (update || atomic->is_reduction)
-          return nullptr;
-        update = atomic;
-      }
-    }
-    if (!update)
-      return nullptr;
+  static bool add_integer_reduction(
+      AtomicOpStmt *update,
+      std::vector<IntegerReduction> &reductions) {
+    // Bound extra loop-carried values. Never fold a subset of a task.
+    if (reductions.size() >= 2 || update->is_reduction)
+      return false;
     auto dt = update->dest->element_type().ptr_removed();
     if (dt != PrimitiveType::i32 && dt != PrimitiveType::u32)
-      return nullptr;
+      return false;
     const SNode *output = nullptr;
     if (auto *slot = update->dest->cast<GlobalTemporaryStmt>()) {
       if (slot->offset % 4 != 0)
-        return nullptr;
+        return false;
     } else {
       output = dense_reduction_place(update->dest);
       if (!output || (!output->is_scalar() && !constant_dense_address(update->dest)))
-        return nullptr;
+        return false;
     }
-    if (!isolated_reduction_body(task->body.get(), update, output))
-      return nullptr;
     switch (update->op_type) {
       case AtomicOpType::add:
       case AtomicOpType::sub:
@@ -5647,14 +5636,61 @@ class TaskCodegen : public IRVisitor {
       case AtomicOpType::bit_and:
       case AtomicOpType::bit_or:
       case AtomicOpType::bit_xor:
-        return update;
+        break;
       default:
-        return nullptr;
+        return false;
     }
+    for (const auto &r : reductions) {
+      if (output) {
+        if (r.output == output)
+          return false;
+      } else if (!r.output &&
+                 r.update->dest->as<GlobalTemporaryStmt>()->offset ==
+                     update->dest->as<GlobalTemporaryStmt>()->offset) {
+        return false;
+      }
+    }
+    reductions.push_back({update, output});
+    return true;
   }
 
-  spirv::Value combine_integer(AtomicOpType op, spirv::Value data) {
-    const auto &acc = integer_accumulator_;
+  // Keep the size floor for static ranges. Dynamic zero-based ranges already
+  // use the capped grid, so fold repeated visits without changing the launch.
+  std::vector<IntegerReduction> find_integer_reductions(
+      const OffloadedStmt *task) const {
+    constexpr int min_count = 4 * kMaxNumThreadsGridStrideLoop;
+    if (arch_ != Arch::vulkan || !task->const_begin || task->begin_stmt ||
+        task->begin_value < 0 ||
+        task->one_to_one || task->host_block_dim || task->block_dim < 32 ||
+        task->reversed || task->is_bit_vectorized || task->external_shared_staged ||
+        task->tls_prologue || task->tls_epilogue || task->bls_prologue ||
+        task->bls_epilogue || task->mesh_prologue)
+      return {};
+    if (task->const_end) {
+      if (task->end_stmt || task->end_value > INT32_MAX / 2 ||
+          int64_t(task->end_value) - task->begin_value < min_count)
+        return {};
+    } else if (task->begin_value != 0) {
+      return {};
+    }
+
+    std::vector<IntegerReduction> reductions;
+    for (const auto &owned : task->body->statements) {
+      auto *atomic = owned->cast<AtomicOpStmt>();
+      if (auto *branch = owned->cast<IfStmt>())
+        atomic = predicated_reduction(branch);
+      if (atomic && !add_integer_reduction(atomic, reductions))
+        return {};
+    }
+    if (!reductions.empty() &&
+        !isolated_reduction_body(task->body.get(), reductions))
+      return {};
+    return reductions;
+  }
+
+  spirv::Value combine_integer(AtomicOpType op,
+                               const spirv::Value &acc,
+                               spirv::Value data) {
     switch (op) {
       // For subtraction, sum the operands modulo 2^32 and subtract once.
       case AtomicOpType::add:
@@ -5907,16 +5943,19 @@ class TaskCodegen : public IRVisitor {
         }
 
         spirv::Label done;
-        if (stmt == integer_reduction_) {
+        auto reduction = std::find_if(
+            integer_reductions_.begin(), integer_reductions_.end(),
+            [&](const auto &r) { return r.update == stmt; });
+        if (reduction != integer_reductions_.end()) {
           // Only the last visit publishes. Retain the original pointer,
           // barrier, device scope and atomic opcode on that path.
-          integer_partial_ = combine_integer(stmt->op_type, data);
-          if (integer_mask_.id) {
+          auto &r = *reduction;
+          r.partial = combine_integer(stmt->op_type, r.accumulator, data);
+          if (r.mask.id) {
             // A false final predicate must still publish earlier visits.
-            integer_partial_ = ir_->select(integer_mask_, integer_partial_,
-                                           integer_accumulator_);
+            r.partial = ir_->select(r.mask, r.partial, r.accumulator);
           }
-          data = integer_partial_;
+          data = r.partial;
           auto update = ir_->new_label();
           done = ir_->new_label();
           ir_->make_inst(spv::OpSelectionMerge, done,
@@ -5933,7 +5972,7 @@ class TaskCodegen : public IRVisitor {
         val = ir_->make_value(op, ret_type, addr_ptr,
                               /*scope=*/ir_->const_i32_one_,
                               /*semantics=*/ir_->const_i32_zero_, data);
-        if (stmt == integer_reduction_) {
+        if (reduction != integer_reductions_.end()) {
           ir_->make_inst(spv::OpBranch, done);
           ir_->start_label(done);
           return;
@@ -5958,11 +5997,12 @@ class TaskCodegen : public IRVisitor {
   void visit(IfStmt *if_stmt) override {
     spirv::Value cond_v = ir_->cast(
         ir_->bool_type(), ir_->query_value(if_stmt->cond->raw_name()));
-    if (integer_reduction_ &&
-        integer_reduction_->parent == if_stmt->true_statements.get()) {
-      integer_mask_ = cond_v;
-      if_stmt->true_statements->accept(this);
-      return;
+    for (auto &r : integer_reductions_) {
+      if (r.update->parent == if_stmt->true_statements.get()) {
+        r.mask = cond_v;
+        if_stmt->true_statements->accept(this);
+        return;
+      }
     }
     // A branch which only assigns already available values to private scalar
     // slots needs no control-flow diamond. In particular, nested diamonds for
@@ -6552,7 +6592,7 @@ class TaskCodegen : public IRVisitor {
     const std::string total_elems_name("total_elems");
     spirv::Value total_elems;
     spirv::Value begin_expr_value;
-    integer_reduction_ = find_integer_reduction(stmt);
+    integer_reductions_ = find_integer_reductions(stmt);
     if (stmt->const_begin && stmt->const_end) {
       const int num_elems = static_cast<std::size_t>(stmt->end_value) -
                             static_cast<std::size_t>(stmt->begin_value);
@@ -6561,7 +6601,7 @@ class TaskCodegen : public IRVisitor {
       total_elems = ir_->int_immediate_number(ir_->i32_type(), num_elems,
                                               false);  // Named Constant
       task_attribs_.advisory_total_num_threads =
-          integer_reduction_ ? kMaxNumThreadsGridStrideLoop : num_elems;
+          integer_reductions_.empty() ? num_elems : kMaxNumThreadsGridStrideLoop;
     } else {
       spirv::Value end_expr_value;
       // Each bound can independently be constant, immutable, or a device
@@ -6662,10 +6702,11 @@ class TaskCodegen : public IRVisitor {
     spirv::PhiValue loop_var = ir_->make_phi(begin_.stype, 2);
     ir_->register_value("ii", loop_var);
     loop_var.set_incoming(0, begin_, init_label);
-    if (integer_reduction_) {
-      auto dt = integer_reduction_->dest->element_type().ptr_removed();
+    // All OpPhi instructions must precede the first ordinary instruction.
+    for (auto &r : integer_reductions_) {
+      auto dt = r.update->dest->element_type().ptr_removed();
       auto type = ir_->get_primitive_type(dt);
-      auto op = integer_reduction_->op_type;
+      auto op = r.update->op_type;
       int64_t identity = 0;
       if (op == AtomicOpType::bit_and)
         identity = -1;
@@ -6673,9 +6714,11 @@ class TaskCodegen : public IRVisitor {
         identity = is_signed(dt) ? INT32_MAX : int64_t(UINT32_MAX);
       if (op == AtomicOpType::max && is_signed(dt))
         identity = INT32_MIN;
-      integer_accumulator_ = ir_->make_phi(type, 2);
-      integer_accumulator_.set_incoming(
+      r.accumulator = ir_->make_phi(type, 2);
+      r.accumulator.set_incoming(
           0, ir_->int_immediate_number(type, identity), init_label);
+    }
+    if (!integer_reductions_.empty()) {
       // For an active lane, 0 <= i < end. Test the remaining distance
       // instead of comparing a potentially wrapping next index.
       integer_last_ = ir_->ge(total_invocs, ir_->sub(end_, loop_var));
@@ -6699,11 +6742,11 @@ class TaskCodegen : public IRVisitor {
     ir_->start_label(continue_label);
     spirv::Value next_value =
         stmt->one_to_one ? end_ : ir_->add(loop_var, total_invocs);
-    if (integer_reduction_ && !stmt->const_end)
+    if (!integer_reductions_.empty() && !stmt->const_end)
       next_value = ir_->select(integer_last_, end_, next_value);
     loop_var.set_incoming(1, next_value, ir_->current_label());
-    if (integer_reduction_)
-      integer_accumulator_.set_incoming(1, integer_partial_, ir_->current_label());
+    for (auto &r : integer_reductions_)
+      r.accumulator.set_incoming(1, r.partial, ir_->current_label());
     ir_->make_inst(spv::OpBranch, head_label);
 
     // loop merge
@@ -8796,10 +8839,7 @@ class TaskCodegen : public IRVisitor {
   OffloadedStmt *const task_ir_;  // not owned
   bool scalar_reduction_checked_{false};
   AtomicOpStmt *scalar_reduction_{nullptr};
-  AtomicOpStmt *integer_reduction_{nullptr};
-  spirv::PhiValue integer_accumulator_;
-  spirv::Value integer_partial_;
-  spirv::Value integer_mask_;
+  std::vector<IntegerReduction> integer_reductions_;
   spirv::Value integer_last_;
   const std::vector<CompiledSNodeStructs> &compiled_structs_;
   const std::unordered_map<int, int> &snode_to_root_;

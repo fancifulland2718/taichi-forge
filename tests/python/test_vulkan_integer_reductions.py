@@ -115,11 +115,12 @@ def test_integer_reduction_fallbacks(tmp_path):
         for i in range(n):
             target[None] += 1
 
-    for kernel in (issue, scatter, two_updates):
+    for kernel in (issue, scatter):
         (task,) = export(kernel, tmp_path / kernel.__name__)
         assert task["advisory_total_num_threads"] == COUNT
-    (task,) = export(masked, tmp_path / "masked")
-    assert task["advisory_total_num_threads"] == GRID
+    for kernel in (masked, two_updates):
+        (task,) = export(kernel, tmp_path / kernel.__name__)
+        assert task["advisory_total_num_threads"] == GRID
     for n in (4 * GRID - 1, 4 * GRID):
         (task,) = export(sized, tmp_path / str(n), n)
         assert task["advisory_total_num_threads"] == (n if n < 4 * GRID else GRID)
@@ -169,7 +170,7 @@ def test_integer_temporary_grid_reduction(tmp_path):
     tasks = export(returned, tmp_path / "returned", 7)
     assert [task["advisory_total_num_threads"] for task in tasks] == [1, GRID, 1]
     tasks = export(mixed, tmp_path / "mixed")
-    assert [task["advisory_total_num_threads"] for task in tasks] == [1, COUNT, 1]
+    assert [task["advisory_total_num_threads"] for task in tasks] == [1, GRID, 1]
     values = np.arange(COUNT, dtype=np.int32) % 43 - 10
     inputs.from_numpy(values)
     for seed in (7, -23):
@@ -346,3 +347,67 @@ def test_dynamic_predicated_integer_reduction(tmp_path):
     assert total[None] == 3 * (COUNT - 1)
     with_else()
     assert total[None] == 3 * (COUNT - 1) + COUNT + (COUNT + 1) // 2
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_independent_integer_reductions(tmp_path):
+    first = ti.field(ti.i32, ())
+    second = ti.field(ti.u32, ())
+    third = ti.field(ti.i32, ())
+
+    @ti.kernel
+    def guarded(n: ti.i32, limit: ti.i32):
+        for i in range(n):
+            if i < limit:
+                first[None] += 1
+            ti.atomic_max(second[None], ti.cast(i, ti.u32))
+
+    @ti.kernel
+    def dependent():
+        for i in range(COUNT):
+            third[None] += ti.atomic_add(first[None], 1)
+
+    @ti.kernel
+    def same():
+        for i in range(COUNT):
+            first[None] += 1
+            first[None] += 2
+
+    @ti.kernel
+    def three():
+        for i in range(COUNT):
+            first[None] += 1
+            second[None] += ti.u32(1)
+            third[None] += 2
+
+    @ti.kernel
+    def read_destination():
+        for i in range(COUNT):
+            if i < 0:
+                third[None] += first[None]
+            first[None] += 1
+
+    directory = tmp_path / "guarded"
+    export(guarded, directory, COUNT, 5)
+    if shutil.which("spirv-dis"):
+        (shader,) = directory.glob("*.spv")
+        code = subprocess.check_output(["spirv-dis", str(shader)], text=True)
+        assert code.count("OpPhi") >= 3
+        assert "OpAtomicIAdd" in code and "OpAtomicUMax" in code
+    for n in (0, GRID + 1, COUNT):
+        first[None] = -5
+        second[None] = 41
+        guarded(n, 5)
+        assert first[None] == min(n, 5) - 5
+        assert second[None] == max(41, n - 1)
+
+    for kernel in (dependent, same, three, read_destination):
+        (task,) = export(kernel, tmp_path / kernel.__name__)
+        assert task["advisory_total_num_threads"] == COUNT
+
+    first[None] = 0
+    dependent()
+    assert first[None] == COUNT
+    assert third[None] == (COUNT * (COUNT - 1) // 2) % (2**32)
+    same()
+    assert first[None] == 4 * COUNT
