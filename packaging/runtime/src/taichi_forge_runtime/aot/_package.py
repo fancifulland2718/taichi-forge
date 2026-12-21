@@ -2277,6 +2277,10 @@ class LoadedPackage:
             manifest = _projection
         else:
             document = json.loads((self.directory / "package.json").read_bytes())
+            if document.get("kind") == "forge_indexed_definition_library":
+                from ._indexed_library import IndexedLibrary
+
+                document = IndexedLibrary(self.directory, document).unified_document()
             unified = document.get("kind") == "forge_unified_definition_library"
             if unified:
                 from ._unified_library import select_manifest
