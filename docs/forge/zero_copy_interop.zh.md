@@ -229,6 +229,39 @@ with torch.cuda.stream(stream):
 
 交接覆盖这两条流。其他生产者或消费者的完成依赖需自行接入。作用域会等待该流中排在交接前的全部工作，包括穿插的无关命令。最后一次使用后关闭受管视图。运行 `benchmarks/torch_cuda_batch.py` 可在相同完成边界下对照 eager、受管视图及批量借用。
 
+### 只在数据冲突时等待外部阶段
+
+如果下一批内核只处理另一块数据，可以把相关步骤放在同一个 `torch_cuda_pipeline()` 作用域内。下面复用前文的 `add` 内核和 `stream`。右半区的计算可以与左半区的平方并行。最后一批只需等待平方结果，同一工作流上后来提交的取负操作由作用域退出时收齐。
+
+```python
+with torch.cuda.stream(stream):
+    worker = torch.cuda.Stream()
+    src = torch.arange(32, device="cuda", dtype=torch.float32)
+    buf, dst = torch.empty_like(src), torch.empty_like(src)
+    left, right = buf.chunk(2)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        pipe.launch_batch([(add, (src, buf, 1.0))])
+        with torch.cuda.stream(worker):
+            squared = pipe.apply(torch.square, left)
+        pipe.launch_batch([(add, (right, dst[16:], 2.0))])
+        with torch.cuda.stream(worker), pipe.access(writes=(left,)):
+            left.neg_()
+        pipe.launch_batch([(add, (squared, dst[:16], 3.0))])
+    torch.testing.assert_close(dst[:16], (src[:16] + 1).square() + 3)
+    torch.testing.assert_close(dst[16:], src[16:] + 3)
+    torch.testing.assert_close(left, -(src[:16] + 1))
+```
+
+进入时，请保证已有存储（包括输出缓冲区）在调用流就绪。作用域内，所有共享数据的访问都要通过下列三种方式提交。不要在生成参数时另行提交写入，也不要在阶段内更换存储、改变大小或切换流。
+
+- `pipe.launch_batch(commands)` 复用严格的批量绑定。Forge 根据实参地址和长度找出张量范围。当前 CUDA 内核缺少可靠的只读标记，因此每个 Torch 实参都按可能写入处理。所有 Forge 批次在同一默认流执行。
+- `pipe.apply(operation, *inputs)` 在当前 Torch 流上执行只读算子。显式传入所有共享输入。算子须在该流新分配并返回一个连续张量。Forge 登记这个结果，交接无需额外复制。算子本身仍有分配和计算成本。返回输入的存储别名会报错。Forge 无法检查闭包中隐藏的读写或证明输出来自新分配。
+- `with pipe.access(reads=(x,), writes=(y,)):` 在当前 Torch 流上使用已有缓冲区。事先列出全部共享读写范围，原地更新只列在 `writes` 中。多流读取可以并行。写入会等待之前所有重叠的读写。不同视图按实际字节区间判断。
+
+退出时，Forge 默认流和进入作用域的流都会接收未完成阶段的依赖，包括异常前已提交的部分。退出不阻塞主机，也不撤销部分写入。其他流需要自行接入。阶段内无需立即回到调用流，需要在中途消费结果时也要通过上述接口提交。
+
+仅支持同一线程、同一设备上的普通 CUDA 提交和 Torch 自有连续张量。不可嵌套提交阶段、重置运行时或进行 CUDA Graph 捕获。仍须保护反向保存值。每个阶段记录事件，检查代价随跟踪的范围数增长。较长的作用域会定期非阻塞查询并清理完成记录。在途工作仍占用资源，建议按一组有依赖的工作划分作用域。若结果总是立即消费，直接使用 `launch_torch_batch` 或 `torch_cuda_access` 可以省去范围跟踪。
+
 ## 测量互通成本
 
 零拷贝描述的是存储路径，不保证更低延迟。测量实际应用时应包含所有权交接、packing、

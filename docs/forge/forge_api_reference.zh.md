@@ -1034,6 +1034,10 @@ Forge 指针写入不会更新 Torch 版本计数。反向所需的字节在最�
 
 在普通 Forge CUDA 提交之间使用 Torch 消费结果。传入本次使用的 Torch 自有张量，把全部外部工作提交到当前 Torch 流。退出作用域时，后续 Forge 工作等待该流，包括异常退出前已提交的工作。
 
+### `ti.interop.torch_cuda_pipeline()`
+
+在一个作用域内按张量字节范围安排跨流等待。使用 `pipe.launch_batch(commands)` 提交严格借用的内核，`pipe.apply(operation, *inputs)` 接收只读 Torch 算子新分配的单个张量，`pipe.access(reads=(), writes=())` 声明已有缓冲区的访问。退出时将完成依赖交给 Forge 和调用流。见[分阶段提交示例与限制](zero_copy_interop.zh.md#只在数据冲突时等待外部阶段)。
+
 ### `ti.interop.from_external(source, *, provider=None, element_shape=(), access="readwrite", copy=False)`
 
 Provider-neutral managed-tensor 入口。当前 `provider=None` 与

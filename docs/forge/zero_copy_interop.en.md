@@ -286,6 +286,67 @@ unrelated commands submitted inside it. Close managed views after last use.
 Run `benchmarks/torch_cuda_batch.py` to compare eager, managed and borrowed
 submission at a common completion point.
 
+### Deferring waits until stages conflict
+
+Group related stages in a `torch_cuda_pipeline()` when the next batch can work
+on independent data. Using the earlier `add` kernel and `stream`, the right half
+can run concurrently with the square on the left. The last batch waits for the
+square. The later negation on the same worker is joined at scope exit.
+
+```python
+with torch.cuda.stream(stream):
+    worker = torch.cuda.Stream()
+    src = torch.arange(32, device="cuda", dtype=torch.float32)
+    buf, dst = torch.empty_like(src), torch.empty_like(src)
+    left, right = buf.chunk(2)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        pipe.launch_batch([(add, (src, buf, 1.0))])
+        with torch.cuda.stream(worker):
+            squared = pipe.apply(torch.square, left)
+        pipe.launch_batch([(add, (right, dst[16:], 2.0))])
+        with torch.cuda.stream(worker), pipe.access(writes=(left,)):
+            left.neg_()
+        pipe.launch_batch([(add, (squared, dst[:16], 3.0))])
+    torch.testing.assert_close(dst[:16], (src[:16] + 1).square() + 3)
+    torch.testing.assert_close(dst[16:], src[16:] + 3)
+    torch.testing.assert_close(left, -(src[:16] + 1))
+```
+
+Have all existing storage, including output buffers, ready on the entering
+stream. Within the group, submit all shared accesses through the following
+methods. Keep argument generation free of writes. Do not resize or rebind
+storage or switch streams within a stage.
+
+- `pipe.launch_batch(commands)` reuses strict batch binding. Forge derives byte
+  ranges from actual arguments. It treats every Torch argument as a potential
+  write because these CUDA kernels lack proven read-only metadata. Forge
+  batches run on the same default stream.
+- `pipe.apply(operation, *inputs)` invokes a read-only Torch operation on the
+  current stream. Pass all shared inputs explicitly. Return one fresh compact
+  tensor allocated on that stream. Forge registers the result without a staging
+  copy. The operation still pays for its computation and allocation. Returning
+  an input storage alias raises. Forge cannot detect hidden accesses in closures
+  or prove that an allocation is fresh.
+- `with pipe.access(reads=(x,), writes=(y,)):` uses existing buffers on the
+  current Torch stream. Declare all shared ranges first. List in-place uses
+  under `writes` only. Concurrent readers can proceed together. Writes wait
+  for all prior overlapping readers and writers, including through other views.
+
+At exit the Forge default stream and entering stream receive outstanding
+dependencies, including work submitted before an exception. There is no host
+wait or rollback. Join any other streams explicitly. Use these same methods
+for intermediate consumption since stages do not immediately return control
+of the data to the caller stream.
+
+Use ordinary CUDA submissions and compact Torch-owned tensors on one device
+and one host thread. Do not nest stages, reset the runtime or capture a CUDA
+Graph. The rules for saved values still apply. Each stage records an event.
+Checking conflicts costs more as the number of tracked ranges grows. Long
+groups periodically query completion without blocking and retire finished
+entries. Pending work still consumes resources. Scope the group to related
+work. For immediate use, `launch_torch_batch` and `torch_cuda_access` avoid
+range tracking.
+
 ## Measuring interoperability cost
 
 Zero-copy describes a storage path, not a latency guarantee. Include ownership

@@ -1287,6 +1287,10 @@ Forge pointer writes bypass Torch version counters. Keep every alias of bytes ne
 
 Enqueue a Torch consumer between ordinary Forge CUDA submissions. Pass the Torch-owned tensors used in the scope and keep all external work on the current Torch stream. Scope exit orders subsequent Forge work after that stream, including on exceptions.
 
+### `ti.interop.torch_cuda_pipeline()`
+
+Order cross-stream dependencies by tensor byte range within a scope. Use `pipe.launch_batch(commands)` for strict kernel borrowing, `pipe.apply(operation, *inputs)` for a read-only Torch operation returning one fresh tensor, and `pipe.access(reads=(), writes=())` to declare access to existing buffers. Exit joins outstanding work on Forge and the entering stream. See [staged submission and limitations](zero_copy_interop.en.md#deferring-waits-until-stages-conflict).
+
 ### `ti.interop.from_external(source, *, provider=None, element_shape=(), access="readwrite", copy=False)`
 
 Provider-neutral managed-tensor entry point. `provider=None` and
