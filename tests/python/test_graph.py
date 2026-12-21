@@ -6786,9 +6786,13 @@ def test_structured_graph_vulkan_ticket_reports_opt_in_region_telemetry():
     assert default_ticket.telemetry() is None
     assert not graph._instance.structured_telemetry_arena_stats["materialized"]
 
+    # First telemetry use may flush setup commands. Measure a warm
+    # transaction and require its timestamp buffers to share the tail fence.
+    graph.submit(args, telemetry=True).telemetry()
     args["state"].fill(0)
     args["predicate"].fill(0)
     args["counter"].fill(0)
+    ti.sync()
     ticket = graph.submit(args, telemetry=True)
     report = ticket.telemetry()
     assert report.schema_version == 5
@@ -6813,8 +6817,10 @@ def test_structured_graph_vulkan_ticket_reports_opt_in_region_telemetry():
     assert report.queue.available
     assert report.queue.scope == "vulkan_device_transaction_window"
     assert not report.queue.exact
-    assert report.queue.queue_submit_calls >= 2
-    assert report.queue.batched_queue_submit_calls >= 1
+    assert report.queue.queue_submit_calls == 1
+    assert report.queue.batched_queue_submit_calls == 1
+    assert report.queue.batched_command_buffers >= 4
+    assert report.queue.submitted_command_buffers == report.queue.batched_command_buffers
     execution = report.execution
     assert execution.logical_graph_invocations == 1
     assert execution.logical_region_definitions == 1
@@ -6877,8 +6883,8 @@ def test_structured_graph_vulkan_ticket_reports_opt_in_region_telemetry():
     memory = graph.execution_stats().memory
     assert memory.persistent_telemetry_bytes == 24
     assert memory.telemetry_arena_slots == 1
-    assert memory.telemetry_materializations == 1
-    assert memory.telemetry_host_readback_bytes == 24
+    assert memory.telemetry_materializations == 2
+    assert memory.telemetry_host_readback_bytes == 48
 
 
 @test_utils.test(arch=ti.cuda)
