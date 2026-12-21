@@ -5971,6 +5971,66 @@ def _observation_pack_batch_kernel(dtypes, indices):
     return pack_snapshot_batch
 
 
+def _snapshot_only_dispatches(spec):
+    """Find private scalar producers whose only consumers are later snapshots."""
+    prove = getattr(_ti_core, "_graph_overwrites_snapshot_scalars", None)
+    if prove is None or not spec.fixed_runtime_args:
+        return set()
+
+    private = {
+        name for name, storage in spec.fixed_runtime_args.items()
+        if isinstance(storage, GraphOwnedNdarray) and not storage.shape
+    }
+    # No earlier observation may read the previous invocation's private
+    # state. Count every argument occurrence, even in opaque kernels, and
+    # reject repeated arguments as well as downstream readers and writers.
+    first_snapshot = {}
+    uses = {}
+    records = []
+    for position, node in enumerate(spec.nodes):
+        if isinstance(node, _CompiledObservationGraphNode):
+            for name in node.runtime_arg_names:
+                first_snapshot.setdefault(name, position)
+            continue
+        effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+        for dispatch, ir in zip(node.recording_dispatches, effects):
+            records.append((position, dispatch, ir))
+            for arg in dispatch.args:
+                uses[arg.name] = uses.get(arg.name, 0) + 1
+
+    candidates = {}
+    retained = set()
+    for position, dispatch, ir in records:
+        outputs = {e.resource for e in ir.effects if _effect_publishes_resource(e)}
+        if (
+            outputs and outputs <= private
+            and not ir.opaque
+            and all(effect.runtime_bound for effect in ir.effects)
+            and all(effect == "atomic" for effect in ir.side_effects)
+            and all(
+                uses.get(name) == 1 and first_snapshot.get(name, -1) > position
+                for name in outputs
+            )
+        ):
+            candidates[id(dispatch)] = outputs
+        else:
+            retained.update(id(arg) for arg in dispatch.args)
+
+    skip = set()
+    for _, dispatch, _ in records:
+        outputs = candidates.get(id(dispatch))
+        if not outputs:
+            continue
+        # Require each source symbol on a retained command. Removing its
+        # only use could silently remove native binding/shape validation.
+        if any(arg.name not in outputs and id(arg) not in retained for arg in dispatch.args):
+            continue
+        indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
+        if prove(dispatch.kernel, indices):
+            skip.add(id(dispatch))
+    return skip if len(skip) < len(records) else set()
+
+
 class _ObservationReplay:
     """Record an ordered payload with and without its inline snapshot dispatches."""
 
@@ -6020,12 +6080,15 @@ class _ObservationReplay:
         payload = _new_runtime_graph_builder(())
         reserved = set(spec.runtime_arg_names).union(spec.fixed_runtime_args)
         self.snapshots = []
+        skip = _snapshot_only_dispatches(spec)
+        self.skipped_producers = len(skip)
         for node in spec.nodes:
             if isinstance(node, _CompiledCGraphNode):
                 effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
                 for dispatch, ir in zip(node.recording_dispatches, effects):
                     capture.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
-                    payload.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
+                    if id(dispatch) not in skip:
+                        payload.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
                 continue
             remap = dict(node._pack_inputs)
             private = {}
@@ -6088,6 +6151,7 @@ class _ObservationReplay:
 
     def _stats(self, diagnostic):
         selected = self.selected._debug_graph_stats(diagnostic)
+        selected["snapshot_producer_skips"] = 0 if self.capturing else self.skipped_producers
         for cache in self.caches:
             if cache is self.selected:
                 continue

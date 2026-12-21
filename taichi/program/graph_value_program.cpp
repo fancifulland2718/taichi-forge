@@ -1,5 +1,6 @@
 #include "taichi/program/graph_value_program.h"
 
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -7,6 +8,7 @@
 #include "taichi/ir/analysis.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
+#include "taichi/ir/visitors.h"
 #include "taichi/program/compile_config.h"
 #include "taichi/program/kernel.h"
 #include "taichi/program/program.h"
@@ -203,6 +205,95 @@ class ValueBuilder {
 };
 
 }  // namespace
+
+bool graph_overwrites_snapshot_scalars(const CompileConfig &config,
+                                       Kernel *kernel,
+                                       const std::vector<int> &outputs) {
+  if (!kernel || kernel->definition_retired() || !kernel->ir ||
+      kernel->autodiff_mode != AutodiffMode::kNone || !kernel->rets.empty() ||
+      config.debug || config.check_out_of_bound || outputs.empty() ||
+      kernel->nested_parameters.size() != kernel->parameter_list.size()) {
+    return false;
+  }
+  std::set<int> pending(outputs.begin(), outputs.end());
+  for (int i : pending) {
+    if (i < 0 || i >= static_cast<int>(kernel->parameter_list.size())) {
+      return false;
+    }
+    const auto &arg = kernel->parameter_list[i];
+    if (arg.ptype != ParameterType::kNdarray || arg.total_dim != 0 ||
+        !arg.element_shape.empty() || arg.needs_grad) {
+      return false;
+    }
+  }
+  if (kernel->ir_is_ast()) {
+    get_hashed_offline_cache_semantic_key(
+        config, kernel->program->get_device_caps(), kernel);
+  }
+  auto ir = irpass::analysis::clone(kernel->ir.get());
+  GraphKernelMetadata metadata;
+  irpass::compile_to_offloads(ir.get(), config, kernel, false,
+                             AutodiffMode::kNone, true, kernel->ir_is_ast(),
+                             &metadata, /*stop_before_offload=*/true);
+  if (!metadata.available || metadata.opaque || !ir->is<Block>()) {
+    return false;
+  }
+  for (const auto &effect : metadata.side_effects) {
+    if (effect != "atomic") {
+      return false;
+    }
+  }
+  for (const auto &effect : metadata.effects) {
+    if (effect.resource_kind != "argument" || effect.arg_id.size() != 1 ||
+        effect.is_grad || (effect.access != "read" &&
+                           !pending.count(effect.arg_id.front()))) {
+      return false;
+    }
+  }
+
+  // A loop with data-dependent termination is itself observable. Restrict
+  // this query to ordinary ranges and branches, even after the initializers.
+  struct ControlCheck final : BasicStmtVisitor {
+    bool supported{true};
+    ControlCheck() {
+      allow_undefined_visitor = true;
+    }
+    void preprocess_container_stmt(Stmt *stmt) override {
+      if (!stmt->is<IfStmt>() && !stmt->is<RangeForStmt>()) {
+        supported = false;
+      }
+    }
+  } control;
+  ir->accept(&control);
+  if (!control.supported) {
+    return false;
+  }
+
+  // A whole-kernel write or atomic effect alone cannot distinguish a
+  // fresh reduction from an accumulator. Every destination must have a
+  // dominating, direct scalar store before any load, branch or loop.
+  for (const auto &statement : ir->as<Block>()->statements) {
+    if (setup_statement(statement.get()) || statement->is<ExternalPtrStmt>()) {
+      continue;
+    }
+    auto *store = statement->cast<GlobalStoreStmt>();
+    auto *ptr = store ? store->dest->cast<ExternalPtrStmt>() : nullptr;
+    if (!ptr || ptr->ndim != 0 || !ptr->indices.empty() ||
+        !ptr->element_shape.empty() || ptr->is_grad || ptr->byte_offset ||
+        ptr->byte_stride || ptr->boundary != BoundaryMode::kUnsafe) {
+      return false;
+    }
+    auto *arg = ptr->base_ptr->cast<ArgLoadStmt>();
+    if (!arg || arg->arg_depth != 0 || arg->arg_id.size() != 1 ||
+        !pending.erase(arg->arg_id.front())) {
+      return false;
+    }
+    if (pending.empty()) {
+      return true;
+    }
+  }
+  return false;
+}
 
 GraphPointwiseValueProgram inspect_graph_pointwise_value_program(
     const CompileConfig &config,

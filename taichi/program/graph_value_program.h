@@ -45,6 +45,12 @@ struct GraphPointwiseValueProgram {
   std::vector<GraphValueNode> nodes;
 };
 
+// Cold JIT query only. The Graph must independently prove that every
+// destination is private, unaliased and used only for later observations.
+bool graph_overwrites_snapshot_scalars(const CompileConfig &config,
+                                       Kernel *kernel,
+                                       const std::vector<int> &outputs);
+
 // Describes one unconditional i32/u32 pointwise store from cloned pre-offload
 // IR. Array loads are at the same logical index. The materializer must still
 // prove domain coverage, binding identity/layout, aliasing and observable-store

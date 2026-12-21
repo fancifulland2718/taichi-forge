@@ -875,6 +875,15 @@ void export_lang(py::module &m) {
         py::arg("consumer") = nullptr,
         py::arg("consumer_args") = std::vector<lang::aot::Arg>{},
         py::arg("consumer_input") = -1);
+  m.def("_graph_overwrites_snapshot_scalars",
+        [](lang::Kernel *kernel, const std::vector<int> &outputs) {
+          if (!kernel || !kernel->program) {
+            return false;
+          }
+          auto guard = kernel->program->acquire_snode_tree_lifecycle_read_guard();
+          return lang::graph_overwrites_snapshot_scalars(
+              kernel->program->compile_config(), kernel, outputs);
+        });
   m.def("_graph_pointwise_value_program", [](lang::Kernel *kernel) {
     TI_ERROR_IF(kernel == nullptr, "Value-program query received a null kernel");
     auto tree_guard = kernel->program->acquire_snode_tree_lifecycle_read_guard();
