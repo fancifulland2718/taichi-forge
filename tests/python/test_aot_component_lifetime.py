@@ -233,6 +233,73 @@ def test_external_field_initializer_preserves_source_ordering(tmp_path, independ
         assert struct.unpack("<7f", sources[0].resource("neighbor").read()) == (-7,) * 7
 
 
+@pytest.mark.parametrize("release", [False, True], ids=["close", "host-release"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_independent_readers_gate_source_writes_until_last_conflict(tmp_path, release):
+    from contextlib import ExitStack, closing
+
+    path = _export_external_inputs(tmp_path)
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime("cuda"))
+        module = enter(rt.load_module(path))
+        left, right = [enter(rt.execution_domain(capacity=4, instance_capacity=5)) for _ in range(2)]
+        src = enter(_external_source(module, 7))
+        first, second = [enter(_external_reader(module, src, 7)) for _ in range(2)]
+        first.initialize_state()
+        second.initialize_state()
+        a = enter(first.prepare(execution_domain=left))
+        b = enter(second.prepare(execution_domain=right))
+        a.initialize()
+        b.initialize()
+        old = enter(closing(a.submit()))
+        other = enter(closing(b.submit()))
+        other.wait()
+        with pytest.raises(ValueError, match="one ordered"):
+            src.prepare(execution_domain=left)
+        with pytest.raises(ValueError, match="one ordered"):
+            src.prepare(execution_domain=right)
+        with pytest.raises(ValueError, match="one ordered"):
+            first.prepare(execution_domain=right)
+        with pytest.raises(RuntimeError, match="cold boundary"):
+            src.initialize(zero=("payload",))
+
+        # A cold reader of the same input must not manufacture a writer.
+        with _external_reader(module, src, 7) as third:
+            third.initialize_state()
+            assert struct.unpack("<7f", third.resource("output").read()) == tuple(2 * i for i in range(7))
+        # Retaining an old diagnostic snapshot cannot extend active use.
+        snapshot = a._binding_owners
+        if release:
+            a.release()
+            del a
+            gc.collect()
+            with pytest.raises(ValueError, match="one ordered"):
+                src.prepare(execution_domain=right)
+            left.close()
+        else:
+            a.close()
+        old.wait()
+        assert not any(use.live() for use in snapshot)
+        assert struct.unpack("<7f", first.resource("output").read()) == tuple(2 * i for i in range(7))
+
+        # The surviving lane may now order a writer before the original
+        # reader without re-preparing it. A foreign lane must still fail.
+        writer = enter(src.prepare(execution_domain=right))
+        writer.initialize()
+        with rt.execution_domain() as foreign, pytest.raises(ValueError, match="same ordered"):
+            first.prepare(execution_domain=foreign)
+        with closing(writer.submit()) as changed, closing(b.submit()) as latest:
+            latest.wait()
+            changed.wait()
+        assert struct.unpack("<7f", second.resource("output").read()) == tuple(2 * (i + 1) for i in range(7))
+        src.retire_bindings(invalidate_borrows=True)
+        assert writer._handle is b._handle is None
+        src.initialize(zero=("payload",))
+        with pytest.raises(RuntimeError, match="stale"):
+            second.prepare(execution_domain=right)
+
+
 @pytest.mark.parametrize("cold_mutation", [False, True], ids=["close", "cold-mutation"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_external_field_source_retirement_and_released_call_owners(tmp_path, cold_mutation):

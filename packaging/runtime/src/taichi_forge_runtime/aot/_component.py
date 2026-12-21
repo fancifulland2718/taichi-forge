@@ -826,6 +826,33 @@ class _FieldInputBinding:
         return self.owner._resources[self.name]
 
 
+class _BindingUse:
+    """One lifetime edge retained by the call, or by its domain after release."""
+
+    def __init__(self, call, owner, read_only):
+        self.owner = owner
+        self.domain = call._execution_domain
+        self.read_only = read_only and self.domain is not None and call._runtime.arch == "cuda"
+        self._call = weakref.ref(call)
+        self._domain_key = call._domain_owner_key
+        self._handle = call._handle
+
+    def live(self):
+        # Exception tracebacks can retain a use past close. Conversely a
+        # released Python handle can disappear before domain retirement.
+        call = self._call()
+        if call is not None and call._handle is not None:
+            return True
+        if self._domain_key is None:
+            return False
+        runtime = self.owner._component._module._runtime
+        owners = runtime._domain_owners.get(self._domain_key, {}).get(self._handle, ())
+        return any(owner is self for owner in owners)
+
+    def _check(self):
+        self.owner._check()
+
+
 class ComponentInstance:
     """Private resource groups with immutable per-prepare argument bindings.
 
@@ -839,7 +866,7 @@ class ComponentInstance:
         self._groups, self._resources = {}, {}
         self._fixed_state = None
         self._prepared = weakref.WeakSet()
-        self._binding_domain = None
+        self._uses = weakref.WeakSet()
         self._transfer_active = False
         self._close_lock = threading.RLock()
         self._closed = self._retired = False
@@ -977,6 +1004,9 @@ class ComponentInstance:
 
         The source remains responsible for initialization, reset and close.
         Borrowing does not copy state or create a second group layout recipe.
+        Separate CUDA domains may share compiler-proven readers without
+        explicit resource arguments. Writers must be ordered with every
+        live reader. Raw array aliases remain the application's responsibility.
         """
         with self._component._module._runtime._lock:
             self._check()
@@ -1019,28 +1049,39 @@ class ComponentInstance:
             self._resources[name].write(value)
             self._initialized.add(name)
 
-    def _input_owners(self, execution_domain):
+    def _allows(self, domain, *, read_only=False):
+        share = read_only and domain is not None and self._component._module._runtime.arch == "cuda"
+        return all(use.domain is domain or (share and use.read_only) or not use.live()
+                   for use in self._uses)
+
+    def _read_only_inputs(self, plan):
+        # External Field effects are compiler-proven at contract load. An
+        # explicit array or native resource might alias the same storage via
+        # another argument, so keep those calls on the original ordered path.
+        explicit = self._component._binding_contract["explicit"]
+        return all(explicit[name][0] not in ("ndarray", "acceleration_structure")
+                   for name in plan.argument_names if name in explicit)
+
+    def _input_owners(self, execution_domain, read_only):
         for binding in self._borrowed.values():
             binding._check()
         owners = tuple(dict.fromkeys(binding.owner for binding in self._borrowed.values()))
         for owner in owners:
             owner._check()
-            if owner._has_live_bindings() and execution_domain is not owner._binding_domain:
+            if not owner._allows(execution_domain, read_only=read_only):
                 raise ValueError("External Field input state requires the same ordered execution domain")
         return owners
 
     @staticmethod
-    def _retain_owners(call, owners, execution_domain):
+    def _retain_owners(call, owners, *, read_only=False):
         for owner in owners:
-            call._retain_binding_owner(owner)
+            use = _BindingUse(call, owner, read_only)
+            call._retain_binding_owner(use)
             owner._prepared.add(call)
-            owner._binding_domain = execution_domain
+            owner._uses.add(use)
 
     def _has_live_bindings(self):
-        runtime = self._component._module._runtime
-        return any(call._handle is not None for call in self._prepared) or any(
-            self in owners for bindings in runtime._domain_owners.values() for owners in bindings.values()
-        )
+        return any(use.live() for use in self._uses)
 
     def prepare(self, *, values=None, dimensions=None, arguments=None, execution_domain=None, operation=None,
                 mutable_parameters=()):
@@ -1056,12 +1097,13 @@ class ComponentInstance:
                 raise RuntimeError("Component Field transfer is in progress")
             if not self._model_initialized:
                 raise ValueError("Component requires initialize_state() before preparation")
-            if self._has_live_bindings() and execution_domain is not self._binding_domain:
+            if not self._allows(execution_domain):
                 raise ValueError("Component state requires one ordered execution domain until its bindings retire")
             if self._initialized != set(self._resources):
                 raise ValueError("Component resources require explicit consumer initialization before preparation")
             plan = self._component._operation_plan(operation)
-            input_owners = self._input_owners(execution_domain)
+            read_only = bool(self._borrowed) and self._read_only_inputs(plan)
+            input_owners = self._input_owners(execution_domain, read_only)
             bindings = self._bindings(plan, values, dimensions, arguments)
             plan = self._snapshot_plan(plan, bindings)
             call = self._component._module.prepare_execution(
@@ -1069,12 +1111,11 @@ class ComponentInstance:
                 mutable_parameters=mutable_parameters,
             )
             try:
-                self._retain_owners(call, (self, *input_owners), execution_domain)
+                self._retain_owners(call, (self,))
+                self._retain_owners(call, input_owners, read_only=read_only)
             except BaseException:
                 call.close()
                 raise
-            self._prepared.add(call)
-            self._binding_domain = execution_domain
             return call
 
     def prepare_copy_from(self, source, names, *, execution_domain=None):
@@ -1108,7 +1149,7 @@ class ComponentInstance:
                 instance._check()
                 if instance._transfer_active or not instance._model_initialized:
                     raise RuntimeError("Copy requires initialized instances without an active Field transfer")
-                if instance._has_live_bindings() and execution_domain is not instance._binding_domain:
+                if not instance._allows(execution_domain):
                     raise ValueError("Copy requires one ordered execution domain for both instances")
 
             operations, bindings, constraints = [], {}, []
@@ -1137,7 +1178,7 @@ class ComponentInstance:
             plan = ExecutionPlan(operations, constraints=constraints)
             call = component._module.prepare_execution(plan, bindings, execution_domain=execution_domain)
             try:
-                self._retain_owners(call, (source, self), execution_domain)
+                self._retain_owners(call, (source, self))
             except BaseException:
                 call.close()
                 raise
@@ -1277,19 +1318,26 @@ class ComponentInstance:
             try:
                 with ExitStack() as owners:
                     with runtime._lock:
-                        domains = {binding.owner._binding_domain for binding in self._borrowed.values()
-                                   if binding.owner._has_live_bindings()}
+                        read_only = self._read_only_inputs(plan)
+                        uses = [(use.domain, use.read_only) for binding in self._borrowed.values()
+                                for use in binding.owner._uses if use.live()]
+                        domains = {lane for lane, shared in uses if not (read_only and shared)}
                         if len(domains) > 1:
                             raise ValueError("External Field inputs require one ordered execution domain")
-                        # Preserve the source's established ordering. A cold
-                        # reader must not create a competing CUDA stream.
+                        # Follow any writer. Keep the original lane for a
+                        # single reader domain. With several readers a new
+                        # cold lane avoids choosing an arbitrary one.
+                        readers = {lane for lane, _ in uses}
+                        if not domains and len(readers) == 1:
+                            domains = readers
                         domain = (next(iter(domains)) if domains else
                                   owners.enter_context(runtime.execution_domain(capacity=1, instance_capacity=1))
                                   if runtime.arch == "cuda" else None)
                     call = owners.enter_context(component._module.prepare_execution(
                         plan, bindings, execution_domain=domain, snode_instance=self._fixed_state))
                     with runtime._lock:
-                        self._retain_owners(call, self._input_owners(domain), domain)
+                        inputs = self._input_owners(domain, read_only)
+                        self._retain_owners(call, inputs, read_only=read_only)
                         self._model_initialized = False
                         self._state_generation += 1
                     call.initialize()
