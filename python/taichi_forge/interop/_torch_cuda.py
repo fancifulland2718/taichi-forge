@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from functools import lru_cache
+from threading import get_ident
 from uuid import UUID
 
 from taichi_forge._lib import core as _ti_core
@@ -36,6 +37,7 @@ def capabilities():
         "requires_at_launch": ("matching_cuda_uuid", "torch_allocator", "compact_tensor"),
         "copy_fallback": False,
         "cuda_graph_capture": False,
+        "scoped_byte_dependencies": True,
     }
 
 
@@ -115,7 +117,7 @@ class _Layout:
             else:
                 raise TypeError(f"Unsupported Torch batch parameter {param.name}")
 
-    def prepare(self, kernel, args, device, default, torch):
+    def prepare(self, kernel, args, device, default, torch, ranges):
         if len(args) != len(kernel.arguments):
             raise TypeError(f"Expected {len(kernel.arguments)} arguments, got {len(args)}")
         signature = []
@@ -175,7 +177,11 @@ class _Layout:
             if shape is None:
                 context.set_arg_ndarray(slot, value.arr)
             else:
-                context._set_arg_cuda_array(slot, value.data_ptr(), value.nbytes, shape)
+                ptr, size = value.data_ptr(), value.nbytes
+                context._set_arg_cuda_array(slot, ptr, size, shape)
+                if ranges is not None and size:
+                    # CUDA kernels do not expose proven read-only arguments.
+                    ranges.append((ptr, ptr + size, True))
         for index, slot, kind in self.scalars:
             value = args[index]
             if kind == "real" and isinstance(value, (int, float)):
@@ -201,6 +207,10 @@ def launch_torch_batch(commands):
     backward read-only through the last use, including through detached
     aliases and inputs without gradients. Use a separate output if unsure.
     """
+    _launch_batch(commands, None)
+
+
+def _launch_batch(commands, pipeline):
     import torch
 
     # Materialize lazy producers before taking the input event. Keep every
@@ -210,6 +220,7 @@ def launch_torch_batch(commands):
         return
     prog, device, caller, default = _streams()
     pending = []
+    ranges = [] if pipeline is not None else None
     for function, args in commands:
         if not getattr(function, "_is_wrapped_kernel", False) or function._is_classkernel:
             raise TypeError("Expected a free @ti.kernel function")
@@ -219,8 +230,125 @@ def launch_torch_batch(commands):
         layout = kernel._torch_batch_layout
         if layout is None:
             layout = kernel._torch_batch_layout = _Layout(kernel)
-        pending.append(layout.prepare(kernel, args, device, default, torch))
+        pending.append(layout.prepare(kernel, args, device, default, torch, ranges))
     config, caps = prog.config(), prog.get_device_caps()
-    with _handoff(caller, default):
+    order = _handoff(caller, default) if pipeline is None else pipeline._stage(default, ranges)
+    with order:
         for compiled, context in pending:
             prog.compile_and_launch_kernel(config, caps, compiled, context)
+
+
+class _TorchCudaPipeline:
+    """One bounded group of stages. Only events and address ranges survive a stage."""
+
+    def __init__(self, default):
+        self._thread = get_ident()
+        self._generation = impl.runtime_generation()
+        self._default = default
+        self._start = (0, default.record_event())
+        self._sequence = 0
+        self._seen = {}
+        self._history = {}
+        self._tails = {}
+        self._busy = False
+
+    @contextmanager
+    def _submission(self):
+        if self._thread != get_ident() or self._generation != impl.runtime_generation():
+            raise RuntimeError("Torch CUDA pipeline is closed, on another thread or from a previous runtime")
+        if self._busy:
+            raise RuntimeError("Cannot submit nested stages to a Torch CUDA pipeline")
+        self._busy = True
+        try:
+            yield
+        finally:
+            self._busy = False
+
+    def _wait(self, stream, dependencies):
+        seen = self._seen.setdefault(stream.cuda_stream, {})
+        for src, (seq, event) in dependencies.items():
+            if seq > seen.get(src, -1):
+                stream.wait_event(event)
+                seen[src] = seq
+
+    @contextmanager
+    def _stage(self, stream, ranges):
+        key = stream.cuda_stream
+        default = self._default.cuda_stream
+        # A later conflict on a source stream covers earlier ones and the
+        # entry fence. Never sample the live stream tail at consumption time.
+        waits = {} if key == default else {default: self._start}
+        for (src, start, end, written), stamp in self._history.items():
+            if src == key or (src in waits and waits[src][0] >= stamp[0]):
+                continue
+            for lo, hi, write in ranges:
+                if (written or write) and lo < end and start < hi:
+                    waits[src] = stamp
+                    break
+        self._wait(stream, waits)
+        try:
+            yield
+        finally:
+            # A failed submission can have written part of its output.
+            self._sequence += 1
+            stamp = (self._sequence, stream.record_event())
+            if key != default:
+                self._tails[key] = stamp
+            for lo, hi, write in ranges:
+                # Keep reads and writes distinct: a subsequent read cannot
+                # replace a writer that other readers still need to await.
+                self._history[key, lo, hi, write] = stamp
+
+    def launch_batch(self, commands):
+        """Order a strict batch by its actual tensor arguments. No immediate return edge."""
+        with self._submission():
+            _launch_batch(commands, self)
+
+    @contextmanager
+    def access(self, *, reads=(), writes=()):
+        """Enqueue a Torch stage on the current stream. Declare in-place uses as writes."""
+        import torch
+
+        with self._submission():
+            if isinstance(reads, torch.Tensor) or isinstance(writes, torch.Tensor):
+                raise TypeError("Pass a sequence of tensors, even for one tensor")
+            reads, writes = tuple(reads), tuple(writes)
+            if not reads and not writes:
+                raise ValueError("Declare the tensors read or written by this stage")
+            _, device, stream, _ = _streams()
+            ranges = []
+            for tensors, write in ((reads, False), (writes, True)):
+                for tensor in tensors:
+                    if not isinstance(tensor, torch.Tensor) or tensor.device != device:
+                        raise TypeError(f"Expected Torch tensors on {device}")
+                    if tensor.layout != torch.strided or not tensor.is_contiguous():
+                        raise BufferError("Torch CUDA pipeline requires compact tensors")
+                    tensor.record_stream(stream)
+                    if tensor.nbytes:
+                        ptr = tensor.data_ptr()
+                        ranges.append((ptr, ptr + tensor.nbytes, write))
+            with self._stage(stream, ranges):
+                yield
+
+    def _close(self):
+        self._thread = None
+        self._wait(self._default, self._tails)
+        self._history.clear()
+        self._tails.clear()
+
+
+@contextmanager
+def torch_cuda_pipeline():
+    """Order a step of strict Forge batches and declared Torch operations.
+
+    Bring storage ready on the entering stream. Within the scope use only
+    launch_batch and access stages for shared data. On exit both Forge and
+    the entering stream can reuse all results without a host wait.
+    """
+    _, _, owner, default = _streams()
+    with _handoff(owner, default):
+        pipeline = _TorchCudaPipeline(default)
+        try:
+            yield pipeline
+        finally:
+            pipeline._close()

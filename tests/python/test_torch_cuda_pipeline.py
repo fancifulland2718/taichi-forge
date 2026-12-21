@@ -1,0 +1,166 @@
+"""CUDA event dependencies through ordinary Forge batches and Torch stages."""
+
+import gc
+import weakref
+
+import pytest
+
+import taichi_forge as ti
+from taichi_forge.lang import impl
+from tests import test_utils
+
+
+def _torch():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires Torch CUDA")
+    return torch
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_fan_out_then_overwrite_uses_only_conflicting_events(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def fill(dst: ti.types.ndarray(ti.i32, 1), value: ti.i32):
+        for i in dst:
+            dst[i] = value
+
+    first, second = torch.cuda.Stream(), torch.cuda.Stream()
+    default = torch.cuda.default_stream()
+    data = torch.zeros(64, device="cuda", dtype=torch.int32)
+    left, right = data.chunk(2)
+    a, b = torch.empty_like(left), torch.empty_like(left)
+    ti.interop.launch_torch_batch([(fill, (data, 0))])
+    waits, records = [], []
+    wait, record = torch.cuda.Stream.wait_event, torch.cuda.Stream.record_event
+
+    def watch_wait(stream, event):
+        waits.append((stream.cuda_stream, event))
+        return wait(stream, event)
+
+    def watch_record(stream, *args, **kwargs):
+        event = record(stream, *args, **kwargs)
+        records.append(event)
+        return event
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", watch_wait)
+    monkeypatch.setattr(torch.cuda.Stream, "record_event", watch_record)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        pipe.launch_batch([(fill, (data, 5))])
+        published = records[-1]
+        with torch.cuda.stream(first), pipe.access(reads=(left,), writes=(a,)):
+            torch.cuda._sleep(1000000)
+            a.copy_(left)
+        reader1 = records[-1]
+        with torch.cuda.stream(second), pipe.access(reads=(left.detach(),), writes=(b,)):
+            b.copy_(left)
+        reader2 = records[-1]
+        pipe.launch_batch([(fill, (right, 6))])
+        assert waits == [(first.cuda_stream, published), (second.cuda_stream, published)]
+        waits.clear()
+        # Later unrelated work on the first stream must not delay this write.
+        with torch.cuda.stream(first), pipe.access(writes=(a,)):
+            a.add_(1)
+        later = records[-1]
+        pipe.launch_batch([(fill, (data[31:33], 7))])
+        assert waits == [(default.cuda_stream, reader1), (default.cuda_stream, reader2)]
+        waits.clear()
+    assert waits == [(default.cuda_stream, later)]
+    torch.testing.assert_close(a, torch.full_like(a, 6))
+    torch.testing.assert_close(b, torch.full_like(b, 5))
+    torch.testing.assert_close(data[31:33], torch.full_like(data[31:33], 7))
+    torch.testing.assert_close(data[33:], torch.full_like(data[33:], 6))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_partial_failure_retyped_alias_and_nondefault_owner():
+    torch = _torch()
+
+    @ti.kernel
+    def copy(src: ti.types.ndarray(ti.i32, 1), dst: ti.types.ndarray(ti.i32, 1)):
+        for i in dst:
+            dst[i] = src[i]
+
+    first, second = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(torch.cuda.Stream()):
+        x = torch.zeros(64, device="cuda", dtype=torch.int32)
+        out = torch.empty_like(x)
+        raw = x.view(torch.uint8)[4:12]
+        with pytest.raises(LookupError, match="last stage"):
+            with ti.interop.torch_cuda_pipeline() as pipe:
+                with pytest.raises(ValueError, match="partial"):
+                    with torch.cuda.stream(first), pipe.access(writes=(raw,)):
+                        torch.cuda._sleep(1000000)
+                        raw.fill_(1)
+                        raise ValueError("partial")
+                with torch.cuda.stream(second), pipe.access(writes=(x[2:4],)):
+                    x[2:4].add_(3)
+                pipe.launch_batch([(copy, (x, out))])
+                with torch.cuda.stream(first), pipe.access(writes=(out[3:4],)):
+                    out[3].mul_(2)
+                    raise LookupError("last stage")
+        expected = torch.zeros_like(out)
+        expected[1:3].fill_(0x01010101)
+        expected[2].add_(3)
+        expected[3].fill_(6)
+        torch.testing.assert_close(out, expected)
+        with pytest.raises(RuntimeError, match="closed"):
+            pipe.launch_batch([])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_rejects_invalid_stages_before_launch():
+    torch = _torch()
+
+    @ti.kernel
+    def bump(x: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            x[i] += 1
+
+    x = torch.zeros(8, device="cuda")
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pytest.raises(BufferError):
+            pipe.launch_batch([(bump, (x,)), (bump, (x[::2],))])
+        for arg, error in (((), ValueError), (x, TypeError), ((x.cpu(),), TypeError), ((x[::2],), BufferError)):
+            with pytest.raises(error), pipe.access(reads=arg):
+                pytest.fail("invalid stage entered")
+        with pipe.access(writes=(x,)):
+            with pytest.raises(RuntimeError, match="nested"):
+                pipe.launch_batch([(bump, (x,))])
+            x.add_(2)
+    torch.testing.assert_close(x, torch.full_like(x, 2))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_releases_storage_and_orders_repeated_consumers():
+    torch = _torch()
+
+    @ti.kernel
+    def sample(src: ti.types.ndarray(ti.i32, 1), dst: ti.types.ndarray(ti.i32, 1), index: ti.i32):
+        dst[index] = src[0]
+
+    def counts():
+        stats = impl.get_runtime().prog._runtime_statistics_snapshot()["synchronization"]
+        return stats["program_syncs"], stats["completion_waits"]
+
+    worker = torch.cuda.Stream()
+    with torch.cuda.stream(torch.cuda.Stream()):
+        out = torch.zeros(128, dtype=torch.int32, device="cuda")
+        ti.interop.launch_torch_batch([(sample, (out, out, 0))])
+        before = counts()
+        baseline = torch.cuda.memory_allocated()
+        for i in range(out.numel()):
+            x = torch.full((8192,), i, dtype=out.dtype, device="cuda")
+            with ti.interop.torch_cuda_pipeline() as pipe:
+                with torch.cuda.stream(worker), pipe.access(writes=(x,)):
+                    x.add_(1)
+                pipe.launch_batch([(sample, (x, out, i))])
+                ref = weakref.ref(x)
+                del x
+                assert ref() is None
+                torch.empty(8192, dtype=out.dtype, device="cuda").fill_(-1)
+        assert counts() == before
+        torch.testing.assert_close(out, torch.arange(1, 129, device="cuda", dtype=out.dtype))
+        gc.collect()
+        assert torch.cuda.memory_allocated() == baseline

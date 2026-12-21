@@ -26,6 +26,7 @@ from ._torch_cuda import (
     capabilities as _torch_cuda_capabilities,
     launch_torch_batch,
     torch_cuda_access,
+    torch_cuda_pipeline,
 )
 from ._vulkan import (
     VulkanExternalAllocation,
@@ -85,6 +86,7 @@ __all__ = [
     "torch_vulkan_view",
     "launch_torch_batch",
     "torch_cuda_access",
+    "torch_cuda_pipeline",
     "torch_access",
     "torch_access_session",
     "readback_batch",
