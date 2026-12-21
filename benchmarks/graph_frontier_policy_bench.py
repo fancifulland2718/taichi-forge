@@ -44,6 +44,8 @@ def main():
     p.add_argument("--device-range", action="store_true")
     p.add_argument("--counters", action="store_true",
                    help="Collect per-mode counter deltas in a separate run from timing comparisons")
+    p.add_argument("--only", choices=("conditional", "auto", "latched", "hand"),
+                   help="Run one mode without sharing first-use costs with other modes")
     a = p.parse_args()
     if min(a.budget, a.rounds, a.samples) < 1 or a.side < 4 or a.period < 0:
         p.error("use positive sizes, a side of at least four and a nonnegative period")
@@ -65,6 +67,10 @@ def main():
     modes = ["conditional", "latched", "auto"]
     if not a.reader:
         modes.append("hand")
+    if a.only:
+        if a.only not in modes:
+            p.error("the hand control has no mandatory reader")
+        modes = [a.only]
     steps = 2 + a.rounds * a.samples
     rows, cases, times = {}, {}, {}
     for mode in modes:
@@ -132,6 +138,7 @@ def main():
         row["p50"], row["p95"] = np.percentile(times[mode], [50, 95], axis=0).tolist()
         cycles = np.asarray(times[mode])[:, 3]
         row.update(mean=float(cycles.mean()), last_half=float(np.median(cycles[len(cycles) // 2:])),
+                   worst_batch_ms=float(cycles.max() * a.rounds / 1000),
                    known=memory.persistent_bytes, host=memory.observation_host_readback_bytes,
                    waits=memory.internal_storage_waits, acquisitions=memory.workspace_lane_acquisitions,
                    paths=[s.last_path for s in stats.segments])

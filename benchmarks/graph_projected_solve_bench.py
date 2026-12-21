@@ -1,0 +1,194 @@
+"""Compare an embedded projected red-black solve with a fused hand schedule.
+
+Each step solves a nonnegative tridiagonal system with diagonal 2 and
+off-diagonals -0.25. The condition has a visible check count, including the
+initial and terminal checks. Only the hand variant inlines this condition.
+The parent records each solve before the next initialization.
+"""
+import argparse
+import json
+import random
+from time import perf_counter_ns
+
+import numpy as np
+import taichi_forge as ti
+
+
+S = ti.types.ndarray(ti.i32, ndim=0)
+V = ti.types.ndarray(ti.i32, ndim=1)
+X = ti.types.ndarray(ti.f32, ndim=1)
+TOL = 2.0 ** -12
+
+
+@ti.func
+def check(changed: ti.template(), predicate: ti.template(), checks: ti.template()):
+    predicate[None] = changed[None]
+    checks[None] += 1
+
+
+@ti.kernel
+def initialize(x: X, loads: X, step: S, changed: S, predicate: S, checks: S, count: S, hand: ti.template()):
+    count[None] = 0
+    checks[None] = 0
+    changed[None] = int(loads[step[None] % 4] > 0.0)
+    for i in x:
+        x[i] = 0.0
+    if ti.static(hand):
+        check(changed, predicate, checks)
+
+
+@ti.kernel
+def condition(changed: S, predicate: S, checks: S):
+    check(changed, predicate, checks)
+
+
+@ti.kernel
+def sweep(x: X, loads: X, step: S, changed: S, predicate: S, checks: S, count: S,
+          color: ti.template(), hand: ti.template(), size: ti.template()):
+    if ti.static(color == 0):
+        if predicate[None]:
+            changed[None] = 0
+    for j in range(size // 2):
+        if predicate[None]:
+            i = 2 * j + color
+            neighbors = 0.0
+            if i > 0:
+                neighbors += x[i - 1]
+            if i + 1 < size:
+                neighbors += x[i + 1]
+            value = ti.max(0.0, 0.5 * loads[step[None] % 4] + 0.125 * neighbors)
+            if ti.abs(value - x[i]) > TOL:
+                ti.atomic_or(changed[None], 1)
+            x[i] = value
+    if ti.static(color == 1):
+        if predicate[None]:
+            count[None] += 1
+            if ti.static(hand):
+                check(changed, predicate, checks)
+
+
+@ti.kernel
+def publish(step: S, predicate: S, checks: S, count: S, history: V, x: X, centers: X):
+    i = step[None]
+    history[3 * i] = count[None]
+    history[3 * i + 1] = checks[None]
+    history[3 * i + 2] = predicate[None]
+    centers[i] = x[x.shape[0] // 2]
+    step[None] += 1
+
+
+def build(mode, size, loads, steps, budget):
+    args = {}
+
+    def port(name, n=None, dtype=ti.i32):
+        args[name] = ti.ndarray(dtype, shape=() if n is None else n)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, dtype, ndim=int(n is not None))
+
+    step, changed, predicate, checks, count = (port(k) for k in ("step", "changed", "predicate", "checks", "count"))
+    x, rhs = port("x", size, ti.f32), port("loads", 4, ti.f32)
+    args["loads"].from_numpy(loads)
+    args["step"].fill(0)
+    parent = ti.graph.GraphBuilder()
+    solve = parent.create_sequential()
+    hand = mode == "hand"
+    ports = (x, rhs, step, changed, predicate, checks, count)
+    solve.dispatch(initialize, *ports, template_args={"hand": hand})
+    body = solve if hand else parent.create_sequential()
+    for _ in range(budget if hand else 1):
+        for color in range(2):
+            body.dispatch(sweep, *ports, template_args={"color": color, "hand": hand, "size": size})
+    if not hand:
+        cond = parent.create_sequential()
+        cond.dispatch(condition, changed, predicate, checks)
+        solve.while_loop(cond, body, predicate=predicate, counter=count, control_inputs=(changed, checks),
+                         carried_state=(x, changed), max_iterations=budget, masked_execution=mode == "auto")
+    parent.append(solve)
+    parent.dispatch(publish, step, predicate, checks, count, port("history", steps * 3), x,
+                    port("centers", steps, ti.f32))
+    graph = parent.compile()
+    return graph, graph.bind(args), args
+
+
+def reference(load, size, budget):
+    x = np.zeros(size + 2, np.float32)
+    active = load > 0
+    count = 0
+    while active and count < budget:
+        active = False
+        for color in (0, 1):
+            i = np.arange(1 + color, size + 1, 2)
+            v = np.maximum(0, 0.5 * load + 0.125 * (x[i - 1] + x[i + 1]))
+            active |= bool(np.any(np.abs(v - x[i]) > TOL))
+            x[i] = v
+        count += 1
+    return (count, count + 1, int(active)), x[1:-1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--size", type=int, default=256)
+    parser.add_argument("--budget", type=int, default=8)
+    parser.add_argument("--samples", type=int, default=48)
+    parser.add_argument("--rounds", type=int, default=16)
+    parser.add_argument("--only", choices=("conditional", "auto", "hand"),
+                        help="Run one route in isolation to include its own cold costs")
+    a = parser.parse_args()
+    if a.size < 2 or a.size % 2 or min(a.budget, a.samples, a.rounds) < 1:
+        parser.error("use an even size and positive counts")
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    from taichi_forge.graph._graph import _cuda_structured_control_routes
+
+    if len(_cuda_structured_control_routes()) != 2:
+        raise RuntimeError("This comparison requires both CUDA control routes")
+    loads = np.array([-1, 1, 4096, 2.0 ** -10], np.float32)
+    refs = [reference(load, a.size, a.budget) for load in loads]
+    steps = 1 + a.rounds * a.samples
+    rows, cases, times = {}, {}, {}
+    modes = [a.only] if a.only else ["conditional", "auto", "hand"]
+    for mode in modes:
+        start = perf_counter_ns()
+        cases[mode] = build(mode, a.size, loads, steps + len(loads), a.budget)
+        g, bound, _ = cases[mode]
+        ready = perf_counter_ns()
+        g.submit(bound).wait()
+        rows[mode] = dict(build_ms=(ready - start) / 1e6, first_us=(perf_counter_ns() - ready) / 1e3)
+        times[mode] = []
+    rng = random.Random(64)
+    for _ in range(a.samples):
+        rng.shuffle(modes)
+        for mode in modes:
+            g, bound, _ = cases[mode]
+            start = perf_counter_ns()
+            for _ in range(a.rounds):
+                last = g.submit(bound)
+            returned = perf_counter_ns()
+            last.wait()
+            end = perf_counter_ns()
+            times[mode].append(((returned - start) / a.rounds / 1e3, (end - start) / a.rounds / 1e3))
+    for mode, (g, bound, args) in cases.items():
+        assert args["step"][None] == steps
+        np.testing.assert_array_equal(args["history"].to_numpy().reshape(-1, 3)[:steps],
+                                      [refs[i % 4][0] for i in range(steps)])
+        np.testing.assert_array_equal(args["centers"].to_numpy()[:steps],
+                                      [refs[i % 4][1][a.size // 2] for i in range(steps)])
+        np.testing.assert_array_equal(args["x"].to_numpy(), refs[(steps - 1) % 4][1])
+        submit, complete = np.array(times[mode]).T
+        policy = g._control_policy
+        stats = g.execution_stats()
+        cold_us = 1000 * rows[mode]["build_ms"] + rows[mode]["first_us"]
+        rows[mode].update(submit_us=float(np.median(submit)), mean_us=float(complete.mean()),
+                          inclusive_us=float((cold_us + complete.sum() * a.rounds) / steps),
+                          worst_batch_ms=float(complete.max() * a.rounds / 1000),
+                          p95_us=float(np.percentile(complete, 95)), last_half_us=float(np.median(complete[a.samples // 2:])),
+                          masked_batches=policy.masked_batches if policy else None,
+                          persistent_bytes=stats.memory.persistent_bytes, paths=[s.last_path for s in stats.segments])
+        # A multiple of four timed solves can finish on the all-zero case.
+        # Independently compare every component for each load outside timing.
+        for i in range(steps, steps + len(loads)):
+            g.submit(bound).wait()
+            np.testing.assert_array_equal(args["x"].to_numpy(), refs[i % 4][1])
+    print(json.dumps(dict(config=vars(a), terminal=[ref[0] for ref in refs], rows=rows), indent=2))
+
+
+if __name__ == "__main__":
+    main()
