@@ -384,11 +384,17 @@ class Component:
                     for dependency in extent_dependencies(schema[4]):
                         depend(dependency, (*stack, name))
 
-            for schema in contract["groups"].values():
-                for node in json.loads(schema)["nodes"]:
-                    for extent in node["extents"] + node.get("tensor_extents", []):
-                        if extent["parameter"]:
-                            depend(extent["parameter"])
+            self._group_parameters = {}
+            for name, schema in contract["groups"].items():
+                parameters = {
+                    extent["parameter"]
+                    for node in json.loads(schema)["nodes"]
+                    for extent in node["extents"] + node.get("tensor_extents", [])
+                    if extent["parameter"]
+                }
+                self._group_parameters[name] = tuple(sorted(parameters))
+                for parameter in self._group_parameters[name]:
+                    depend(parameter)
             aliases = {}
             self._array_layouts = {}
             for key, resource in contract["resources"].items():
@@ -655,13 +661,16 @@ class Component:
                 self._range_checks = _phase_range_checks(contract, phases)
             self._module, self._plan = module, plan
             self._contract_json = json.dumps(contract)
-            # Retain only validated binding facts for repeated phase preparation.
-            # Public queries still return independent copies; decoding the full
-            # compilation/layout document on each prepare is unnecessarily costly.
+            # Share validated allocation and binding facts, never an instance's
+            # resolved extents or memory. Public queries still return copies.
+            compilation = contract.get("compilation", {})
+            self._configuration_sources_json = json.dumps(compilation.get("configuration_sources"))
+            self._input_sources_json = json.dumps(compilation.get("input_sources"))
             self._binding_contract = {
                 key: contract[key] for key in
-                ("name", "dimensions", "bindings", "values", "explicit")
+                ("name", "dimensions", "bindings", "values", "explicit", "groups", "resources")
             }
+            self._binding_contract["fixed_groups"] = contract.get("fixed_groups")
             self._binding_contract["constraints"] = contract.get("constraints", {})
             self._binding_contract["compilation"] = {
                 "constraint_sources": contract.get("compilation", {}).get("constraint_sources")
@@ -745,7 +754,8 @@ class Component:
         execute getters, select variants or bypass instantiate's static checks.
         Older artifacts remain loadable but must be rebuilt for this query.
         """
-        sources = self.contract.get("compilation", {}).get("configuration_sources")
+        self._module._check()
+        sources = json.loads(self._configuration_sources_json)
         if sources is None:
             raise ValueError("Artifact has no configuration source paths; rebuild it to query model provenance")
         return sources
@@ -758,7 +768,8 @@ class Component:
         necessarily the requested member. Derived dimensions remain expressions
         in ``contract``. This returns a copy and never evaluates Python objects.
         """
-        sources = self.contract.get("compilation", {}).get("input_sources")
+        self._module._check()
+        sources = json.loads(self._input_sources_json)
         if sources is None:
             raise ValueError("Artifact has no input source paths; rebuild it to query model provenance")
         return sources
@@ -831,7 +842,8 @@ class ComponentInstance:
         self._borrowed = {}
         self._state_generation = 0
         self._model_initialized = component._initializer_plan is None
-        contract = component.contract
+        component._module._check()
+        contract = component._binding_contract
         self._inputs = dict(dimensions)
         self._dimensions = _dimensions(contract["dimensions"], self._inputs)
         check_constraints(
@@ -861,12 +873,7 @@ class ComponentInstance:
                 if contract.get("fixed_groups"):
                     self._fixed_state = component._module.snode_instance(plan=component._instance_plan)
                 for name, schema in contract["groups"].items():
-                    required = {
-                        extent["parameter"]
-                        for node in json.loads(schema)["nodes"]
-                        for extent in node["extents"] + node.get("tensor_extents", [])
-                        if extent["parameter"]
-                    }
+                    required = component._group_parameters[name]
                     self._groups[name] = runtime.dense_snode_group(
                         schema, {key: self._dimensions[key] for key in required}
                     )
@@ -936,7 +943,7 @@ class ComponentInstance:
         self._check()
         if self._fixed_state is not None:
             raise NotImplementedError("Sparse allocator usage is dynamic; fixed root bytes are not total storage usage")
-        contract = self._component.contract
+        contract = self._component._binding_contract
         return sum(group.nbytes for group in self._groups.values()) + sum(
             self._resources[name].nbytes for name, resource in contract["resources"].items()
             if resource.get("kind") == "ndarray" and name not in self._borrowed)
@@ -962,7 +969,7 @@ class ComponentInstance:
         with self._component._module._runtime._lock:
             self._check()
             key = self._component._aliases[name]
-            if self._component.contract["resources"][key].get("kind") is not None:
+            if self._component._binding_contract["resources"][key].get("kind") is not None:
                 raise ValueError("External Field inputs require an owned Dense SNode member")
             return _FieldInputBinding(self, key)
 
@@ -1170,7 +1177,7 @@ class ComponentInstance:
                 if self._model_initialized and not reset:
                     raise ValueError("Component state is already initialized; use reset=True explicitly")
                 required = (set(self._resources) if finish else {
-                    binding["name"] for symbol, binding in component.contract["bindings"].items()
+                    binding["name"] for symbol, binding in component._binding_contract["bindings"].items()
                     if symbol in plan.argument_names and binding["kind"] == "resource"})
                 if not required <= self._initialized:
                     raise ValueError("Component resources require explicit consumer initialization before state initialization")
