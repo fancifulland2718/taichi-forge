@@ -201,7 +201,7 @@ def test_switch_and_decline_never_repeat_prefix_or_condition(monkeypatch, declin
         assert segment.last_path.startswith("cuda_masked_") == (not decline)
         assert segment.backend_graph_path
     assert policy.disabled == decline
-    assert control._trial_masked_cache is not None
+    assert False in control._trial_masked_caches
     graph.close()
 
 

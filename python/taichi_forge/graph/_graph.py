@@ -7717,7 +7717,7 @@ class _CompiledWhileGraphNode:
         self._last_report = None
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
         self._native_region_jit_cache = None
-        self._trial_masked_cache = None
+        self._trial_masked_caches = {}
         self._vulkan_chunk_limits = {}
         self._native_upgrade_eligible, self._native_upgrade_reason = (
             _while_upgrade_status(
@@ -8803,7 +8803,7 @@ class _CompiledWhileGraphNode:
             self._native_jit_cache.retire_snode_tree_runtime_state()
         else:
             self._native_jit_cache.clear_runtime_state()
-        for cache in (self._native_region_jit_cache, self._trial_masked_cache):
+        for cache in (self._native_region_jit_cache, *self._trial_masked_caches.values()):
             if cache is not None:
                 if preserve_executables:
                     cache.retire_snode_tree_runtime_state()
@@ -8836,7 +8836,7 @@ class _CompiledWhileGraphNode:
                 self._native_jit_cache._debug_graph_stats(),
                 *condition_stats,
                 *chunk_stats,
-                *((self._trial_masked_cache._debug_graph_stats(),) if self._trial_masked_cache is not None else ()),
+                *(cache._debug_graph_stats() for cache in self._trial_masked_caches.values()),
                 self._native_region_jit_cache._debug_graph_stats(),
             )
         if self._vulkan_nested is not None or self._cuda_nested is not None:
@@ -8868,7 +8868,7 @@ class _CompiledWhileGraphNode:
                 self._native_jit_cache._debug_graph_stats(False),
                 *condition_stats,
                 *chunk_stats,
-                *((self._trial_masked_cache._debug_graph_stats(False),) if self._trial_masked_cache is not None else ()),
+                *(cache._debug_graph_stats(False) for cache in self._trial_masked_caches.values()),
                 self._native_region_jit_cache._debug_graph_stats(False),
             )
         if self._vulkan_nested is not None or self._cuda_nested is not None:
@@ -14034,6 +14034,7 @@ class _CudaWhileSubmissionRegion:
         self.control = control
         self.last_combined = False
         self.last_masked = False
+        self.without_snapshot = False
         self.policy = None
         # Keep retry/capture state separate from the standalone loop: failed
         # preparation of a prefix must not poison a valid fallback body.
@@ -14052,7 +14053,30 @@ class _CudaWhileSubmissionRegion:
         self.suffix_count = sum(node.dispatch_count for node in after)
         self.runtime_arg_names = frozenset().union(*(node.recording_runtime_arg_names for node in parts))
 
+    def try_masked(self, context):
+        control = self.control
+        predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
+        if predicate is None:
+            return False
+        caches = control._trial_masked_caches
+        if self.without_snapshot not in caches:
+            caches[self.without_snapshot] = _ti_core.CompiledGraphJITCache()
+        if self.compiled_graph.jit_submit_masked_cuda_region_cached(
+            context.compile_config(), context.flattened_args(self.runtime_arg_names),
+            caches[self.without_snapshot], predicate, control.max_iterations,
+            self.prefix_count, self.suffix_count,
+        ):
+            control._last_report = None
+            self.last_combined = self.last_masked = True
+            return True
+        # A declined capture launched nothing. Never catch and retry
+        # an exception from a potentially submitted graph.
+        self.policy.interrupt(disable=True)
+        return False
+
     def run(self, context, temporaries=None):
+        if self.policy is not None and self.policy.masked and self.try_masked(context):
+            return
         control = self.control
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
         self.last_combined = self.last_masked = False
@@ -14060,18 +14084,6 @@ class _CudaWhileSubmissionRegion:
             config = context.compile_config()
             args = context.flattened_args(self.runtime_arg_names)
             bounds = predicate, control.max_iterations, self.prefix_count, self.suffix_count
-            if self.policy is not None and self.policy.masked:
-                if control._trial_masked_cache is None:
-                    control._trial_masked_cache = _ti_core.CompiledGraphJITCache()
-                if self.compiled_graph.jit_submit_masked_cuda_region_cached(
-                    config, args, control._trial_masked_cache, *bounds
-                ):
-                    control._last_report = None
-                    self.last_combined = self.last_masked = True
-                    return
-                # A declined capture launched nothing. Never catch and retry
-                # an exception from a potentially submitted graph.
-                self.policy.interrupt(disable=True)
             if self.compiled_graph.jit_submit_bounded_cuda_region_cached(
                 config, args, control._native_region_jit_cache, *bounds
             ):
@@ -14088,7 +14100,7 @@ class _CudaWhileSubmissionRegion:
         # A completed batch may already have chosen the next route. Attribute
         # the submission just executed, never that pending decision.
         if self.last_masked:
-            cache = self.control._trial_masked_cache
+            cache = self.control._trial_masked_caches[self.without_snapshot]
         elif self.last_combined:
             cache = self.control._native_region_jit_cache
         else:
@@ -14122,6 +14134,21 @@ def _control_policy_for_submission(spec, executable):
     ):
         return None
     region.policy = ControlPolicy()
+    if spec.observation_count == 1:
+        # The snapshot copy is an ordering boundary only while active. Keep
+        # every other dispatch in source order unless already proven optional
+        # by the private-probe analysis (including extra readers and aliases).
+        retained = tuple(
+            n for n in spec.nodes
+            if n not in executable._optional_segments and not isinstance(n, _CompiledObservationGraphNode)
+        )
+        if retained != region.nodes:
+            joined = _cuda_while_submission_regions(retained)
+            if len(joined) == 1 and isinstance(joined[0], _CudaWhileSubmissionRegion):
+                idle = joined[0]
+                idle.without_snapshot = True
+                idle.policy = region.policy
+                executable._masked_idle_region = idle
     return region.policy
 
 
@@ -14226,6 +14253,7 @@ class _GraphExecutable:
         self.last_snapshot_skipped = False
         self._cuda_submission_regions = _cuda_while_submission_regions(flattened, optional)
         self._idle_regions = ()
+        self._masked_idle_region = None
         self._idle_steps = ()
         self.payload_without_workspace = False
         if optional:
@@ -14341,6 +14369,12 @@ class _GraphExecutable:
             )
             idle = skip_capture and telemetry is None and self._optional_segments
             if telemetry is None and self._cuda_submission_regions:
+                joined = self._masked_idle_region
+                if skip_capture and joined is not None and joined.policy.masked and joined.try_masked(context):
+                    self.last_skipped = idle or ()
+                    self.last_regions = (joined,)
+                    self.last_snapshot_skipped = True
+                    return
                 regions = self._idle_regions if idle else self._cuda_submission_regions
                 for node in regions:
                     if _is_structured_control_node(node):

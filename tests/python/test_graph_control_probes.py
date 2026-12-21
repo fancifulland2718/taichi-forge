@@ -1,4 +1,6 @@
 """Sampling may omit an external reduction, never the loop or its inputs."""
+import pytest
+
 import taichi_forge as ti
 from tests import test_utils
 
@@ -37,7 +39,13 @@ def consume(counter: S, x: V, result: S):
     x[0] = -1
 
 
-def build(control_reader=False):
+@ti.kernel
+def consume_both(counter: S, x: V, total: S, result: S):
+    result[None] = 10 * counter[None] + x[0] + total[None]
+    x[0] = -1
+
+
+def build(control_reader=False, *, adaptive=False, current_reader=False):
     builder = ti.graph.GraphBuilder()
     args = {}
 
@@ -52,7 +60,7 @@ def build(control_reader=False):
         body = builder.create_sequential()
         body.dispatch(advance, x, counter)
         builder.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=4,
-                           control_inputs=(counter, limit), carried_state=(x, counter), name=name)
+                           control_inputs=(counter, limit), carried_state=(x, counter), name=name, masked_execution=adaptive)
 
     x, counter, limit = port("x", (2,)), port("counter"), port("limit")
     total = builder.private_ndarray("total", ti.i32, ())
@@ -60,7 +68,10 @@ def build(control_reader=False):
     loop("producer", x, counter, limit)
     builder.dispatch(measure, x, total)
     builder.observe(total, counter, name="sample")
-    builder.dispatch(consume, counter, x, port("result"))
+    if current_reader:
+        builder.dispatch(consume_both, counter, x, total, port("result"))
+    else:
+        builder.dispatch(consume, counter, x, port("result"))
     if control_reader:
         y, visits = port("y", (2,)), port("visits")
         builder.dispatch(initialize, y, visits)
@@ -124,4 +135,55 @@ def test_second_condition_keeps_the_current_private_reduction():
         assert args["visits"][None] == min(limit + 1, 4)
         assert args["result"][None] == min(limit, 4) * 11
     assert graph.execution_stats().memory.workspace_lane_acquisitions == 5
+    graph.close()
+
+
+@pytest.mark.parametrize("current_reader", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_join_only_when_snapshot_is_absent(monkeypatch, current_reader):
+    from taichi_forge.graph._graph import _cuda_structured_control_routes
+
+    if len(_cuda_structured_control_routes()) != 2:
+        pytest.skip("Both CUDA routes required")
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "1")
+    graph, args = build(adaptive=True, current_reader=current_reader)
+    bound = graph.bind(args)
+    policy = graph._control_policy
+    begin = policy.begin
+
+    def trial(*args):
+        serial = begin(*args)
+        policy.masked = True
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+    args["limit"].fill(2)
+    held = graph.submit(bound)
+    held.wait()
+    graph.request_observation()
+    for limit in (0, 7, 1):
+        args["limit"].fill(limit)
+        before = ti.runtime.stats().submission.graph_backend_submissions
+        graph.submit(bound, observations="requested").wait()
+        assert ti.runtime.stats().submission.graph_backend_submissions == before + 1
+        depth = min(limit, 4)
+        assert args["result"][None] == 11 * depth + (depth + 1 if current_reader else 0)
+        assert args["x"][0] == -1
+        prefix, loop, reduction, copy, suffix = graph.execution_stats().segments
+        assert prefix.last_path == loop.last_path == suffix.last_path
+        assert loop.last_path.startswith("cuda_masked_")
+        assert copy.last_path == "snapshot_skipped"
+        assert reduction.last_path == (loop.last_path if current_reader else "snapshot_skipped")
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == (4 if current_reader else 1)
+    assert held.observations()["sample"] == dict(total=3, counter=2)
+    graph.submit(bound, observations="requested").wait()
+    assert graph.poll_observations().values["sample"] == dict(total=2, counter=1)
+    assert graph.execution_stats().segments[3].last_path == "asynchronous_snapshot"
+    caches = graph._spec.structured_while_roots[0]._trial_masked_caches
+    assert caches[True] is not caches[False]
+    graph._spec.invalidate_runtime()
+    args["limit"].fill(3)
+    graph.submit(bound, observations=False).wait()
+    assert args["result"][None] == (37 if current_reader else 33)
+    assert graph.submit(bound).observations()["sample"] == dict(total=4, counter=3)
     graph.close()
