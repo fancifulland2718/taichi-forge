@@ -261,6 +261,50 @@ def _x(instance):
     return struct.unpack(f"<{instance.dimensions['capacity']}f", instance.resource("x").read())
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_component_retires_owned_memory_in_one_batch_and_retries(tmp_path, monkeypatch):
+    path = _export(tmp_path)
+    arch = "cpu" if ti.cfg.arch == ti.cpu else "cuda"
+    with Runtime(arch) as runtime, runtime.load_module(path) as loaded:
+        component = loaded.component("step")
+        with _instance(component, 7, 3) as peer, peer.prepare(values=dict(gravity=[2, 3, 4])) as call:
+            baseline = set(runtime._resources)
+            instance = _instance(component, 13, 7)
+            old = instance.resource("x")
+            wait, destroy = runtime.wait, runtime._destroy_resource
+            waits, released = [], set()
+
+            def observe_wait():
+                waits.append(True)
+                wait()
+
+            def fail_second(kind, handle):
+                if kind == "memory" and handle is not None:
+                    assert handle not in released
+                    if len(released) == 1:
+                        raise RuntimeError("injected member retirement failure")
+                    released.add(handle)
+                destroy(kind, handle)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime, "wait", observe_wait)
+                patch.setattr(runtime, "_destroy_resource", fail_second)
+                with pytest.raises(RuntimeError, match="injected member"):
+                    instance.close()
+                assert len(waits) == 1 and len(released) == 1
+                with pytest.raises(RuntimeError, match="closed"):
+                    instance.prepare(values=dict(gravity=[2, 3, 4]))
+                patch.setattr(runtime, "_destroy_resource", destroy)
+                instance.close()
+                instance.close()
+                assert len(waits) == 2
+            assert set(runtime._resources) == baseline
+            with pytest.raises(RuntimeError, match="closed"):
+                old.read()
+            call.run()
+            assert _x(peer) == (2, 2, 2, 0, 0, 0, 0)
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_component_domain_bindings_retire_without_holding_runtime_lock(tmp_path):
     path = _export(tmp_path)

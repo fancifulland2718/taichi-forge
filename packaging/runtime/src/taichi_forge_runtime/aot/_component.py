@@ -1261,11 +1261,28 @@ class ComponentInstance:
         # retiring its accepted domain work. Do not enclose it in that lock.
         for call in calls:
             call.close()
+        # Calls on independent domains must retire outside the submission
+        # lock. Once revoked, drain ordinary users once for this owned set.
+        # Keep member-before-root ordering and leave borrowed handles alone.
+        from ._runtime import NdArray
+
+        memories = []
         for name, resource in self._resources.items():
-            if name not in self._borrowed:
+            if name in self._borrowed:
+                continue
+            if isinstance(resource, NdArray):
+                memories.append(resource._memory)
+            else:
                 resource.close()
-        for group in self._groups.values():
-            group.close()
+        memories.extend(group._memory for group in self._groups.values())
+        if memories:
+            with runtime._lock:
+                if runtime._borrower is not None and runtime._borrower.closed:
+                    runtime.close()
+                if any((item._kind, item._handle) in runtime._resources for item in memories):
+                    runtime.wait()
+                for item in memories:
+                    item._retire_idle()
         if self._fixed_state is not None:
             self._fixed_state.close()
         self._retired = True
