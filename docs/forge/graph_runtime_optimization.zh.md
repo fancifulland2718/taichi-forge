@@ -317,6 +317,49 @@ python benchmarks/graph_frontier_exact_bench.py --only probe --adaptive --rounds
 占满槽后连续请求显示 32 步，释放一份再检查恢复代次和全部旧结果。
 两种诊断都不包含驱动内部总占用。
 
+### 同一绑定上交错显示和逐步记录
+
+例如，求解器在一个窗口开始时采一次显示，随后连续保存若干步精确结果。应用决定
+哪些步必须逐份保留、何时停止持票以及何时再请求显示。两类提交可以用同一份图和绑定。
+
+```python
+graph.request_observation()
+graph.submit(bound, observations="requested")
+records = [graph.submit(bound) for _ in range(8)]
+records[-1].wait()
+display = graph.poll_observations()
+if display is not None:
+    show(display.values)
+for record in records:
+    log_step(record.observations())
+```
+
+如果精确提交必须回收最近一次显示所在的槽，JIT 会在原本就要等待的完成点
+保存那一份显示的完整字节。同步 `run()` 需要该槽时也一样。后续轮询仍能取得它
+原来的序号、通道和各位置的值。新的显示成功采样后可替换这份结果。
+槽位数量不变，Graph 最多额外保留一份因回收而移到主机的显示。
+这份数据计入 `persistent_observation_bytes`，取走或替换后解除占用。
+强制保存也计入 `observation_host_readback_bytes`，即使之后没有轮询。
+如果暂时不显示，停止请求能省下这部分复制。
+
+槽满时优先复用已放弃且已完成的槽。只要还有未完成的使用，就不会提前回收。
+所有槽都被精确票据占用时，显示仍可跳过，未满足的请求仍保留。示例中的
+`display` 可能为空或来自更早的采样，建议观测应用代次。指定步的结果必须交付时
+保留那一步的精确票据。应用保留过多票据仍会消耗主机内存。
+
+```sh
+python benchmarks/graph_frontier_mixed_bench.py --adaptive --rounds 8 --samples 144
+python benchmarks/graph_frontier_mixed_bench.py --arch vulkan --rounds 4 --samples 96
+python benchmarks/graph_frontier_mixed_bench.py --only auto --adaptive --rounds 8 --samples 36 --stall 300
+python benchmarks/graph_projected_solve_bench.py --mixed --rounds 9 --samples 120
+```
+
+前沿每个窗口有一次显示，`--rounds` 指之后的精确步数。`auto` 在窗口末轮询，
+`eager` 提前等显示，`ticket` 由应用另持一张精确票据，`unrolled` 再手写展开。
+`reader` 和 `reader_ticket` 额外在设备上逐步写入当步统计。整步耗时包含取值，
+`tail_us` 只表示整窗末次等待。`--only` 可独立计入准备和首次运行。
+`--stall` 在计时后停止轮询，交替请求、直接采样和空闲，继续逐份核对精确值。
+求解基准的 `--rounds` 包含第一步的显示，反序取完后续票据再轮询。
 
 ### 在一份 CUDA 循环定义上比较两种执行方式
 
@@ -330,6 +373,8 @@ python benchmarks/graph_frontier_exact_bench.py --only probe --adaptive --rounds
 预算不超过 64。保留明确指定的配方。普通字典、遥测、阻塞等待、显式通道、
 带节流的提交和其他后端不参与。绑定更新后重新收集证据。只有长度 4 至 128、
 采样位置相同、及时等待的连续批次可比较。未等待的票据不会触发轮询。
+同一批中可以交替显示和精确记录。只有各位置的消费方式和实际采样位置都相同，
+才沿用比较结果。批内改变消费次序时放弃本批证据，不把后半段当成独立样本。
 
 先积累四批，再交错比较，排除各自首批。五次掩码测量至少四次比条件图中位数快
 10% 以上才选掩码，否则继续用条件图。选择最多沿用 48 个可比批次，连续明显变慢时

@@ -50,6 +50,48 @@ def window(case, mode, length):
                               (end - finished) / steps, (end - start) / steps))
 
 
+def stopped_display(case, start, length, windows, check):
+    """Outside timing, change display demand while retaining every exact record."""
+    graph, bound, _ = case
+    before = graph.execution_stats().memory
+    if length < before.observation_arena_capacity:
+        raise ValueError("--stall needs at least one ring of exact records per window")
+    initial = graph.latest_observation_stats()
+    observed = None
+    captures = 0
+    storage = []
+    for i in range(windows):
+        step = start + i * (length + 1)
+        if i % 3 == 0:
+            graph.request_observation()
+        display = graph.submit(bound, observations="latest" if i % 3 == 1 else "requested")
+        if i % 3 != 2:
+            observed = (step, display.sequence, initial["submitted"] + i + 1)
+            captures += 1
+        records = [graph.submit(bound) for _ in range(length)]
+        records[-1].wait()
+        for j in reversed(range(length)):
+            check(records[j].observations(), step + j + 1)
+        stats = graph.latest_observation_stats()
+        assert stats["pending"] == 1 and not stats["request_pending"] and not stats["skipped"]
+        assert stats["superseded"] - initial["superseded"] == captures - 1
+        if i + 1 in (1, 12, 60, windows // 2, windows):
+            m = graph.execution_stats().memory
+            storage.append((i + 1, m.persistent_bytes, m.persistent_observation_bytes, m.observation_arena_slots))
+    begin = perf_counter_ns()
+    sample = graph.poll_observations()
+    poll_us = (perf_counter_ns() - begin) / 1e3
+    assert (sample.sequence, sample.index) == observed[1:]
+    check(sample.values, observed[0])
+    assert graph.poll_observations() is None
+    after = graph.execution_stats().memory
+    host = after.observation_host_readback_bytes - before.observation_host_readback_bytes
+    assert host == 24 * (windows * length + captures)
+    assert storage[-1][2] == after.persistent_observation_bytes + 24
+    return dict(captured=captures, exact=length * windows, last=observed[0], host=host,
+                poll_us=poll_us, residency=storage, remaining=graph.latest_observation_stats()["pending"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
@@ -65,7 +107,11 @@ def main():
     parser.add_argument("--schedule", choices=schedules, default="mixed")
     modes = ["eager", "ticket", "auto", "unrolled", "reader", "reader_ticket"]
     parser.add_argument("--only", choices=modes)
+    parser.add_argument("--stall", type=int, default=0,
+                        help="Stop polling for N extra windows on --only auto or reader after timing")
     a = parser.parse_args()
+    if a.stall < 0 or (a.stall and a.only not in ("auto", "reader")):
+        parser.error("--stall requires --only auto or reader and a nonnegative count")
     if min(a.rounds, a.samples, a.budget) < 1 or a.side < 4:
         parser.error("use positive counts and a side of at least four")
     if a.only:
@@ -77,6 +123,7 @@ def main():
     cases, times, rows = {}, {}, {}
     width = a.rounds + 1
     steps = 1 + a.samples * width
+    total = steps + len(schedule) + a.stall * width
 
     def check(values, step):
         index = step % len(schedule)
@@ -88,7 +135,7 @@ def main():
     for mode in modes:
         start = perf_counter_ns()
         path = "reader" if mode.startswith("reader") else "unrolled" if mode == "unrolled" else "probe"
-        cases[mode] = build(path, ops, a.side, a.budget, schedule, steps + len(schedule),
+        cases[mode] = build(path, ops, a.side, a.budget, schedule, total,
                             maskable=a.adaptive, early_history=not a.late_history, entry=True)
         graph, bound, _ = cases[mode]
         prepared = perf_counter_ns()
@@ -136,7 +183,9 @@ def main():
         for step in range(steps, steps + len(schedule)):
             check(graph.submit(bound).observations(), step)
             np.testing.assert_array_equal(args["distance"].to_numpy(), refs[step % len(schedule)][1])
-        expected = np.array([refs[i % len(schedule)][0] for i in range(steps + len(schedule))])
+        if a.stall:
+            row["stalled"] = stopped_display(cases[mode], steps + len(schedule), a.rounds, a.stall, check)
+        expected = np.array([refs[i % len(schedule)][0] for i in range(total)])
         if not mode.startswith("reader"):
             expected[:, 3] = -1
         np.testing.assert_array_equal(args["history"].to_numpy().reshape(-1, 4), expected)

@@ -196,11 +196,17 @@ def main():
     parser.add_argument("--samples", type=int, default=48)
     parser.add_argument("--rounds", type=int, default=16)
     parser.add_argument("--snapshots", action="store_true", help="Read every pre- and post-publication snapshot")
+    parser.add_argument("--mixed", action="store_true",
+                        help="Poll the first solve after consuming the other exact records in each batch")
     parser.add_argument("--only", choices=("conditional", "auto", "hand", "segmented"),
                         help="Run one route in isolation to include its own cold costs")
     parser.add_argument("--raw-first", action="store_true",
                         help="Submit the first solve with a dictionary before reusing the binding")
     a = parser.parse_args()
+    if a.mixed:
+        if a.rounds < 2:
+            parser.error("--mixed requires at least two solves in a batch")
+        a.snapshots = True
     if a.size < 2 or a.size % 2 or min(a.budget, a.samples, a.rounds) < 1:
         parser.error("use an even size and positive counts")
     ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
@@ -244,7 +250,10 @@ def main():
             g, bound, _ = cases[mode]
             start = perf_counter_ns()
             if a.snapshots:
-                tickets = [g.submit(bound) for _ in range(a.rounds)]
+                if a.mixed:
+                    g.request_observation()
+                    display = g.submit(bound, observations="requested")
+                tickets = [g.submit(bound) for _ in range(a.rounds - int(a.mixed))]
                 last = tickets[-1]
             else:
                 for _ in range(a.rounds):
@@ -254,6 +263,10 @@ def main():
             finished = perf_counter_ns()
             if a.snapshots:
                 decoded = [ticket.observations() for ticket in reversed(tickets)]
+                if a.mixed:
+                    sample = g.poll_observations()
+                    assert sample is not None and sample.sequence == display.sequence and sample.index == batch + 1
+                    decoded.append(sample.values)
             end = perf_counter_ns() if a.snapshots else finished
             times[mode].append(((returned - start) / a.rounds / 1e3, (end - start) / a.rounds / 1e3,
                                 (finished - returned) / 1e3, (end - finished) / a.rounds / 1e3))
@@ -283,6 +296,10 @@ def main():
                           persistent_bytes=stats.memory.persistent_bytes, paths=[s.last_path for s in stats.segments])
         if a.snapshots:
             memory = stats.memory
+            if a.mixed:
+                latest = g.latest_observation_stats()
+                assert latest["delivered"] == a.samples and not latest["pending"] and not latest["skipped"]
+                rows[mode]["display"] = latest["delivered"]
             assert memory.observation_host_readback_bytes == 20 * steps
             assert memory.observation_arena_slots <= memory.observation_arena_capacity
             rows[mode].update(p50_us=float(np.median(complete)), batch_tail_us=float(np.median(tail)),
