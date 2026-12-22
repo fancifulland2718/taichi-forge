@@ -645,7 +645,8 @@ class PackageBuildCache:
         self.captures.setdefault(scope.key, {})[symbol] = record
         code._package_capture_digest = record["digest"]
 
-    def projection_keys(self, scope, code, resources, environment, definition, arguments, constraints, dimensions):
+    def projection_keys(self, scope, code, resources, environment, definition, arguments, constraints, dimensions,
+                        contract):
         """Tie an entry's Host binding to its proven native capture and current producer declarations."""
         digest = getattr(code, "_package_capture_digest", None)
         if scope is None or not digest or code.fixed_dependencies or getattr(code, "_package_rebound_dense_slots", False):
@@ -673,7 +674,7 @@ class PackageBuildCache:
         # entry. Hashing unrelated dense fields repeats the whole owner's
         # declaration for each kernel without adding a binding dependency.
         names = (code.used.keys() | code.static.keys() | code.objects.keys() | set(code.dynamic)
-                 | {name for name, _ in code.contract["captures"]} | constraints.keys()
+                 | {name for name, _ in contract["captures"]} | constraints.keys()
                  | {spec["when"] for spec in constraints.values()})
         try:
             fields = scope.field_digest(names & scope.fields.keys())

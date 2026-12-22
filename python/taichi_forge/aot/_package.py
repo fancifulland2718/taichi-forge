@@ -3114,7 +3114,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         and not object_key and "function_kernel" not in definition and "closure_kernel" not in definition):
                     projection_key, previous_key = cache.projection_keys(
                         compilation.entry_scopes.get(environment), code, resources, environment,
-                        definition_name, argument_schema, constraints, dimensions)
+                        definition_name, argument_schema, constraints, dimensions, contract)
                 if projection_key is not None:
                     cached = cache.previous_projection(projection_key, relocated_from=previous_key,
                                                        symbol=compilation.symbol(code), contract=contract)

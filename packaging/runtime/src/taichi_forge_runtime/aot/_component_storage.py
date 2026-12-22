@@ -188,6 +188,9 @@ def encode_entry_documents(entries, *, imports=None):
     """Preserve every logical entry while sharing exact records in the library."""
     documents = {}
     pages = _share_entry_rows(entries, documents) if imports is not None else {}
+    # Layouts are immutable schema strings. The digest is a property of the
+    # exact encoded string, independent of its local binding name.
+    layouts = {}
     for name, entry in entries.items():
         original = _json_bytes(entry)
         references = []
@@ -196,13 +199,18 @@ def encode_entry_documents(entries, *, imports=None):
         for path, value in _entry_records(entry):
             if len(path) == 3 and not isinstance(value, str):
                 continue
-            payload = _json_bytes(value)
-            # Inline small fields; a content reference adds a filename, a
-            # digest and a separate ZIP record. No trial compression is needed.
-            if len(payload) < 1024:
+            if type(value) is str and value in layouts:
+                digest = layouts[value]
+            else:
+                payload = _json_bytes(value)
+                # A reference adds a filename, digest and separate ZIP record.
+                digest = sha256(payload).hexdigest() if len(payload) >= 1024 else None
+                if digest is not None:
+                    documents[_record_file(digest)] = payload
+                if type(value) is str:
+                    layouts[value] = digest
+            if digest is None:
                 continue
-            digest = sha256(payload).hexdigest()
-            documents[_record_file(digest)] = payload
             references.append([list(path), digest])
             if len(path) == 3:
                 if groups is None:

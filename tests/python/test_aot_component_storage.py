@@ -98,6 +98,43 @@ def test_entry_blocks_restore_exact_bytes_and_check_ranges(tmp_path):
         read_entry(first, ambiguous.__getitem__, ambiguous.__contains__)
 
 
+def test_package_contract_snapshots_share_only_immutable_layouts(monkeypatch):
+    from taichi_forge.aot._component import _ComponentCode
+    from taichi_forge_runtime.aot import _component_storage as storage
+
+    recipe = json.dumps({"layout": "x" * 4096})
+    original = dict(groups={"a": recipe}, members={"field": ("a", [0])}, model_shared_arrays={3: ("f32",)})
+    left = _ComponentCode._package_contract(original)
+    right = _ComponentCode._package_contract(original)
+    assert left == right == json.loads(json.dumps(original))
+    assert left["groups"]["a"] is right["groups"]["a"] is recipe
+    original["members"]["field"][1][0] = 1
+    left["members"]["field"][1][0] = 2
+    left["groups"]["alias"] = recipe
+    assert right["members"]["field"] == ["a", [0]] and "alias" not in right["groups"]
+    code = _ComponentCode.__new__(_ComponentCode)
+    code._contract = right
+    code.contract["groups"].clear()
+    assert code.contract == right and right["groups"]["a"] == recipe
+
+    encoded = []
+    serialize = storage._json_bytes
+
+    def count(value):
+        if isinstance(value, str):
+            encoded.append(value)
+        return serialize(value)
+
+    monkeypatch.setattr(storage, "_json_bytes", count)
+    entries = {"first": dict(contract=left), "second": dict(contract=right)}
+    imports = {}
+    documents = encode_entry_documents(entries, imports=imports)
+    assert encoded == [recipe]
+    assert imports["first"] == imports["second"]
+    for name, expected in entries.items():
+        assert decode_entry_document(json.loads(documents[name]), documents.__getitem__) == expected
+
+
 def test_shared_entry_groups_preserve_binding_names_and_exact_schema_strings(tmp_path):
     rng = random.Random(52)
     # Schema JSON is itself a string in entry contracts. Preserve its exact
