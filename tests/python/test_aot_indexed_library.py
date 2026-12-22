@@ -187,6 +187,38 @@ def test_trace_checks_selected_slots_and_preserves_dispatch_context(tmp_path):
     assert len(reader._interfaces[2]) == 2
 
 
+def test_interleaved_variants_keep_interface_bytes_after_relink(tmp_path):
+    from copy import deepcopy
+
+    source, doc = _library(tmp_path)
+    entries = doc["base"]["entries"]
+    entries["b"]["arguments"][0]["dtype"] = "f32"
+    entries["late"] = dict(deepcopy(entries["a"]), symbol="late", arguments=[{"dtype": "u32"}])
+    (source / "package.json").write_text(json.dumps(doc))
+    old = tmp_path / "first"
+    publish_indexed_library(source, old)
+    prior = IndexedLibrary(old)
+    restored = prior.unified_document()
+    assert list(restored["base"]["entries"]) == ["a", "late", "b"]
+    assert restored == doc
+    # Relink a new implementation with a different native symbol, keeping
+    # the interface and logical variant positions.
+    rows = restored["base"]["entries"]
+    rows["new"] = dict(rows.pop("b"), symbol="new")
+    (source / "package.json").write_text(json.dumps(restored))
+    new = tmp_path / "next"
+    publish_indexed_library(source, new, previous=old)
+    reader = IndexedLibrary(new)
+    assert reader.unified_document() == restored
+    assert reader._read("interfaces") == prior._read("interfaces")
+    assert reader._read("definitions") != prior._read("definitions")
+    rows["new"]["arguments"][0]["dtype"] = "f64"
+    (source / "package.json").write_text(json.dumps(restored))
+    changed = tmp_path / "changed"
+    publish_indexed_library(source, changed, previous=new)
+    assert IndexedLibrary(changed)._read("interfaces") != reader._read("interfaces")
+
+
 def test_indexed_slots_survive_reordering_without_aliasing_or_wrong_links(tmp_path):
     from taichi_forge_runtime.aot._indexed_library import digest, encode
     import zlib

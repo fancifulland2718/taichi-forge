@@ -101,6 +101,18 @@ def apply_updates(stage, updates):
             path.write_bytes(data)
 
 
+def _definition_order(entries):
+    # The catalog restores one definition at a time. Assign interface slots
+    # in that same order on the first export too. Interleaved variants then
+    # keep their slot ordinals across a relink. Preserve first occurrence
+    # of definitions and the original variant order within each definition.
+    groups = {}
+    for symbol, row in entries.items():
+        groups.setdefault(row["definition"], []).append((symbol, row))
+    for group in groups.values():
+        yield from group
+
+
 def _sections(base, *, shared=False):
     context = dict(base)
     context.pop("module_roots")
@@ -133,7 +145,7 @@ def _sections(base, *, shared=False):
             visited[id(slot)] = numbers[raw]
         return numbers[raw]
 
-    for symbol, row in entries.items():
+    for symbol, row in _definition_order(entries):
         contract = row.copy()
         if contract.pop("symbol") != symbol:
             raise ValueError("Physical entry symbol mismatch")
