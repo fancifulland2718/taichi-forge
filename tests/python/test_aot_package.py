@@ -10534,8 +10534,8 @@ class Side:
 
 
 @pytest.mark.parametrize("write_input", [False, True])
-@pytest.mark.parametrize("vector", [False, True])
-def test_unified_recording_preserves_value_call_write_set(tmp_path, monkeypatch, write_input, vector):
+@pytest.mark.parametrize("helper", ["scalar", "vector", "captured"])
+def test_unified_recording_preserves_value_call_write_set(tmp_path, monkeypatch, write_input, helper):
     src = tmp_path / "src"
     src.mkdir()
     monkeypatch.syspath_prepend(str(src))
@@ -10547,7 +10547,7 @@ def cap(x):
     return ti.min(x, 1.0)
 """).replace("ti.i32", "ti.f32")
     body = "self.values[i] += self.unused[i] + cap(3.0)"
-    if vector:
+    if helper == "vector":
         source = source.replace("def cap(x):\n    return ti.min(x, 1.0)", """def project(v) -> (ti.f32, ti.types.vector(2, ti.f32)):
     length = v.norm()
     unit = ti.Vector.zero(ti.f32, 2)
@@ -10560,7 +10560,22 @@ def cap(x):
     return length, unit""")
         body = """length, unit = project(ti.Vector([self.unused[i], 0.0]))
             self.values[i] += length + unit[0]"""
-    if write_input:
+    if helper == "captured":
+        # The array descriptor follows a flattened vector. A read-only
+        # capture must not appear in the checkpoint even on a write path.
+        source = source.replace("        scope.checkpoint = Checkpoint(self)",
+                                "        scope.bias = scope.field(ti.f32, shape=self.n)\n"
+                                "        scope.checkpoint = Checkpoint(self)")
+        update = "        self.unused[i] += 1\n" if write_input else ""
+        source = source.replace(
+            "    def update(self, i):\n        self.values[i] += 1",
+            "    def offset(self, ids, slot) -> ti.f32:\n"
+            "        i = ids[slot]\n"
+            "        value = self.unused[i] + self.bias[i]\n"
+            + update + "        return value",
+        )
+        body = "self.values[i] += self.offset(ti.Vector([i, i]), i % 2)"
+    elif write_input:
         body += "\n            self.mutate(i)"
         source = source.replace("def update(self, i):", "def mutate(self, i):").replace(
             "self.values[i] += 1", "self.unused[i] += 1")
@@ -10573,6 +10588,8 @@ def cap(x):
         assert len(copies) == len(expected)
         assert {id(c.source) for c in copies} == set(map(id, expected))
         model.unused[0] = 0.5
+        if helper == "captured":
+            model.bias[0] = 1.0
         for copy in copies:
             copy.save()
         model.step()
