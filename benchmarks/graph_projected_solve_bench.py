@@ -2,8 +2,9 @@
 
 Each step solves a nonnegative tridiagonal system with diagonal 2 and
 off-diagonals -0.25. The condition has a visible check count, including the
-initial and terminal checks. Only the hand variant inlines this condition.
-The parent records each solve before the next initialization.
+initial and terminal checks. Only the hand variant inlines this condition
+and tests the predicate in each sweep. Graph schedules the ordinary body
+as a unit. The parent records each solve before the next initialization.
 """
 import argparse
 import json
@@ -42,29 +43,43 @@ def condition(changed: S, predicate: S, checks: S):
     check(changed, predicate, checks)
 
 
+@ti.func
+def relax(x: ti.template(), loads: ti.template(), step: ti.template(), changed: ti.template(),
+          i: ti.i32, size: ti.template()):
+    neighbors = 0.0
+    if i > 0:
+        neighbors += x[i - 1]
+    if i + 1 < size:
+        neighbors += x[i + 1]
+    value = ti.max(0.0, 0.5 * loads[step[None] % 4] + 0.125 * neighbors)
+    if ti.abs(value - x[i]) > TOL:
+        ti.atomic_or(changed[None], 1)
+    x[i] = value
+
+
 @ti.kernel
-def sweep(x: X, loads: X, step: S, changed: S, predicate: S, checks: S, count: S,
-          color: ti.template(), hand: ti.template(), size: ti.template()):
+def sweep(x: X, loads: X, step: S, changed: S, count: S, color: ti.template(), size: ti.template()):
+    if ti.static(color == 0):
+        changed[None] = 0
+    for j in range(size // 2):
+        relax(x, loads, step, changed, 2 * j + color, size)
+    if ti.static(color == 1):
+        count[None] += 1
+
+
+@ti.kernel
+def guarded_sweep(x: X, loads: X, step: S, changed: S, predicate: S, checks: S, count: S,
+                  color: ti.template(), size: ti.template()):
     if ti.static(color == 0):
         if predicate[None]:
             changed[None] = 0
     for j in range(size // 2):
         if predicate[None]:
-            i = 2 * j + color
-            neighbors = 0.0
-            if i > 0:
-                neighbors += x[i - 1]
-            if i + 1 < size:
-                neighbors += x[i + 1]
-            value = ti.max(0.0, 0.5 * loads[step[None] % 4] + 0.125 * neighbors)
-            if ti.abs(value - x[i]) > TOL:
-                ti.atomic_or(changed[None], 1)
-            x[i] = value
+            relax(x, loads, step, changed, 2 * j + color, size)
     if ti.static(color == 1):
         if predicate[None]:
             count[None] += 1
-            if ti.static(hand):
-                check(changed, predicate, checks)
+            check(changed, predicate, checks)
 
 
 @ti.kernel
@@ -93,11 +108,14 @@ def build(mode, size, loads, steps, budget):
     hand = mode == "hand"
     ports = (x, rhs, step, changed, predicate, checks, count)
     solve.dispatch(initialize, *ports, template_args={"hand": hand})
-    body = solve if hand else parent.create_sequential()
-    for _ in range(budget if hand else 1):
+    if hand:
+        for _ in range(budget):
+            for color in range(2):
+                solve.dispatch(guarded_sweep, *ports, template_args={"color": color, "size": size})
+    else:
+        body = parent.create_sequential()
         for color in range(2):
-            body.dispatch(sweep, *ports, template_args={"color": color, "hand": hand, "size": size})
-    if not hand:
+            body.dispatch(sweep, x, rhs, step, changed, count, template_args={"color": color, "size": size})
         cond = parent.create_sequential()
         cond.dispatch(condition, changed, predicate, checks)
         solve.while_loop(cond, body, predicate=predicate, counter=count, control_inputs=(changed, checks),
@@ -188,6 +206,12 @@ def main():
                           p95_us=float(np.percentile(complete, 95)), last_half_us=float(np.median(complete[a.samples // 2:])),
                           masked_batches=policy.masked_batches if policy else None,
                           persistent_bytes=stats.memory.persistent_bytes, paths=[s.last_path for s in stats.segments])
+        if policy is not None:
+            control = g._spec.structured_while_roots[0]
+            rows[mode]["direct_predicate"] = [
+                cache._debug_graph_stats(False)["masked_direct_predicate"]
+                for cache in control._trial_masked_caches.values()
+            ]
         # A multiple of four timed solves can finish on the all-zero case.
         # Independently compare every component for each load outside timing.
         for i in range(steps, steps + len(loads)):
