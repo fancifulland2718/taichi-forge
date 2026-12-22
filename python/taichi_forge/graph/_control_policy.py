@@ -36,6 +36,12 @@ class ControlPolicy:
         self.masked = False
         self.costs = ()
 
+    @property
+    def active(self):
+        # Only begin() for an admitted submission installs this weak reference.
+        # Explicitly pinned, instrumented and dictionary calls interrupt first.
+        return self._binding is not None
+
     def interrupt(self, *, disable=False):
         with self._lock:
             self._serial += 1

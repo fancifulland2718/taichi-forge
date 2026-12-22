@@ -104,7 +104,12 @@ def finish(counter: S, total: S):
     total[None] += counter[None]
 
 
-def build(**options):
+@ti.kernel
+def audit(checks: S):
+    checks[None] += 2
+
+
+def build(*, audit_condition=False, **options):
     builder = ti.graph.GraphBuilder()
     names = ("counter", "starts", "limit", "predicate", "checks", "total")
     args = {name: ti.ndarray(ti.i32, shape=()) for name in names}
@@ -116,6 +121,8 @@ def build(**options):
     builder.dispatch(start, count, starts)
     condition = builder.create_sequential()
     condition.dispatch(check, count, limit, predicate, checks)
+    if audit_condition:
+        condition.dispatch(audit, checks)
     body = builder.create_sequential()
     body.dispatch(advance, predicate, count)
     builder.while_loop(
@@ -176,10 +183,13 @@ def test_switch_and_decline_never_repeat_prefix_or_condition(monkeypatch, declin
         original = region.compiled_graph
 
         class Declined:
-            def jit_submit_masked_cuda_region_cached(self, config, args, cache, pred, limit, prefix, suffix):
+            def jit_submit_adaptive_cuda_region_cached(self, config, args, cache, pred, limit, prefix, suffix,
+                                                       checks, masked):
                 # An empty repeated span must decline before running the prefix.
-                return original.jit_submit_masked_cuda_region_cached(
-                    config, args, cache, pred, limit, prefix + control._chunks[1].dispatch_count, suffix
+                assert masked
+                return original.jit_submit_adaptive_cuda_region_cached(
+                    config, args, cache, pred, limit, prefix + control._chunks[1].dispatch_count, suffix,
+                    checks, masked,
                 )
 
             def __getattr__(self, name):
@@ -225,9 +235,12 @@ def test_region_launch_exception_does_not_repeat_work(monkeypatch):
     monkeypatch.setattr(policy, "begin", trial)
 
     class AfterLaunch:
-        def jit_submit_masked_cuda_region_cached(self, *args):
-            assert original.jit_submit_masked_cuda_region_cached(*args)
-            raise RuntimeError("after masked launch")
+        def jit_submit_adaptive_cuda_region_cached(self, *args):
+            submitted = original.jit_submit_adaptive_cuda_region_cached(*args)
+            if args[-1]:
+                assert submitted
+                raise RuntimeError("after masked launch")
+            return submitted
 
         def __getattr__(self, name):
             return getattr(original, name)
@@ -244,4 +257,57 @@ def test_region_launch_exception_does_not_repeat_work(monkeypatch):
     graph.submit(bound, observations=False).wait()
     assert args["starts"][None] == 2
     assert args["total"][None] == 6
+    graph.close()
+
+
+def registrations(graph):
+    from taichi_forge.lang import impl
+
+    region = graph._instance._executable._cuda_submission_regions[0]
+    info = impl.get_runtime().prog._graph_gpu_semantics_snapshot(region.compiled_graph)
+    return [(s["regular_handle_registered"], s["graph_masked_handle_registered"]) for s in info["segments"]]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_adaptive_routes_share_only_the_repeated_kernels(monkeypatch):
+    require_routes()
+    graph, args = build(audit_condition=True)
+    bound = graph.bind(args)
+    policy = graph._control_policy
+    begin = policy.begin
+    masked = False
+
+    def route(*args):
+        serial = begin(*args)
+        policy.masked = masked
+        return serial
+
+    monkeypatch.setattr(policy, "begin", route)
+    ordinary, shared = (True, False), (False, True)
+    # Two initial condition actions, one body, then both checks again.
+    expected = [ordinary, shared, shared, shared, shared, shared, ordinary]
+    total = 0
+    for i, (masked, limit) in enumerate(((False, 0), (True, 5), (False, 9), (True, 0), (False, 3)), 1):
+        args["limit"].fill(limit)
+        graph.submit(bound, observations=False).wait()
+        assert registrations(graph) == expected
+        total += min(8, limit)
+        assert args["total"][None] == total
+        assert args["starts"][None] == i
+        # The second condition action must run after the predicate turns false.
+        assert args["checks"][None] == 3 * (total + i)
+        assert args["predicate"][None] == int(limit > 8)
+        assert graph.execution_stats().segments[1].last_path.startswith("cuda_masked_") == masked
+    graph.close()
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_nonadaptive_first_capture_keeps_ordinary_registration(fixed):
+    require_routes()
+    graph, args = build(masked_execution=not fixed)
+    args["limit"].fill(2)
+    graph.submit(graph.bind(args) if fixed else args, observations=False).wait()
+    assert registrations(graph) == [(True, False)] * 5
+    assert args["checks"][None] == 3
     graph.close()

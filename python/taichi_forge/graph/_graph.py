@@ -14061,10 +14061,10 @@ class _CudaWhileSubmissionRegion:
         caches = control._trial_masked_caches
         if self.without_snapshot not in caches:
             caches[self.without_snapshot] = _ti_core.CompiledGraphJITCache()
-        if self.compiled_graph.jit_submit_masked_cuda_region_cached(
+        if self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
             context.compile_config(), context.flattened_args(self.runtime_arg_names),
             caches[self.without_snapshot], predicate, control.max_iterations,
-            self.prefix_count, self.suffix_count,
+            self.prefix_count, self.suffix_count, control.condition_dispatch_count, True,
         ):
             control._last_report = None
             self.last_combined = self.last_masked = True
@@ -14084,9 +14084,16 @@ class _CudaWhileSubmissionRegion:
             config = context.compile_config()
             args = context.flattened_args(self.runtime_arg_names)
             bounds = predicate, control.max_iterations, self.prefix_count, self.suffix_count
-            if self.compiled_graph.jit_submit_bounded_cuda_region_cached(
-                config, args, control._native_region_jit_cache, *bounds
-            ):
+            if self.policy is not None and self.policy.active:
+                submitted = self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
+                    config, args, control._native_region_jit_cache, *bounds,
+                    control.condition_dispatch_count, False,
+                )
+            else:
+                submitted = self.compiled_graph.jit_submit_bounded_cuda_region_cached(
+                    config, args, control._native_region_jit_cache, *bounds
+                )
+            if submitted:
                 control._last_report = None
                 self.last_combined = True
                 return
@@ -14130,7 +14137,7 @@ def _control_policy_for_submission(spec, executable):
     # of the native capability limit. Never replace an explicit recipe.
     if (
         control.lowering_mode != "auto" or not control.masked_execution
-        or not hasattr(region.compiled_graph, "jit_submit_masked_cuda_region_cached")
+        or not hasattr(region.compiled_graph, "jit_submit_adaptive_cuda_region_cached")
         or control._definition_chunk_size is not None
         or not 1 <= control.max_iterations <= 16
         or control.max_iterations * control.dispatch_count > 64

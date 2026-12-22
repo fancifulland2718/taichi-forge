@@ -7611,6 +7611,23 @@ void export_lang(py::module &m) {
            py::arg("compile_config"), py::arg("args"), py::arg("cache"),
            py::arg("predicate"), py::arg("max_iterations"),
            py::arg("prefix_dispatch_count"), py::arg("suffix_dispatch_count"))
+      .def("jit_submit_adaptive_cuda_region_cached",
+           [with_graph_arguments](aot::CompiledGraph *self,
+                                  const CompileConfig &compile_config,
+                                  const py::dict &pyargs,
+                                  aot::CompiledGraphJITCache &cache,
+                                  Ndarray &predicate, int max_iterations,
+                                  std::size_t prefix, std::size_t suffix,
+                                  std::size_t condition_count, bool masked) {
+             return with_graph_arguments(self, pyargs, [&](const auto &args) {
+               auto run = masked
+                              ? &aot::CompiledGraph::jit_run_bounded_cuda_masked_cached
+                              : &aot::CompiledGraph::jit_run_bounded_cuda_cached;
+               return (self->*run)(compile_config, args, cache, &predicate,
+                                   max_iterations, true, prefix, suffix,
+                                   condition_count);
+             });
+           })
       .def("jit_run_bounded_cuda_masked_cached",
            [jit_run_graph](aot::CompiledGraph *self,
                            const CompileConfig &compile_config,

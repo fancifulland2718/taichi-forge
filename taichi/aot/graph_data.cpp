@@ -1506,6 +1506,9 @@ struct CompiledGraphCudaState {
   DeviceAllocation conditional_predicate_allocation{kDeviceNullAllocation};
   int conditional_max_iterations{0};
   bool conditional_continue_while_nonzero{true};
+  // Immutable throughout this capture. A conditional region uses it for
+  // all shared kernels. A masked region uses it for the first check only.
+  void *open_gate{nullptr};
   void *masked_gate{nullptr};
   void *masked_inner_gate{nullptr};
   bool masked_mode{false};
@@ -1604,6 +1607,10 @@ struct CompiledGraphCudaState {
       CUDADriver::get_instance().mem_free(conditional_control);
       conditional_control = nullptr;
     }
+    if (open_gate != nullptr) {
+      CUDADriver::get_instance().mem_free(open_gate);
+      open_gate = nullptr;
+    }
     if (masked_gate != nullptr) {
       CUDADriver::get_instance().mem_free(masked_gate);
       masked_gate = nullptr;
@@ -1692,6 +1699,9 @@ struct CompiledGraphCudaState {
     uint64_t bytes = conditional_control == nullptr
                          ? 0
                          : sizeof(cuda::CudaGraphConditionalControl);
+    if (open_gate != nullptr) {
+      bytes += sizeof(std::uint32_t);
+    }
     if (masked_gate != nullptr) {
       bytes += sizeof(std::uint32_t);
     }
@@ -2985,6 +2995,15 @@ bool try_run_cuda_graph(const CompiledGraph &graph,
 // compiler-gated variant: inactive work reaches the device but returns before
 // any payload side effect. This matches Vulkan's bounded masking semantics
 // without a selector readback or per-iteration host submission.
+// Use one registration per loop kernel across the two adaptive schedules.
+// Allocate before capture on the existing preparation stream. Its normal
+// pre-capture synchronization also orders this one-time initialization.
+void prepare_open_gate(CompiledGraphCudaState &state, void *stream) {
+  auto &driver = CUDADriver::get_instance();
+  driver.malloc(&state.open_gate, sizeof(std::uint32_t));
+  driver.memsetd32_async(state.open_gate, 1u, 1, stream);
+}
+
 bool try_run_cuda_masked_control_graph(
     const CompiledGraph &graph,
     const CompileConfig &compile_config,
@@ -2999,7 +3018,8 @@ bool try_run_cuda_masked_control_graph(
     int default_branch,
     RuntimeStatistics *statistics,
     std::size_t prefix_count = 0,
-    std::size_t suffix_count = 0) {
+    std::size_t suffix_count = 0,
+    std::size_t shared_condition_count = 0) {
   auto *state = get_cuda_graph_state(cache);
   if (state->diagnostics_enabled) {
     state->stats.backend = CompiledGraphBackend::cuda;
@@ -3020,7 +3040,8 @@ bool try_run_cuda_masked_control_graph(
   // Prefix (including the first condition) and suffix run exactly once.
   // Check both boundaries before subtracting or looking up an executable.
   const auto count = graph.dispatches.size();
-  if (prefix_count >= count || suffix_count >= count - prefix_count ||
+  if (shared_condition_count > prefix_count ||
+      prefix_count >= count || suffix_count >= count - prefix_count ||
       ((prefix_count || suffix_count) &&
        (!is_while || !graph.cuda_expanded_control_eligible()))) {
     return structural_fallback();
@@ -3225,6 +3246,9 @@ bool try_run_cuda_masked_control_graph(
     return structural_fallback();
   }
   driver.malloc(&state->masked_gate, sizeof(std::uint32_t));
+  if (shared_condition_count) {
+    prepare_open_gate(*state, capture_stream);
+  }
   std::size_t branch_index = 0;
   std::size_t branch_end =
       is_while ? graph.dispatches.size()
@@ -3248,7 +3272,9 @@ bool try_run_cuda_masked_control_graph(
                                      /*cache_compiled_kernel_data=*/true);
     const auto &llvm_ckd =
         dynamic_cast<const LLVM::CompiledKernelData &>(*compiled_kernel_data);
-    const bool gated = i >= prefix_count && i < body_end;
+    const bool gated =
+        i >= prefix_count - shared_condition_count && i < body_end;
+    auto *gate = i < prefix_count ? state->open_gate : state->masked_gate;
     const auto &registration = cache.kernels[i].execution_handle->registration();
     auto handle = gated
                       ? launcher->register_llvm_kernel_graph_gated(llvm_ckd, registration)
@@ -3266,7 +3292,7 @@ bool try_run_cuda_masked_control_graph(
     const bool prepared =
         gated ? launcher->prepare_cuda_graph_gated_launch(
                     handle, launch_ctx, capture_packet.packet,
-                    state->masked_gate, expected, capture_stream)
+                    gate, expected, capture_stream)
               : launcher->prepare_cuda_graph_launch(
                     handle, launch_ctx, capture_packet.packet, capture_stream);
     if (!prepared) {
@@ -4544,7 +4570,8 @@ bool try_run_cuda_bounded_graph(
     bool continue_while_nonzero,
     std::size_t prefix_dispatch_count,
     std::size_t suffix_dispatch_count,
-    RuntimeStatistics *statistics) {
+    RuntimeStatistics *statistics,
+    std::size_t shared_condition_count) {
   auto *state = get_cuda_graph_state(cache);
   if (state->diagnostics_enabled) {
     state->stats.backend = CompiledGraphBackend::cuda;
@@ -4559,6 +4586,7 @@ bool try_run_cuda_bounded_graph(
     return false;
   };
   if (compile_config.debug || graph.dispatches.empty() || max_iterations < 0 ||
+      shared_condition_count > prefix_dispatch_count ||
       prefix_dispatch_count > graph.dispatches.size() ||
       suffix_dispatch_count > graph.dispatches.size() - prefix_dispatch_count ||
       predicate.get_nelement() != 1 ||
@@ -4567,6 +4595,9 @@ bool try_run_cuda_bounded_graph(
     return structural_fallback();
   }
   const bool range_selected = graph.has_device_range_dispatches();
+  if (range_selected || graph.has_cuda_capture_commands() || !max_iterations) {
+    shared_condition_count = 0;
+  }
   TI_ERROR_IF(range_selected && (graph.has_indirect_dispatches() ||
                                  graph.has_parallel_dispatch_groups()),
               "CUDA device range requires ordinary native while regions");
@@ -4757,6 +4788,9 @@ bool try_run_cuda_bounded_graph(
   }
 
   void *capture_stream = state->ensure_capture_stream();
+  if (shared_condition_count) {
+    prepare_open_gate(*state, capture_stream);
+  }
   std::vector<std::vector<std::size_t>> range_selections(graph.dispatches.size());
   for (std::size_t i = 0; i < graph.dispatches.size(); ++i) {
     const auto &dispatch = graph.dispatches[i];
@@ -4777,8 +4811,14 @@ bool try_run_cuda_bounded_graph(
                                      /*cache_compiled_kernel_data=*/true);
     const auto &llvm_ckd =
         dynamic_cast<const LLVM::CompiledKernelData &>(*compiled_kernel_data);
-    auto handle = launcher->register_llvm_kernel(
-        llvm_ckd, cache.kernels[i].execution_handle->registration());
+    const bool shared =
+        shared_condition_count &&
+        i >= prefix_dispatch_count - shared_condition_count &&
+        i < graph.dispatches.size() - suffix_dispatch_count;
+    const auto &registration = cache.kernels[i].execution_handle->registration();
+    auto handle = shared
+                      ? launcher->register_llvm_kernel_graph_gated(llvm_ckd, registration)
+                      : launcher->register_llvm_kernel(llvm_ckd, registration);
     auto launch_ctx = dispatch.make_launch_context();
     launch_ctx.append_dispatch_label(dispatch.dispatch_label);
     graph.init_runtime_context(dispatch, args, launch_ctx);
@@ -4787,8 +4827,13 @@ bool try_run_cuda_bounded_graph(
     prog->resolve_texture_launch_context_under_guard(launch_ctx);
     CudaGraphCapturePacket capture_packet(capture_stream);
     capture_packet.launcher = launcher;
-    if (!launcher->prepare_cuda_graph_launch(
-            handle, launch_ctx, capture_packet.packet, capture_stream)) {
+    const bool prepared =
+        shared ? launcher->prepare_cuda_graph_gated_launch(
+                     handle, launch_ctx, capture_packet.packet,
+                     state->open_gate, 1u, capture_stream)
+               : launcher->prepare_cuda_graph_launch(
+                     handle, launch_ctx, capture_packet.packet, capture_stream);
+    if (!prepared) {
       driver.stream_synchronize(capture_stream);
       return structural_fallback();
     }
@@ -6697,7 +6742,8 @@ bool CompiledGraph::jit_run_bounded_cuda_cached(
     int max_iterations,
     bool continue_while_nonzero,
     std::size_t prefix_dispatch_count,
-    std::size_t suffix_dispatch_count) const try {
+    std::size_t suffix_dispatch_count,
+    std::size_t shared_condition_count) const try {
 #if defined(TI_WITH_CUDA)
   if (compile_config.arch != Arch::cuda || predicate == nullptr) {
     return false;
@@ -6752,7 +6798,8 @@ bool CompiledGraph::jit_run_bounded_cuda_cached(
   if (!try_run_cuda_bounded_graph(
           *this, compile_config, args, cache, *program, *predicate,
           max_iterations, continue_while_nonzero, prefix_dispatch_count,
-          suffix_dispatch_count, &program->runtime_statistics())) {
+          suffix_dispatch_count, &program->runtime_statistics(),
+          shared_condition_count)) {
     return false;
   }
   program->mark_runtime_submission(
@@ -6784,7 +6831,8 @@ bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
     int max_iterations,
     bool continue_while_nonzero,
     std::size_t prefix_dispatch_count,
-    std::size_t suffix_dispatch_count) const try {
+    std::size_t suffix_dispatch_count,
+    std::size_t shared_condition_count) const try {
 #if defined(TI_WITH_CUDA)
   if (has_device_range_dispatches()) {
     // A selected device range can be part of a conditional WHILE. Its
@@ -6849,7 +6897,7 @@ bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
           /*control_type=*/1, max_iterations, continue_while_nonzero,
           /*branch_dispatch_counts=*/{}, /*default_branch=*/-1,
           &program->runtime_statistics(), prefix_dispatch_count,
-          suffix_dispatch_count)) {
+          suffix_dispatch_count, shared_condition_count)) {
     return false;
   }
   program->mark_runtime_submission(
