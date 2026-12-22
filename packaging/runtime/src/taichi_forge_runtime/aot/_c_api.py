@@ -768,6 +768,15 @@ class Api:
         self._ndarray_transfers_available = True
         return True
 
+    def device_copy(self):
+        if not hasattr(self, "ti_copy_memory_device_to_device"):
+            function = getattr(self.library, "ti_copy_memory_device_to_device", None)
+            if function is not None:
+                function.argtypes = [Handle, C.POINTER(MemorySlice), C.POINTER(MemorySlice)]
+                function.restype = None
+            self.ti_copy_memory_device_to_device = function
+        return self.ti_copy_memory_device_to_device
+
     def ndarray_batch_transfer(self, to_device):
         name = "ti_try_copy_ndarrays_from_host_ext" if to_device else "ti_try_copy_ndarrays_to_host_ext"
         if not hasattr(self, name):

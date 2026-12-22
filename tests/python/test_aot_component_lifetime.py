@@ -1427,6 +1427,95 @@ def test_component_copy_preserves_unselected_gap_and_rejects_interleaving(tmp_pa
             assert a.resource("payload").read() == b"p" * 28
             with pytest.raises(RuntimeError, match="packed storage"):
                 b.prepare_copy_from(a, ["payload", "neighbor"])
+            # A later strided member must reject the batch before any prefix is written.
+            a.initialize(dict(padding_state=b"q" * 12))
+            with pytest.raises(RuntimeError, match="Strided"):
+                b._try_migrate_from(a, ["padding_state", "payload"])
+            assert b.resource("padding_state").read() == bytes(12)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_one_shot_migration_preserves_source_and_declines_busy_runtime(tmp_path, monkeypatch):
+    from contextlib import ExitStack, closing
+
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime(ti.cfg.arch.name))
+        code = enter(rt.load_module(_export(tmp_path))).component("step")
+        old, new, peer = [enter(_instance(code, n, 3)) for n in (7, 13, 7)]
+        tail = struct.pack("<13f", *([-1] * 13))
+        new.initialize(dict(x=tail, y=tail))
+        before = set(rt._resources)
+        with pytest.raises(ValueError, match="aliased"):
+            new._try_migrate_from(old, ["x", "alias_x"])
+        with pytest.raises(ValueError, match="leading extent"):
+            old._try_migrate_from(new, ["x"])
+        with monkeypatch.context() as patch:
+            patch.setattr(rt._api, "device_copy", lambda: None)
+            assert not new._try_migrate_from(old, ["x"])
+        assert set(rt._resources) == before
+
+        def bind(owner, domain=None):
+            call = enter(owner.prepare(values=dict(gravity=[2, 3, 4]), execution_domain=domain))
+            call.initialize()
+            return call
+
+        writer = bind(old)
+        ticket = enter(closing(writer.submit()))
+        assert new._try_migrate_from(old, iter(["alias_x"]))
+        ticket.wait()
+        assert _x(new) == (2,) * 3 + (0,) * 4 + (-1,) * 6
+        assert new.resource("y").read() == tail
+        assert _x(old) == (2,) * 3 + (0,) * 4
+
+        def decline_with_peer(call):
+            ticket = enter(closing(call.submit()))
+            with monkeypatch.context() as patch:
+                patch.setattr(rt, "wait", lambda: pytest.fail("drained peer"))
+                patch.setattr(rt._api, "device_copy", lambda: pytest.fail("qualified peer"))
+                assert not new._try_migrate_from(old, ["y"])
+            ticket.wait()
+            assert new.resource("y").read() == tail
+
+        ordinary = bind(peer)
+        decline_with_peer(ordinary)
+        ordinary.close()
+        if rt.arch == "cuda":
+            decline_with_peer(bind(peer, enter(rt.execution_domain())))
+        old.close()
+        assert _x(new) == (2,) * 3 + (0,) * 4 + (-1,) * 6
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_one_shot_migration_discards_partial_candidate(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime(ti.cfg.arch.name))
+        code = enter(rt.load_module(_export(tmp_path))).component("step")
+        old = enter(_instance(code, 7, 3))
+        state = dict(x=b"x" * 28, y=b"y" * 28)
+        old.initialize(state)
+        original = rt._api.device_copy()
+        accepted = []
+
+        def fail_second(runtime, dst, src):
+            if src._obj.size:
+                if accepted:
+                    raise RuntimeError("injected migration failure")
+                accepted.append(src._obj.size)
+            return original(runtime, dst, src)
+
+        with _instance(code, 13, 3) as candidate, monkeypatch.context() as patch:
+            patch.setattr(rt._api, "device_copy", lambda: fail_second)
+            with pytest.raises(RuntimeError, match="injected migration failure"):
+                candidate._try_migrate_from(old, state)
+            assert accepted == [28]
+        assert old.read_resources(state) == state
+        with _instance(code, 13, 3) as retry:
+            assert retry._try_migrate_from(old, state)
+            assert retry.read_resources(state) == {key: data + bytes(24) for key, data in state.items()}
 
 
 @pytest.mark.parametrize("domain_mode", [False, True])

@@ -923,7 +923,7 @@ def _copy_spans(pairs):
             return None
         before = source._flat_span(paths, old)
         if before and shared and old.shape == new.shape and old.nbytes == new.nbytes:
-            # Dtype and element shape were checked by prepare_copy_from.
+            # Dtype and element shape were checked by _copy_groups.
             new._memory._check()
             after = before
         else:
@@ -1450,6 +1450,103 @@ class ComponentInstance:
                 raise
             return call
 
+    def _copy_names(self, source, names):
+        if not isinstance(source, ComponentInstance) or source is self or source._component is not self._component:
+            raise ValueError("Copy requires distinct instances of the same loaded component")
+        if isinstance(names, str):
+            raise TypeError("Supply a sequence of component resource names")
+        names = tuple(names)
+        if not names:
+            raise ValueError("Select at least one component resource")
+        return names
+
+    def _copy_groups(self, source, names, execution_domain):
+        """Resolve one selection under the runtime lock for either copy path."""
+        from ._runtime import NdArray
+
+        component = self._component
+        for instance in (source, self):
+            instance._check_local()
+            if instance._transfer_active or not instance._model_initialized:
+                raise RuntimeError("Copy requires initialized instances without an active Field transfer")
+            if not instance._allows(execution_domain):
+                raise ValueError("Copy requires one ordered execution domain for both instances")
+
+        selected = set()
+        groups = {}
+        for name in names:
+            key = component._aliases[name]
+            if key in selected:
+                raise ValueError("Copy repeats an aliased component resource")
+            selected.add(key)
+            if key in self._borrowed or key in source._borrowed:
+                raise ValueError("Copy requires owned component resources")
+            if key not in source._initialized or key not in self._initialized:
+                raise ValueError("Copy requires initialized component resources")
+            old, new = source._resources[key], self._resources[key]
+            if not isinstance(old, NdArray) or not isinstance(new, NdArray) or not isinstance(old.dtype, str):
+                raise ValueError("Copy requires dense scalar or tensor storage")
+            if (old.dtype != new.dtype or old.element_shape != new.element_shape
+                    or old.shape[1:] != new.shape[1:] or len(old.shape) != len(new.shape)
+                    or old.shape and old.shape[0] > new.shape[0]):
+                raise ValueError(f"Copy only supports growth of the leading extent: {name}")
+            resource = component._binding_contract["resources"][key]
+            group = getattr(old, "_group_owner", old)
+            groups.setdefault(group, []).append((resource.get("paths"), old, new))
+        return groups
+
+    def _try_migrate_from(self, source, names):
+        """Experimental one-shot prefix copy into a disposable candidate.
+
+        False means no writes: use the normal ordered preparation path.
+        On error discard the candidate, even if some prefixes were copied.
+        The caller owns publication and must keep the old generation alive.
+        """
+        import ctypes as C
+        from . import _c_api as abi
+
+        names = self._copy_names(source, names)
+        runtime = self._component._module._runtime
+        with runtime._lock:
+            # Never drain outstanding calls or other domains to qualify.
+            if (runtime.arch not in ("x64", "arm64", "cuda") or runtime._borrower is not None
+                    or runtime._domain_owners):
+                return False
+            groups = self._copy_groups(source, names, None)
+            # Initialization of the candidate can still be pending. Only
+            # fence ordinary work belonging to these two instances.
+            if runtime._pending and runtime._pending.difference(self._prepared, source._prepared):
+                return False
+            api = runtime._api
+            copy = api.device_copy()
+            if copy is None:
+                return False
+            slices = []
+            for pairs in groups.values():
+                for _, old, new in pairs:
+                    old._memory._check()
+                    new._memory._check()
+                    if getattr(old, "_group_owner", old) is getattr(new, "_group_owner", new):
+                        raise ValueError("Migration requires distinct owned storage")
+                    src = abi.MemorySlice(old._memory._handle, 0, 0)
+                    dst = abi.MemorySlice(new._memory._handle, 0, 0)
+                    # Native slice resolution checks both live handles and
+                    # rejects affine storage before the zero-size early exit.
+                    api.call(copy, runtime._handle, C.byref(dst), C.byref(src))
+                    src.size = dst.size = old.nbytes
+                    slices.append((dst, src))
+
+            if runtime._pending:
+                runtime.wait()
+            source._allocation_only = self._allocation_only = False
+            try:
+                for dst, src in slices:
+                    api.call(copy, runtime._handle, C.byref(dst), C.byref(src))
+            finally:
+                # A later error cannot release an earlier accepted transfer.
+                runtime.wait()
+            return True
+
     def prepare_copy_from(self, source, names, *, execution_domain=None):
         """Prepare ordered device copies of selected state from a sibling.
 
@@ -1466,46 +1563,12 @@ class ComponentInstance:
         completes successfully and discard the candidate on failure.
         """
         from ._plan import ExecutionPlan
-        from ._runtime import NdArray
 
+        names = self._copy_names(source, names)
         component = self._component
-        if not isinstance(source, ComponentInstance) or source is self or source._component is not component:
-            raise ValueError("Copy requires distinct instances of the same loaded component")
-        if isinstance(names, str):
-            raise TypeError("Supply a sequence of component resource names")
-        names = tuple(names)
-        if not names:
-            raise ValueError("Select at least one component resource")
         with component._module._runtime._lock:
-            for instance in (source, self):
-                instance._check_local()
-                if instance._transfer_active or not instance._model_initialized:
-                    raise RuntimeError("Copy requires initialized instances without an active Field transfer")
-                if not instance._allows(execution_domain):
-                    raise ValueError("Copy requires one ordered execution domain for both instances")
-
+            groups = self._copy_groups(source, names, execution_domain)
             operations, bindings, constraints = [], {}, []
-            selected = set()
-            groups = {}
-            for name in names:
-                key = component._aliases[name]
-                if key in selected:
-                    raise ValueError("Copy repeats an aliased component resource")
-                selected.add(key)
-                if key in self._borrowed or key in source._borrowed:
-                    raise ValueError("Copy requires owned component resources")
-                if key not in source._initialized or key not in self._initialized:
-                    raise ValueError("Copy requires initialized component resources")
-                old, new = source._resources[key], self._resources[key]
-                if not isinstance(old, NdArray) or not isinstance(new, NdArray) or not isinstance(old.dtype, str):
-                    raise ValueError("Copy requires dense scalar or tensor storage")
-                if (old.dtype != new.dtype or old.element_shape != new.element_shape
-                        or old.shape[1:] != new.shape[1:] or len(old.shape) != len(new.shape)
-                        or old.shape and old.shape[0] > new.shape[0]):
-                    raise ValueError(f"Copy only supports growth of the leading extent: {name}")
-                resource = component._binding_contract["resources"][key]
-                group = getattr(old, "_group_owner", old)
-                groups.setdefault(group, []).append((resource.get("paths"), old, new))
 
             def bind(old, new):
                 index = len(constraints)
