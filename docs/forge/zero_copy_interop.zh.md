@@ -1089,6 +1089,37 @@ assert metric.item() == 96
   加上 `--trace-ready` 可额外运行一次，分别用 CUDA 事件测量到更新完成和两项任务都完成的时间。
   每步都计入更新与诊断，提前得到梯度不保证整步提速。
 
+### 在主机直接领取工作流统计量
+
+查询 `ti.interop.capabilities()["providers"]["torch_cuda"]` 中的 `worker_readback`。独立运算只向主机交付结果时，可用 `group.readback`。工作组把生产事件直接交给回读流，省去先向进入流交回设备结果的步骤。
+
+```python
+def statistics(x):
+    return x.sum(), x.amax()
+
+
+def host_decisions():
+    producer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    with ti.interop.torch_cuda_workers() as group:
+        requests = []
+        for i in range(4):
+            samples = torch.full((64,), i, device="cuda", dtype=torch.int64)
+            requests.append(
+                group.readback(producer, statistics, samples, reader=reader, as_values=True)
+            )
+        return [ticket.wait() for ticket in reversed(requests)]
+
+
+assert host_decisions() == [(192, 3), (128, 2), (64, 1), (0, 0)]
+```
+
+- 输入遵循 `group.apply` 的约定。运算返回一个由 Torch 新分配的张量，或由这类张量组成的非空扁平元组。各项须为脱离梯度的紧凑非空 CUDA 张量，同为 i32、i64、f32 或 f64。拒绝输入别名及独立外部包装。不得在其他位置保留设备结果或提交未声明的工作。还需要设备结果时用 `apply` 和 `join`。
+- 默认由生产流复制，也可通过 `reader` 指定同设备的回读流。票据沿用 `torch_cuda_readback` 的 `pack`、`as_values`、`copy_count`、`packed_bytes` 和 `host_bytes` 约定。回读始终复制。即使工作组已经退出，也要控制在途请求及保留结果的数量。
+- 在工作组所在线程的两次提交之间，成功的 `wait()` 解除本次和同一生产流上更早成功提交的回读输入保护。其他回读流可能仍在复制，使用哪张票据就等待哪张。`done()` 仅查询完成情况。其他工作流、未交回的设备结果和反向保存值各有自己的保护。
+- 如需提早复用，`group.join_reads(buffer)` 让生产方完成对输入的最后访问并交回依赖。独立回读流只需要新结果。丢弃票据时，能力项 `worker_retire_readbacks` 对应的 `group.retire_readbacks()` 可在进入流上查询生产事件，返回本次解除保护的调用数，不插入等待。进入流自己生产时可能用复制事件作为完成标记。计数不代表物理回收。提交失败后先退出工作组，再通过受检查的访问重试。
+
+运行 `python benchmarks/torch_cuda_worker_readback.py`，分别加上或去掉 `--native`、`--tail-cycles 16000000` 和 `--reverse`。将直接回读与固定事件、进入流提交无关工作前后接回结果的两种顺序对照，同时比较主机决策和整步完成耗时。
+
 ### 在领取工作流结果之前复用输入
 
 生产者知道要覆盖哪一行，读取哪些行则由另一个模块决定。查询 `worker_join_reads`

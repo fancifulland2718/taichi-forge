@@ -856,6 +856,63 @@ assert metric.item() == 96
   and at completion of both tasks. Earlier availability need not reduce
   the time to finish both.
 
+### Reading worker statistics directly on the host
+
+Check `worker_readback` under `ti.interop.capabilities()["providers"]["torch_cuda"]`.
+Use `group.readback` for independent operations whose results go only to
+the host. The group transfers the producer event to the reader, without
+requiring the entering stream to receive a device result first.
+
+```python
+def statistics(x):
+    return x.sum(), x.amax()
+
+
+def host_decisions():
+    producer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    with ti.interop.torch_cuda_workers() as group:
+        requests = []
+        for i in range(4):
+            samples = torch.full((64,), i, device="cuda", dtype=torch.int64)
+            requests.append(
+                group.readback(producer, statistics, samples, reader=reader, as_values=True)
+            )
+        return [ticket.wait() for ticket in reversed(requests)]
+
+
+assert host_decisions() == [(192, 3), (128, 2), (64, 1), (0, 0)]
+```
+
+- Follow the input rules of `group.apply`. The operation must return one
+  fresh Torch tensor or a nonempty flat tuple of fresh tensors. Use
+  detached, compact, nonempty CUDA tensors with a common i32, i64, f32 or
+  f64 dtype. A view of an input or independent external storage is rejected.
+  Do not retain device results elsewhere or enqueue undeclared work.
+  Use `apply` and `join` to consume results on the device.
+- The copy runs on the producer unless you specify a reader on the same
+  device. The ticket uses the same `pack`, `as_values`, `copy_count`,
+  `packed_bytes` and `host_bytes` contract as `torch_cuda_readback`.
+  Host transfer always copies. Bound outstanding requests and retained
+  results, including when the group has already closed.
+- Between submissions on the group's thread, a successful `wait()` releases
+  input guards for that readback and earlier successful readback producers
+  on the same worker. Their copies may still be running on other readers.
+  Wait on each ticket you consume. `done()` alone only queries completion.
+  Other workers, pending device results and backward saves stay protected.
+- For earlier reuse, `group.join_reads(buffer)` orders the worker through
+  production. A separate reader needs only the fresh outputs. If tickets
+  are discarded, `group.retire_readbacks()` (capability
+  `worker_retire_readbacks`) polls producer events on the entering stream
+  and returns the number of retired calls. It inserts no wait. A producer
+  running on the entering stream may use the copy event as its marker.
+  Neither count measures physical reclamation. Finish the group on
+  submission errors, then retry using checked accesses.
+
+Run `python benchmarks/torch_cuda_worker_readback.py` with and without
+`--native`, `--tail-cycles 16000000` and `--reverse`. Compare the direct
+reader with fixed events and with a join before or after independent
+work on the entering stream. Both decision and complete times matter.
+
 ### Reusing an input before collecting worker results
 
 A producer may know which row to overwrite while another module chooses
