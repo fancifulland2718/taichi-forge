@@ -455,6 +455,16 @@ def projected_argument_files(previous, root, changes, manifest_digest):
         if hashlib.sha256(raw).hexdigest() != new_digest:
             return None
         dependency = base["dependencies"]["missing_modules"].get(module)
+        if "declaration_factories" not in base:
+            base["declaration_factories"] = reader.section("resources").get("declaration_factories", ())
+        if (module in base.get("host_contexts", {}) or any(row["definition"].rpartition(".")[0] == module
+                                                          for row in base.get("declaration_factories", ()))):
+            return None
+        if proof is None and (any(r.get("module") == module for r in base.get("producer_only", ()))
+                              or any(r.get("module") == module for r in base["declaration_factories"])):
+            # These records also carry source locations, independent of
+            # the import walk. A syntax fingerprint cannot rebind them.
+            return None
         if proof is None:
             # FrozenBuildCache compared the complete parsed module. Its published
             # Host projection comes from the same syntax and can be reused as-is.
@@ -464,11 +474,6 @@ def projected_argument_files(previous, root, changes, manifest_digest):
                     return None
                 dependency["sha256"] = new_digest
             continue
-        if "declaration_factories" not in base:
-            base["declaration_factories"] = reader.section("resources").get("declaration_factories", ())
-        if (module in base.get("host_contexts", {}) or any(row["definition"].rpartition(".")[0] == module
-                                                          for row in base.get("declaration_factories", ()))):
-            return None
         host = (previous / rel).read_bytes()
         if hashlib.sha256(host).hexdigest() != base["files"][rel]:
             return None

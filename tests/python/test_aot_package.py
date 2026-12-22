@@ -28534,6 +28534,12 @@ def test_package_discovers_context_group_without_discarding_host_lifecycle(
     assert schema["values"]["group"] == schema["weights"]["group"]
     assert schema["values"]["placement"] == schema["weights"]["placement"]
     assert len(tree._package_resource_contexts) == 1
+    moved = source.read_text().replace("        with resource_group(", "        # Host documentation\n\n        with resource_group(")
+    assert moved != source.read_text()
+    _, _, shifted, _ = _analyze(module.__name__, moved, vars(module), "x64")
+    assert shifted["Model"]["values"]["group"] == schema["values"]["group"]
+    method = "_allocate" if construction_method else "__init__"
+    assert schema["values"]["group"].startswith(f"context.{module.__name__}.Model.{method}.")
     recipe = tree._package_resource_contexts[0]
     assert recipe["lifecycle"] == "original_host_generator_required"
     assert len(recipe["finalization_lines"]) == 2  # Success and failure stay distinct.

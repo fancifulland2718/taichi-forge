@@ -15,12 +15,12 @@ from ._package_factories import _literal, _source_value, _Unproven, factory_sour
 
 
 def resource_context_group(statement):
-    """Keep independently defined preparation allocations in separate groups."""
-    local = f"context_{statement.lineno}_{statement.col_offset}"
+    """Name the declaration site, leaving source coordinates for diagnostics."""
+    caller, scope, occurrence = statement._package_context_site
     definition = getattr(statement, "_package_group_definition", None)
-    if definition is None:
-        return local
-    return "prepare_" + hashlib.sha256(definition.encode("utf8")).hexdigest() + "_" + local
+    if definition is not None:
+        return f"prepare.{definition}.{scope}.{occurrence}"
+    return f"context.{caller}.{scope}.{occurrence}"
 
 
 def _generator_context(function):
@@ -231,8 +231,10 @@ def discover_contexts(tree, namespace, module, fail):
             ):
                 continue
             parents = None
-            for node in ast.walk(constructor):
-                if not isinstance(node, ast.With) or len(node.items) != 1:
+            occurrences = {}
+            contexts = (n for n in ast.walk(constructor) if isinstance(n, ast.With))
+            for node in sorted(contexts, key=lambda n: (n.lineno, n.col_offset)):
+                if len(node.items) != 1:
                     continue
                 item = node.items[0]
                 if not isinstance(item.context_expr, ast.Call):
@@ -272,6 +274,13 @@ def discover_contexts(tree, namespace, module, fail):
                     for n in ast.walk(constructor)
                 ):
                     fail(module, node, "Resource context requires an unshadowed module binding")
+                # Allocate the site before copying/combining constructor and
+                # preparation bodies. Reusing an alias, including in disjoint
+                # branches, never combines its independent native groups.
+                scope = item.optional_vars.id
+                ordinal = occurrences.get(scope, 0)
+                occurrences[scope] = ordinal + 1
+                node._package_context_site = (f"{module}.{cls.name}.{constructor.name}", scope, ordinal)
                 node._package_resource_context = recipe
                 node._package_deferred_context = constructor.name != "__init__"
                 recipes.append({k: v for k, v in recipe.items() if k != "call"} | dict(module=module, line=node.lineno))

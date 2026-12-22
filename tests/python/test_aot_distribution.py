@@ -217,6 +217,27 @@ def test_discovery_starts_track_the_current_import_audit(application, tmp_path, 
     assert len(list((tmp_path / "index").rglob("source-export/last-build"))) == 1
 
 
+def test_same_roots_refresh_import_sites_without_production(application, tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package
+
+    routes = {"engine.solve": "dist_solver"}
+    cache = tmp_path / "cache"
+    old = application("before", [0], routes, cache=cache)
+    solver = tmp_path / "src/dist_solver.py"
+    solver.write_text("# module documentation\n\n" + solver.read_text())
+    with monkeypatch.context() as guard:
+        guard.setattr(_unified_package, "_spawn_worker", lambda *_: pytest.fail("unexpected production"))
+        moved = application("moved", [0], routes, cache=cache)
+    clean = application("clean", [0], routes, cache=tmp_path / "cold")
+    lib = open_indexed_library(moved)
+    assert lib.document == open_indexed_library(clean).document
+    edges = lib.build_metadata()["dependencies"]["import_edges"]
+    assert [e["line"] for e in edges if e["importer"] == "dist_solver"] == [3]
+    initial = open_indexed_library(old).document
+    assert initial["tcm_sha256"] == lib.document["tcm_sha256"]
+    assert {k for k, v in initial["sections"].items() if lib.document["sections"][k] != v} == {"provenance"}
+
+
 def test_discovery_and_helper_change_reuse_only_verified_consumers(application, tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package
 

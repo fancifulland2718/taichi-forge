@@ -290,7 +290,18 @@ class FrozenBuildCache:
                 if log:
                     log.write("republished explicit distribution without a producer")
             else:
-                publication = (previous_context, changes) if previous_context else None
+                # Identical syntax can still move import sites. Later relinks
+                # use their line numbers to identify actual callers, so do
+                # not carry the old coordinates into the next frozen result.
+                if indexed and distribution and self.last and not (changes and "discovery" in changes):
+                    from taichi_forge.aot._package_sources import application_sources
+
+                    try:
+                        _, _, report = application_sources(roots, self.kernel_root, build_cache=self.producer_cache)
+                    except (OSError, KeyError, SyntaxError, TypeError, ValueError):
+                        return None
+                    changes = dict(changes or {}, discovery=([name for name, _ in roots], report))
+                publication = (previous_context, changes) if changes else None
                 rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only,
                                               _host_receipt=receipt, _publication=publication, _boundary=boundary)
                 if not rebuilt:
