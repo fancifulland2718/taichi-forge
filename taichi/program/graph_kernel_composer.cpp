@@ -12,7 +12,9 @@
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/visitors.h"
 #include "taichi/program/compile_config.h"
+#include "taichi/program/graph_builder.h"
 #include "taichi/program/kernel.h"
+#include "taichi/program/program.h"
 
 namespace taichi::lang {
 namespace {
@@ -50,12 +52,11 @@ std::optional<std::string> canonical_domain(
                      domain.axis);
 }
 
-bool qualified_source(const GraphMapSource &source) {
+bool flat_source(const GraphMapSource &source) {
   if (source.kernel == nullptr || source.symbolic_args == nullptr ||
       source.metadata == nullptr || source.kernel->definition_retired() ||
       source.kernel->autodiff_mode != AutodiffMode::kNone ||
-      !source.kernel->rets.empty() ||
-      !qualified_metadata(*source.metadata)) {
+      !source.kernel->rets.empty()) {
     return false;
   }
   const auto &args = *source.symbolic_args;
@@ -75,6 +76,10 @@ bool qualified_source(const GraphMapSource &source) {
     }
   }
   return source.kernel->nested_parameters.size() == args.size();
+}
+
+bool qualified_source(const GraphMapSource &source) {
+  return flat_source(source) && qualified_metadata(*source.metadata);
 }
 
 bool build_argument_union(
@@ -331,6 +336,121 @@ std::optional<GraphMapComposition> compose_graph_map_kernels(
         result.kernel->parameter_list[index];
   }
   result.kernel->finalize_params();
+  return result;
+}
+
+std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
+    Program &program, const aot::CompiledGraph &chunk) {
+  const auto &config = program.compile_config();
+  const auto size = chunk.dispatches.size();
+  if (config.arch != Arch::cuda || config.debug || config.kernel_profiler ||
+      config.check_out_of_bound || size < 2 ||
+      chunk.has_parallel_dispatch_groups() ||
+      chunk.has_indirect_dispatches()) {
+    return nullptr;
+  }
+  std::vector<GraphMapSource> sources;
+  for (auto i = size - 2; i < size; ++i) {
+    const auto &d = chunk.dispatches[i];
+    if (!d.jit_belongs_to_program(program))
+      return nullptr;
+    GraphMapSource source{d.ti_kernel, &d.symbolic_args, d.graph_metadata.get()};
+    if (!flat_source(source) || !source.kernel->ir ||
+        !source.kernel->ir_is_ast() || !d.dispatch_label.empty() ||
+        source.kernel->get_compile_tier_override() ||
+        source.kernel->get_task_launch_policy() ||
+        source.kernel->get_kernel_optimization_spec() ||
+        source.kernel->get_offload_execution_plan() ||
+        !d.argument_bindings.empty() || d.source_dispatches.size() != 1 ||
+        d.cuda_bounded_dispatch || d.cuda_capture_command ||
+        !d.snode_tree_dependencies.empty() || source.kernel->program != &program) {
+      return nullptr;
+    }
+    const auto &metadata = *source.metadata;
+    if (!metadata.available || metadata.opaque ||
+        metadata.version != GraphKernelMetadata::kVersion) {
+      return nullptr;
+    }
+    for (const auto &effect : metadata.side_effects) {
+      if (effect != "atomic")
+        return nullptr;
+    }
+    for (const auto &effect : metadata.effects) {
+      if (effect.resource_kind != "argument" || effect.is_grad ||
+          effect.arg_id.size() != 1 || effect.arg_id[0] < 0 ||
+          std::size_t(effect.arg_id[0]) >= d.symbolic_args.size() ||
+          (effect.access != "read" && effect.access != "write" &&
+           effect.access != "read_write" && effect.access != "atomic"))
+        return nullptr;
+    }
+    for (const auto &arg : d.symbolic_args) {
+      // Only ordinary buffers and a scalar integer condition. Do not
+      // combine floating-point termination tests across a store boundary.
+      if (arg.tag != aot::ArgKind::kNdarray || arg.struct_dtype ||
+          arg.needs_grad.value_or(false) || !arg.element_shape.empty() ||
+          (i == size - 1 &&
+           (arg.field_dim != 0 || arg.dtype_id != PrimitiveTypeID::i32)))
+        return nullptr;
+    }
+    sources.push_back(source);
+  }
+
+  std::vector<aot::Arg> args;
+  std::vector<Callable::Parameter> parameters;
+  std::vector<std::vector<int>> remaps;
+  if (!build_argument_union(sources, &args, &parameters, &remaps) ||
+      args.size() > taichi_max_num_args_extra)
+    return nullptr;
+  std::string identity = "cuda-ordered-tail-v1";
+  auto root = std::make_unique<Block>();
+  for (std::size_t i = 0; i < sources.size(); ++i) {
+    auto *kernel = sources[i].kernel;
+    const auto key = kernel->get_cached_kernel_key();
+    if (key.empty())
+      return nullptr;
+    identity += fmt::format("|{}:{}|{}:", key.size(), key, remaps[i].size());
+    for (auto argument : remaps[i])
+      identity += fmt::format("{},", argument);
+    auto ir = lower_to_preoffload(config, kernel, remaps[i]);
+    auto *block = ir ? ir->cast<Block>() : nullptr;
+    // Concatenate whole statements. Never move the check into a parallel
+    // range, past an early return or across an opaque operation.
+    if (!block || block->statements.empty() ||
+        irpass::analysis::any_statement(block, [i](Stmt *stmt) {
+          return stmt->is<ReturnStmt>() || stmt->is<PrintStmt>() ||
+                 stmt->is<RandStmt>() || stmt->is<GlobalPtrStmt>() ||
+                 stmt->is<AssertStmt>() || stmt->is<FuncCallStmt>() ||
+                 stmt->is<ExternalFuncCallStmt>() || stmt->is<WhileStmt>() ||
+                 stmt->is<StructForStmt>() || stmt->is<OffloadedStmt>() ||
+                 (i == 1 && stmt->is<RangeForStmt>());
+        })) {
+      return nullptr;
+    }
+    while (!block->statements.empty())
+      root->insert(block->extract(0));
+  }
+  auto kernel = std::make_shared<Kernel>(
+      program, std::move(root),
+      "graph_ordered_tail_" + picosha2::hash256_hex_string(identity));
+  kernel->parameter_list = std::move(parameters);
+  for (std::size_t i = 0; i < args.size(); ++i)
+    kernel->nested_parameters[{static_cast<int>(i)}] = kernel->parameter_list[i];
+  kernel->finalize_params();
+  irpass::type_check(kernel->ir.get(), config);
+  irpass::analysis::verify(kernel->ir.get());
+  auto compiled = Dispatch(kernel.get(), args).compile_dispatch();
+  if (compiled.compiled_task_count !=
+          chunk.dispatches[size - 2].compiled_task_count ||
+      chunk.dispatches.back().compiled_task_count != 1 ||
+      !compiled.graph_metadata || compiled.graph_metadata->opaque)
+    return nullptr;
+  std::unordered_map<std::string, aot::Arg> bindings;
+  for (const auto &arg : args)
+    bindings.emplace(arg.name, arg);
+  auto result = std::make_unique<aot::CompiledGraph>(
+      std::vector<aot::CompiledDispatch>{std::move(compiled)},
+      std::move(bindings));
+  result->owned_jit_kernels.push_back(std::move(kernel));
   return result;
 }
 

@@ -42,6 +42,7 @@
 #include "taichi/ir/statements.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/program/graph_builder.h"
+#include "taichi/program/graph_kernel_composer.h"
 #include "taichi/program/graph_value_program.h"
 #include "taichi/program/graph_value_fusion.h"
 #include "taichi/program/cuda_scan_capture.h"
@@ -875,6 +876,11 @@ void export_lang(py::module &m) {
         py::arg("consumer") = nullptr,
         py::arg("consumer_args") = std::vector<lang::aot::Arg>{},
         py::arg("consumer_input") = -1);
+  m.def("_compose_cuda_while_tail",
+        [](lang::Program &program, const lang::aot::CompiledGraph &chunk) {
+          auto guard = program.acquire_snode_tree_lifecycle_read_guard();
+          return lang::compose_cuda_while_tail(program, chunk);
+        }, py::keep_alive<0, 1>());
   m.def("_graph_overwrites_snapshot_scalars",
         [](lang::Kernel *kernel, const std::vector<int> &outputs) {
           if (!kernel || !kernel->program) {

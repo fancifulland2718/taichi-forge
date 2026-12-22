@@ -31,4 +31,9 @@ std::optional<GraphMapComposition> compose_graph_map_kernels(
     const CompileConfig &config,
     const std::vector<GraphMapSource> &sources);
 
+// Optional gated CUDA replay only. The caller must establish distinct
+// storage for distinct symbols before using the result.
+std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
+    Program &program, const aot::CompiledGraph &chunk);
+
 }  // namespace taichi::lang
