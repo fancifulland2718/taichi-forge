@@ -175,6 +175,7 @@ class FrozenBuildCache:
             self.wheel_sources.add(str(path))
         self.snapshot_files = {}
         self._changed_module_paths = set()
+        self._indexed_export = False
         self._wheel_tool_digests = {}
         if any(self.directory.is_relative_to(p.resolve()) for p in self.inputs + self.toolchain):
             raise ValueError("Frozen build cache must be outside the input trees")
@@ -223,6 +224,7 @@ class FrozenBuildCache:
         # A deterministic build script may already have checked its retained
         # output before importing the frontend. Bind that same input snapshot
         # to the actual request. Direct exporters always check their request.
+        self._indexed_export = indexed
         if self.context == self.recipe_context:
             self._declared_key = self.key
         worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
@@ -858,10 +860,12 @@ class FrozenBuildCache:
             if not files or (not inputs_verified and (self._snapshot() != self.key
                                                      or self._wheel_only and snapshot != self.snapshot_files)):
                 return
-            if self.wheel_sources and not inputs_verified:
+            manifest = None
+            if not inputs_verified and (self.wheel_sources or self.kernel_root and self._indexed_export):
                 from ._indexed import build_metadata
 
                 manifest = build_metadata(output)
+            if self.wheel_sources and not inputs_verified:
                 sources = {os.path.normcase(module) for module in manifest["sources"]}
                 self._wheel_only = {name for name in self.wheel_sources
                                     if os.path.normcase(".".join(Path(name).with_suffix("").parts)
@@ -890,7 +894,17 @@ class FrozenBuildCache:
                 modules = {}
                 host_arguments = {}
                 helper_scopes = {}
-                for name in (previous.keys() | projected | self._changed_module_paths if inputs_verified else rows):
+                candidates = rows
+                if inputs_verified:
+                    candidates = previous.keys() | projected | self._changed_module_paths
+                elif manifest is not None:
+                    # The recipe key and python_sources still cover the whole
+                    # input tree. Only visited modules can supply declarations
+                    # to relink, including any without a Host projection.
+                    discovered = manifest["dependencies"]["missing_modules"]
+                    if manifest["sources"].keys() <= discovered.keys():
+                        candidates = projected | {str(Path(row["path"])) for row in discovered.values()}
+                for name in candidates:
                     digest = rows.get(name)
                     if not name.endswith(".py") or digest is None:
                         continue

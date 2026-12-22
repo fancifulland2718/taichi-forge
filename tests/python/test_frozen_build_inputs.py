@@ -348,3 +348,50 @@ def test_declaration_pin_does_not_trust_damaged_or_recycled_slots(tmp_path):
         pins.restore(tmp_path, 0, range(5), sha256(after).hexdigest(), put)
     restore()
     assert (tmp_path / target).read_bytes() == before
+
+
+def test_frozen_proofs_follow_discovery_but_inputs_cover_the_tree(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from taichi_forge_build import FrozenBuildCache, _indexed, _kernel_edits
+
+    src, out = tmp_path / "src", tmp_path / "out"
+    src.mkdir()
+    (out / "host").mkdir(parents=True)
+    (out / "package.json").write_text("{}")
+    (out / "host/model.py").write_text("# projected")
+    code = "import taichi_forge as ti\n@ti.func\ndef scale(x):\n    return x * 2\n"
+    for name in ("model", "device", "unvisited"):
+        (src / (name + ".py")).write_text(code)
+    visited = {name: {"path": name + ".py", "sha256": sha256((src / (name + ".py")).read_bytes()).hexdigest()} for name in ("model", "device")}
+    manifest = dict(sources=dict.fromkeys(visited), dependencies=dict(missing_modules=visited))
+    monkeypatch.setattr(_indexed, "build_metadata", lambda output: manifest)
+    parsed = set()
+    original = _kernel_edits.module_bodies
+
+    def observe(path, *args, **kwargs):
+        parsed.add(path.name)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(_kernel_edits, "module_bodies", observe)
+
+    def recipe():
+        return FrozenBuildCache(tmp_path / "cache", inputs=[src], toolchain=[], settings="scope",
+                                unified_library=(src, tmp_path / "producer"))
+
+    request = ([("model", str(src / "model.py"))], ["x64"], {}, {})
+    initial = recipe()
+    assert initial.restore_unified_export(out, *request, indexed=True) is None
+    initial.record(out)
+    assert parsed == {"device.py", "model.py"}
+    assert set(recipe().last["kernel_modules"]) == parsed
+    assert "unvisited.py" in recipe().last["python_sources"]
+    assert recipe().restore_unified_export(out, *request, indexed=True) == {}
+    (src / "model.py").write_text(code.replace("* 2", "* 3"))
+    edit = recipe()
+    assert edit.restore_unified_export(out, *request, indexed=True) is None
+    assert edit._local_edits(out)[1] == ["model.scale"]
+    (src / "unvisited.py").write_text(code.replace("* 2", "* 4"))
+    mixed = recipe()
+    assert mixed.restore_unified_export(out, *request, indexed=True) is None
+    assert mixed._local_edits(out) is None
+    assert mixed._structural_edit(out) is None
