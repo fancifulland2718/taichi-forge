@@ -496,6 +496,39 @@ the retry record, then reuses it to count cells within two hops. Add
 reduce submissions or waits on shared storage. Measure the guarded and
 unrolled alternatives before choosing a schedule.
 
+### Separate an ordered update from exclusive display storage
+
+A private array is exclusive by default. Keep that default unless the
+application already guarantees that all uses of the array execute in
+order. For example, the single-producer benchmarks below use one ordered
+device stream, one Graph instance and no external access to the counters.
+They use `exclusive_submission=False` only for the raw counters and, on
+resumed traversals, the seed cursor. This flag does not establish ordering.
+Private state belongs to one instance. Do not distribute a stateful sequence
+over independent workspace lanes.
+
+For CUDA and Vulkan JIT replay with a proven unsampled payload, Graph
+checks the private arguments still used by the retained commands. If none
+requires exclusivity, an automatic single lane with the default wait policy
+can leave the previous exclusive completion untouched. The next capture
+still has to respect it. A retained joint scan that writes even one exclusive
+destination requires protection, as does a mandatory late read. Explicit
+workspace lanes, raising on saturation and telemetry keep their usual
+admission. This check does not qualify new storage for slot rotation.
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --reader rejected --entry --joint --active-change --modes direct ordered_high ordered pair guarded_ordered guarded
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --modes split ordered pair guarded_ordered guarded_pair unrolled
+```
+
+Compare `ordered_high` (only the high count is nonexclusive) with
+`ordered` (all raw counts). Derived display values stay exclusive.
+With `--resume`, a qualifying frontier continues at the next step with
+the same queue, depth and seed. The device advances the seed after
+completion, overflow or a decision not to retry. The ordered case keeps
+the two-hop count exclusive. Add `--history` to require it on every
+step. Compare whole steps as well as lane acquisitions and waits.
+
 ### Bind thresholds to the graph
 
 Use `builder.private_scalar("high", ti.f32, 0.6)` to run one kernel with

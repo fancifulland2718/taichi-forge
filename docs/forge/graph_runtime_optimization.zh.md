@@ -434,6 +434,30 @@ python benchmarks/graph_frontier_retry_bench.py --arch vulkan --modes direct spl
 拆分图的 `pair`。少一次扫描不一定减少提交或共享存储等待，选用前还应比较
 手写条件保护和展开方案的整步时间。
 
+### 区分有序更新和显示专用的独占存储
+
+私有数组默认独占。只有应用已经保证对数组的所有访问都有序时，才考虑
+`exclusive_submission=False`。这个参数本身不建立顺序。下面的基准只用一个
+提交者、一个图实例和一条有序设备执行流，计数器没有外部读写。仅对原始计数和
+续算时的种子游标显式取消独占。私有状态属于各自实例，不能把同一段有状态的计算
+分发到相互独立的工作区通道。
+
+CUDA 和 Vulkan JIT 确认未采样步保留的命令后，检查这些命令实际使用的私有参数。
+若其中没有独占存储，默认等待策略下的自动单通道可以保留前次独占完成信号，
+不在此步等待。下次采样仍须尊重该信号。联合扫描只要仍写一个独占目标，或者后续
+计算还要读取独占值，就要继续保护该存储。显式指定工作区通道、满载报错和遥测
+保留原有的准入行为。这项检查不扩大槽位轮换范围。
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --reader rejected --entry --joint --active-change --modes direct ordered_high ordered pair guarded_ordered guarded
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --modes split ordered pair guarded_ordered guarded_pair unrolled
+```
+
+对照仅高值计数非独占的 `ordered_high` 和所有原始计数非独占的 `ordered`。
+派生的显示值保留独占。队列的 `--resume` 让符合条件的遍历在下一步沿用队列、
+深度和种子，完成、溢出或决定放弃重试后才由设备推进种子。两跳计数仍独占，
+加 `--history` 可让每步都需要它。比较工作区申请和等待次数时也要比较整步耗时。
+
 ### 将阈值绑定到图
 
 用 `builder.private_scalar("high", ti.f32, 0.6)` 可以让同一个内核处理不同阈值。
