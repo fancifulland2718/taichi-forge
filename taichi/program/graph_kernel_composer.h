@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "taichi/analysis/graph_kernel_metadata.h"
@@ -34,6 +35,8 @@ std::optional<GraphMapComposition> compose_graph_map_kernels(
 // Optional gated CUDA replay only. The caller must establish distinct
 // storage for distinct symbols before using the result.
 std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
-    Program &program, const aot::CompiledGraph &chunk);
+    Program &program,
+    const aot::CompiledGraph &chunk,
+    const std::string &direct_predicate = {});
 
 }  // namespace taichi::lang

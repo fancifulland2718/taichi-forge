@@ -339,8 +339,81 @@ std::optional<GraphMapComposition> compose_graph_map_kernels(
   return result;
 }
 
+namespace {
+
+// The predicate is absent from every source except the final serial
+// condition. Each parallel iteration and serial region may therefore
+// read it directly, including for arbitrary negative true values.
+void append_guard(Block *target,
+                  std::unique_ptr<Block> body,
+                  int index,
+                  DataType descriptor) {
+  descriptor.set_is_pointer(true);
+  auto *base = target->push_back<ArgLoadStmt>(
+      std::vector<int>{index}, descriptor, true, false, 0);
+  auto *ptr = target->push_back<ExternalPtrStmt>(
+      base, std::vector<Stmt *>{}, 0, std::vector<int>{});
+  auto *value = target->push_back<GlobalLoadStmt>(ptr);
+  auto *zero = target->push_back<ConstStmt>(TypedConstant(int32_t(0)));
+  auto *active = target->push_back<BinaryOpStmt>(BinaryOpType::cmp_ne,
+                                                value, zero);
+  target->push_back<IfStmt>(active)->as<IfStmt>()->set_true_statements(
+      std::move(body));
+}
+
+bool append_guarded_source(Block *root,
+                           Block *source,
+                           int index,
+                           DataType descriptor) {
+  // Keep constant ranges parallel. Only pure address setup may escape
+  // the guards. In particular, never evaluate an inactive dynamic bound.
+  RangeForStmt *loop = nullptr;
+  for (const auto &stmt : source->statements) {
+    if (auto *range = stmt->cast<RangeForStmt>()) {
+      if (loop)
+        return false;
+      loop = range;
+    }
+  }
+  if (loop) {
+    if (!loop->begin->is<ConstStmt>() || !loop->end->is<ConstStmt>() ||
+        loop->strictly_serialized || loop->one_to_one || loop->model_block_dim ||
+        !loop->device_options.empty())
+      return false;
+    while (source->statements.front().get() != loop) {
+      auto stmt = source->extract(0);
+      if (stmt->is<GlobalStoreStmt>()) {
+        auto store = std::make_unique<Block>();
+        store->insert(std::move(stmt));
+        append_guard(root, std::move(store), index, descriptor);
+      } else if (stmt->is<ConstStmt>() || stmt->is<ArgLoadStmt>() ||
+                 stmt->is<ExternalPtrStmt>()) {
+        root->insert(std::move(stmt));
+      } else {
+        return false;
+      }
+    }
+    auto guarded = std::make_unique<Block>();
+    append_guard(guarded.get(), std::move(loop->body), index, descriptor);
+    guarded->set_parent_stmt(loop);
+    loop->body = std::move(guarded);
+    root->insert(source->extract(0));
+  }
+  if (source->size()) {
+    auto serial = std::make_unique<Block>();
+    while (source->size())
+      serial->insert(source->extract(0));
+    append_guard(root, std::move(serial), index, descriptor);
+  }
+  return true;
+}
+
+}  // namespace
+
 std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
-    Program &program, const aot::CompiledGraph &chunk) {
+    Program &program,
+    const aot::CompiledGraph &chunk,
+    const std::string &direct_predicate) {
   const auto &config = program.compile_config();
   const auto size = chunk.dispatches.size();
   if (config.arch != Arch::cuda || config.debug || config.kernel_profiler ||
@@ -350,7 +423,9 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
     return nullptr;
   }
   std::vector<GraphMapSource> sources;
-  for (auto i = size - 2; i < size; ++i) {
+  const bool direct = !direct_predicate.empty();
+  int predicate = -1;
+  for (auto i = direct ? 0 : size - 2; i < size; ++i) {
     const auto &d = chunk.dispatches[i];
     if (!d.jit_belongs_to_program(program))
       return nullptr;
@@ -383,7 +458,13 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
            effect.access != "read_write" && effect.access != "atomic"))
         return nullptr;
     }
-    for (const auto &arg : d.symbolic_args) {
+    for (std::size_t j = 0; j < d.symbolic_args.size(); ++j) {
+      const auto &arg = d.symbolic_args[j];
+      if (direct && arg.name == direct_predicate) {
+        if (i != size - 1 || predicate >= 0)
+          return nullptr;
+        predicate = static_cast<int>(j);
+      }
       // Only ordinary buffers and a scalar integer condition. Do not
       // combine floating-point termination tests across a store boundary.
       if (arg.tag != aot::ArgKind::kNdarray || arg.struct_dtype ||
@@ -402,6 +483,12 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
       args.size() > taichi_max_num_args_extra)
     return nullptr;
   std::string identity = "cuda-ordered-tail-v1";
+  if (direct) {
+    if (predicate < 0)
+      return nullptr;
+    predicate = remaps.back()[predicate];
+    identity = fmt::format("cuda-guarded-iteration-v1:{}", predicate);
+  }
   auto root = std::make_unique<Block>();
   for (std::size_t i = 0; i < sources.size(); ++i) {
     auto *kernel = sources[i].kernel;
@@ -415,19 +502,26 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
     auto *block = ir ? ir->cast<Block>() : nullptr;
     // Concatenate whole statements. Never move the check into a parallel
     // range, past an early return or across an opaque operation.
+    const bool last = i + 1 == sources.size();
     if (!block || block->statements.empty() ||
-        irpass::analysis::any_statement(block, [i](Stmt *stmt) {
+        irpass::analysis::any_statement(block, [last](Stmt *stmt) {
           return stmt->is<ReturnStmt>() || stmt->is<PrintStmt>() ||
                  stmt->is<RandStmt>() || stmt->is<GlobalPtrStmt>() ||
                  stmt->is<AssertStmt>() || stmt->is<FuncCallStmt>() ||
                  stmt->is<ExternalFuncCallStmt>() || stmt->is<WhileStmt>() ||
                  stmt->is<StructForStmt>() || stmt->is<OffloadedStmt>() ||
-                 (i == 1 && stmt->is<RangeForStmt>());
+                 (last && stmt->is<RangeForStmt>());
         })) {
       return nullptr;
     }
-    while (!block->statements.empty())
-      root->insert(block->extract(0));
+    if (direct) {
+      if (!append_guarded_source(root.get(), block, predicate,
+                                 parameters[predicate].get_dtype()))
+        return nullptr;
+    } else {
+      while (!block->statements.empty())
+        root->insert(block->extract(0));
+    }
   }
   auto kernel = std::make_shared<Kernel>(
       program, std::move(root),
@@ -439,8 +533,12 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
   irpass::type_check(kernel->ir.get(), config);
   irpass::analysis::verify(kernel->ir.get());
   auto compiled = Dispatch(kernel.get(), args).compile_dispatch();
-  if (compiled.compiled_task_count !=
-          chunk.dispatches[size - 2].compiled_task_count ||
+  auto expected = chunk.dispatches[size - 2].compiled_task_count;
+  if (direct) {
+    for (std::size_t i = 0; i + 2 < size; ++i)
+      expected += chunk.dispatches[i].compiled_task_count;
+  }
+  if (compiled.compiled_task_count != expected ||
       chunk.dispatches.back().compiled_task_count != 1 ||
       !compiled.graph_metadata || compiled.graph_metadata->opaque)
     return nullptr;
