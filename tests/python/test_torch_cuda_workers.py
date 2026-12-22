@@ -120,3 +120,105 @@ def test_worker_scope_rejects_invalid_submissions_and_restores_owner():
             assert torch.cuda.current_stream() == owner
     with pytest.raises(RuntimeError, match="closed"), workers.on(side):
         pytest.fail("reuse after close")
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_apply_transfers_temporary_tensors_and_strided_gradients(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["worker_apply"]
+    owner, first, second = (torch.cuda.Stream() for _ in range(3))
+    records = []
+    record = torch.Tensor.record_stream
+
+    def trace(tensor, stream):
+        records.append((tensor.data_ptr(), stream))
+        record(tensor, stream)
+
+    def objective(x):
+        assert torch.cuda.current_stream() == second
+        y = x.detach().requires_grad_()
+        loss = y.square().sum()
+        (gradient,) = torch.autograd.grad(loss, y)
+        return loss.detach(), gradient
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", trace)
+    with torch.cuda.stream(owner):
+        src = torch.full((2 * 98304,), 3.0, device="cuda")[::2]
+        dest = torch.empty_like(src)
+        with ti.interop.torch_cuda_workers() as workers:
+            result = workers.apply(first, torch.square, src + 1)
+            loss, grad = workers.apply(second, objective, src)
+        assert (src.data_ptr(), second) in records
+        for tensor in (loss, grad, result):
+            assert (tensor.data_ptr(), owner) in records
+        del tensor
+        torch.cuda._sleep(4000000)
+        dest.copy_(result)
+        del result
+        # The producer may request the same block before the copy executes.
+        with torch.cuda.stream(first):
+            replacement = torch.full_like(src, 7)
+        torch.testing.assert_close(dest, torch.full_like(dest, 16))
+        torch.testing.assert_close(grad, torch.full_like(src, 6))
+        assert loss.item() == 9 * src.numel()
+        assert replacement.device == src.device
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_apply_rejects_borrowed_results_and_early_reuse():
+    torch = _torch()
+    first, second = torch.cuda.Stream(), torch.cuda.Stream()
+    src = torch.ones(32, device="cuda")
+    imported = torch.from_dlpack(src)
+    with ti.interop.torch_cuda_workers() as workers:
+        with pytest.raises(TypeError, match="Torch CUDA"):
+            workers.apply(first, torch.square, torch.ones(1))
+        with pytest.raises(ValueError, match="Torch-owned"):
+            workers.apply(first, torch.square, imported)
+        with pytest.raises(ValueError, match="Torch-owned"):
+            workers.apply(first, lambda x: torch.from_dlpack(x.square()), src)
+        with pytest.raises(ValueError, match="fresh"):
+            workers.apply(first, lambda x: x[1:], src)
+        with pytest.raises(ValueError, match="fresh"):
+            workers.apply(first, lambda x: (), src)
+        out = workers.apply(first, torch.square, src)
+        with pytest.raises(ValueError, match="fresh"):
+            workers.apply(second, lambda x: src, src.clone())
+        with pytest.raises(ValueError, match="after group exit"):
+            workers.apply(second, torch.square, out.view(-1))
+        with pytest.raises(RuntimeError, match="active external write"):
+            with ti.interop.torch_cuda_access(reads=(out,)):
+                pytest.fail("read before join")
+    with ti.interop.torch_cuda_access(reads=(out,)):
+        torch.testing.assert_close(out, src)
+    with pytest.raises(RuntimeError, match="closed"):
+        workers.apply(first, torch.square, src)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_apply_keeps_read_until_join_after_error():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    src = torch.full((128,), 5.0, device="cuda")
+    outputs = []
+
+    @ti.kernel
+    def overwrite(x: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            x[i] = 0
+
+    def fail(x):
+        torch.cuda._sleep(2000000)
+        outputs.append(x.square())
+        raise LookupError("partial")
+
+    with pytest.raises(LookupError, match="partial"):
+        with ti.interop.torch_cuda_workers() as workers:
+            try:
+                workers.apply(worker, fail, src[::2])
+            finally:
+                with pytest.raises(RuntimeError, match="reserved"):
+                    ti.interop.launch_torch_batch([(overwrite, (src,))])
+    ti.interop.launch_torch_batch([(overwrite, (src,))])
+    torch.testing.assert_close(outputs[0], torch.full_like(outputs[0], 25))
+    torch.testing.assert_close(src, torch.zeros_like(src))

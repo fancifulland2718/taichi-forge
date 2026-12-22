@@ -1,6 +1,6 @@
 """Strict borrowing for ordinary CUDA kernels and Torch operations."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from threading import get_ident
 from uuid import UUID
@@ -63,6 +63,7 @@ def capabilities():
         "strided_deferred_read": True,
         "declared_access": True,
         "worker_handoff": True,
+        "worker_apply": True,
         "input_packing": True,
         "string_templates": True,
         "strided_torch_stages": True,
@@ -123,6 +124,9 @@ class _TorchCudaWorkers:
         self._generation = impl.runtime_generation()
         self._busy = False
         self._events = {}
+        self._loans = None
+        self._outputs = []
+        self._sources = []
 
     @contextmanager
     def on(self, stream):
@@ -159,11 +163,62 @@ class _TorchCudaWorkers:
         finally:
             self._busy = False
 
+    def apply(self, stream, operation, *inputs):
+        """Submit an independent Torch operation and transfer allocator use.
+
+        Provide ready read-only Torch CUDA tensors. Return one tensor or a
+        nonempty tuple of tensors in fresh Torch storage. Consume results on
+        the entering stream only after group exit. This does not order hidden
+        work, preserve values for backward or replace an enclosing pipeline.
+        """
+        import torch
+
+        def storage(tensor):
+            if not isinstance(tensor, torch.Tensor) or tensor.device != self._owner.device:
+                raise TypeError("Expected Torch CUDA tensors on the worker group's device")
+            if tensor.layout != torch.strided or tensor.is_nested:
+                raise BufferError("Worker operations require dense strided tensors")
+            if not tensor.untyped_storage().resizable():
+                raise ValueError("Worker operations require Torch-owned storage")
+            return _storage_bounds(tensor)
+
+        with self.on(stream):
+            # The access scopes retain tensors and reject checked conflicts
+            # through the join, even if a later submission fails.
+            sources = tuple(storage(tensor) for tensor in inputs)
+            if any(_torch_saved._overlaps(bounds, self._outputs) for bounds in sources):
+                raise ValueError("Consume worker results only after group exit")
+            if self._loans is None:
+                self._loans = ExitStack()
+            self._loans.enter_context(_torch_saved.external_access(inputs, ()))
+            self._sources.extend(sources)
+            for tensor in inputs:
+                tensor.record_stream(stream)
+            result = operation(*inputs)
+            outputs = result if isinstance(result, tuple) else (result,)
+            if not outputs:
+                raise ValueError("Return at least one fresh worker tensor")
+            ranges = tuple(storage(tensor) for tensor in outputs)
+            for bounds in ranges:
+                if _torch_saved._overlaps(bounds, self._sources) or _torch_saved._overlaps(bounds, self._outputs):
+                    raise ValueError("Worker operations must return fresh storage")
+            self._loans.enter_context(_torch_saved.external_access((), outputs))
+            self._outputs.extend(ranges)
+            for tensor in outputs:
+                tensor.record_stream(self._owner)
+            return result
+
     def _close(self):
         self._thread = None
-        for event in self._events.values():
-            self._owner.wait_event(event)
-        self._events.clear()
+        try:
+            for event in self._events.values():
+                self._owner.wait_event(event)
+        finally:
+            self._events.clear()
+            self._outputs.clear()
+            self._sources.clear()
+            if self._loans is not None:
+                self._loans.close()
 
 
 @contextmanager
@@ -173,8 +228,9 @@ def torch_cuda_workers():
     Inside the stage, submit independent work with workers.on(stream).
     The worker receives preceding caller work and returns an event even
     on exceptions. Use results on the caller stream after group exit.
-    Keep shared storage alive in the enclosing stage. The group only
-    orders streams. It cannot discover work outside the declared blocks.
+    With on(), keep shared storage alive in the enclosing stage. For
+    independent read-only Torch calls with fresh results, apply() also
+    records allocator use. Neither can discover undeclared work.
     """
     _, _, owner, _ = _streams()
     workers = _TorchCudaWorkers(owner)
