@@ -470,6 +470,9 @@ class CachedCall:
         )
         self.workspaces = tuple(workspaces)
         self.prepared = None
+        # One other immutable value frame for the same resource binding.
+        # Only the current frame owns a peer, never a chain or a cycle.
+        self._alternate = None
         self.specialize, self.constant_args = specialize, constant_args
         self.specialized_launch = specialized_launch
         self.arguments, self.argument_specs = tuple(arguments), tuple(argument_specs)
@@ -479,15 +482,21 @@ class CachedCall:
         value = argument.value.value
         return C.string_at(value.data, value.size)
 
-    def matches_values(self, values):
-        if not values:
-            return not self.tokens
+    def match_values(self, values):
         buffers = []
-        return tuple(
+        tokens = tuple(
             self._encoded_token(self.value_layout.encode(index, value, buffers))
             if index in self.value_layout.encoders else _token(value)
             for index, value in enumerate(values)
-        ) == self.tokens
+        )
+        if tokens == self.tokens:
+            return self
+        other = self._alternate
+        if other is not None and tokens == other.tokens:
+            self._alternate = None
+            other._alternate = self
+            return other
+        return None
 
     def bind_values(self, values):
         """Refresh explicit values after the caller checked the owner binding."""
@@ -512,10 +521,18 @@ class CachedCall:
         # Only explicit by-value slots can change here. Resource identity,
         # owner captures and admission already matched this binding.
         call = self.call._with_value_arguments(self._value_template, updates)
-        return CachedCall(self.guard, values, call, self.workspaces,
-                          specialize=self.specialize, constant_args=self.constant_args,
-                          specialized_launch=True, arguments=arguments,
-                          argument_specs=self.argument_specs, value_template=self._value_template)
+        updated = CachedCall(self.guard, values, call, self.workspaces,
+                             specialize=self.specialize, constant_args=self.constant_args,
+                             specialized_launch=True, arguments=arguments,
+                             argument_specs=self.argument_specs, value_template=self._value_template)
+        # Encode and validate the replacement before retiring anything.
+        # A stream of new values still uses direct launches without preparing
+        # each frame. Only recurrence promotes a frame to fixed replay.
+        if self._alternate is not None:
+            self._alternate.close()
+            self._alternate = None
+        updated._alternate = self
+        return updated
 
     def run(self, *, reuse=False):
         # The caller has already selected the entry's backend and task contract.
@@ -533,8 +550,14 @@ class CachedCall:
         if self.prepared._return_layout is not None:
             return self.prepared.result()
 
-    def close(self):
-        # Changed bindings are a cold boundary. Retire the previous immutable
-        # invocation before dropping its owners or reusing its workspace.
+    def close(self, *, idle=False):
+        # A storage scope already drained the runtime under its lock. Retire
+        # both frames before releasing their shared workspace and owners.
+        if self._alternate is not None:
+            self._alternate.close(idle=idle)
+            self._alternate = None
         if self.prepared is not None:
-            self.prepared.close()
+            if idle:
+                self.prepared._retire_idle()
+            else:
+                self.prepared.close()

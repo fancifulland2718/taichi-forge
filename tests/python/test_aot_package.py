@@ -21522,6 +21522,71 @@ def test_package_uses_native_struct_layout_and_compound_values(tmp_path, monkeyp
         np.testing.assert_array_equal(np.frombuffer(b.output.read(), np.float32), np.arange(19) + 27)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_alternating_value_frames_share_only_the_resource_binding(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import _runtime
+
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+
+def allocate():
+    return ti.ndarray(ti.i32, shape=5)
+
+@ti.kernel
+def step(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, p: ti.types.vector(2, ti.i32)):
+    for i in out:
+        out[i] = out[i] * p[0] + p[1] + mode
+""", initializer="from .model import allocate, step\n")
+    arch = ti.cfg.arch
+    ti.aot.export_package(package, tmp_path / "sdk", artifact_format="unified-bc-library", arch=[arch])
+    ti.reset()
+    prepared = []
+    prepare = _runtime.BoundCall.prepare
+
+    def observe(call, **kwargs):
+        result = prepare(call, **kwargs)
+        prepared.append(result)
+        return result
+
+    monkeypatch.setattr(_runtime.BoundCall, "prepare", observe)
+    with Runtime(arch.name) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        scope = code.storage_scope()
+        with scope.capture():
+            a, b = code.host.allocate(), code.host.allocate()
+        zeros = np.zeros(5, np.int32)
+        a.from_numpy(zeros)
+        b.from_numpy(zeros)
+        p = np.zeros(2, np.int32)
+        expected = zeros.copy()
+        for mode in (0, 1, 0, 1, 1, 0):
+            p[:] = (1 + mode, 3 - 4 * mode)
+            code.host.step(a, mode, p)
+            expected = expected * p[0] + p[1] + mode
+        np.testing.assert_array_equal(a.to_numpy(), expected)
+        assert len(prepared) == 2
+        with pytest.raises(ValueError, match="shape"):
+            code.host.step(a, 1, np.ones(3, np.int32))
+        a.from_numpy(zeros + 9)
+        code.host.step(a, 1, [2, -1])
+        np.testing.assert_array_equal(a.to_numpy(), zeros + 18)
+        assert len(prepared) == 2
+
+        # A different resource must revoke both prepared calls. Streaming
+        # values never create a history of fixed frames.
+        for mode in range(16):
+            code.host.step(b, mode, [1, 1])
+        assert len(prepared) == 2
+        assert all(call._handle is None for call in prepared)
+        np.testing.assert_array_equal(b.to_numpy(), zeros + 136)
+        for mode in (14, 15, 14, 15):
+            code.host.step(b, mode, [1, 1])
+        np.testing.assert_array_equal(b.to_numpy(), zeros + 198)
+        assert len(prepared) == 4
+        scope.close()
+        assert all(call._handle is None for call in prepared)
+        assert not code._call_caches
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 @pytest.mark.parametrize("artifact_format", ["bc", "bc-library"])
 def test_package_live_value_snapshots_share_specialized_code(tmp_path, monkeypatch, artifact_format):

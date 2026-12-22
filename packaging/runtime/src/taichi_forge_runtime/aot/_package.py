@@ -176,8 +176,7 @@ class _PackageStorageScope:
                 if self.arrays or calls:
                     runtime.wait()
                 for cache, key, call in calls:
-                    if call.prepared is not None:
-                        call.prepared._retire_idle()
+                    call.close(idle=True)
                     for workspace in call.workspaces:
                         workspace._memory._retire_idle()
                     del cache[key]
@@ -2040,11 +2039,13 @@ class entry:
                 construction[3].callback(_discard_construction_calls, package, cache_owner, cache)
         previous = cache.get(self)
         if previous is not None and (previous.guard is None or previous.guard.matches(owner)):
-            if not values or previous.matches_values(values):
-                return previous.run(reuse=True)
+            matched = previous.match_values(values) if values else previous
+            if matched is not None:
+                if matched is not previous:
+                    cache[self] = matched
+                return matched.run(reuse=True)
             updated = previous.bind_values(values)
             if updated is not None:
-                previous.close()
                 cache[self] = updated
                 return updated.run()
         selected = self._select(owner)
@@ -2140,9 +2141,8 @@ class entry:
                     retained = True
                     # First use keeps the default specialization/preparation.
                     # Changed inputs launch the same specialized code directly;
-                    # only a subsequent identical binding promotes to fixed
-                    # replay. Continuously changing values never build a Graph
-                    # per call, and no historical value frames accumulate.
+                    # only a recurring frame on the same resources promotes
+                    # to fixed replay. Resource changes discard both frames.
                     return ready.run(reuse=specialize and previous is None)
                 else:
                     if previous is not None:
