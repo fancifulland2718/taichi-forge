@@ -3,7 +3,8 @@
 Every route delivers the same generations. A request, when present, is
 the first step of a window. The remaining steps are exact or disabled.
 The current reader also publishes every reduction into device history.
-Use --only for independent build and initial capture costs.
+Reader_shared changes only the storage decision, keeping the same
+recording and adaptive policy. Use --only for independent cold costs.
 """
 import argparse
 import json
@@ -80,7 +81,7 @@ def main():
     modes = ["conditional", "auto", "ticket", "unrolled", "reader", "reader_ticket"]
     p.add_argument("--readers", action="store_true",
                    help="Compare identical per-step history with private, public and hand-unrolled reductions")
-    readers = ["reader", "reader_ticket", "reader_public", "reader_unrolled"]
+    readers = ["reader", "reader_shared", "reader_ticket", "reader_public", "reader_unrolled"]
     p.add_argument("--only", choices=sorted(set(modes + readers)))
     a = p.parse_args()
     if a.samples < 1:
@@ -116,6 +117,8 @@ def main():
         cases[mode] = build(path, ops, side, budget, schedule, steps + len(schedule),
                             maskable=mode != "conditional", early_history=not a.late_history, entry=True)
         graph, bound, _ = cases[mode]
+        if mode == "reader_shared":
+            graph._slot_local_probes = False
         ready = perf_counter_ns()
         first = graph.submit(bound).observations()
         warm = perf_counter_ns()
@@ -156,9 +159,9 @@ def main():
         assert m.observation_materializations == records + displays
         assert m.observation_arena_slots <= m.observation_arena_capacity
         local = local_probe_count(graph)
-        if mode in ("reader", "reader_ticket"):
+        if mode in ("reader", "reader_ticket", "reader_shared"):
             assert m.workspace_lane_acquisitions + local == steps
-        if mode in ("reader_public", "reader_unrolled"):
+        if mode in ("reader_public", "reader_unrolled", "reader_shared"):
             assert not local
         row = rows[mode]
         row.update(local=local, leases=m.workspace_lane_acquisitions,

@@ -223,7 +223,7 @@ def main():
     parser.add_argument("--rotate-display", action="store_true",
                         help="Move the displayed solve among the first three positions, retaining all other results")
     parser.add_argument("--coverage", action="store_true", help="Save a reduction in both the snapshot and device history")
-    parser.add_argument("--only", choices=("conditional", "auto", "hand", "hand_block", "segmented"),
+    parser.add_argument("--only", choices=("conditional", "auto", "hand", "hand_block", "segmented", "shared"),
                         help="Run one route in isolation to include its own cold costs")
     parser.add_argument("--raw-first", action="store_true",
                         help="Submit the first solve with a dictionary before reusing the binding")
@@ -258,8 +258,12 @@ def main():
     modes = [a.only] if a.only else ["conditional", "auto", "hand"]
     if a.snapshots and not a.only:
         modes.append("segmented")
-    if a.coverage and not a.only and a.size in (64, 128, 256, 512):
-        modes.append("hand_block")
+    if a.only == "shared" and not a.coverage:
+        parser.error("--only shared requires --coverage")
+    if a.coverage and not a.only:
+        modes.append("shared")
+        if a.size in (64, 128, 256, 512):
+            modes.append("hand_block")
 
     def check(values, index):
         result = values["solve"]
@@ -274,6 +278,9 @@ def main():
         if mode == "segmented":
             with patch.object(_GraphExecutable, "prepare_probe_region"):
                 cases[mode] = build("auto", a.size, loads, steps + len(loads), a.budget, **options)
+        elif mode == "shared":
+            cases[mode] = build("auto", a.size, loads, steps + len(loads), a.budget, **options)
+            cases[mode][0]._slot_local_probes = False
         else:
             cases[mode] = build(mode, a.size, loads, steps + len(loads), a.budget, **options)
         g, bound, _ = cases[mode]
@@ -350,6 +357,8 @@ def main():
                                               [coverage[i % 4] for i in range(steps)])
                 local = sum(slot.get("probe_captures", 0) for slot in g._instance._observation_arena._slots)
                 assert memory.workspace_lane_acquisitions + local == steps
+                if mode == "shared":
+                    assert not local
                 rows[mode].update(local=local, storage_waits=memory.internal_storage_waits,
                                   public_bytes=4 if "above" in args else 0)
             assert memory.observation_host_readback_bytes == (24 if a.coverage else 20) * steps
