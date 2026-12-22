@@ -333,8 +333,7 @@ def test_saved_declared_graph_write_or_snapshot():
     a = ti.ndarray(ti.f32, 64)
     t = _view(a)
     x = torch.ones_like(t, requires_grad=True)
-    # A declared write guards entry. This does not intercept graph.run or
-    # assume the graph exposes its stream or actual effects to Torch.
+    # A declared write guards entry even before Graph's own preflight.
     for copy in (False, True):
         t.fill_(2)
         with ti.interop.torch_cuda_saved_values(snapshot=(a,) if copy else ()) as saves:

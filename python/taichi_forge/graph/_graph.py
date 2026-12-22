@@ -21,7 +21,7 @@ from taichi_forge._contracts import (
 )
 from taichi_forge.aot.utils import produce_injected_args_for_graph
 from taichi_forge.graph._array_extent import ArrayExtent, private_array_shape
-from taichi_forge.lang import enums, impl, kernel_impl, ops
+from taichi_forge.lang import _torch_saved, enums, impl, kernel_impl, ops
 from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray, StructNdarray
 from taichi_forge.lang._storage_view import (
     DenseNdarrayView,
@@ -10962,6 +10962,24 @@ class _GraphBindingVersion:
     submission_guards: tuple = ()
 
 
+def _check_saved_graph_value(value):
+    from taichi_forge.lang.device_extent import DeviceExtent
+
+    if isinstance(value, Ndarray):
+        _torch_saved.check_array(value)
+    elif isinstance(value, DenseNdarrayView):
+        _torch_saved.check_view(value, value._runtime_prog)
+    elif isinstance(value, DeviceExtent):
+        _torch_saved.check_array(value.state)
+    elif isinstance(value, ArgPack):
+        for _, member in value.items:
+            _check_saved_graph_value(member)
+    elif isinstance(value, ProviderOwnedNdarrayBinding):
+        if value._runtime_prog.config().arch == _ti_core.Arch.cuda:
+            start, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
+            _torch_saved.check((start, start + size))
+
+
 def _graph_submission_guards(arguments):
     # Only volatile access rights are checked at replay. Stable storage/shape
     # proofs remain in the BindingVersion. Shared aliases deduplicate by owner.
@@ -11927,6 +11945,7 @@ class _GraphSpec:
                 for node in self.nodes
             )
         )
+        self._saved_read_only = None
         self.runtime_arg_names = all_runtime_arg_names.difference(
             (
                 *self.fixed_runtime_args,
@@ -12622,6 +12641,21 @@ class _GraphSpec:
             ),
         )
 
+    def _check_saved_writes(self, arguments):
+        # Publish-time validation cannot see future autograd saves. Cache
+        # names only, then resolve aliases from this exact invocation frame.
+        if self._saved_read_only is None:
+            accesses = _graph_public_resource_accesses(
+                self.pre_optimization_ir_root,
+                self.runtime_arg_names.union(self.fixed_runtime_args, self.derived_runtime_arg_names),
+            )
+            self._saved_read_only = frozenset(
+                name for name, access in accesses.items() if access == (True, False)
+            )
+        for name, value in arguments.items():
+            if name not in self._saved_read_only:
+                _check_saved_graph_value(value)
+
     def prepare_invocation(
         self,
         args,
@@ -12640,6 +12674,8 @@ class _GraphSpec:
                 raise TaichiRuntimeError(
                     "Fast Graph BindingVersion unexpectedly requires a lane overlay"
                 )
+            if _torch_saved._live and entrypoint != "Graph.submit_batch":
+                self._check_saved_writes(binding_version.execution_arguments)
             self._binding_statistics["version_fast_replays"] += 1
             return _PreparedGraphInvocation(
                 binding_version.execution_arguments,
@@ -12668,6 +12704,8 @@ class _GraphSpec:
         self._validate_bound_runtime_args(prepared.arguments)
         for guard in _graph_submission_guards(prepared.arguments):
             guard()
+        if _torch_saved._live:
+            self._check_saved_writes(prepared.arguments)
         if binding_version is None:
             return prepared
         return _PreparedGraphInvocation(
@@ -20779,6 +20817,11 @@ class Graph:
                 else:
                     instances = (self._instance, self._instance)
                     lane_indices = (0, 0)
+                # Both published frames are immutable and fast-qualified.
+                # Reject a conflict in the second before launching the first.
+                if _torch_saved._live:
+                    for version in batch.versions:
+                        self._spec._check_saved_writes(version.execution_arguments)
                 for instance in dict.fromkeys(instances):
                     lease = instance.acquire_exclusive_internal_storage()
                     if lease is not None:
