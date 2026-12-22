@@ -196,10 +196,16 @@ Important current boundaries:
   12.8+ runtimes; older capture-capable runtimes can use bounded masked control.
   Masking preserves logical results but may still issue inactive tasks.
 - Vulkan can select flat `if` and `switch` branches on device in JIT and AOT.
-  Use an i32 singleton selector and one array-only range task per arm over a
-  one-dimensional scalar array. Inactive arms dispatch zero groups. Other shapes
-  retain the portable host path in `auto`. Explicitly querying branch statistics
-  may read the selector back. Profiler and dispatch cache disable indirect replay.
+  Use an i32 singleton selector. Arms can have different lengths. Each kernel
+  must have array-only runtime arguments and a single range task over a
+  one-dimensional scalar array. All launch packets use the same decision before
+  any arm runs, with each task's own domain and block size. Inactive tasks launch
+  zero groups. Deferred JIT statistics for synchronous runs read the original
+  decision even if an arm or later cleanup changes the selector. Allow 12 bytes
+  per indirect packet and 4 bytes per branch node for the decision. If any task
+  is ineligible, synchronous `auto` retains host selection for the entire branch.
+  Device submission and `native_required` reject unsupported routes. Profiling
+  and the dispatch cache disable indirect replay.
 - Vulkan supports bounded native while replay. A region
   is limited to eight chunks of at most 64 iterations each (512 total).
   Profiler/dispatch-cache configurations can prevent this replay route.

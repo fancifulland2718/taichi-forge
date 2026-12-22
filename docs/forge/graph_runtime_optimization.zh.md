@@ -158,9 +158,13 @@ host WHILE 使用执行计划版本 26，frontend/native 需匹配私有 ABI 144
 - 合格 flat CUDA control 在支持的 Driver API 12.8+ runtime 上使用 conditional Graph；
   较旧且可 capture 的 runtime 可使用有界 masked control。后者保留逻辑结果，但可能仍 issue 非活跃 task。
 - Vulkan 在 JIT 和 AOT 中可直接在设备上选择单层 `if` 和 `switch`。选择器使用单元素 i32 数组，
-  每个分支包含一个遍历一维标量数组的 range 任务，参数均为数组。未选分支发射零个工作组。
-  其他形状在 `auto` 下沿用主机选择。显式查询分支统计可能读回选择器。
-  profiler 或 dispatch cache 开启时不使用间接执行。
+  每个分支可以依次执行多个内核，各分支长度可以不同。每个内核只含一个遍历一维
+  标量数组的 range 任务，运行时参数均为数组。所有间接参数都在执行首个分支内核前
+  根据同一选择值生成。数组长度和块宽按各任务分别计算。未选任务发射零个工作组。
+  清理或分支内写入可随后覆盖选择器。显式查询 JIT 同步运行的分支统计时，读回的是
+  做决定时保存的值。每个命令占用 12 字节间接参数，每个分支节点另存 4 字节选择值。
+  任一任务不合格时，`auto` 同步运行仍在主机选择整个分支，设备提交和
+  `native_required` 拒绝不支持的路线。profiler 或 dispatch cache 开启时不使用间接执行。
 - Vulkan 原生 replay 支持有界 while。单 region 最多八个 chunk，
   每个最多 64 轮、合计 512 轮；profiler/dispatch-cache 配置可能阻止该路径。
 - GPU 可异步执行的二层形状是 outer while 内含一个或更多有序 inner while，间隔为合格 dispatch/action。
@@ -247,6 +251,33 @@ MPM 对照在原地清空网格前取质量和质量加权速度。`public` 由�
 覆盖代价选择，仍须通过相同的依赖证明。直线 CUDA 图在这组负载上用独立标量
 返回更早、完成更迟，默认保留共享工作区。`--backlog` 在计时后用精确票据占满槽，
 检查停读期间的占用、恢复采样的代次以及未交付的精确结果。
+
+### 遍历结果决定下一组命令
+
+例如，网格前沿遍历结束后，只有部分单元可达时才需要标记访问情况、再从相邻
+单元提取边界。全空和全满都只需清空旧边界。将前两个内核按顺序放入同一个
+`if_then_else` 分支，另一个分支放入清空内核。后续统计、观测和历史记录仍按声明
+的顺序读取边界。无需回读访问数，也无需复制条件或在每个内核里手写保护。
+
+在下述 Vulkan JIT 私有标量轮换条件下，若本步完整重写的标量仅由分支条件只读
+使用，且未传给分支任务，Forge 可以在观测槽中保留当步标量。分支固有的调度参数
+仍沿用原绑定。条件写入、分支任务使用该标量、先读旧值或无法确认访问方式时保留
+原工作区保护。轮换不会删除条件所需的归约，关闭观测后仍执行当步计算。
+
+```sh
+python benchmarks/graph_frontier_boundary_bench.py --mode auto
+python benchmarks/graph_frontier_boundary_bench.py --mode shared
+python benchmarks/graph_frontier_boundary_bench.py --mode hand
+python benchmarks/graph_frontier_boundary_bench.py --mode unrolled
+python benchmarks/graph_frontier_boundary_bench.py --mode auto --sync
+python benchmarks/graph_frontier_boundary_bench.py --mode portable
+```
+
+`shared` 保留单份归约工作区。`hand` 把邻居判断直接写进距离数组的遍历，
+`unrolled` 还手工展开前沿循环。`portable` 使用同步分支选择，与 `auto --sync`
+对照。异步模式每步保存精确记录，每批轮换一次显示位置。计时后单独核对完整
+距离和边界数组。`reads` 只统计检查阶段的主机控制标量读取次数，不包括快照
+交付或后端内部等待。额外数组占用与图内已知常驻量分别列出。
 
 ### 同一步读取多个状态
 
