@@ -115,6 +115,16 @@ with candidate.prepare_copy_from(current, ["position", "velocity"]) as transfer:
 只释放主机句柄时该关系仍保留至执行域退役。调用者仍须管理自行取得的原始别名。
 主机传输仍会等待本运行时的先前工作。
 
+在关闭调试并使用独立执行域的独立 CUDA 运行时中，新实例首次显式调用
+`candidate.initialize(zero=[...])` 时，可以利用分配时的清零结果。
+这要求私有 Dense 成员尚未被访问，且已验证其布局为连续紧排。
+只有点名的成员计为已初始化。后续重置或同时提供数据的请求仍会实际写入。
+
+关闭已准备的调用以结束其资源使用。此后关闭私有 Dense 实例时，可以只等待
+普通路径上的工作和仍在使用该实例的操作，跳过无关执行域。通过 `resource()`
+或 `borrow()` 暴露存储，或在 `release()` 后仍有使用未结束时，仍保留更广的等待。
+原始别名的访问顺序由调用方负责。实际能否重叠取决于负载和设备。
+
 给 `module.prepare_workspace_pool` 传入 `execution_domain=domain` 可让全部槽位
 使用同一个已有执行域。每槽预留一个执行实例，并在借用前调用 `pool.initialize()`。
 执行域暂时不能接收提交时，`lease.submit()` 抛出 `WorkspaceBusyError`，可以用原租约

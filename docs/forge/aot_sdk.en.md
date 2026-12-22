@@ -142,6 +142,19 @@ Closing a call retires its use. Host-only release keeps it until domain
 retirement. Raw aliases remain the caller's responsibility. Host transfers
 still wait for earlier work on the runtime.
 
+On a standalone CUDA runtime with debugging off and independent domains
+in use, a fresh instance can satisfy its first explicit
+`candidate.initialize(zero=[...])` from the allocation's zero fill.
+This requires untouched private, packed Dense members with a verified
+flat layout. Only the named members count as initialized. A later reset
+or a request that also supplies data still writes the requested values.
+
+Close prepared calls to retire their uses. Closing a private Dense instance
+can then wait for ordinary work and its own remaining users without waiting
+for unrelated domains. Exposing storage through `resource()` or `borrow()`,
+or leaving a use pending after `release()`, keeps the wider wait. Order raw
+aliases yourself. Overlap depends on the workload and the device.
+
 Pass `execution_domain=domain` to `module.prepare_workspace_pool` to put
 all slots on one existing ordered domain. Reserve one execution instance per
 slot and call `pool.initialize()` before leasing. If the domain declines a
