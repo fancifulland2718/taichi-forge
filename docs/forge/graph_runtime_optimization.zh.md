@@ -280,6 +280,44 @@ python benchmarks/graph_projected_solve_bench.py --snapshots --rounds 4 --sample
 将 `--only auto` 换成 `--only segmented`、`--only hand` 分进程比较准备成本，
 把批长调到高于槽数可检查逐项保留时的背压。
 
+### 逐份保留与显示切换
+
+需要逐步记录时，直接保留 `graph.submit(binding)` 返回的票据，按需调用
+`ticket.observations()`。例如，循环前记录初始队列长度，在终态发布后记录访问数，
+随后复用原数组。两处读数都属于这张票据。反序读取、再次读取以及修改返回字典
+都不会改变其他读取的结果。只看最新状态时仍可在同一绑定上切回 `"requested"`。
+
+受支持的 JIT 动态控制图可以在取得精确观测槽后，将本步完整重写、仅供观测的
+私有标量绑定到该槽，避免等待上一份统计使用完共享工作区。沿用前述单通道、
+2 至 4 槽及后端资格。精确轮换要求默认等待方式，未指定节流器、遥测或工作区通道。
+直线图的精确提交继续预留原工作区。若又有一个当步命令依赖统计值，停读时也执行
+该归约并按原规则等待。入口和终态的打包顺序始终不变。
+
+槽满时，新的精确提交可能等待最早一份工作完成。回收前将仍须保留的精确结果
+复制为该票据独有的字节串。读取票据时才展开字典。CUDA 从已完成的页锁定缓冲区
+一次复制整份主机数据，各设备源的拷贝仍按原序入队。主机可见和延迟复制路径按
+各源的字节范围写入。`observation_materializations` 和 `observation_host_readback_bytes`
+计入因槽满提前保存的结果，重复取值不重复计数。槽数限制设备快照和相应的暂存，
+长期持有精确票据仍会带来与份数成正比的主机占用。显示请求不会挤走精确票据，
+无可用槽时请求保留到后续可采样的提交。
+
+```sh
+python benchmarks/graph_frontier_exact_bench.py --arch cuda --adaptive --rounds 8 --samples 144
+python benchmarks/graph_frontier_exact_bench.py --arch vulkan --rounds 4 --samples 96
+python benchmarks/graph_frontier_exact_bench.py --only probe --adaptive --rounds 8 --samples 24 --hold 1024
+```
+
+默认 4 槽。`serial` 使用同样的观测和共享工作区，`probe` 允许自动轮换，
+`public` 将统计标量交给调用方维护，`unrolled` 同时手写固定展开。
+`reader` 另有当步写入。每批等待末张票据后反序读取全部采样结果。
+`submit_us`、`decode_us`、`p50_us` 和 `p95_us` 为批内平均每步耗时的分位数，
+`tail_us` 为整批末次等待的中位数。`inclusive_us` 还分摊了构造和首步。
+比较独立冷启动时逐个使用 `--only`，避免首组独担共用编译。
+`--residency` 抽查 Graph 已知字节。`--hold` 在计时后追踪 Python 分配，
+占满槽后连续请求显示 32 步，释放一份再检查恢复代次和全部旧结果。
+两种诊断都不包含驱动内部总占用。
+
+
 ### 在一份 CUDA 循环定义上比较两种执行方式
 
 对于已经允许 `masked_execution=True` 的循环，使用 `lowering_mode="auto"`，
