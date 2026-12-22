@@ -93,6 +93,21 @@ runtime 的 host 内存统计反映当前执行器，不计入独立 AOT owner �
 需要完整可写字典时使用 `component.contract`。模块关闭后仍可读取已有视图，
 视图不提供设备资源的访问权限。
 
+连续扩容时，同一只读消费者可以为选定的组件保留一份视图。冷检查与加载后
+的组件各用自己的视图。例如，组件发布了输入来源和名为 `snapshot` 的资源集合时，
+可以一次取出这两项声明。
+
+```python
+facts = component.contract_view()
+sources = facts["compilation"]["input_sources"]
+names = tuple(facts["host_resource_sets"]["snapshot"])
+```
+
+将这些声明传给绑定新模型的函数。每次仍须从当前模型读取值和尺寸，
+并校验配置。改选组件后重新取视图。视图会保留所有已解码的分段，
+若只需要少量声明，可以在提取后释放视图。每次调用 `input_sources()`
+会获得独立副本。冷检查视图的键经过排序，依赖产物原始顺序时请用该方法。
+
 需要同步保存主机检查点时，可以直接使用已发布的资源集合。
 
 ```python

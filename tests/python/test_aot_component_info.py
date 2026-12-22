@@ -88,6 +88,56 @@ def test_contract_view_decodes_only_selected_sections(monkeypatch):
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_contract_reader_reuses_paths_across_models_without_pinning_storage(tmp_path):
+    import struct
+    import weakref
+
+    model = _ConfiguredModel(7)
+    root = _configured().compile_graph(model.record)
+    module = ti.aot.Module()
+    root.export(module, "step")
+    path = tmp_path / "reader.tcm"
+    module.archive(str(path))
+    info = inspect_component(path, "step")
+    selection = info.contract_view()["compilation"]["configuration_sources"]
+    with Runtime("cpu") as runtime, runtime.load_module(path) as loaded:
+        code = loaded.component("step")
+        facts = code.contract_view()
+        sources = facts["compilation"]["input_sources"]
+        # Another reader can edit its paths without changing either stage.
+        other = code.contract_view()["compilation"]
+        other["input_sources"]["dimensions"].clear()
+        other["configuration_sources"]["scale"]["path"].clear()
+        assert selection["scale"]["path"] == ["scale"]
+        assert facts["compilation"]["configuration_sources"]["scale"]["path"] == ["scale"]
+
+        def bind(capacity, scale):
+            values = dict(capacity=capacity, active=capacity - 1, scale=scale, extra_stage=False, unused_mode="a")
+            config = {name: values[src["path"][0]] for name, src in selection.items()}
+            info.check_configuration(config)
+            dims = {name: values[src["path"][0]] for name, src in sources["dimensions"].items()}
+            return code.instantiate(dims, configuration=config)
+
+        baseline = set(runtime._resources)
+        with bind(7, True) as old:
+            old.initialize(zero=facts["resources"])
+            with old.prepare(values=dict(gravity=[2, 0, 0])) as call:
+                with pytest.raises(ValueError, match="different compiled variant"):
+                    bind(13, False)
+                with bind(13, True) as new:
+                    new.initialize(zero=facts["resources"])
+                    ref = weakref.ref(new.resource("x"))
+                    with new.prepare(values=dict(gravity=[5, 0, 0])) as second:
+                        second.run()
+                    assert struct.unpack("<13f", new.resource("x").read()) == (10,) * 12 + (0,)
+                assert ref() is None
+                call.run()
+                assert struct.unpack("<7f", old.resource("x").read()) == (4,) * 6 + (0,)
+        assert set(runtime._resources) == baseline
+    assert facts["compilation"]["input_sources"] is sources
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_component_inspection_without_native_load(tmp_path):
     model = _ConfiguredModel(7)
     root = _configured().compile_graph(model.record)

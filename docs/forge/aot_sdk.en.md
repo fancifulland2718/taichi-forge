@@ -117,6 +117,25 @@ view for each independent reader and `component.contract` for a complete
 mutable dictionary. A view can outlive the module and grants no access to
 its device resources.
 
+For repeated growth, keep one view per read-only consumer and per
+artifact selection. Use separate views for inspection and for the loaded
+component. For example, if the component publishes input sources and a
+named checkpoint set, resolve their declarations once.
+
+```python
+facts = component.contract_view()
+sources = facts["compilation"]["input_sources"]
+names = tuple(facts["host_resource_sets"]["snapshot"])
+```
+
+Pass these facts to the helpers that bind each new model. Read current
+values and extents from that model and validate its configuration each
+time. Select fresh facts when the selected component changes. The view
+keeps every section it decodes, so release it after extracting a small
+selection if that is all you need. Repeated calls to `input_sources()`
+give independent copies. Use that method when artifact order matters
+during inspection, since inspection views sort keys.
+
 For a synchronous Host checkpoint, use the published selection directly.
 
 ```python
