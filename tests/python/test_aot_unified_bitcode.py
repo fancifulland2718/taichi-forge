@@ -614,9 +614,8 @@ def test_unified_cuda_exact_products_keep_wide_sum(tmp_path, monkeypatch):
         assert len(re.findall(r"\badd(?:\.[a-z]+)*\.f64\b", asm)) == 4
 
 
-
-@test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_unified_cuda_distinguishes_grid_from_body_extents(tmp_path):
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_gpu_distinguishes_grid_from_body_extents(tmp_path):
     from contextlib import ExitStack, closing
     import numpy as np
     from taichi_forge_runtime.aot import Runtime, Scalar
@@ -641,8 +640,9 @@ def test_unified_cuda_distinguishes_grid_from_body_extents(tmp_path):
         producer.add_kernel(kernel)
     path = tmp_path / "grids.tcm"
     producer.archive(str(path))
+    arch = ti.cfg.arch.name
     ti.reset()
-    with Runtime("cuda") as runtime, runtime.load_module(path) as module, ExitStack() as stack:
+    with Runtime(arch) as runtime, runtime.load_module(path) as module, ExitStack() as stack:
         kept = []
         for name in ("scatter", "pairs", "mixed"):
             kernel = module.kernel(name)
@@ -666,6 +666,8 @@ def test_unified_cuda_distinguishes_grid_from_body_extents(tmp_path):
                     constants = ()
                     identity = n
                     expected = n - np.arange(n)
+                if arch == "vulkan" and name != "mixed":
+                    identity = (identity, n == 5)
                 with ti.compile_profile() as profile:
                     call = stack.enter_context(bound.prepare(specialize=True, constant_args=constants))
                     with closing(call.submit()) as ticket:
@@ -681,6 +683,45 @@ def test_unified_cuda_distinguishes_grid_from_body_extents(tmp_path):
             with closing(call.submit()) as ticket:
                 ticket.wait()
             np.testing.assert_array_equal(out.to_numpy(), expected)
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_gpu_keeps_independent_ranges_out_of_layout_variants(tmp_path):
+    from contextlib import ExitStack, closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def fill(x: ti.types.ndarray(ti.i32, 1), y: ti.types.ndarray(ti.i32, 1)):
+        for i in range(x.shape[0]):
+            x[i] = 1 + i
+        for j in range(y.shape[0]):
+            y[j] = 3 - j
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(fill)
+    path = tmp_path / "independent.tcm"
+    producer.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(path) as module:
+        with ti.compile_profile() as lookup:
+            kernel = module.kernel("fill")
+        if arch == "vulkan":
+            assert not any(row["path"].endswith("cpp.unified.prepare.read_kernel")
+                           for row in lookup.records(include_python=False))
+        for index, (a, b) in enumerate(((7, 11), (17, 11), (7, 1025), (17, 1025), (7, 11))):
+            with ExitStack() as stack:
+                x = stack.enter_context(closing(runtime.ndarray("i32", a)))
+                y = stack.enter_context(closing(runtime.ndarray("i32", b)))
+                with ti.compile_profile() as profile, kernel.bind(x, y).prepare(specialize=True) as call:
+                    with closing(call.submit()) as ticket:
+                        ticket.wait()
+                compiled = any(row["path"].endswith("cpp.compile.kernel")
+                               for row in profile.records(include_python=False))
+                assert compiled == (index == 0 or (index == 1 and arch == "vulkan"))
+                np.testing.assert_array_equal(x.to_numpy(), 1 + np.arange(a))
+                np.testing.assert_array_equal(y.to_numpy(), 3 - np.arange(b))
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)

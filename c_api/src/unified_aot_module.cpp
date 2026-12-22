@@ -405,12 +405,12 @@ std::set<Stmt *> cpu_dispatch_extents(Block *root) {
   return extents;
 }
 
-// CUDA can launch an immutable host range directly, including checked
+// CUDA and Vulkan can launch an immutable host range directly, including checked
 // expressions of multiple extents. Prove that every use of a shape read
 // feeds such a range. A body use, even through a shared intermediate,
 // keeps that descriptor path eligible for exact specialization.
-std::set<Stmt *> cuda_dispatch_extents(Kernel &kernel,
-                                       const CompileConfig &config) {
+std::set<Stmt *> gpu_dispatch_extents(Kernel &kernel,
+                                      const CompileConfig &config) {
   auto *root = kernel.ir->as<Block>();
   if (config.debug || (kernel.autodiff_mode != AutodiffMode::kNone &&
                        kernel.autodiff_mode != AutodiffMode::kReverse))
@@ -473,18 +473,45 @@ std::set<Stmt *> cuda_dispatch_extents(Kernel &kernel,
   return extents;
 }
 
-// Only the outcome of a direct threshold test needs to be fixed. A capacity
-// computed from the same axis must continue to read the real descriptor.
-// Reject other consumers (in particular loop bounds) for the entire path,
-// including separate loads introduced by inlined helpers.
-using ExtentCuts = std::map<std::vector<int>, std::set<int>>;
-
 std::vector<int> shape_path(const ExternalTensorShapeAlongAxisStmt &extent) {
   auto path = extent.arg_id;
   path.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
   path.push_back(extent.axis);
   return path;
 }
+
+// Different reads of the same ABI word may have different consumers,
+// including reads in nested blocks or introduced by an inlined helper.
+using DispatchPaths = std::set<std::vector<int>>;
+
+template <typename Observe>
+DispatchPaths collect_dispatch_paths(Block *root,
+                                     const std::set<Stmt *> &extents,
+                                     Observe observe) {
+  DispatchPaths paths;
+  for (auto *stmt : extents)
+    paths.insert(shape_path(*stmt->as<ExternalTensorShapeAlongAxisStmt>()));
+  irpass::analysis::gather_statements(root, [&](Stmt *stmt) {
+    observe(stmt);
+    if (paths.empty())
+      return false;
+    if (auto *arg = stmt->cast<ArgLoadStmt>()) {
+      if (!arg->is_ptr && arg->arg_id.size() > 1 && arg->ret_type == PrimitiveType::i32)
+        paths.erase(arg->arg_id);
+    } else if (auto *extent = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
+      if (!extents.count(stmt))
+        paths.erase(shape_path(*extent));
+    }
+    return false;
+  });
+  return paths;
+}
+
+// Only the outcome of a direct threshold test needs to be fixed. A capacity
+// computed from the same axis must continue to read the real descriptor.
+// Reject other consumers (in particular loop bounds) for the entire path,
+// including separate loads introduced by inlined helpers.
+using ExtentCuts = std::map<std::vector<int>, std::set<int>>;
 
 const ConstStmt *extent_cut(const BinaryOpStmt &op) {
   if ((op.op_type != BinaryOpType::cmp_ge && op.op_type != BinaryOpType::cmp_lt) ||
@@ -726,15 +753,37 @@ class UnifiedModule final : public aot::Module {
         bind(path);
     }
     if (auto found = first_dispatch_counts_.find(kernel.name); found != first_dispatch_counts_.end()) {
-      // Keep the first fixed launch just as before. When the caller also uses
-      // other lengths, one dynamic CPU loop serves all of those bindings.
-      for (auto &[path, first] : found->second) {
+      auto &counts = found->second;
+      // An immutable Vulkan archive can supply a cached shader without
+      // rebuilding source IR. Only ask for the typed proof once a second
+      // count would otherwise require a distinct shader.
+      auto changed = [&] {
+        return std::any_of(counts.begin(), counts.end(), [&](const auto &entry) {
+          auto value = facts.find(entry.first);
+          return entry.second && value != facts.end() && value->second != *entry.second;
+        });
+      };
+      auto pending = pending_grids_.find(kernel.name);
+      if (pending != pending_grids_.end() && changed()) {
+        const auto proven = pending->second();
+        pending_grids_.erase(pending);
+        for (auto it = counts.begin(); it != counts.end();) {
+          if (!proven.count(it->first))
+            it = counts.erase(it);
+          else
+            ++it;
+        }
+      }
+      // Retain the first Vulkan grid as a whole. Mixing individual fixed
+      // and dynamic axes would form a Cartesian product of shader variants.
+      const bool dynamic_grid = arch() == Arch::vulkan && changed();
+      for (auto &[path, first] : counts) {
         auto value = facts.find(path);
         if (value == facts.end())
           continue;
         if (!first)
           first = value->second;
-        else if (*first != value->second)
+        else if (dynamic_grid || *first != value->second)
           facts.erase(value);
       }
     }
@@ -984,16 +1033,32 @@ class UnifiedModule final : public aot::Module {
   std::unique_ptr<aot::Kernel> deferred(const std::string &name, Kernel &kernel,
                                         const CompileConfig &cfg, ArrayPaths proven) {
     const auto &caps = runtime_.get().get_caps();
-    auto load_layouts = [this, name, cfg] {
+    auto read_generic = [this, name, products = library_->product_mode(cfg)](bool &needs_binding) {
       auto &program = runtime_.get_unified_compiler();
       const auto &target_caps = runtime_.get().get_caps();
       const auto signature = directory_.signature(name);
-      bool needs_binding = false;
-      auto generic = LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
+      return LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
           signature, {}, target_caps, [this](const std::string &digest) { return directory_.unit(digest); },
           storage(name), directory_.absent_inputs(name), &needs_binding, directory_.identity(name),
-          directory_.bindings(name), library_->product_mode(cfg));
-      return program.unified_kernel_affine_arguments(cfg, target_caps, *generic);
+          directory_.bindings(name), products);
+    };
+    if (arch() == Arch::vulkan && first_dispatch_counts_.count(name)) {
+      pending_grids_[name] = [read_generic, cfg] {
+        bool needs_binding = false;
+        auto source = read_generic(needs_binding);
+        if (needs_binding)
+          return DispatchPaths{};
+        const auto extents = gpu_dispatch_extents(*source, cfg);
+        if (extents.empty())
+          return DispatchPaths{};
+        return collect_dispatch_paths(source->ir->as<Block>(), extents, [](Stmt *) {});
+      };
+    }
+    auto load_layouts = [this, read_generic, cfg] {
+      bool needs_binding = false;
+      auto generic = read_generic(needs_binding);
+      return runtime_.get_unified_compiler().unified_kernel_affine_arguments(
+          cfg, runtime_.get().get_caps(), *generic);
     };
     if (launcher_) {
       LLVM::KernelCallContract abi;
@@ -1155,7 +1220,10 @@ class UnifiedModule final : public aot::Module {
             const int rank = it->second.total_dim - it->second.element_shape.size();
             for (int axis : array.axes) {
               TI_ERROR_IF(axis < 0 || axis >= rank, "Invalid unified array axis");
-              reads.insert({slot, TypeFactory::SHAPE_POS_IN_NDARRAY, axis});
+              std::vector<int> path{slot, TypeFactory::SHAPE_POS_IN_NDARRAY, axis};
+              reads.insert(path);
+              if (axis == 0 && !cfg.debug && ports.prove_strides)
+                first_dispatch_counts_[name].try_emplace(path);
             }
             bool supported = ports.prove_strides;
             for (const auto &[ndim, grad, affine] : array.addresses) {
@@ -1177,22 +1245,15 @@ class UnifiedModule final : public aot::Module {
       if (!needs_bound_device && absent.empty()) {
         if (arch_is_cpu(arch()))
           dispatch_extents = cpu_dispatch_extents(kernel->ir->as<Block>());
-        else if (arch() == Arch::cuda)
-          dispatch_extents = cuda_dispatch_extents(*kernel, cfg);
+        else if (arch() == Arch::cuda || arch() == Arch::vulkan)
+          dispatch_extents = gpu_dispatch_extents(*kernel, cfg);
       }
-      std::set<std::vector<int>> dispatch_paths, other_extents;
-      irpass::analysis::gather_statements(kernel->ir.get(), [&](Stmt *stmt) {
+      auto observe = [&](Stmt *stmt) {
         if (auto *arg = stmt->cast<ArgLoadStmt>()) {
-          if (!arg->is_ptr && arg->ret_type == PrimitiveType::i32) {
+          if (!arg->is_ptr && arg->ret_type == PrimitiveType::i32)
             reads.insert(arg->arg_id);
-            if (!dispatch_extents.empty() && arg->arg_id.size() > 1)
-              other_extents.insert(arg->arg_id);
-          }
         } else if (auto *extent = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
-          auto path = shape_path(*extent);
-          if (!dispatch_extents.empty())
-            (dispatch_extents.count(stmt) ? dispatch_paths : other_extents).insert(path);
-          reads.insert(std::move(path));
+          reads.insert(shape_path(*extent));
         } else if (auto *ptr = stmt->cast<ExternalPtrStmt>(); ptr && arch() == Arch::vulkan) {
           // Array addressing introduces descriptor loads in target codegen,
           // after the portable IR's explicit argument loads were specialized.
@@ -1204,8 +1265,9 @@ class UnifiedModule final : public aot::Module {
         } else if (auto *base = stmt->cast<ExternalTensorBasePtrStmt>()) {
           note_descriptor(base->arg_id, base->is_grad);
         }
-        return false;
-      });
+      };
+      const auto dispatch_paths =
+          collect_dispatch_paths(kernel->ir->as<Block>(), dispatch_extents, observe);
       // Texture extents and descriptor metadata are not ndarray shape facts.
       for (auto it = reads.begin(); it != reads.end();) {
         const auto &path = *it;
@@ -1234,13 +1296,11 @@ class UnifiedModule final : public aot::Module {
           extent_cuts_.erase(name);
       }
       // Preserve lazy materialization even when all shape reads are
-      // launch inputs. CUDA already evaluates them for each bound grid.
+      // launch inputs. GPU tasks already evaluate them for each bound grid.
       const bool defer = needs_bound_device || !reads.empty() ||
                          !layout_reads.empty() || descriptor_reads_.count(name);
       for (const auto &path : dispatch_paths) {
-        if (other_extents.count(path))
-          continue;
-        if (arch() == Arch::cuda)
+        if (!arch_is_cpu(arch()))
           reads.erase(path);
         else
           first_dispatch_counts_[name].try_emplace(path);
@@ -1295,6 +1355,7 @@ class UnifiedModule final : public aot::Module {
   std::atomic<bool> used_{false};
   std::map<std::string, std::set<std::vector<int>>> specialization_reads_;
   std::map<std::string, ExtentCuts> extent_cuts_;
+  std::map<std::string, std::function<DispatchPaths()>> pending_grids_;
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;
   std::map<std::string, std::set<std::vector<int>>> layout_reads_;
   std::map<std::string, std::set<std::vector<int>>> descriptor_reads_;
