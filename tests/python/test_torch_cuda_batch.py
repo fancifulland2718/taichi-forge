@@ -121,6 +121,14 @@ def test_torch_shape_cache_rebinds_all_slots_and_guards_hits():
         launch([(assign, (src, 1, 3.0, out, 7))])
         torch.testing.assert_close(out, 3 * src[:32, 1].view_as(out) + 43)
         assert cached.hits == 3
+        # The older specialization is still usable with new pointers.
+        call(8, 4, 36, 0, 3)
+        call(8, 4, 36, 1, 5)
+        assert cached.hits == 5
+        # A third extent evicts the least recently used signature.
+        call(4, 8, 36, 1, 6)
+        call(8, 4, 36, 0, 7)
+        assert cached.hits == 5
     ti.reset()
     ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
     call(4, 8, 32, 0, 5)

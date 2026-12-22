@@ -89,7 +89,7 @@ py::object collective_write_slots(Program &program, Kernel &kernel) {
   return writes;
 }
 
-// Cache just the canonical shape bytes of the last all-Torch invocation.
+// Keep two canonical, address-free layouts for alternating frame sizes.
 // Always create a fresh context with its own definition lease. The ordinary
 // setter generates the template with null pointers, before scalar binding.
 // This object never retains a Tensor, device address, context or Kernel.
@@ -112,13 +112,23 @@ class TorchCudaArrayLayout {
     auto &kernel = compiled.cast<Kernel &>();
     auto ctx = kernel.make_launch_context();
     auto *buffer = ctx.get_context().arg_buffer;
-    bool hit = previous_ && previous_().is(compiled) &&
-               bytes_.size() == ctx.arg_buffer_size;
-    for (size_t i = 0; hit && i < arrays.size(); ++i)
-      hit = shapes_[i] == std::get<2>(arrays[i]);
-
+    const auto matches = [&](const Entry &entry) {
+      if (!entry.kernel || !entry.kernel().is(compiled) ||
+          entry.bytes.size() != ctx.arg_buffer_size)
+        return false;
+      for (size_t i = 0; i < arrays.size(); ++i) {
+        if (entry.shapes[i] != std::get<2>(arrays[i]))
+          return false;
+      }
+      return true;
+    };
+    bool hit = matches(recent_);
+    if (!hit && matches(other_)) {
+      std::swap(recent_, other_);
+      hit = true;
+    }
     if (hit) {
-      std::memcpy(buffer, bytes_.data(), bytes_.size());
+      std::memcpy(buffer, recent_.bytes.data(), recent_.bytes.size());
       ++hits_;
     } else {
       std::vector<std::vector<int64>> shapes;
@@ -129,11 +139,10 @@ class TorchCudaArrayLayout {
         shapes.push_back(shape);
       }
       // Publish only after all ranks and indexing limits were checked.
-      py::weakref previous(compiled);
-      std::vector<char> bytes(buffer, buffer + ctx.arg_buffer_size);
-      shapes_ = std::move(shapes);
-      bytes_ = std::move(bytes);
-      previous_ = std::move(previous);
+      Entry next{py::weakref(compiled), std::move(shapes),
+                 std::vector<char>(buffer, buffer + ctx.arg_buffer_size)};
+      other_ = std::move(recent_);
+      recent_ = std::move(next);
     }
     for (size_t i = 0; i < arrays.size(); ++i) {
       const auto ptr = std::get<0>(arrays[i]);
@@ -153,9 +162,12 @@ class TorchCudaArrayLayout {
  private:
   uint64 hits_{0};
   std::vector<std::vector<int>> slots_, data_, grad_;
-  std::vector<std::vector<int64>> shapes_;
-  std::vector<char> bytes_;
-  py::object previous_;
+  struct Entry {
+    py::object kernel;  // Weak reference to the exact compiled specialization.
+    std::vector<std::vector<int64>> shapes;
+    std::vector<char> bytes;
+  };
+  Entry recent_, other_;
 };
 
 void check_torch_context(int ordinal) {
