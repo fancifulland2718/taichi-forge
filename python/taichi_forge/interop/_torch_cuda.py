@@ -73,6 +73,7 @@ def capabilities():
         "submission_call": True,
         "device_query": True,
         "worker_apply": True,
+        "worker_readback": True,
         "worker_join": True,
         "worker_join_reads": True,
         "worker_forge_inputs": _can_export(),
@@ -273,10 +274,14 @@ def _check_forge_result(result, multiple, targets, destinations, scope):
 class _WorkerCall:
     """An apply submission. Failed calls keep their loans until group exit."""
 
-    __slots__ = ("inputs", "reads", "sources", "writes", "outputs", "results", "stream", "event", "index", "native")
+    __slots__ = (
+        "inputs", "reads", "sources", "writes", "outputs", "results",
+        "stream", "event", "index", "native", "host_only", "__weakref__",
+    )
 
     def __init__(self, sources, native):
         self.native = native
+        self.host_only = False
         self.inputs = ExitStack()
         self.writes = ExitStack()
         self.sources = sources
@@ -390,6 +395,32 @@ class _TorchCudaWorkers:
         on non-default streams with torch_cuda_access or a pipeline.
         This does not order hidden work or preserve values for backward.
         """
+        return self._apply(stream, operation, inputs, out, None)
+
+    def readback(self, stream, operation, *inputs, reader=None, pack=True, as_values=False):
+        """Submit a read-only worker operation whose results go only to the host.
+
+        Use apply's input rules. Return fresh detached, compact CUDA tensors
+        accepted by torch_cuda_readback, as one tensor or a nonempty tuple.
+        Copy on the worker or pass a separate reader stream. The caller need
+        not join device results or retain the inputs. Do not use hidden
+        aliases of the results outside the operation.
+
+        Successful ticket.wait() between submissions on the group's thread
+        releases this call's input guards. For earlier reuse, join_reads()
+        orders the producer without waiting for a separate reader. A failed
+        submission may still hold inputs until exit. Outstanding tickets
+        remain valid after exit. Polling alone does not release guards.
+        """
+        import torch
+
+        if reader is not None and (not isinstance(reader, torch.cuda.Stream) or reader.device != self._owner.device):
+            raise TypeError("Expected a reader stream on the worker group's device")
+        if type(pack) is not bool or type(as_values) is not bool:
+            raise TypeError("pack and as_values must be bools")
+        return self._apply(stream, operation, inputs, None, (reader, pack, as_values))
+
+    def _apply(self, stream, operation, inputs, out, transfer):
         import torch
 
         def storage(tensor):
@@ -477,18 +508,43 @@ class _TorchCudaWorkers:
                     # Empty tensors still need an unambiguous pending call.
                     if id(tensor) in self._pending or self._sources.overlaps(*bounds) or self._outputs.overlaps(*bounds):
                         raise ValueError("Worker operations must return fresh storage")
-                call.writes.enter_context(_torch_saved.external_access((), outputs))
-                for tensor in outputs:
-                    tensor.record_stream(self._owner)
-            call.outputs = ranges
-            for bounds in ranges:
-                self._outputs.acquire(*bounds)
+                if transfer is None:
+                    call.writes.enter_context(_torch_saved.external_access((), outputs))
+                    for tensor in outputs:
+                        tensor.record_stream(self._owner)
+            if transfer is None:
+                call.outputs = ranges
+                for bounds in ranges:
+                    self._outputs.acquire(*bounds)
         call.stream = stream.cuda_stream
         call.event = (
             self._native_events.get(call.stream) if stream == self._owner and native else self._events.get(call.stream)
         )
         self._submitted += 1
         call.index = self._submitted
+        if transfer is not None:
+            # The input loan ends at production. Only the fresh Torch
+            # results reach the copy stream, where readback records their
+            # allocator use. No pending device result escapes this call.
+            reader, pack, as_values = transfer
+            if reader is None:
+                reader = stream
+            self._busy = True
+            try:
+                with torch.cuda.stream(reader):
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("CUDA workers do not support CUDA Graph capture")
+                    if reader != stream:
+                        # A worker running on the owner may have needed
+                        # no return edge at all.
+                        ready = call.event if call.event is not None else stream.record_event()
+                        reader.wait_event(ready)
+                    ticket = torch_cuda_readback(outputs, pack=pack, as_values=as_values)
+                ticket._worker = ref(self), ref(call)
+                call.host_only = True
+                return ticket
+            finally:
+                self._busy = False
         call.results = outputs
         # The call keeps the actual objects alive until their ids are retired.
         for tensor in outputs:
@@ -559,7 +615,7 @@ class _TorchCudaWorkers:
             selected = [
                 call for call in self._calls if any(_torch_saved._overlaps(bounds, targets) for bounds in call.reads)
             ]
-        if any(not call.results for call in selected):
+        if any(not call.results and not call.host_only for call in selected):
             raise RuntimeError("A failed worker call still reads this buffer. Exit the group first.")
         self._wait_for_calls(selected)
         for call in selected:
@@ -572,6 +628,24 @@ class _TorchCudaWorkers:
         call.sources = call.reads = ()
         call.inputs.close()
         call.native = ()
+        if call.host_only:
+            del self._calls[call]
+            call.close()
+
+    def _complete_readback(self, call):
+        # The copy is known complete, even if the owner never joined.
+        # Do not retire any later worker submission or sibling's guards.
+        if call in self._calls:
+            self._busy = True
+            try:
+                key = call.stream
+                if call.event is not None:
+                    for events in (self._events, self._native_events):
+                        if events.get(key) is call.event:
+                            del events[key]
+                self._release_reads(call)
+            finally:
+                self._busy = False
 
     def _wait_for_calls(self, selected):
         # Select by submission order, irrespective of result order. An earlier
@@ -922,6 +996,7 @@ class _CudaReadback:
         self._as_values = as_values
         self._packed_bytes = host.nbytes if packed else 0
         self._copies = copies
+        self._worker = None
         self._prefix = None
         if pipeline is not None and pipeline._loans:
             # The copy follows this stage and the events its stream has
@@ -966,6 +1041,14 @@ class _CudaReadback:
             else:
                 chunks = host.split(self._sizes)
                 self._result = tuple(chunk.view(shape) for chunk, shape in zip(chunks, self._shapes))
+        if self._worker is not None:
+            group, submission = self._worker
+            workers, call = group(), submission()
+            if workers is None or call is None or workers._thread is None:
+                self._worker = None
+            elif workers._thread == get_ident() and not workers._busy and workers._generation == impl.runtime_generation():
+                workers._complete_readback(call)
+                self._worker = None
         if self._prefix is not None:
             owner, thread, generation, seen = self._prefix
             order = owner()
