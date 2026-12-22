@@ -177,3 +177,70 @@ def test_mixed_results_keep_original_import_and_independent_versions():
             pipe.apply(torch.square, stale)
         stale.close()
     torch.testing.assert_close(owner, torch.full_like(owner, 20))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_split_cotangent_hands_off_only_the_borrowed_rows():
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["strided_result_subviews"]
+    worker, monitor = torch.cuda.Stream(), torch.cuda.Stream()
+    x, y = [torch.ones(64, device="cuda", requires_grad=True) for _ in range(2)]
+    out = torch.empty_like(x)
+    for step in (1, 2):
+        pool = torch.full((2, 64 * step + 8), -1.0, device="cuda")
+        late = pool[:, : 64 * step : step]
+        late[0].fill_(2)
+        late[1].fill_(3)
+        with ti.interop.torch_cuda_pipeline(allow_strided=True) as engine:
+            with ti.interop.torch_cuda_pipeline(share=engine, allow_strided=True) as model:
+                with torch.cuda.stream(worker), model.access(reads=(x, y)):
+                    with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+                        result = torch.stack((y, x - y.square()))
+                token = ti.interop.defer_torch_cuda_read(late, allow_strided=True)
+                with torch.cuda.stream(worker), saves.consume(pipeline=model, reads=(token,)):
+                    ga, gb = torch.autograd.grad(result, (x, y), grad_outputs=token.tensor)
+                    assert ga.data_ptr() == late[1].data_ptr()
+                    first, second, diagnostic = model.defer_results(ga, gb, ga)
+                model.return_only(first, second)
+            del ga, gb
+            assert token.closed and not diagnostic.overlaps(pool[0])
+            engine.launch_batch([(_fill, (pool[0], -5.0))])
+            if step == 2:
+                with pytest.raises(BufferError, match="compact"):
+                    engine.launch_batch([(_add, (first, second, out))])
+                assert not first.closed and not second.closed
+            packed = engine.launch_batch([(_add, (first, second, out))], pack_inputs=step == 2)
+            assert packed == (out.nbytes if step == 2 else None)
+            with pytest.raises(RuntimeError, match="deferred"):
+                engine.launch_batch([(_fill, (pool[1], -5.0))])
+            with torch.cuda.stream(monitor):
+                check = engine.apply(torch.square, diagnostic)
+            engine.launch_batch([(_fill, (pool[1], -5.0))])
+        assert out.eq(-1).all() and check.eq(9).all() and pool.eq(-5).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_strided_subview_requires_element_coverage_before_reserving_any_result():
+    torch = _torch()
+    data = torch.arange(96, device="cuda", dtype=torch.float32)
+    rows = data.view(6, 16)[1:5, 2:12:2]
+    crop = rows[1::2, 1:].t().unsqueeze(0).expand(2, -1, -1)
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        with pipe.access(reads=(rows,)):
+            for bad in (
+                data[19:22:2],  # holes inside the first row
+                data[26:37:2],  # starts and ends in bounds but crosses padding
+                data.as_strided((3, 3), (4, 2), 18),  # axes individually fit, their sum does not
+                data[2:10:2],
+                torch.from_dlpack(rows[1, 1:]),
+                rows[1].view(torch.int32),
+            ):
+                with pytest.raises(ValueError, match="covered"):
+                    pipe.defer_results(crop, bad)
+        assert pipe.write_status(data) != "protected"
+        with pipe.access(reads=(rows,)):
+            selected, diagonal = pipe.defer_results(crop, rows.diagonal())
+        with pipe.access(reads=(selected, diagonal)) as (a, b):
+            assert a.stride() == crop.stride() and a.data_ptr() == crop.data_ptr()
+            assert b.data_ptr() == rows.data_ptr()
+        assert selected.closed and diagonal.closed

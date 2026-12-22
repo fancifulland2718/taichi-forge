@@ -66,6 +66,7 @@ def capabilities():
         "strided_torch_stages": True,
         "pipeline_publish": True,
         "deferred_results": True,
+        "strided_result_subviews": True,
         "pipeline_write_status": True,
         "shared_pipeline_order": True,
         "pipeline_return_only": True,
@@ -854,12 +855,34 @@ def _covers_result(source, result):
         lo, hi = _torch_saved.span(result)
         return begin <= lo and hi <= end
 
-    # A strided span can have holes. Permutation, singleton and broadcast
-    # axes preserve the set of addressed elements. Decline other layouts.
+    # Byte spans alone include holes. Prove each result index maps to an
+    # in-bounds source index, using element offsets in their common storage.
     def axes(tensor):
-        return sorted((n, s) for n, s in zip(tensor.shape, tensor.stride()) if n > 1 and s)
+        return sorted(((s, n) for n, s in zip(tensor.shape, tensor.stride()) if n > 1 and s), reverse=True)
 
-    return source.data_ptr() == result.data_ptr() and axes(source) == axes(result)
+    offset = result.storage_offset() - source.storage_offset()
+    if offset < 0:
+        return False
+    source_axes, result_axes = axes(source), axes(result)
+    if not offset and source_axes == result_axes:
+        return True
+
+    # Represent the origin and each result step as nonnegative advances
+    # along source axes. All coordinates are maximal at the far corner.
+    # A greedy decomposition may fail for exotic layouts. Never guess.
+    remaining = [size - 1 for _, size in source_axes]
+    advances = [(offset, 1)] + [(stride, size - 1) for stride, size in result_axes]
+    for step, repeats in advances:
+        for i, (stride, _) in enumerate(source_axes):
+            advance, step = divmod(step, stride)
+            remaining[i] -= advance * repeats
+            if remaining[i] < 0:
+                return False
+            if not step:
+                break
+        if step:
+            return False
+    return True
 
 
 class _PipelineOrder:
