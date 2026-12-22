@@ -918,11 +918,42 @@ with torch.cuda.stream(torch.cuda.default_stream()):
     torch.testing.assert_close(grad, torch.full_like(image, 4))
 ```
 
-- 使用同一设备上由 Torch 分配器管理的步幅型 CUDA 张量。只读传入的输入，在工作流上返回新分配的单个张量或非空张量元组。交接不额外整理或克隆数据。接口拒绝不可调整大小的存储及已知输入的别名。能调整大小本身无法证明所有权和新分配。外部存储、预分配输出或别名可用 `on` 加外层访问声明，并保留所有者。
-- 等待事件只能约束执行顺序，分配器仍需知道另一条流何时读完。`apply` 为输入登记工作流，为结果登记调用流，均使用 `record_stream`。在交接前持续保留张量，对经过检查的访问保留输入读和待完成的输出写。算子抛错时也会接回已提交的工作，输入保护持续到退出组。
+- 使用同一设备上由 Torch 分配器管理的步幅型 CUDA 张量或下文的 Forge 数组。只读传入的输入，在工作流上返回新分配的单个张量或非空张量元组。交接不额外整理或克隆数据。接口拒绝不可调整大小的 Torch 张量及已知输入的别名。能调整大小本身无法证明所有权和新分配。外部存储、预分配输出或别名可用 `on` 加外层访问声明，并保留所有者。
+- 等待事件只能约束执行顺序，分配器仍需知道另一条流何时读完。`apply` 为 Torch 输入登记工作流，为结果登记调用流，均使用 `record_stream`。在交接前持续保留张量，对经过检查的访问保留输入读和待完成的输出写。算子抛错时也会接回已提交的工作，输入保护持续到退出组。
 - 保持存储绑定不变。退出组或如下文所示显式接回后，才可在进入组的流上使用结果。其他流、隐藏访问、后续晚读及单独反向所需的保存值仍须另行交接与保护。无法拦截直接的 Torch 写入。
 
 运行 `python benchmarks/torch_cuda_worker_results.py`，再加 `--reverse` 重跑，比较两份梯度反馈给 Forge 时的单流、固定事件、`on` 和 `apply`。
+
+### 在工作流上读取 Forge 数组
+
+当 `torch_cuda` 提供方的 `worker_forge_inputs` 为真时，可将能导出且不带 Forge 梯度的稠密 CUDA `ti.ndarray` 直接传给 `apply`。算子收到共享同一存储的 Torch 张量，只允许读取。即使已有 `torch_cuda_view`，这里也要传数组本身。单独的包装张量无法证明谁负责释放存储，接口也不会隐式转成 Torch 自有存储。
+
+```python
+@ti.kernel
+def fill_worker_input(x: ti.types.ndarray(ti.f32, 1), value: ti.f32):
+    for i in x:
+        x[i] = value
+
+
+slot = ti.ndarray(ti.f32, 32)
+fill_worker_input(slot, 3.0)
+owner, worker = torch.cuda.Stream(), torch.cuda.Stream()
+with torch.cuda.stream(owner):
+    with ti.interop.torch_cuda_workers() as group:
+        squared = group.apply(worker, torch.square, slot)
+        matched = group.join_reads(slot)
+        assert matched == 1
+        with torch.cuda.stream(torch.cuda.default_stream()):
+            fill_worker_input(slot, 7.0)
+        group.join(squared)
+    torch.testing.assert_close(squared, torch.full_like(squared, 9))
+```
+
+工作流等候调用流和 Forge 默认流上此前的工作。接回读取、接回结果或退出组时，组将相应读取排在两条流的后续工作之前，并保留分配直到完成交接。流重合时复用已有顺序。即使同一工作流稍后还提交了纯 Torch 调用，Forge 也可单独接回前面的数组读取。正常交接使用设备事件。接回失败时保留借用，可重试。记录事件失败或退出组时最终交接失败，可能需要主机等待，再抛出异常。
+
+即使算子内部切片，也按整个数组声明读取。需要更细粒度时可在流水线显式声明视图。`join_reads` 只解除命中的组内读取。复用时仍要使用受检写入。另做反向时在工作流上用 `torch_cuda_saved_group(protect=True)` 保护保存值。互不重叠的 Torch 视图也可能共用版本计数，对一处原地修改可能使另一处的后续反向失败。
+
+运行 `python benchmarks/torch_cuda_worker_results.py --native`，再加 `--reverse` 重跑，对照长期持有别名和每步显式克隆的成本。峰值只统计 Torch 分配器。
 
 ### 在工作流完成诊断前使用梯度
 

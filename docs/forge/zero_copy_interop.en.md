@@ -560,16 +560,16 @@ with torch.cuda.stream(torch.cuda.default_stream()):
     torch.testing.assert_close(grad, torch.full_like(image, 4))
 ```
 
-- Use strided Torch CUDA tensors on the same device, backed by the Torch
-  allocator. Read only the supplied inputs. Return one fresh tensor or a
+- Use Torch-owned strided CUDA tensors on the same device or pass
+  Forge arrays as described below. Read only the supplied inputs. Return one fresh tensor or a
   nonempty tuple of fresh tensors from this worker. No packing or cloning
-  is added. Nonresizable storage and known input aliases are rejected.
+  is added. Nonresizable Torch tensors and known input aliases are rejected.
   Resizability alone cannot prove ownership or freshness. For foreign
   storage, preallocated outputs or aliases use `on` with a declared
   enclosing access and retain the owner.
 - A wait orders execution. It cannot tell the allocator about the last
   read on a different stream. `apply` also calls `record_stream` for
-  inputs on the worker and results on the caller. It retains the tensors
+  Torch inputs on the worker and results on the caller. It retains the tensors
   through the join and reserves input reads and pending output writes
   against checked accesses. If the operation raises, preceding work still
   joins and the input reservation lasts until group exit.
@@ -582,6 +582,55 @@ with torch.cuda.stream(torch.cuda.default_stream()):
 Run `python benchmarks/torch_cuda_worker_results.py` and repeat with
 `--reverse` to compare single-stream execution, fixed events, `on` and
 `apply` for two gradients feeding a Forge update.
+
+### Reading a Forge array on a worker
+
+When `worker_forge_inputs` is true in the `torch_cuda` provider, pass an
+exportable dense CUDA `ti.ndarray` without Forge gradients directly to
+`apply`. The worker receives a read-only loan of the same bytes as a Torch
+tensor. Pass the array itself, including when you already have a
+`torch_cuda_view`. A standalone wrapper cannot establish who frees the
+allocation. There is no implicit conversion to Torch-owned storage.
+
+```python
+@ti.kernel
+def fill_worker_input(x: ti.types.ndarray(ti.f32, 1), value: ti.f32):
+    for i in x:
+        x[i] = value
+
+
+slot = ti.ndarray(ti.f32, 32)
+fill_worker_input(slot, 3.0)
+owner, worker = torch.cuda.Stream(), torch.cuda.Stream()
+with torch.cuda.stream(owner):
+    with ti.interop.torch_cuda_workers() as group:
+        squared = group.apply(worker, torch.square, slot)
+        matched = group.join_reads(slot)
+        assert matched == 1
+        with torch.cuda.stream(torch.cuda.default_stream()):
+            fill_worker_input(slot, 7.0)
+        group.join(squared)
+    torch.testing.assert_close(squared, torch.full_like(squared, 9))
+```
+
+The worker waits for preceding work on the caller and Forge default
+streams. A join or group exit orders the reader before subsequent work on
+both streams and retains the allocation through the handoff. Coincident
+streams share ordering. A later Torch-only call on that worker need not
+finish before Forge reuses the slot. Normal handoffs use device events.
+A failed join keeps the loans for retry. Failure to record or return a
+native read at exit can require a host wait before propagating the error.
+
+The whole array is declared even if the operation slices it. Use a
+pipeline with explicit views for finer ranges. `join_reads` releases only
+matched group reads. Use checked writes and protect separately saved
+values with `torch_cuda_saved_group(protect=True)` on the worker.
+Even disjoint Torch views can share a version counter, so an in-place
+change to one can invalidate a later backward through the other.
+
+Run `python benchmarks/torch_cuda_worker_results.py --native` to compare
+against cached aliases and an explicit clone per step. Repeat with
+`--reverse`. The reported peak covers the Torch allocator only.
 
 ### Using a gradient before the worker finishes a diagnostic
 

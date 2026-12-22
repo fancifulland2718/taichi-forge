@@ -5,6 +5,8 @@ a fresh gradient, consumed once on the caller. Compare fixed handoffs with
 worker groups, including the allocator records needed by the manual paths.
 With --tail-cycles, also queue a diagnostic behind one gradient. Each step
 finishes both the update and the diagnostic before reusing the slot.
+Use --native for a Forge prediction slot. Manual paths hold the exported
+view for the entire run. The copy control clones once per step.
 """
 
 import argparse
@@ -41,6 +43,7 @@ def main():
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--rounds", type=int, default=30)
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--native", action="store_true", help="predict into a Forge-owned CUDA array")
     parser.add_argument("--tail-cycles", type=int, help="add a diagnostic with this many CUDA sleep cycles")
     parser.add_argument("--trace-ready", action="store_true", help="also sample update and group completion separately")
     args = parser.parse_args()
@@ -59,20 +62,23 @@ def main():
     modes = ["direct", "events", "on", "apply"]
     if args.tail_cycles is not None:
         modes = ["events", "whole", "split", "join"]
+    elif args.native:
+        modes.append("copy")
     if args.reverse:
         modes.reverse()
 
-    def submit(mode, group, index, step, target):
+    def submit(mode, group, index, step, target, source):
         if mode == "direct":
             return gradient(slot, target)
         stream = pool[(index + step) % 2]
-        if mode in ("apply", "whole", "split", "join"):
-            return group.apply(stream, gradient, slot, target)
+        if mode in ("apply", "whole", "split", "join", "copy"):
+            return group.apply(stream, gradient, source, target)
         if mode == "events":
             stream.wait_event(ready)
         with group.on(stream) if group else torch.cuda.stream(stream):
             try:
-                slot.record_stream(stream)
+                if not args.native:
+                    slot.record_stream(stream)
                 target.record_stream(stream)
                 result = gradient(slot, target)
                 result.record_stream(owner)
@@ -83,11 +89,12 @@ def main():
 
     def step_once(mode, step, check):
         offset = (step % 4) / 16
-        ti.interop.launch_torch_batch([(predict, (state, slot, offset))])
+        ti.interop.launch_torch_batch([(predict, (state, prediction, offset))])
         if mode == "events":
             owner.record_event(ready)
-        with ti.interop.torch_cuda_workers() if mode in ("apply", "on") else nullcontext() as group:
-            a, b = (submit(mode, group, i, step, t) for i, t in enumerate(targets))
+        source = slot.clone() if mode == "copy" else prediction
+        with ti.interop.torch_cuda_workers() if mode in ("apply", "on", "copy") else nullcontext() as group:
+            a, b = (submit(mode, group, i, step, t, source) for i, t in enumerate(targets))
         if mode == "events":
             for event in done:
                 owner.wait_event(event)
@@ -107,14 +114,14 @@ def main():
         if stamps is not None:
             stamps[0].record(owner)
         offset = (step % 4) / 16
-        ti.interop.launch_torch_batch([(predict, (state, slot, offset))])
+        ti.interop.launch_torch_batch([(predict, (state, prediction, offset))])
         stream = pool[step % 2]
         if mode == "events":
             owner.record_event(ready)
         # A split schedule needs the two sets of consumers known in advance.
         with ti.interop.torch_cuda_workers() if mode in ("join", "split") else nullcontext() as outer:
             with ti.interop.torch_cuda_workers() if mode in ("whole", "split") else nullcontext(outer) as group:
-                a, b = (submit(mode, group, i, step, t) for i, t in enumerate(targets))
+                a, b = (submit(mode, group, i, step, t, prediction) for i, t in enumerate(targets))
                 if mode == "events":
                     # This stream already has the first gradient and its input.
                     with torch.cuda.stream(stream):
@@ -125,7 +132,7 @@ def main():
                             stream.record_event(tail)
                 else:
                     diagnostics = outer if mode == "split" else group
-                    metric = diagnostics.apply(stream, diagnostic, slot)
+                    metric = diagnostics.apply(stream, diagnostic, prediction)
                 if mode == "join":
                     group.join(b, a)
             if mode == "events":
@@ -164,7 +171,8 @@ def main():
         state = ti.ndarray(ti.f32, args.size)
         current = ti.interop.torch_cuda_view(state)
         initial = torch.linspace(-1, 1, args.size, device="cuda")
-        slot = torch.empty_like(initial)
+        prediction = ti.ndarray(ti.f32, args.size) if args.native else torch.empty_like(initial)
+        slot = ti.interop.torch_cuda_view(prediction) if args.native else prediction
         targets = torch.linspace(0, 1, 2 * args.size, device="cuda").view(-1, 2).unbind(1)
         expected = initial
         for step in range(args.steps):
@@ -179,6 +187,9 @@ def main():
         for mode, rows in samples.items():
             delta = median(a[0] - b[0] for a, b in zip(rows, samples["events"]))
             print(mode, "ms/step", median(t for t, _ in rows), "vs events", delta, "peak B", median(p for _, p in rows))
+
+        if args.native and args.tail_cycles is None:
+            print("copy control B/step", slot.nbytes)
 
         if args.trace_ready:
             # A separate pass keeps event recording out of the step timing.

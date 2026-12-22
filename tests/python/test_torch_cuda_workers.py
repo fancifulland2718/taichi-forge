@@ -719,3 +719,137 @@ def test_worker_accepts_only_proven_native_inputs_and_fresh_torch_outputs():
         with pytest.raises(RuntimeError, match="failed worker"):
             workers.join_reads(bank)
     torch.testing.assert_close(out, torch.full_like(out, 4))
+
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_native_input_join_retries_both_streams_after_failed_return(monkeypatch):
+    torch = _torch()
+    default = torch.cuda.default_stream()
+    owner, worker = torch.cuda.Stream(), torch.cuda.Stream()
+    x = ti.ndarray(ti.f32, 64)
+    alias = ti.interop.torch_cuda_view(x)
+    alias.fill_(3)
+    wait = torch.cuda.Stream.wait_event
+    calls = []
+
+    def fail_return(stream, event):
+        calls.append(stream)
+        if stream == default and len(calls) == 2:
+            raise LookupError("return to Forge")
+        wait(stream, event)
+
+    with torch.cuda.stream(owner), ti.interop.torch_cuda_workers() as group:
+        y = group.apply(worker, torch.square, x)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", fail_return)
+            with pytest.raises(LookupError, match="return to Forge"):
+                group.join(y)
+            with torch.cuda.stream(default):
+                with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(alias,)):
+                    pytest.fail("native storage released after partial join")
+            assert group.join_reads(x) == 1
+            group.join(y)
+            assert calls == [owner, default, owner, default]
+        with torch.cuda.stream(default):
+            alias.fill_(7)
+        torch.testing.assert_close(y, torch.full_like(y, 9))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_native_worker_saved_view_outlives_input_return():
+    torch = _torch()
+    side = torch.cuda.Stream()
+    bank = ti.ndarray(ti.f32, (2, 32))
+    alias = ti.interop.torch_cuda_view(bank)
+    alias.fill_(4)
+    w = torch.ones_like(alias[0], requires_grad=True)
+    groups = []
+
+    def forward(x, weights):
+        with ti.interop.torch_cuda_saved_group(protect=True) as saved:
+            groups.append(saved)
+            return (torch.from_dlpack(x[1]) * weights).sum()
+
+    @ti.kernel
+    def reset_all(x: ti.types.ndarray(ti.f32, 2)):
+        for i, j in x:
+            x[i, j] = -1
+
+    with ti.interop.torch_cuda_workers() as workers:
+        loss = workers.apply(side, forward, bank, w)
+        assert workers.join_reads(alias[0]) == 1
+        # Both rows share a Torch version counter. Leave it unchanged.
+        with ti.interop.torch_cuda_access(writes=(alias[0],)):
+            pass
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            ti.interop.launch_torch_batch([(reset_all, (bank,))])
+        workers.join(loss)
+    with torch.cuda.stream(side), groups[0].consume():
+        (grad,) = torch.autograd.grad(loss, w)
+        grad.record_stream(torch.cuda.default_stream())
+    ti.interop.launch_torch_batch([(reset_all, (bank,))])
+    torch.testing.assert_close(grad, torch.full_like(grad, 4))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_native_worker_failed_exit_drains_only_on_error(monkeypatch):
+    torch = _torch()
+    default = torch.cuda.default_stream()
+    owner, worker = torch.cuda.Stream(), torch.cuda.Stream()
+    x = ti.ndarray(ti.f32, 64)
+    ti.interop.torch_cuda_view(x).fill_(3)
+    sync = torch.cuda.Event.synchronize
+    wait = torch.cuda.Stream.wait_event
+    drained = []
+
+    def trace(event):
+        drained.append(event)
+        return sync(event)
+
+    def fail(stream, event):
+        if stream == default:
+            raise LookupError("final wait")
+        wait(stream, event)
+
+    monkeypatch.setattr(torch.cuda.Event, "synchronize", trace)
+    with torch.cuda.stream(owner):
+        with ti.interop.torch_cuda_workers() as workers:
+            workers.apply(worker, torch.square, x)
+        assert not drained
+        with pytest.raises(LookupError, match="final wait"), ti.interop.torch_cuda_workers() as workers:
+            workers.apply(worker, torch.square, x)
+            monkeypatch.setattr(torch.cuda.Stream, "wait_event", fail)
+    assert len(drained) == 1
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_native_worker_failed_record_drains_issuing_stream(monkeypatch):
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    x = ti.ndarray(ti.f32, 64)
+    ti.interop.torch_cuda_view(x).fill_(3)
+    sync = torch.cuda.Stream.synchronize
+    record = torch.cuda.Stream.record_event
+    drained = []
+
+    def trace(stream):
+        drained.append(stream)
+        return sync(stream)
+
+    def fail(stream, *args, **kwargs):
+        if stream == worker:
+            raise LookupError("worker record")
+        return record(stream, *args, **kwargs)
+
+    with ti.interop.torch_cuda_workers() as workers:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "synchronize", trace)
+            patch.setattr(torch.cuda.Stream, "record_event", fail)
+            with pytest.raises(LookupError, match="worker record"):
+                workers.apply(worker, torch.square, x)
+        assert drained == [worker]
+        with pytest.raises(RuntimeError, match="failed worker"):
+            workers.join_reads(x)
+    with ti.interop.torch_cuda_access(writes=(x,)):
+        pass
