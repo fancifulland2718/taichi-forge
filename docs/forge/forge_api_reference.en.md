@@ -3384,15 +3384,24 @@ reader keeps the producer live. For example, a grid probe may disappear
 while the grid clear after it still runs. Adding a solver read of the probe
 restores the reduction even when display requests stop.
 
-Ordinary `submit()` on flat native CUDA and Vulkan control graphs can
-also omit a separate probe segment outside control. Every dispatch in
-the segment must qualify. A reference in a condition, loop body or any
-branch keeps the producer live even on steps that bypass that branch.
-Segments containing mandatory writes, native actions and specialized
-recipes retain their original execution. Synchronous `run()` and telemetry
-submissions keep these external probe segments. In
-`execution_stats().segments`, an omitted reduction segment reports
-`snapshot_skipped` and zero compiled tasks.
+Ordinary `submit()` on flat native CUDA and Vulkan control graphs applies
+the same checks to individual dispatches outside control. A required
+history write, a private display reduction and an in-place clear can
+share one segment. On a step without capture, only the reduction can
+disappear. The write and clear run in source order. With capture, the
+reduction still reads the values before the clear. A reference to its
+result in any condition, loop body or branch keeps it live even when
+the step bypasses that branch. Native actions, specialized recipes,
+synchronous `run()` and telemetry submissions retain their original work.
+
+A mixed segment can retain a second recording and its argument storage.
+On CUDA, a joined conditional region keeps separate caches for the two
+command sequences so that requesting a snapshot does not split the
+original region. In `execution_stats().segments`, a fully omitted
+segment reports `snapshot_skipped` and zero compiled tasks. A partial
+segment keeps its logical dispatch count and reports the active path.
+Individual task counts can be unavailable when a single recording
+covers several segments.
 
 If the remaining commands use no private workspace, the default single
 automatic lane can skip acquisition on that step. The next capture still
