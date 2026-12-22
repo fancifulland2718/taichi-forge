@@ -737,6 +737,88 @@ def test_component_copy_coalesces_only_contiguous_selected_spans(tmp_path, monke
 
 
 @ti.data_oriented
+class _MixedCheckpoint:
+    def __init__(self, n):
+        self.n = n
+        builder = ti.FieldsBuilder()
+        scope = ti.experimental.ResourceScope(self, builder=builder, initialization="zero")
+        extent = scope.dim("n")
+        scope.left = scope.field(ti.i32, shape=extent)
+        scope.right = scope.field(ti.i32, shape=extent)
+        scope.grid = scope.field(ti.i32, shape=(extent, 2))
+        record = scope.dense(ti.i, extent)
+        scope.payload = scope.field(ti.i32, shape=extent, placement=record)
+        scope.guard = scope.field(ti.i32, shape=extent, placement=record)
+        self.tree = builder.finalize()
+
+    @ti.kernel
+    def step(self):
+        for i in self.left:
+            self.left[i] += self.right[i] + self.grid[i, 1] + self.payload[i] + self.guard[i]
+
+    def record(self, builder):
+        builder.dispatch(self.step)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_component_copy_keeps_independent_packed_children_in_mixed_roots(tmp_path, monkeypatch):
+    import json
+    from contextlib import ExitStack, closing
+
+    from taichi_forge_runtime.aot._component import _copy_spans
+
+    model = _MixedCheckpoint(3)
+    compiled = ti.aot.Component.from_owner(model).compile_graph(model.record)
+    artifact = ti.aot.Module()
+    compiled.export(artifact, "state")
+    path = tmp_path / "mixed.tcm"
+    artifact.archive(str(path))
+    cuda = ti.cfg.arch == ti.cuda
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime("cuda" if cuda else "cpu"))
+        module = enter(rt.load_module(path))
+        domain = enter(rt.execution_domain(capacity=4, instance_capacity=4)) if cuda else None
+        code = module.component("state")
+        a, b, c = [enter(code.instantiate(dict(n=n))) for n in (7, 7, 13)]
+        assert len(a._groups) == 1
+        data = dict(right=b"r" * 28, grid=b"g" * 56, left=b"l" * 28)
+        a.initialize(data)
+        plans = []
+        prepare = module.prepare_execution
+
+        def record(plan, arguments, **options):
+            plans.append((len(arguments), len(json.loads(plan.to_json())["operations"])))
+            return prepare(plan, arguments, **options)
+
+        monkeypatch.setattr(module, "prepare_execution", record)
+        for target in (b, c):
+            initial = {k: b"z" * target.resource(k).nbytes for k in (*data, "payload", "guard")}
+            target.initialize(initial)
+            with target.prepare_copy_from(a, data, execution_domain=domain) as move:
+                move.initialize()
+                with closing(move.submit()) as ticket:
+                    ticket.wait()
+                expected = {k: data.get(k, b"") + v[len(data.get(k, b"")):] for k, v in initial.items()}
+                assert target.read_resources(initial) == expected
+        assert plans == [(4, 2), (4, 3)]
+        with pytest.raises(RuntimeError, match="packed storage"):
+            c.prepare_copy_from(a, [*data, "payload"], execution_domain=domain)
+        # An opaque selector or a partial projection of the same child must
+        # not be reordered with two otherwise eligible full children.
+        pairs = [(code.contract["resources"][key]["paths"], a.resource(key), b.resource(key))
+                 for key in ("left", "right")]
+        assert _copy_spans(pairs) is not None
+        for paths in (None, [pairs[0][0][0], pairs[1][0][0]]):
+            assert _copy_spans([*pairs, (paths, a.resource("grid"), b.resource("grid"))]) is None
+        with c.prepare_copy_from(a, data, execution_domain=domain) as move:
+            move.initialize()
+            a.resource("left").close()
+            with pytest.raises(RuntimeError, match="closed"):
+                move.submit()
+
+
+@ti.data_oriented
 class _SelectedState:
     def __init__(self, n):
         self.n = n

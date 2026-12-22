@@ -848,16 +848,30 @@ def _copy_spans(pairs):
         return None
     source = pairs[0][1]._group_owner
     target = pairs[0][2]._group_owner
-    before = source._flat_spans((paths, old) for paths, old, _ in pairs)
-    if before is None:
+    spans, separate = [], []
+    for paths, old, new in pairs:
+        if not paths or getattr(new, "_group_owner", None) is not target:
+            # Schema selectors have no direct root path to compare.
+            return None
+        before = source._flat_span(paths, old)
+        after = target._flat_span(paths, new) if before else None
+        if after is None:
+            separate.append((paths, old, new))
+        else:
+            spans.append((before, after, paths[0][0]))
+    if len(spans) < 2:
         return None
-    after = target._flat_spans((paths, new) for paths, _, new in pairs)
-    if after is None:
-        return None
+    if separate:
+        # A projection may select multiple descendants. Never reorder
+        # across another selection of the same root child, even when
+        # that selection could not itself be represented as a byte run.
+        children = {child for _, _, child in spans}
+        if any(not path or path[0] in children for paths, _, _ in separate for path in paths):
+            return None
     # The two instances own distinct roots. Reorder only whole, disjoint
     # children. A gap on either side (including a grown tail) ends a run.
     runs = []
-    for (src, size), (dst, capacity) in sorted(zip(before, after)):
+    for (src, size), (dst, capacity), _ in sorted(spans):
         if size > capacity:
             return None
         if runs:
@@ -868,7 +882,7 @@ def _copy_spans(pairs):
                 runs[-1] = (x, y, length + size)
                 continue
         runs.append((src, dst, size))
-    return source._byte_binding(), target._byte_binding(), runs
+    return source._byte_binding(), target._byte_binding(), runs, separate
 
 
 class _BindingUse:
@@ -1171,7 +1185,7 @@ class ComponentInstance:
         for key in selected:
             array = self._resources[key]
             group = getattr(array, "_group_owner", None)
-            if group is None or group._flat_spans([(resources[key].get("paths"), array)]) is None:
+            if group is None or group._flat_span(resources[key].get("paths"), array) is None:
                 return False
         try:
             return runtime.fault_snapshot().first_fault is None
@@ -1378,18 +1392,18 @@ class ComponentInstance:
             members = []
             for pairs in groups.values():
                 compact = _copy_spans(pairs)
-                if compact is None:
-                    for _, old, new in pairs:
-                        src, dst = bind(old, new)
-                        operations.append(dict(kind="copy", source=src, destination=dst))
-                else:
-                    old_root, new_root, runs = compact
+                separate = pairs
+                if compact is not None:
+                    old_root, new_root, runs, separate = compact
                     src, dst = bind(old_root, new_root)
                     for offset, destination, size in runs:
                         operations.append(dict(kind="copy", source=src, destination=dst,
                                                source_offset=offset, destination_offset=destination,
                                                size_bytes=size))
                     members.extend(array for _, old, new in pairs for array in (old, new))
+                for _, old, new in separate:
+                    src, dst = bind(old, new)
+                    operations.append(dict(kind="copy", source=src, destination=dst))
 
             plan = ExecutionPlan(operations, constraints=constraints)
             call = component._module.prepare_execution(plan, bindings, execution_domain=execution_domain)

@@ -104,37 +104,23 @@ class DenseSNodeGroup:
     def nbytes(self):
         return self._memory.size
 
-    def _flat_spans(self, members):
-        """Recognize whole flat Dense children from the native layout only.
-
-        Each selected field must occupy its own complete cell in lane
-        order. Higher ranks, projections, padding inside a cell and
-        interleaved fields stay on the native per-member validation path.
-        """
-        if self.nbytes > 0xffffffff:
+    def _flat_span(self, paths, array):
+        """Prove one complete, packed Dense child in native lane order."""
+        if self.nbytes > 0xffffffff or not paths or len(array.shape) > 1 or len(paths[0]) != 2:
             return None
-        layout = self._memory.layout
         self._memory._check()
-        roots = layout.flat_children
-        if roots is None:
+        array._memory._check()
+        roots = self._memory.layout.flat_children
+        child = paths[0][0]
+        if (roots is None or child < 0 or child >= len(roots) or roots[child] is None
+                or paths != [[child, lane] for lane in range(len(paths))]):
             return None
-        spans = []
-        for paths, array in members:
-            array._memory._check()
-            if not paths or len(array.shape) > 1 or len(paths[0]) != 2:
-                return None
-            child = paths[0][0]
-            if paths != [[child, lane] for lane in range(len(paths))]:
-                return None
-            if child < 0 or child >= len(roots) or roots[child] is None:
-                return None
-            shape, lanes, width, offset = roots[child]
-            if shape != array.shape or lanes != len(paths) or width != _dtype(array.dtype)[2]:
-                return None
-            if offset < 0 or not array.nbytes or offset + array.nbytes > self.nbytes:
-                return None
-            spans.append((offset, array.nbytes))
-        return spans
+        shape, lanes, width, offset = roots[child]
+        if shape != array.shape or lanes != len(paths) or width != _dtype(array.dtype)[2]:
+            return None
+        if offset < 0 or not array.nbytes or offset + array.nbytes > self.nbytes:
+            return None
+        return offset, array.nbytes
 
     def _byte_binding(self):
         return NdArray(self._memory, "u8", _dtype("u8")[0], (self.nbytes,), ())
