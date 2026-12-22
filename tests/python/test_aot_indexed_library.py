@@ -782,6 +782,62 @@ def test_indexed_update_moves_records_and_installs_an_independent_tree(tmp_path,
     assert not (tmp_path / "bad").exists()
 
 
+@pytest.mark.parametrize("middle", [b"# replacement", b""])
+def test_indexed_update_reuses_only_verified_host_ranges(tmp_path, middle):
+    source, doc = _library(tmp_path)
+    old, new = tmp_path / "old", tmp_path / "new"
+    name = "host/__init__.py"
+    prefix = b"".join(f"v{i} = {i}\n".encode() for i in range(600))
+    suffix = prefix[::-1]
+    previous = prefix + b"retired" + suffix
+
+    def publish(path, data):
+        (source / name).write_bytes(data)
+        doc["base"]["files"][name] = hashlib.sha256(data).hexdigest()
+        (source / "package.json").write_text(json.dumps(doc))
+        publish_indexed_library(source, path)
+
+    publish(old, previous)
+    publish(new, prefix + middle + suffix)
+    packet = tmp_path / "packet"
+    IndexedLibrary(new).write_update(old, packet)
+    with zipfile.ZipFile(packet) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    update = json.loads(files["update.json"])
+    assert update["version"] == 3
+    assert update["host"][name][0] == [0, len(prefix)]
+    key = "payload/" + doc["base"]["files"][name]
+    assert files[key] == middle
+    dest = tmp_path / "out"
+    (old / name).write_bytes(prefix + b"corrupt" + suffix)
+    with pytest.raises(ValueError, match="Changed indexed payload"):
+        IndexedLibrary(old).apply_update(packet, dest)
+    assert not dest.exists()
+    (old / name).write_bytes(previous)
+    for bad in (dict(host={"host/../app.py": [[0, 1]]}), dict(host={name: [[len(previous), 1]]}),
+                dict(host={}), dict(version=2), dict(host={"code.tcm": [[0, 1]]}), {}):
+        changed = dict(files)
+        if bad:
+            changed["update.json"] = json.dumps(dict(update, **bad)).encode()
+        else:
+            changed[key] += b"!"
+        with zipfile.ZipFile(tmp_path / "bad", "w") as z:
+            for n, raw in changed.items():
+                z.writestr(n, raw)
+        with pytest.raises(ValueError):
+            IndexedLibrary(old).apply_update(tmp_path / "bad", dest)
+        assert not dest.exists()
+    IndexedLibrary(old).apply_update(packet, dest)
+    assert _tree(dest) == _tree(new)
+
+    # Highly compressible whole files can be cheaper than a range descriptor.
+    publish(tmp_path / "small_a", b"#" * 5000)
+    publish(tmp_path / "small_b", b"#" * 5001)
+    IndexedLibrary(tmp_path / "small_b").write_update(tmp_path / "small_a", tmp_path / "small")
+    with zipfile.ZipFile(tmp_path / "small") as z:
+        assert "host" not in json.loads(z.read("update.json"))
+
+
 def test_update_verifies_retired_gaps_and_overlapping_references_once():
     import io
     from taichi_forge_runtime.aot._library_delivery import _VerifiedBase

@@ -244,7 +244,9 @@ installed = open_indexed_library("releases/previous")
 installed.apply_update("inbox/step.update", "releases/current")
 ```
 
-Updates that reuse compressed section ranges or batch archive offsets require an installer that supports update version 2. This Runtime also accepts version 1. The indexed directory remains version 4. Ship a full directory if the installer cannot read the update. The installer copies exact compressed bytes from the base and the packet without recompressing tables.
+The installer accepts update versions 1 through 3. Compressed section ranges and batched archive offsets require version 2 or later. The installer copies the compressed bytes directly. Changes to the source inventory can reuse an unchanged import audit.
+
+An update that copies an unchanged prefix or suffix of a Host Python file requires version 3. The writer uses this option only for a file at the same path in both releases when the estimated compressed savings cover the range description. Installation verifies even the replaced bytes of the old file and writes an ordinary complete Python file. This affects only the update packet. Ship the full directory if the installer cannot read the packet version.
 
 Open `releases/current` normally. Installation verifies the previous files and the reconstructed target before publishing a complete independent directory. Keep space for both releases until consumers switch. The packet contains changed Host and index objects, plus instructions for copying matching native records and the remaining literal bytes. `size` measures the whole packet on disk. `native_bytes` counts literal archive bytes before packet compression.
 

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 import zipfile
+import zlib
 
 from ._indexed_library import IndexedLibrary, _object, digest, encode
 from ._native_records import record_spans
@@ -304,6 +305,40 @@ def _section_delta(previous, current, key):
     return None
 
 
+def _common_prefix(left, right):
+    limit = min(len(left), len(right))
+    for start in range(0, limit, 4096):
+        end = min(start + 4096, limit)
+        a, b = left[start:end], right[start:end]
+        if a != b:
+            return start + len(os.path.commonprefix((a, b)))
+    return limit
+
+
+def _host_delta(previous, current, key, name):
+    # Bound both reads. A changed entry symbol or a Host constant can be
+    # the only difference in an otherwise large ordinary Python module.
+    if not 1024 <= current.stat().st_size <= _BLOCK or previous.stat().st_size > _BLOCK:
+        return None
+    base, target = previous.read_bytes(), current.read_bytes()
+    if digest(target) != key:
+        raise ValueError("Payload changed during publication: " + name)
+    start = _common_prefix(base, target)
+    tail = _common_prefix(base[start:][::-1], target[start:][::-1])
+    if start + tail < 128:
+        return None
+    literals = target[start:len(target) - tail]
+    plan = []
+    _append(plan, 0, start)
+    _append(plan, None, len(literals))
+    _append(plan, len(base) - tail, tail)
+    # Both alternatives use one deflated payload. Charge the entire raw
+    # descriptor and a margin against actual compressed file savings.
+    if len(zlib.compress(literals)) + len(encode({name: plan})) + 32 < len(zlib.compress(target)):
+        return plan, literals
+    return None
+
+
 def _object_name(key):
     return "objects/" + key + ".json.z"
 
@@ -334,7 +369,7 @@ def write_update(previous, current, destination):
                                           literals, before["code.tcm"], after["code.tcm"])
                     except zipfile.BadZipFile as exc:
                         raise ValueError("Invalid indexed payload: code.tcm") from exc
-            sections = {}
+            sections, host_files = {}, {}
             prior = _object(base)["sections"]
             roles = {key: name for name, key in _object(target)["sections"].items()}
             stored = set()
@@ -352,6 +387,13 @@ def write_update(previous, current, destination):
                             z.writestr(item, payload)
                             stored.add(key)
                             continue
+                    if name in before and name.startswith("host/") and name.endswith(".py"):
+                        delta = _host_delta(old[name], new[name], key, name)
+                        if delta is not None:
+                            host_files[name], payload = delta
+                            z.writestr(item, payload, compress_type=zipfile.ZIP_DEFLATED)
+                            stored.add(key)
+                            continue
                     if not name.startswith("objects/"):
                         item.compress_type = zipfile.ZIP_DEFLATED
                     check = hashlib.sha256()
@@ -364,6 +406,8 @@ def write_update(previous, current, destination):
             doc = dict(kind=_KIND, version=version, base=digest(base), target=digest(target), code=plan)
             if sections:
                 doc["sections"] = sections
+            if host_files:
+                doc.update(version=3, host=host_files)
             z.writestr(zipfile.ZipInfo("update.json"), encode(doc), compress_type=zipfile.ZIP_DEFLATED)
         # An atomic no-clobber publication, including when two writers race.
         os.link(stage, destination)
@@ -425,7 +469,7 @@ def apply_update(previous, update, destination):
         if len(set(z.namelist())) != len(z.infolist()):
             raise ValueError("Duplicate update member")
         doc = _object(z.read("update.json"))
-        if (doc.get("kind") != _KIND or type(doc.get("version")) is not int or doc["version"] not in (1, 2)
+        if (doc.get("kind") != _KIND or type(doc.get("version")) is not int or doc["version"] not in (1, 2, 3)
                 or doc.get("base") != digest(base) or not isinstance(doc.get("code"), list)):
             raise ValueError("Incompatible update or mismatched base")
         stage = Path(tmp) / "library"
@@ -441,7 +485,7 @@ def apply_update(previous, update, destination):
         sources = _sources(previous, before)
         directories = {stage}
         plans = doc.get("sections", {})
-        if not isinstance(plans, dict) or (plans and doc["version"] != 2):
+        if not isinstance(plans, dict) or (plans and doc["version"] < 2):
             raise ValueError("Invalid indexed section update")
         prior = _object(base)["sections"]
         patches = {}
@@ -471,7 +515,7 @@ def apply_update(previous, update, destination):
                 elif name == "code.tcm":
                     expected.add("native")
                     _restore_ranges(sources[name], before[name], z, doc["code"], dst, check,
-                                    payload="native", batched=doc["version"] == 2)
+                                    payload="native", batched=doc["version"] >= 2)
                 else:
                     payload = "payload/" + key
                     expected.add(payload)
@@ -492,8 +536,21 @@ def apply_update(previous, update, destination):
         first = "objects/" + host + ".json.z"
         install(first, host)
         _, after = _inventory(stage)
+        host_files = doc.get("host", {})
+        if (not isinstance(host_files, dict) or ("host" in doc and not host_files)
+                or bool(host_files) != (doc["version"] == 3)):
+            raise ValueError("Invalid Host file update")
+        for name, spans in host_files.items():
+            # Paths are authorized by both verified inventories. A packet
+            # cannot name arbitrary files as range sources.
+            if (not name.startswith("host/") or not name.endswith(".py") or name not in before
+                    or name not in after or before[name] == after[name] or after[name] in patches
+                    or not isinstance(spans, list) or not spans):
+                raise ValueError("Invalid Host file update")
+            patches[after[name]] = (name, spans)
+        # _restore_ranges hashes each patched base, including skipped bytes.
         _verify(sources, {name: key for name, key in before.items()
-                          if name != "code.tcm" and after.get(name) != key})
+                          if name != "code.tcm" and name not in host_files and after.get(name) != key})
         for name, key in after.items():
             if name != first:
                 install(name, key)
