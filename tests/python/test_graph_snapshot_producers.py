@@ -889,3 +889,123 @@ def test_cuda_idle_scratch_respects_last_use_and_canonical_captures(monkeypatch,
     g.close()
     assert outstanding.waits == 1
     assert held.observations() == dict(before=dict(total=3), after=dict(total=6))
+
+
+@pytest.mark.parametrize("case", ["display", "early", "late", "delta", "validate", "previous",
+                                  "unobserved", "duplicate", "partial", "side"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_mixed_lifetime_joint_snapshot_tracks_delayed_readers(case, monkeypatch):
+    @ti.kernel
+    def moments(x: VECTOR, total: SCALAR, square: SCALAR):
+        total[None] = 0
+        square[None] = 0
+        for i in x:
+            total[None] += x[i]
+            square[None] += x[i] ** 2
+
+    @ti.kernel
+    def incomplete(x: VECTOR, total: SCALAR, square: SCALAR):
+        total[None] = 5
+        if x[0] > 4:
+            square[None] = x[0]
+
+    @ti.kernel
+    def visible(x: VECTOR, total: SCALAR, square: SCALAR, side: SCALAR):
+        total[None] = 5
+        square[None] = 6
+        side[None] += x[0]
+
+    @ti.kernel
+    def difference(a: SCALAR, b: SCALAR, change: SCALAR):
+        change[None] = b[None] - a[None]
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    b = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    y = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "y", ti.i32, ndim=1)
+    ext = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "ext", ti.i32, ndim=0)
+    total, first, last, change = (b.private_ndarray(k, ti.i32, ()) for k in ("total", "first", "last", "change"))
+    b.dispatch(_increment, x)
+    if case == "previous":
+        b.observe(first, name="old")
+    b.dispatch(moments, x, total, first)
+    b.observe(total, name="entry")
+    b.dispatch(_increment, y)
+    if case == "duplicate":
+        b.dispatch(moments, x, total, total)
+    elif case == "side":
+        b.dispatch(visible, x, total, last, ext)
+    elif case == "partial":
+        b.dispatch(incomplete, x, total, last)
+    else:
+        b.dispatch(moments, x, total, last)
+    if case == "unobserved":
+        b.observe(total, last, name="exit")
+    else:
+        b.dispatch(difference, first, total if case == "duplicate" else last, change)
+        b.observe(total, change, name="exit")
+    # First survives a second definition of total, even when there is
+    # no snapshot. A sole public input must still be validated.
+    if case in ("early", "late", "delta"):
+        b.dispatch(_read, {"early": first, "late": last, "delta": change}[case], ext)
+    if case == "validate":
+        extra = b.private_ndarray("extra", ti.i32, ())
+        b.dispatch(difference, first, ext, extra)
+        b.observe(extra, name="checked")
+    g = b.compile()
+    data = dict(x=ti.ndarray(ti.i32, shape=4), y=ti.ndarray(ti.i32, shape=4))
+    if case in ("early", "late", "delta", "validate", "side"):
+        data["ext"] = ti.ndarray(ti.i32, shape=())
+        data["ext"].fill(0)
+    if case == "previous":
+        g._instance._fixed_runtime_args["first"].fill(-1)
+    if case == "partial":
+        g._instance._fixed_runtime_args["last"].fill(-2)
+    data["x"].fill(0)
+    data["y"].fill(0)
+    bound = g.bind(data)
+    held = []
+    value, previous, latest, side = 0, -1, -2, 0
+    for i in range(11):
+        alias = i in (1, 3, 4, 6, 10)
+        capture = i in (0, 3, 5, 7, 10)
+        ticket = g.submit(dict(data, y=data["x"]) if alias else bound, observations=capture)
+        ticket.wait()
+        value += 1
+        start, square = 4 * value, 4 * value ** 2
+        value += alias
+        end = 4 * value
+        if case == "partial":
+            end = 5
+            if value > 4:
+                latest = value
+        elif case == "side":
+            end, latest = 5, 6
+            side += value
+        elif case == "duplicate":
+            end += 4 * value ** 2
+            latest = end
+        else:
+            latest = 4 * value ** 2
+        delta = latest - square
+        if "ext" in data:
+            assert data["ext"][None] == {"early": square, "late": latest, "delta": delta,
+                                           "side": side, "validate": 0}[case]
+        if capture:
+            final = dict(total=end, last=latest) if case == "unobserved" else dict(total=end, change=delta)
+            expected = dict(entry=dict(total=start), exit=final)
+            if case == "previous":
+                expected["old"] = dict(first=previous)
+            if case == "validate":
+                expected["checked"] = dict(extra=-square)
+            held.append((ticket, expected))
+        else:
+            skips = {"display": 3, "early": 2, "late": 2, "delta": 0, "validate": 2,
+                     "previous": 2, "unobserved": 1}.get(case, 1)
+            assert g._graph_stats[0]["snapshot_producer_skips"] == skips
+            if case == "validate":
+                assert g._instance._fixed_runtime_args["extra"][None] == -square
+        previous = square
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected

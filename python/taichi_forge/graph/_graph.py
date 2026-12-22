@@ -6356,8 +6356,6 @@ def _snapshot_scalar_phases(name, events, targets):
     identities so a display-only chain can release just the definitions it
     consumed. A missing proof invalidates the entire split.
     """
-    if sum(kind == "define" for kind, _, _ in events) < 2:
-        return None
     readers = {}
     sampled = set()
     current = None
@@ -6494,8 +6492,21 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             targets_by_dispatch[key] = _snapshot_write_targets(dispatch, ir, phases.keys(), prove)
         return targets_by_dispatch[key]
 
-    definitions = {}
+    # A joint dispatch may reuse one destination while each of its
+    # siblings is written just once. Account for all of their readers
+    # in the same decision, including reads after the reused value dies.
+    # A single-write sibling cannot connect to another writer. Repeated
+    # destinations are all roots, so one pass covers the entire group.
+    tracked = set()
     for name in non_readers & phases.keys():
+        writes = [(d, ir) for kind, d, ir in phases[name] if kind == "define"]
+        if len(writes) > 1:
+            tracked.add(name)
+            for dispatch, ir in writes:
+                tracked.update(targets(dispatch, ir))
+
+    definitions = {}
+    for name in tracked:
         split = _snapshot_scalar_phases(name, phases[name], targets)
         if split is not None:
             fresh.add(name)
