@@ -37573,17 +37573,21 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     reference, _ = export("clean", tmp_path / "independent")
     assert files(removed) == files(reference)
 
-def test_frozen_inherited_method_requires_matching_origins(monkeypatch):
+def test_frozen_inherited_method_requires_matching_origins(tmp_path):
     from types import ModuleType, SimpleNamespace
+    from taichi_forge_build._numerical_slice import NumericalSlice
     from taichi_forge_build._root_update import complete_method_slice
 
     module = ModuleType("method_scope")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
     wrapper = SimpleNamespace(_is_classkernel=True, _primal=SimpleNamespace(template_slot_locations=[0]))
     module.Base = type("Base", (), {"step": wrapper})
     module.Child = type("Child", (module.Base,), {})
     base, child = "method_scope.Base.step", "method_scope.Child.step"
     actions = [base, child]
+    selection = NumericalSlice(tmp_path, [module.__name__], actions)
+
+    def discover():
+        return selection.method_receivers({module.__name__: module})
 
     def view(*symbols):
         return SimpleNamespace(manifest={"entries": {
@@ -37592,12 +37596,91 @@ def test_frozen_inherited_method_requires_matching_origins(monkeypatch):
     old, part = view("a"), view("b", "c")
     deps = {"origins": {base: ["a"]}}
     current = {"origins": {base: ["b", "c"]}}
-    assert complete_method_slice(old, part, actions, deps, current)
-    assert not complete_method_slice(old, part, actions, deps, {"origins": {}})
+    assert complete_method_slice(old, part, actions, deps, current, discover())
+    assert not complete_method_slice(old, part, actions, deps, {"origins": {}}, discover())
+    assert not complete_method_slice(old, part, actions, deps, current, {})
+    wrapper._primal.template_slot_locations.append(1)
+    assert not complete_method_slice(old, part, actions, deps, current, discover())
+    wrapper._primal.template_slot_locations.pop()
     module.Child.step = SimpleNamespace(_is_classkernel=True, _primal=wrapper._primal)
-    assert not complete_method_slice(old, part, actions, deps, current)
+    assert not complete_method_slice(old, part, actions, deps, current, discover())
     module.Child = type("Child", (), {"step": wrapper})
-    assert not complete_method_slice(old, part, actions, deps, current)
+    assert not complete_method_slice(old, part, actions, deps, current, discover())
+
+
+def test_frozen_lazy_receivers_rebuild_once_per_signature_change(tmp_path):
+    import re
+
+    src = tmp_path / "src"
+    package = src / "motion"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("""import taichi_forge as ti
+def devices():
+    from .base import Device
+    from .child import Derived
+    return Device, Derived
+
+@ti.kernel
+def independent(i: ti.i32) -> ti.i32:
+    return i + 13
+""")
+    (package / "child.py").write_text("""import taichi_forge as ti
+from .base import Device
+class Derived(Device):
+    @ti.func
+    def gain(self, i):
+        return i + 3
+""")
+    initial = """import taichi_forge as ti
+@ti.data_oriented
+class Device:
+    def __init__(self, n: int):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.x = scope.field(ti.f32, shape=scope.dim("n"))
+    @ti.kernel
+    def step(self, prepared: ti.i32):
+        for i in range(self.n):
+            self.x[i] += self.gain(i) * prepared
+    @ti.func
+    def gain(self, i):
+        return i + 1
+"""
+    edited = initial.replace("prepared: ti.i32", "prepared: ti.f32")
+    script = """import sys, motion, taichi_forge as ti
+assert 'motion.base' not in sys.modules and 'motion.child' not in sys.modules
+ti.aot.export_package(motion, sys.argv[1], source_root=sys.argv[2], build_cache=sys.argv[3],
+                      artifact_format='unified-bc-library', arch=ti.cpu)
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(src), os.environ.get("PYTHONPATH", "")]),
+               PYTHONDONTWRITEBYTECODE="1", TI_AOT_BUILD_LOG="1")
+
+    def build(tag, code, *, incremental=False, cache="cache"):
+        (package / "base.py").write_text(code)
+        output = tmp_path / tag
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(output), str(src), str(tmp_path / cache)],
+                                env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if incremental:
+            # The last successful worker alone can hide a discarded first
+            # emission. Count the work across the entire public request.
+            emissions = re.findall(r"emitted=(\d+)", result.stdout)
+            assert sum(map(int, emissions)) == 2, result.stdout
+            assert "entry scope insufficient" not in result.stdout
+            counts = json.loads((tmp_path / cache / "unified/latest.json").read_bytes())["produce"]
+            assert counts["rebuilt_kernel"] == "motion.base.Device.step"
+            assert counts["unified_root_emissions"] == 2
+        return {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()}
+
+    cold = build("cold", initial)
+    changed = build("changed", edited, incremental=True)
+    assert build("restored", initial, incremental=True) == cold
+    assert build("fresh", edited, cache="independent") == changed
+    with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "changed") as code:
+        for module, name, shift in (("motion.base", "Device", 1), ("motion.child", "Derived", 3)):
+            instance = getattr(code.module(module), name)(5)
+            instance.step(0.5)
+            np.testing.assert_array_equal(instance.x.to_numpy(), (np.arange(5) + shift) * 0.5)
+        assert code.host.independent(2) == 15
 
 
 def test_frozen_method_resources_require_complete_target_projection():

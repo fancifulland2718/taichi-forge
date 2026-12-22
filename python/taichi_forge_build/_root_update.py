@@ -219,23 +219,11 @@ def _check_shared_tables(manifest, root, definitions=None):
             raise ValueError("Public root uses package-wide " + table)
 
 
-def complete_method_slice(old, part, actions, deps, current_deps):
-    """Ordinary bound kernels with value arguments need no external template caller."""
-    import inspect
-    import sys
-
+def complete_method_slice(old, part, actions, deps, current_deps, receivers):
+    """Check both dispatch tables against this build's method discovery."""
     names = set(actions)
-    methods = {}
-    for name in names:
-        module, cls, method = name.rsplit(".", 2)
-        owner = getattr(sys.modules.get(module), cls, None)
-        if not isinstance(owner, type):
-            return False
-        wrapper = inspect.getattr_static(owner, method, None)
-        primal = getattr(wrapper, "_primal", None)
-        if not getattr(wrapper, "_is_classkernel", False) or primal is None or primal.template_slot_locations != [0]:
-            return False
-        methods[name] = (owner, wrapper)
+    if not names or not names.issubset(receivers):
+        return False
     concrete = None
     for view in (old, part):
         m = view.manifest
@@ -256,7 +244,6 @@ def complete_method_slice(old, part, actions, deps, current_deps):
     # name the concrete receivers. Verify all of its registered callers in
     # both builds, including the inherited implementation identity.
     for name in names - concrete:
-        base, wrapper = methods[name]
         registered = None
         for view, index in ((old, deps), (part, current_deps)):
             callers = index["origins"].get(name)
@@ -265,10 +252,7 @@ def complete_method_slice(old, part, actions, deps, current_deps):
             observed = set()
             for symbol in callers:
                 for receiver in entry_headers(view.manifest)[symbol]["definitions"]:
-                    if receiver not in concrete:
-                        return False
-                    owner, method = methods[receiver]
-                    if method is not wrapper or base not in owner.__mro__[1:]:
+                    if receiver not in concrete or receiver not in receivers[name]:
                         return False
                     observed.add(receiver)
             if not observed or registered is not None and registered != observed:

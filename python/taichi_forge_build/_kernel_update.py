@@ -470,10 +470,11 @@ def rebuild(work, request, recovery):
                 direct_targets = sealed.bind_dispatch(old, part)
                 sealed.bind_host(old, part, direct_targets)
             current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
+            method_receivers = partial_state.get("method_receivers", {})
             if structural:
                 _restore_scalar_imports(part, current_deps, current["objects"], in_scope)
             elif family_root and any(old.manifest["entries"][s]["arguments"] for s in original):
-                if not _root_update.complete_method_slice(old, part, actions, deps, current_deps):
+                if not _root_update.complete_method_slice(old, part, actions, deps, current_deps, method_receivers):
                     raise SliceUnavailable("Incomplete method family after scalar or guard edit")
             # A first use can publish the same typed calls as a cold build.
             # Existing uncovered callers would still need rebuilding after an edit.
@@ -522,7 +523,7 @@ def rebuild(work, request, recovery):
                         raise SliceUnavailable("No unique owner for the selected methods")
                     family_root = sorted(set(modules) | set(public))
                     try:
-                        if not _root_update.complete_method_slice(old, part, actions, deps, current_deps):
+                        if not _root_update.complete_method_slice(old, part, actions, deps, current_deps, method_receivers):
                             raise SliceUnavailable("Incomplete ordinary method families in the selected build")
                         ownership = _root_update.plan(old, family_root, deps, family_definitions)
                     except ValueError as error:

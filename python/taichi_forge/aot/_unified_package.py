@@ -223,6 +223,10 @@ def _worker(request):
                 template_calls=selection.template_calls if selection else None, host_queries=host_queries,
                 selected_modules=(selection.modules if selection and selection.definitions
                                   and not selection.external_calls and not selection.template_calls else None))
+        # The linker may only have imported a lazy public root. Use the
+        # producer's actual discovery scope to prove ordinary method identity.
+        if selection is not None:
+            method_receivers = selection.method_receivers(modules)
         del inputs, files, modules
     # Import and declaration code may call a kernel and bake its result into a
     # different root. Device call edges cannot describe that Host dependency.
@@ -342,6 +346,7 @@ def _worker(request):
             statistics["dependency_rows"] = rows_digest
         else:
             statistics["value_exclusions"] = sorted(exclusions)
+            statistics["method_receivers"] = method_receivers
         if host_queries is not None:
             statistics["host_queries"] = host_queries.record
         (directory.parent / "portable-statistics.json").write_bytes(_bytes(statistics))
