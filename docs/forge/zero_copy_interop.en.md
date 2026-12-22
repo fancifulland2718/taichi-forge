@@ -351,6 +351,16 @@ with torch.cuda.stream(stream):
   counters `saved_count`, `snapshot_count` and `snapshot_bytes` count saves,
   snapshots and logical bytes copied for snapshots. Operator workspaces are
   separate.
+- A custom backward may read both `ctx.saved_tensors` and a detached
+  input kept in a workspace. A hook snapshot redirects only the former.
+  Overwriting the input can leave the loss unchanged and corrupt gradients.
+  Keep the original storage read-only until the last workspace read is
+  ordered before its reuse. With no snapshot, a matching live save blocks
+  checked writes for its own lifetime. A workspace alone creates no guard.
+  For early reuse, pass `op(x.clone())` with gradients enabled and use that
+  clone for every workspace reference to the input. Count this allocation
+  separately from `snapshot_bytes`. The operator still owns workspace
+  lifetime and stream ordering.
 - Saving does not order streams. Run forward on a stream with ready inputs.
   Wrap each backward on that same stream in `with saves.consume():` to hold
   pending storage through the return edge to the Forge default stream, even

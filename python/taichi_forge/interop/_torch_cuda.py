@@ -528,6 +528,8 @@ def torch_cuda_saved_values(*, snapshot=()):
     Wrap forward, not backward. No copies unless a saved value overlaps a
     buffer explicitly listed in snapshot. The yielded counts cover CUDA
     saves only. This uses Torch saved-tensor hooks and does not order streams.
+    Snapshots cannot redirect aliases kept separately by a custom backward.
+    For early reuse in that case, pass a differentiable clone into the op.
     """
     import torch
 
@@ -550,6 +552,8 @@ def torch_cuda_saved_group(*, protect=False, snapshot=()):
     Selecting a deferred read leaves the actual handoff to its consumer.
 
     Use the group's consume() for backward on the collecting stream.
+    Keep separate workspace aliases stable through their last use, even
+    when a hook takes a snapshot of the same bytes.
     """
     import torch
 

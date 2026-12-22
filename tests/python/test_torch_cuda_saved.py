@@ -688,3 +688,49 @@ def test_saved_group_rejects_empty_wrong_stream_and_noncompact_stage():
             pytest.fail("noncompact stage")
     with group.consume():
         torch.testing.assert_close(torch.autograd.grad(y.sum(), w)[0], unguarded)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_hook_cannot_redirect_a_custom_workspace_alias():
+    torch = _torch()
+
+    class Product(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            ctx.save_for_backward(x)
+            ctx.workspace = x.detach()
+            return x * x
+
+        @staticmethod
+        def backward(ctx, dy):
+            (saved,) = ctx.saved_tensors
+            return dy * (saved + ctx.workspace)
+
+    @ti.kernel
+    def overwrite(dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] = 9
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        for mode in ("borrow", "clone", "hook_only"):
+            x = torch.full((8,), 2.0, device="cuda", requires_grad=True)
+            snapshot = (x,) if mode == "hook_only" else ()
+            with ti.interop.torch_cuda_saved_group(protect=True, snapshot=snapshot) as saves:
+                operand = x.clone() if mode == "clone" else x
+                loss = Product.apply(operand).sum()
+            assert saves.saved_count == 1
+            assert saves.snapshot_bytes == (x.nbytes if snapshot else 0)
+            write = [(overwrite, (x.detach(),))]
+            if mode != "borrow":
+                ti.interop.launch_torch_batch(write)
+            for retain in (True, False):
+                if mode != "hook_only":
+                    with pytest.raises(RuntimeError, match="saved for backward"):
+                        ti.interop.launch_torch_batch([(overwrite, (operand.detach(),))])
+                with saves.consume():
+                    (grad,) = torch.autograd.grad(loss, x, retain_graph=retain)
+                # Deliberate misuse: the hook restores 2, the workspace still reads 9.
+                expected = 11 if mode == "hook_only" else 4
+                torch.testing.assert_close(grad, torch.full_like(x, expected))
+            ti.interop.launch_torch_batch(write)
+            torch.testing.assert_close(x, torch.full_like(x, 9))
