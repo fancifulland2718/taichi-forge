@@ -946,6 +946,8 @@ class Module:
         if shared:
             from taichi_forge_runtime.aot._component_storage import encode_entry_documents
 
+            if imports is None:
+                return encode_entry_documents(contracts)
             return encode_entry_documents(contracts, imports=imports)
         return {name: json.dumps(contract, sort_keys=True, separators=(",", ":")).encode("utf8")
                 for name, contract in contracts.items()}
