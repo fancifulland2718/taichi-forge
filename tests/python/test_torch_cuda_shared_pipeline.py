@@ -137,3 +137,41 @@ def test_sharing_keeps_scope_validation_and_strict_layout():
         with ti.interop.torch_cuda_pipeline(share=sim):
             pass
     assert result.eq(-1).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_shared_retirement_and_handoff_after_peer_exit(monkeypatch):
+    torch = _torch()
+    default, writer, reader = torch.cuda.default_stream(), torch.cuda.Stream(), torch.cuda.Stream()
+    data = torch.zeros(512, device="cuda")
+    old = data.detach()
+    with ti.interop.torch_cuda_pipeline() as outer:
+        with ti.interop.torch_cuda_pipeline(share=outer) as peer:
+            # Force several history sweeps from both sides of the handoff.
+            for i in range(256):
+                scope = peer if i % 2 else outer
+                with scope.access(writes=(data[i:i + 1],)):
+                    data[i].fill_(i)
+                if i % 32 == 0:
+                    default.synchronize()
+            assert len(outer._history) < 128
+            with ti.interop.from_dlpack(data) as imported:
+                data.set_(torch.ones_like(old))
+                with torch.cuda.stream(writer), peer.access(writes=(imported,)) as (dest,):
+                    dest.fill_(5)
+                stamp = peer._tails[writer.cuda_stream][1]
+                token = ti.interop.defer_torch_cuda_read(imported)
+        # A return edge to the default stream does not cover a different
+        # worker that was already eligible to submit in the outer scope.
+        waits = []
+        wait = torch.cuda.Stream.wait_event
+
+        def trace(stream, event):
+            waits.append(event)
+            return wait(stream, event)
+
+        monkeypatch.setattr(torch.cuda.Stream, "wait_event", trace)
+        with torch.cuda.stream(reader):
+            result = outer.apply(torch.square, token)
+        assert stamp in waits
+    assert result.eq(25).all() and data.eq(1).all()

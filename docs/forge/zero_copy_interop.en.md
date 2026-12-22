@@ -822,7 +822,7 @@ torch.testing.assert_close(later, torch.full_like(other, 9))
 The hint uses existing range guards and event queries without inserting
 waits, recording events or copying data. It neither reserves storage nor
 validates a destination layout. It excludes the common pipeline entry
-fence and cannot see undeclared work or other pipelines' event histories.
+fence and cannot see undeclared work or unlinked pipelines' event histories.
 A closed handle indicates handoff or cancellation. It does not establish
 device completion. Keep using checked stages, with sizes and bindings fixed.
 
@@ -838,6 +838,58 @@ Check `pipeline_write_status` and `deferred_read_overlap` in Torch CUDA
 capabilities. Run `python benchmarks/torch_cuda_deferred_results.py --lag 4`
 to compare a fixed ring, manual lifetime tracking, checked selection,
 single-slot snapshots and a smaller pool allowing early submission.
+
+### Cooperating pipeline scopes
+
+Prefer a single pipeline when the modules can use the same handle. When
+each opens its own scope, pass `share=engine` at entry on the same host
+thread, before exchanging data. Here the engine submits the update and
+reuses the saved input while the training scope is still open. The example
+uses the earlier `add` kernel and `stream`.
+
+```python
+src = torch.ones(32, device="cuda")
+weight = torch.ones_like(src, requires_grad=True)
+slot, out = torch.empty_like(src), torch.empty_like(src)
+with ti.interop.torch_cuda_pipeline() as engine:
+    engine.launch_batch([(add, (src, slot, 1.0))])
+    with ti.interop.torch_cuda_pipeline(share=engine) as train:
+        with torch.cuda.stream(stream), train.access(reads=(weight, slot)):
+            with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+                loss = (weight * slot).sum()
+        assert engine.write_status(slot) == "protected"
+        with torch.cuda.stream(stream), saves.consume(pipeline=train):
+            (grad,) = torch.autograd.grad(loss, weight)
+            (reader,) = train.defer_results(grad)
+        engine.launch_batch([(add, (reader, out, 1.0)), (add, (src, slot, 8.0))])
+torch.testing.assert_close(out, torch.full_like(out, 3))
+torch.testing.assert_close(slot, torch.full_like(slot, 9))
+```
+
+- Linked scopes share declared ranges, stage events, waits and storage
+  loans across streams. A checked write is blocked while the graph still
+  holds the value. After the final backward the write can be submitted and
+  the pipeline orders it after the actual read. Submit backward on the
+  collecting stream. Keep existing snapshot, publication and cancellation
+  rules. Layout and packing options remain local.
+- An entry brings in the entering stream's preceding work. Each exit,
+  including an exception, joins **all** linked stages submitted so far on
+  the default stream and returns the dependency to that scope's entering
+  stream. It does not wait on the host. Continue using declared stages
+  while sharing data. Interleave stages between modules, never nest them.
+  Prefer one scope per group of operations to avoid frequent joins.
+- Unlinked scopes have separate event histories. A pending read guards
+  bytes before submission, but passing a handle alone does not order
+  independent streams. Neither a closed handle nor an `ordered` hint
+  proves that work outside the declared group has finished. For separate
+  groups explicitly order both directions or finish one scope and hand its
+  results to the next on a stream that received the return dependency.
+- Check `shared_pipeline_order` in Torch CUDA capabilities. Run
+  `python benchmarks/torch_cuda_shared_pipeline.py --delay 2000000` to
+  compare immediate use, a single pipeline, explicit events and three
+  cooperating modules. The fixed schedule can omit reservations because
+  it knows the exact alias and the last use of each ring slot. Keep the
+  checks when those assumptions can change.
 
 ### Combining losses from separate forwards
 

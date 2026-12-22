@@ -409,11 +409,39 @@ torch.testing.assert_close(later, torch.full_like(other, 9))
 | `pending` | 其他流上有未完成的冲突访问，当前流尚未等待。流水线可以为写入排序，想避开这次依赖时可另选缓冲区。 |
 | `ordered` | 未发现上述冲突，当前流上的工作仍可能尚未完成。 |
 
-查询复用已有范围保护和事件，不插入等待、不记录新事件、不复制数据。它不预留存储，也不验证写入布局。公共入口依赖不计入选槽提示，未声明的工作和其他流水线的事件历史不可见。登记关闭只表示已交回执行依赖或已取消，不能据此认定设备已完成。须继续通过受检查的阶段提交并保持尺寸和绑定稳定。
+查询复用已有范围保护和事件，不插入等待、不记录新事件、不复制数据。它不预留存储，也不验证写入布局。公共入口依赖不计入选槽提示，未声明的工作和未关联流水线的事件历史不可见。登记关闭只表示已交回执行依赖或已取消，不能据此认定设备已完成。须继续通过受检查的阶段提交并保持尺寸和绑定稳定。
 
 `reader.overlaps(*buffers)` 检查尚未消费的读者是否与任一指定存储重叠，包含步幅空隙，不消耗登记。提交一个读者后还应复查，其他用途可能仍在保护这块存储。没有可提前执行的读者时，可换槽、推迟复用或事先显式选择快照。队列上限、是否取消和能否提前执行由调用方决定。不要轮询等待尚未提交的读者自行结束。发生异常时关闭不用的登记。
 
 可查询 Torch CUDA 能力 `pipeline_write_status` 和 `deferred_read_overlap`。运行 `python benchmarks/torch_cuda_deferred_results.py --lag 4`，比较固定轮换、手工维护寿命、按状态选槽、单槽快照和允许提前提交的小池。
+
+### 多个流水线作用域协作
+
+模块可以复用同一个句柄时优先用一条流水线。各自打开作用域时，在同一宿主线程上、交换数据前向新作用域传入 `share=engine`。下例沿用前面的 `add` 内核和 `stream`，训练作用域仍然打开时，计算模块已能提交更新和复用保存过的输入。
+
+```python
+src = torch.ones(32, device="cuda")
+weight = torch.ones_like(src, requires_grad=True)
+slot, out = torch.empty_like(src), torch.empty_like(src)
+with ti.interop.torch_cuda_pipeline() as engine:
+    engine.launch_batch([(add, (src, slot, 1.0))])
+    with ti.interop.torch_cuda_pipeline(share=engine) as train:
+        with torch.cuda.stream(stream), train.access(reads=(weight, slot)):
+            with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+                loss = (weight * slot).sum()
+        assert engine.write_status(slot) == "protected"
+        with torch.cuda.stream(stream), saves.consume(pipeline=train):
+            (grad,) = torch.autograd.grad(loss, weight)
+            (reader,) = train.defer_results(grad)
+        engine.launch_batch([(add, (reader, out, 1.0)), (add, (src, slot, 8.0))])
+torch.testing.assert_close(out, torch.full_like(out, 3))
+torch.testing.assert_close(slot, torch.full_like(slot, 9))
+```
+
+- 关联作用域共享已声明的访问范围、阶段事件、等待记录和存储保活。计算图仍保存该值时，受检查写入会被拒绝。最后一次反向后可提交写入，流水线将它排在实际读取之后。反向仍须在收集流上提交。快照、发布和取消约定不变。步幅和整理选项各自独立。
+- 入口接收进入流之前的工作。每个作用域退出时，包括异常退出，默认流都会收齐截至此时**全部关联作用域**提交的阶段，再把依赖交回该作用域的进入流，无需宿主等待。共享期间继续通过声明过的阶段访问。各模块可交替提交，不能互相嵌套阶段。尽量按一组操作打开作用域，减少反复汇合。
+- 未关联的流水线各自维护事件历史。读取登记在提交前保护字节，仅传递句柄无法为独立流排序。登记关闭或查询返回 `ordered` 都不能证明组外工作已完成。分开的组需显式交接双向依赖，或先结束一个作用域，在收到返回依赖的流上把结果交给下一个作用域。
+- 可查询 Torch CUDA 能力 `shared_pipeline_order`。运行 `python benchmarks/torch_cuda_shared_pipeline.py --delay 2000000`，比较即时消费、单流水线、显式事件与三个协作模块。固定调度已知别名关系和每槽的最后使用时机，可以省去登记。这些条件会改变时应保留检查。
 
 ### 合并多次前向的损失
 
