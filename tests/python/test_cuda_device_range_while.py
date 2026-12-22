@@ -142,9 +142,17 @@ def test_selected_range_declines_masked_region_before_prefix(monkeypatch):
 
 
 def consume(artifact, mode):
+    import taichi_forge_runtime
+
+    # Isolate the child from the DSL, but keep the runtime package selected
+    # by this test (including source builds without an installed wheel).
+    root = str(Path(taichi_forge_runtime.__file__).resolve().parents[1])
+    probe = str(Path(__file__).with_name("aot_cuda_range_while_probe.py"))
     result = subprocess.run(
-        [sys.executable, "-I", str(Path(__file__).with_name("aot_cuda_range_while_probe.py")),
-         str(artifact), mode], capture_output=True, text=True, timeout=90)
+        [sys.executable, "-I", "-B", "-c",
+         "import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); sys.argv.pop(0); "
+         "runpy.run_path(sys.argv[0], run_name='__main__')", root, probe, str(artifact), mode],
+        capture_output=True, text=True, timeout=90)
     print(result.stdout)
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -216,7 +224,10 @@ def test_cuda_range_while_aot_explicit_adjoint(tmp_path):
     cond, body = builder.create_sequential(), builder.create_sequential()
     cond.dispatch(condition, limits, predicate)
     for kernel in (square, square.grad):
-        _, selected = select(kernel, x, y, count)
+        # The Graph uses runtime strides, including for adjoints. Select
+        # each of its plans against that exact specialization.
+        source = square._primal if kernel is square else kernel
+        _, selected = select(kernel, *produce_injected_args_for_graph(source, (xs, ys, limits)))
         assert len(selected.device_range_tasks) == 1
         if kernel is square.grad:
             body.dispatch(seed, ys, limits)
