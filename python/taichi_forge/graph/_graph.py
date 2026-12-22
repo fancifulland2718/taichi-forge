@@ -1050,6 +1050,11 @@ class _GraphObservationArena:
                 states = tuple(item["state"] for item in self._slots)
             # State methods may re-enter _release(). Never call them under
             # the arena lock, including when a ticket is read concurrently.
+            # A dropped ticket can finish after discard(). Prefer its free
+            # capacity to copying or losing a live result. The flag is only
+            # a hint; try_reclaim rechecks ownership and the fence under lock.
+            if any(state._discarded and state.try_reclaim() for state in states):
+                continue
             if latest:
                 if not any(state.try_reclaim() for state in sorted(states, key=lambda item: item.sequence)):
                     return None

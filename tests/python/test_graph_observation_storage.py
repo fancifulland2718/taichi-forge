@@ -490,3 +490,104 @@ def test_exact_pressure_preserves_one_complete_display_across_slot_reuse(monkeyp
     assert first.observations() == snapshot(3)
     assert graph.execution_stats().memory.observation_host_readback_bytes == 48
     graph.close()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+@pytest.mark.parametrize("available", [False, True])
+def test_mixed_admission_prefers_completed_discards_without_waiting(monkeypatch, available):
+    class Fence:
+        def done(self):
+            return self.ready
+
+        def wait(self):
+            raise AssertionError("reclamation waited for a later discarded result")
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+
+    @ti.kernel
+    def step(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(step, x)
+    builder.observe(x)
+    graph = builder.compile()
+    value = ti.ndarray(ti.i32, shape=())
+    value.fill(0)
+    bound = graph.bind({"x": value})
+    display = graph.submit(bound, observations="latest")
+    abandoned = graph.submit(bound)
+    abandoned.wait()
+    display.wait()
+    # Delay only the observation fence, after actual device completion.
+    state = abandoned._observation
+    fence = Fence()
+    fence.ready = False
+    state._completion = fence
+    del abandoned
+    assert state._discarded and not state._released
+    fence.ready = available
+    saved = graph.submit(bound)
+    assert state._released == available
+    assert graph.execution_stats().memory.observation_materializations == int(not available)
+    fence.ready = True
+    assert graph.poll_observations().values == {"observation": {"x": 1}}
+    assert saved.observations() == {"observation": {"x": 3}}
+    assert graph.execution_stats().memory.observation_host_readback_bytes == 8
+    graph.close()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_displaced_display_survives_failed_exact_and_retry_then_expires(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "1")
+
+    @ti.kernel
+    def step(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(step, x)
+    builder.observe(x)
+    graph = builder.compile()
+    value = ti.ndarray(ti.i32, shape=())
+    value.fill(0)
+    args = {"x": value}
+    graph.submit(args, observations="latest").wait()
+    arena = graph._instance._observation_arena
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("display copy")
+
+    with monkeypatch.context() as m:
+        m.setattr(arena, "_read_slot", fail)
+        with pytest.raises(RuntimeError, match="display copy"):
+            graph.submit(args)
+    assert value[None] == 1 and arena.stats["materializations"] == 0
+    assert graph.latest_observation_stats()["pending"] == 1
+    with pytest.raises(RuntimeError, match="scalar ndarray"):
+        graph.submit({"x": ti.ndarray(ti.i32, shape=2)})
+    assert value[None] == 1 and arena.stats["materializations"] == 1
+    # Synchronous and ticket-owned results do not consume the display.
+    graph.run(args)
+    assert graph.latest_observations() == {"observation": {"x": 2}}
+    with monkeypatch.context() as m:
+        m.setattr(arena, "_decode", fail)
+        with pytest.raises(RuntimeError, match="display copy"):
+            graph.poll_observations()
+    assert graph.poll_observations().values == {"observation": {"x": 1}}
+    assert arena.stats["materializations"] == 2
+
+    # Many replacements without polling. Each new capture displaces the
+    # previous saved packet, without accumulating an independent queue.
+    for i in range(24):
+        graph.submit(args, observations="latest")
+        assert graph._latest_samples.packet_bytes == 0
+        assert graph.submit(args).observations()["observation"]["x"] == 4 + 2 * i
+        assert graph._latest_samples.packet_bytes == 4
+        assert graph.latest_observation_stats()["pending"] == 1
+    assert graph.latest_observation_stats()["superseded"] == 23
+    assert graph.poll_observations().values == {"observation": {"x": 49}}
+    assert graph.poll_observations() is None
+    graph.close()
