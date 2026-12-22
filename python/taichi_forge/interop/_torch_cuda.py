@@ -67,6 +67,7 @@ def capabilities():
         "pipeline_publish": True,
         "deferred_results": True,
         "pipeline_write_status": True,
+        "deferred_read_overlap": True,
         "backward_writes": True,
         "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
         "forge_ndarray_export": _can_export(),
@@ -222,6 +223,16 @@ def _export(array, prog, device, torch):
     return base.detach()
 
 
+def _buffer_span(buffer, prog, device, torch):
+    if isinstance(buffer, _ACCESS_ARRAYS):
+        buffer = _export(buffer, prog, device, torch)
+    if not isinstance(buffer, torch.Tensor) or buffer.device != device:
+        raise TypeError(f"Expected a Torch tensor on {device} or an eligible Forge array")
+    if buffer.layout != torch.strided or buffer.is_nested:
+        raise BufferError("Expected a dense strided buffer")
+    return _torch_saved.span(buffer)
+
+
 class _DeferredRead:
     """One future read. Storage lifetime and execution order are independent."""
 
@@ -253,6 +264,18 @@ class _DeferredRead:
         if not self._active:
             raise RuntimeError("Access a deferred tensor only inside its read stage")
         return self._tensor
+
+    def overlaps(self, *buffers):
+        """Check if this pending read protects any of the given byte ranges.
+
+        Includes stride gaps. Does not consume, copy, or imply that completing
+        this one read is sufficient for reuse.
+        """
+        import torch
+
+        prog, device, _, _ = _streams()
+        targets = [_buffer_span(buffer, prog, device, torch) for buffer in buffers]
+        return _torch_saved._overlaps(_torch_saved.span(self._resolve()), targets)
 
     def close(self):
         """Cancel an unsubmitted read. An active read must finish its handoff."""
@@ -932,13 +955,7 @@ class _TorchCudaPipeline:
 
         self._check_submission()
         prog, device, stream, _ = _streams()
-        if isinstance(buffer, _ACCESS_ARRAYS):
-            buffer = _export(buffer, prog, device, torch)
-        if not isinstance(buffer, torch.Tensor) or buffer.device != device:
-            raise TypeError(f"Expected a Torch tensor on {device} or an eligible Forge array")
-        if buffer.layout != torch.strided or buffer.is_nested:
-            raise BufferError("Expected a dense strided buffer")
-        lo, hi = _torch_saved.span(buffer)
+        lo, hi = _buffer_span(buffer, prog, device, torch)
         if _torch_saved._live.overlaps(lo, hi):
             return "protected"
 

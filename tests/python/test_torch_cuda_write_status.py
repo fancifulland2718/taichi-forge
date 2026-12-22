@@ -134,3 +134,54 @@ def test_write_status_does_not_reserve_or_admit_writes():
         token.close()
     with pytest.raises(RuntimeError, match="closed"):
         pipe.write_status(x)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_drain_only_readers_of_reusable_slots():
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["deferred_read_overlap"]
+    slots = [ti.ndarray(ti.f32, 64) for _ in range(2)]
+    a, b = map(ti.interop.torch_cuda_view, slots)
+    reserve = ti.interop.defer_torch_cuda_read
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        pipe.launch_batch([(_fill, (a, 2.0)), (_fill, (b, 3.0))])
+        borrowed = reserve(slots[1])
+        copy = reserve(borrowed, snapshot=(b,), pipeline=pipe)
+        last = reserve(borrowed)
+        assert not copy.overlaps(*slots) and not borrowed.overlaps(a)
+        assert last.overlaps(*slots)
+        with pytest.raises(TypeError):
+            last.overlaps(b, torch.ones(1))
+        saved = []
+        for reader in (copy, borrowed, last):
+            if reader.overlaps(slots[1]):
+                saved.append(pipe.apply(torch.neg, reader))
+                if reader is borrowed:
+                    assert pipe.write_status(b) == "protected"
+        assert not copy.closed and pipe.write_status(b) == "ordered"
+        pipe.launch_batch([(_fill, (b, 9.0))])
+        result = pipe.apply(torch.square, copy)
+    assert result.eq(9).all() and all(value.eq(-3).all() for value in saved)
+    with pytest.raises(RuntimeError, match="closed"):
+        last.overlaps(b)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_overlap_follows_the_reserved_generation_and_span():
+    torch = _torch()
+    x = torch.ones(32, device="cuda")
+    pending = ti.interop.defer_torch_cuda_read(x[::2], allow_strided=True)
+    assert pending.overlaps(x[1:2]) and not pending.overlaps(x[-1:])
+    with ti.interop.from_dlpack(x) as imported:
+        assert pending.overlaps(imported)
+        stale = ti.interop.defer_torch_cuda_read(imported)
+        x.set_(torch.zeros_like(x))
+        with pytest.raises(RuntimeError, match="version"):
+            stale.overlaps(imported)
+        stale.close()
+        pinned = ti.interop.defer_torch_cuda_read(imported)
+        assert pinned.overlaps(imported) and not pinned.overlaps(x)
+        with pytest.raises(RuntimeError, match="version"):
+            pending.overlaps(x)
+    pending.close()
+    pinned.close()
