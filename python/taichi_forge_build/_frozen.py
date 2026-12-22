@@ -659,7 +659,7 @@ class FrozenBuildCache:
                            check_unused_helper=bool(getattr(self, "_helper_source_edit", None)
                                                     and len(helpers) == 1 and not kernels and not host),
                            added_kernels=getattr(self, "_added_kernels", []),
-                           host_query_builds=builds, files_only=files_only,
+                           host_query_builds=builds,
                            record_files=[str(p) for p in record_files])
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
@@ -704,7 +704,7 @@ class FrozenBuildCache:
             result.check_returncode()
             if self._snapshot() != self.key:
                 return False
-            file_manifest = json.loads((work / "file-manifest.json").read_bytes()) if files_only else None
+            file_manifest = json.loads((work / "complete/package.json").read_bytes()) if files_only else None
             (work / "complete").rename(output)
             import warnings
 

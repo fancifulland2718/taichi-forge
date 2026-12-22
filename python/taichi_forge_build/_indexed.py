@@ -1,12 +1,11 @@
 """Write indexed distributions from producer records or a completed unified library."""
-import json
 from pathlib import Path
 import shutil
 import tempfile
 import zlib
 
 from taichi_forge_runtime.aot._indexed_library import (
-    INTERFACE, KIND, PARTS, SLOT_FIELDS, IndexedLibrary, _object, _restore_provenance, digest, encode, interface_key,
+    INTERFACE, KIND, PARTS, SLOT_FIELDS, IndexedLibrary, _object, digest, encode, interface_key,
 )
 
 from ._digests import file_digest
@@ -62,17 +61,7 @@ def export_result(directory, descriptor, *, files_only):
 
 def build_metadata(directory, document=None):
     """Read just the declared inputs used by the frozen and Host schedulers."""
-    if document is None:
-        document = json.loads((directory / "package.json").read_bytes())
-    if "base" in document:
-        return document["base"]
-    reader = IndexedLibrary(directory, document)
-    base = dict(reader.section("context"), module_roots=document["exports"])
-    if document["version"] == 1:
-        base.update(reader.section("provenance"))
-    else:
-        _restore_provenance(base, reader.section("provenance"))
-    return base
+    return IndexedLibrary(directory, document).build_metadata()
 
 
 def _provenance(base):
@@ -85,23 +74,20 @@ def _provenance(base):
 def metadata_updates(document, base, *, host=False):
     """Prepare only revised evidence and Host inventory for a verified copy."""
     updates = {}
-    if "base" not in document:
-        sections = document["sections"]
-        before = set(sections.values())
-        parts = {"provenance": _provenance(base)}
-        if document["version"] == 1 and "dependencies" in base:
-            parts["provenance"]["dependencies"] = base["dependencies"]
-        if host:
-            parts["host"] = {key: base[key] for key in PARTS["host"] if key in base}
-        for name, part in parts.items():
-            data = zlib.compress(encode(part), 1)
-            key = sections[name] = digest(data)
-            if key not in before:
-                updates["objects/" + key + ".json.z"] = data
-        # Two empty sections may reference the same object. Only retire
-        # unreferenced files on the new, still private copy.
-        for key in before.difference(sections.values()):
-            updates["objects/" + key + ".json.z"] = None
+    sections = document["sections"]
+    before = set(sections.values())
+    parts = {"provenance": _provenance(base)}
+    if host:
+        parts["host"] = {key: base[key] for key in PARTS["host"] if key in base}
+    for name, part in parts.items():
+        data = zlib.compress(encode(part), 1)
+        key = sections[name] = digest(data)
+        if key not in before:
+            updates["objects/" + key + ".json.z"] = data
+    # Two empty sections may reference the same object. Only retire
+    # unreferenced files on the new, still private copy.
+    for key in before.difference(sections.values()):
+        updates["objects/" + key + ".json.z"] = None
     updates["package.json"] = encode(document)
     return updates
 

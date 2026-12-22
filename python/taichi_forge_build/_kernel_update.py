@@ -151,8 +151,6 @@ def _publish_functions(work, request, state, table, compiled, log, *, routes=Non
                               compiled_definitions=[], rebuilt_kernels=[], unified_root_emissions=0,
                               helper_caller_relinks=0, sealed_caller_relinks=0, helper_rejection_reuses=0))
     state.pop("link", None)
-    if request.get("files_only"):
-        (work / "file-manifest.json").write_bytes(encoded(result))
     (work / "next.json").write_bytes(encoded(state))
     if log:
         log.write(f"compiled {emissions} typed implementations; reused all caller entries")
@@ -643,8 +641,6 @@ def rebuild(work, request, recovery):
         state["tcm_sha256"] = file_manifest["tcm_sha256"]
         state["produce"]["standalone_value_functions"] = sorted(standalone)
         state["produce"]["value_function_emissions"] = sum(len(variants) for variants in standalone.values())
-    if request.get("files_only"):
-        (work / "file-manifest.json").write_bytes(encoded(file_manifest))
     state.pop("host_queries", None)
     if "host_queries" in partial_state:
         state["host_queries"] = partial_state["host_queries"]

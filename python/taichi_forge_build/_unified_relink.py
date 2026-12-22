@@ -14,10 +14,9 @@ import zlib
 from taichi_forge.aot import _unified_package as linker
 from taichi_forge_runtime.aot._entry_blocks import ENTRY_PREFIX, pack_entry_blocks, read_entry
 from taichi_forge_runtime.aot._package_manifest import (
-    decode_manifest, encode_manifest, entry_headers, materialize_manifest, with_entry_headers,
+    entry_headers, materialize_manifest, with_entry_headers,
 )
-from ._digests import file_digest
-from ._frozen import manifest_for_files
+from taichi_forge_runtime.aot._indexed_library import IndexedLibrary
 
 
 def encoded(value):
@@ -25,28 +24,19 @@ def encoded(value):
 
 
 def write_linked_manifest(view, manifest, out):
-    document = view.document
-    if "base" not in document:
-        from ._indexed import write_production_index
+    from ._indexed import write_production_index
 
-        return write_production_index(out, manifest, document["targets"], document["target_capabilities"],
-                                      prior=view.library)
-    result = dict(document, base=encode_manifest(manifest), tcm_sha256=file_digest(out / "code.tcm"))
-    (out / "package.json").write_bytes(encoded(result))
-    return manifest_for_files(result)
+    document = view.document
+    return write_production_index(out, manifest, document["targets"], document["target_capabilities"],
+                                  prior=view.library)
 
 
 class View:
     def __init__(self, path, archive, *, editable=False):
         self.path = path
-        self.document = json.loads((path / "package.json").read_bytes())
-        if "base" in self.document:
-            self.manifest = decode_manifest(self.document["base"])
-        else:
-            from taichi_forge_runtime.aot._indexed_library import IndexedLibrary
-
-            self.library = IndexedLibrary(path, self.document)
-            self.manifest = self.library.relink_manifest()
+        self.library = IndexedLibrary(path)
+        self.document = self.library.document
+        self.manifest = self.library.relink_manifest()
         if editable:
             materialize_manifest(self.manifest)
         self.archive = linker._CompressedMembers(archive)

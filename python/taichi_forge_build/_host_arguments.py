@@ -372,14 +372,12 @@ def projected_argument_files(previous, root, changes, manifest_digest):
     raw_manifest = (previous / "package.json").read_bytes()
     if hashlib.sha256(raw_manifest).hexdigest() != manifest_digest:
         return None
-    from ._indexed import IndexedLibrary, build_metadata, metadata_updates
+    from ._indexed import IndexedLibrary, metadata_updates
 
     document = json.loads(raw_manifest)
-    base = build_metadata(previous, document)
-    reader = None
-    if "base" not in document:
-        reader = IndexedLibrary(previous, document)
-        base.update(reader.section("host"))
+    reader = IndexedLibrary(previous, document)
+    base = reader.build_metadata()
+    base.update(reader.section("host"))
     updates = {}
     for filename, (old_digest, new_digest, proof, outline) in changes.items():
         path = Path(filename)
@@ -400,7 +398,7 @@ def projected_argument_files(previous, root, changes, manifest_digest):
                     return None
                 dependency["sha256"] = new_digest
             continue
-        if reader is not None and "declaration_factories" not in base:
+        if "declaration_factories" not in base:
             base["declaration_factories"] = reader.section("resources").get("declaration_factories", ())
         if (module in base.get("host_contexts", {}) or any(row["definition"].rpartition(".")[0] == module
                                                           for row in base.get("declaration_factories", ()))):
@@ -425,11 +423,10 @@ def projected_argument_files(previous, root, changes, manifest_digest):
                 tree.body = [next(ordered) if n in nodes.values() else n for n in tree.body]
             projected = (ast.unparse(tree) + "\n").encode()
         else:
-            if reader is not None:
-                # Only the kernel arguments used by this Host file are needed.
-                symbols = set(kernel_bindings(ast.parse(host).body).values())
-                base["entries"] = reader._entries(symbols.intersection(reader._symbols), shared=True)
-            projected = _project(raw, proof, old_digest, base["sources"][module], host, module, base["entries"], outline)
+            # Only the kernel arguments used by this Host file are needed.
+            symbols = set(kernel_bindings(ast.parse(host).body).values())
+            entries = reader._entries(symbols.intersection(reader._symbols), shared=True)
+            projected = _project(raw, proof, old_digest, base["sources"][module], host, module, entries, outline)
         if projected is None:
             return None
         updates[rel] = projected

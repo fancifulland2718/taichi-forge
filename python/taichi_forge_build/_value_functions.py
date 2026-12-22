@@ -182,9 +182,8 @@ def compile_values(request, table):
 
 def publish_values(baseline, stage, table, compiled, source_root, *, install_routes=None, modules=None):
     from taichi_forge.aot._unified_package import _CompressedMembers, _bytes, _write_member
-    from ._frozen import manifest_for_files
+    from ._digests import file_digest
     from ._host_arguments import _source_digest
-    from ._unified_relink import file_digest
 
     stage.mkdir()
     for p in baseline.iterdir():
@@ -244,7 +243,7 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
             dependency["sha256"] = hashlib.sha256(raw).hexdigest()
     doc["tcm_sha256"] = file_digest(stage / "code.tcm")
     apply_updates(stage, metadata_updates(doc, base))
-    return manifest_for_files(doc)
+    return doc
 
 
 def write_implementations(archive, previous, implementations, fresh):

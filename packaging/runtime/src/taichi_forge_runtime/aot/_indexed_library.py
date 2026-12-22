@@ -352,6 +352,15 @@ class IndexedLibrary:
     def unified_document(self):
         return self._document(runtime=False)
 
+    def build_metadata(self):
+        """Retrieve the source and dependency evidence for a new build."""
+        base = dict(self.section("context"), module_roots=self.document["exports"])
+        if self.document["version"] == 1:
+            base.update(self.section("provenance"))
+        else:
+            _restore_provenance(base, self.section("provenance"))
+        return base
+
     def relink_manifest(self):
         """Keep retained slots shared while a private linker edits individual rows."""
         from ._package_manifest import decode_manifest
