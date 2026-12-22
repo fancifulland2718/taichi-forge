@@ -147,7 +147,7 @@ def restore_inactive(code, facts, memo):
         return None
     definition = kernel._definition
     suites = facts.pop("inactive_suites", ())
-    if memo.get("verified_literal_calls"):
+    if memo.get("verified_formula_calls"):
         # Only an inventory-checked call edit may change the syntax inside a
         # skipped suite. Compare the rest of the tree before restoring either
         # a completed capture or a prefix ending at a missing resource.

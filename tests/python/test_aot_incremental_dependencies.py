@@ -293,6 +293,7 @@ def test_declaration_formula_keeps_operand_kinds_and_requires_real_intrinsics():
         node = ast.parse("def bound(x): return " + expression).body[0]
         return _formula_binding(node, {"ti": module})
 
+    assert key("x * x") and key("x * x") != key("x + x")
     initial = key("ti.min(x, 1.0)")
     assert initial and key("ti.min(x, 0.25)") == initial
     assert key("ti.min(x, 1)") != initial
@@ -412,7 +413,7 @@ def test_active_route_proof_requires_the_same_caller_abi_and_unit():
         assert not _applied_calls(original, view({}, fresh), mapping)
 
 
-def test_local_literal_calls_keep_an_exact_device_witness():
+def test_local_formula_calls_require_value_inputs():
     import ast
     from taichi_forge.aot._package_declaration_replay import _bindings
     from taichi_forge_build._kernel_edits import dsl_modules, local_formulas, source_bodies
@@ -439,12 +440,79 @@ class Model:
     before, strict, body = summary("0.5")
     after, exact, edited = summary("cap(0.5)")
     assert before == after and strict != exact and body[1] != edited[1]
-    for expr in ("cap(self.a[None])", "cap(x)", "cap(True)", "cap(x=0.5)", "cap(0.5, 1.0)",
+    assert summary("cap(x)")[0] == before
+    for expr in ("cap(self.a[None])", "cap(global_value)", "cap(self)", "cap(True)", "cap(x=0.5)", "cap(0.5, 1.0)",
                  "ti.static(cap(0.5))", "asset(cap(0.5))", "self.a[cap(0.5)]", "cap(cap(0.5))"):
         assert all(a != b for a, b in zip(before, summary(expr)[0]))
-    for options in (dict(arg="1.0"), dict(signature="x: ti.template()"), dict(extra="cap = other"),
+    for options in (dict(signature="x: ti.template()"), dict(extra="cap = other"),
                     dict(extra="from mod import *"), dict(extra="def f(cap): pass")):
         assert summary("cap(0.5)", **options)[0] != summary("0.5", **options)[0]
+
+
+@pytest.mark.parametrize("argument", ["0.5", "x", "bounded"])
+def test_first_formula_call_keeps_later_updates_local(tmp_path, monkeypatch, capfd, argument):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    path = src / "first_call.py"
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+    source = """import taichi_forge as ti
+@ti.func
+def cap(x):
+    return ti.min(x, LIMIT)
+
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.bias = scope.field(ti.f32, shape=())
+
+    @ti.kernel
+    def changed(self, x: ti.f32) -> ti.f32:
+        bounded = ti.max(x, 0.0)
+        return self.bias[None] + TERM
+
+    @ti.kernel
+    def retained(self) -> ti.f32:
+        return self.bias[None] + 1.0
+"""
+
+    def build(label, limit, enabled, fresh=False):
+        cache = tmp_path / (label + "-cache" if fresh else "cache")
+        dest = tmp_path / label
+        term = f"cap({argument})" if enabled else argument
+        path.write_text(source.replace("LIMIT", str(limit)).replace("TERM", term))
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        log = capfd.readouterr().err
+        if not fresh and label != "seed":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert "continuing with the package producer" not in log
+            if label == "formula":
+                assert stats["value_function_emissions"] == 1 and stats["unified_root_emissions"] == 0
+            else:
+                assert stats.get("rebuilt_kernel") == "first_call.Model.changed", log
+                assert stats["reused_declaration_modules"] == [path.stem]
+                assert stats["unified_root_emissions"] == 1
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model()
+            model.bias[None] = 2.0
+            for x in (-2.0, 0.125, 1.0):
+                value = {"0.5": 0.5, "x": x, "bounded": max(x, 0.0)}[argument]
+                assert model.changed(x) == 2.0 + (min(value, limit) if enabled else value)
+            assert model.retained() == 3.0
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    build("seed", 1.0, False)
+    assert build("first", 1.0, True) == build("cold", 1.0, True, fresh=True)
+    build("formula", 0.25, True)
+    assert build("removed", 0.25, False) == build("absent", 0.25, False, fresh=True)
 
 
 @pytest.mark.parametrize("literal", [False, True])

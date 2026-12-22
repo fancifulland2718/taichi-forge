@@ -233,28 +233,55 @@ def local_formulas(functions, stable):
     return {key: len(definitions[key].args.args) for key in names}
 
 
-def literal_calls(fn, formulas):
-    """Keep a nonliteral use of the same function in this kernel's exact contract."""
+def formula_calls(fn, formulas, module):
+    """Identify direct value arguments. The producer still verifies the callee and inventory."""
     if not formulas:
         return {}
     calls = {}
-    retained = set()
-    for stmt in ast.walk(fn):
-        if not isinstance(stmt, (ast.Assign, ast.AugAssign, ast.Return)) or stmt.value is None:
-            continue
-        try:
-            operands = list(_value_operands(stmt.value))
-        except RecursionError:
-            return {}
-        for expr in operands:
-            if (not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Name)
-                    or expr.keywords or formulas.get(expr.func.id) != len(expr.args)):
-                continue
-            if all(isinstance(arg, ast.Constant) and type(arg.value) in (float, int) for arg in expr.args):
-                calls[expr] = expr.func.id
-            elif all(isinstance(arg, (ast.Name, ast.Subscript)) for arg in expr.args):
-                retained.add(expr.func.id)
-    return {expr: name for expr, name in calls.items() if name in retained}
+    parameters = {p.arg for p in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
+                  if isinstance(p.annotation, ast.Attribute) and p.annotation.attr in _SCALAR_DTYPES
+                  and isinstance(p.annotation.value, ast.Name) and p.annotation.value.id == module}
+
+    def number(arg, values):
+        return ((isinstance(arg, ast.Constant) and type(arg.value) in (float, int))
+                or (isinstance(arg, ast.Name) and arg.id in values))
+
+    def suite(statements, values):
+        for stmt in statements:
+            if isinstance(stmt, ast.If):
+                left = suite(stmt.body, values.copy())
+                right = suite(stmt.orelse, values.copy())
+                values = left & right
+            elif isinstance(stmt, (ast.For, ast.While)):
+                # A back edge can carry a different binding into the next visit.
+                suite(stmt.body, set())
+                values.clear()
+            elif isinstance(stmt, (ast.Assign, ast.AugAssign, ast.Return)) and stmt.value is not None:
+                for expr in _value_operands(stmt.value):
+                    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+                            and not expr.keywords and formulas.get(expr.func.id) == len(expr.args)
+                            and all(number(arg, values) for arg in expr.args)):
+                        calls[expr] = expr.func.id
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    target = stmt.targets[0].id
+                    value = stmt.value
+                    if (number(value, values) or isinstance(value, ast.Call)
+                            and next(bound_literals(value, module), None) is not None):
+                        values.add(target)
+                    else:
+                        values.discard(target)
+                elif not isinstance(stmt, ast.Return):
+                    values.difference_update(n.id for n in ast.walk(stmt)
+                                             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+            else:
+                values.clear()
+        return values
+
+    try:
+        suite(fn.body, parameters)
+    except RecursionError:
+        return {}
+    return calls
 
 
 def _kernel_source_inputs(node, static_owner, guards, bound_module):
@@ -519,7 +546,7 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         bound_module = static_owner[0] if static_owner and static_owner[0] in stable else None
         guards = []
         contract = []
-        candidates = literal_calls(fn, formulas) if bound_module and kind == "kernel" else {}
+        candidates = formula_calls(fn, formulas, bound_module) if bound_module and kind == "kernel" else {}
         omitted = set()
         for stmt in fn.body:
             for node in ast.walk(stmt):

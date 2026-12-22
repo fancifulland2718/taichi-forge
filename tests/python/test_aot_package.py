@@ -10533,7 +10533,8 @@ class Side:
     assert package.model.constructors == 0
 
 
-def test_graph_inventory_rechecks_observed_calls_and_host_routing(tmp_path, monkeypatch, capfd):
+@pytest.mark.parametrize("first", [True, False])
+def test_graph_inventory_rechecks_observed_calls_and_host_routing(tmp_path, monkeypatch, capfd, first):
     src = tmp_path / "src"
     src.mkdir()
     name = "observed_device_call"
@@ -10545,6 +10546,8 @@ def test_graph_inventory_rechecks_observed_calls_and_host_routing(tmp_path, monk
 def cap(x):
     return ti.min(x, 1.0)
 """).replace("self.update(i)", "self.values[i] += cap(self.values[i]) + OFFSET")
+    if first:
+        source = source.replace("cap(self.values[i]) + OFFSET", "OFFSET")
     cache = tmp_path / "cache"
     for label, target, extra in (("seed", "step", "0.5"), ("observed", "step", "cap(0.25)"),
                                  ("reroute", "unrelated", "cap(0.25)"), ("restore", "step", "0.5")):
@@ -10558,6 +10561,10 @@ def cap(x):
         finally:
             sys.modules.pop(name, None)
         log = capfd.readouterr().err
+        if label == "seed" and first:
+            records = json.loads((cache / "portable/declarations/latest.json").read_bytes())["resolved_sources"]
+            assert "cap" in records[name]["formulas"]
+            assert "Model.step" not in records[name]["unobserved_kernels"]
         if label != "seed":
             stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
             assert stats["rebuilt_public_root"] == name

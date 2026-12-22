@@ -251,13 +251,15 @@ def _applied_calls(old, part, mapping):
     return matches
 
 
-def _entry_dependencies(entry, helpers, applied=()):
+def _entry_dependencies(entry, helpers, applied=(), formula_calls=()):
     dependencies = dict(entry.get("dependencies", {}))
     for kind in ("functions", "methods"):
         if kind in dependencies:
             allowed = set(helpers).union(applied) if kind == "functions" else helpers
             dependencies[kind] = [(name, ref[:2] if ".".join(ref[:2]) in allowed else ref)
-                                  for name, ref in dependencies[kind]]
+                                  for name, ref in dependencies[kind]
+                                  if not (kind == "functions" and name == ref[1]
+                                          and ".".join(ref[:2]) in formula_calls)]
     return dependencies
 
 
@@ -286,7 +288,7 @@ def _same_field_slots(before, after, schema):
         for a, b in zip(before, after))
 
 
-def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers):
+def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers, *, formula_calls=()):
     for name in kernels.union(helpers):
         if deps["rejected"].get(name, []) != current_deps["rejected"].get(name, []):
             raise SliceUnavailable("Changed rejected configurations for " + name)
@@ -295,6 +297,8 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
     after = _captured_entries(part, updated, current_deps)
     field_edit = before.keys() != after.keys()
     if field_edit:
+        if formula_calls:
+            raise SliceUnavailable("Changed resource binding alongside a device call")
         before = _public_variants(old, definitions, deps, kernels) if not helpers else {}
         after = _public_variants(part, updated, current_deps, kernels) if before else {}
         if not before or before.keys() != after.keys():
@@ -309,6 +313,11 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
         replaced = {"symbol", "dependencies"}
+        if formula_calls:
+            # Outlining can change compiler-proven reads to opaque accesses.
+            # Publish the fresh effects with the entry. The caller has ruled
+            # out inventory observers and checks all other symbol bindings.
+            replaced.add("resource_effects")
         if field_edit:
             if left["captures"] == right["captures"] and deps["captures"][s] != current_deps["captures"][new]:
                 raise SliceUnavailable("Changed capture inputs for " + left["definition"])
@@ -323,7 +332,8 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
             applied = _applied_calls(old, part, mapping)
         matching = applied.get(s, ()) if applied else ()
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
-                or _entry_dependencies(left, helpers, matching) != _entry_dependencies(right, helpers, matching)
+                or _entry_dependencies(left, helpers, matching, formula_calls)
+                != _entry_dependencies(right, helpers, matching, formula_calls)
                 or new != s and new in old.manifest["entries"]):
             raise SliceUnavailable("Changed entry binding: " + left["definition"])
     return mapping, _match_dispatch(old.manifest, part.manifest, mapping)

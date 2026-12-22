@@ -349,7 +349,7 @@ class FrozenBuildCache:
 
         self._helper_interface_edits = []
         self._method_family_edits = []
-        self._literal_calls = []
+        self._formula_calls = []
         self._helper_source_edit = None
         self._added_kernels = []
         try:
@@ -419,8 +419,8 @@ class FrozenBuildCache:
                     if left == right and len(modified) == 1:
                         key, = modified
                         if after[1][key][0] == "kernel" and before[1][key][2:] == after[1][key][2:]:
-                            self._literal_calls = sorted(set(prior.get(key, ())) | set(current.get(key, ())))
-                if before[0] != after[0] and not isolated_helpers and not self._literal_calls:
+                            self._formula_calls = sorted(set(prior.get(key, ())) | set(current.get(key, ())))
+                if before[0] != after[0] and not isolated_helpers and not self._formula_calls:
                     arguments = self.last.get("host_arguments", {}).get(name)
                     if not arguments:
                         return None
@@ -604,7 +604,7 @@ class FrozenBuildCache:
                                          for _, _, proof, _ in host.values()),
                            helper_changes=changes, interface_edits=getattr(self, "_helper_interface_edits", []),
                            method_family_edits=getattr(self, "_method_family_edits", []),
-                           literal_calls=getattr(self, "_literal_calls", []),
+                           formula_calls=getattr(self, "_formula_calls", []),
                            check_unused_helper=bool(getattr(self, "_helper_source_edit", None)
                                                     and len(helpers) == 1 and not kernels and not host),
                            added_kernels=getattr(self, "_added_kernels", []),

@@ -268,8 +268,11 @@ def rebuild(work, request, recovery, *, isolated=False):
         prior_rows = load_dependency_rows(cache / "unified", state)
         rows = {}
         edited = set(kernels) if dispatch else set()
+        formula_calls = set()
+        if request.get("formula_calls") and not request.get("structural"):
+            formula_calls = {names[kernels[0]] + "." + key for key in request["formula_calls"]}
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited,
-                                edited_helpers=helpers)
+                                edited_helpers=helpers, formula_calls=formula_calls)
         if (request.get("check_unused_helper") and not request.get("structural") and request.get("body_only")
                 and len(helpers) == 1 and not kernels
                 and unused_helper(old.manifest, deps, helpers[0], source, baseline)):
@@ -419,16 +422,16 @@ def rebuild(work, request, recovery, *, isolated=False):
             replay = select(before.get("resolved_sources"), modules, kernels, source, old.manifest, helper=formula)
             if replay:
                 selection["replay"] = replay
-        if not structural and request.get("literal_calls"):
+        if not structural and request.get("formula_calls"):
             # A matching numerical implementation cannot certify Host discovery.
             # Require both the old inventory exclusion and a new live binding.
             replay = selection.get("replay")
             module = source_module(old.manifest, kernels[0])
             record = replay["sources"][module] if replay else {}
             if (kernels[0][len(module) + 1:] not in record.get("unobserved_kernels", ())
-                    or not set(request["literal_calls"]) <= record.get("formulas", {}).keys()):
+                    or not set(request["formula_calls"]) <= record.get("formulas", {}).keys()):
                 raise SliceUnavailable("Missing declaration evidence for changed calls")
-            replay["literal_calls"] = [(module, key) for key in request["literal_calls"]]
+            replay["formula_calls"] = [(module, key) for key in request["formula_calls"]]
         if selected_templates is not None and functions:
             # A sibling kernel may get all its template arguments from a Host
             # caller outside the slice. Keep its known declaration; only the
@@ -485,7 +488,7 @@ def rebuild(work, request, recovery, *, isolated=False):
         try:
             build_selected(fresh=isolated)
         except SliceUnavailable as error:
-            if not structural and request.get("literal_calls"):
+            if not structural and request.get("formula_calls"):
                 raise
             if selection.pop("replay", None):
                 # A Host slot may have moved since the original receipt.
@@ -525,7 +528,8 @@ def rebuild(work, request, recovery, *, isolated=False):
                     partial_state["value_exclusions"] = sorted(excluded)
                 direct_targets = sealed.bind_dispatch(old, part)
                 sealed.bind_host(old, part, direct_targets)
-            current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
+            current_deps = dependency_index(current, projected=rows, edited_kernels=edited,
+                                            formula_calls=formula_calls)
             method_receivers = partial_state.get("method_receivers", {})
             if structural:
                 _restore_scalar_imports(part, current_deps, current["objects"], in_scope)
@@ -551,7 +555,8 @@ def rebuild(work, request, recovery, *, isolated=False):
                 replace_family = bool(changes)
                 if not replace_family:
                     try:
-                        mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers)
+                        mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers,
+                                                               formula_calls=formula_calls)
                     except SliceUnavailable:
                         replace_family = True
                 if replace_family:
@@ -615,11 +620,10 @@ def rebuild(work, request, recovery, *, isolated=False):
                 # that no retained or rejected use lies outside this build.
                 recovered = new_names.intersection(helpers)
                 rechecked = set()
-                if request.get("literal_calls"):
+                if formula_calls:
                     # Removing the last inline call can restore the typed route.
                     # replacement_symbols matched these negative visits as well.
-                    module = source_module(old.manifest, kernels[0])
-                    recovered.update(new_names.intersection(module + "." + key for key in request["literal_calls"]))
+                    recovered.update(new_names.intersection(formula_calls))
                     rechecked.update(deps["rejected"].get(kernels[0], ()))
                 if recovered and not sealed and not changes and old.index["version"] != 4:
                     part.first_value_uses.update(unreferenced_helpers(

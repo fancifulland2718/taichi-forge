@@ -28,7 +28,7 @@ def _decode(value):
 
 
 def _bindings(node, stable, formulas=None):
-    from taichi_forge_build._kernel_edits import literal_calls
+    from taichi_forge_build._kernel_edits import formula_calls
     from taichi_forge_build._scalar_ops import bound_literals
 
     decorator = node.decorator_list[0] if len(node.decorator_list) == 1 else None
@@ -37,7 +37,7 @@ def _bindings(node, stable, formulas=None):
     # Local arithmetic may change. Keep the resource reads, writes, callees,
     # static tests and type annotations visible to declaration resolution.
     args = ast.dump(node.args)
-    local = literal_calls(node, formulas) if module else {}
+    local = formula_calls(node, formulas, module) if module else {}
 
     def reads(n):
         if n in local:
@@ -73,17 +73,14 @@ def _formula_binding(node, namespace=None):
         return None
     # Only a single arithmetic expression. Never mask an index, static
     # condition, type argument, global coefficient or resource access.
-    has_literal = False
     for term in ast.walk(value):
         if isinstance(term, ast.Constant) and type(term.value) in (int, float):
-            has_literal = True
-        elif not isinstance(term, (ast.Name, ast.Load, ast.Attribute, ast.BinOp, ast.UnaryOp,
+            continue
+        if not isinstance(term, (ast.Name, ast.Load, ast.Attribute, ast.BinOp, ast.UnaryOp,
                                    ast.operator, ast.unaryop, ast.Call)):
             return None
         elif isinstance(term, ast.Call) and (len(term.args) != 2 or term.keywords):
             return None
-    if not has_literal:
-        return None
     if namespace is not None:
         from taichi_forge.lang.ast._inline_ir import BOUND_FUNCTIONS, IndependentValueSyntax
 
@@ -306,7 +303,7 @@ def declarations(inputs, cache, replay):
             tree._package_owner_contexts = record["contexts"]
         schemas = json.loads(zlib.decompress(base64.b64decode(record["schemas"])), object_hook=_decode)
         sources.append((name, path, relative, text, tree, kind, schemas, definitions))
-    checks = list(replay.get("literal_calls", ()))
+    checks = list(replay.get("formula_calls", ()))
     if "formula" in replay:
         checks.append(replay["formula"])
     for name, key in checks:
@@ -315,7 +312,7 @@ def declarations(inputs, cache, replay):
         namespace = vars(imported[name])
         if not current or _formula_binding(current["node"], namespace) != expected:
             raise SliceUnavailable(f"Changed numerical expression in {name}.{key}")
-        if replay.get("literal_calls"):
+        if replay.get("formula_calls"):
             from taichi_forge.lang.kernel_impl import Func
 
             wrapper = namespace.get(key)
@@ -345,6 +342,6 @@ def declarations(inputs, cache, replay):
             if (definition.get("function_identity") != row["target"]
                     or list(definition.get("function_templates", ())) != row["parameters"]):
                 raise SliceUnavailable(f"Changed template binding in {name}.{method}")
-    if cache is not None and replay.get("literal_calls"):
-        cache.capture_syntax["verified_literal_calls"] = True
+    if cache is not None and replay.get("formula_calls"):
+        cache.capture_syntax["verified_formula_calls"] = True
     return sources, namespaces, discovery, modules, imported, HostContexts(imported), {}, {}, arch, roots
