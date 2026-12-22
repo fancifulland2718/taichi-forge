@@ -172,7 +172,7 @@ def local_probe_count(graph):
 
 
 def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False, entry=False,
-          after_reached=None, sample_frontier=True):
+          after_reached=None, sample_frontier=True, wrap_traversal=None):
     init, test, expand, advance = ops
     builder = ti.graph.GraphBuilder()
     args = {}
@@ -216,11 +216,14 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         condition.dispatch(test, active, status, predicate)
         body = builder.create_sequential()
         level(body)
-        builder.while_loop(
+        traversal = builder.create_sequential() if wrap_traversal else builder
+        traversal.while_loop(
             condition, body, predicate=predicate, max_iterations=budget, counter=depth,
             control_inputs=(active, status), carried_state=(distance, queue, counts, active, status),
             name="frontier", masked_execution=maskable,
         )
+        if wrap_traversal:
+            wrap_traversal(builder, traversal, port, generation, distance, active, status)
     if early_history:
         # A mandatory writer shares the segment with a sampled reduction.
         builder.dispatch(publish, generation, depth, active, status, history)

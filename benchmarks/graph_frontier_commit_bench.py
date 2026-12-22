@@ -4,6 +4,9 @@ A device reader must receive either this step's field or an explicit error.
 Keep the preceding committed field intact on overflow or budget exhaustion.
 Compare a mixed serial/range switch with handwritten guarded publication,
 fully unrolled traversal, and synchronous host selection in fresh processes.
+Direct uses the final queue length itself as a nonzero rejection condition.
+Direct_bound supplies the reached-cell reduction workspace. Direct_shared
+holds the same private reduction on a single allocation for comparison.
 """
 import argparse
 import json
@@ -45,6 +48,11 @@ def reject(version: S, code: ti.template()):
 
 
 @ti.kernel
+def reject_frontier(status: S, version: S):
+    version[None] = -1 - status[None]
+
+
+@ti.kernel
 def guarded(active: S, status: S, generation: S, distance: V, field: V, version: S):
     for i in distance:
         reason = outcome(active, status)
@@ -70,10 +78,24 @@ def consume(generation: S, version: S, sample: S, log: V):
 
 
 def make_case(mode, side, budget, schedule, steps):
-    def append(builder, port, generation, distance, depth, total):
+    direct = mode in ("direct", "direct_bound")
+    field = version = None
+
+    def wrap(builder, traversal, port, generation, distance, active, status):
+        # All schedules have positive capacity. Even on overflow the
+        # clipped queue is nonempty. Only an empty queue may publish.
+        nonlocal field, version
+        field, version = port("field", side * side), port("version")
+        failed, done = builder.create_sequential(), builder.create_sequential()
+        failed.dispatch(reject_frontier, status, version)
+        done.dispatch(commit, distance, field)
+        done.dispatch(publish, generation, version)
+        builder.if_then_else(traversal, failed, predicate=active, else_region=done, name="reject_unfinished")
+
+    def classify_and_commit(builder, port, generation, distance):
+        nonlocal field, version
         active, status = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0) for name in ("active", "status")]
-        field = port("field", side * side)
-        version = port("version")
+        field, version = port("field", side * side), port("version")
         if mode in ("hand", "unrolled"):
             builder.dispatch(guarded, active, status, generation, distance, field, version)
         else:
@@ -86,20 +108,27 @@ def make_case(mode, side, budget, schedule, steps):
             overflow.dispatch(reject, version, template_args={"code": -2})
             builder.switch(cond, [done, limited, overflow], selector=reason, control_inputs=(active, status),
                            lowering_mode="auto" if mode == "public" else mode, name="commit_if_complete")
+
+    def append(builder, port, generation, distance, depth, total):
+        if not direct:
+            classify_and_commit(builder, port, generation, distance)
         sample = port("sample")
         builder.dispatch(read_current, generation, field, version, sample)
         builder.observe(generation, version, sample, name="consumer")
         builder.dispatch(consume, generation, version, sample, port("log", 2 * steps))
 
     route = "reader_unrolled" if mode == "unrolled" else "reader"
+    if mode == "direct_bound":
+        route = "reader_public"
     return build(route, kernels(side, True), side, budget, schedule, steps,
-                 early_history=True, entry=True, after_reached=append)
+                 early_history=True, entry=True, after_reached=append, wrap_traversal=wrap if direct else None)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("cuda", "vulkan"), default="vulkan")
-    parser.add_argument("--mode", choices=("auto", "public", "shared", "portable", "native_required", "hand", "unrolled"), default="auto")
+    parser.add_argument("--mode", choices=("auto", "direct", "direct_bound", "direct_shared", "public",
+                                      "shared", "portable", "native_required", "hand", "unrolled"), default="auto")
     parser.add_argument("--sync", action="store_true")
     parser.add_argument("--side", type=int, default=128)
     parser.add_argument("--budget", type=int, default=16)
@@ -131,8 +160,9 @@ def main():
         assert record["consumer"] == dict(generation=step, version=version, sample=sample)
 
     start = perf_counter_ns()
-    graph, bound, args = make_case("auto" if a.mode == "shared" else a.mode, a.side, a.budget, schedule, steps)
-    if a.mode == "shared":
+    baseline = {"shared": "auto", "direct_shared": "direct"}
+    graph, bound, args = make_case(baseline.get(a.mode, a.mode), a.side, a.budget, schedule, steps)
+    if a.mode in baseline:
         graph._slot_local_probes = graph._reuse_idle_probes = False
     args["field"].fill(-7)
     ready = perf_counter_ns()
