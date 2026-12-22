@@ -1,4 +1,4 @@
-"""Lower flat Graph observations to two ordinary plans sharing kernel entries."""
+"""Lower Graph observations to two ordinary plans sharing kernel entries."""
 
 from taichi_forge._lib import core
 from taichi_forge.graph import _graph as graph
@@ -14,13 +14,13 @@ class ObservedExport:
     def preflight(self, spec):
         private = spec.fixed_runtime_args
         if (
-            not spec.observation_count or spec.temporary_actions or spec.lifetime_leases
+            not spec.observation_count or spec.native_count or spec.temporary_actions or spec.lifetime_leases
             or getattr(spec, "_complete_recipe_id", None) is not None
             or getattr(spec, "_binding_executor_factory", None) is not None
             or len({id(value) for value in private.values()}) != len(private)
             or any(type(value) is not graph.GraphOwnedNdarray or value.shape for value in private.values())
         ):
-            raise TaichiRuntimeError("Observed export requires a flat Graph with independent private scalars")
+            raise TaichiRuntimeError("Observed export requires a Graph with independent private scalars")
 
         # Every prepared slot owns its scratch. A first read of yesterday's
         # scratch would depend on the selected slot, even for retained work.
@@ -35,6 +35,22 @@ class ObservedExport:
                     if port in self.outputs or port in spec.runtime_arg_names or port in private:
                         raise TaichiRuntimeError(f"Ambiguous observation output {port!r}")
                     self.outputs[port] = arg.dtype()
+                continue
+            if isinstance(node, graph._CompiledWhileGraphNode):
+                # Preserve the entire selected region as a mandatory reader.
+                # Its private or nested state cannot rotate with result slots.
+                if (not node.supports_native_submission or node._has_nested_control
+                        or node.fixed_runtime_args or node.snode_tree_dependency_info
+                        or node.recording_runtime_arg_names.intersection(private)):
+                    raise TaichiRuntimeError("Observed loops require a public native single-level body")
+                parts = (node._vulkan_structured,) if node._vulkan_structured is not None else (
+                    node._condition, node._chunks[1],
+                )
+                for part in parts:
+                    if not graph._plain_snapshot_segment(part):
+                        raise TaichiRuntimeError("Observed loops require flat scalar/ndarray dispatches")
+                    self.arrays.update(arg.name for d in part.recording_dispatches
+                                       for arg in d.args if arg.tag == graph.ArgKind.NDARRAY)
                 continue
             if (not graph._plain_snapshot_segment(node) or node.snode_tree_dependency_info
                     or node.publication_variant is not None):
@@ -61,6 +77,8 @@ class ObservedExport:
         start = len(context.operations)
         if not isinstance(node, graph._CompiledObservationGraphNode):
             lower(context, node)
+            if isinstance(node, graph._CompiledWhileGraphNode):
+                return
             if len(context.operations) - start != node.dispatch_count:
                 raise TaichiRuntimeError("Observation dispatch boundaries changed during lowering")
             self.optional.update(

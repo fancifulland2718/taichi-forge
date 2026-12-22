@@ -626,7 +626,7 @@ class Module:
         self._data_payloads.update(data)
 
     def add_observed_graph(self, name, graph):
-        """Export a flat observed Graph as named payload and capture plans.
+        """Export an observed Graph as named payload and capture plans.
 
         Use prepare_observed_graph(name, arguments, capacity=...) in the
         standalone runtime. The capture plan adds one typed [1] array per

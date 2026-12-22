@@ -11,8 +11,11 @@ def _outputs(payload, capture):
     base, full = (json.loads(plan.to_json()) for plan in (payload, capture))
     if (base.get("resources") != full.get("resources")
             or any(set(doc) - {"version", "operations", "resources", "constraints"} for doc in (base, full))
-            or any(op["kind"] != "kernel" for op in full["operations"])):
-        raise ValueError("Expected matching flat observed plans")
+            or any(op["kind"] not in ("kernel", "while") for op in full["operations"])):
+        raise ValueError("Expected matching observed plans")
+    if ([op for op in base["operations"] if op["kind"] == "while"]
+            != [op for op in full["operations"] if op["kind"] == "while"]):
+        raise ValueError("Observed plan changed a control region")
     # Retained work must use the same entries, bindings and order in both.
     stream = iter(full["operations"])
     for operation in base["operations"]:
