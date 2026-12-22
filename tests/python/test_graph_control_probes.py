@@ -312,6 +312,11 @@ def test_embedded_loop_uses_ordered_children_for_probe_dependencies(reader, monk
 
     graph, args = build(embedded=True, adaptive=True, mixed=True, derived=True, current_reader=reader)
     assert len(_graph._snapshot_only_dispatches(graph._spec)) == (1 if reader else 2)
+
+    def forbid_host_control(*args, **kwargs):
+        pytest.fail("Submitting an embedded device loop must not read its control scalar")
+
+    monkeypatch.setattr(_graph, "_control_scalar_values", forbid_host_control)
     with monkeypatch.context() as patch:
         patch.setattr(_graph, "_compiled_dispatch_ir_nodes", lambda _, fallback: fallback)
         assert not _graph._snapshot_only_dispatches(graph._spec)
@@ -329,7 +334,12 @@ def test_embedded_loop_uses_ordered_children_for_probe_dependencies(reader, monk
         assert args["result"][None] == 11 * depth + (2 * depth + 1 if reader else 0)
         assert args["saved"][None] == depth + 1
         assert args["x"].to_numpy().tolist() == [-1, -3]
-    assert graph.execution_stats().memory.workspace_lane_acquisitions == (4 if reader else 1)
+    stats = graph.execution_stats()
+    assert stats.memory.workspace_lane_acquisitions == (4 if reader else 1)
+    assert stats.segments[0].kind == "structured_sequence"
+    assert stats.segments[0].last_path != "portable_host_control"
+    if ti.lang.impl.current_cfg().arch == ti.vulkan:
+        assert stats.segments[0].last_path == "native_dispatch"
     assert graph._graph_stats[2]["snapshot_producer_skips"] == (1 if reader else 2)
     assert held.observations()["sample"] == dict(score=25, counter=2)
     graph._spec.invalidate_runtime()

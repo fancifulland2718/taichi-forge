@@ -4971,6 +4971,7 @@ def _execution_report(
     internal_storage_stats=None,
     provider_memory=(),
     storage_pools=(),
+    submitted_device_control=False,
 ):
     flat_backend_stats = tuple(_flatten_backend_stats(backend_stats))
     segments = []
@@ -4985,8 +4986,11 @@ def _execution_report(
                     ("snapshot_skipped" if node.get("skipped") else "asynchronous_snapshot")
                     if kind == "observation"
                     else (
+                        # A successful GPU submit required every control
+                        # child to use a device route. The container itself
+                        # does not imply a single replay or a host decision.
                         "portable_host_control"
-                        if kind == "structured_sequence"
+                        if kind == "structured_sequence" and not submitted_device_control
                         else (
                             "native_replay"
                             if instance_kind
@@ -22682,6 +22686,9 @@ class Graph:
                 internal_storage_stats=internal_storage_stats,
                 provider_memory=provider_memory,
                 storage_pools=storage_pools,
+                submitted_device_control=(
+                    self._latest_control_flow_was_async and self._execution_arch in ("cuda", "vulkan")
+                ),
             )
 
     @property
