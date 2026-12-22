@@ -348,6 +348,65 @@ unrelated commands submitted inside it. Close managed views after last use.
 Run `benchmarks/torch_cuda_batch.py` to compare eager, managed and borrowed
 submission at a common completion point.
 
+### Declaring external writes before submission
+
+Use `reads` and `writes` when an external operator writes to existing
+storage. Independent DLPack aliases can share memory without sharing Torch
+version counters. Forge checks declared output byte ranges against backward
+saves and deferred reads before entering the body. One conflict rejects
+the whole access.
+
+Make the stream that runs the operation current. Here the input is ready
+on the Forge default stream and the output returns to it at exit.
+
+```python
+src = ti.ndarray(ti.f32, 128)
+dst = ti.ndarray(ti.f32, 128)
+src.fill(3)
+worker = torch.cuda.Stream()
+with torch.cuda.stream(worker), ti.interop.torch_cuda_access(reads=(src,), writes=(dst,)) as (x, y):
+    torch.square(x, out=y)
+result = ti.interop.torch_cuda_view(dst)
+torch.testing.assert_close(result, torch.full_like(result, 9))
+```
+
+If a module delegates work to another stream, it must expose the last-use
+dependency. These two additional waits deliver the input to the worker and
+join submitted work back to the handoff stream even on error. Submitted
+writes are never rolled back.
+
+```python
+bridge = torch.cuda.Stream()
+with torch.cuda.stream(bridge), ti.interop.torch_cuda_access(reads=(src,), writes=(dst,)) as (x, y):
+    worker.wait_stream(bridge)
+    try:
+        with torch.cuda.stream(worker):
+            torch.add(x, 1, out=y)
+    finally:
+        bridge.wait_stream(worker)
+torch.testing.assert_close(result, torch.full_like(result, 4))
+```
+
+- Pass tuples or lists without positional arguments. List in-place operations
+  under `writes` only. With a Forge array, Torch import or deferred read,
+  the scope yields resolved reads followed by writes. Torch-only scopes
+  still yield `None`. Use the original tensors directly. Keep positional
+  borrowing when the caller already guarantees safe reuse.
+- Protection lasts through submission of the return dependency. Checked
+  reentrant CUDA kernels and JIT Graph calls cannot read or overwrite
+  outputs early or overwrite inputs. Strided spans conservatively include
+  gaps. Do not resize, rebind or write through undeclared aliases. Protect
+  future backward saves separately.
+- Declarations cannot discover hidden queues or infer actual writes.
+  Join any other producers first. The caller remains responsible for
+  unjoined asynchronous work, raw pointers and undeclared Torch writes.
+  Use `pipe.access` inside a pipeline. Split stages for independent reuse
+  or share one handoff when both results can return together.
+
+Run `python benchmarks/torch_cuda_pipeline.py --reverse-pairs`. The
+`declared` mode shares a declaration between outputs, `separate` returns
+each independently and `relay` explicitly joins a delegated worker.
+
 ### Reserving data before a queued reader runs
 
 A producer ticket can complete before the external reader submits any work.

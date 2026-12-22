@@ -410,6 +410,43 @@ with torch.cuda.stream(stream):
 
 交接覆盖这两条流。其他生产者或消费者的完成依赖需自行接入。作用域会等待该流中排在交接前的全部工作，包括穿插的无关命令。最后一次使用后关闭受管视图。运行 `benchmarks/torch_cuda_batch.py` 可在相同完成边界下对照 eager、受管视图及批量借用。
 
+### 在外部写入前声明读写范围
+
+外部算子用已有缓冲区作为输出时，可在即时交接中使用 `reads` 和 `writes`。例如，独立的 DLPack 别名可以共享显存，却不共享 Torch 版本计数。声明输出后，Forge 按字节范围检查它与反向保存值和延迟读取的冲突，在进入算子前拒绝整次冲突访问。
+
+让实际执行算子的流成为当前流。以下输入已在 Forge 默认流上就绪，退出时结果交回该流。
+
+```python
+src = ti.ndarray(ti.f32, 128)
+dst = ti.ndarray(ti.f32, 128)
+src.fill(3)
+worker = torch.cuda.Stream()
+with torch.cuda.stream(worker), ti.interop.torch_cuda_access(reads=(src,), writes=(dst,)) as (x, y):
+    torch.square(x, out=y)
+result = ti.interop.torch_cuda_view(dst)
+torch.testing.assert_close(result, torch.full_like(result, 9))
+```
+
+如果模块把工作转交另一条流，模块必须提供最后使用的依赖。下例用两次额外的流等待保证工作流收到输入，同时让交接流在退出前接回已提交的工作。即使中途抛错，也必须接回。已发生的写入不会撤销。
+
+```python
+bridge = torch.cuda.Stream()
+with torch.cuda.stream(bridge), ti.interop.torch_cuda_access(reads=(src,), writes=(dst,)) as (x, y):
+    worker.wait_stream(bridge)
+    try:
+        with torch.cuda.stream(worker):
+            torch.add(x, 1, out=y)
+    finally:
+        bridge.wait_stream(worker)
+torch.testing.assert_close(result, torch.full_like(result, 4))
+```
+
+- 读写列表使用元组或列表，不与位置参数混用。原地操作只列在 `writes`。有 Forge 数组、Torch 导入或延迟读取时，依次返回读取和写入张量。只传 Torch 张量仍返回 `None`，直接使用原张量。旧的位置参数方式适合已自行保证读写安全的直接借用。
+- 范围检查延续到返回依赖排入流为止。受检查的重入 CUDA 内核和 JIT Graph 不能提前读写输出，也不能覆盖输入。步幅空隙按外包范围保守处理。不要调整大小、换绑或通过未声明的别名写入。前向中保存给反向的值仍需单独保护。
+- 声明不探测隐藏队列，不推断实际写入。其他生产者须先交回就绪依赖。未接回的异步工作、裸指针和未声明的 Torch 写入仍由调用方负责。流水线内使用 `pipe.access`。需要独立复用时分开提交，能一起交回时可共用一次交接。
+
+运行 `python benchmarks/torch_cuda_pipeline.py --reverse-pairs`。其中 `declared` 让两个输出共用一次声明，`separate` 分别交回，`relay` 通过额外工作流执行并显式接回。
+
 ### 从发布到外部读取之间也要保护原值
 
 生产者的票据完成时，排队等待的外部模块可能还没提交读取。若提交方无法保证这段时间内无人覆盖，可在发布后立即用 `defer_torch_cuda_read` 为每个未来读者登记一次读取。它保留原分配并阻止受检查的 Forge 写入。登记本身不提交流等待。下例等两帧到齐再共用一次交接。

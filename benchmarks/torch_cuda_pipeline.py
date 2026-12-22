@@ -6,6 +6,7 @@ This measures ordering on this device, not simultaneous kernel execution.
 """
 
 import argparse
+from contextlib import nullcontext
 from statistics import median
 from time import perf_counter_ns
 
@@ -36,6 +37,7 @@ def main():
     ti.init(arch=ti.cuda, enable_fallback=False)
     default = torch.cuda.default_stream()
     worker = torch.cuda.Stream()
+    bridge = torch.cuda.Stream() if options.reverse_pairs else None
     shape = (3, options.height, options.width)
     if options.owner == "forge":
         images = [ti.ndarray(ti.f32, shape) for _ in range(2)]
@@ -74,23 +76,38 @@ def main():
                     launch([(publish, (source, level))])
                     if trace:
                         ready.append(default.record_event(torch.cuda.Event(enable_timing=True)))
-                    if mode in ("deferred", "paired"):
+                    if mode in ("deferred", "paired", "declared", "separate", "relay"):
                         image = ti.interop.defer_torch_cuda_read(source)
                     elif mode == "clone":
                         image = image.clone()
                     pending.append((i, image, result))
 
-                if mode == "paired":
+                if mode in ("paired", "declared", "relay"):
                     # All results may return together. Share one handoff and
                     # hold both reservations until the entire pair is ordered.
                     inputs = [image for _, image, _ in pending]
                     outputs = [result for _, _, result in pending]
-                    with torch.cuda.stream(worker), ti.interop.torch_cuda_access(*inputs, *outputs) as values:
-                        for idx in reversed(range(len(pending))):
-                            i, _, result = pending[idx]
-                            consume(values[idx], result)
-                            if trace:
-                                done[i] = worker.record_event(torch.cuda.Event(enable_timing=True))
+                    access = (
+                        ti.interop.torch_cuda_access(*inputs, *outputs)
+                        if mode == "paired"
+                        else ti.interop.torch_cuda_access(reads=inputs, writes=outputs)
+                    )
+                    # Simulate a module that owns a separate work queue.
+                    # Its caller must bring the last use back even on errors.
+                    delegated = mode == "relay"
+                    with torch.cuda.stream(bridge if delegated else worker), access as values:
+                        if delegated:
+                            worker.wait_stream(bridge)
+                        try:
+                            with torch.cuda.stream(worker) if delegated else nullcontext():
+                                for idx in reversed(range(len(pending))):
+                                    i, _, result = pending[idx]
+                                    consume(values[idx], result)
+                                    if trace:
+                                        done[i] = worker.record_event(torch.cuda.Event(enable_timing=True))
+                        finally:
+                            if delegated:
+                                bridge.wait_stream(worker)
                     continue
 
                 for i, image, result in reversed(pending):
@@ -98,6 +115,9 @@ def main():
                         if pipe:
                             with pipe.access(reads=(image,), writes=(result,)) as resolved:
                                 consume(*(resolved if resolved is not None else (image, result)))
+                        elif mode == "separate":
+                            with ti.interop.torch_cuda_access(reads=(image,), writes=(result,)) as (src, dst):
+                                consume(src, dst)
                         elif mode == "manual":
                             worker.wait_stream(default)
                             # Forge leases stay live through group completion.
@@ -128,7 +148,7 @@ def main():
 
     modes = ("immediate", "manual", "pipeline")
     if options.reverse_pairs:
-        modes += ("deferred", "paired", "clone")
+        modes += ("deferred", "paired", "declared", "separate", "relay", "clone")
         print(f"explicit clone {views[0].nbytes} bytes/frame, all other modes borrow the image")
     for mode in modes:
         run(mode)
