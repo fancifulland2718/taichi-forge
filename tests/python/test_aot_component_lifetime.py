@@ -1435,6 +1435,102 @@ def test_component_copy_preserves_unselected_gap_and_rejects_interleaving(tmp_pa
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_copy_recipe_rebinds_fresh_owners_and_revalidates_selection(tmp_path, monkeypatch):
+    from contextlib import ExitStack, closing
+    from taichi_forge_runtime.aot import _component
+
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        runtime = enter(Runtime(ti.cfg.arch.name))
+        module = enter(runtime.load_module(_export(tmp_path)))
+        code = module.component("step")
+        domain = enter(runtime.execution_domain(capacity=4, instance_capacity=6)) if runtime.arch == "cuda" else None
+        projections = []
+        project = _component._project_copy
+
+        def track(groups):
+            plan, slots = project(groups)
+            projections.append(weakref.ref(plan))
+            return plan, slots
+
+        monkeypatch.setattr(_component, "_project_copy", track)
+
+        def move(n, capacity, names, domain=None, active=3):
+            with _instance(code, n, active) as old, _instance(code, capacity, active) as new:
+                owner = weakref.ref(old)
+                memory = weakref.ref(old.resource("x")._memory)
+                data = dict(x=b"x" * (4 * n), y=b"y" * (4 * n))
+                old.initialize(data)
+                new.initialize({k: b"z" * (4 * capacity) for k in data})
+                with new.prepare_copy_from(old, names, execution_domain=domain) as call:
+                    call.initialize()
+                    with closing(call.submit()) as ticket:
+                        ticket.wait()
+                assert new.read_resources(data) == {
+                    k: v + b"z" * (4 * (capacity - n)) for k, v in data.items()
+                }
+                return owner, memory
+
+        owner, memory = move(7, 13, ["x", "y"])
+        gc.collect()
+        assert owner() is None and memory() is None
+        move(7, 13, ["alias_x", "y"], domain, active=2)
+        assert len(projections) == 1
+        with _instance(code, 7, 3) as old, _instance(code, 13, 3) as new:
+            old.resource("x").close()
+            with pytest.raises(RuntimeError, match="closed"):
+                new.prepare_copy_from(old, ["x", "y"])
+        assert len(projections) == 1
+        move(7, 13, ["y", "x"])
+        move(8, 13, ["y", "x"])
+        move(8, 14, ["y", "x"])
+        assert len(projections) == 4
+        gc.collect()
+        assert all(ref() is None for ref in projections[:-1])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_copy_recipe_eviction_preserves_accepted_readers(tmp_path, monkeypatch):
+    from contextlib import ExitStack, closing
+
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime(ti.cfg.arch.name))
+        code = enter(rt.load_module(_export(tmp_path))).component("step")
+        domain = enter(rt.execution_domain(capacity=6, instance_capacity=6)) if rt.arch == "cuda" else None
+        old, peer = [enter(_instance(code, 7, 3)) for _ in range(2)]
+        a, b, c = [enter(_instance(code, n, 3)) for n in (13, 13, 17)]
+        old.initialize(dict(x=b"a" * 28, y=b"A" * 28))
+        peer.initialize(dict(x=b"b" * 28, y=b"B" * 28))
+
+        def submit(source, target):
+            call = enter(target.prepare_copy_from(source, ["x", "y"], execution_domain=domain))
+            call.initialize()
+            return call, enter(closing(call.submit()))
+
+        first, accepted = submit(old, a)
+        plan = code._copy_recipe[1]
+        with monkeypatch.context() as patch:
+            patch.setattr(rt, "wait", lambda: pytest.fail("waited on unrelated bindings"))
+            second, pending = submit(peer, b)
+            assert code._copy_recipe[1] is plan
+            _, later = submit(peer, c)
+            assert code._copy_recipe[1] is not plan
+        old.close()
+        accepted.wait()
+        with pytest.raises(RuntimeError, match="closed"):
+            first.submit()
+        later.wait()
+        pending.wait()
+        with closing(second.submit()) as replay:
+            replay.wait()
+        for target, value, tail in ((a, b"a", 24), (b, b"b", 24), (c, b"b", 40)):
+            assert target.read_resources(["x", "y"]) == {
+                "x": value * 28 + bytes(tail), "y": value.upper() * 28 + bytes(tail)
+            }
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_one_shot_migration_preserves_source_and_declines_busy_runtime(tmp_path, monkeypatch):
     from contextlib import ExitStack, closing
 

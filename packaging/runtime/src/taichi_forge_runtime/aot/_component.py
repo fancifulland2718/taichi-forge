@@ -696,6 +696,7 @@ class Component:
             }
             self._aliases = aliases
             self._member_requests = None
+            self._copy_recipe = None
             self._phase_bindings = {}
             source_facts = contract.get("compilation", {}).get("input_sources")
             self._resource_sources = None if source_facts is None else MappingProxyType(
@@ -917,7 +918,7 @@ def _copy_spans(pairs):
     if shared:
         target._memory._check()
     spans, separate = [], []
-    for paths, old, new in pairs:
+    for index, (paths, old, new) in enumerate(pairs):
         if not paths or getattr(new, "_group_owner", None) is not target:
             # Schema selectors have no direct root path to compare.
             return None
@@ -929,7 +930,7 @@ def _copy_spans(pairs):
         else:
             after = target._flat_span(paths, new) if before else None
         if after is None:
-            separate.append((paths, old, new))
+            separate.append(index)
         else:
             spans.append((before, after, paths[0][0]))
     if len(spans) < 2:
@@ -939,7 +940,7 @@ def _copy_spans(pairs):
         # across another selection of the same root child, even when
         # that selection could not itself be represented as a byte run.
         children = {child for _, _, child in spans}
-        if any(not path or path[0] in children for paths, _, _ in separate for path in paths):
+        if any(not path or path[0] in children for i in separate for path in pairs[i][0]):
             return None
     # The two instances own distinct roots. Reorder only whole, disjoint
     # children. A gap on either side (including a grown tail) ends a run.
@@ -955,7 +956,37 @@ def _copy_spans(pairs):
                 runs[-1] = (x, y, length + size)
                 continue
         runs.append((src, dst, size))
-    return source._byte_binding(), target._byte_binding(), runs, separate
+    return runs, separate
+
+
+def _project_copy(groups):
+    """Record slot positions and offsets only. Never retain an array or call."""
+    from ._plan import ExecutionPlan
+
+    operations, constraints, slots = [], [], []
+
+    def bind(group, member):
+        index = len(slots)
+        src, dst = f"src{index}", f"dst{index}"
+        slots.append((src, dst, group, member))
+        constraints.append(dict(kind="disjoint", left=src, right=dst))
+        return src, dst
+
+    for index, pairs in enumerate(groups):
+        compact = _copy_spans(pairs)
+        if compact is None:
+            separate = range(len(pairs))
+        else:
+            runs, separate = compact
+            src, dst = bind(index, None)
+            for offset, destination, size in runs:
+                operations.append(dict(kind="copy", source=src, destination=dst,
+                                       source_offset=offset, destination_offset=destination,
+                                       size_bytes=size))
+        for member in separate:
+            src, dst = bind(index, member)
+            operations.append(dict(kind="copy", source=src, destination=dst))
+    return ExecutionPlan(operations, constraints=constraints), tuple(slots)
 
 
 class _BindingUse:
@@ -1472,13 +1503,13 @@ class ComponentInstance:
             if not instance._allows(execution_domain):
                 raise ValueError("Copy requires one ordered execution domain for both instances")
 
-        selected = set()
+        selected = {}
         groups = {}
         for name in names:
             key = component._aliases[name]
             if key in selected:
                 raise ValueError("Copy repeats an aliased component resource")
-            selected.add(key)
+            selected[key] = None
             if key in self._borrowed or key in source._borrowed:
                 raise ValueError("Copy requires owned component resources")
             if key not in source._initialized or key not in self._initialized:
@@ -1493,7 +1524,7 @@ class ComponentInstance:
             resource = component._binding_contract["resources"][key]
             group = getattr(old, "_group_owner", old)
             groups.setdefault(group, []).append((resource.get("paths"), old, new))
-        return groups
+        return tuple(groups.values()), tuple(selected)
 
     def _try_migrate_from(self, source, names):
         """Experimental one-shot prefix copy into a disposable candidate.
@@ -1512,7 +1543,7 @@ class ComponentInstance:
             if (runtime.arch not in ("x64", "arm64", "cuda") or runtime._borrower is not None
                     or runtime._domain_owners):
                 return False
-            groups = self._copy_groups(source, names, None)
+            groups, _ = self._copy_groups(source, names, None)
             # Initialization of the candidate can still be pending. Only
             # fence ordinary work belonging to these two instances.
             if runtime._pending and runtime._pending.difference(self._prepared, source._prepared):
@@ -1522,7 +1553,7 @@ class ComponentInstance:
             if copy is None:
                 return False
             slices = []
-            for pairs in groups.values():
+            for pairs in groups:
                 for _, old, new in pairs:
                     old._memory._check()
                     new._memory._check()
@@ -1562,46 +1593,47 @@ class ComponentInstance:
         For transactional replacement, keep the old instance until the copy
         completes successfully and discard the candidate on failure.
         """
-        from ._plan import ExecutionPlan
-
         names = self._copy_names(source, names)
         component = self._component
-        with component._module._runtime._lock:
-            groups = self._copy_groups(source, names, execution_domain)
-            operations, bindings, constraints = [], {}, []
+        runtime = component._module._runtime
+        with runtime._lock:
+            groups, selected = self._copy_groups(source, names, execution_domain)
+            # A loaded component fixes grouping and selectors. Layout inputs
+            # include the dependencies of derived extents. An active count
+            # used only for dispatch cannot move a selected byte range.
+            key = selected, tuple((name, source._dimensions[name], self._dimensions[name])
+                                  for name in component._layout_dimensions)
+            reusable = type(self) is ComponentInstance and type(source) is ComponentInstance
+            recipe = component._copy_recipe if reusable else None
+            if recipe is not None and recipe[0] == key:
+                _, plan, slots = recipe
+            else:
+                plan, slots = _project_copy(groups)
 
-            def bind(old, new):
-                index = len(constraints)
-                src, dst = f"src{index}", f"dst{index}"
-                bindings[src], bindings[dst] = old, new
-                constraints.append(dict(kind="disjoint", left=src, right=dst))
-                return src, dst
-
-            members = []
-            for pairs in groups.values():
-                compact = _copy_spans(pairs)
-                separate = pairs
-                if compact is not None:
-                    old_root, new_root, runs, separate = compact
-                    src, dst = bind(old_root, new_root)
-                    for offset, destination, size in runs:
-                        operations.append(dict(kind="copy", source=src, destination=dst,
-                                               source_offset=offset, destination_offset=destination,
-                                               size_bytes=size))
-                    members.extend(array for _, old, new in pairs for array in (old, new))
-                for _, old, new in separate:
-                    src, dst = bind(old, new)
-                    operations.append(dict(kind="copy", source=src, destination=dst))
-
-            plan = ExecutionPlan(operations, constraints=constraints)
+            members, bindings = [], {}
+            for src, dst, index, member in slots:
+                pairs = groups[index]
+                if member is None:
+                    _, old, new = pairs[0]
+                    bindings[src] = old._group_owner._byte_binding()
+                    bindings[dst] = new._group_owner._byte_binding()
+                    members.extend(array for _, x, y in pairs for array in (x, y))
+                else:
+                    _, bindings[src], bindings[dst] = pairs[member]
+            guard = _CopyMembers(runtime, members) if members else None
+            if guard is not None:
+                guard._check()
             call = component._module.prepare_execution(plan, bindings, execution_domain=execution_domain)
             try:
                 self._retain_owners(call, (source, self))
-                if members:
-                    call._retain_binding_owner(_CopyMembers(component._module._runtime, members))
+                if guard is not None:
+                    call._retain_binding_owner(guard)
             except BaseException:
                 call.close()
                 raise
+            # One successful recipe per component, independent of peak history.
+            if reusable:
+                component._copy_recipe = key, plan, slots
             return call
 
     def _bindings(self, plan, values, dimensions, arguments):
