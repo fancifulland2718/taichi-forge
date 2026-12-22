@@ -23,7 +23,7 @@ PARTS = {
                   "preparation_owners", "construction_owners", "declaration_factories"),
     "selection": ("entry_families", "entry_bindings", "function_entries", "closure_entries",
                   "input_families", "target_selections"),
-    "provenance": ("sources", "dependencies", "discovery", "producer_only", "source_roots"),
+    "provenance": ("sources", "source_versions", "dependencies", "discovery", "producer_only", "source_roots"),
     "rules": ("entry_contract_records",),
 }
 INTERFACE = ("arguments", "captures", "compile_options", "resource_effects")

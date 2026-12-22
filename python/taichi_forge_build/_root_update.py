@@ -306,6 +306,15 @@ def plan(old, root, deps, definitions=None):
     return removed, targets
 
 
+def _source_versions(manifest):
+    versions = manifest.get("source_versions")
+    if (not isinstance(versions, dict) or versions.keys() != manifest["sources"].keys()
+            or not versions or any(type(v) is not int or v < 1 for v in versions.values())
+            or max(versions.values()) != manifest["version"]):
+        raise ValueError("Incomplete package version requirements")
+    return versions
+
+
 def _replace(old, new, removed, added):
     """Insert new keys in producer order alongside their retained neighbours."""
     fresh = {k: v for k, v in new.items() if k in added}
@@ -366,10 +375,12 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     # A cut has no incoming declarations. Reuse the baseline archive as
     # the read source for the surviving shared layouts and native tables.
     if part is None:
-        new = dict(version=prior["version"], entries={}, files={})
+        new = dict(entries={}, files={})
+        incoming = {}
         part = old
     else:
         new = part.manifest
+        incoming = _source_versions(new)
 
     def owns(name):
         return name in definitions if definitions is not None else belongs(name, root)
@@ -379,7 +390,20 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     if new["entries"].keys() != added or not added.issubset(current_deps["imports"]):
         raise ValueError("Incomplete numerical root records")
     extending = not old_targets and prior["sources"].keys() < report["missing_modules"].keys()
-    m = dict(dependencies=report, version=max(prior["version"], new["version"]))
+    m = dict(dependencies=report)
+    requirements = _source_versions(prior)
+    if definitions is None:
+        # Only a whole source replacement can retire its old requirement.
+        # Preserving the highest historical version would leak removed
+        # bindings into subsequent builds of this application.
+        requirements = _replace(requirements, incoming, set(filter(owns, requirements)), set(filter(owns, incoming)))
+    else:
+        # The method slice does not see the other declarations of its owner.
+        requirements = requirements.copy()
+        for name, version in incoming.items():
+            requirements[name] = max(requirements[name], version)
+    m["source_versions"] = requirements
+    m["version"] = max(requirements.values())
     for table in ("entries", "entry_families", "entry_bindings"):
         if table in prior or table in new:
             before, after = entry_headers(prior, table), new.get(table, {})
@@ -492,8 +516,9 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
         m["application_modules"] = sorted(modules)
     m["files"] = _replace(prior["files"], new["files"], retired, paths)
     if extending:
-        for table in ("files", "sources"):
+        for table in ("files", "sources", "source_versions"):
             m[table] = _merge_order(m[table], prior[table], str)
+    _source_versions(m)
     if not paths.issubset(m["files"]) or any(prior["files"].get(p) != digest for p, digest in new["files"].items() if p not in paths):
         raise ValueError("Changed shared Host file or asset")
     for path in m["files"]:

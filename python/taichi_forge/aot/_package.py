@@ -2318,6 +2318,26 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     return manifest_for_files(result) if files_only else result
 
 
+def _source_version(tree, kind, schemas, definitions, application):
+    """Minimum package version implied by this source before lowering."""
+    if getattr(tree, "_package_construction_owners", None):
+        return 68
+    if getattr(tree, "_package_preparation_owners", None):
+        return 62
+    if getattr(tree, "_package_input_families", None):
+        return 43
+    if tree._package_target_selections or any(
+        backend_query(node, kind) or backend_constant(node, kind) is not None for node in ast.walk(tree)
+    ):
+        return 6
+    if any("value_declaration" in item or ("scope_allocation" in item and item["kind"] != "value")
+           for schema in schemas.values() for item in schema.values()):
+        return 5
+    if any(row.get("inherited") or row.get("requires_owner") for row in definitions):
+        return 3
+    return 2 if application else 1
+
+
 def _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,
                     *, projection=None, numerical_slice=None, log=None, explicit_publication=False):
     import taichi_forge as ti
@@ -2366,15 +2386,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             sources, method_implementations=owner_graph.method_implementations,
             portable=compilation.portable, imported_modules=imported_modules)
     manifest = dict(
-        version=(
-            3
-            if any(
-                definition.get("inherited") or definition.get("requires_owner")
-                for _, _, _, _, _, _, _, definitions in sources
-                for definition in definitions
-            )
-            else 1
-        ),
+        version=1,
         kind="forge_definition_package_prototype",
         artifact_format=artifact_format or "default",
         target="unified-llvm" if artifact_format == "unified-bc-library" else module._arch.name,
@@ -2434,35 +2446,13 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         # A target-neutral body may still have different source-level
         # implementations selected by ti.static or a hardware provider.
         manifest["frontend_target"] = module._arch.name
-    if manifest["input_families"]:
-        manifest["version"] = 43
-    if manifest["preparation_owners"]:
-        manifest["version"] = max(62, manifest["version"])
-    if manifest["construction_owners"]:
-        manifest["version"] = max(68, manifest["version"])
-    if manifest["target_selections"] or any(
-        backend_query(node, kind) or backend_constant(node, kind) is not None
-        for _, _, _, _, tree, kind, _, _ in sources
-        for node in ast.walk(tree)
-    ):
-        manifest["version"] = max(6, manifest["version"])
-    if any(
-        "value_declaration" in item
-        for _, _, _, _, _, _, schemas, _ in sources
-        for schema in schemas.values()
-        for item in schema.values()
-    ):
-        manifest["version"] = max(5, manifest["version"])
-    if any(
-        "scope_allocation" in item and item["kind"] != "value"
-        for _, _, _, _, _, _, schemas, _ in sources
-        for schema in schemas.values()
-        for item in schema.values()
-    ):
-        manifest["version"] = max(5, manifest["version"])
+    # A numerical slice can discard source declarations. Capture their
+    # requirements before selection, then account for generated records
+    # in the same scope as their source digest.
+    versions = {name: _source_version(tree, kind, schemas, definitions, source_root is not None)
+                for name, _, _, _, tree, kind, schemas, definitions in sources}
     if source_root is not None:
         manifest.update(
-            version=max(2, manifest["version"]),
             application_modules=sorted(application_modules),
             entry_module=package.__name__,
             dependencies=dependency_report,
@@ -2521,6 +2511,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     capture_slots = getattr(projection, "capture_slots", None)
     factory_modules = {fact["definition"].rpartition(".")[0] for fact in manifest["declaration_factories"]}
     for source_index, (name, source_path, relative, text, tree, kind, schemas, definitions) in enumerate(sources):
+        manifest["version"] = versions[name]
         imported = imported_modules[name]
         if any(getattr(node, "_package_inherited_resource_dependencies", False) for node in tree.body):
             manifest["version"] = max(67, manifest["version"])
@@ -3669,7 +3660,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         host_source = (projected.bind(entries) if numerical_slice is None
                        else numerical_slice.bind_host(projected, entries, relative))
         payloads["host/" + relative.as_posix()] = host_source.encode("utf8")
-        manifest["version"] = max(manifest["version"], minimum_version)
+        versions[name] = max(manifest["version"], minimum_version)
         manifest["producer_only"].extend(producer_only)
         if runtime_requirements:
             manifest["runtime_requirements"] = sorted(
@@ -3683,6 +3674,12 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         # not retain every processed source tree until the final archive. The
         # static/task helper analysis owns only the syntax it still needs.
         sources[source_index] = (name, source_path, relative, None, None, kind, {}, ())
+    if projection is not None and source_root is not None:
+        # A private slice may have consulted other modules during discovery.
+        # Only requirements of the sources actually emitted belong to it.
+        versions = {name: versions[name] for name in manifest["sources"]}
+        manifest["source_versions"] = versions
+    manifest["version"] = max(versions.values(), default=1)
     if log:
         log.stage("seal entries and serialize package contracts")
     context_payloads, manifest["host_contexts"] = host_contexts.render()

@@ -10291,6 +10291,56 @@ class Model:
 '''
 
 
+def test_replacing_recording_recomputes_package_version(tmp_path):
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    src = tmp_path / "src"
+    src.mkdir()
+    roots = ["record_left", "record_right"]
+    cache = tmp_path / "cache"
+    contract = dict(name="recording", default=roots[0], exports=roots)
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("ti.i32", "ti.f32").replace(
+        "self.update(i)", "self.values[i] += self.unused[i] + 1.0")
+    changed = source.replace("builder.dispatch(solver.step)", "builder.dispatch(solver.unrelated)")
+
+    def build(label, index):
+        out = tmp_path / label
+        export_indexed_library(roots, out, source_root=src, arch=["x64"], build_cache=index, distribution=contract)
+        return open_indexed_library(out)
+
+    for name in roots:
+        (src / (name + ".py")).write_text(source)
+    original = build("original", cache)
+    assert original.build_metadata()["version"] == 84
+    for i, name in enumerate(roots):
+        (src / (name + ".py")).write_text(changed)
+        linked = build("linked" + str(i), cache)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["rebuilt_public_root"] == name
+        clean = build("clean" + str(i), tmp_path / ("fresh" + str(i)))
+        assert linked.document == clean.document
+        # The second source still needs logical capture bindings after the first replacement.
+        assert linked.build_metadata()["version"] == (84 if i == 0 else 48)
+        with Runtime("cpu") as rt, load_package(rt, tmp_path / ("linked" + str(i))) as package:
+            model = package.host.Model(3)
+            backup, = model.checkpoint.copies
+            assert backup.source is model.unused
+
+    for name in roots:
+        (src / (name + ".py")).write_text(source)
+    assert build("restored", cache).document == original.document
+
+
+@pytest.mark.parametrize("requirements", [None, {}, {"left": 48}, {"left": 84, "right": True},
+                                         {"left": 48, "right": 48}, {"left": 84, "right": 0}])
+def test_source_version_proof_requires_complete_coverage(requirements):
+    from taichi_forge_build._root_update import _source_versions
+
+    with pytest.raises(ValueError, match="version requirements"):
+        _source_versions(dict(sources={"left": "a", "right": "b"}, version=84, source_versions=requirements))
+
+
 @pytest.mark.parametrize("selected", [None, "model", "side"])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_write_inventory_scope_preserves_selected_and_full_declarations(tmp_path, monkeypatch, selected):

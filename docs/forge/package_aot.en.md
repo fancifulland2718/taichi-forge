@@ -176,6 +176,12 @@ Ship the resulting directory including `catalog.json`, `objects/`, `host/` and `
 
 The runtime can also inspect the package before opening a device.
 
+The provenance section stores the minimum definition package version for
+each emitted source module. Replacing a whole module recomputes the highest
+requirement across the resulting library. A method update retains the
+module's prior minimum because it sees only part of that module. Missing or
+inconsistent version evidence requires full production for a module replacement.
+
 Open `catalog.json` to browse modules, classes, methods and functions. The `variants` count includes shared physical entries. Several classes can refer to the same entry. Each `id` is local to one distribution. Use qualified names across builds. The `browse` method reads only the descriptor and catalog. Request `trace` to inspect implementations and admission rules.
 
 The catalog groups concrete owners only when the input family declares the relationship. An `inputs` count on a class gives its number of concrete owners. Use `library.input_bindings(class_name)` for the input records. Pass the selected record’s `owner` to `trace` to inspect its layouts. A method shared by multiple inputs counts each distinct symbol once.
