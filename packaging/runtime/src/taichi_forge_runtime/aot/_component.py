@@ -832,22 +832,46 @@ class Component:
         return ComponentInstance(self, dimensions, inputs=inputs)
 
 
+class _FieldGeneration:
+    """One strong owner reference shared by the current generation's Field inputs."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.closed = False
+
+
 class _FieldInputBinding:
-    """Read-only member binding retaining the original component and generation."""
+    """Read-only member binding retaining the producer while the port is valid."""
 
     def __init__(self, owner, name):
-        self.owner, self.name = owner, name
+        # The producer keeps only a weak back edge. Revoke all its ports
+        # together without walking consumers or extending an old generation.
+        pin = owner._field_pin() if owner._field_pin is not None else None
+        if pin is None:
+            pin = _FieldGeneration(owner)
+            owner._field_pin = weakref.ref(pin)
+        self._pin, self.name = pin, name
         self.generation = owner._state_generation
         self._check()
+
+    @property
+    def owner(self):
+        owner = self._pin.owner
+        if owner is None:
+            if self._pin.closed:
+                raise RuntimeError("Component instance is closed")
+            raise RuntimeError("External Field input belongs to a stale component generation")
+        return owner
 
     def _check(self):
         # This binding names storage owned by the direct producer. Its
         # upstream inputs are dependencies of the phases reading them,
         # not of an already materialized, separately allocated result.
-        self.owner._check_local()
-        if self.generation != self.owner._state_generation:
+        owner = self.owner
+        owner._check_local()
+        if self.generation != owner._state_generation:
             raise RuntimeError("External Field input belongs to a stale component generation")
-        if self.owner._transfer_active or not self.owner._model_initialized or self.name not in self.owner._initialized:
+        if owner._transfer_active or not owner._model_initialized or self.name not in owner._initialized:
             raise ValueError("External Field input requires initialized source state")
 
     @property
@@ -975,6 +999,7 @@ class ComponentInstance:
         self._initialized = set()
         self._borrowed = {}
         self._state_generation = 0
+        self._field_pin = None
         self._model_initialized = component._initializer_plan is None
         component._module._check()
         contract = component._binding_contract
@@ -1170,6 +1195,18 @@ class ComponentInstance:
         """Return this instance's existing resource for a declared source path."""
         return self.resource(self._component.resource_name(path, member=member))
 
+    def _revoke_fields(self, *, closed=False):
+        # Calls (including released domain handles) retain their own
+        # _BindingUse until retirement. Only detach stale port ownership.
+        if not closed:
+            self._state_generation += 1
+        if self._field_pin is not None:
+            pin = self._field_pin()
+            self._field_pin = None
+            if pin is not None:
+                pin.closed = closed
+                pin.owner = None
+
     def borrow(self, name):
         """Expose a qualified Dense member without transferring group ownership.
 
@@ -1281,7 +1318,7 @@ class ComponentInstance:
         pristine = zero_only and self._fresh_dense_zero(selected)
         if zero_only and not pristine:
             selected = {key: bytes(self._resources[key].nbytes) for key in selected}
-        self._state_generation += 1
+        self._revoke_fields()
         self._component._module._runtime._binding_epoch += 1
         if pristine:
             self._initialized.update(selected)
@@ -1626,7 +1663,7 @@ class ComponentInstance:
                         input_owners = self._input_owners(inputs, domain, read_only)
                         self._retain_owners(call, input_owners, read_only=read_only, inputs=inputs)
                         self._model_initialized = False
-                        self._state_generation += 1
+                        self._revoke_fields()
                     call.initialize()
                     if domain is None:
                         call.run()
@@ -1671,7 +1708,7 @@ class ComponentInstance:
                 self._retiring_bindings = True
                 runtime._binding_epoch += 1
                 if invalidate_borrows:
-                    self._state_generation += 1
+                    self._revoke_fields()
                 calls = self._prepared
             try:
                 for call in calls:
@@ -1724,6 +1761,7 @@ class ComponentInstance:
         if self._fixed_state is not None:
             self._fixed_state.close()
         self._retired = True
+        self._revoke_fields(closed=True)
         # Keep dimensions for diagnostics, but no retired array or root
         # wrappers. Swap tables only after successful teardown so failures
         # can retry and readers that passed validation keep their lookup.

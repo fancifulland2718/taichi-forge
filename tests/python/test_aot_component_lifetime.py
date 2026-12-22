@@ -277,6 +277,62 @@ def test_owned_field_reader_survives_retirement_of_producers_input(tmp_path, ret
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_revoked_ports_drop_only_the_invalid_generation(tmp_path):
+    path = _export_external_inputs(tmp_path)
+    with Runtime("cuda" if ti.cfg.arch == ti.cuda else "cpu") as rt, rt.load_module(path) as module:
+        baseline = set(rt._resources)
+        src = _external_source(module, 7)
+        owner = weakref.ref(src)
+        first = src.borrow("payload")
+        with _external_reader(module, src, 7) as reader:
+            reader.initialize_state()
+            src.initialize(zero=("payload",))
+            fresh = src.borrow("payload")
+            del src
+            gc.collect()
+            assert owner() is not None and not any(fresh.resource.read())
+            with pytest.raises(RuntimeError, match="stale"):
+                _ = first.resource
+            with pytest.raises(RuntimeError, match="stale"):
+                reader.prepare()
+            owner().retire_bindings(invalidate_borrows=True)
+            gc.collect()
+            assert owner() is None
+            with pytest.raises(RuntimeError, match="stale"):
+                _ = fresh.resource
+            assert struct.unpack("<7f", reader.resource("output").read()) == tuple(2 * i for i in range(7))
+        assert set(rt._resources) == baseline
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_revoked_port_does_not_drop_released_submission_owner(tmp_path):
+    from contextlib import closing
+
+    path = _export_external_inputs(tmp_path)
+    with Runtime("cuda") as rt, rt.load_module(path) as module:
+        src = _external_source(module, 7)
+        owner = weakref.ref(src)
+        with _external_reader(module, src, 7) as reader:
+            reader.initialize_state()
+            with rt.execution_domain(capacity=2, instance_capacity=2) as lane:
+                call = reader.prepare(execution_domain=lane)
+                call.initialize()
+                with closing(call.submit()) as result:
+                    call.release()
+                    src.retire_bindings(invalidate_borrows=True)
+                    del src
+                    result.wait()
+                    gc.collect()
+                    assert owner() is not None
+                    with pytest.raises(RuntimeError, match="cold boundary"):
+                        owner().initialize(zero=("payload",))
+            gc.collect()
+            assert owner() is None
+            with pytest.raises(RuntimeError, match="stale"):
+                reader.prepare()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_shared_reader_replacement_keeps_peer_and_old_input_live(tmp_path):
     from contextlib import ExitStack, closing
 
