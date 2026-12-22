@@ -276,6 +276,33 @@ torch.testing.assert_close(du, torch.full_like(u, 8.0))
 - 只用一次时可直接给 `submit` 传字典。原始参数缓存不会为下一次提交保留这个直接导入的 CUDA 视图。重复传相同字典仍会逐次验证和准备参数。
 - 用 `python benchmarks/torch_cuda_graph_training.py --compare-bindings` 固定同一对导入、Graph 和消费流，轮换提交预先建好的字典和绑定。负的配对差值表示本次测试中绑定较快。计时包括整组训练完成和一次诊断读取，排除初次导入、字典创建和绑定发布。
 
+### 生产者换了存储，消费者仍需原数据
+
+直接导入普通的紧凑 Torch CUDA 张量后，同一份导入视图可以交给 Forge 和 Torch。沿用前面的 `add` 和 `stream`。这里生产者用 `set_` 换到下一块分配，消费者通过 `dst` 读取刚写完的那一块，无需另存张量与导入之间的对应表。
+
+```python
+with torch.cuda.stream(stream):
+    producer = torch.empty(8, device="cuda")
+    x = torch.arange(8, device="cuda", dtype=torch.float32)
+    with ti.interop.from_dlpack(x) as src, ti.interop.from_dlpack(producer) as dst:
+        add(src, dst, 2.0)
+        producer.set_(torch.zeros_like(producer))
+        with ti.interop.torch_cuda_access(dst) as (original,):
+            w = torch.ones_like(original, requires_grad=True)
+            with ti.interop.torch_cuda_saved_values() as saves:
+                loss = (original * w).sum()
+    with saves.consume():
+        (grad,) = torch.autograd.grad(loss, w)
+    torch.testing.assert_close(grad, x + 2)
+    torch.testing.assert_close(producer, torch.zeros_like(producer))
+```
+
+- `torch_cuda_view(dst)` 返回共享原存储、偏移和 Torch 版本计数器的独立张量元数据。它不安排流依赖。也可把导入直接交给 `torch_cuda_access`、流水线的 `access` 和 `apply`、`snapshot` 或 `consume(reads=...)`。只传 Torch 张量时，访问作用域仍返回 `None`。其他 DLPack 生产者不自动获得 Torch 别名。可查询 `capabilities()["providers"]["torch_cuda"]["torch_dlpack_alias"]`。
+- 换存储应在前向保存之前或最后一次反向之后。即使是相邻切片，`set_` 也可能递增共享版本计数器，使反向拒绝执行。确需提前修改时，在前向显式请求快照。借用期间禁止调整底层存储容量。直接导入检测到地址或容量变化会关闭并拒绝使用，无法保护并发调整或已经发出的设备工作。
+- 关闭导入后不能再用它提交或取得新别名。已交出的 Torch 张量及反向保存值仍可持有原分配。若需要在组末确认释放所有 Graph 租约，保留该组的每张票据，在已排序的消费流完成后逐一查询 `done()`。最后一张票据只反映它自己的提交。反向仍在使用的数据须继续保护。
+
+用 `python benchmarks/torch_cuda_import_turnover.py` 比较每块存储用 1、4、32 步的整组成本。计时包括分配、导入、发布或更新、消费、反向、关闭及组末完成检查。`manual` 在 Graph 绑定之外另存一个 `detach()` 别名，`raw` 和 `bound` 直接使用导入，分别提交字典和绑定。只要一个普通内核时，也可比较 `batch`，它直接借用张量，跳过导入和 Graph 发布。
+
 ### 何时可以让 Graph 再次写入
 
 沿用上面的 `add` 和 `stream`。第一张票据完成后，Torch 可以读输出。前向保存了该输出，改参数或等待票据都不能让下一次写入变得安全。若把第二次提交移到 `consume()` 前，Forge 会在执行前报错。退出 `consume()` 时，Forge 默认流已排入对消费流的等待。如果还有其他计算图或保留的反向需要该值，写入仍会被拒绝。

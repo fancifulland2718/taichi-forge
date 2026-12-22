@@ -423,6 +423,57 @@ CUDA graph capture or `bind_batch`.
   diagnostic read, excluding initial import, dictionary creation and
   binding publication.
 
+### Consuming an earlier allocation after the producer moves on
+
+A direct import of a plain compact Torch CUDA tensor can serve both Forge
+and Torch. Reuse `add` and `stream` from above. The producer moves to a
+new allocation with `set_`. The consumer reads the previous allocation
+via `dst` without maintaining a separate mapping back to Torch.
+
+```python
+with torch.cuda.stream(stream):
+    producer = torch.empty(8, device="cuda")
+    x = torch.arange(8, device="cuda", dtype=torch.float32)
+    with ti.interop.from_dlpack(x) as src, ti.interop.from_dlpack(producer) as dst:
+        add(src, dst, 2.0)
+        producer.set_(torch.zeros_like(producer))
+        with ti.interop.torch_cuda_access(dst) as (original,):
+            w = torch.ones_like(original, requires_grad=True)
+            with ti.interop.torch_cuda_saved_values() as saves:
+                loss = (original * w).sum()
+    with saves.consume():
+        (grad,) = torch.autograd.grad(loss, w)
+    torch.testing.assert_close(grad, x + 2)
+    torch.testing.assert_close(producer, torch.zeros_like(producer))
+```
+
+- `torch_cuda_view(dst)` gives independent tensor metadata with the original
+  storage, offset and Torch version counter. It does not order streams.
+  Imports also work with `torch_cuda_access`, pipeline `access` and `apply`,
+  `snapshot` and `consume(reads=...)`. Torch-only access scopes still yield
+  `None`. Other DLPack producers do not automatically qualify for a Torch
+  alias. Check `capabilities()["providers"]["torch_cuda"]["torch_dlpack_alias"]`.
+- Rebind before forward saves the value or after the last backward. Even
+  `set_` on an adjacent slice may increment the shared version counter and
+  invalidate backward. Request a snapshot during forward if you must mutate
+  early. Never resize borrowed storage. A detected change of address or
+  capacity retires the direct import. This cannot protect concurrent resizes
+  or work already submitted.
+- Closing the import prevents new submissions and new aliases through it.
+  Existing Torch tensors and backward saves can keep the allocation alive.
+  To check retirement of all Graph leases at a group boundary, keep each
+  ticket and query each `done()` after the ordered consumer stream completes.
+  The final ticket only covers its own submission. Continue protecting
+  values still needed by backward.
+
+Run `python benchmarks/torch_cuda_import_turnover.py` for 1, 4 and 32 steps
+per allocation. Timing includes allocation, import, publication or update,
+consumption, backward, close and group completion checks. The `manual`
+route keeps a detached alias alongside the Graph binding. The `raw` and
+`bound` routes consume the import directly using a dictionary and a binding
+respectively. For an ordinary single kernel, compare `batch` as well. It
+borrows tensors directly and skips import and Graph publication.
+
 ### When a Graph can write again
 
 Reuse `add` and `stream` above. After the first ticket completes, Torch can
