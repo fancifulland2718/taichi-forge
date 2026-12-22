@@ -740,6 +740,52 @@ torch.testing.assert_close(right, torch.full_like(right, 7))
   compare manual selection, queued results, explicit diagnostic copies and
   rotating two buffers for a slow reader.
 
+### Adding a reader after handoff
+
+When a diagnostic is requested after the producer returns, the scheduler
+can reserve another read from a pending handle. Do so before the first
+reader enters its stage. Reuse the earlier `add` kernel here. The producer
+passes through its input and the scheduler plans to reuse that slot before
+the diagnostic runs.
+
+```python
+slot = torch.full((32,), 2.0, device="cuda")
+updated = torch.empty_like(slot)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with pipe.access(reads=(slot,)):
+        (current,) = pipe.defer_results(slot)
+    monitor = ti.interop.defer_torch_cuda_read(current, snapshot=(slot,), pipeline=pipe)
+    pipe.launch_batch([(add, (current, updated, 1.0))])
+    with pipe.access(writes=(slot,)):
+        slot.fill_(9)
+    diagnostic = pipe.apply(torch.square, monitor)
+assert monitor.snapshot_bytes == 128
+torch.testing.assert_close(updated, torch.full_like(updated, 3))
+torch.testing.assert_close(diagnostic, torch.full_like(diagnostic, 4))
+```
+
+- For strict sharing use `ti.interop.defer_torch_cuda_read(current)`.
+  This adds no copy or stream wait. Every reader independently blocks
+  checked writes until it submits or is cancelled with `close()`. Submit
+  readers in either order. A closed or active handle cannot be extended.
+- Only the caller knows which storage must be reused. `snapshot=(slot,)`
+  explicitly permits a copy of the entire logical value if its byte span
+  overlaps that slot. A fresh result elsewhere stays shared. A snapshot
+  leaves all prior readers on the original allocation. Check
+  `snapshot_bytes` on the new handle, even after consumption. Each request
+  is independent. To share one copy, reserve from that copy's pending handle.
+- A copy reads on the current Torch stream. Between stages pass the same
+  `pipeline=pipe` so prior writes and subsequent readers and writers are
+  ordered. Outside a pipeline provide ready inputs as for `torch_cuda_access`.
+  For strided data opt in to `allow_strided=True` on the reservation and
+  pipeline. Spans include gaps. A clone can change strides. Keep bindings
+  stable and declare external uses. Hidden writes remain unsafe.
+- Check `deferred_read_fanout` and `deferred_read_snapshot` in Torch CUDA
+  capabilities. If all consumers can finish before reuse, direct handoff
+  avoids this bookkeeping. For a strict delayed reader, wait to reuse the
+  slot or rotate buffers. Compare these choices with
+  `python benchmarks/torch_cuda_deferred_results.py --queued --delay 2000000`.
+
 ### Combining losses from separate forwards
 
 When one backward uses several protected forwards, pass their scopes together.

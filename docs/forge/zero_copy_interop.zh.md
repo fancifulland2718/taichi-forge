@@ -355,6 +355,31 @@ torch.testing.assert_close(right, torch.full_like(right, 7))
 - 不复制，不隐式分离梯度。待登记张量须无需梯度且具有版本计数。步幅结果须启用 `allow_strided=True`。Forge 批次整理非连续只读输入仍须显式选择 `pack_inputs=True`。整组校验失败时不会留下部分结果登记，先退出流水线再在外部使用未发布的结果。
 - Torch CUDA 能力字段为 `deferred_results`。已知是新分配且无需防止提前复用时保留 `pipe.publish`。运行 `python benchmarks/torch_cuda_deferred_results.py --delay 2000000`，可比较手工判断、整批登记、显式复制诊断输入和双缓冲轮换。
 
+### 交接后增加读者
+
+生产方返回后才收到诊断请求时，调度方可以从尚未进入消费阶段的登记追加独立读取。下例复用前面的 `add` 内核。生产方把输入直接交给当步更新，调度方需要在诊断执行前复用这块存储。
+
+```python
+slot = torch.full((32,), 2.0, device="cuda")
+updated = torch.empty_like(slot)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with pipe.access(reads=(slot,)):
+        (current,) = pipe.defer_results(slot)
+    monitor = ti.interop.defer_torch_cuda_read(current, snapshot=(slot,), pipeline=pipe)
+    pipe.launch_batch([(add, (current, updated, 1.0))])
+    with pipe.access(writes=(slot,)):
+        slot.fill_(9)
+    diagnostic = pipe.apply(torch.square, monitor)
+assert monitor.snapshot_bytes == 128
+torch.testing.assert_close(updated, torch.full_like(updated, 3))
+torch.testing.assert_close(diagnostic, torch.full_like(diagnostic, 4))
+```
+
+- 严格共享时调用 `ti.interop.defer_torch_cuda_read(current)`，不复制也不增加流等待。各个读者可以任意顺序提交，每个读者在交回执行依赖或调用 `close()` 取消之前都会独立阻止受检查的写入。已经进入消费阶段或关闭的登记不能再追加读者。
+- 复用哪块存储由调用方决定。`snapshot=(slot,)` 显式允许在字节范围重叠时复制整个逻辑值。位于其他分配的结果继续共享。原有读者仍使用原存储。新登记的 `snapshot_bytes` 在消费后仍可查询。各次请求相互独立。若需共享同一份快照，可从这份快照尚未消费的登记追加读取。
+- 复制会在当前 Torch 流上读取。流水线的两个阶段之间传入同一个 `pipeline=pipe`，让复制与之前的写入及后续读写正确排序。在流水线外按 `torch_cuda_access` 的约定提供已就绪的输入。步幅数据需在登记和流水线分别启用 `allow_strided=True`。范围包含步幅空隙，复制可能改变步幅。调用方须保持绑定稳定并声明外部访问，隐藏写入仍有风险。
+- 可查询 Torch CUDA 的 `deferred_read_fanout` 和 `deferred_read_snapshot`。如果所有读取均可先行完成，直接交接能省去登记成本。严格共享的延迟读者需要推迟复用或轮换缓冲区。可运行 `python benchmarks/torch_cuda_deferred_results.py --queued --delay 2000000` 比较。
+
 ### 合并多次前向的损失
 
 一次反向用到多次独立保护的前向时，把相关保存记录一起传入。即使反向途中释放了最后一份保存引用，Forge 也会等这次读完再写。所有这些前向和反向都要在同一 CUDA 设备、同一条流上执行。
