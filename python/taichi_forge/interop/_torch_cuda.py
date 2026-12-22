@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from threading import get_ident
 from uuid import UUID
+from weakref import finalize
 
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import _torch_saved, impl
@@ -52,6 +53,7 @@ def capabilities():
         "scoped_byte_dependencies": True,
         "saved_values": True,
         "saved_group": True,
+        "deferred_read": True,
         "forge_ndarray_export": _can_export(),
         "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
@@ -135,15 +137,116 @@ def _export(array, prog, device, torch):
     return base.detach()
 
 
-def _resolve_arrays(values, prog, device, torch):
+class _DeferredRead:
+    """One future read. Storage lifetime and execution order are independent."""
+
+    def __init__(self, tensor):
+        self._thread = get_ident()
+        self._generation = impl.runtime_generation()
+        self._tensor = tensor
+        self._version = tensor._version
+        self._active = False
+        bounds = _torch_saved.span(tensor)
+        _torch_saved._live.acquire(*bounds)
+        # Dropping unsubmitted work cancels it. Never retain the tensor in
+        # the callback, or wait for GC to release a completed read.
+        self._release = finalize(self, _torch_saved._live.release, *bounds)
+
+    @property
+    def closed(self):
+        return self._tensor is None
+
+    @property
+    def tensor(self):
+        """Read-only by contract, available inside the consuming stage."""
+        if not self._active:
+            raise RuntimeError("Access a deferred tensor only inside its read stage")
+        return self._tensor
+
+    def close(self):
+        """Cancel an unsubmitted read. An active read must finish its handoff."""
+        if self._active:
+            raise RuntimeError("Cannot cancel an active deferred read")
+        if not self.closed:
+            if self._thread != get_ident():
+                raise RuntimeError("Cancel a deferred read on its submitting thread")
+            self._release()
+            self._tensor = None
+
+    def _resolve(self):
+        if self.closed or self._active:
+            raise RuntimeError("Deferred read is closed or already active")
+        if self._thread != get_ident() or self._generation != impl.runtime_generation():
+            raise RuntimeError("Deferred read belongs to another thread or runtime")
+        if self._tensor._version != self._version:
+            raise RuntimeError("Torch tensor changed version before its deferred read")
+        return self._tensor
+
+
+def defer_torch_cuda_read(value):
+    """Reserve compact CUDA data now for one later read on the submitting thread.
+
+    Pass the handle to torch_cuda_access, a pipeline read or consume(reads=...).
+    The read stage orders device work and closes it, even on body exceptions.
+    Use close() to cancel before submission. Do not mutate the storage via
+    Torch or other independent writers. No copy, stream wait or save hook.
+    """
+    import torch
+
+    prog, device, _, _ = _streams()
+    exported = isinstance(value, _ACCESS_ARRAYS)
+    if exported:
+        value = _export(value, prog, device, torch)
+    if not isinstance(value, torch.Tensor) or value.device != device:
+        raise TypeError(f"Expected a Torch tensor on {device} or an eligible Forge array")
+    if (
+        value.layout != torch.strided
+        or value.is_nested
+        or not value.is_contiguous()
+        or value.is_conj()
+        or value.is_neg()
+    ):
+        raise BufferError("Deferred reads require compact, untransformed Torch tensors")
+    if value.requires_grad or value.is_inference():
+        raise ValueError("Deferred reads require detached data with a Torch version counter")
+    return _DeferredRead(value if exported else value.detach())
+
+
+@contextmanager
+def _consume_deferred(order, deferred):
+    # Keep the write exclusion through the return event. Validation or
+    # ordering failures before entry leave every reservation available.
+    entered = False
+    try:
+        with order:
+            for item in deferred:
+                item._active = True
+            entered = True
+            yield
+    finally:
+        if entered:
+            for item in deferred:
+                item._active = False
+                item.close()
+
+
+def _resolve_arrays(values, prog, device, torch, deferred=None):
     # Preserve the original tuple (and the old context manager result) for
     # Torch-only calls. Never cache an alias across a storage replacement.
     converted = None
     for i, value in enumerate(values):
         if isinstance(value, _ACCESS_ARRAYS):
-            if converted is None:
-                converted = list(values)
-            converted[i] = _export(value, prog, device, torch)
+            resolved = _export(value, prog, device, torch)
+        elif isinstance(value, _DeferredRead):
+            if deferred is None:
+                raise TypeError("Pass a deferred read only as a read input")
+            resolved = value._resolve()
+            deferred.append(value)
+        else:
+            continue
+        if converted is None:
+            converted = list(values)
+        converted[i] = resolved
     return tuple(converted) if converted is not None else values
 
 
@@ -157,21 +260,23 @@ def _check_dense(array):
 def torch_cuda_access(*tensors):
     """Order a Torch operation between ordinary Forge CUDA submissions.
 
-    With any Forge ndarray or Torch import, yield the corresponding Torch tensors in
-    argument order. Torch-only scopes yield None. Enqueue all external work
+    With a Forge ndarray, Torch import or deferred read, yield all resolved
+    tensors in order. Torch-only scopes yield None. Enqueue all external work
     on the current Torch stream inside the scope. On exit the Forge default
     stream waits for that work, including on exceptions. No host wait.
     """
     import torch
 
     prog, device, current, default = _streams()
-    resolved = _resolve_arrays(tensors, prog, device, torch)
+    deferred = []
+    resolved = _resolve_arrays(tensors, prog, device, torch, deferred)
     for tensor in resolved:
         if not isinstance(tensor, torch.Tensor) or tensor.device != device or tensor.layout != torch.strided:
             raise TypeError(f"Expected strided Torch tensors on {device}")
         tensor.record_stream(current)
         tensor.record_stream(default)
-    with _handoff(default, current):
+    order = _handoff(default, current)
+    with _consume_deferred(order, deferred) if deferred else order:
         yield None if resolved is tensors else resolved
 
 
@@ -448,8 +553,8 @@ class _TorchCudaPipeline:
 
     @contextmanager
     def access(self, *, reads=(), writes=()):
-        """Declare in-place uses as writes. With a Forge ndarray or Torch import, yield
-        all resolved Torch tensors in reads-then-writes order.
+        """Declare in-place uses as writes. With a Forge ndarray, Torch import
+        or deferred read, yield resolved tensors in reads-then-writes order.
         """
         with self._access(reads, writes) as (_, _, resolved):
             yield resolved
@@ -500,7 +605,8 @@ class _TorchCudaPipeline:
             if not reads and not writes:
                 raise ValueError("Declare the tensors read or written by this stage")
             prog, device, stream, _ = _streams()
-            sources = _resolve_arrays(reads, prog, device, torch)
+            deferred = []
+            sources = _resolve_arrays(reads, prog, device, torch, deferred)
             targets = _resolve_arrays(writes, prog, device, torch)
             converted = sources is not reads or targets is not writes
             reads, writes = sources, targets
@@ -510,7 +616,8 @@ class _TorchCudaPipeline:
                     self._track(tensor, device, stream, write, ranges, torch)
                     if write and _torch_saved._live:
                         _torch_saved.check(_torch_saved.span(tensor))
-            with self._stage(stream, ranges):
+            order = self._stage(stream, ranges)
+            with _consume_deferred(order, deferred) if deferred else order:
                 if stream.cuda_stream != self._default.cuda_stream:
                     # record_stream protects Torch allocator blocks only. A
                     # DLPack storage owns the independent CUDA lease instead.

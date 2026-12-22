@@ -24,6 +24,7 @@ from ._vulkan_cuda import (
 )
 from ._torch_cuda import (
     capabilities as _torch_cuda_capabilities,
+    defer_torch_cuda_read,
     launch_torch_batch,
     torch_cuda_access,
     torch_cuda_pipeline,
@@ -87,6 +88,7 @@ __all__ = [
     "TorchVulkanView",
     "vulkan_access",
     "torch_vulkan_view",
+    "defer_torch_cuda_read",
     "launch_torch_batch",
     "torch_cuda_access",
     "torch_cuda_pipeline",

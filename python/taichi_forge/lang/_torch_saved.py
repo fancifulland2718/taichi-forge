@@ -1,4 +1,4 @@
-"""Borrowed CUDA values retained by Torch autograd. No eager Torch import."""
+"""CUDA ranges protected for deferred reads and autograd. No eager Torch import."""
 
 from bisect import bisect_left, bisect_right, insort
 from contextlib import contextmanager
@@ -98,8 +98,8 @@ def check(bounds, prog=None, kernel=None, slot=None):
         if kernel is not None and read_only(prog, kernel, slot):
             return
         raise RuntimeError(
-            "Possible write to a CUDA value saved for backward. Use a disjoint output, "
-            "finish backward first, or explicitly request a snapshot during forward."
+            "Possible write to a CUDA value saved for backward or reserved for a deferred read. "
+            "Use a disjoint output, finish the read or backward first, or explicitly snapshot during forward."
         )
 
 
