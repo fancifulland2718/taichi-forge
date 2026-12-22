@@ -2,7 +2,7 @@
 
 import ast
 import __future__
-from types import CodeType, ModuleType
+from types import CodeType, FunctionType, ModuleType
 
 from taichi_forge_build._scalar_ops import bound_literals
 
@@ -41,7 +41,42 @@ def _thresholds(tree, modules):
             yield from bound_literals(node.value, node.value.func.value.id)
 
 
-def inactive_thresholds(code, memo):
+def _suite_projection(definition, index, taken, memo):
+    """Identify one excluded suite, retaining the condition and all lexical bindings."""
+    actual = definition.function.__code__
+    key = "inactive suite", definition, actual, index, taken
+    if key not in memo:
+        memo[key] = None
+        try:
+            tree = _tree(definition)
+            if _compiled(tree, actual) != _code_definition(actual):
+                return None
+            guard = [n for n in ast.walk(tree) if isinstance(n, ast.If)][index]
+            body = guard.orelse if taken else guard.body
+            modules = _bound_modules(definition)
+            numbers = {id(n): (i, n.value) for i, n in enumerate(_thresholds(tree, modules))}
+            values = [numbers[id(n)] for stmt in body for n in _thresholds(stmt, modules)]
+            # A non-AST marker keeps this location distinct even from an empty arm.
+            body[:] = [None]
+            digest = value_digest((ast.dump(tree), actual.co_names, actual.co_varnames,
+                                   actual.co_cellvars, actual.co_freevars, actual.co_flags))
+            memo[key] = digest, sorted(values)
+        except (IndexError, SyntaxError, ValueError, TypeError, OverflowError, RecursionError):
+            pass  # No proof for a noncanonical source or a different control structure.
+    return memo[key]
+
+
+def _record_suite(definition, index, taken, memo, facts):
+    from ._package_capture_cache import _syntax
+
+    projection = _suite_projection(definition, index, taken, memo)
+    if projection:
+        syntax, _ = _syntax(definition, memo, portable=True)
+        digest = syntax[0] if isinstance(syntax, tuple) else syntax
+        facts.setdefault("inactive_suites", []).append((index, taken, projection[0], digest))
+
+
+def inactive_thresholds(code, memo, facts):
     arms = getattr(code, "_static_arms", None)
     if not arms:
         return ()
@@ -53,18 +88,24 @@ def inactive_thresholds(code, memo):
         numbers = {id(n): (i, n.value) for i, n in enumerate(_thresholds(tree, modules))}
         groups = {}
         if numbers:
-            for node in ast.walk(tree):
-                if isinstance(node, ast.If):
-                    for taken, body in ((True, node.orelse), (False, node.body)):
-                        values = [numbers[id(n)] for stmt in body for n in _thresholds(stmt, modules)]
-                        if values:
-                            groups[node.lineno, node.col_offset, taken] = values
+            namespace = definition.function.__globals__
+            functions = {name for name in definition.function.__code__.co_names
+                         if type(fn := namespace.get(name)) is FunctionType and vars(fn).get("_is_taichi_function") is True}
+            for i, node in enumerate(n for n in ast.walk(tree) if isinstance(n, ast.If)):
+                for taken, body in ((True, node.orelse), (False, node.body)):
+                    values = [numbers[id(n)] for stmt in body for n in _thresholds(stmt, modules)]
+                    if values:
+                        calls = functions and any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                                                  and n.func.id in functions for s in body for n in ast.walk(s))
+                        groups[node.lineno, node.col_offset, taken] = values, i if calls else None
         memo[key] = groups
     result = {}
-    for (line, col, taken), values in memo[key].items():
+    for (line, col, taken), (values, index) in memo[key].items():
         # Static unrolling can visit the same if with different arguments.
         if arms.get((line, col)) == {taken}:
             result.update(values)
+            if index is not None:
+                _record_suite(definition, index, taken, memo, facts)
     return sorted(result.items())
 
 
@@ -105,6 +146,20 @@ def restore_inactive(code, facts, memo):
     if active == code.entry_definition or active[:2] != code.entry_definition[:2]:
         return None
     definition = kernel._definition
+    suites = facts.pop("inactive_suites", ())
+    if memo.get("verified_literal_calls"):
+        # Only an inventory-checked call edit may change the syntax inside a
+        # skipped suite. Compare the rest of the tree before restoring either
+        # a completed capture or a prefix ending at a missing resource.
+        for index, taken, expected, digest in suites:
+            projection = _suite_projection(definition, index, taken, memo)
+            if projection and projection[0] == expected:
+                syntax, _ = _syntax(definition, memo, portable=True)
+                previous = (digest, syntax[1]) if isinstance(syntax, tuple) else digest
+                facts["inactive_thresholds"] = projection[1]
+                facts["entry"] = code.entry_definition = active
+                _record_suite(definition, index, taken, memo, facts)
+                return {active[:2]: previous}
     old = tuple(map(tuple, facts["inactive_thresholds"]))
     key = "prior_thresholds", definition, kernel.func.__code__, old
     if key not in memo:

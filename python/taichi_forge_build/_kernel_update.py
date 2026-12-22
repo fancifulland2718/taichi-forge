@@ -612,8 +612,16 @@ def rebuild(work, request, recovery, *, isolated=False):
                 # Reinstall only after matching every caller and verifying
                 # that no retained or rejected use lies outside this build.
                 recovered = new_names.intersection(helpers)
+                rechecked = set()
+                if request.get("literal_calls"):
+                    # Removing the last inline call can restore the typed route.
+                    # replacement_symbols matched these negative visits as well.
+                    module = source_module(old.manifest, kernels[0])
+                    recovered.update(new_names.intersection(module + "." + key for key in request["literal_calls"]))
+                    rechecked.update(deps["rejected"].get(kernels[0], ()))
                 if recovered and not sealed and not changes and old.index["version"] != 4:
-                    part.first_value_uses.update(unreferenced_helpers(old.manifest, deps, recovered, replaced=mapping))
+                    part.first_value_uses.update(unreferenced_helpers(
+                        old.manifest, deps, recovered, replaced=mapping, rechecked=rechecked))
                 retained = part.manifest["entries"].keys() - mapping.values()
                 if any(part.manifest["entries"][s] != old.manifest["entries"].get(s)
                        or part.index["entries"][s] != old.index["entries"].get(s) for s in retained):

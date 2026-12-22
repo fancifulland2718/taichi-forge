@@ -362,7 +362,7 @@ def _freeze_inputs(code, memo, component, owner, portable):
     if portable:
         from ._package_branch_inputs import inactive_thresholds
 
-        thresholds = inactive_thresholds(code, memo)
+        thresholds = inactive_thresholds(code, memo, facts)
         if thresholds:
             facts["inactive_thresholds"] = thresholds
     return facts

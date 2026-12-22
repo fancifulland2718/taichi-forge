@@ -334,4 +334,6 @@ def declarations(inputs, cache, replay):
             if (definition.get("function_identity") != row["target"]
                     or list(definition.get("function_templates", ())) != row["parameters"]):
                 raise SliceUnavailable(f"Changed template binding in {name}.{method}")
+    if cache is not None and replay.get("literal_calls"):
+        cache.capture_syntax["verified_literal_calls"] = True
     return sources, namespaces, discovery, modules, imported, HostContexts(imported), {}, {}, arch, roots

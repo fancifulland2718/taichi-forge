@@ -33,13 +33,14 @@ def affected_entries(manifest, deps, kernels, helpers):
     return {s: entries[s]["definition"] for s in sorted(symbols)}
 
 
-def unreferenced_helpers(manifest, deps, candidates, *, replaced=()):
+def unreferenced_helpers(manifest, deps, candidates, *, replaced=(), rechecked=()):
     """Exclude every retained device user, including rejected choices."""
     if not candidates or deps["uncaptured_imports"] != [] or deps["unreplayable_callables"] is None:
         return set()
-    remaining = set(candidates).difference(deps["rejected"], deps["unreplayable_callables"],
+    remaining = set(candidates).difference(deps["unreplayable_callables"],
                                            manifest.get("function_entries", {}), manifest["closure_entries"])
-    remaining = {name for name in remaining if not set(deps["users"].get(name, ())).difference(replaced)}
+    remaining = {name for name in remaining if not set(deps["users"].get(name, ())).difference(replaced)
+                 and not set(deps["rejected"].get(name, ())).difference(rechecked)}
     for entry in entry_headers(manifest).values():
         if not remaining or "dependencies" not in entry:
             return set()

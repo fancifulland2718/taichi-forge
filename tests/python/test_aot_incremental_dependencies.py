@@ -522,6 +522,9 @@ def test_value_routes_require_complete_caller_replacement():
     assert recover() == {name}
     deps["rejected"][name] = ["missing"]
     assert not recover()
+    assert unreferenced_helpers(manifest, deps, {name}, replaced={"a"}, rechecked={"missing"}) == {name}
+    deps["rejected"][name].append("uncertain")
+    assert not unreferenced_helpers(manifest, deps, {name}, replaced={"a"}, rechecked={"missing"})
 
 
 def test_inferred_bound_recovers_after_mixed_return_edit(tmp_path, monkeypatch):
@@ -888,7 +891,7 @@ class Model:
         assert all(x != y for x, y in zip(old, new))
 
 
-@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("bound", ["threshold", "bound", "call"])
 @pytest.mark.parametrize("loop", [False, True])
 def test_static_arm_edits_recheck_only_reachable_thresholds(tmp_path, monkeypatch, loop, bound):
     from taichi_forge_runtime.aot import Runtime, load_package
@@ -930,7 +933,13 @@ class Model:
                     result += 3
         if ti.static(self.active):""")
 
-    if bound:
+    if bound == "call":
+        source = source.replace("@ti.data_oriented", """@ti.func
+def limited(x):
+    return ti.min(x, 10)
+
+@ti.data_oriented""").replace("10 + self.bias[None]", "limited(x) + self.bias[None] + EXTRA")
+    elif bound == "bound":
         import re
 
         # One edit is hidden for the inactive receiver. The unrolled loop
@@ -939,7 +948,7 @@ class Model:
                         source, flags=re.MULTILINE)
 
     def build(tag, limit, fresh=False):
-        edited = source.replace("LIMIT", str(limit))
+        edited = source.replace("LIMIT", str(limit)).replace("EXTRA", "limited(2)" if limit == 6 else "0")
         if tag == "repaired":
             edited = edited.replace("return result + self.extra[None]", "return result")
         model.write_text(edited)
@@ -954,8 +963,11 @@ class Model:
             for active in (False, True):
                 cls = package.module(model.stem).Model
                 expected = 5 + (3 if loop and 5 > limit else 0)
-                expected += 10 * (5 > limit) if active else -1
+                increment = (5 + 2 * (limit == 6)) if bound == "call" else 10
+                expected += increment * (5 > limit) if active else -1
                 assert cls(active, True).read(5) == expected
+                if bound == "call" and active:
+                    assert cls(True, True).read(9) == 18 + 2 * (limit == 6) + 3 * loop
                 missing = cls(active, False)
                 if tag == "repaired":
                     assert missing.read(5) == expected
