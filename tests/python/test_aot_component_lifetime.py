@@ -164,6 +164,65 @@ def test_kernel_plan_after_last_close_rechecks_new_storage(tmp_path):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_plan_rebinds_gradient_slots_without_sharing_addresses(tmp_path):
+    from contextlib import ExitStack, closing
+    from taichi_forge_runtime.aot import AotError, ExecutionPlan
+
+    @ti.kernel
+    def square(x: ti.types.ndarray(ti.f32, 1, needs_grad=True),
+               y: ti.types.ndarray(ti.f32, 1, needs_grad=True)):
+        for i in x:
+            y[i] = x[i] * x[i]
+
+    @ti.kernel
+    def copy(x: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            out[i] = x[i]
+
+    module = ti.aot.Module()
+    module.add_kernel(square)
+    module.add_kernel(square.grad, name="reverse")
+    module.add_kernel(copy)
+    path = tmp_path / "pointers.tcm"
+    module.archive(str(path))
+    plan = ExecutionPlan([
+        dict(kind="kernel", entry="copy", arguments=["x", "out"]),
+        dict(kind="kernel", entry="square", arguments=["x", "y"]),
+        dict(kind="kernel", entry="reverse", arguments=["x", "y"]),
+    ])
+    with Runtime(ti.cfg.arch.name) as runtime, runtime.load_module(path) as loaded, ExitStack() as stack:
+        def array(value, n=5):
+            a = stack.enter_context(closing(runtime.ndarray("f32", n)))
+            a.write(struct.pack("<f", value) * n)
+            return a
+
+        args = dict(y=array(0), out=array(-1), x=array(3))
+        dx, dy = array(0), array(2)
+        other_dx, other_dy = array(0), array(7)
+        old = stack.enter_context(plan.prepare(loaded, args, gradients=dict(y=dy, x=dx)))
+        old.initialize()
+        for invalid in ({}, dict(x=dx), dict(x=dx, y=array(1, 4))):
+            with pytest.raises(AotError, match="gradient|Gradient"):
+                plan.prepare(loaded, args, gradients=invalid)
+        assert args["out"].read() == struct.pack("<f", -1) * 5
+        with plan.prepare(loaded, args, gradients=dict(x=other_dx, y=other_dy)) as new:
+            new.initialize()
+            new.run()
+            assert other_dx.read() == struct.pack("<f", 42) * 5
+            assert dx.read() == bytes(20)
+            old.run()
+            assert dx.read() == struct.pack("<f", 12) * 5
+            assert args["out"].read() == struct.pack("<f", 3) * 5
+            assert args["y"].read() == struct.pack("<f", 9) * 5
+            dy.close()
+            with pytest.raises((RuntimeError, AotError), match="closed|retired|invalid|live"):
+                old.run()
+            other_dy.write(struct.pack("<f", 1) * 5)
+            new.run()
+            assert other_dx.read() == struct.pack("<f", 48) * 5
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_kernel_plan_array_headers_remain_local_to_binding(tmp_path):
     from contextlib import ExitStack, closing
     from taichi_forge_runtime.aot import AotError, ExecutionPlan, Scalar

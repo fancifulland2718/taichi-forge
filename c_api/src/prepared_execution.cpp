@@ -2452,6 +2452,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
           throw MemoryBindingError("Execution plan kernel was not exported: " +
                                    kernel->entry);
         std::vector<TiArgument> kernel_args;
+        kernel_args.reserve(kernel->arguments.size());
         std::vector<TiNdArrayBinding> kernel_bindings;
         std::map<uint32_t, std::shared_ptr<NativeResource>> kernel_resources;
         const auto &parameters =
@@ -2495,7 +2496,8 @@ static TiPreparedExecution prepare_execution_plan_impl(
         if (!bound)
           return false;
         std::vector<SubmissionParameterPatch> patches;
-        for (std::size_t i = 0; i < kernel->arguments.size(); ++i) {
+        for (std::size_t i = 0;
+             !parameter_slots.empty() && i < kernel->arguments.size(); ++i) {
           const auto &name = kernel->arguments[i];
           const auto slot = parameter_slots.find(name);
           if (slot == parameter_slots.end())
