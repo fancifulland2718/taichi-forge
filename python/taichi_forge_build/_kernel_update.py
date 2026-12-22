@@ -436,15 +436,15 @@ def rebuild(work, request, recovery, *, isolated=False):
         records.write_bytes(declarations)
         del declarations
 
-        def build_selected():
+        def build_selected(*, fresh):
             subset = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
             targets = old.document["targets"]
             caps = old.document["target_capabilities"]
             options = request.get("options")
-            # Only the one-shot CLI owns a fresh process. Replayed declarations
-            # can retry in a second Program, and structural discovery may already
-            # have loaded application code. Keep their worker boundary intact.
-            if isolated and not structural and not selection.get("replay"):
+            # The one-shot CLI can own the first Program, including replay.
+            # Structural discovery and a failed replay may already have loaded
+            # application state. Run those selections in a separate process.
+            if fresh and not structural:
                 root_files = _fresh_roots(source, roots)
                 if root_files:
                     import gc
@@ -465,14 +465,14 @@ def rebuild(work, request, recovery, *, isolated=False):
                            options=options, numerical_slice=subset)
 
         try:
-            build_selected()
+            build_selected(fresh=isolated)
         except SliceUnavailable as error:
             if selection.pop("replay", None):
                 # A Host slot may have moved since the original receipt.
                 # Rediscover this same selection, without widening the build.
                 if log:
                     log.write(f"refreshing selected declarations: {error}")
-                build_selected()
+                build_selected(fresh=False)
             elif structural:
                 raise ValueError(str(error)) from error
             else:
