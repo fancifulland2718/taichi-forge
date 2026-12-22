@@ -3,6 +3,8 @@
 Compare hand-ordered and guarded reads, then allow overwrite before
 backward using an explicit clone or a targeted saved-value snapshot.
 Reported times include submission and group completion on the same stream.
+Use --graph for bound JIT submissions. The read-only observer can run while
+the tape is live. Direct Graph submissions are outside the staged pipeline.
 """
 
 import argparse
@@ -32,6 +34,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size", type=int, default=512)
     parser.add_argument("--steps", type=int, default=32)
+    parser.add_argument("--graph", action="store_true", help="reuse JIT Graph bindings for publish and observe")
     args = parser.parse_args()
     n = args.size
     if n < 8 or args.steps < 1:
@@ -48,13 +51,28 @@ def main():
     multiplier = torch.exp(-0.1 * (freqs[:, None].square() + freqs[None, : n // 2 + 1].square()))
     modes = ("events", "immediate", "staged", "clone", "snapshot")
 
-    def step(mode, scale):
+    if args.graph:
+        modes = ("events", "immediate", "clone", "snapshot")
+        arg = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "field", ti.f32, ndim=2)
+        producer = ti.graph.GraphBuilder()
+        producer.dispatch(publish, arg, ti.graph.Arg(ti.graph.ArgKind.SCALAR, "scale", ti.f32))
+        writer = producer.compile()
+        frames = {v: writer.bind({"field": field, "scale": v}) for v in (-1.0, 0.5, 0.75, 1.0, 1.25)}
+        consumer = ti.graph.GraphBuilder()
+        consumer.dispatch(observe, arg, ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "out", ti.f32, ndim=2))
+        reader = consumer.compile()
+        observation = reader.bind({"field": field, "out": out})
+
+    def step(mode, scale, *, check=False):
         staged = mode == "staged"
         early = mode in ("clone", "snapshot")
         guard = mode not in ("events", "clone")
         with ti.interop.torch_cuda_pipeline() if staged else nullcontext() as pipe:
             launch = pipe.launch_batch if staged else ti.interop.launch_torch_batch
-            launch([(publish, (field, scale))])
+            if args.graph:
+                writer.submit(frames[scale])
+            else:
+                launch([(publish, (field, scale))])
             if mode == "events":
                 worker.wait_stream(default)
                 access = nullcontext()
@@ -71,17 +89,33 @@ def main():
                 spectrum = torch.fft.rfft2(source)
                 diffused = torch.fft.irfft2(spectrum * multiplier, s=(n, n))
                 loss = diffused.square().mean()
-            if early:
+            if args.graph:
+                reader.submit(observation)
+                if early:
+                    writer.submit(frames[-1.0])
+                elif check and guard:
+                    try:
+                        writer.submit(frames[-1.0])
+                    except RuntimeError as exc:
+                        if "saved for backward" not in str(exc):
+                            raise
+                    else:
+                        raise AssertionError("Graph overwrote a live backward input")
+            elif early:
                 launch([(observe, (field, out)), (publish, (field, -1.0))])
 
             with torch.cuda.stream(worker):
                 with saves.consume(pipeline=pipe) if guard else nullcontext():
                     (grad,) = torch.autograd.grad(loss, gain)
             if not early:
-                launch([(observe, (field, out))])
+                if not args.graph:
+                    launch([(observe, (field, out))])
                 if mode == "events":
                     default.wait_stream(worker)
-                launch([(publish, (field, -1.0))])
+                if args.graph:
+                    writer.submit(frames[-1.0])
+                else:
+                    launch([(publish, (field, -1.0))])
             elif mode == "clone":
                 default.wait_stream(worker)
             copied = saves.snapshot_bytes if guard else (view.nbytes if early else 0)
@@ -90,7 +124,7 @@ def main():
     # The two orthogonal modes have squared wave numbers 1 and 4.
     for mode in modes:
         for scale in (0.5, 1.25):
-            loss, grad, copied = step(mode, scale)
+            loss, grad, copied = step(mode, scale, check=True)
             energy = (scale**2 * exp(-0.2) + exp(-0.8)) / 2
             torch.testing.assert_close(loss, gain.square() * energy)
             torch.testing.assert_close(grad, 2 * gain * energy)
