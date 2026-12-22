@@ -933,8 +933,8 @@ struct TI_DLL_EXPORT CompiledGraph {
       bool continue_while_nonzero,
       std::size_t prefix_dispatch_count = 0,
       std::size_t suffix_dispatch_count = 0) const;
-  // Keep the original out-of-line six-argument symbol. Default arguments
-  // on the regional overload do not satisfy previously compiled callers.
+  // Keep the original member unambiguous for address-taking callers.
+  // Regional submissions use jit_submit_bounded_cuda_region_cached.
   bool jit_run_bounded_cuda_masked_cached(
       const CompileConfig &compile_config,
       const std::unordered_map<std::string, IValue> &args,
@@ -942,15 +942,6 @@ struct TI_DLL_EXPORT CompiledGraph {
       Ndarray *predicate,
       int max_iterations,
       bool continue_while_nonzero) const;
-  bool jit_run_bounded_cuda_masked_cached(
-      const CompileConfig &compile_config,
-      const std::unordered_map<std::string, IValue> &args,
-      CompiledGraphJITCache &cache,
-      Ndarray *predicate,
-      int max_iterations,
-      bool continue_while_nonzero,
-      std::size_t prefix_dispatch_count,
-      std::size_t suffix_dispatch_count = 0) const;
   // Both fixed and adaptive JIT routes use the same submission scope.
   // A nonzero shared count includes the initial checks in the gated ABI.
   bool jit_submit_bounded_cuda_region_cached(

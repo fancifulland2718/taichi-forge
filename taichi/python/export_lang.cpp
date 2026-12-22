@@ -7604,9 +7604,10 @@ void export_lang(py::module &m) {
                            std::size_t prefix_dispatch_count,
                            std::size_t suffix_dispatch_count) {
              return with_graph_arguments(self, pyargs, [&](const auto &args) {
-               return self->jit_run_bounded_cuda_masked_cached(
+               return self->jit_submit_bounded_cuda_region_cached(
                    compile_config, args, cache, &predicate, max_iterations, true,
-                   prefix_dispatch_count, suffix_dispatch_count);
+                   prefix_dispatch_count, suffix_dispatch_count,
+                   /*shared_condition_count=*/0, /*masked=*/true);
              });
            },
            py::arg("compile_config"), py::arg("args"), py::arg("cache"),
