@@ -225,9 +225,8 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
                     units[digest] = body
             if not selected:
                 del implementations[name]
-        for member in src.namelist():
-            if member not in changed and not member.startswith("value_functions/"):
-                members.copy_to(dst, member)
+        members.copy_retained(dst, (name for name in src.namelist()
+                                    if name not in changed and not name.startswith("value_functions/")))
         write_implementations(dst, members, implementations, units)
     from ._indexed import apply_updates, build_metadata, metadata_updates
 

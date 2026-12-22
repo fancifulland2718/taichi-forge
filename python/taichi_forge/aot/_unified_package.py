@@ -445,23 +445,43 @@ class _CompressedMembers:
         member = self.spans.get(name)
         if member is None:
             return False
-        info, remaining = member
-        self.source.fp.seek(info.header_offset)
-        # zipfile has no public precompressed-member writer. Keep its central
-        # directory and ZIP64 bookkeeping; only the local record is identical.
-        moved = copy(info)
-        moved.header_offset = target.start_dir
+        self._copy_run(target, [member])
+        return True
+
+    def copy_retained(self, target, names):
+        """Copy contiguous retained records together, keeping the requested order."""
+        run = []
+        end = None
+        for name in names:
+            info, size = self.spans[name]
+            if run and info.header_offset != end:
+                self._copy_run(target, run)
+                run = []
+            run.append((info, size))
+            end = info.header_offset + size
+        if run:
+            self._copy_run(target, run)
+
+    def _copy_run(self, target, run):
+        first = run[0][0].header_offset
+        last, size = run[-1]
+        remaining = last.header_offset + size - first
+        self.source.fp.seek(first)
         target.fp.seek(target.start_dir)
         while remaining:
             chunk = self.source.fp.read(min(remaining, 1024 * 1024))
             if not chunk:
-                raise EOFError(f"Incomplete cached ZIP member {name}")
+                raise EOFError(f"Incomplete cached ZIP member {last.filename}")
             target.fp.write(chunk)
             remaining -= len(chunk)
+        # zipfile owns the central directory and ZIP64 bookkeeping. Only
+        # local records are invariant under relocation.
+        for info, _ in run:
+            moved = copy(info)
+            moved.header_offset = target.start_dir + info.header_offset - first
+            target.filelist.append(moved)
+            target.NameToInfo[info.filename] = moved
         target.start_dir = target.fp.tell()
-        target.filelist.append(moved)
-        target.NameToInfo[name] = moved
-        return True
 
 
 def _write_library(archive, baseline, roots, records, directory, manifest, *, value_bindings=(), value_routes=None, implementations=None):

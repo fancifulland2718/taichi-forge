@@ -661,3 +661,46 @@ def test_indexed_update_rejects_damage_and_unsafe_inventories(tmp_path):
     with pytest.raises(ValueError, match="code.tcm"):
         IndexedLibrary(new).write_update(old, tmp_path / "partial")
     assert not (tmp_path / "partial").exists()
+
+
+def test_indexed_storage_and_relink_share_record_ranges(tmp_path, monkeypatch):
+    from taichi_forge.aot._unified_package import _CompressedMembers
+    from taichi_forge_runtime.aot._native_records import block_name
+
+    source, doc = _library(tmp_path)
+    a, b, body = (digit * 64 for digit in "abc")
+    group = [[a, 3], [b, 5]]
+    code = source / "code.tcm"
+    with zipfile.ZipFile(code, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("unified_llvm.json", json.dumps(dict(entries={"a": a, "b": b}, unit_blocks=[group])))
+        z.writestr(block_name(group), b"abcdefgh")
+        z.writestr("value_routes.json", json.dumps({"f": {"i32": {"seed": ["a", "b"]}}}))
+        z.writestr("value_functions/" + body + ".bc", b"implementation")
+        z.writestr("value_implementations.json", json.dumps({"f": {"i32": body}}))
+    doc["tcm_sha256"] = hashlib.sha256(code.read_bytes()).hexdigest()
+    (source / "package.json").write_text(json.dumps(doc))
+    target = tmp_path / "indexed"
+    publish_indexed_library(source, target)
+    reader = IndexedLibrary(target)
+    layout = reader.storage("common")
+    assert layout["units"][a] == layout["units"][b] == block_name(group)
+    assert layout["units"][body] == "value_functions/" + body + ".bc"
+    assert len(layout["records"]) == 2
+    assert not reader._sections.keys() & {"interfaces", "rules", "resources"}
+    original = code.read_bytes()
+    with zipfile.ZipFile(code) as src, zipfile.ZipFile(tmp_path / "new.tcm", "w") as dst:
+        linker = _CompressedMembers(src)
+        for name, record in layout["records"].items():
+            info, size = linker.spans[name]
+            assert record == {"offset": info.header_offset, "size": size}
+        positions = []
+        read = src.fp.read
+
+        def observe(size):
+            positions.append(src.fp.tell())
+            return read(size)
+
+        monkeypatch.setattr(src.fp, "read", observe)
+        linker.copy_retained(dst, src.namelist())
+        assert positions == [0]
+    assert (tmp_path / "new.tcm").read_bytes() == original

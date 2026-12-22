@@ -4,13 +4,9 @@ from collections import defaultdict
 import hashlib
 import zlib
 
+from taichi_forge_runtime.aot._native_records import BLOCK_LIMIT, block_name, index_blocks
 
 STRIPE = 1024
-BLOCK_LIMIT = 512 * 1024
-
-
-def block_name(group):
-    return "unit_blocks/" + group[0][0] + ".bin"
 
 
 def block_candidates(entries, roots, sizes):
@@ -55,25 +51,6 @@ def unpack_units(group, data):
                 result[digest].extend(data[cursor:cursor + span])
                 cursor += span
     return result
-
-
-def index_blocks(archive, index):
-    # Only called for a hash-pinned incremental build input.
-    locations = {}
-    for rows in index["unit_blocks"]:
-        group = tuple((digest, size) for digest, size in rows)
-        if (not 2 <= len(group) <= 4 or
-                any(type(size) is not int or size <= 0 for _, size in group)):
-            raise ValueError("Invalid unified LLVM unit block layout")
-        total = sum(size for _, size in group)
-        if total > BLOCK_LIMIT or archive.getinfo(block_name(group)).file_size != total:
-            raise ValueError("Invalid unified LLVM unit block size")
-        for digest, size in group:
-            if (not isinstance(digest, str) or len(digest) != 64 or
-                    any(c not in "0123456789abcdef" for c in digest) or digest in locations):
-                raise ValueError("Invalid unified LLVM unit block digest")
-            locations[digest] = (group, size)
-    return locations
 
 
 def deflate_size(data, level):

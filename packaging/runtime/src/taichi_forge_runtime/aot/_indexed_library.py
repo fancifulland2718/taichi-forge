@@ -472,6 +472,25 @@ class IndexedLibrary:
             result.setdefault(binding["code"], {})[key] = binding
         return result
 
+    def storage(self, definition, *, owner=None):
+        """Locate roots and active typed bodies, counting shared ZIP records once.
+
+        Ranges include the local header and compressed payload, excluding the
+        central directory. These are code locations, not a runnable slice.
+        """
+        variants = self.implementations(definition, owner=owner)
+        units, records = self._native[3]
+        needed = {row["unit"] for row in variants.values()}
+        needed.update(call["selected"] for row in variants.values() for call in row["calls"])
+        locations = {key: units.get(key, "code_units/" + key + ".bc") for key in sorted(needed)}
+        selected = {}
+        for name in locations.values():
+            if name not in records:
+                raise ValueError("Missing implementation record: " + name)
+            offset, size = records[name]
+            selected[name] = dict(offset=offset, size=size)
+        return dict(units=locations, records=selected)
+
     def trace(self, definition, target, *, owner=None):
         """Trace entry choices without importing Host modules or preparing code."""
         from ._package import _entry_contract
@@ -523,12 +542,16 @@ class IndexedLibrary:
             with zipfile.ZipFile(stream) as archive:
                 def read(name):
                     return _object(archive.read(name)) if name in archive.NameToInfo else {}
-                return (read("unified_llvm.json")["entries"], read("value_routes.json"),
-                        read("value_implementations.json"))
+                from ._native_records import unit_records
+
+                index = read("unified_llvm.json")
+                overrides = read("value_implementations.json")
+                return (index["entries"], read("value_routes.json"), overrides,
+                        unit_records(archive, index, overrides))
 
     @cached_property
     def _calls(self):
-        _, routes, overrides = self._native
+        _, routes, overrides, _ = self._native
         by_entry, by_helper = {}, {}
         for helper, signatures in routes.items():
             for signature, units in signatures.items():
@@ -562,7 +585,7 @@ class IndexedLibrary:
                 if parent in families and owner is not None:
                     raise ValueError(f"Select a concrete owner for {definition} from input_bindings({parent!r})")
                 raise KeyError(definition)
-        entries, _, _ = self._native
+        entries, _, _, _ = self._native
         calls, _ = self._calls
         return {symbol: dict(unit=entries[symbol], calls=deepcopy(calls.get(symbol, [])))
                 for symbol in sorted(symbols)}
