@@ -132,6 +132,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=16)
     parser.add_argument("--only", choices=("conditional", "auto", "hand"),
                         help="Run one route in isolation to include its own cold costs")
+    parser.add_argument("--raw-first", action="store_true",
+                        help="Submit the first solve with a dictionary before reusing the binding")
     a = parser.parse_args()
     if a.size < 2 or a.size % 2 or min(a.budget, a.samples, a.rounds) < 1:
         parser.error("use an even size and positive counts")
@@ -150,7 +152,7 @@ def main():
         cases[mode] = build(mode, a.size, loads, steps + len(loads), a.budget)
         g, bound, _ = cases[mode]
         ready = perf_counter_ns()
-        g.submit(bound).wait()
+        g.submit(cases[mode][2] if a.raw_first else bound).wait()
         rows[mode] = dict(build_ms=(ready - start) / 1e6, first_us=(perf_counter_ns() - ready) / 1e3)
         times[mode] = []
     rng = random.Random(64)
@@ -165,6 +167,9 @@ def main():
             last.wait()
             end = perf_counter_ns()
             times[mode].append(((returned - start) / a.rounds / 1e3, (end - start) / a.rounds / 1e3))
+            if g._control_policy is not None and g._control_policy.masked_batches:
+                rows[mode].setdefault("first_masked_batch", len(times[mode]))
+                rows[mode].setdefault("first_masked_batch_ms", (end - start) / 1e6)
     for mode, (g, bound, args) in cases.items():
         assert args["step"][None] == steps
         np.testing.assert_array_equal(args["history"].to_numpy().reshape(-1, 3)[:steps],
@@ -179,6 +184,7 @@ def main():
         rows[mode].update(submit_us=float(np.median(submit)), mean_us=float(complete.mean()),
                           inclusive_us=float((cold_us + complete.sum() * a.rounds) / steps),
                           worst_batch_ms=float(complete.max() * a.rounds / 1000),
+                          worst_batch=int(complete.argmax()) + 1,
                           p95_us=float(np.percentile(complete, 95)), last_half_us=float(np.median(complete[a.samples // 2:])),
                           masked_batches=policy.masked_batches if policy else None,
                           persistent_bytes=stats.memory.persistent_bytes, paths=[s.last_path for s in stats.segments])

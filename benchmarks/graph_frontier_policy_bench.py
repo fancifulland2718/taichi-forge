@@ -84,10 +84,12 @@ def main():
         if mode != "hand":
             route = case[0]._spec.structured_while_roots[0]._cuda_control_lowering
             assert route == ("cuda_masked_bounded_graph" if mode == "latched" else "cuda_conditional_graph")
+        warm_start = perf_counter_ns()
         rows[mode]["cold_us"] = batch(case, 0, 1, -1, [])[1]
         rows[mode]["warm_us"] = batch(case, 1, 1, int(a.period > 0), [])[1]
         if a.period:
             assert case[0].poll_observations().values["display"]["generation"] == 1
+        rows[mode]["warmup_us"] = (perf_counter_ns() - warm_start) / 1000
 
     rng = random.Random(457)
     for i in range(a.samples):
@@ -107,6 +109,10 @@ def main():
                     if value is not None and before[key] is not None:
                         totals[key] = totals.get(key, 0) + value - before[key]
             times[mode].append((*timing, cycle))
+            policy = cases[mode][0]._control_policy
+            if policy is not None and policy.masked_batches:
+                rows[mode].setdefault("first_masked_batch", i + 1)
+                rows[mode].setdefault("first_masked_batch_ms", cycle * a.rounds / 1000)
             if marked:
                 index, sequence = marked[-1]
                 assert sample.sequence == sequence
@@ -116,7 +122,6 @@ def main():
 
             if a.schedule == "phases" and (i + 1) % (a.samples // 3) == 0:
                 phase = times[mode][-(a.samples // 3):]
-                policy = cases[mode][0]._control_policy
                 rows[mode].setdefault("phases", []).append(dict(
                     mean_us=float(np.mean([item[3] for item in phase])),
                     end_us=float(np.median([item[3] for item in phase[-8:]])),
@@ -137,7 +142,10 @@ def main():
         row = rows[mode]
         row["p50"], row["p95"] = np.percentile(times[mode], [50, 95], axis=0).tolist()
         cycles = np.asarray(times[mode])[:, 3]
+        cold_us = 1000 * row["build_ms"] + row["warmup_us"]
         row.update(mean=float(cycles.mean()), last_half=float(np.median(cycles[len(cycles) // 2:])),
+                   inclusive_us=float((cold_us + cycles.sum() * a.rounds) / steps),
+                   worst_batch=int(cycles.argmax()) + 1,
                    worst_batch_ms=float(cycles.max() * a.rounds / 1000),
                    known=memory.persistent_bytes, host=memory.observation_host_readback_bytes,
                    waits=memory.internal_storage_waits, acquisitions=memory.workspace_lane_acquisitions,
