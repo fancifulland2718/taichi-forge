@@ -84,6 +84,12 @@ def _capture_outline(tree, name):
 # their bodies. Keep the class, signatures, imports, descriptors, and every
 # unclassified method (including plan validation and serialization) keyed.
 _CONSUMER_METHODS = {
+    # These checks run on an already published package. Keep the shared
+    # manifest encoder and the call-facing loader signatures fully keyed.
+    "aot/_package.py": {
+        "LoadedPackage": frozenset({"__init__"}),
+        "_AdmissionValidation": frozenset({"_group", "_object", "admissions"}),
+    },
     "aot/_plan.py": {
         "ExecutionPlan": frozenset({"argpack", "value", "_kernel_argument_uses", "prepare", "_prepare"}),
     },
@@ -126,7 +132,7 @@ def _source_keys(path, name, digest, runtime):
     return source, capture
 
 
-_SYNTAX_KEY = "forge_syntax_v2"
+_SYNTAX_KEY = "forge_syntax_v3"
 
 
 def source_records(memo):

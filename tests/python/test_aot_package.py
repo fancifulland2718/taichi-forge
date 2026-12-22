@@ -756,6 +756,59 @@ def test_unified_recipe_separates_consumer_methods_from_shared_contracts(tmp_pat
         assert capture() != original
 
 
+def test_unified_loader_edits_keep_the_recipe_but_not_consumer_identity(tmp_path, monkeypatch):
+    import taichi_forge_runtime as runtime
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "tools" / "taichi_forge_runtime"
+    (tools / "aot").mkdir(parents=True)
+    monkeypatch.setattr(runtime.__spec__, "submodule_search_locations", [str(tools)])
+    loader = tools / "aot" / "_package.py"
+    original = """class LoadedPackage:
+    def __init__(self, runtime, directory):
+        self.checked = 1
+
+class _AdmissionValidation:
+    def admissions(self):
+        return []
+
+    def other(self):
+        return 1
+"""
+    loader.write_text(original)
+    src = tmp_path / "app"
+    src.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "code.tcm").write_bytes(b"frozen definitions")
+
+    def recipe(mode):
+        return FrozenBuildCache(tmp_path / mode, inputs=[src, loader] if mode == "explicit" else [src],
+                                toolchain=[tools.parent], settings="test",
+                                unified_library=None if mode == "generic" else (src, tmp_path / "producer"))
+
+    for mode in ("generic", "explicit", "unified"):
+        first = recipe(mode)
+        assert not first.reuse(output)
+        first.record(output)
+    baseline = recipe("unified")
+    assert baseline.reuse(output)
+    original_tools = baseline.toolchain_identity()
+    assert original_tools is not None
+    for change in (original.replace("checked = 1", "checked = 2"), original.replace("return []", "yield {}")):
+        loader.write_text(change)
+        cached = recipe("unified")
+        assert cached.reuse(output)
+        assert cached.toolchain_identity() != original_tools
+        assert not recipe("generic").reuse(output)
+        assert not recipe("explicit").reuse(output)
+    for change in (original.replace("runtime, directory", "directory"),
+                   original.replace("return 1", "return 2"),
+                   original.replace("    def admissions", "    @staticmethod\n    def admissions")):
+        loader.write_text(change)
+        assert not recipe("unified").reuse(output)
+
+
 def test_unified_source_identity_separates_analysis_and_lowering(tmp_path):
     from taichi_forge_build._digests import file_digest
     from taichi_forge_build._toolchain import method_rules, source_identity
