@@ -469,6 +469,33 @@ same public counters (`public`, `repeat`) expose floating atomic variation.
 The projected solve retains both active counts to compute their difference
 with `--active-change`. Add `--entry` to check cleanup markers.
 
+### Reuse a count after a device decision
+
+A projected solve can save the old field's high count only on a rejection
+or only after a successful commit. Both cases need the pre-commit count
+even if the arm reads it after replacing the field. Reuse the same private
+scalar for a second scan of the published field. An unsampled step can skip
+the second scan when it feeds only the display.
+
+CUDA and Vulkan JIT inspect every recorded arm, including the default.
+If the condition also reads the value, each use in the ordered prefix must
+be read-only, including loop bodies that might not run. A possible write,
+unknown access or selector use blocks this proof. Arm reads keep the original
+storage address. They do not authorize slot rotation. The first scan stays
+live even on steps where the reader's arm is not selected.
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --reader rejected --joint --active-change --entry --modes direct split pair guarded_single guarded fused
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --modes direct split retained pair guarded guarded_pair unrolled
+```
+
+The frontier case uses the reached count for both a retry decision and
+the retry record, then reuses it to count cells within two hops. Add
+`--history` to require that second count every step. Compare `split`
+(separate counters) with `pair` (separate graphs). Fewer scans need not
+reduce submissions or waits on shared storage. Measure the guarded and
+unrolled alternatives before choosing a schedule.
+
 ### Bind thresholds to the graph
 
 Use `builder.private_scalar("high", ti.f32, 0.6)` to run one kernel with

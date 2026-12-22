@@ -413,6 +413,27 @@ MPM 基准的 `single` 复用质量标量，`split` 手动拆成两个，`pair` 
 `public` 和 `repeat` 独立运行同一组公开计数，便于检查浮点原子累加的波动。
 `--active-change` 同时保留条件发布前后的活动量以求差，`--entry` 检查清理标记。
 
+### 在设备决策后复用计数
+
+投影求解可以仅在拒绝时记录旧场的高值计数，也可以仅在成功发布后记录。
+即使分支先替换场再读取计数，读到的仍应是更新前的值。随后用同一个私有标量
+统计发布场。若第二次统计仅供显示，未采样步可以省去这次扫描。
+
+CUDA 和 Vulkan JIT 检查所有分支，包括默认分支。若条件也使用该值，
+有序前缀中每次访问都必须只读，包括可能执行零次的循环体。可能写入、
+访问不明或用作选择器时不采用这项证明。分支读取保留原存储地址，不因此轮换槽位。
+即使本步没有选中读者所在的分支，第一次扫描也要保留。
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --reader rejected --joint --active-change --entry --modes direct split pair guarded_single guarded fused
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --modes direct split retained pair guarded guarded_pair unrolled
+```
+
+队列示例用已到达的格子数判断是否重试并记录重试规模，再复用计数器统计两跳内的格子。
+加上 `--history`，第二次统计也成为每步必需。可对照拆分计数器的 `split` 和
+拆分图的 `pair`。少一次扫描不一定减少提交或共享存储等待，选用前还应比较
+手写条件保护和展开方案的整步时间。
+
 ### 将阈值绑定到图
 
 用 `builder.private_scalar("high", ti.f32, 0.6)` 可以让同一个内核处理不同阈值。
