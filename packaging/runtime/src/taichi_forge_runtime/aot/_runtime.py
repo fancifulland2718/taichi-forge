@@ -160,6 +160,7 @@ class Runtime:
         # Cyclic GC can finalize a runtime and its pending argument owners in
         # either order; every native child must still retire before the device.
         self._resources = set()
+        self._observation_pins = {}
         # Fixed calls observe resource retirement and changes to borrowed
         # component state under the submission lock.
         self._binding_epoch = 0
@@ -835,6 +836,11 @@ class Runtime:
         self._resources.remove((kind, handle))
         if kind != "prepared":
             self._binding_epoch += 1
+        if kind == "memory" and self._borrower is None:
+            pin = self._observation_pins.pop(handle, None)
+            if pin is not None:
+                driver, pointer = pin
+                driver.unpin(pointer)
 
     def __enter__(self):
         self._check()

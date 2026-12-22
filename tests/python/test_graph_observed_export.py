@@ -143,7 +143,7 @@ def test_observed_control_reader_and_late_results(tmp_path, control_reader):
             run.submit()
 
 
-@test_utils.test(arch=[ti.vulkan], offline_cache=False, debug=False)
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
 def test_completed_snapshot_does_not_drain_later_work(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot import Runtime
     from tests.python.test_graph_control_probes import build
@@ -157,6 +157,8 @@ def test_completed_snapshot_does_not_drain_later_work(tmp_path, monkeypatch):
         state = {name: runtime.ndarray("i32", array.shape) for name, array in args.items()}
         state["limit"].fill(1)
         with loaded.prepare_observed_graph("step", state, capacity=1) as run:
+            if ti.cfg.arch == ti.cuda and not runtime._observation_pins:
+                pytest.skip("No ordinary CUDA host mapping")
             held = run.submit(observations=True)
             held.wait()
             state["limit"].fill(3)
@@ -171,7 +173,24 @@ def test_completed_snapshot_does_not_drain_later_work(tmp_path, monkeypatch):
 
             monkeypatch.setattr(api, "call", track)
             assert run.read(held) == {"sample.score": 9, "sample.counter": 1}
-            assert calls == ["ti_map_memory", "ti_unmap_memory"]
+            if ti.cfg.arch == ti.cuda:
+                assert calls == []
+                assert len(runtime._observation_pins) == 1
+            else:
+                assert calls == ["ti_map_memory", "ti_unmap_memory"]
+                calls.clear()
+
+                def fail_map(fn, *values):
+                    if fn is api.ti_map_memory:
+                        raise RuntimeError("injected map failure")
+                    return track(fn, *values)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(api, "call", fail_map)
+                    with pytest.raises(RuntimeError, match="map failure"):
+                        run.read(held)
+                assert not calls
+                assert run.read(held) == {"sample.score": 9, "sample.counter": 1}
             assert run._payload in runtime._pending
             tail.wait()
             assert state["visits"].to_numpy().item() == 4
@@ -186,3 +205,69 @@ def test_completed_snapshot_does_not_drain_later_work(tmp_path, monkeypatch):
                 calls.clear()
                 assert run.read(reused) == {"sample.score": 49, "sample.counter": 3}
                 assert "ti_copy_ndarray_to_host_ext" in calls
+        assert not runtime._observation_pins
+
+
+@test_utils.test(arch=[ti.cuda], offline_cache=False, debug=False)
+def test_cuda_snapshot_retirement_and_fallback(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime, _observation_cuda
+    from tests.python.test_graph_control_probes import build
+
+    graph, args = build(mixed=True, derived=True)
+    module = ti.aot.Module()
+    module.add_observed_graph("step", graph)
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        state = {name: runtime.ndarray("i32", array.shape) for name, array in args.items()}
+        state["limit"].fill(2)
+        with monkeypatch.context() as patch:
+            patch.setattr(_observation_cuda, "cuda_context_info", lambda **_: dict(context_mode="vulkan_cig"))
+            with loaded.prepare_observed_graph("step", state, capacity=1) as run:
+                with run.submit(observations=True) as held:
+                    assert not runtime._observation_pins
+                    assert run.read(held) == {"sample.score": 25, "sample.counter": 2}
+
+        driver = _observation_cuda.observation_driver(runtime)
+        if driver is None:
+            pytest.skip("No ordinary CUDA host mapping")
+        facts = _observation_cuda.cuda_context_info(library_path=runtime._api.library._name)
+        facts["device_uuid"] = "ff" * 16
+        with monkeypatch.context() as patch:
+            patch.setattr(_observation_cuda, "cuda_context_info", lambda **_: facts)
+            assert _observation_cuda.observation_driver(runtime) is None
+        monkeypatch.setattr(_observation_cuda, "observation_driver", lambda _: driver)
+        with monkeypatch.context() as patch:
+            patch.setattr(driver, "allocate", lambda *_: 2)
+            with loaded.prepare_observed_graph("step", state, capacity=1) as run:
+                assert not runtime._observation_pins
+                with run.submit(observations=True) as held:
+                    assert run.read(held)["sample.score"] == 25
+
+        with monkeypatch.context() as patch:
+            patch.setattr(driver, "allocate", lambda *_: 700)
+            with pytest.raises(RuntimeError, match="status 700"):
+                loaded.prepare_observed_graph("step", state, capacity=1)
+            assert not runtime._observation_pins
+
+        run = loaded.prepare_observed_graph("step", state, capacity=2)
+        held = run.submit(observations=True)
+        assert len(runtime._observation_pins) == 2
+        original = runtime._api.call
+
+        def fail_free(fn, *values):
+            if fn is runtime._api.ti_free_memory and values[-1] in runtime._observation_pins:
+                raise RuntimeError("injected import retirement failure")
+            return original(fn, *values)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime._api, "call", fail_free)
+            with pytest.raises(RuntimeError, match="retirement failure"):
+                runtime.close()
+            assert len(runtime._observation_pins) == 2
+        runtime.close()
+        assert not runtime._observation_pins
+        with pytest.raises(RuntimeError):
+            run.read(held)
+        held.release()
+        run.close()

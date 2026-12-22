@@ -9,24 +9,34 @@ from ._workspace import WorkspaceBusyError, WorkspacePool
 
 
 class _ObservationPool(WorkspacePool):
-    @staticmethod
-    def _allocate_array(runtime, spec):
-        from ._runtime import NdArray, _Memory, _dtype
+    def _allocate_array(self, runtime, spec):
         from ._c_api import AotError
+        from ._runtime import NdArray, _Memory, _dtype
 
-        if runtime.arch == "vulkan" and runtime._borrower is None:
-            dtype, shape = spec["dtype"], spec["shape"]
-            code, _, width = _dtype(dtype)
-            with runtime._lock:
-                runtime._check()
+        if runtime._borrower is not None or runtime.arch not in ("cuda", "vulkan"):
+            return runtime.ndarray(**spec)
+        dtype, shape = spec["dtype"], spec["shape"]
+        code, _, width = _dtype(dtype)
+        size = width * shape[0]
+        with runtime._lock:
+            runtime._check()
+            if runtime.arch == "cuda":
+                from ._observation_cuda import observation_driver
+
+                if not hasattr(self, "_driver"):
+                    self._driver = observation_driver(runtime)
+                memory = self._driver.attach(runtime, size) if self._driver is not None else None
+            else:
                 try:
-                    memory = _Memory(runtime, width * shape[0], host_read=True)
+                    memory = _Memory(runtime, size, host_read=True)
                 except AotError as error:
                     if error.code != -1:  # TI_ERROR_NOT_SUPPORTED
                         raise
+                    memory = None
                 else:
                     memory._snapshot_map = True
-                    return NdArray(memory, dtype, code, shape, ())
+            if memory is not None:
+                return NdArray(memory, dtype, code, shape, ())
         return runtime.ndarray(**spec)
 
 
@@ -34,7 +44,13 @@ def _completed_bytes(array, exposed):
     # The caller holds the lease lock and has waited for this exact
     # submission. Never clear the runtime's pending set for later work.
     memory = array._memory
-    if exposed or not getattr(memory, "_snapshot_map", False):
+    if exposed:
+        return array.read()
+    if hasattr(memory, "_snapshot_pointer"):
+        with memory._runtime._lock:
+            memory._check()
+            return C.string_at(memory._snapshot_pointer, array.nbytes)
+    if not getattr(memory, "_snapshot_map", False):
         return array.read()
     runtime = memory._runtime
     with runtime._lock:
@@ -144,7 +160,7 @@ class ObservedGraph:
             raise
 
     def read(self, lease):
-        """Wait and copy a leased result by port. Host transfers may drain later work."""
+        """Copy a completed lease by port. Ordered fallback may also wait for later work."""
         from ._workspace import WorkspaceLease
 
         if not isinstance(lease, WorkspaceLease) or lease._pool is not self._pool:
