@@ -68,6 +68,7 @@ def capabilities():
         "worker_join_reads": True,
         "worker_forge_inputs": _can_export(),
         "worker_forge_out": _can_export(),
+        "worker_forge_out_tuple": _can_export(),
         "worker_deferred_reads": True,
         "input_packing": True,
         "string_templates": True,
@@ -230,11 +231,11 @@ class _TorchCudaWorkers:
         Torch tensors. A pending read is consumed on operation entry. Its
         guard transfers to the group through join, even on partial failure.
         Return a tensor or nonempty tuple in fresh Torch storage. To
-        write an existing disjoint Forge array, pass out=array. The
-        operation must write and return its out= tensor unchanged in
-        layout and binding. Join that exact tensor before using the
-        destination. join_reads alone does not publish the write.
-        A failed operation may have modified the destination.
+        write disjoint Forge arrays, pass out=array or a nonempty tuple
+        of arrays. Write and return the supplied tensors in order with
+        unchanged layouts and bindings. Join any one returned tensor to
+        publish the entire call. join_reads alone publishes no writes.
+        A failed operation may have modified any of the destinations.
 
         Native accesses also return to the Forge default stream. Consume
         fresh results on the entering stream after join or group exit.
@@ -253,8 +254,13 @@ class _TorchCudaWorkers:
                 raise ValueError("Worker operations require Torch-owned storage")
             return _storage_bounds(tensor)
 
-        if out is not None and not isinstance(out, _DENSE_ARRAYS):
-            raise TypeError("Worker out requires a dense Forge ndarray")
+        if out is not None:
+            multiple = isinstance(out, tuple)
+            destinations = tuple(out) if multiple else (out,)
+            if not destinations or not all(isinstance(array, _DENSE_ARRAYS) for array in destinations):
+                raise TypeError("Worker out requires a dense Forge ndarray or a nonempty tuple of them")
+            if multiple and len(set(map(id, destinations))) != len(destinations):
+                raise ValueError("Worker out requires distinct destinations")
         resolve = out is not None or any(isinstance(t, _WORKER_INPUTS) for t in inputs)
         native = out is not None or (resolve and any(_native_source(t) for t in inputs))
         with self._on(stream, native):
@@ -277,8 +283,8 @@ class _TorchCudaWorkers:
                     resolved.append(value)
                 inputs = tuple(resolved)
                 if out is not None:
-                    target = _export(out, prog, device, torch)
-                    pins.append(target.untyped_storage())
+                    targets = tuple(_export(array, prog, device, torch) for array in destinations)
+                    pins.extend(t.untyped_storage() for t in targets)
             else:
                 sources = tuple(storage(tensor) for tensor in inputs)
             if any(self._outputs.overlaps(*bounds) for bounds in sources):
@@ -290,7 +296,10 @@ class _TorchCudaWorkers:
                     # Reserve before dispatch, after acquiring this call's
                     # reads. Overlapping inputs and independent saves must
                     # fail before the operation or any ticket consumption.
-                    call.writes.enter_context(_torch_saved.external_access((), (target,)))
+                    # Acquire separately so a later target also conflicts
+                    # with earlier writes. Unwind the entire set on failure.
+                    for target in targets:
+                        call.writes.enter_context(_torch_saved.external_access((), (target,)))
                 for tensor in inputs:
                     if not native or tensor.untyped_storage().resizable():
                         tensor.record_stream(stream)
@@ -308,7 +317,7 @@ class _TorchCudaWorkers:
                     if out is None:
                         result = operation(*inputs)
                     else:
-                        result = operation(*inputs, out=target)
+                        result = operation(*inputs, out=targets if multiple else targets[0])
             except BaseException:
                 if call not in self._calls:
                     call.close()
@@ -316,18 +325,22 @@ class _TorchCudaWorkers:
             if out is not None:
                 # _export detaches a distinct handle for each call. An old
                 # result cannot select a new write to the same allocation.
-                base = out._torch_cuda_export
-                if (
-                    result is not target
-                    or target.requires_grad
-                    or target.dtype != base.dtype
-                    or not target.is_set_to(base)
-                    or target.is_conj()
-                    or target.is_neg()
-                ):
-                    raise ValueError("Return the original worker out tensor with unchanged layout and binding")
-                outputs = (target,)
-                ranges = (_storage_bounds(target),)
+                returned = result if multiple else (result,)
+                if not isinstance(returned, tuple) or len(returned) != len(targets):
+                    raise ValueError("Return the original worker out tensors in order")
+                for value, target, array in zip(returned, targets, destinations):
+                    base = array._torch_cuda_export
+                    if (
+                        value is not target
+                        or target.requires_grad
+                        or target.dtype != base.dtype
+                        or not target.is_set_to(base)
+                        or target.is_conj()
+                        or target.is_neg()
+                    ):
+                        raise ValueError("Return the original worker out tensor with unchanged layout and binding")
+                outputs = targets
+                ranges = tuple(_storage_bounds(tensor) for tensor in targets)
             else:
                 outputs = result if isinstance(result, tuple) else (result,)
                 if not outputs:
