@@ -532,7 +532,7 @@ for frame in frames:
 torch.testing.assert_close(diff, torch.ones_like(diff))
 ```
 
-- Use compact, untransformed CUDA data on the same device. Eligible Forge
+- By default use compact, untransformed CUDA data on the same device. Eligible Forge
   arrays and direct Torch CUDA DLPack imports also work. Torch tensors must
   have a version counter and must not require gradients. There is no implicit
   gradient removal or layout copy. You can reserve an imported allocation
@@ -553,6 +553,39 @@ torch.testing.assert_close(diff, torch.ones_like(diff))
   raises, including changes through aliases sharing the counter. Keep direct
   borrowing when the last use is known. Make an explicit copy into separate
   storage if the source must be overwritten early.
+
+#### When the last reader is a Forge batch
+
+Pass the reservation directly to a proven read-only array argument of
+`launch_torch_batch` or `pipe.launch_batch`. Reuse it across arguments and
+commands in that batch. Its original bytes stay protected through the last
+command, even if a later command fails. Submit a write to those bytes in
+a separate batch after the read. Cancel unused reservations explicitly.
+
+Use `allow_strided=True` at reservation to keep an untransformed slice or
+broadcast view. The protected interval includes gaps. Torch pipeline stages
+still need `torch_cuda_pipeline(allow_strided=True)` for noncompact views.
+A Forge batch requires separate permission to pack such inputs. Here the
+earlier `add` kernel reads a slice through a single explicit copy.
+
+```python
+storage = torch.arange(64, dtype=torch.float32, device="cuda")
+selected = storage[1::2]
+out = torch.empty_like(selected)
+read = ti.interop.defer_torch_cuda_read(selected, allow_strided=True)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    copied = pipe.launch_batch([(add, (read, out, 1.0))], pack_inputs=True)
+assert read.closed and copied == selected.nbytes
+torch.testing.assert_close(out, selected + 1)
+```
+
+A strict batch rejects this layout before submission and leaves the read
+available. Use a compact input to avoid packing. Check the
+`strided_deferred_read` and `deferred_batch_read` capabilities independently.
+Run `python benchmarks/torch_cuda_input_packing.py --queued` for reversed
+pairs with alternating Torch and Forge consumers. The direct baseline assumes
+the caller controls reuse. The manual baseline retains the compact parent
+reservation and closes it after the logical view is consumed.
 
 Run `python benchmarks/torch_cuda_pipeline.py --reverse-pairs --owner forge`
 or use `--owner torch` to compare separate and paired handoffs, manual events

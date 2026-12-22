@@ -515,10 +515,29 @@ for frame in frames:
 torch.testing.assert_close(diff, torch.ones_like(diff))
 ```
 
-- 接受同设备、连续、未变换的 CUDA 数据，包括合格的 Forge 数组和 Torch CUDA 的直接 DLPack 导入。Torch 输入须有版本计数器且不需要梯度。不会自动分离可求导变量或复制不合格的布局。已导入的原分配可以在生产者换绑后、导入关闭前登记。
+- 默认接受同设备、连续、未变换的 CUDA 数据，包括合格的 Forge 数组和 Torch CUDA 的直接 DLPack 导入。Torch 输入须有版本计数器且不需要梯度。不会自动分离可求导变量或复制不合格的布局。已导入的原分配可以在生产者换绑后、导入关闭前登记。
 - 同一提交线程可将登记交给 `torch_cuda_access`、`pipe.access(reads=(read,))`、`pipe.apply(op, read)` 或 `saves.consume(reads=(read,))`。在最后一种作用域内可用 `read.tensor` 传入晚到的上游梯度。仍须遵守原接口的就绪和流规则。在流水线内用流水线的阶段消费。能一起交回的读取可以合并，需要分别复用的缓冲区可分阶段处理。
 - 进入阶段前校验失败会保留登记，可重试或调用 `read.close()` 取消。成功进入后，正常退出或抛错都会交回已提交的依赖并关闭登记。`closed` 表示这次登记结束，设备可能仍在执行。若 Torch 会保存原值供反向读取，仍须在前向使用 `torch_cuda_saved_values()` 并分别交接反向。
 - 从登记到交回都应只读。Torch 直接写、独立指针和其他队列可能绕过检查。消费前发现版本变化会拒绝，包括共享版本计数的别名改动。可确定最后使用时刻时可直接借用。必须早写时请先显式复制到独立缓冲。
+
+#### 最后由 Forge 批次读取
+
+在 `launch_torch_batch` 或 `pipe.launch_batch` 中，可将登记直接传给能证明只读的数组参数。同一批内可用于多个参数和多条命令。原字节在整批交回前都受保护，后续命令抛错也会交回已提交的工作。要改写原值，请在消费结束后另起一批。未使用的登记应显式取消。
+
+登记时可用 `allow_strided=True` 保留未变换的切片或广播视图，保护范围包含步幅空隙。由 Torch 流水线阶段读取非连续视图时，仍需在 `torch_cuda_pipeline` 设置 `allow_strided=True`。由 Forge 批次读取时须另行允许整理。下例复用前面的 `add` 内核，显式复制一次切片。
+
+```python
+storage = torch.arange(64, dtype=torch.float32, device="cuda")
+selected = storage[1::2]
+out = torch.empty_like(selected)
+read = ti.interop.defer_torch_cuda_read(selected, allow_strided=True)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    copied = pipe.launch_batch([(add, (read, out, 1.0))], pack_inputs=True)
+assert read.closed and copied == selected.nbytes
+torch.testing.assert_close(out, selected + 1)
+```
+
+严格批次会在提交前拒绝这种布局，保留登记供重试。使用连续输入可免整理。能力字段分别为 `strided_deferred_read` 和 `deferred_batch_read`。运行 `python benchmarks/torch_cuda_input_packing.py --queued` 对照双帧逆序消费，交替切换 Torch 和 Forge 读者。直接借用假定调用方能控制复用时间，手工路径需另存连续父缓冲区的登记，在逻辑视图用完后自行关闭。
 
 运行 `python benchmarks/torch_cuda_pipeline.py --reverse-pairs --owner forge`，或将所有者改为 `torch`，对照单帧和成对交接、手工事件及显式复制。逆序模式在提交读取前就发布了两帧，诊断计数包含这种先后关系。
 

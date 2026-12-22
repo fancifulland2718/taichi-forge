@@ -86,6 +86,45 @@ def run_rgba(mode, frames, image, rgba, worker, writer, default):
     return copied
 
 
+def run_queued(mode, frames, image, rgba, worker, writer, default):
+    """Reverse each pair. Alternate which slot goes to Torch or a Forge batch."""
+    rgb = ti.interop.torch_cuda_view(rgba)[:, :, :3]
+    copied = 0
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        for start in range(0, len(frames), 2):
+            queue = []
+            for slot, (value, out) in enumerate(frames[start : start + 2]):
+                external = slot == (start // 2) % 2
+                pipe.launch_batch([(publish, (image, value))])
+                with torch.cuda.stream(worker):
+                    parent = pipe.apply(pool, image)
+                view = parent.permute(1, 2, 0) if external or mode == "packed" else parent
+                # Only the manual path needs to deliver both the logical view
+                # and a separate reservation on its compact parent.
+                guard = None
+                if mode == "manual":
+                    guard = ti.interop.defer_torch_cuda_read(parent)
+                elif mode != "direct":
+                    view = ti.interop.defer_torch_cuda_read(view, allow_strided=True)
+                queue.append((external, view, guard, out))
+            for external, source, guard, out in reversed(queue):
+                try:
+                    if external:
+                        with torch.cuda.stream(writer), pipe.access(reads=(source,), writes=(rgb,)) as tensors:
+                            pixels = source if tensors is None else tensors[0]
+                            torch.mul(pixels, 2.0, out=rgb)
+                        pipe.launch_batch([(composite, (rgba, out))])
+                    elif mode == "packed":
+                        copied += pipe.launch_batch([(interleaved, (source, out))], pack_inputs=True)
+                    else:
+                        pipe.launch_batch([(planar, (source, out))])
+                finally:
+                    if guard is not None:
+                        guard.close()
+    default.synchronize()
+    return copied
+
+
 def pool_rgb(image):
     # Shape NCHW with a channels-last stride. Require the result to retain
     # that layout so a view suffices for the original vec3 consumer.
@@ -100,8 +139,12 @@ def main():
     parser.add_argument("--frames", type=int, default=16)
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--width", type=int, default=1920)
-    parser.add_argument("--rgba", action="store_true", help="write RGB into a shared RGBA destination on another stream")
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--queued", action="store_true", help="reverse pairs with alternating Torch and Forge readers")
+    layout.add_argument("--rgba", action="store_true", help="write RGB into a shared RGBA destination on another stream")
     args = parser.parse_args()
+    if args.queued and args.frames % 2:
+        parser.error("use an even frame count for --queued")
     if args.frames < 1 or min(args.width, args.height) < 4 or args.width % 2 or args.height % 2:
         parser.error("use at least one frame and even dimensions of at least four")
 
@@ -141,8 +184,9 @@ def main():
         default.synchronize()
         return copied
 
-    if args.rgba:
-        modes = ("base", "packed", "views")
+    if args.rgba or args.queued:
+        modes = ("direct", "manual", "queued", "packed") if args.queued else ("base", "packed", "views")
+        run_frames = run_queued if args.queued else run_rgba
         writer = torch.cuda.Stream()
         rgba = ti.ndarray(ti.math.vec4, (args.height // 2, args.width // 2))
         # The writer doubles RGB. Multiplication by alpha restores the
@@ -150,7 +194,7 @@ def main():
         rgba.fill(0.5)
 
         def run(mode):
-            return run_rgba(mode, frames, image, rgba, worker, writer, default)
+            return run_frames(mode, frames, image, rgba, worker, writer, default)
     else:
         run = run_layout
         modes = ("planar", "torch", "batch")
@@ -160,6 +204,9 @@ def main():
         else:
             print("aligned skipped because Torch pooling did not preserve channels-last layout")
     layout_bytes = {mode: frame_bytes if mode in ("torch", "batch", "packed") else 0 for mode in modes}
+    if args.queued:
+        # Only one frame per pair goes through the interleaved kernel.
+        layout_bytes["packed"] = frame_bytes // 2
     samples = {mode: [] for mode in modes}
     for mode in modes:
         copied = run(mode)
