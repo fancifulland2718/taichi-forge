@@ -439,6 +439,32 @@ busy scalar. Reuse and close respect its separate completion. Compare
 with `late`, which disables this first allocation on unsampled steps.
 Check recording memory and tail waits alongside whole-step time.
 
+### Bind thresholds to the graph
+
+Use `builder.private_scalar("high", ti.f32, 0.6)` to run one kernel with
+different cutoffs. JIT keeps immutable parameters in the original binding.
+A matching, in-range fixed i32 integer or f32 float needs no per-step
+validation when omitting a display calculation. Public inputs still
+require their checks. Use `--fixed-thresholds` to vary parameter binding
+and `--fixed` to control request timing independently.
+
+Straight CUDA replay can also borrow independent storage on an existing
+slot for unsampled steps. This applies when only some complete writes to
+a private scalar serve the display and a current reader still needs the
+workspace. It requires a fresh private frame, default automatic lane
+selection and a capacity of two to four slots. The capture address stays
+fixed. Explicit lanes, busy scratch or no allocated slots keep the original
+workspace. Changing addresses can increase recording memory. Small jobs
+and short batches may see little benefit.
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --fixed-thresholds --joint --reader after --modes guarded_single guarded_wait guarded fused
+```
+
+Compare each `_single` with `guarded_wait` or, on small CUDA cases,
+`block_wait` to disable borrowing with the same kernels. The `idle_reuses`
+counter includes seven verification steps outside the timed window.
+
 ### Display a ratio and keep a raw count on device
 
 Count field components above two thresholds. Display the high count
