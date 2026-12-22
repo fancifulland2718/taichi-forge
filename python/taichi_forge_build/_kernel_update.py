@@ -598,6 +598,12 @@ def rebuild(work, request, recovery, *, isolated=False):
                 absent = "unified_absent_inputs.json"
                 if absent in part.index["members"] and absent not in old.index["members"]:
                     return False
+                # An earlier inline use can have removed the helper's routes.
+                # Reinstall only after matching every caller and verifying
+                # that no retained or rejected use lies outside this build.
+                recovered = new_names.intersection(helpers)
+                if recovered and not sealed and not changes and old.index["version"] != 4:
+                    part.first_value_uses.update(unreferenced_helpers(old.manifest, deps, recovered, replaced=mapping))
                 retained = part.manifest["entries"].keys() - mapping.values()
                 if any(part.manifest["entries"][s] != old.manifest["entries"].get(s)
                        or part.index["entries"][s] != old.index["entries"].get(s) for s in retained):

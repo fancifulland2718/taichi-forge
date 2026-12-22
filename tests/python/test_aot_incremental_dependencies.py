@@ -392,6 +392,73 @@ def wide(x: ti.f64) -> ti.f64:
             assert "full declaration scope" not in log
 
 
+def test_value_routes_require_complete_caller_replacement():
+    from taichi_forge_build._helper_relink import unreferenced_helpers
+
+    name = "lib.scale"
+    entry = dict(definitions=["lib.use"], dependencies={"functions": [("scale", ["lib", "scale", "body"])]})
+    manifest = dict(entries={"a": entry, "b": entry}, closure_entries={})
+    deps = dict(users={name: ["a", "b"]}, rejected={}, uncaptured_imports=[], unreplayable_callables=[])
+
+    def recover():
+        return unreferenced_helpers(manifest, deps, {name}, replaced={"a"})
+
+    assert not recover()
+    deps["users"][name] = ["a"]
+    assert not recover()  # Still published through b, even without a capture row.
+    del manifest["entries"]["b"]
+    assert recover() == {name}
+    deps["rejected"][name] = ["missing"]
+    assert not recover()
+
+
+def test_inferred_bound_recovers_after_mixed_return_edit(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "return_edit.py"
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+    source = """import taichi_forge as ti
+@ti.func
+def clamp(x):
+    return FORMULA
+@ti.kernel
+def mixed(x: ti.f32) -> ti.f32:
+    return clamp(x) + clamp(0.5)
+@ti.kernel
+def other(x: ti.f32) -> ti.f32:
+    return clamp(x)
+@ti.kernel
+def independent(x: ti.f32) -> ti.f32:
+    return x + 1
+"""
+    cache = tmp_path / "cache"
+    base = "ti.min(x, 1.0)"
+    for label, expr, result in (("seed", base, 1.5), ("integer", f"ti.cast({base}, ti.i32)", 1.0),
+                                ("restore", base, 1.5), ("next", "ti.min(x, 0.25)", 0.5)):
+        path.write_text(source.replace("FORMULA", expr))
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            assert package.host.mixed(2.0) == result
+            assert package.host.other(0.125) == (0.0 if label == "integer" else 0.125)
+            assert package.host.independent(2.0) == 3.0
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        if label in ("integer", "restore"):
+            assert stats["unified_root_emissions"] == 2
+        if label == "restore":
+            assert (dest / "code.tcm").read_bytes() == (tmp_path / "seed/code.tcm").read_bytes()
+        if label == "next":
+            assert stats["value_function_emissions"] == 1
+            assert stats["unified_root_emissions"] == 0
+
+
 def test_shared_formula_does_not_rebuild_peer_template_contexts(tmp_path, monkeypatch):
     from taichi_forge.aot._package_declaration_replay import select
     from taichi_forge_runtime.aot import Runtime, load_package
