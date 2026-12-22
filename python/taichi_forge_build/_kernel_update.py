@@ -174,7 +174,7 @@ def _publish_bound(work, request, state, plan, routes, log):
                               routes=routes, modules=[plan["ident"][0]])
 
 
-def _replay_worker(request):
+def _replay_worker(request, previous):
     """Run one compiler in the disposable linker, with normal producer GC."""
     import gc
     from taichi_forge.aot._unified_package import _worker
@@ -182,7 +182,7 @@ def _replay_worker(request):
     gc.enable()
     try:
         # Keep the ordinary wire representation and isolate mutable inputs.
-        _worker(json.loads(encoded(request)))
+        _worker(json.loads(encoded(request)), previous_declarations=previous)
     finally:
         gc.disable()
 
@@ -228,9 +228,14 @@ def rebuild(work, request, recovery):
         # The compiler compared the actual input and inferred return types.
         # The ordinary affected-entry action now checks the incompatible uses.
         request["body_only"] = False
-    declarations = declarations_file.read_bytes()
-    if hashlib.sha256(declarations).hexdigest() != declarations_digest:
-        raise ValueError("Declaration cache record does not belong to the frozen baseline")
+
+    def verified_declarations():
+        raw = declarations_file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != declarations_digest:
+            raise ValueError("Declaration cache record does not belong to the frozen baseline")
+        return raw
+
+    declarations = verified_declarations()
     local = work / "cache"
     catalog = local / "unified"
     records = local / "portable/declarations/latest.json"
@@ -436,11 +441,9 @@ def rebuild(work, request, recovery):
         # Only a selected build needs a writable copy of the producer records.
         state["output"] = str(baseline)
         (catalog / "latest.json").write_bytes(encoded(state))
-        records.parent.mkdir(parents=True)
-        records.write_bytes(declarations)
-        del declarations
 
         def build_selected():
+            nonlocal declarations
             numerical_slice = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
             # Only a fresh, one-shot linker can own the producer Program. A
             # replay already knows the source origins, so defer application
@@ -455,11 +458,18 @@ def rebuild(work, request, recovery):
                 if impl.get_runtime().prog is None:
                     if log:
                         log.write("replay declarations in isolated linker")
+                    # The decoded baseline is already pinned by its digest.
+                    # Only a separate interpreter needs a serialized copy.
+                    declarations = None
                     files = [(m, str(source / replay["sources"][m]["path"])) for m in roots]
                     _produce(compiled, files, old.document["targets"], old.document["target_capabilities"],
                              request.get("options") or {}, source, local, numerical_slice,
-                             run_worker=_replay_worker)
+                             run_worker=lambda req: _replay_worker(req, before))
                     return
+            if not records.exists():
+                records.parent.mkdir(parents=True, exist_ok=True)
+                records.write_bytes(declarations if declarations is not None else verified_declarations())
+                declarations = None
             export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                            old.document["target_capabilities"], source, local, options=request.get("options"),
                            numerical_slice=numerical_slice)

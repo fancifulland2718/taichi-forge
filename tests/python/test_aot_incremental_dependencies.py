@@ -9,6 +9,30 @@ import pytest
 import taichi_forge as ti
 
 
+def test_borrowed_producer_records_survive_aliases_and_projection_upgrade():
+    from types import SimpleNamespace
+    from taichi_forge.aot._package_build_cache import PackageBuildCache
+    from taichi_forge.lang._build_cache import value_digest
+
+    cache = PackageBuildCache.__new__(PackageBuildCache)
+    cache.objects, cache.entry_projections, cache.entry_projection_hits = {}, {}, 0
+    entry = dict(symbol="k", definition="f", definitions=["f"])
+    payload = ("native", entry, {"contract": {"groups": {"g": "layout"}}})
+    obj = dict(payload=payload, digest=value_digest(("object", payload)))
+    cache.remember_projection("p", entry, {}, 1)
+    projection = cache.entry_projections.pop("p")
+    del projection["symbol"]
+    cache.previous = dict(objects={"object": obj}, entry_projections={"p": projection})
+    baseline = json.dumps(cache.previous)
+    module = SimpleNamespace(_aot_builder=SimpleNamespace(_restore_build_object=lambda *_: True),
+                             _component_entries={}, _exported_kernels={}, _content=[])
+    cache.restore_object("object", module)["definitions"].append("alias")
+    module._component_entries["k"]["contract"]["groups"].clear()
+    cache.previous_projection("p")[0]["definitions"].append("alias")
+    assert cache.entry_projections["p"]["symbol"] == "k"
+    assert json.dumps(cache.previous) == baseline
+
+
 def test_dimension_projection_preserves_guards_paths_and_slots():
     from taichi_forge_build._unified_relink import _capture_signature
 

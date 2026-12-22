@@ -126,7 +126,7 @@ def _preflight_gc():
             gc.collect()
 
 
-def _worker(request):
+def _worker(request, *, previous_declarations=None):
     import importlib
     import taichi_forge as ti
     from taichi_forge._lib import core
@@ -190,7 +190,7 @@ def _worker(request):
                 log.stage("load producer cache")
             cache = PackageBuildCache(Path(cache_dir) / "portable" / "declarations", files, modules,
                                       packages, (), "unified-bc-library", discovery=discovery, assets=assets,
-                                      toolchain_files=request.get("toolchain_files"))
+                                      toolchain_files=request.get("toolchain_files"), previous=previous_declarations)
             unified = Path(cache_dir) / "unified"
             previous = _restore_leaf_cache(unified, directory.parent, cache)
             # Never mix a failed attempt with a published catalog or a selected relink.

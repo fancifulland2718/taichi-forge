@@ -423,7 +423,7 @@ def _producer_inputs(previous, current, *, unified):
 
 class PackageBuildCache:
     def __init__(self, directory, sources, modules, packages, caps, artifact_format, *, discovery=None, assets=None,
-                 toolchain_files=None):
+                 toolchain_files=None, previous=None):
         from taichi_forge._lib import core
         from taichi_forge.lang import impl
 
@@ -451,12 +451,14 @@ class PackageBuildCache:
         self.native_context = None
         self.toolchain_files = {}
         self.resolved_sources = None
-        try:
-            self.previous = json.loads((self.directory / "latest.json").read_text(encoding="utf8"))
-            if not isinstance(self.previous, dict) or self.previous.get("version") != 1:
-                self.previous = {}
-        except (OSError, ValueError):
-            self.previous = {}
+        # An isolated linker can lend its verified baseline to the producer.
+        # Keep it read-only until the linker has checked all replacements.
+        if previous is None:
+            try:
+                previous = json.loads((self.directory / "latest.json").read_text(encoding="utf8"))
+            except (OSError, ValueError):
+                previous = None
+        self.previous = previous if isinstance(previous, dict) and previous.get("version") == 1 else {}
         self.reason = "miss"
         arch = impl.current_cfg().arch
         if not _supported(arch.name, artifact_format):
@@ -543,11 +545,14 @@ class PackageBuildCache:
             return None
         if not module._aot_builder._restore_build_object(symbol, native):
             return None
-        module._component_entries[symbol] = component
+        # Aliases can extend the live manifest after this cache hit.
+        from copy import deepcopy
+
+        module._component_entries[symbol] = deepcopy(component)
         module._exported_kernels[symbol] = key
         module._content.extend(("kernel:" + symbol, "component_entry:" + symbol))
         self.objects[key] = record
-        return entry
+        return deepcopy(entry)
 
     def capture_scope(self, kernel, schema, environment):
         # Always traverse the current configuration domain. Typed owner fields
@@ -700,8 +705,7 @@ class PackageBuildCache:
         except (KeyError, TypeError, ValueError, zlib.error):
             return None
         if source == key:
-            record["symbol"] = entry["symbol"]
-            self.entry_projections[key] = record
+            self.entry_projections[key] = dict(record, symbol=entry["symbol"])
         else:
             # The typed call was relocated with its ABI and capture bindings
             # intact. Only the implementation references in the projection moved.
