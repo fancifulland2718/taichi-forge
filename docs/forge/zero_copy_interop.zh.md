@@ -262,6 +262,12 @@ torch.testing.assert_close(du, torch.full_like(u, 8.0))
 
 `reads` 接受由同设备稠密 Torch CUDA 张量或合格的 Forge 原生数组组成的元组或列表。进入时按当前存储借用，作用域内只读，退出时交回依赖，异常时也一样。额外读取不会自动快照、计入前向保存次数或延续到下一次反向。若同一区间另有前向保存值，它仍按原有寿命保护。可运行 `python benchmarks/torch_cuda_graph_training.py`，对照延后生成标签时的分开交接、合并交接和提前覆盖。
 
+### 比较训练缓冲区的归属
+
+若输入已经在 Torch 中，请直接用 `from_dlpack` 借用。若由 Forge 每步重新生成输入和标签，可以先分配两块 `ti.ndarray`，把原数组绑定给 Graph，再用 `torch_cuda_view` 把同一分配交给 Torch。两种做法都要安排流依赖并保护反向所需的值。
+
+用 `python benchmarks/torch_cuda_graph_training.py --compare-owners` 在同一组 Graph 和同一条消费流上交替测试两种做法。基准会逐步核对梯度与更新后的参数，输出绑定资格、阻碍快速路径的原因及每对耗时之差的中位数（Forge 自有减 Torch 自有）。负值表示本次测试中 Forge 自有路径较快。绑定能否复用预先展开的参数与是否共享存储是两个独立条件。计时不含初次分配和绑定，也不含迁移已有数据的代价。原生导出不受支持时，对照会明确报错。
+
 ### 何时可以让 Graph 再次写入
 
 沿用上面的 `add` 和 `stream`。第一张票据完成后，Torch 可以读输出。前向保存了该输出，改参数或等待票据都不能让下一次写入变得安全。若把第二次提交移到 `consume()` 前，Forge 会在执行前报错。退出 `consume()` 时，Forge 默认流已排入对消费流的等待。如果还有其他计算图或保留的反向需要该值，写入仍会被拒绝。

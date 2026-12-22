@@ -379,6 +379,24 @@ for another backward. Independent saves of the same bytes remain protected.
 Run `python benchmarks/torch_cuda_graph_training.py` to compare separate
 and combined handoffs with early reuse when Graph produces labels.
 
+### Comparing ownership of training buffers
+
+If the inputs already live in Torch, borrow them with `from_dlpack`. If Forge
+regenerates the inputs and labels every step, you can allocate two
+`ti.ndarray` buffers, bind them to Graph and expose the same allocations
+to Torch with `torch_cuda_view`. Both paths need stream ordering and
+protection for values saved for backward.
+
+Run `python benchmarks/torch_cuda_graph_training.py --compare-owners` to
+alternate the two layouts on the same graphs and consumer stream. The
+benchmark checks gradients and updated parameters at each validation step.
+It reports binding qualification, blockers and the median of paired
+differences (Forge-owned time minus Torch-owned time). Negative values
+favor Forge ownership in that run. Reusing a preflattened binding frame
+and sharing storage are independent properties. Timings exclude initial
+allocation, binding and any migration of existing data. The comparison
+raises if native export is unavailable.
+
 ### When a Graph can write again
 
 Reuse `add` and `stream` above. After the first ticket completes, Torch can

@@ -2,8 +2,10 @@
 
 The graph produces labels *after* Torch forward. Compare ordered reuse,
 separate and combined backward handoffs, and two early overwrite policies.
-Every path performs two writes and one label pass per step. One exact diagnostic per group survives
-until the end of the group. Only the untimed negative control is unsafe.
+Every path performs two writes and one label pass per step. One exact
+diagnostic per group survives until the end of the group. Only the untimed
+negative control is unsafe. Use --compare-owners to alternate between
+Torch-owned and Forge-owned storage on the same graphs and worker stream.
 """
 
 import argparse
@@ -55,14 +57,17 @@ def build_graphs():
     return writer, reader(False), reader(True)
 
 
-def exercise(inputs, labels, bindings, graphs, steps, groups):
+def _prepare_group(inputs, labels, bindings, graphs, steps, worker, modes, owner):
     x, y = bindings
     writer, reader, sampled = graphs
     data, overwrite = (writer.bind({"x": x, "bias": b}) for b in (0.25, -0.5))
     plain, diagnostic = (g.bind({"x": x, "y": y}) for g in (reader, sampled))
     batch, width = labels.shape
-    worker = torch.cuda.Stream()
-    modes = ("ordered", "separate", "protected", "clone", "snapshot")
+    if owner:
+        frames = (data, overwrite, plain, diagnostic)
+        qualified = sum(frame.fast_path_qualified for frame in frames)
+        reasons = sorted({reason for frame in frames for reason in frame.statistics()["volatile_reasons"]})
+        print(f"{owner} binding fast path {qualified}/{len(frames)}, blockers {reasons}")
 
     def weights():
         return (torch.eye(width, device="cuda") * 0.125).requires_grad_()
@@ -157,24 +162,49 @@ def exercise(inputs, labels, bindings, graphs, steps, groups):
         assert observed == metric
         return elapsed
 
-    timings = {mode: [] for mode in modes}
+    return group
+
+
+def exercise(inputs, labels, bindings, graphs, steps, groups, *, compare_owners=False):
+    worker = torch.cuda.Stream()
+    modes = ("ordered", "separate", "protected", "clone", "snapshot")
+    torch_owner = "torch" if compare_owners else ""
+    runs = {torch_owner: _prepare_group(inputs, labels, bindings, graphs, steps, worker, modes, torch_owner)}
+    if compare_owners:
+        # Allocate here only when the caller is free to choose the producer.
+        # Do not copy existing Torch data or change providers on export failure.
+        arrays = tuple(ti.ndarray(ti.f32, tuple(t.shape)) for t in (inputs, labels))
+        views = tuple(ti.interop.torch_cuda_view(a) for a in arrays)
+        runs["forge"] = _prepare_group(*views, arrays, graphs, steps, worker, modes, "forge")
+
+    owners = tuple(runs)
+    timings = {(owner, mode): [] for owner in owners for mode in modes}
     for mode in modes:
-        group(mode)
+        for run in runs.values():
+            run(mode)
     for index in range(groups):
         split = index % len(modes)
         order = modes[split:] + modes[:split]
         if (index // len(modes)) % 2:
             order = order[::-1]
+        owner_order = owners if index % 2 == 0 else owners[::-1]
         for mode in order:
-            timings[mode].append(group(mode))
-    for mode, samples in timings.items():
-        print(f"{mode} median {median(samples):.2f} us/step, range {min(samples):.2f} to {max(samples):.2f}")
+            for owner in owner_order:
+                timings[owner, mode].append(runs[owner](mode))
+    for (owner, mode), samples in timings.items():
+        prefix = f"{owner} " if owner else ""
+        print(f"{prefix}{mode} median {median(samples):.2f} us/step, range {min(samples):.2f} to {max(samples):.2f}")
+    if compare_owners:
+        for mode in modes:
+            deltas = [f - t for f, t in zip(timings["forge", mode], timings["torch", mode])]
+            print(f"{mode} paired median (Forge minus Torch) {median(deltas):+.2f} us/step")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--groups", type=int, default=30)
+    parser.add_argument("--compare-owners", action="store_true", help="pair each group with Forge-owned buffers")
     args = parser.parse_args()
     if min(args.steps, args.groups) < 1:
         parser.error("steps and groups must be positive")
@@ -184,7 +214,15 @@ def main():
     with ti.interop.from_dlpack(inputs) as x, ti.interop.from_dlpack(labels) as y:
         writer, reader, sampled = build_graphs()
         try:
-            exercise(inputs, labels, (x, y), (writer, reader, sampled), args.steps, args.groups)
+            exercise(
+                inputs,
+                labels,
+                (x, y),
+                (writer, reader, sampled),
+                args.steps,
+                args.groups,
+                compare_owners=args.compare_owners,
+            )
         finally:
             for graph in (writer, reader, sampled):
                 graph.close()
