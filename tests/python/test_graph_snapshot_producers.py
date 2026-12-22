@@ -532,7 +532,7 @@ def test_reused_snapshot_scalar_across_plain_writes(monkeypatch, reader):
                 expected["previous"] = dict(total=previous)
             held.append((ticket, expected))
         else:
-            skips = {"display": 2, "first": 1, "last": 1}.get(reader, 0)
+            skips = {"display": 2, "first": 1, "last": 1, "previous": 1}.get(reader, 0)
             assert g._graph_stats[0]["snapshot_producer_skips"] == skips
         if i == 2:
             rotates = reader in ("first", "last")
@@ -624,10 +624,13 @@ def test_repeated_snapshot_inputs_follow_their_own_readers(monkeypatch, reader):
             held.append((ticket, expected))
         else:
             omitted = {"display": 7, "first_raw": 6, "last_sum": 4, "both": 3,
-                       "validate": 4, "previous": 5, "accumulate": 5}[reader]
+                       "validate": 4, "previous": 6, "accumulate": 5}[reader]
             assert g._graph_stats[0]["snapshot_producer_skips"] == omitted
             if reader == "validate":
                 assert g._instance._fixed_runtime_args["total"][None] == final
+            if reader == "previous":
+                assert g._instance._fixed_runtime_args["left"][None] == last
+                assert not g._slot_local_probes and not g._reuse_idle_probes
         old = last
     g.close()
     for ticket, expected in reversed(held):
@@ -722,7 +725,7 @@ def test_joint_snapshot_reduction_requires_all_outputs(reader):
                 expected["additional"] = dict(extra=d)
             assert ticket.observations() == expected
         else:
-            skips = {"display": 4, "left": 3, "right": 3, "restore": 3}.get(reader, 2)
+            skips = {"display": 4, "left": 3, "right": 3, "restore": 3, "old": 3}.get(reader, 2)
             assert g._graph_stats[0]["snapshot_producer_skips"] == skips
             if reader == "restore":
                 assert g._instance._fixed_runtime_args["extra"][None] == d
@@ -803,7 +806,7 @@ def test_fixed_snapshot_parameters_do_not_own_scratch(monkeypatch, case):
                 expected["old"] = dict(total=previous)
             held.append((t, expected))
         else:
-            skipped = {"fixed": 2, "reader": 1, "public": 1}.get(case, 0)
+            skipped = {"fixed": 2, "reader": 1, "public": 1, "history": 1}.get(case, 0)
             assert g._graph_stats[0]["snapshot_producer_skips"] == skipped
         if case in ("reader", "effect", "constant_only"):
             t.wait()

@@ -1106,7 +1106,7 @@ def test_repeated_private_reductions_preserve_each_reader(monkeypatch, case):
         skipped = graph._instance._executable.last_skipped
         skips = sum(node.dispatch_count - (payload.dispatch_count if payload else 0)
                     for node, payload in dict(skipped).items())
-        assert skips == (0 if capture else {"middle": 1, "ends": 2}.get(case, 0))
+        assert skips == (0 if capture else {"middle": 1, "ends": 2, "previous": 1}.get(case, 0))
         if not capture and case == "ends":
             assert any(payload is None for payload in skipped.values())
             assert any(payload is not None for payload in skipped.values())
@@ -1669,3 +1669,97 @@ def test_mixed_snapshot_workspace_keeps_the_last_exclusive_fence(monkeypatch, lo
     assert g.poll_observations().values["display"] == dict(score=(accumulated + depth + 6) ** 2, step=6)
     assert fence.waits == int(use != "raise")
     g.close()
+
+
+@pytest.mark.parametrize("loop", [False, True])
+@pytest.mark.parametrize("use", ["carry", "reader", "partial", "ordered", "silent"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_carried_scalar_keeps_the_next_steps_input(monkeypatch, loop, use):
+    @ti.kernel
+    def resume(total: S, x: V, counter: S, seen: S):
+        seen[None] = total[None]
+        x[0] = total[None] + 1
+        x[1] = 1
+        counter[None] = 0
+
+    @ti.kernel
+    def mark(other: V, counter: S):
+        other[1] = counter[None] + 5
+
+    @ti.kernel
+    def reset_or_keep(x: V, total: S):
+        if x[1] > 1:
+            total[None] = x[0] + x[1]
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    b = ti.graph.GraphBuilder()
+    data = {}
+
+    def port(name, shape=()):
+        data[name] = ti.ndarray(ti.i32, shape=shape)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=len(shape))
+
+    x, other, counter = port("x", (2,)), port("other", (2,)), port("counter")
+    total = b.private_ndarray("total", ti.i32, (), exclusive_submission=use != "ordered")
+    score = b.private_ndarray("score", ti.i32, ())
+    b.dispatch(resume, total, x, counter, port("seen"))
+    if loop:
+        limit, pred = port("limit"), port("predicate")
+        cond, body = b.create_sequential(), b.create_sequential()
+        cond.dispatch(evaluate, counter, limit, pred)
+        body.dispatch(advance, x, counter)
+        b.while_loop(cond, body, predicate=pred, counter=counter, max_iterations=3,
+                     control_inputs=(counter, limit), carried_state=(x, counter))
+    b.dispatch(measure, x, total)
+    b.dispatch(squared, total, score)
+    b.observe(score, name="display")
+    if use == "reader":
+        b.dispatch(squared, total, port("saved"))
+    b.dispatch(mark, other, counter)
+    b.dispatch(reset_or_keep if use == "partial" else measure, x, total)
+    if use != "silent":
+        b.observe(total, name="end")
+    b.dispatch(clear, x, port("cleaned"))
+    g = b.compile()
+    assert not g._slot_local_probes and not g._reuse_idle_probes
+    assert "total" not in g._spec._fresh_snapshot_outputs
+    assert g._optional_snapshot_workspace == (use == "ordered")
+    current = g._instance._fixed_runtime_args["total"]
+    current.fill(7)
+    previous = 7
+    bound = g.bind(data)
+    held = []
+    for i in range(13):
+        alias = i % 3 != 0
+        capture = i in (0, 3, 8, 12)
+        if loop:
+            data["limit"].fill(i % 5)
+        depth = min(3, i % 5) if loop else 0
+        if i == 3:
+            assert g.request_observation()
+            with pytest.raises(RuntimeError, match="Missing graph runtime arguments"):
+                g.submit({}, observations="requested")
+            assert g.latest_observation_stats()["request_pending"] and current[None] == previous
+        t = g.submit(dict(data, other=data["x"]) if alias else bound,
+                     observations="requested" if i == 3 else capture)
+        t.wait()
+        first = previous + 2 + depth
+        assert data["seen"][None] == previous and data["x"][1] == -3
+        assert data["cleaned"][None] == 1 + (4 + depth) * alias
+        if use == "reader":
+            assert data["saved"][None] == first ** 2
+        previous = first + (4 + depth) * alias
+        assert current[None] == previous
+        expected = dict(display=dict(score=first ** 2))
+        if use != "silent":
+            expected["end"] = dict(total=previous)
+        if i == 3:
+            assert g.poll_observations().values == expected
+        elif capture:
+            held.append((t, expected))
+        else:
+            omitted = sum(s.get("snapshot_producer_skips", 0) for s in g._graph_stats if isinstance(s, dict))
+            assert omitted == (1 if use in ("reader", "partial") else 2)
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected

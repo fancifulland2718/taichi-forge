@@ -6384,7 +6384,7 @@ def _snapshot_write_targets(dispatch, ir, private, prove):
     return outputs if prove(dispatch.kernel, indices) else set()
 
 
-def _snapshot_scalar_phases(name, events, targets):
+def _snapshot_scalar_phases(name, events, targets, pinned_inputs):
     """Split an ordered private scalar only at proven complete definitions.
 
     A snapshot and each reader see the preceding definition. Keep reader
@@ -6394,6 +6394,7 @@ def _snapshot_scalar_phases(name, events, targets):
     readers = {}
     sampled = set()
     current = None
+    carried = False
     for kind, dispatch, ir in events:
         if kind == "define":
             current = id(dispatch)
@@ -6401,12 +6402,22 @@ def _snapshot_scalar_phases(name, events, targets):
                 return None
             readers[current] = set()
         elif current is None:
-            return None
+            # A leading read (including a snapshot) consumes the last
+            # definition of the preceding submission, not a later write.
+            carried = True
         elif kind == "observe":
             sampled.add(current)
         else:
             # A possible control read never belongs to an optional dispatch.
             readers[current].add(id(dispatch) if dispatch is not None else None)
+    if carried:
+        if current is None:
+            return None
+        # The next invocation can have a different capture policy. Keep
+        # the final store even on idle steps and never move the address.
+        # Earlier complete definitions still have their own reader sets.
+        readers[current].add(None)
+        pinned_inputs.add(name)
     return {key: users for key, users in readers.items() if key in sampled or users}
 
 
@@ -6545,7 +6556,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
 
     definitions = {}
     for name in tracked:
-        split = _snapshot_scalar_phases(name, phases[name], targets)
+        split = _snapshot_scalar_phases(name, phases[name], targets, pinned_inputs)
         if split is not None:
             fresh.add(name)
             for key, users in split.items():
