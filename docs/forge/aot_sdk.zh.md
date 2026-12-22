@@ -174,6 +174,31 @@ with ExitStack() as scope:
 复制和消费调用即可。关闭源实例会让两条旧复制调用都退役。重新绑定前应核对新尺寸。
 每条存活的复制调用都保留源、目标和录制对象。宿主读回和实例退役仍可能扩大等待范围。
 
+读者会加入或离开时，可用 [SnapshotCopies 示例](../../examples/aot_sdk/snapshot_copies.py)
+管理复制绑定。将示例目录加入消费端导入路径即可。示例只用已有运行时接口，由一个宿主
+提交循环驱动。下面每帧提供更新后的源实例和当前目标实例到消费调用的映射。
+
+```python
+from snapshot_copies import SnapshotCopies
+
+with SnapshotCopies(["position"]) as copies:
+    for source, readers in frames:
+        copies.bind(source, readers)
+        for dst, draw in readers.items():
+            with copies.submit(dst) as ticket:
+                ticket.wait()
+            draw.run()
+```
+
+每次传入当前全部目标。调整顺序会保留原绑定。先准备新增绑定，再关闭退出的绑定，
+换代时需为两者共存留出空间。若准备失败且清理成功，原实例有效时仍可用原绑定。
+若清理失败，示例会阻止继续提交，应保留管理对象并重试 `copies.close()`。
+
+示例不会关闭应用的实例。若要显式退役绑定后继续使用同一个实例，先移除对应目标，
+或用 `copies.bind(source, ())` 清空整组，再于重新初始化后绑定。关闭实例仍会撤销
+对应调用。字段选择不同的读者分组管理。投影可只选需要的字段，需要回滚状态的使用者
+仍须保留完整发布集合。准备整组时不传输数据，后续多个目标的写入各自生效。
+
 状态较多时，应用可以对已加载组件核验一次发布集合，直接使用集合里的资源名。
 假设集合中除要保留的状态外，只有一个需求计数器需要保留新实例的初值。
 只需按声明的属性路径（路径分段序列）解析该计数器。

@@ -216,6 +216,38 @@ copies. Check the new extents before rebinding. Each live copy retains both
 owners and its recording. Host readback and owner retirement may still wait
 more broadly.
 
+If readers join or leave, the [SnapshotCopies example](../../examples/aot_sdk/snapshot_copies.py)
+can manage the prepared calls for you. Put the example directory on the
+consumer’s import path. The helper uses the existing runtime API and runs
+in one host submission loop. In this example each frame supplies the updated
+source and a mapping from live destinations to their prepared consumers.
+
+```python
+from snapshot_copies import SnapshotCopies
+
+with SnapshotCopies(["position"]) as copies:
+    for source, readers in frames:
+        copies.bind(source, readers)
+        for dst, draw in readers.items():
+            with copies.submit(dst) as ticket:
+                ticket.wait()
+            draw.run()
+```
+
+Pass the complete set of current destinations on each update. Reordering it
+keeps the same calls. New copies are prepared before old ones close, so allow
+space for both during a change. If preparation fails and cleanup succeeds,
+the previous set remains usable while its owners are valid. A cleanup failure
+blocks further submissions. Retry `copies.close()` before dropping the helper.
+
+The helper never closes your instances. Before explicitly retiring bindings
+on an instance that you plan to reuse, remove it from the set or call
+`copies.bind(source, ())` to clear the set. Rebind after reinitialization.
+Closing an owner revokes its calls as usual. Use separate scopes for different
+field selections. Copy only the fields a reader needs, and keep the full
+publication for consumers that need rollback state. Preparing the set does
+not submit any transfers or make several destination writes atomic.
+
 For a large state set, the application can check its publication once per
 loaded component and use the published names directly. Suppose the set
 contains the state to preserve and one demand counter that must keep its
