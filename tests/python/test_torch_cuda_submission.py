@@ -288,3 +288,54 @@ def test_call_keeps_saved_outputs_and_reverse_gradients_on_their_own_callers():
 
             (grad,) = ti.interop.torch_cuda_call(backward, torch.ones_like(y))
             torch.testing.assert_close(grad, y * (1 - y))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_mixed_call_passes_sibling_views_to_delayed_workers(monkeypatch):
+    torch = _torch()
+    caller, first, second = (torch.cuda.Stream() for _ in range(3))
+
+    @ti.kernel
+    def project(x: ti.types.ndarray(ti.i32, 1), y: ti.types.ndarray(ti.i32, 1)):
+        for j in x:
+            y[j] = x[j] + 3
+
+    def forward(src):
+        out = torch.empty_like(src)
+        ti.interop.launch_torch_batch([(project, (src, out))])
+        out.add_(5)
+        return out[::2], out[1::2]
+
+    def delayed(x):
+        torch.cuda._sleep(2000000)
+        return x.clone()
+
+    with torch.cuda.stream(caller):
+        x = torch.arange(4096, dtype=torch.int32, device="cuda")
+        even, odd = ti.interop.torch_cuda_call(forward, x)
+        x.zero_()
+        allocation = even.untyped_storage().data_ptr()
+        readers = set()
+        record = torch.Tensor.record_stream
+
+        def trace(value, stream):
+            if value.untyped_storage().data_ptr() == allocation:
+                readers.add(stream)
+            record(value, stream)
+
+        monkeypatch.setattr(torch.Tensor, "record_stream", trace)
+        with ti.interop.torch_cuda_workers() as workers:
+            left = workers.apply(first, delayed, even)
+            right = workers.apply(second, torch.clone, odd)
+            del even, odd
+            workers.join(right)
+            actual = [right.clone()]
+        assert {first, second} <= readers
+        actual.append(left.clone())
+        # Reuse on the allocating stream can race an unregistered consumer.
+        with torch.cuda.stream(torch.cuda.default_stream()):
+            other = torch.full_like(x, -1)
+        expected = torch.arange(4096, dtype=torch.int32, device="cuda") + 8
+        torch.testing.assert_close(actual[0], expected[1::2], rtol=0, atol=0)
+        torch.testing.assert_close(actual[1], expected[::2], rtol=0, atol=0)
+        del other
