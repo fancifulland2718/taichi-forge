@@ -7039,11 +7039,17 @@ def _branch_packet(
     index: i32,
     cases: i32,
     block: i32,
+    decision: ndarray_type.ndarray(dtype=i32, ndim=1),
+    record: template(),
 ):
     # A negative case count denotes a nonzero test. For a switch the
     # optional last arm handles both negative and out-of-range selectors.
     for _ in range(1):
         value = selector[impl.static([0] * len(selector.shape))]
+        if impl.static(record):
+            # Payloads (or later commands) may overwrite the live selector.
+            # Deferred run() diagnostics need the value at selection time.
+            decision[0] = value
         selected = value
         if cases < 0:
             selected = ops.cast(value == 0, i32)
@@ -7058,10 +7064,10 @@ def _branch_packet(
         packet[2] = 1
 
 
-def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, cases):
+def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, cases, arm_counts):
     """Gate flat array loops with the same indirect launches in JIT and AOT."""
     cfg = impl.current_cfg()
-    if (branches is None or condition._component_capture is not None
+    if (not isinstance(branches, _CompiledCGraphNode) or condition._component_capture is not None
             or cfg.kernel_profiler or cfg.vulkan_dispatch_cache):
         return None
     control = next(
@@ -7072,7 +7078,11 @@ def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, c
     if control is None or control.element_shape or str(control.dtype()) != "i32":
         return None
     metadata = branches.compiled_graph._dispatch_metadata
-    if len(metadata) != len(branches.recording_dispatches) or branches.source_native_count:
+    # The concatenated recording indexes commands. Selection indexes
+    # arms. Require an exact partition before replacing any of the work.
+    if (not arm_counts or any(n <= 0 for n in arm_counts)
+            or sum(arm_counts) != len(metadata)
+            or len(metadata) != len(branches.recording_dispatches) or branches.source_native_count):
         return None
     launches = []
     for desc, dispatch in zip(metadata, branches.recording_dispatches):
@@ -7094,31 +7104,38 @@ def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, c
     region = condition.create_sequential(private_scope=True)
     packets = []
     count = region.private_scalar("cases", i32, cases)
-    for index, (array, block) in enumerate(launches):
-        packet = region.private_ndarray(f"gate_{index}", u32, 3, exclusive_submission=False)
-        packets.append(packet)
-        region.dispatch(
-            _branch_packet, control, array, packet,
-            region.private_scalar(f"index_{index}", i32, index), count,
-            region.private_scalar(f"block_{index}", i32, block),
-        )
+    decision = region.private_ndarray("decision", i32, 1, exclusive_submission=False)
+    for arm, length in enumerate(arm_counts):
+        index = region.private_scalar(f"index_{arm}", i32, arm)
+        for _ in range(length):
+            position = len(packets)
+            array, block = launches[position]
+            packet = region.private_ndarray(f"gate_{position}", u32, 3, exclusive_submission=False)
+            packets.append(packet)
+            region.dispatch(
+                _branch_packet, control, array, packet, index, count,
+                region.private_scalar(f"block_{position}", i32, block), decision,
+                template_args={"record": position == 0},
+            )
     for packet, dispatch, desc in zip(packets, branches.recording_dispatches, metadata):
         region._record_indirect_dispatch(dispatch.kernel, dispatch.args, packet, desc["dispatch_label"])
-    return _compile_plain_sequential_runtime_node((region,), name="vulkan_branch")
+    return _compile_plain_sequential_runtime_node((region,), name="vulkan_branch"), decision.name
 
 
 def _select_branch_lowering(node, condition, selector, kind, cases, mode, recipe):
     arch = impl.current_cfg().arch
     node._vulkan_branch = None
     if arch == _ti_core.Arch.vulkan and mode in ("auto", "native_required"):
-        if not node._has_nested_control and all(n == 1 for n in node._native_branch_dispatch_counts):
-            node._vulkan_branch = _vulkan_branch_sequence(
-                condition, node._condition, node._native_branches, selector, cases
+        if not node._has_nested_control:
+            recording = _vulkan_branch_sequence(
+                condition, node._condition, node._native_branches, selector, cases,
+                node._native_branch_dispatch_counts,
             )
-        if node._vulkan_branch is not None:
-            return True, "vulkan_indirect"
+            if recording is not None:
+                node._vulkan_branch, node._vulkan_decision = recording
+                return True, "vulkan_indirect"
         if mode == "native_required":
-            raise TaichiRuntimeError(f"Graph {kind} requires a flat Vulkan array range kernel per branch")
+            raise TaichiRuntimeError(f"Graph {kind} requires flat Vulkan array range kernels in every branch")
         return False, "unsupported_vulkan_branch"
     return _cuda_branch_upgrade_status(arch, mode, kind, requested_recipe=recipe)
 
@@ -9623,7 +9640,7 @@ class _CompiledIfGraphNode:
         if native_selected:
             self._last_report = None
             self._pending_report = (
-                runtime_args[self.predicate],
+                runtime_args[self._vulkan_decision if self._vulkan_branch is not None else self.predicate],
                 arch,
                 "vulkan_indirect" if self._vulkan_branch is not None else self._cuda_control_lowering,
             )
@@ -10058,7 +10075,7 @@ class _CompiledSwitchGraphNode:
         if native_selected:
             self._last_report = None
             self._pending_report = (
-                runtime_args[self.selector],
+                runtime_args[self._vulkan_decision if self._vulkan_branch is not None else self.selector],
                 arch,
                 "vulkan_indirect" if self._vulkan_branch is not None else self._cuda_control_lowering,
             )
