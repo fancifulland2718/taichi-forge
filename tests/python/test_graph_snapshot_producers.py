@@ -728,3 +728,92 @@ def test_joint_snapshot_reduction_requires_all_outputs(reader):
                 assert g._instance._fixed_runtime_args["extra"][None] == d
         previous = d
     g.close()
+
+
+@pytest.mark.parametrize("case", ["fixed", "public", "reader", "history", "effect", "constant_only"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_fixed_snapshot_parameters_do_not_own_scratch(monkeypatch, case):
+    @ti.kernel
+    def count(x: VECTOR, total: SCALAR, cutoff: ti.f32):
+        total[None] = 0
+        for i in x:
+            if x[i] > cutoff:
+                total[None] += 1
+
+    @ti.kernel
+    def update(x: VECTOR, delta: ti.i32):
+        for i in x:
+            x[i] += delta
+
+    @ti.kernel
+    def publish(x: VECTOR, total: SCALAR, factor: ti.i32, side: SCALAR):
+        total[None] = x[0] * factor
+        side[None] += factor
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    b = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    args = {"x": ti.ndarray(ti.i32, shape=5)}
+    args["x"].fill(0)
+    delta = b.private_scalar("delta", ti.i32, 2)
+    if case == "constant_only":
+        total = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "total", ti.i32, ndim=0)
+        args["total"] = ti.ndarray(ti.i32, shape=())
+    else:
+        total = b.private_ndarray("total", ti.i32, ())
+    if case == "public":
+        high = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "high", ti.f32)
+        args["high"] = 6.5
+    else:
+        high = b.private_scalar("high", ti.f32, 6.5)
+    low = b.private_scalar("low", ti.f32, 4.5)
+    b.dispatch(update, x, delta)
+    if case == "history":
+        b.observe(total, name="old")
+    b.dispatch(count, x, total, high)
+    b.observe(total, name="first")
+    if case in ("reader", "effect"):
+        side = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "side", ti.i32, ndim=0)
+        args["side"] = ti.ndarray(ti.i32, shape=())
+        args["side"].fill(0)
+        if case == "reader":
+            b.dispatch(_read, total, side)
+    if case == "effect":
+        b.dispatch(publish, x, total, delta, side)
+    else:
+        b.dispatch(count, x, total, low)
+    b.observe(total, name="last")
+    g = b.compile()
+    if case == "history":
+        g._instance._fixed_runtime_args["total"].fill(-1)
+    assert set(g._spec._probe_bindings) == (set() if case == "constant_only" else {"total"})
+    bound = g.bind(args)
+    held = []
+    previous = -1
+    for i in range(10):
+        capture = i % 3 != 1
+        data = dict(args, high=20.0) if case == "public" and i % 2 else args
+        t = g.submit(data if i % 2 else bound, observations=capture)
+        value = 2 * (i + 1)
+        first = 5 * int(value > data.get("high", 6.5))
+        last = 2 * value if case == "effect" else 5 * int(value > 4.5)
+        if capture:
+            expected = dict(first=dict(total=first), last=dict(total=last))
+            if case == "history":
+                expected["old"] = dict(total=previous)
+            held.append((t, expected))
+        else:
+            skipped = {"fixed": 2, "reader": 1, "public": 1}.get(case, 0)
+            assert g._graph_stats[0]["snapshot_producer_skips"] == skipped
+        if case in ("reader", "effect", "constant_only"):
+            t.wait()
+            if case == "constant_only":
+                assert args["total"][None] == last
+            else:
+                assert args["side"][None] == (value if case == "effect" else first)
+        previous = last
+    t.wait()
+    assert args["x"][0] == 20
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected

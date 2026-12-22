@@ -1364,3 +1364,67 @@ def test_repeated_loop_input_keeps_only_the_consumed_definition(monkeypatch, sou
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("reader", ["none", "first", "both"])
+@test_utils.test(arch=[ti.vulkan, ti.cuda], offline_cache=False, debug=False)
+def test_fixed_snapshot_parameters_survive_control_and_slot_reuse(monkeypatch, reader):
+    @ti.kernel
+    def offset(x: V, total: S, shift: ti.i32):
+        total[None] = shift
+        for i in x:
+            total[None] += x[i]
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    builder = ti.graph.GraphBuilder()
+    args = {}
+
+    def port(name, shape=()):
+        args[name] = ti.ndarray(ti.i32, shape=shape)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=len(shape))
+
+    x, counter, limit, predicate = port("x", (2,)), port("counter"), port("limit"), port("predicate")
+    total = builder.private_ndarray("total", ti.i32, ())
+    shift = builder.private_scalar("shift", ti.i32, -7)
+    builder.dispatch(initialize, x, counter)
+    condition, body = builder.create_sequential(), builder.create_sequential()
+    condition.dispatch(evaluate, counter, limit, predicate)
+    body.dispatch(advance, x, counter)
+    builder.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=4,
+                       control_inputs=(counter, limit), carried_state=(x, counter), name="solve")
+    builder.dispatch(offset, x, total, shift)
+    builder.observe(total, counter, name="first")
+    if reader != "none":
+        builder.dispatch(squared, total, port("score"))
+    builder.dispatch(stage, counter, x)
+    builder.dispatch(offset, x, total, shift)
+    builder.observe(total, counter, name="last")
+    if reader == "both":
+        builder.dispatch(consume_both, counter, x, total, port("result"))
+    else:
+        builder.dispatch(consume, counter, x, port("result"))
+    g = builder.compile()
+    assert g._optional_snapshot_workspace == (reader == "none")
+    assert set(g._spec._probe_bindings) == {"total"}
+    bound = g.bind(args)
+    held = []
+    for i, n in enumerate((0, 3, 8, 2, 1, 5, 0, 4, 2, 8)):
+        args["limit"].fill(n)
+        depth = min(n, 4)
+        first, last = depth - 6, 2 * depth - 6
+        capture = i not in (1, 2, 6, 7)
+        ticket = g.submit(args if i % 2 else bound, observations=capture)
+        skipped = dict(g._instance._executable.last_skipped)
+        count = sum(node.dispatch_count - (payload.dispatch_count if payload else 0)
+                    for node, payload in skipped.items())
+        assert count == (0 if capture else {"none": 2, "first": 1, "both": 0}[reader])
+        if capture:
+            held.append((ticket, dict(first=dict(total=first, counter=depth), last=dict(total=last, counter=depth))))
+        ticket.wait()
+        assert args["result"][None] == 11 * depth + (last if reader == "both" else 0)
+        assert args["x"][0] == -1
+        if reader != "none":
+            assert args["score"][None] == first ** 2
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
