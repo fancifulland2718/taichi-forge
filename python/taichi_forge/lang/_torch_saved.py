@@ -10,7 +10,8 @@ from taichi_forge._lib import core as _ti_core
 
 # Only integer intervals, never a strong reference back into the graph.
 # A pack can outlive the hook scope, be unpacked more than once, or be
-# discarded without any unpack. Only destruction ends that particular loan.
+# discarded without any unpack. A loan ends on destruction or after the
+# pack has been explicitly redirected to an ordered snapshot.
 class _Intervals:
     """Multiset of nonempty half-open ranges, including identical saves."""
 
@@ -326,7 +327,11 @@ def _workspace_reads(pending):
 def _select_saves(groups, targets, device):
     from taichi_forge.lang import impl
 
-    if getattr(_collectors, "stack", ()) or getattr(_collectors, "consuming", False) or getattr(_collectors, "reads", ()):
+    if (
+        getattr(_collectors, "stack", ())
+        or getattr(_collectors, "consuming", False)
+        or getattr(_collectors, "reads", ())
+    ):
         raise RuntimeError("Snapshot saved values between stages, outside forward and backward")
     if not isinstance(groups, (tuple, list)):
         raise TypeError("Pass saved groups as a tuple or list")

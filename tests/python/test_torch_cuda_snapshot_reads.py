@@ -297,3 +297,61 @@ def test_snapshot_saved_cannot_redirect_workspace_or_plain_hooks():
             (grad,) = torch.autograd.grad(y.sum(), w)
         torch.testing.assert_close(grad, a)
         assert pipe.snapshot_saved([group], before_writing=(a,)) == 0
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_snapshot_saved_rechecks_declared_versions_after_clone(monkeypatch):
+    torch = _torch()
+    data = torch.full((32,), 4.0, device="cuda")
+    w = torch.ones_like(data, requires_grad=True)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pipe.access(reads=(data,)), ti.interop.torch_cuda_saved_group(protect=True) as group:
+            loss = (w * torch.from_dlpack(data)).sum()
+
+        clone = torch.Tensor.clone
+
+        def mutate(t):
+            result = clone(t)
+            data.add_(1)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "clone", mutate)
+            with pytest.raises(RuntimeError, match="version"):
+                pipe.snapshot_saved([group], before_writing=[data])
+        assert pipe.write_status(data) == "protected"
+        with pytest.raises(RuntimeError, match="version"), group.consume(pipeline=pipe):
+            torch.autograd.grad(loss, w)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_snapshot_saved_failed_registration_keeps_original_graph(monkeypatch):
+    from taichi_forge.lang import _torch_saved
+
+    torch = _torch()
+    data = torch.full((2, 32), 3.0, device="cuda")
+    w = torch.ones_like(data[0], requires_grad=True)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with ti.interop.torch_cuda_saved_group(protect=True) as group:
+            loss = (w * data[0] + w * data[1]).sum()
+        registered = len(_torch_saved._live)
+        original = _torch_saved.finalize
+        calls = 0
+
+        def fail(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise MemoryError("register")
+            return original(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_torch_saved, "finalize", fail)
+            with pytest.raises(MemoryError, match="register"):
+                pipe.snapshot_saved((group,), before_writing=(data,))
+        assert len(_torch_saved._live) == registered
+        assert all(pipe.write_status(row) == "protected" for row in data)
+        with group.consume(pipeline=pipe):
+            (grad,) = torch.autograd.grad(loss, w)
+        torch.testing.assert_close(grad, torch.full_like(w, 6))
+        assert pipe.write_status(data) != "protected"

@@ -461,6 +461,49 @@ torch.testing.assert_close(b, torch.full_like(b, -2))
 - 先校验和复制，再替换登记指向的值。复制失败保留原登记。未列出的读者和保存值继续受保护。后续仍使用同组受检查写入。迁移后再选择交回范围，先前选定的范围仍指向原存储。不要并发修改、换绑或消费这些登记。
 - Torch CUDA 能力字段为 `pipeline_snapshot_reads`。运行 `python benchmarks/torch_cuda_queued_snapshots.py --delay 1000000` 比较提前复制、手工替换、按需快照与直接交接。
 
+### 前向结束后才确定要复用的反向输入
+
+可以等待时，先完成反向或轮换槽位，避免复制。已知覆盖计划时，前向期间就可以选定快照。
+如果复用需求在前向结束后才到达，先查询 `pipeline_snapshot_saved`。只有模块允许克隆，
+且保存张量覆盖对相关字节的**全部反向读取**时，才使用下面的做法。
+
+```python
+@ti.kernel
+def reuse_weight(row: ti.types.ndarray(ti.f32, 1)):
+    for i in row:
+        row[i] = -1.0
+
+
+weights = torch.full((2, 32), 3.0, device="cuda")
+x = torch.ones(32, device="cuda", requires_grad=True)
+worker = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(worker):
+        with pipe.access(reads=(x, weights)), ti.interop.torch_cuda_saved_group(protect=True) as group:
+            loss = (x * torch.from_dlpack(weights[0])).sum()
+        requested = weights[0]
+        copied = pipe.snapshot_saved([group], before_writing=(requested,))
+        assert copied == requested.nbytes
+    pipe.launch_batch([(reuse_weight, (requested,))])
+    with torch.cuda.stream(worker), group.consume(pipeline=pipe):
+        (grad,) = torch.autograd.grad(loss, x)
+        pipe.publish(grad)
+torch.testing.assert_close(grad, torch.full_like(x, 3))
+```
+
+- 在收集时的线程和 CUDA 流上，于前向结束后、相关保存值首次解包前，在阶段之间调用
+  `snapshot_saved`。即使保留了计算图，已经解包的保存值也不能再迁移。保持绑定稳定，
+  通过流水线安排相关访问与每次反向的顺序。
+- 用元组或列表传入收集组及写入目标。每个仍存活且与目标重叠的保存值都会完整复制。
+  跨步视图按含间隙的范围判断重叠，跨步读取需要 `allow_strided=True`，克隆后步幅可能变化。
+  嵌套组共享的同一次保存只计一次。同一个值分别保存多次则分别计费。返回值是这次实际复制的
+  逻辑字节数。组的 `snapshot_bytes` 仍只统计前向快照。
+- 克隆或注册失败时保留原保护。版本冲突时需要重新取得有效的前向结果。工作区引用无法事后替换，
+  请在算子调用前用 `group.workspace` 准备。其他组、待消费读取和未声明的使用仍需单独处理。
+  写入必须经过检查。隐含别名、并发提交、外部直接改写和图捕获不在保障范围内。
+- 运行 `python benchmarks/torch_cuda_saved_aliases.py --reuse-first` 比较固定调度、
+  前向快照和事后复用。复制字节数降低时，峰值显存和整步耗时仍可能不变或上升。
+
 ### 诊断排队期间复用缓冲区
 
 消费顺序固定时可直接交接。延迟变化时，调度方可在流水线阶段之间检查候选缓冲区。在计划执行写入的 Torch 流上查询，Forge 批次则在默认流上查询。下例沿用前面的工作流 `stream`，只提前提交读取 `slot` 的诊断。

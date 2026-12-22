@@ -994,6 +994,58 @@ torch.testing.assert_close(b, torch.full_like(b, -2))
   early copying, queue replacement, late snapshots and direct handoff with
   `python benchmarks/torch_cuda_queued_snapshots.py --delay 1000000`.
 
+### Deciding which backward inputs to preserve after forward
+
+If you can wait, finish backward or rotate slots to avoid copying. For a
+known overwrite, select the snapshot during forward. If the request arrives
+later, use `pipeline_snapshot_saved` only when the module permits cloning
+and its saved tensors cover **all** backward reads of those bytes.
+
+```python
+@ti.kernel
+def reuse_weight(row: ti.types.ndarray(ti.f32, 1)):
+    for i in row:
+        row[i] = -1.0
+
+
+weights = torch.full((2, 32), 3.0, device="cuda")
+x = torch.ones(32, device="cuda", requires_grad=True)
+worker = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(worker):
+        with pipe.access(reads=(x, weights)), ti.interop.torch_cuda_saved_group(protect=True) as group:
+            loss = (x * torch.from_dlpack(weights[0])).sum()
+        requested = weights[0]
+        copied = pipe.snapshot_saved([group], before_writing=(requested,))
+        assert copied == requested.nbytes
+    pipe.launch_batch([(reuse_weight, (requested,))])
+    with torch.cuda.stream(worker), group.consume(pipeline=pipe):
+        (grad,) = torch.autograd.grad(loss, x)
+        pipe.publish(grad)
+torch.testing.assert_close(grad, torch.full_like(x, 3))
+```
+
+- Call `snapshot_saved` between stages on the collecting thread and CUDA
+  stream, after forward and before the first unpack of each affected save.
+  An unpacked save in a retained graph is too late. Keep bindings stable
+  and order related accesses and every backward through the pipeline.
+- Supply collecting groups and write targets as tuples or lists. Each
+  overlapping live save is cloned in full. Strided spans include gaps,
+  require `allow_strided=True` for strided reads and may change strides
+  when cloned. A save shared by nested groups counts once. Separate saves
+  of the same value count separately. The result counts logical bytes
+  copied by this call. The group's `snapshot_bytes` still counts forward
+  snapshots only.
+- Failed cloning or registration leaves the original saves protected.
+  A version conflict requires a valid new forward. Workspace references
+  cannot be redirected. Prepare them before the call with `group.workspace`.
+  Other groups, pending reads and undeclared uses remain separate. Always
+  submit a checked write. Do not rely on this to handle hidden aliases,
+  concurrent submission, raw external mutation or graph capture.
+- Run `python benchmarks/torch_cuda_saved_aliases.py --reuse-first` to
+  compare fixed scheduling, forward snapshots and late reuse. Fewer copied
+  bytes need not reduce peak memory or step time.
+
 ### Reusing a slot while diagnostics are queued
 
 Use direct handoff when the order is fixed. For variable delays the

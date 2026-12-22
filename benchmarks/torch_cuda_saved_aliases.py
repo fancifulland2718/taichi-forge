@@ -48,6 +48,9 @@ def main():
     parser.add_argument("--stride", type=int, default=1, choices=(1, 2))
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--rounds", type=int, default=30)
+    parser.add_argument(
+        "--reuse-first", action="store_true", help="also compare deciding to recycle row zero after forward"
+    )
     parser.add_argument("--reverse", action="store_true")
     args = parser.parse_args()
     if min(args.size, args.steps, args.rounds) < 1:
@@ -57,6 +60,8 @@ def main():
     worker = torch.cuda.Stream()
     ready, forward, done = torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()
     modes = ["fixed", "whole", "manual", "observed", "copy"]
+    if args.reuse_first:
+        modes += ["known", "late"]
     if args.reverse:
         modes.reverse()
 
@@ -80,6 +85,8 @@ def main():
             owner.wait_event(done)
         else:
             snapshot = (bank,) if mode == "copy" else ()
+            if mode == "known":
+                snapshot = (bank[0],)
             with torch.cuda.stream(worker), pipe.access(reads=(bank, x)):
                 with ti.interop.torch_cuda_saved_group(protect=True, snapshot=snapshot) as group:
                     if mode == "manual":
@@ -89,6 +96,11 @@ def main():
                         with group.workspace(bank) if mode == "whole" else nullcontext((bank,)) as (inputs,):
                             loss = external_energy(x, inputs, phase, args.stride)
                 copied = group.snapshot_bytes
+            if mode == "late":
+                # The new request arrives only after the module has saved
+                # its selection. The caller need not know which row it chose.
+                with torch.cuda.stream(worker):
+                    copied = pipe.snapshot_saved([group], before_writing=(bank[0],))
             late = []
             for row in bank.unbind():
                 if pipe.write_status(row) == "protected":
@@ -96,7 +108,10 @@ def main():
                 else:
                     launch([(recycle, (row,))])
             if before is not None:
-                assert len(late) == {"whole": 2, "manual": 1, "observed": 1, "copy": 0}[mode]
+                if mode in ("known", "late"):
+                    assert len(late) == phase and pipe.write_status(bank[0]) != "protected"
+                else:
+                    assert len(late) == {"whole": 2, "manual": 1, "observed": 1, "copy": 0}[mode]
             with torch.cuda.stream(worker), group.consume(pipeline=pipe):
                 (grad,) = torch.autograd.grad(loss, x)
                 pipe.publish(grad)
@@ -123,7 +138,8 @@ def main():
         duration = (perf_counter_ns() - start) / (args.steps * 1e6)
         peak = torch.cuda.max_memory_allocated() - baseline
         torch.testing.assert_close(current, expected, rtol=1e-5, atol=1e-6)
-        assert copied == (initial.nbytes * args.steps if mode == "copy" else 0)
+        snapshots = {"known": (args.steps + 1) // 2, "late": (args.steps + 1) // 2, "copy": args.steps}
+        assert copied == initial.nbytes * snapshots.get(mode, 0)
         return duration, peak, copied
 
     with torch.cuda.stream(owner):
