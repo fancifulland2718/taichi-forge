@@ -21601,6 +21601,12 @@ def step(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, p: ti.types.vector(2, t
             code.host.step(b, mode, [1, 1])
         np.testing.assert_array_equal(b.to_numpy(), zeros + 198)
         assert len(prepared) == 4
+        b.close()
+        # The first repeat after a switch and a switch back must both
+        # reject a closed binding before entering native replay.
+        for mode in (15, 14, 14):
+            with pytest.raises(RuntimeError, match="AOT resource is closed"):
+                code.host.step(b, mode, [1, 1])
         scope.close()
         assert all(call._handle is None for call in prepared)
         assert not code._call_caches

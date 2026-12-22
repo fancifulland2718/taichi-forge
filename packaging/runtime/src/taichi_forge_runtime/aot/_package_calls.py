@@ -474,6 +474,7 @@ class CachedCall:
         )
         self.workspaces = tuple(workspaces)
         self.prepared = None
+        self._resumed = False
         # One other immutable value frame for the same resource binding.
         # Only the current frame owns a peer, never a chain or a cycle.
         self._alternate = None
@@ -539,7 +540,7 @@ class CachedCall:
         updated._alternate = self
         return updated, False
 
-    def run(self, *, reuse=False):
+    def run(self, *, reuse=False, resumed=False):
         # The caller has already selected the entry's backend and task contract.
         # Prepare an eligible stable binding before the first device launch.
         if reuse and self.prepared is None:
@@ -551,7 +552,18 @@ class CachedCall:
         # Existing backend preparation consumes authoritative JIT/AOT views,
         # freezes launch geometry and retains its own argument frame. Shared
         # code never implies shared mutable instance state.
-        self.prepared.run()
+        if resumed or self._resumed:
+            # A value change used to bind a direct launch and its first
+            # consecutive repeat used to prepare it. Preserve the binding
+            # checks at both boundaries even when replay skips that work.
+            self._resumed = True
+            runtime = self.prepared._runtime
+            with runtime._lock:
+                self.call._check_binding(runtime)
+                self._resumed = resumed
+                self.prepared.run()
+        else:
+            self.prepared.run()
         if self.prepared._return_layout is not None:
             return self.prepared.result()
 

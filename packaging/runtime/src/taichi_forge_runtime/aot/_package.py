@@ -2045,7 +2045,7 @@ class entry:
             if resolved is not None:
                 if resolved is not previous:
                     cache[self] = resolved
-                return resolved.run(reuse=reuse)
+                return resolved.run(reuse=reuse, resumed=reuse and resolved is not previous)
         selected = self._select(owner)
         contract = selected.contract
         from ._package_calls import CachedCall, OwnerGuard, reusable_scalar, reusable_value, specialization_constant_args
