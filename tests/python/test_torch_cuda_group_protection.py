@@ -201,3 +201,150 @@ def test_group_repeated_publication_does_not_cache_snapshot_by_address():
     with group.consume():
         (grad,) = torch.autograd.grad((first + 3 * second).sum(), w)
     torch.testing.assert_close(grad, torch.full_like(w, 17))
+
+
+def _workspace_product(torch, x, weight):
+    class Product(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value, coefficient):
+            # A custom solver retains an independent view of the coefficient.
+            ctx.save_for_backward(value)
+            ctx.coefficient = coefficient.detach()
+            return value * coefficient
+
+        @staticmethod
+        def backward(ctx, dy):
+            (value,) = ctx.saved_tensors
+            return dy * ctx.coefficient, dy * value
+
+    return Product.apply(x, weight)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_borrow_tracks_real_saves_and_orders_hidden_reads():
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["saved_group_workspace"]
+    x = torch.ones(32, device="cuda", requires_grad=True)
+    weight = torch.full_like(x, 3)
+    alias = torch.from_dlpack(weight)[-1:]
+    worker = torch.cuda.Stream()
+    late = torch.full_like(x, 2)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(worker), pipe.access(reads=(x, weight)):
+            with ti.interop.torch_cuda_saved_group() as outer:
+                with outer.workspace(weight) as (operand,):
+                    assert operand is weight
+                    with ti.interop.torch_cuda_saved_values() as first:
+                        a = _workspace_product(torch, x, operand)
+                    with ti.interop.torch_cuda_saved_values() as second:
+                        b = _workspace_product(torch, x, operand)
+        assert outer.saved_count == 2 and outer.workspace_snapshot_bytes == 0
+        for loss, local, retain in ((b, second, True), (b, second, False), (a, first, False)):
+            assert pipe.write_status(alias) == "protected"
+            with pytest.raises(RuntimeError, match="saved"):
+                pipe.launch_batch([(_fill, (alias, 9.0))])
+            with torch.cuda.stream(worker):
+                with pytest.raises(RuntimeError, match="saved"), local.consume(pipeline=pipe, writes=(weight,)):
+                    pytest.fail("declared workspace write")
+                with local.consume(pipeline=pipe, reads=(late,)):
+                    (grad,) = torch.autograd.grad(loss, x, late, retain_graph=retain)
+                    pipe.publish(grad)
+                    with pytest.raises(RuntimeError, match="saved"):
+                        ti.interop.launch_torch_batch([(_fill, (late, -1.0))])
+                    with pytest.raises(RuntimeError, match="saved"):
+                        ti.interop.launch_torch_batch([(_fill, (alias, -1.0))])
+            with pipe.access(reads=(grad,)):
+                torch.testing.assert_close(grad, torch.full_like(x, 6))
+        pipe.launch_batch([(_fill, (weight, 7.0))])
+    torch.testing.assert_close(weight, torch.full_like(weight, 7))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_snapshots_before_call_and_preserves_gradients():
+    torch = _torch()
+    with torch.cuda.stream(torch.cuda.Stream()):
+        storage = torch.full((32,), 3.0, device="cuda", requires_grad=True)
+        w = storage[1::2]
+        x = torch.full_like(w, 2, requires_grad=True)
+        with ti.interop.torch_cuda_saved_group(snapshot=(storage[-1:],)) as outer:
+            with ti.interop.torch_cuda_saved_group(protect=True, snapshot=(x,)) as inner:
+                with inner.workspace(x, w, w) as (v, a, b):
+                    assert a is b and a is not w and v is not x
+                    loss = (_workspace_product(torch, v, a) + _workspace_product(torch, v, b)).sum()
+        for group in (outer, inner):
+            assert group.saved_count == 2 and group.snapshot_bytes == 0
+            assert group.workspace_snapshot_bytes == w.nbytes + x.nbytes
+        ti.interop.launch_torch_batch([(_fill, (storage.detach(), 8.0)), (_fill, (x.detach(), 9.0))])
+        for retain in (True, False):
+            with outer.consume(also=(inner,)):
+                dx, dw = torch.autograd.grad(loss, (x, storage), retain_graph=retain)
+            torch.testing.assert_close(dx, torch.full_like(x, 6))
+            torch.testing.assert_close(dw[1::2], torch.full_like(x, 4))
+            torch.testing.assert_close(dw[::2], torch.zeros_like(x))
+        ti.interop.launch_torch_batch([(_fill, (a.detach(), 5.0))])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_failure_discard_and_unrelated_graph():
+    torch = _torch()
+    x = torch.ones(8, device="cuda", requires_grad=True)
+    w = torch.full_like(x, 2)
+    launch = ti.interop.launch_torch_batch
+    write = [(_fill, (w, 3.0))]
+    with ti.interop.torch_cuda_saved_group(protect=True) as group:
+        other = x.square()
+        with pytest.raises(RuntimeError, match="live nonempty"), group.workspace(w):
+            _ = x + w
+        launch(write)
+        with pytest.raises(LookupError, match="early"), group.workspace(w):
+            raise LookupError("early")
+        launch(write)
+        with pytest.raises(LookupError, match="partial"), group.workspace(w) as (value,):
+            pending = _workspace_product(torch, x, value)
+            raise LookupError("partial")
+        with pytest.raises(RuntimeError, match="saved"):
+            launch(write)
+        del pending
+        gc.collect()
+        launch(write)
+        with group.workspace(w) as (operand,):
+            result = _workspace_product(torch, x, operand)
+    with pytest.raises(RuntimeError, match="collecting group"), group.workspace(w):
+        pytest.fail("closed group")
+    with pytest.raises(LookupError, match="return"), group.consume():
+        (grad,) = torch.autograd.grad(result.sum(), x)
+        raise LookupError("return")
+    torch.testing.assert_close(grad, torch.full_like(w, 3))
+    launch(write)
+    with group.consume():
+        torch.autograd.grad(other.sum(), x)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_preflight_version_and_reset():
+    torch = _torch()
+    x = torch.ones(8, device="cuda", requires_grad=True)
+    w = torch.full_like(x, 2)
+    with ti.interop.torch_cuda_saved_group(protect=True) as group:
+        with torch.no_grad(), pytest.raises(ValueError, match="recording"), group.workspace(w):
+            pytest.fail("disabled gradients")
+        with torch.cuda.stream(torch.cuda.Stream()), pytest.raises(RuntimeError, match="stream"), group.workspace(w):
+            pytest.fail("wrong stream")
+        with ti.interop.torch_cuda_access(writes=(w,)):
+            with pytest.raises(RuntimeError, match="external write"), group.workspace(w):
+                pytest.fail("active writer")
+        with pytest.raises(TypeError, match="workspace"), group.workspace(x, torch.ones(2)):
+            pytest.fail("host input")
+        with group.workspace(w) as (value,):
+            loss = _workspace_product(torch, x, value).sum()
+    w.add_(1)
+    with pytest.raises(RuntimeError, match="workspace input changed version"), group.consume():
+        pytest.fail("stale workspace")
+    with ti.interop.torch_cuda_saved_group(protect=True) as fresh:
+        with fresh.workspace(w) as (value,):
+            live = _workspace_product(torch, x, value)
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    with pytest.raises(RuntimeError, match="previous runtime"), fresh.consume():
+        pytest.fail("foreign generation")
+    del loss, live

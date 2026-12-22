@@ -167,7 +167,33 @@ def check_view(view, prog, kernel=None, slot=None, *, reader=False):
     check((base + props["reachable_begin"], base + props["reachable_end"]), prog, kernel, slot, reader=reader)
 
 
+class _Workspace:
+    """Detached operands shared by all live CUDA packs from a declared call."""
+
+    def __init__(self, inputs, generation):
+        self.generation = generation
+        # A large group may have many earlier saves. Check only those
+        # made during this declaration, without extending their lifetime.
+        self.anchors = WeakSet()
+        self.tensors = tuple(value.detach() for value in inputs)
+        self.versions = tuple(t._version for t in self.tensors)
+        for tensor in self.tensors:
+            bounds = span(tensor)
+            if bounds[0] < bounds[1]:
+                _live.add(self, *bounds)
+
+    def check(self):
+        from taichi_forge.lang import impl
+
+        if impl.runtime_generation() != self.generation:
+            raise RuntimeError("Saved workspace belongs to a previous runtime")
+        if any(t._version != version for t, version in zip(self.tensors, self.versions)):
+            raise RuntimeError("Torch workspace input changed version after declaration")
+
+
 class _Packed:
+    workspaces = ()
+
     def __init__(self, tensor, bounds):
         self.tensor = tensor
         # Torch skips its normal version check for saved_tensors_hooks,
@@ -177,6 +203,8 @@ class _Packed:
             _live.add(self, *bounds)
 
     def unpack(self):
+        for workspace in self.workspaces:
+            workspace.check()
         if self.tensor._version != self.version:
             raise RuntimeError("Torch tensor saved for backward changed version after the forward pass")
         return self.tensor.detach()
@@ -189,7 +217,10 @@ _collectors = local()
 
 @contextmanager
 def collect(device, stream, targets=()):
+    from taichi_forge.lang import impl
+
     group = SavedValues(device, targets)
+    group._generation = impl.runtime_generation()
     group._owner = (get_ident(), stream)
     previous = getattr(_collectors, "stack", ())
     _collectors.stack = (*previous, group)
@@ -197,6 +228,14 @@ def collect(device, stream, targets=()):
         yield group
     finally:
         _collectors.stack = previous
+
+
+def _workspace_reads(pending):
+    # Multiple saves can share a workspace. Include it once per handoff.
+    workspaces = dict.fromkeys(w for pack in pending for w in pack.workspaces)
+    for workspace in workspaces:
+        workspace.check()
+    return tuple(tensor for workspace in workspaces for tensor in workspace.tensors)
 
 
 class SavedValues:
@@ -210,6 +249,67 @@ class SavedValues:
         self.saved_count = 0
         self.snapshot_count = 0
         self.snapshot_bytes = 0
+        self.workspace_snapshot_bytes = 0
+        self._has_workspace = False
+
+    @contextmanager
+    def workspace(self, *inputs):
+        """Prepare read-only Torch inputs retained separately by a custom backward.
+
+        Enter inside a collecting group on its forward stream. Pass the yielded
+        tuple to the operator, including every workspace reference. Active group
+        snapshot selections apply before the call. Each selected input object
+        is cloned once per declaration with its gradient connection intact.
+        Provide ready inputs and stable bindings. This does not order streams.
+
+        Each dependent backward must keep a nonempty CUDA save from this block
+        alive until that backward. Use consume() for every backward. Work that
+        outlives those saves needs independent protection and ordering.
+        """
+        import torch
+
+        from taichi_forge.interop._torch_cuda import _streams
+        from taichi_forge.lang import impl
+
+        groups = getattr(_collectors, "stack", ())
+        if self not in groups or impl.runtime_generation() != self._generation:
+            raise RuntimeError("Declare workspace inputs inside their collecting group")
+        _, device, stream, _ = _streams()
+        owner = (get_ident(), stream.cuda_stream)
+        if any(g._owner != owner or g._device != device for g in groups):
+            raise RuntimeError("Declare workspace inputs on the collecting thread and CUDA stream")
+        if not inputs or not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
+            raise ValueError("Expected workspace inputs with gradient recording enabled")
+        targets = tuple(bounds for group in groups for bounds in group._targets)
+        unique = {}
+        for value in inputs:
+            if not isinstance(value, torch.Tensor) or value.device != device:
+                raise TypeError(f"Expected workspace tensors on {device}")
+            if value.layout != torch.strided or value.is_nested or value.is_inference():
+                raise BufferError("Expected strided workspace tensors with version counters")
+            bounds = span(value)
+            if _external_writes:
+                check(bounds, reader=True)
+            unique[id(value)] = value, _overlaps(bounds, targets)
+
+        prepared = {}
+        for key, (value, copy) in unique.items():
+            prepared[key] = value.clone() if copy else value
+            if copy:
+                for group in groups:
+                    group.workspace_snapshot_bytes += value.nbytes
+
+        previous = getattr(_collectors, "workspaces", ())
+        workspace = _Workspace(prepared.values(), self._generation)
+        _collectors.workspaces = (*previous, workspace)
+        try:
+            yield tuple(prepared[id(value)] for value in inputs)
+            workspace.check()
+            if not workspace.anchors:
+                raise RuntimeError("Expected a live nonempty CUDA save for this workspace")
+        finally:
+            _collectors.workspaces = previous
+            del workspace.anchors, workspace
 
     def _check_group(self):
         if self._owner is None:
@@ -264,7 +364,11 @@ class SavedValues:
             pending = tuple(self._pending)
         borrowed = []
         try:
-            tensors = tuple(entry.tensor for entry in pending) + tuple(reads)
+            tensors = tuple(entry.tensor for entry in pending)
+            if self._has_workspace or (also and any(scope._has_workspace for scope in also)):
+                tensors += _workspace_reads(pending)
+            saved_inputs = len(tensors)
+            tensors += tuple(reads)
             if writes:
                 # The declared handoff guards both late reads and writes
                 # through the return event, including on partial failure.
@@ -281,7 +385,7 @@ class SavedValues:
                     # Only the late inputs need temporary guards. The forward
                     # packs may remain live across multiple backward calls.
                     values = tensors if resolved is None else resolved
-                    for tensor in values[len(pending) :]:
+                    for tensor in values[saved_inputs:]:
                         lo, hi = span(tensor)
                         if lo < hi:
                             _live.acquire(lo, hi)
@@ -319,6 +423,10 @@ class SavedValues:
             tensor = tensor.clone()
             bounds = span(tensor)
         packed = _Packed(tensor, bounds)
+        if groups and bounds[0] < bounds[1]:
+            packed.workspaces = getattr(_collectors, "workspaces", ())
+            for workspace in packed.workspaces:
+                workspace.anchors.add(packed)
         self._remember(packed, bounds, copied)
         for group in groups:
             if group is not self:
@@ -331,4 +439,6 @@ class SavedValues:
             self.snapshot_count += 1
             self.snapshot_bytes += packed.tensor.nbytes
         if bounds[0] < bounds[1]:
+            if packed.workspaces:
+                self._has_workspace = True
             self._pending.add(packed)

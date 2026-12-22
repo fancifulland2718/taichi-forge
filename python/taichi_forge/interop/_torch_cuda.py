@@ -55,6 +55,7 @@ def capabilities():
         "saved_group": True,
         "saved_group_protection": True,
         "saved_group_snapshot": True,
+        "saved_group_workspace": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -553,7 +554,8 @@ def torch_cuda_saved_group(*, protect=False, snapshot=()):
 
     Use the group's consume() for backward on the collecting stream.
     Keep separate workspace aliases stable through their last use, even
-    when a hook takes a snapshot of the same bytes.
+    when a hook takes a snapshot of the same bytes. Use group.workspace()
+    for declared inputs with the lifetime of the enclosed CUDA saves.
     """
     import torch
 
