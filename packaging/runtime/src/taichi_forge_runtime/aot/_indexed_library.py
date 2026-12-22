@@ -341,6 +341,8 @@ class IndexedLibrary:
                         or set(pair[1]).intersection(("definition", "symbol", *INTERFACE))):
                     raise ValueError("Invalid definition link")
                 rows[symbol] = (definition, *pair)
+        if "_native" in vars(self) and self._native[5] is not None:
+            self._native[5].check_definitions(rows)
         return rows
 
     @cached_property
@@ -488,10 +490,11 @@ class IndexedLibrary:
         """Locate roots and active typed bodies, counting shared ZIP records once.
 
         Ranges include the local header and compressed payload, excluding the
-        central directory. These are code locations, not a runnable slice.
+        central directory. entry_locations instead addresses the uncompressed
+        document within each entry_records block. These ranges cannot run alone.
         """
         variants = self.implementations(definition, owner=owner, symbol=symbol)
-        (units, records, contracts), imports = self._native[3:]
+        (units, records, contracts), imports, catalog = self._native[3:]
         needed = {row["unit"] for row in variants.values()}
         dependencies, unindexed = {}, []
         for name, row in variants.items():
@@ -520,8 +523,22 @@ class IndexedLibrary:
                 raise ValueError("Missing shared contract record: " + name)
             offset, size = records[name]
             shared[name] = dict(offset=offset, size=size)
-        return dict(units=locations, records=selected, imports=dependencies, unindexed=unindexed,
-                    contract_imports=edges, contract_records=shared)
+        result = dict(units=locations, records=selected, imports=dependencies, unindexed=unindexed,
+                      contract_imports=edges, contract_records=shared)
+        if catalog is not None:
+            from ._entry_catalog import entry_name
+
+            locations, blocks = {}, {}
+            for name in variants:
+                member, start, length = catalog.location(entry_name(name))
+                record = catalog.records[member]
+                if record not in records:
+                    raise ValueError("Missing entry record: " + record)
+                offset, size = records[record]
+                blocks[record] = dict(offset=offset, size=size)
+                locations[name] = dict(member=member, record=record, offset=start, size=length)
+            result.update(entry_locations=locations, entry_records=blocks)
+        return result
 
     def trace(self, definition, target, *, owner=None, symbol=None):
         """Trace entry choices without importing Host modules or preparing code."""
@@ -575,11 +592,29 @@ class IndexedLibrary:
                 def read(name):
                     return _object(archive.read(name)) if name in archive.NameToInfo else {}
                 from ._native_records import read_imports, unit_records
+                from ._entry_catalog import load_catalog
 
                 index = read("unified_llvm.json")
                 overrides = read("value_implementations.json")
                 return (index["entries"], read("value_routes.json"), overrides,
-                        unit_records(archive, index, overrides), read_imports(archive, index["entries"]))
+                        unit_records(archive, index, overrides), read_imports(archive, index["entries"]),
+                        load_catalog(index, archive.read))
+
+    @cached_property
+    def _implementation_names(self):
+        catalog = self._native[5]
+        if catalog is None:
+            return self._names
+        # Numerical lookup uses the TCM's source directory. Check the external
+        # object digest and namespace coverage without expanding every binding.
+        self._read("definitions")
+        if self.document["version"] >= 4:
+            from ._library_catalog import check_coverage
+
+            check_coverage(self._catalog, catalog.names, lambda: self.section("selection"))
+        if "_symbols" in vars(self):
+            catalog.check_definitions(self._symbols)
+        return catalog.names
 
     @cached_property
     def _calls(self):
@@ -601,7 +636,7 @@ class IndexedLibrary:
 
     def implementations(self, definition, *, owner=None, symbol=None):
         """Resolve concrete symbols, including input-bound source methods."""
-        symbols = self._names.get(definition)
+        symbols = self._implementation_names.get(definition)
         if symbols is None:
             parent, _, leaf = definition.rpartition(".")
             families = self.section("selection").get("input_families", {})
@@ -612,7 +647,7 @@ class IndexedLibrary:
             for binding in families.get(parent, ()):
                 concrete = binding["owner"]
                 if owner is None or concrete == owner:
-                    symbols.update(self._names.get(concrete + "." + leaf, ()))
+                    symbols.update(self._implementation_names.get(concrete + "." + leaf, ()))
             if not symbols:
                 if parent in families and owner is not None:
                     raise ValueError(f"Select a concrete owner for {definition} from input_bindings({parent!r})")
@@ -659,8 +694,9 @@ class IndexedLibrary:
     def consumers(self, helper):
         """Reverse lookup for the typed routes present in this archive."""
         _, by_helper = self._calls
-        return self._users(by_helper.get(helper, set()))
+        return self._users(by_helper.get(helper, set()), native=True)
 
-    def _users(self, symbols):
+    def _users(self, symbols, *, native=False):
+        names = self._implementation_names if native else self._names
         return {name: sorted(symbols.intersection(variants))
-                for name, variants in self._names.items() if not symbols.isdisjoint(variants)}
+                for name, variants in names.items() if not symbols.isdisjoint(variants)}

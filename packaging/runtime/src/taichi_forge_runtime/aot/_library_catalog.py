@@ -167,3 +167,25 @@ def unpack(catalog, groups, selection):
     if counts != expected:
         raise ValueError("Catalog coverage differs from definitions")
     return result
+
+
+def check_coverage(catalog, definitions, selection):
+    """Check source-level variant counts including shared concrete receivers."""
+    _, scopes, expected = catalog
+    if any(owner and "inputs" in node for (_, owner), node in scopes.items()):
+        families, parents = _families(selection())
+        for (name, owner), node in scopes.items():
+            if owner and "inputs" in node and len(families.get(name, ())) != node["inputs"]:
+                raise ValueError("Catalog input count differs from selection")
+        logical = {}
+        for name, variants in definitions.items():
+            parent, _, suffix = name.rpartition(".")
+            while parent and parent not in parents:
+                parent, _, leaf = parent.rpartition(".")
+                suffix = leaf + "." + suffix
+            if parent:
+                name = parents[parent][0] + "." + suffix
+            logical.setdefault(name, set()).update(variants)
+        definitions = logical
+    if {key: len(value) for key, value in definitions.items()} != expected:
+        raise ValueError("Catalog coverage differs from native entries")

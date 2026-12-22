@@ -2475,10 +2475,11 @@ class LoadedPackage:
         ):
             raise ValueError("External dtype selection requires definition package version 89")
         from ._entry_blocks import RUNTIME_REQUIREMENT
+        from ._entry_catalog import REQUIREMENT as SOURCE_CATALOG
 
         requirements = manifest.get("runtime_requirements", [])
         if not isinstance(requirements, list) or any(
-            item not in ("fault_snapshot", "host_compact_unique_v1", RUNTIME_REQUIREMENT) for item in requirements
+            item not in ("fault_snapshot", "host_compact_unique_v1", RUNTIME_REQUIREMENT, SOURCE_CATALOG) for item in requirements
         ):
             raise ValueError("Unsupported package runtime requirement")
         if "fault_snapshot" in requirements:

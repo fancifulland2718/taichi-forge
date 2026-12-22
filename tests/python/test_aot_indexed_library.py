@@ -590,6 +590,18 @@ def test_indexed_runtime_without_frontend_or_producer(tmp_path, monkeypatch):
         assert catalog.browse("indexed_math")["functions"] == {"first": 1, "second": 1}
         assert catalog.browse("indexed_math.Counter")["methods"] == {"write": 1, "read": 1}
         assert not catalog._sections
+        layout = catalog.storage("indexed_math.Counter.write")
+        location, = layout["entry_locations"].values()
+        assert location["member"].startswith("component_entry_blocks/v2/indexed_math.Counter/")
+        assert location["record"] in layout["entry_records"]
+        assert not {"interfaces", "definitions"}.intersection(catalog._sections)
+        with zipfile.ZipFile(old / "code.tcm") as archive:
+            block = archive.read(location["record"])
+            start = location["offset"]
+            assert json.loads(block[start:start + location["size"]])
+            index = json.loads(archive.read("unified_llvm.json"))
+            assert list(index["entries"]) == sorted(index["entries"])
+            assert not any(k.startswith("component_entry_blocks/v1/") for k in index["members"])
         assert {p.relative_to(old).as_posix() for p in old.rglob("*") if p.is_file()} == (
             set(logical["base"]["files"]) | {"package.json", "code.tcm"})
         stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
@@ -915,6 +927,64 @@ def test_relink_reuses_only_whole_entry_blocks_in_original_order():
     docs[b] = b"new"
     del spans[b]
     assert sorted(relink(list(docs), spans)) == [a, b]
+
+
+def test_source_catalog_isolates_receiver_blocks_and_checks_references():
+    from taichi_forge_runtime.aot._entry_blocks import BLOCK_LIMIT
+    from taichi_forge_runtime.aot._entry_catalog import CATALOG, entry_name, load_catalog, pack_entries
+
+    headers = {"b": dict(definition="sim.Body.move", definitions=["sim.Body.move", "sim.Other.move"]),
+               "c": dict(definition="sim.Body.step"), "d": dict(definition="sim.clear"),
+               "e": dict(definition="sim.clear")}
+    roots = dict.fromkeys([*headers, "native"])
+    docs = {entry_name(s): s.encode() * 4 for s in "abcde"}
+    docs[entry_name("e")] = b"x" * (BLOCK_LIMIT + 1)
+    blocks = dict(pack_entries(headers, roots, docs.__getitem__))
+    raw = blocks.pop(CATALOG)
+    index = dict(entries=roots, members={k: hashlib.sha256(v).hexdigest() for k, v in blocks.items()},
+                 entry_catalog_sha256=hashlib.sha256(raw).hexdigest())
+    catalog = load_catalog(index, {CATALOG: raw}.__getitem__)
+    assert catalog.names["sim.Other.move"] == catalog.names["sim.Body.move"] == {"b"}
+    assert catalog.names["sim.clear"] == {"d", "e"}
+    rows = {s: (row["definition"], None, row) for s, row in headers.items()}
+    catalog.check_definitions(rows)
+    with pytest.raises(ValueError, match="aliases"):
+        catalog.check_definitions(dict(rows, b=("sim.Body.move", None, {})))
+    with pytest.raises(ValueError, match="primary"):
+        catalog.check_definitions(dict(rows, b=("sim.Other.move", None, headers["b"])))
+    assert catalog.location(entry_name("e"))[0] == entry_name("e")
+    spans = {}
+    for name in map(entry_name, headers):
+        assert catalog.read(name, blocks.__getitem__) == docs[name]
+        key, start, size = catalog.location(name)
+        spans[name] = index["members"][key], start, size, len(blocks[key])
+
+    # Insertion renumbers all native slots, but no other scope needs decoding.
+    reads = []
+    updated = dict(headers, a=dict(definition="sim.Body.accelerate"))
+    result = dict(pack_entries(updated, dict(roots, a=None), lambda n: reads.append(n) or docs[n], retained=spans))
+    assert set(reads) == set(map(entry_name, "abc"))
+    for key in ("component_entry_blocks/v2/sim/0.bin", entry_name("e")):
+        assert result[key] == index["members"][key]
+
+    with pytest.raises(ValueError, match="Missing"):
+        load_catalog(index, {}.__getitem__)
+    with pytest.raises(ValueError, match="Changed"):
+        load_catalog(index, lambda _: raw + b" ")
+    with pytest.raises(ValueError, match="catalog"):
+        load_catalog(dict(index, entries=dict(roots, a=None)), lambda _: raw)
+    with pytest.raises(ValueError, match="size"):
+        catalog.read(entry_name("b"), lambda _: b"bad")
+    for field, invalid in (("alias", [4]), ("alias", [0, 0]), ("location", [0, 0, 1, 4]),
+                           ("location", [0, 5, 0, 4]), ("location", [True, 0, 0, 4])):
+        doc = json.loads(raw)
+        if field == "alias":
+            doc["aliases"]["sim.Other.move"] = invalid
+        else:
+            doc["scopes"]["sim.Body"]["move"][0] = invalid
+        data = json.dumps(doc).encode()
+        with pytest.raises(ValueError, match="entry"):
+            load_catalog(dict(index, entry_catalog_sha256=hashlib.sha256(data).hexdigest()), lambda _: data)
 
 
 def test_entry_imports_track_shared_contracts_and_missing_evidence(tmp_path):

@@ -14,6 +14,7 @@ from zipfile import ZipFile
 from .._static_values import read_static_key, static_key
 from ._component_storage import decode_contract_document
 from ._entry_blocks import BLOCK_LIMIT, BLOCK_PREFIX, ENTRY_PREFIX, read_entry
+from ._entry_catalog import PREFIX, load_catalog
 
 
 def _valid_source_path(path, *, indexed=False):
@@ -46,16 +47,19 @@ def _document_reader(path, *, module=None):
         members = None
         if module is not None:
             if not hasattr(module, "_document_members"):
+                catalog = None
                 if exists("unified_llvm.json"):
                     from ._unified_library import select_records
 
                     index = json.loads(load("unified_llvm.json"))
                     if isinstance(index, dict) and index.get("version") in (2, 3, 4, 5):
                         members = index["members"]
+                        catalog = load_catalog(index, load)
                     elif isinstance(index, dict):
                         arch = module._runtime.arch
                         target = "x64" if arch == "cpu" else arch
                         members = select_records(index["base"], index["targets"][target])["members"]
+                module._entry_catalog = catalog
                 module._document_members = members
             members = module._document_members
 
@@ -64,7 +68,7 @@ def _document_reader(path, *, module=None):
             if members is not None and (len(name) != 72 or not name.startswith("records/")
                                         or any(c not in "0123456789abcdef" for c in name[8:])):
                 raise ValueError(f"Invalid unified record for {relative!r}")
-            if (relative.startswith(BLOCK_PREFIX) and relative.endswith(".bin")
+            if (relative.startswith((BLOCK_PREFIX, PREFIX)) and relative.endswith(".bin")
                     and exists(name) and size(name) > BLOCK_LIMIT):
                 raise ValueError("Oversized packed component entry block")
             data = load(name)
@@ -74,6 +78,8 @@ def _document_reader(path, *, module=None):
 
         def read(relative):
             if relative.startswith(ENTRY_PREFIX):
+                if module is not None and module._entry_catalog is not None:
+                    return module._entry_catalog.read(relative, read_member)
                 return read_entry(relative, read_member, members.__contains__ if members is not None else exists)
             return read_member(relative)
 

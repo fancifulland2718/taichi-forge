@@ -195,6 +195,28 @@ print(sum(record["size"] for record in storage["records"].values()))
 
 共享契约另行计量。`contract_imports` 按物理符号列出外部契约记录，空列表表示全部内联，缺少符号表示未记录引用。对 `contract_records` 中的 `size` 求和得到去重后的外部契约字节数，不含入口文档所在的块。重链接用同一份引用判断哪些共享契约仍需保留。只有未改动的入口按相同顺序完整覆盖原块时，才直接复制该块。缺少引用证据时从旧入口文档恢复。
 
+### 从源码名称定位统一库记录
+
+外部 `catalog.json` 用于浏览声明，输入族在这里归入声明它的类。`code.tcm` 内的 `entry_catalog.json` 记录具体模块、接收者和入口位置。只查数值实现、调用者或物理位置时，Runtime 校验归档和外部定义对象的摘要，按需检查输入族，无需展开全部外部定义与接口。查看准入契约和绑定时仍会读取相关分区。
+
+例如，查询 `small_engine.Counter.write` 时，在 `scopes["small_engine.Counter"]["write"]` 下可以找到各变体的四个编号或数值。
+
+| 字段 | 含义 |
+| --- | --- |
+| 符号序号 | 在 `unified_llvm.json` 的 `entries` 中按符号升序从零计数。该符号指向数值根，并与 `entry_imports.json` 的同序行关联 |
+| 块号 | 所属模块或类内的局部编号。超大入口单独保存，此处为 `null` |
+| 起点、长度 | 以解压后的块为基准，单位为字节 |
+
+同一个符号的其他限定名通过 `aliases` 引用符号序号。例如，某个继承方法可以指向另一个类中已保存的入口。别名共享实现和入口文档，各自的选择条件、资源绑定和实例状态仍分别处理。符号序号只在本包内有效，原生辅助入口可以没有源码行。
+
+```python
+for symbol, row in storage.get("entry_locations", {}).items():
+    print(symbol, row["member"], row["offset"], row["size"])
+    print(row["record"], storage["entry_records"][row["record"]])
+```
+
+`member` 是逻辑路径，通过原生索引的 `members` 映射到 `record`。`entry_records` 给出归档内去重后的压缩记录范围，包含本地文件头。它与上表中的解压后范围使用不同坐标。普通入口按模块或类分块，每块最多 256 KiB。插入入口可以改变目录中的符号序号，其他模块的块边界保持不变。只在原有顺序和内容完整保留时复用压缩记录。单独读取一个入口时，只解压所在块和所需共享记录。
+
 ### 统一库中的签名与入口契约
 
 部署新包时请使用配套的原生库和 Python Runtime。分发目录和调用接口保持不变。升级编译工具链后，重新导出要交付的包。

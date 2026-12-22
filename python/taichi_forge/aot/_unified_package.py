@@ -15,20 +15,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote
 import warnings
 import zipfile
 
 
 def _bytes(value, *, sort_keys=False):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True, sort_keys=sort_keys).encode()
-
-
-def _ordered_entries(manifest):
-    from taichi_forge_runtime.aot._package_manifest import entry_headers
-
-    entries = entry_headers(manifest)
-    return sorted(entries, key=lambda name: (entries[name]["definition"], name))
 
 
 def _signature_references(module_dir):
@@ -47,12 +39,16 @@ def _link_inputs(directory, module, manifest):
     native.update(_signature_references(directory))
     with (directory.parent.parent / "bodies" / "units.index").open(encoding="ascii") as index:
         units = [line.split()[0] for line in index]
-    # Preserve order inside each contract: it determines the ordered list of
-    # shared references written by the entry encoder.
+    # Keep the complete, ordered contract in the archive reuse proof.
     entries = [(name, hashlib.sha256(_bytes(contract)).hexdigest())
                for name, contract in sorted(module._component_entries.items())]
     # A definition rename can change block membership without changing symbol order.
-    families = [(name, manifest["entries"][name]["definition"]) for name in _ordered_entries(manifest)]
+    from taichi_forge_runtime.aot._entry_catalog import REQUIREMENT
+    from taichi_forge_runtime.aot._package_manifest import entry_headers
+
+    headers = entry_headers(manifest)
+    families = [REQUIREMENT, [(name, row["definition"], sorted(row.get("definitions", ())))
+                              for name, row in sorted(headers.items())]]
     return hashlib.sha256(_bytes([sorted(native.items()), units, entries, families])).hexdigest()
 
 
@@ -328,11 +324,15 @@ def _worker(request, *, previous_declarations=None):
 
             projection.entry_imports = read_entry_imports(archive, index)
             requested = {key: tuple(sorted(set(root_imports[key]))) for key in set(entries.values()) if key in root_imports}
-        if stored != value_routes or selected or published != requested:
-            # The link receipt already proved identical contract inputs, so
-            # finish() skipped encoding them. Preserve the actual members
-            # when only the call or import inventory needs refreshing.
-            retained = ((name, path.removeprefix("records/")) for name, path in index["members"].items())
+            if stored != value_routes or selected or published != requested:
+                # Only routes or imports changed. Retain the proved catalog
+                # alongside the contract blocks already covered by the receipt.
+                from taichi_forge_runtime.aot._entry_catalog import CATALOG
+
+                retained = [(name, path.removeprefix("records/")) for name, path in index["members"].items()]
+                if "entry_catalog_sha256" in index:
+                    retained.append((CATALOG, archive.read(CATALOG)))
+        if retained is not None:
             destination.replace(directory.parent / "baseline.tcm")
             projection.reused = False
     if not projection.reused:
@@ -347,7 +347,7 @@ def _worker(request, *, previous_declarations=None):
             roots = {row["key"]: row["value"] for row in rows}
             if len(roots) != len(rows) or (not roots and (selection is None or manifest["entries"])):
                 raise ValueError("Invalid unified LLVM entry table")
-            records = retained if retained is not None else _module_members(module, manifest, documents)
+            records = retained if retained is not None else _module_members(module, manifest, documents, roots)
             _write_library(archive, baseline, roots, records,
                            directory.parent / "bodies", manifest, value_routes=value_routes, root_imports=root_imports,
                            entry_imports=projection.entry_imports)
@@ -356,11 +356,11 @@ def _worker(request, *, previous_declarations=None):
     if log:
         log.stage("write manifest and producer statistics")
     if cache is not None and cache.object_context is not None:
-        from taichi_forge_runtime.aot._entry_blocks import RUNTIME_REQUIREMENT
+        from taichi_forge_runtime.aot._entry_catalog import REQUIREMENT
         statistics = dict(
             version=3, context=cache.object_context, native_context=cache.native_context,
             produce=counts, link_inputs=projection.link_inputs, preflight_without_kernels=preflight_without_kernels,
-            entry_blocks=RUNTIME_REQUIREMENT in manifest.get("runtime_requirements", ()))
+            entry_blocks=REQUIREMENT in manifest.get("runtime_requirements", ()))
         statistics["value_types"] = value_types(value_routes)
         if replay:
             counts["reused_declaration_modules"] = list(replay["sources"])
@@ -434,26 +434,21 @@ def _write_table(archive, name, data):
     archive.NameToInfo[name] = info
 
 
-def _module_members(module, manifest, documents):
-    from taichi_forge_runtime.aot._entry_blocks import (
-        BLOCK_PREFIX, ENTRY_PREFIX, pack_entry_blocks,
-    )
+def _module_members(module, manifest, documents, roots):
+    from taichi_forge_runtime.aot._entry_catalog import entry_name, pack_entries
+    from taichi_forge_runtime.aot._package_manifest import entry_headers
 
-    names = [ENTRY_PREFIX + quote(name, safe="-_.") + ".json"
-             for name in _ordered_entries(manifest)]
     paths = {path.relative_to(module).as_posix(): path for path in module.rglob("*") if path.is_file()}
+
     def read(name):
         if name in documents:
             return documents.pop(name)
         return paths.pop(name).read_bytes()
 
-    ordered = [name for name in names if name in documents or name in paths]
-    has_blocks = False
-    for name, data in pack_entry_blocks(ordered, read, level=_COMPRESSION_LEVEL):
-        has_blocks |= name.startswith(BLOCK_PREFIX)
-        yield name, data
-    if has_blocks:
-        _require_entry_blocks(manifest)
+    headers = {symbol: row for symbol, row in entry_headers(manifest).items()
+               if entry_name(symbol) in documents or entry_name(symbol) in paths}
+    if headers:
+        yield from pack_entries(headers, roots, read)
     references = _signature_references(module)
     for name in sorted(paths.keys() | documents.keys() | references.keys()):
         if name != "unified_llvm.json":
@@ -461,9 +456,9 @@ def _module_members(module, manifest, documents):
 
 
 def _require_entry_blocks(manifest):
-    from taichi_forge_runtime.aot._entry_blocks import RUNTIME_REQUIREMENT
+    from taichi_forge_runtime.aot._entry_catalog import REQUIREMENT
 
-    manifest["runtime_requirements"] = sorted(set(manifest.get("runtime_requirements", ())) | {RUNTIME_REQUIREMENT})
+    manifest["runtime_requirements"] = sorted(set(manifest.get("runtime_requirements", ())) | {REQUIREMENT})
 
 
 class _CompressedMembers:
@@ -543,9 +538,15 @@ def _write_library(archive, baseline, roots, records, directory, manifest, *, va
                    value_routes=None, implementations=None, fresh_values=None,
                    root_imports=None, entry_imports=None):
     """Link logical records and numerical units in the same order for full and partial builds."""
+    from taichi_forge_runtime.aot._entry_catalog import CATALOG
+
     members = {}
+    catalog = None
     written = set()
     for relative, data in records:
+        if relative == CATALOG:
+            catalog = data
+            continue
         existing = isinstance(data, str)
         digest = data if existing else hashlib.sha256(data).hexdigest()
         physical = "records/" + digest
@@ -558,7 +559,13 @@ def _write_library(archive, baseline, roots, records, directory, manifest, *, va
                 writer(archive, physical, data)
             written.add(physical)
     blocks = _write_units(archive, directory, baseline, roots, manifest)
-    index = dict(version=3 if blocks else 2, entries=roots, members=members)
+    # A partial link can append a new root in a different order than a
+    # clean build. Use the same ordinals as the source and import tables.
+    index = dict(version=3 if blocks else 2, entries=dict(sorted(roots.items())), members=members)
+    if catalog is not None:
+        _require_entry_blocks(manifest)
+        index["entry_catalog_sha256"] = hashlib.sha256(catalog).hexdigest()
+        _write_member(archive, CATALOG, catalog)
     if blocks:
         index["unit_blocks"] = blocks
     if value_bindings:

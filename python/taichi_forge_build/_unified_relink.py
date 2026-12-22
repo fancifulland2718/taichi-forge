@@ -12,7 +12,8 @@ import zipfile
 import zlib
 
 from taichi_forge.aot import _unified_package as linker
-from taichi_forge_runtime.aot._entry_blocks import BLOCK_LIMIT, ENTRY_PREFIX, entry_location, pack_entry_blocks, read_entry
+from taichi_forge_runtime.aot._entry_blocks import BLOCK_LIMIT, ENTRY_PREFIX, entry_location, read_entry
+from taichi_forge_runtime.aot._entry_catalog import load_catalog, pack_entries
 from taichi_forge_runtime.aot._package_manifest import (
     entry_headers, materialize_manifest, with_entry_headers,
 )
@@ -43,6 +44,7 @@ class View:
             materialize_manifest(self.manifest)
         self.archive = linker._CompressedMembers(archive)
         self.index = json.loads(archive.read("unified_llvm.json"))
+        self.catalog = load_catalog(self.index, archive.read)
         self._logical = {}
 
     def read(self, name):
@@ -51,6 +53,11 @@ class View:
         return self._logical[name]
 
     def entry_document(self, name):
+        # Sealed callers are staged after the partial archive was written.
+        if name in self._logical:
+            return self._logical[name]
+        if self.catalog is not None:
+            return self.catalog.read(name, self.read)
         return read_entry(name, self.read, self.index["members"].__contains__)
 
 
@@ -321,10 +328,15 @@ def entry_imports(view):
 
 def _entry_span(view, name, indexes):
     members = view.index["members"]
-    logical, offset, size = entry_location(name, view.read, members.__contains__, indexes)
+    if view.catalog is None:
+        logical, offset, size = entry_location(name, view.read, members.__contains__, indexes)
+    else:
+        logical, offset, size = view.catalog.location(name)
     physical = members[logical]
     total = view.archive.spans[physical][0].file_size
-    if size is not None and (offset + size > total or total > BLOCK_LIMIT):
+    if view.catalog is not None and total != view.catalog.sizes[logical]:
+        raise ValueError("Invalid retained entry block size")
+    if size is not None and (offset + size > total or (logical != name and total > BLOCK_LIMIT)):
         raise ValueError("Invalid packed component entry block")
     return physical.removeprefix("records/"), offset, total if size is None else size, total
 
@@ -417,16 +429,14 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             required_records.update(contract_imports[name])
             return raw
 
-        ordered = []
-        for symbol in linker._ordered_entries(manifest):
+        headers = entry_headers(manifest)
+        for symbol in headers:
             name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
-            ordered.append(name)
             if symbol not in new_symbols:
                 retained[name] = _entry_span(old, name, indexes)
                 contract_imports[name] = prior[name]
                 required_records.update(contract_imports[name])
-        yield from pack_entry_blocks(ordered, read_entry_document, level=linker._COMPRESSION_LEVEL,
-                                     retained=retained)
+        yield from pack_entries(headers, roots, read_entry_document, retained=retained)
         names = (index["members"].keys() - (previous_records - required_records)) | required_records | set(extra_tables)
         for name in sorted(names):
             if not name.startswith(("component_entry_blocks/", ENTRY_PREFIX)):
