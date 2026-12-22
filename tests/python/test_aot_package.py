@@ -10534,7 +10534,8 @@ class Side:
 
 
 @pytest.mark.parametrize("write_input", [False, True])
-def test_unified_recording_preserves_value_call_write_set(tmp_path, monkeypatch, write_input):
+@pytest.mark.parametrize("vector", [False, True])
+def test_unified_recording_preserves_value_call_write_set(tmp_path, monkeypatch, write_input, vector):
     src = tmp_path / "src"
     src.mkdir()
     monkeypatch.syspath_prepend(str(src))
@@ -10546,6 +10547,19 @@ def cap(x):
     return ti.min(x, 1.0)
 """).replace("ti.i32", "ti.f32")
     body = "self.values[i] += self.unused[i] + cap(3.0)"
+    if vector:
+        source = source.replace("def cap(x):\n    return ti.min(x, 1.0)", """def project(v) -> (ti.f32, ti.types.vector(2, ti.f32)):
+    length = v.norm()
+    unit = ti.Vector.zero(ti.f32, 2)
+    if length > 0:
+        if ti.static(ti.lang.misc.is_extension_supported(ti.lang.impl.current_cfg().arch, ti.extension.data64)):
+            wide = v.cast(ti.f64)
+            unit = (wide / wide.norm()).cast(ti.f32)
+        else:
+            unit = v / length
+    return length, unit""")
+        body = """length, unit = project(ti.Vector([self.unused[i], 0.0]))
+            self.values[i] += length + unit[0]"""
     if write_input:
         body += "\n            self.mutate(i)"
         source = source.replace("def update(self, i):", "def mutate(self, i):").replace(
