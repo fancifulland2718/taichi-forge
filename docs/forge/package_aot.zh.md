@@ -234,6 +234,8 @@ ti.aot.export_package(
 
 `default` 指定 `package.host` 使用的公开名。在新进程中可直接选取另一个入口，无需预先导入默认模块或生产环境。
 
+显式发行中，两个公开名指向同一 Host 模块时，各自保留 Python 导入路径，普通属性读写和函数内的全局变量使用同一份模块状态。用模块属性读取可能重新绑定的配置。与普通 Python 一样，`from ... import value` 保留导入时的对象。`vars(公开模块)` 提供当前名称快照，修改配置用公开属性或模块提供的函数。不同发行实例独立初始化。
+
 ```python
 from taichi_forge_runtime import ExecutionSession
 from taichi_forge_runtime.aot import open_indexed_library

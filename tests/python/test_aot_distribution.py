@@ -88,6 +88,55 @@ def test_distribution_keeps_private_host_and_public_aliases_separate(application
     assert (first / "code.tcm").read_bytes() == (second / "code.tcm").read_bytes()
 
 
+def test_public_imports_share_live_host_state_only_within_their_package(application, tmp_path):
+    src = tmp_path / "src/dist_solver.py"
+    src.write_text(src.read_text() + """
+factor = 1
+lookups = []
+def __getattr__(key):
+    lookups.append(key)
+    if key == "current":
+        return factor
+    raise AttributeError(key)
+
+def configure(value):
+    global factor
+    factor = value
+
+def execute(x):
+    return step(x) * factor
+""")
+    routes = {"engine.solve": "dist_solver", "short_solve": "dist_solver"}
+    first = application("first", [0], routes)
+    second = application("second", [0], {"other.solve": "dist_solver"}, name="other", default="other.solve")
+    for _ in range(2):
+        with ExecutionSession(mode="aot", arch="cpu", package_paths=[first, second]) as session:
+            from engine import solve
+            import short_solve
+            import other.solve as peer
+
+            owner = session.module("short_solve")
+            assert solve.__name__ == "engine.solve" and short_solve.__spec__.name == "short_solve"
+            assert solve.factor == short_solve.factor == 1
+            assert "__all__" not in owner.lookups
+            assert solve.current == 1
+            solve.configure(4)
+            assert short_solve.factor == owner.factor == 4
+            assert solve.current == 4
+            assert vars(solve)["factor"] == 4
+            short_solve.factor = 3
+            assert solve.execute(2) == 21 and peer.execute(2) == 7
+            owner.factor = 2
+            assert solve.factor == short_solve.factor == 2
+            solve.extra = 5
+            assert short_solve.extra == 5 and "extra" in dir(short_solve)
+            del short_solve.extra
+            assert not hasattr(solve, "extra") and not hasattr(owner, "extra")
+            exports = {}
+            exec("from short_solve import *", exports)
+            assert exports["factor"] == 2 and exports["step"] is solve.step
+
+
 def test_only_publication_changes_skip_production(application, tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package
 

@@ -24,6 +24,35 @@ _import_session = None
 _hybrid_public_import = ContextVar("forge_hybrid_public_import", default=False)
 
 
+class _HostExport(ModuleType):
+    """A public import name with live globals owned by its projected Host module."""
+
+    @property
+    def __dict__(self):
+        # Introspection and star imports see the current names. Import metadata
+        # and child modules belong to this public path, never to its owner.
+        local = ModuleType.__dict__["__dict__"].__get__(self)
+        values = {k: v for k, v in vars(self.__host__).items()
+                  if not (k.startswith("__") and k.endswith("__"))
+                  and self.__loader__.session._public_module_name(v) is None}
+        values.update(local)
+        values.pop("__host__", None)
+        return values
+
+    def __setattr__(self, key, value):
+        if ((key.startswith("__") and key.endswith("__"))
+                or isinstance(value, ModuleType) and sys.modules.get(self.__name__ + "." + key) is value):
+            super().__setattr__(key, value)
+        else:
+            setattr(self.__host__, key, value)
+
+    def __delattr__(self, key):
+        if key in ModuleType.__dict__["__dict__"].__get__(self):
+            super().__delattr__(key)
+        else:
+            delattr(self.__host__, key)
+
+
 class _PackageImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def __init__(self, session):
         self.session = session
@@ -68,6 +97,10 @@ class _PackageImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             return
         projected = self.session.module(name)
         if projected is not None:
+            if self.session._explicit_host(projected):
+                self._bind_export(module, projected)
+                self.modules[name] = module
+                return
             # Functions/classes retain their private package globals and owner.
             # Never mutate the loaded projection's __name__/spec/import boundary.
             aliases = {}
@@ -116,6 +149,27 @@ class _PackageImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
                 set(vars(module)) | aliases.keys() | (set(original_dir()) if original_dir is not None else set())
             )
         self.modules[name] = module
+
+    def _bind_export(self, module, projected):
+        # All aliases use the same Python globals, including bindings that
+        # change during initialization or are replaced by a later Host call.
+        def get_attribute(key):
+            if key.startswith("__") and key.endswith("__") and key != "__all__":
+                raise AttributeError(key)
+            token = _hybrid_public_import.set(self.session.mode == "hybrid")
+            try:
+                value = getattr(projected, key)
+            finally:
+                _hybrid_public_import.reset(token)
+            public = self.session._public_module_name(value)
+            return importlib.import_module(public) if public else value
+
+        module.__doc__ = projected.__doc__
+        module.__file__ = projected.__file__
+        module.__host__ = projected
+        module.__getattr__ = get_attribute
+        module.__dir__ = lambda: sorted(set(vars(module)) | set(dir(projected)))
+        module.__class__ = _HostExport
 
     def close(self):
         if self in sys.meta_path:
@@ -400,6 +454,12 @@ class ExecutionSession:
 
     def _is_package(self, name):
         return any(name in item[4] or any(m.startswith(name + ".") for m in item[3]) for item in self._index)
+
+    def _explicit_host(self, module):
+        for package in self._packages.values():
+            if module.__name__.startswith(package._name + "."):
+                return package._manifest.get("distribution", {}).get("visibility") == "explicit"
+        return False
 
     def _public_module_name(self, value):
         if isinstance(value, ModuleType):
