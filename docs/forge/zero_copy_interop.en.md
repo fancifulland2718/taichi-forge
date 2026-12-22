@@ -786,6 +786,59 @@ torch.testing.assert_close(diagnostic, torch.full_like(diagnostic, 4))
   slot or rotate buffers. Compare these choices with
   `python benchmarks/torch_cuda_deferred_results.py --queued --delay 2000000`.
 
+### Reusing a slot while diagnostics are queued
+
+Use direct handoff when the order is fixed. For variable delays the
+scheduler can inspect a candidate between pipeline stages. Query on the
+intended Torch stream, or the default stream for a Forge batch. This
+example reuses the earlier worker `stream`. Only the diagnostic reading
+`slot` needs to be submitted early.
+
+```python
+slot = torch.full((32,), 2.0, device="cuda")
+other = torch.full_like(slot, 3)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with pipe.access(reads=(slot, other)):
+        waiting = list(pipe.defer_results(other, slot))
+    assert pipe.write_status(slot) == "protected"
+    reader = next(job for job in waiting if job.overlaps(slot))
+    waiting.remove(reader)
+    with torch.cuda.stream(stream):
+        diagnostic = pipe.apply(torch.square, reader)
+    assert reader.closed and pipe.write_status(slot) in ("pending", "ordered")
+    with pipe.access(writes=(slot,)):
+        slot.fill_(9)
+    later = pipe.apply(torch.square, waiting.pop())
+torch.testing.assert_close(diagnostic, torch.full_like(slot, 4))
+torch.testing.assert_close(later, torch.full_like(other, 9))
+```
+
+| `pipe.write_status(buffer)` | Decision for a checked pipeline write |
+| --- | --- |
+| `protected` | A live read, saved value or external access still protects the range. Choose another buffer or finish the relevant uses first. |
+| `pending` | Another stream has an incomplete conflicting access that this stream has not waited for. The pipeline can order the write. To avoid that dependency, look for another slot. |
+| `ordered` | No such conflict was found. Work on this stream may still be running. |
+
+The hint uses existing range guards and event queries without inserting
+waits, recording events or copying data. It neither reserves storage nor
+validates a destination layout. It excludes the common pipeline entry
+fence and cannot see undeclared work or other pipelines' event histories.
+A closed handle indicates handoff or cancellation. It does not establish
+device completion. Keep using checked stages, with sizes and bindings fixed.
+
+`reader.overlaps(*buffers)` checks a pending reader against the supplied
+storage, including stride gaps. It does not consume the reader. Inspect
+again after submitting a reader because other uses may still protect the
+same bytes. If no eligible reader can run, choose another slot, delay reuse
+or plan an explicit snapshot. The caller owns queue limits, cancellation
+and the decision to run a diagnostic early. Do not poll for an unsubmitted
+reader to finish. Close unused reservations on failure.
+
+Check `pipeline_write_status` and `deferred_read_overlap` in Torch CUDA
+capabilities. Run `python benchmarks/torch_cuda_deferred_results.py --lag 4`
+to compare a fixed ring, manual lifetime tracking, checked selection,
+single-slot snapshots and a smaller pool allowing early submission.
+
 ### Combining losses from separate forwards
 
 When one backward uses several protected forwards, pass their scopes together.

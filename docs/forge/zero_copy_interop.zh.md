@@ -380,6 +380,41 @@ torch.testing.assert_close(diagnostic, torch.full_like(diagnostic, 4))
 - 复制会在当前 Torch 流上读取。流水线的两个阶段之间传入同一个 `pipeline=pipe`，让复制与之前的写入及后续读写正确排序。在流水线外按 `torch_cuda_access` 的约定提供已就绪的输入。步幅数据需在登记和流水线分别启用 `allow_strided=True`。范围包含步幅空隙，复制可能改变步幅。调用方须保持绑定稳定并声明外部访问，隐藏写入仍有风险。
 - 可查询 Torch CUDA 的 `deferred_read_fanout` 和 `deferred_read_snapshot`。如果所有读取均可先行完成，直接交接能省去登记成本。严格共享的延迟读者需要推迟复用或轮换缓冲区。可运行 `python benchmarks/torch_cuda_deferred_results.py --queued --delay 2000000` 比较。
 
+### 诊断排队期间复用缓冲区
+
+消费顺序固定时可直接交接。延迟变化时，调度方可在流水线阶段之间检查候选缓冲区。在计划执行写入的 Torch 流上查询，Forge 批次则在默认流上查询。下例沿用前面的工作流 `stream`，只提前提交读取 `slot` 的诊断。
+
+```python
+slot = torch.full((32,), 2.0, device="cuda")
+other = torch.full_like(slot, 3)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with pipe.access(reads=(slot, other)):
+        waiting = list(pipe.defer_results(other, slot))
+    assert pipe.write_status(slot) == "protected"
+    reader = next(job for job in waiting if job.overlaps(slot))
+    waiting.remove(reader)
+    with torch.cuda.stream(stream):
+        diagnostic = pipe.apply(torch.square, reader)
+    assert reader.closed and pipe.write_status(slot) in ("pending", "ordered")
+    with pipe.access(writes=(slot,)):
+        slot.fill_(9)
+    later = pipe.apply(torch.square, waiting.pop())
+torch.testing.assert_close(diagnostic, torch.full_like(slot, 4))
+torch.testing.assert_close(later, torch.full_like(other, 9))
+```
+
+| `pipe.write_status(buffer)` | 对流水线写入的影响 |
+| --- | --- |
+| `protected` | 仍有读取登记、反向保存值或外部访问保护该范围。换槽或先结束相关使用。 |
+| `pending` | 其他流上有未完成的冲突访问，当前流尚未等待。流水线可以为写入排序，想避开这次依赖时可另选缓冲区。 |
+| `ordered` | 未发现上述冲突，当前流上的工作仍可能尚未完成。 |
+
+查询复用已有范围保护和事件，不插入等待、不记录新事件、不复制数据。它不预留存储，也不验证写入布局。公共入口依赖不计入选槽提示，未声明的工作和其他流水线的事件历史不可见。登记关闭只表示已交回执行依赖或已取消，不能据此认定设备已完成。须继续通过受检查的阶段提交并保持尺寸和绑定稳定。
+
+`reader.overlaps(*buffers)` 检查尚未消费的读者是否与任一指定存储重叠，包含步幅空隙，不消耗登记。提交一个读者后还应复查，其他用途可能仍在保护这块存储。没有可提前执行的读者时，可换槽、推迟复用或事先显式选择快照。队列上限、是否取消和能否提前执行由调用方决定。不要轮询等待尚未提交的读者自行结束。发生异常时关闭不用的登记。
+
+可查询 Torch CUDA 能力 `pipeline_write_status` 和 `deferred_read_overlap`。运行 `python benchmarks/torch_cuda_deferred_results.py --lag 4`，比较固定轮换、手工维护寿命、按状态选槽、单槽快照和允许提前提交的小池。
+
 ### 合并多次前向的损失
 
 一次反向用到多次独立保护的前向时，把相关保存记录一起传入。即使反向途中释放了最后一份保存引用，Forge 也会等这次读完再写。所有这些前向和反向都要在同一 CUDA 设备、同一条流上执行。
