@@ -524,6 +524,10 @@ def rebuild(work, request, recovery):
         def build_selected():
             nonlocal declarations, fresh
             numerical_slice = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
+            numerical_slice["context_imports"] = {
+                name: row for name, row in old.manifest.get("host_contexts", {}).items()
+                if row.get("application_module")
+            }
             contract = old.library.distribution
             if contract and contract["visibility"] == "explicit":
                 numerical_slice["explicit_publication"] = True

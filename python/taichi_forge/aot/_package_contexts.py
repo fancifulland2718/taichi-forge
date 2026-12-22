@@ -326,6 +326,20 @@ class HostContexts:
         state["roots"][name] = recipe
         return module.__name__, name
 
+    def retain_imports(self, published, sources):
+        # A different caller may be the only proof of a context. Its absence
+        # from this slice must not turn a live Host alias into a dead factory
+        # import. Only reuse the module classification, never an old binding
+        # or allocation recipe. The linker checks the selected names again.
+        for name, _, _, source, *_ in sources:
+            if name in self.modules or name not in published or name not in self.application_modules:
+                continue
+            if hashlib.sha256(source.encode()).hexdigest() != published[name]["source_sha256"]:
+                from taichi_forge_build._numerical_slice import SliceUnavailable
+
+                raise SliceUnavailable("Changed shared Host context " + name)
+            self.modules[name] = dict(source=source, roots={}, selected=set())
+
     def contains(self, value):
         return inspect.isfunction(value) and value.__module__ in self.modules
 

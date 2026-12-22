@@ -2468,6 +2468,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         # A module selected for recompilation can be a private dependency.
         # Only the original public roots determine its hybrid import role.
         export_roots = numerical_slice.package_roots or export_roots
+        if numerical_slice.context_imports and not numerical_slice.replay:
+            host_contexts.retain_imports(numerical_slice.context_imports, sources)
         # Resolve guards, inherited owners and function input declarations
         # against the full package before selecting numerical work.
         sources = numerical_slice.select_sources(sources, function_inputs, factory_calls, owner_graph)

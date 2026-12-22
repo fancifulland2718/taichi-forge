@@ -27724,6 +27724,37 @@ def resource_group(owner, name, *, initialization='consumer_explicit'):
 """
 
 
+def test_package_selected_host_preserves_shared_context_imports():
+    import hashlib
+    from taichi_forge.aot._package_contexts import HostContexts
+    from taichi_forge_build._numerical_slice import SliceUnavailable
+
+    # The declaring with-statement lives outside this slice. Use a real
+    # module-level function, just as a consumer's renamed import would.
+    alias = _resource_context_fixture
+    module = alias.__module__
+    text = "current context source"
+    published = {module: dict(module=module, application_module=True,
+                              definitions=[alias.__name__, "other"],
+                              source_sha256=hashlib.sha256(text.encode()).hexdigest())}
+    sources = [(module, None, None, text)]
+    contexts = HostContexts([module])
+    assert not contexts.contains(alias)
+    contexts.retain_imports(published, sources)
+    assert contexts.contains(alias) and not contexts.contains(hashlib.sha256)
+    assert contexts.select(alias) == (module, alias.__name__)
+    payloads, manifest = contexts.render()
+    assert not payloads and manifest == {module: dict(published[module], definitions=[alias.__name__])}
+    import ast
+    definition = ast.parse("def other(): pass").body[0]
+    assert contexts.project_definition(module, definition) is definition
+    external = HostContexts()
+    external.retain_imports(published, sources)
+    assert not external.contains(alias)
+    with pytest.raises(SliceUnavailable, match="Changed shared Host context"):
+        HostContexts([module]).retain_imports(published, [(module, None, None, text + "!")])
+
+
 def _resource_context_fixture(
     tmp_path, monkeypatch, *, helper=RESOURCE_CONTEXT_SOURCE, model=CONTEXT_FIELDS_SOURCE, extra_modules=None
 ):
