@@ -198,17 +198,28 @@ def main():
     parser.add_argument("--snapshots", action="store_true", help="Read every pre- and post-publication snapshot")
     parser.add_argument("--mixed", action="store_true",
                         help="Poll the first solve after consuming the other exact records in each batch")
+    parser.add_argument("--rotate-display", action="store_true",
+                        help="Move the displayed solve among the first three positions, retaining all other results")
     parser.add_argument("--only", choices=("conditional", "auto", "hand", "segmented"),
                         help="Run one route in isolation to include its own cold costs")
     parser.add_argument("--raw-first", action="store_true",
                         help="Submit the first solve with a dictionary before reusing the binding")
     a = parser.parse_args()
+    if a.rotate_display:
+        if a.rounds < 4:
+            parser.error("--rotate-display requires at least four solves")
+        a.mixed = True
     if a.mixed:
         if a.rounds < 2:
             parser.error("--mixed requires at least two solves in a batch")
         a.snapshots = True
     if a.size < 2 or a.size % 2 or min(a.budget, a.samples, a.rounds) < 1:
         parser.error("use an even size and positive counts")
+    if a.rotate_display:
+        import os
+
+        if int(os.environ.get("TI_GRAPH_OBSERVATION_SLOTS", "4")) < 3:
+            parser.error("--rotate-display needs at least three slots for equal delivery")
     ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
     from taichi_forge.graph._graph import _GraphExecutable, _cuda_structured_control_routes
 
@@ -245,15 +256,19 @@ def main():
         times[mode] = []
     rng = random.Random(64)
     for batch in range(a.samples):
+        before_display = (0, 2, 1)[batch % 3] if a.rotate_display else 0
         rng.shuffle(modes)
         for mode in modes:
             g, bound, _ = cases[mode]
             start = perf_counter_ns()
             if a.snapshots:
                 if a.mixed:
+                    tickets = [g.submit(bound) for _ in range(before_display)]
                     g.request_observation()
                     display = g.submit(bound, observations="requested")
-                tickets = [g.submit(bound) for _ in range(a.rounds - int(a.mixed))]
+                    tickets.extend(g.submit(bound) for _ in range(a.rounds - before_display - 1))
+                else:
+                    tickets = [g.submit(bound) for _ in range(a.rounds)]
                 last = tickets[-1]
             else:
                 for _ in range(a.rounds):
@@ -266,7 +281,7 @@ def main():
                 if a.mixed:
                     sample = g.poll_observations()
                     assert sample is not None and sample.sequence == display.sequence and sample.index == batch + 1
-                    decoded.append(sample.values)
+                    decoded.insert(a.rounds - before_display - 1, sample.values)
             end = perf_counter_ns() if a.snapshots else finished
             times[mode].append(((returned - start) / a.rounds / 1e3, (end - start) / a.rounds / 1e3,
                                 (finished - returned) / 1e3, (end - finished) / a.rounds / 1e3))
