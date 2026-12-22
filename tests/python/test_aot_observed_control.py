@@ -574,3 +574,29 @@ def test_guarded_short_waits_never_add_samples_or_replay(tmp_path, monkeypatch, 
             assert arrays["checks"].to_numpy().item() == total + 144
             assert arrays["hits"].to_numpy().item() == total * 16
             assert arrays["predicate"].to_numpy().item() == -7
+
+            if period:
+                # Hold the only lease past the next expected capture.
+                # Requested snapshots coalesce. The missed capture must
+                # interrupt timing without interrupting the current step.
+                arrays["limit"].fill(1)
+                held = run.submit(observations=True)
+                now += 100
+                held.wait()
+                run.request_observation()
+                run.request_observation()
+                for i in range(period):
+                    ticket = run.submit(observations="requested")
+                    now += 100
+                    ticket.wait()
+                    assert policy.selected == (i + 1 < period)
+                assert run.info["requested"] and not policy.costs
+                assert arrays["total"].to_numpy().item() == total + 1 + period
+                assert run.read(held)["observation.total"] == total + 1
+                held.release()
+                with run.submit(observations="requested") as current:
+                    now += 200
+                    assert run.read(current)["observation.total"] == total + 2 + period
+                assert not run.info["requested"]
+                assert run.info["snapshots"]["available"] == 1
+                assert arrays["starts"].to_numpy().item() == 146 + period
