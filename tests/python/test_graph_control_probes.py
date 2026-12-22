@@ -422,3 +422,66 @@ def test_conditional_display_packs_before_cleanup_and_falls_back_once(monkeypatc
     assert graph.poll_observations().values["sample"] == dict(score=81, counter=4)
     assert args["producer_predicate"][None] == 1
     graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_superseded_private_capture_cannot_recycle_a_busy_slot(monkeypatch):
+    class Delayed:
+        ready = False
+
+        def done(self):
+            return self.ready
+
+        def wait(self):
+            raise AssertionError("display submission must not wait for an old display")
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, args = build(mixed=True, derived=True)
+    if not graph._slot_local_probes:
+        graph.close()
+        pytest.skip("Requires slot-local control captures")
+    bound = graph.bind(args)
+    args["limit"].fill(2)
+    held = graph.submit(bound)
+    held.wait()
+    instance = graph._instance
+    original = instance._exclusive_internal_completion
+    instance._exclusive_internal_completion = Delayed()
+
+    def delay_display(limit):
+        # The actual device work is complete. Delay only the visibility of
+        # its fence, so reclaim order is deterministic on either backend.
+        args["limit"].fill(limit)
+        graph.submit(bound, observations="latest").wait()
+        state = graph._latest_samples.pending[-1][-1]
+        state._completion = Delayed()
+        return state
+
+    older = delay_display(0)
+    args["limit"].fill(3)
+    graph.submit(bound, observations="latest").wait()
+    assert graph.poll_observations().values["sample"] == dict(score=49, counter=3)
+    assert older._discarded and not older._released
+    newer = delay_display(1)
+    graph.request_observation()
+    args["limit"].fill(4)
+    graph.submit(bound, observations="requested").wait()
+    assert args["result"][None] == 44
+    assert graph.latest_observation_stats()["request_pending"]
+    assert graph.poll_observations() is None
+    assert not older._released and not newer._released
+
+    older._completion.ready = True
+    args["limit"].fill(0)
+    fresh = graph.submit(bound, observations="requested")
+    fresh.wait()
+    sample = graph.poll_observations()
+    assert sample.sequence == fresh.sequence and sample.values["sample"] == dict(score=1, counter=0)
+    assert older._released and newer._discarded and not newer._released
+    newer._completion.ready = True
+    instance._exclusive_internal_completion = original
+    assert held.observations()["sample"] == dict(score=25, counter=2)
+    memory = graph.execution_stats().memory
+    assert memory.observation_arena_slots == 3 and memory.observation_arena_waits == 0
+    assert memory.workspace_lane_acquisitions == 1
+    graph.close()
