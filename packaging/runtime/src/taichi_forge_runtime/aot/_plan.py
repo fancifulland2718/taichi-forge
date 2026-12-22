@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes as C
 import json
 import math
+import weakref
 from pathlib import Path
 
 _MAX_EXECUTION_PLAN_VERSION = 29
@@ -743,6 +744,27 @@ class ExecutionPlan:
 
         if name not in self.argument_names:
             raise ValueError("Value factory requires a public plan argument")
+        from ._runtime import Module
+
+        if type(module) is Module and type(self) is ExecutionPlan and type(name) is str:
+            # Only actual loaded code and a frozen plan establish this ABI.
+            # Keep neither plan nor user buffers alive through the module.
+            with module._runtime._lock:
+                if not hasattr(module, "_plan_value_layouts"):
+                    module._plan_value_layouts = weakref.WeakKeyDictionary()
+                cache = module._plan_value_layouts
+                spec = cache.get(self, {}).get(name)
+                if spec is None:
+                    spec = self._value_layout(module, name)
+                    cache.setdefault(self, {})[name] = spec
+                else:
+                    module._check()
+        else:
+            spec = self._value_layout(module, name)
+        # Encode and validate each caller's payload outside the lookup lock.
+        return _BoundValue(*spec, value)
+
+    def _value_layout(self, module, name):
         first = None
         signature = None
         for kernel, arguments in self._kernel_argument_uses(module):
@@ -759,7 +781,7 @@ class ExecutionPlan:
                     signature, first = current, (layout, index)
         if first is None:
             raise ValueError("Plan argument has no value kernel use")
-        return _BoundValue(*first, value)
+        return first
 
     def _prepare(self, module, arguments, *, gradients=None, source=None, execution_domain=None,
                  mutable_parameters=(), snode_instance=None):
