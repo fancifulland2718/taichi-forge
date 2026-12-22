@@ -171,7 +171,8 @@ def local_probe_count(graph):
     return sum(slot.get("probe_captures", 0) for slot in slots)
 
 
-def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False, entry=False):
+def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False, entry=False,
+          after_reached=None):
     init, test, expand, advance = ops
     builder = ti.graph.GraphBuilder()
     args = {}
@@ -230,6 +231,8 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         builder.observe(generation, depth, active, status, total, *extra, name="display")
         if mode in ("reader", "split_reader", "reader_public", "reader_unrolled"):
             builder.dispatch(save, total, generation, history)
+        if after_reached is not None:
+            after_reached(builder, port, generation, distance, depth, total)
     if early_history:
         builder.dispatch(tick, generation)
     else:
