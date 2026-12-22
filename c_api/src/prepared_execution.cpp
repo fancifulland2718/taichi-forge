@@ -2313,6 +2313,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
   std::function<bool(const std::vector<aot::ExecutionPlan::Operation> &,
                      std::vector<FixedExecution::Operation> &)>
       bind_steps;
+  capi::PlanArrayViews plan_views;
   bool preparing_initialization = true;
   bind_steps = [&](const std::vector<aot::ExecutionPlan::Operation> &sequence,
                    std::vector<FixedExecution::Operation> &operations) {
@@ -2463,7 +2464,8 @@ static TiPreparedExecution prepare_execution_plan_impl(
             kernel_bindings.data(),
             kernel->bounded_range && !kernel->bounded_range->cuda,
             kernel_resources, prepared_external_access,
-            prepared->snode_instance ? prepared->snode_instance->kernel_view(kernel->entry) : nullptr);
+            prepared->snode_instance ? prepared->snode_instance->kernel_view(kernel->entry) : nullptr,
+            &plan_views);
         if (!bound)
           return false;
         std::vector<SubmissionParameterPatch> patches;

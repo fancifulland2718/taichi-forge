@@ -496,6 +496,82 @@ taichi::lang::NativeArrayBinding bind_native_array(
   return result;
 }
 
+static const taichi::lang::storage::DenseStorageDescriptor &bind_dense_view(
+    BoundKernelArguments &packet,
+    PlanArrayViews *views,
+    const TiNdArray &ndarray,
+    const Runtime::MemoryAllocation &memory,
+    const NdArrayStorageLayout &layout) {
+  namespace storage = taichi::lang::storage;
+  // The runtime lock fixes the offset and strides of a live memory handle.
+  // A packed allocation can still be passed with different logical shapes
+  // and types. Never infer those from the handle or the device address.
+  const auto scalar = ndarray_scalar_type(ndarray.elem_type);
+  if (views) {
+    const auto it = views->find(ndarray.memory);
+    if (it != views->end()) {
+      const auto &view = *it->second;
+      if (view.scalar_type() == scalar &&
+          view.index_rank() == ndarray.shape.dim_count &&
+          view.element_rank() == ndarray.elem_shape.dim_count) {
+        bool same = true;
+        for (std::size_t i = 0; i < view.index_rank(); ++i)
+          same &= view.index_extent(i) == ndarray.shape.dims[i];
+        for (std::size_t i = 0; i < view.element_rank(); ++i)
+          same &= view.element_extent(i) == ndarray.elem_shape.dims[i];
+        if (same)
+          return view;
+      }
+    }
+  }
+  if (memory.byte_offset > std::numeric_limits<int64_t>::max())
+    throw MemoryBindingError(
+        "Execution view offset exceeds dense indexing");
+  storage::DenseStorageLayoutSpec spec = memory.dense_layout
+      ? *memory.dense_layout : storage::DenseStorageLayoutSpec{};
+  spec.scalar_type = scalar;
+  spec.byte_offset = static_cast<int64_t>(memory.byte_offset);
+  spec.index_shape.assign(ndarray.shape.dims,
+                          ndarray.shape.dims + ndarray.shape.dim_count);
+  spec.element_shape.assign(
+      ndarray.elem_shape.dims,
+      ndarray.elem_shape.dims + ndarray.elem_shape.dim_count);
+  auto strides = [](const std::vector<int64_t> &shape, uint64_t bytes) {
+    std::vector<int64_t> result(shape.size());
+    for (std::size_t axis = shape.size(); axis-- > 0;) {
+      if (bytes > std::numeric_limits<int64_t>::max())
+        throw MemoryBindingError(
+            "Execution view stride exceeds dense indexing");
+      result[axis] = static_cast<int64_t>(bytes);
+      if (shape[axis] && bytes > std::numeric_limits<uint64_t>::max() /
+                                     static_cast<uint64_t>(shape[axis]))
+        throw MemoryBindingError(
+            "Execution view stride overflows address space");
+      bytes *= static_cast<uint64_t>(shape[axis]);
+    }
+    return result;
+  };
+  if (!memory.dense_layout) {
+    spec.index_strides_bytes = strides(spec.index_shape, layout.element_bytes);
+    spec.element_strides_bytes = strides(
+        spec.element_shape, taichi::lang::data_type_size(spec.scalar_type));
+  }
+  auto built = storage::build_dense_storage_descriptor(
+      storage::StorageOwnerRef::external_managed(
+          reinterpret_cast<std::uintptr_t>(ndarray.memory), 1, 1),
+      storage::StorageSourceKind::kExternalDense, spec);
+  if (!built)
+    throw MemoryBindingError(
+        "Execution view has an unsupported dense layout");
+  auto descriptor = std::make_unique<storage::DenseStorageDescriptor>(
+      std::move(*built.descriptor));
+  const auto *result = descriptor.get();
+  packet.views.emplace_back(std::move(descriptor));
+  if (views)
+    views->insert_or_assign(ndarray.memory, result);
+  return *result;
+}
+
 std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
     Runtime &runtime2,
     TiKernel kernel,
@@ -507,7 +583,8 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
     const std::map<uint32_t, std::shared_ptr<taichi::lang::NativeResource>>
         &resources,
     bool prepared_external_access,
-    taichi::lang::aot::Kernel *instance_kernel) {
+    taichi::lang::aot::Kernel *instance_kernel,
+    PlanArrayViews *views) {
   TI_CAPI_ARGUMENT_NULL_RV(kernel);
   if (arg_count > 0) {
     TI_CAPI_ARGUMENT_NULL_RV(args);
@@ -730,47 +807,8 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
             (gradient_memory && gradient_memory->byte_offset)) {
           namespace storage = taichi::lang::storage;
           const auto layout = ndarray_storage_layout(ndarray);
-          if (memory.byte_offset > std::numeric_limits<int64_t>::max())
-            throw MemoryBindingError(
-                "Execution view offset exceeds dense indexing");
-          storage::DenseStorageLayoutSpec spec = memory.dense_layout
-              ? *memory.dense_layout : storage::DenseStorageLayoutSpec{};
-          spec.scalar_type = ndarray_scalar_type(ndarray.elem_type);
-          spec.byte_offset = static_cast<int64_t>(memory.byte_offset);
-          spec.index_shape.assign(ndarray.shape.dims,
-                                  ndarray.shape.dims + ndarray.shape.dim_count);
-          spec.element_shape.assign(
-              ndarray.elem_shape.dims,
-              ndarray.elem_shape.dims + ndarray.elem_shape.dim_count);
-          auto strides = [](const std::vector<int64_t> &shape, uint64_t bytes) {
-            std::vector<int64_t> result(shape.size());
-            for (std::size_t axis = shape.size(); axis-- > 0;) {
-              if (bytes > std::numeric_limits<int64_t>::max())
-                throw MemoryBindingError(
-                    "Execution view stride exceeds dense indexing");
-              result[axis] = static_cast<int64_t>(bytes);
-              if (shape[axis] && bytes > std::numeric_limits<uint64_t>::max() /
-                                             static_cast<uint64_t>(shape[axis]))
-                throw MemoryBindingError(
-                    "Execution view stride overflows address space");
-              bytes *= static_cast<uint64_t>(shape[axis]);
-            }
-            return result;
-          };
-          if (!memory.dense_layout) {
-            spec.index_strides_bytes = strides(spec.index_shape, layout.element_bytes);
-            spec.element_strides_bytes = strides(spec.element_shape,
-                        taichi::lang::data_type_size(spec.scalar_type));
-          }
-          auto built = storage::build_dense_storage_descriptor(
-              storage::StorageOwnerRef::external_managed(
-                  reinterpret_cast<std::uintptr_t>(ndarray.memory), 1, 1),
-              storage::StorageSourceKind::kExternalDense, spec);
-          if (!built)
-            throw MemoryBindingError(
-                "Execution view has an unsupported dense layout");
-          auto descriptor = std::make_unique<storage::DenseStorageDescriptor>(
-              std::move(*built.descriptor));
+          const auto &descriptor =
+              bind_dense_view(*result, views, ndarray, memory, layout);
           storage::ResolvedDenseBinding resolved;
           resolved.allocation = memory.allocation;
           resolved.byte_offset = memory.byte_offset;
@@ -789,9 +827,8 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
             gradient.valid = true;
           }
           builder.set_arg_resolved_dense_storage(
-              {static_cast<int>(i)}, *descriptor, resolved,
+              {static_cast<int>(i)}, descriptor, resolved,
               gradient.valid ? &gradient : nullptr);
-          result->views.push_back(std::move(descriptor));
           break;
         }
 

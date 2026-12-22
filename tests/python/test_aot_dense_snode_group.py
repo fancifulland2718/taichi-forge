@@ -623,3 +623,64 @@ def test_interleaved_first_member_uses_kernel_strides_and_rejects_packed_graph(t
                     operation()
             np.testing.assert_array_equal(np.frombuffer(neighbor.read(), np.float32), np.full(37 * 3 * 3, 17))
     producer.destroy()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_plan_reuses_offset_views_without_merging_shapes_or_instances(tmp_path):
+    from taichi_forge_runtime.aot import ExecutionPlan
+    from taichi_forge_runtime.aot._runtime import NdArray
+
+    @ti.kernel
+    def advance(x: ti.types.ndarray(ti.i32, 1)):
+        for i in range(x.shape[0]):
+            x[i] += 1
+
+    @ti.kernel
+    def incompatible(x: ti.types.ndarray(ti.f32, 1)):
+        x[0] += 1
+
+    first, second = ti.field(ti.i32), ti.field(ti.i32)
+    builder = ti.FieldsBuilder()
+    builder.dense(ti.i, 4).place(first)
+    block = builder.dense(ti.i, 8)
+    block.place(second)
+    schema = core.DenseSNodeSchema.capture(builder.ptr, [(block.ptr, 0, "N")])
+    tree = builder.finalize()
+    archive = tmp_path / "offset.tcm"
+    exported = ti.aot.Module()
+    exported.add_kernel(advance)
+    exported.add_kernel(incompatible)
+    exported.archive(str(archive))
+
+    def step(name, entry="advance"):
+        return dict(kind="kernel", entry=entry, arguments=[name])
+
+    plan = ExecutionPlan([step(k) for k in ("all", "all", "prefix", "prefix", "all")])
+    with Runtime(ti.cfg.arch.name) as runtime:
+        module = runtime.load_module(archive)
+
+        def prepare(n):
+            group = runtime.dense_snode_group(schema.to_json(), {"N": n})
+            assert group.layout["nodes"][3]["offset"] > 0
+            array = group.member([[1, 0]], "i32")
+            # The C ABI permits shorter packed descriptors on the same handle.
+            prefix = NdArray(array._memory, array.dtype, array._code, (3,), ())
+            call = module.prepare_execution(plan, {"all": array, "prefix": prefix})
+            return group, array, call
+
+        a, x, old = prepare(7)
+        b, y, new = prepare(11)
+        with old, new:
+            bad = ExecutionPlan([step("x"), step("x"), step("x", "incompatible")])
+            with pytest.raises(AotError, match="dtype or shape"):
+                module.prepare_execution(bad, {"x": x})
+            old.run()
+            new.run()
+            np.testing.assert_array_equal(np.frombuffer(x.read(), np.int32), [5] * 3 + [3] * 4)
+            a.close()
+            with pytest.raises(AotError, match="retired|invalid|live|closed"):
+                old.run()
+            new.run()
+            np.testing.assert_array_equal(np.frombuffer(y.read(), np.int32), [10] * 3 + [6] * 8)
+        b.close()
+    tree.destroy()
