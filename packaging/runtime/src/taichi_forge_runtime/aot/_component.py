@@ -674,6 +674,7 @@ class Component:
                 "constraint_sources": contract.get("compilation", {}).get("constraint_sources")
             }
             self._aliases = aliases
+            self._member_requests = None
             source_facts = contract.get("compilation", {}).get("input_sources")
             self._resource_sources = None if source_facts is None else MappingProxyType(
                 _resource_source_index(source_facts))
@@ -970,6 +971,13 @@ class ComponentInstance:
                 if contract.get("fixed_groups"):
                     self._fixed_state = component._module.snode_instance(plan=component._instance_plan)
                 groups = self._allocate_groups(component, contract, runtime)
+                # Build once under the runtime lock. Equal requests share
+                # only constant selector bytes, dtype and element shape.
+                # Publish after every new handle and extent has checked out.
+                requests = component._member_requests
+                unique = None
+                if requests is None:
+                    requests, unique = {}, {}
                 for name, resource in contract["resources"].items():
                     if name in self._borrowed:
                         self._resources[name] = self._borrowed[name].resource
@@ -989,14 +997,22 @@ class ComponentInstance:
                                                element_shape=resource["element_shape"])
                     else:
                         group = groups[resource["group"]]
-                        if "schema_nodes" in resource:
+                        if "model_element_shape" in resource:
+                            # A model tensor can change its lane count across
+                            # instances. Always resolve its current dimensions.
                             element_shape = tuple(self._dimensions[item] if isinstance(item, str) else item
-                                                  for item in resource.get("model_element_shape", resource["element_shape"]))
+                                                  for item in resource["model_element_shape"])
                             view = group.schema_member(resource["schema_nodes"], resource["dtype"],
-                                                       element_shape=element_shape,
-                                                       scalar_axes="model_element_shape" in resource)
+                                                       element_shape=element_shape, scalar_axes=True)
                         else:
-                            view = group.member(resource["paths"], resource["dtype"], element_shape=resource["element_shape"])
+                            if unique is not None:
+                                schema = "schema_nodes" in resource
+                                request = group._member_request(
+                                    resource["schema_nodes" if schema else "paths"], resource["dtype"],
+                                    resource["element_shape"], False, schema=schema,
+                                )
+                                requests[name] = unique.setdefault(request, request)
+                            view = group._bind_member(requests[name])
                     self._resources[name] = view
                     if view.shape != shape:
                         raise ValueError("Native SNode layout differs from the component extent declaration")
@@ -1013,6 +1029,8 @@ class ComponentInstance:
                         zero.append(name)
                 if not self._zero_private_arrays(zero):
                     self._initialize(None, zero=zero)
+                if unique is not None:
+                    component._member_requests = requests
         except BaseException:
             self.close()
             raise

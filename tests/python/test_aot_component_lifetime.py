@@ -602,6 +602,61 @@ def _x(instance):
     return struct.unpack(f"<{instance.dimensions['capacity']}f", instance.resource("x").read())
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_component_member_requests_rebind_current_roots_after_failure(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot._dense_group import DenseSNodeGroup
+
+    path = _export(tmp_path)
+    with Runtime("cuda" if ti.cfg.arch == ti.cuda else "cpu") as rt, rt.load_module(path) as module:
+        code = module.component("step")
+        before = set(rt._resources)
+        bind = DenseSNodeGroup._bind_member
+        attempts = []
+
+        def fail_second(group, request):
+            attempts.append(request)
+            if len(attempts) == 2:
+                raise MemoryError("second member")
+            return bind(group, request)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(DenseSNodeGroup, "_bind_member", fail_second)
+            with pytest.raises(MemoryError, match="second member"):
+                code.instantiate(dict(capacity=7, active=3))
+        assert set(rt._resources) == before and not rt._dense_layouts
+        assert code._member_requests is None
+
+        with _instance(code, 7, 3) as small:
+            requests = code._member_requests
+            assert len(requests) == 4
+            small.resource("x").write(struct.pack("<7f", *range(7)))
+            ref = weakref.ref(small.resource("x"))
+
+            def no_encoding(*args, **kwargs):
+                raise AssertionError("Repeated stable member encoding")
+
+            monkeypatch.setattr(DenseSNodeGroup, "_member_request", staticmethod(no_encoding))
+            with _instance(code, 19, 3) as large:
+                assert _x(large) == (0,) * 19
+                assert large.resource("v").element_shape == (3,)
+                assert large.resource("m").element_shape == (2, 2)
+                assert _x(small) == tuple(range(7))
+                assert code._member_requests is requests
+                with monkeypatch.context() as patch:
+                    attempts.clear()
+                    patch.setattr(DenseSNodeGroup, "_bind_member", fail_second)
+                    live = set(rt._resources)
+                    with pytest.raises(MemoryError, match="second member"):
+                        code.instantiate(dict(capacity=23, active=3))
+                    assert set(rt._resources) == live
+                    assert _x(small) == tuple(range(7))
+        del small, large
+        gc.collect()
+        assert ref() is None and set(rt._resources) == before and not rt._dense_layouts
+        with _instance(code, 5, 3) as fresh:
+            assert _x(fresh) == (0,) * 5
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_component_host_batches_validate_before_transfer_and_keep_owners(tmp_path, monkeypatch):
     import ctypes as C

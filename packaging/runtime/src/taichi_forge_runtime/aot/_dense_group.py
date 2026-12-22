@@ -7,7 +7,7 @@ import weakref
 from functools import cached_property
 
 from . import _c_api as abi
-from ._runtime import NdArray, _Memory, _dtype, _shape
+from ._runtime import NdArray, _Memory, _dtype, _shape, _write_native_shape
 
 
 class _DenseLayout:
@@ -127,27 +127,38 @@ class DenseSNodeGroup:
 
     def member(self, paths, dtype, *, element_shape=(), scalar_axes=False):
         """Bind native member paths, optionally promoting element axes to indices."""
-        if (
-            not isinstance(paths, (list, tuple))
-            or not paths
-            or any(not isinstance(path, (list, tuple)) or any(type(i) is not int for i in path) for path in paths)
-        ):
-            raise TypeError("Dense member requires explicit scalar-place child paths")
-        selection = dict(paths=paths, scalar_axes=True) if scalar_axes else paths
-        return self._bind_member(selection, dtype, element_shape, scalar_axes)
+        request = self._member_request(paths, dtype, element_shape, scalar_axes)
+        return self._bind_member(request)
 
     def schema_member(self, nodes, dtype, *, element_shape=(), scalar_axes=False):
         """Bind stable recipe nodes; native instantiation resolves tensor lanes."""
-        if not isinstance(nodes, (tuple, list)) or not nodes or any(type(i) is not int for i in nodes):
-            raise TypeError("Dense schema member requires integer recipe node indices")
-        return self._bind_member(dict(schema_nodes=nodes, scalar_axes=scalar_axes), dtype, element_shape, scalar_axes)
+        request = self._member_request(nodes, dtype, element_shape, scalar_axes, schema=True)
+        return self._bind_member(request)
 
-    def _bind_member(self, selection, dtype, element_shape, scalar_axes):
+    @staticmethod
+    def _member_request(indices, dtype, element_shape, scalar_axes, *, schema=False):
+        """Encode only the declaration. The native group resolves every binding."""
+        if schema:
+            if not isinstance(indices, (tuple, list)) or not indices or any(type(i) is not int for i in indices):
+                raise TypeError("Dense schema member requires integer recipe node indices")
+            selection = dict(schema_nodes=indices, scalar_axes=scalar_axes)
+        else:
+            if (
+                not isinstance(indices, (list, tuple))
+                or not indices
+                or any(not isinstance(path, (list, tuple)) or any(type(i) is not int for i in path) for path in indices)
+            ):
+                raise TypeError("Dense member requires explicit scalar-place child paths")
+            selection = dict(paths=indices, scalar_axes=True) if scalar_axes else indices
         code, _, width = _dtype(dtype)
         if type(scalar_axes) is not bool:
             raise TypeError("scalar_axes must be a boolean")
-        element_shape = _shape(element_shape)
-        shape = abi.Shape(len(element_shape), (abi.UInt * 16)(*element_shape))
+        return json.dumps(selection).encode("utf8"), dtype, code, width, _shape(element_shape)
+
+    def _bind_member(self, request):
+        selection, dtype, code, width, element_shape = request
+        shape = abi.Shape()
+        _write_native_shape(shape, element_shape)
         runtime = self._memory._runtime
         with runtime._lock:
             self._memory._check()
@@ -157,7 +168,7 @@ class DenseSNodeGroup:
                 api.ti_get_dense_snode_group_member_ext,
                 runtime._handle,
                 self._memory._handle,
-                json.dumps(selection).encode("utf8"),
+                selection,
                 code,
                 C.byref(shape),
                 C.byref(array),
