@@ -18,6 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reader", action="store_true", help="Also save the exact coverage on every step")
     parser.add_argument("--samples", type=int, default=48, help="Batches per phase")
+    parser.add_argument("--early-history", action="store_true", help="Mix mandatory and sampled work in one segment")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("expected a positive number of batches")
@@ -30,7 +31,7 @@ def main():
     phases = [(0, False), (8, True), (1, False), (8, True), (0, False)]
     steps = args.samples * length * len(phases)
     mode = "reader" if args.reader else "probe"
-    case = build(mode, kernels(side), side, budget, schedule, steps, maskable=True)
+    case = build(mode, kernels(side), side, budget, schedule, steps, maskable=True, early_history=args.early_history)
     graph, _, data = case
     rows = []
     index = 0

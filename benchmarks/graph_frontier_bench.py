@@ -37,12 +37,27 @@ def save(total: S, generation: S, history: V):
     history[4 * generation[None] + 3] = total[None]
 
 
-@ti.kernel
-def finish(generation: S, depth: S, active: S, status: S, history: V):
+@ti.func
+def write_history(generation: S, depth: S, active: S, status: S, history: V):
     row = 4 * generation[None]
     history[row] = depth[None]
     history[row + 1] = active[None]
     history[row + 2] = status[None]
+
+
+@ti.kernel
+def publish(generation: S, depth: S, active: S, status: S, history: V):
+    write_history(generation, depth, active, status, history)
+
+
+@ti.kernel
+def tick(generation: S):
+    generation[None] += 1
+
+
+@ti.kernel
+def finish(generation: S, depth: S, active: S, status: S, history: V):
+    write_history(generation, depth, active, status, history)
     generation[None] += 1
 
 
@@ -103,7 +118,7 @@ def kernels(side, dynamic_range=False):
     return init, test, expand, advance
 
 
-def build(mode, ops, side, budget, schedule, steps, *, maskable=False):
+def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False):
     init, test, expand, advance = ops
     builder = ti.graph.GraphBuilder()
     args = {}
@@ -140,13 +155,19 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False):
             control_inputs=(active, status), carried_state=(distance, queue, counts, active, status),
             name="frontier", masked_execution=maskable,
         )
+    if early_history:
+        # A mandatory writer shares the segment with a sampled reduction.
+        builder.dispatch(publish, generation, depth, active, status, history)
     if mode not in ("hand", "control"):
         total = builder.private_ndarray("total", ti.i32, ())
         builder.dispatch(reached, distance, total)
         builder.observe(generation, depth, active, status, total, name="display")
         if mode == "reader":
             builder.dispatch(save, total, generation, history)
-    builder.dispatch(finish, generation, depth, active, status, history)
+    if early_history:
+        builder.dispatch(tick, generation)
+    else:
+        builder.dispatch(finish, generation, depth, active, status, history)
     if mode == "retained":
         # Same control graph and exclusive storage, prior scheduling policy.
         with patch.object(_graph, "_optional_control_segments", return_value=()):

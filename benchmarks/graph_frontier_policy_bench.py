@@ -41,6 +41,8 @@ def main():
     p.add_argument("--period", type=int, default=8)
     p.add_argument("--schedule", choices=("mixed", "short", "long", "phases"), default="mixed")
     p.add_argument("--reader", action="store_true")
+    p.add_argument("--early-history", action="store_true",
+                   help="Publish each traversal before computing the optional display total")
     p.add_argument("--device-range", action="store_true")
     p.add_argument("--counters", action="store_true",
                    help="Collect per-mode counter deltas in a separate run from timing comparisons")
@@ -77,7 +79,8 @@ def main():
         start = perf_counter_ns()
         with patch.dict(os.environ, TI_GRAPH_CUDA_FORCE_MASKED_CONTROL=str(int(mode == "latched"))):
             variant = "masked" if mode == "hand" else "reader" if a.reader else "probe"
-            case = build(variant, ops, a.side, a.budget, schedule, steps, maskable=mode != "conditional")
+            case = build(variant, ops, a.side, a.budget, schedule, steps,
+                         maskable=mode != "conditional", early_history=a.early_history)
         cases[mode] = case
         rows[mode] = dict(build_ms=(perf_counter_ns() - start) / 1e6)
         times[mode] = []
