@@ -1279,7 +1279,7 @@ def test_component_copy_keeps_independent_packed_children_in_mixed_roots(tmp_pat
     import json
     from contextlib import ExitStack, closing
 
-    from taichi_forge_runtime.aot._component import _copy_spans
+    from taichi_forge_runtime.aot._component import _CopyMembers, _copy_spans
 
     model = _MixedCheckpoint(3)
     compiled = ti.aot.Component.from_owner(model).compile_graph(model.record)
@@ -1341,6 +1341,25 @@ def test_component_copy_keeps_independent_packed_children_in_mixed_roots(tmp_pat
             assert _copy_spans([*pairs, (paths, a.resource("grid"), b.resource("grid"))]) is None
         with c.prepare_copy_from(a, data, execution_domain=domain) as move:
             move.initialize()
+            # An unrelated retirement changes the runtime epoch. Check
+            # the shared runtime once, without losing member revocation.
+            b.close()
+            (members,) = (owner for owner in move._binding_owners if isinstance(owner, _CopyMembers))
+            assert len(members._memories) > 1
+            checks = 0
+            check = rt._check
+
+            def counted_check():
+                nonlocal checks
+                checks += 1
+                check()
+
+            with monkeypatch.context() as patch, rt._lock:
+                patch.setattr(rt, "_check", counted_check)
+                members._check()
+            assert checks == 1
+            with closing(move.submit()) as done:
+                done.wait()
             a.resource("left").close()
             with pytest.raises(RuntimeError, match="closed"):
                 move.submit()

@@ -890,12 +890,19 @@ class _FieldInputBinding:
 class _CopyMembers:
     """Keep the original revocation boundary when replay binds a root."""
 
-    def __init__(self, arrays):
+    def __init__(self, runtime, arrays):
+        self._runtime = runtime
         self._memories = tuple(array._memory for array in arrays)
 
     def _check(self):
+        # Both components belong to one loaded module. Under its submission
+        # lock, check the runtime once, then each original member's current
+        # handle. A live root does not imply that all its members are live.
+        self._runtime._check()
+        registered = self._runtime._resources
         for memory in self._memories:
-            memory._check()
+            if (memory._kind, memory._handle) not in registered:
+                memory._check()
 
 
 def _copy_spans(pairs):
@@ -1528,7 +1535,7 @@ class ComponentInstance:
             try:
                 self._retain_owners(call, (source, self))
                 if members:
-                    call._retain_binding_owner(_CopyMembers(members))
+                    call._retain_binding_owner(_CopyMembers(component._module._runtime, members))
             except BaseException:
                 call.close()
                 raise
