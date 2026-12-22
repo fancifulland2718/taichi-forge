@@ -6326,7 +6326,20 @@ def _snapshot_reads_only(ir, name):
     )
 
 
-def _snapshot_scalar_phases(name, events, prove):
+def _snapshot_write_targets(dispatch, ir, private, prove):
+    """A joint reduction is indivisible. Prove every output together."""
+    outputs = {e.resource for e in ir.effects if _effect_publishes_resource(e)}
+    if (not outputs or not outputs <= private or ir.opaque
+            or any(not e.runtime_bound for e in ir.effects)
+            or any(effect != "atomic" for effect in ir.side_effects)):
+        return set()
+    indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
+    if len(indices) != len(outputs) or {dispatch.args[i].name for i in indices} != outputs:
+        return set()
+    return outputs if prove(dispatch.kernel, indices) else set()
+
+
+def _snapshot_scalar_phases(name, events, targets):
     """Split an ordered private scalar only at proven complete definitions.
 
     A snapshot and each reader see the preceding definition. Keep reader
@@ -6338,16 +6351,9 @@ def _snapshot_scalar_phases(name, events, prove):
     current = None
     for kind, dispatch, ir in events:
         if kind == "define":
-            indices = [i for i, arg in enumerate(dispatch.args) if arg.name == name]
-            if (
-                len(indices) != 1 or id(dispatch) in readers
-                or ir.opaque or any(not e.runtime_bound for e in ir.effects)
-                or any(effect != "atomic" for effect in ir.side_effects)
-                or {e.resource for e in ir.effects if _effect_publishes_resource(e)} != {name}
-                or not prove(dispatch.kernel, indices)
-            ):
-                return None
             current = id(dispatch)
+            if current in readers or name not in targets(dispatch, ir):
+                return None
             readers[current] = set()
         elif current is None:
             return None
@@ -6358,7 +6364,7 @@ def _snapshot_scalar_phases(name, events, prove):
             readers[current].add(id(dispatch) if dispatch is not None else None)
     if len(readers) < 2:
         return None
-    return {key: (key in sampled, users) for key, users in readers.items()}
+    return {key: users for key, users in readers.items() if key in sampled or users}
 
 
 def _snapshot_only_dispatches(spec, *, fresh=None):
@@ -6450,12 +6456,23 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     if selectors:
         fresh.update(name for name in selectors if uses[name] == 1)
 
+    # Each native proof lowers a kernel. Share it across all outputs
+    # of this dispatch, including failed proofs.
+    targets_by_dispatch = {}
+
+    def targets(dispatch, ir):
+        key = id(dispatch)
+        if key not in targets_by_dispatch:
+            targets_by_dispatch[key] = _snapshot_write_targets(dispatch, ir, phases.keys(), prove)
+        return targets_by_dispatch[key]
+
     definitions = {}
     for name in non_readers & phases.keys():
-        split = _snapshot_scalar_phases(name, phases[name], prove)
+        split = _snapshot_scalar_phases(name, phases[name], targets)
         if split is not None:
             fresh.add(name)
-            definitions.update(split)
+            for key, users in split.items():
+                definitions.setdefault(key, {})[name] = users
 
     # Release inputs backwards from snapshots. A repeated destination
     # needs every reader of this particular value to be optional. A write
@@ -6467,8 +6484,8 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
         key = id(dispatch)
         outputs = {e.resource for e in ir.effects if _effect_publishes_resource(e)}
         if key in definitions:
-            sampled, readers = definitions[key]
-            if (sampled or readers) and readers <= candidates.keys():
+            readers = definitions[key]
+            if outputs == readers.keys() and all(users <= candidates.keys() for users in readers.values()):
                 candidates[key] = outputs
         elif (
             outputs and outputs <= private
@@ -6516,8 +6533,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
         # A reader restored for validation only restores the definition
         # it used, never earlier or later writes to the same address.
         if key in definitions:
-            _, readers = definitions[key]
-            live = not readers <= skip
+            live = any(not users <= skip for users in definitions[key].values())
         else:
             live = bool(outputs & required)
         if live or any(

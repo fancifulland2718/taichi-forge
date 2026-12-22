@@ -101,8 +101,8 @@ def fraction(above: S, active: S, share: S):
     share[None] = (10000 * above[None]) // ti.max(1, active[None])
 
 
-@ti.kernel
-def fused_fraction(field: X, above: S, active: S, share: S):
+@ti.func
+def count_both(field: ti.template(), above: ti.template(), active: ti.template()):
     above[None] = 0
     active[None] = 0
     for i in field:
@@ -110,11 +110,21 @@ def fused_fraction(field: X, above: S, active: S, share: S):
             above[None] += 1
         if field[i] > THRESHOLD:
             active[None] += 1
+
+
+@ti.kernel
+def histogram(field: X, above: S, active: S):
+    count_both(field, above, active)
+
+
+@ti.kernel
+def fused_fraction(field: X, above: S, active: S, share: S):
+    count_both(field, above, active)
     share[None] = (10000 * above[None]) // ti.max(1, active[None])
 
 
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
-          shared=None, public_count=False, ratio=False, fused=False):
+          shared=None, public_count=False, ratio=False, joint=False, fused=False):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -137,11 +147,14 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
             return
         if coverage and fused:
             b.dispatch(fused_fraction, field, above, active, share)
+        elif coverage and joint:
+            b.dispatch(histogram, field, above, active)
         else:
             b.dispatch(measure_coverage, field, above, template_args={"threshold": DISPLAY_THRESHOLD})
             if coverage and ratio:
                 b.dispatch(measure_coverage, field, active, template_args={"threshold": THRESHOLD})
-                b.dispatch(fraction, above, active, share)
+        if coverage and ratio and not fused:
+            b.dispatch(fraction, above, active, share)
         if coverage:
             b.observe(step, share if ratio else above, name=stage)
         if reader == stage:

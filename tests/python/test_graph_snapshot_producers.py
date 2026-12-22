@@ -632,3 +632,99 @@ def test_repeated_snapshot_inputs_follow_their_own_readers(monkeypatch, reader):
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("reader", ["display", "left", "right", "restore", "old", "partial", "alias", "effect"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_joint_snapshot_reduction_requires_all_outputs(reader):
+    @ti.kernel
+    def measure(x: VECTOR, left: SCALAR, right: SCALAR):
+        left[None] = 0
+        right[None] = 0
+        for i in x:
+            left[None] += x[i]
+            right[None] += x[i] ** 2
+
+    @ti.kernel
+    def partial(x: VECTOR, left: SCALAR, right: SCALAR):
+        left[None] = x[0]
+        if x[0] > 2:
+            right[None] = x[0]
+
+    @ti.kernel
+    def publish(x: VECTOR, left: SCALAR, right: SCALAR, saved: SCALAR):
+        left[None] = x[0]
+        right[None] = x[0]
+        saved[None] += 1
+
+    @ti.kernel
+    def add(left: SCALAR, right: SCALAR, out: SCALAR):
+        out[None] = left[None] + right[None]
+
+    b = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    ext = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "ext", ti.i32, ndim=0)
+    left, right, total = (b.private_ndarray(k, ti.i32, ()) for k in ("left", "right", "total"))
+    b.dispatch(_increment, x)
+    if reader == "old":
+        b.observe(right, name="old")
+    b.dispatch(measure, x, left, right)
+    b.dispatch(add, left, right, total)
+    b.observe(total, name="before")
+    if reader in ("left", "right"):
+        b.dispatch(_read, left if reader == "left" else right, ext)
+    b.dispatch(_increment, x)
+    if reader == "effect":
+        b.dispatch(publish, x, left, right, ext)
+    elif reader == "alias":
+        b.dispatch(measure, x, left, left)
+    else:
+        b.dispatch(partial if reader == "partial" else measure, x, left, right)
+    b.dispatch(add, left, right, total)
+    b.observe(total, name="after")
+    if reader == "restore":
+        extra = b.private_ndarray("extra", ti.i32, ())
+        b.dispatch(add, right, ext, extra)
+        b.observe(extra, name="additional")
+
+    g = b.compile()
+    args = {"x": ti.ndarray(ti.i32, shape=4)}
+    args["x"].fill(0)
+    if reader in ("left", "right", "effect", "restore"):
+        args["ext"] = ti.ndarray(ti.i32, shape=())
+        args["ext"].fill(0)
+    g._instance._fixed_runtime_args["right"].fill(7)
+    previous = 7
+    bound = g.bind(args)
+    for i in range(6):
+        capture = i in (0, 3, 5)
+        ticket = g.submit(bound, observations=capture)
+        ticket.wait()
+        n = 2 * i + 1
+        first_sum, first_square = 4 * n, 4 * n ** 2
+        value = n + 1
+        c, d = 4 * value, 4 * value ** 2
+        if reader == "effect":
+            assert args["ext"][None] == i + 1
+            c = d = value
+        elif reader == "partial":
+            c, d = value, value if value > 2 else first_square
+        elif reader == "alias":
+            c, d = c + d, first_square
+        elif reader in ("left", "right"):
+            assert args["ext"][None] == (first_sum if reader == "left" else first_square)
+        assert args["x"][0] == value
+        if capture:
+            expected = dict(before=dict(total=first_sum + first_square), after=dict(total=c + d))
+            if reader == "old":
+                expected["old"] = dict(right=previous)
+            if reader == "restore":
+                expected["additional"] = dict(extra=d)
+            assert ticket.observations() == expected
+        else:
+            skips = {"display": 4, "left": 3, "right": 3, "restore": 3}.get(reader, 2)
+            assert g._graph_stats[0]["snapshot_producer_skips"] == skips
+            if reader == "restore":
+                assert g._instance._fixed_runtime_args["extra"][None] == d
+        previous = d
+    g.close()

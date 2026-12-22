@@ -33,7 +33,7 @@ class Case:
             mode = "direct"
         params = (mode, a.size, loads, steps, a.budget)
         options = dict(reader=a.reader, public_count=manual and bool(a.reader),
-                       ratio=a.ratio, fused=label == "fused")
+                       ratio=a.ratio, joint=a.joint, fused=label == "fused")
         start = perf_counter_ns()
         if label == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
@@ -123,6 +123,7 @@ def main():
                    choices=("direct", "retained", "late", "pair", "hand", "guarded", "block",
                             "hand_single", "guarded_single", "block_single", "fused"))
     p.add_argument("--ratio", action="store_true", help="Display the high fraction of active components")
+    p.add_argument("--joint", action="store_true", help="Compute both ratio inputs in one range loop")
     p.add_argument("--reader", choices=("before", "after"))
     p.add_argument("--size", type=int, default=4096)
     p.add_argument("--budget", type=int, default=6)
@@ -132,6 +133,7 @@ def main():
     cadence.add_argument("--fixed", action="store_true", help="Request on the first step of every batch")
     cadence.add_argument("--off", action="store_true")
     a = p.parse_args()
+    a.ratio = a.ratio or a.joint
     if min(a.size, a.budget, a.samples, a.rounds) <= 0 or a.size % 2:
         p.error("use an even size and positive counts")
     if {"block", "block_single"}.intersection(a.modes) and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
