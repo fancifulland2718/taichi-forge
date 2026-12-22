@@ -1,5 +1,6 @@
 #include "unified_aot_module.h"
 
+#include <algorithm>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -7,12 +8,14 @@
 #include "taichi_core_impl.h"
 #include "argument_binding.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
+#include "taichi/analysis/host_range_bounds.h"
 #include "taichi/aot/graph_artifact.h"
 #include "taichi/aot/specialization.h"
 #include "taichi/codegen/llvm/unified_kernel_reader.h"
 #include "taichi/ir/analysis.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/stmt_use_index.h"
+#include "taichi/ir/transforms.h"
 #include "taichi/program/kernel.h"
 #include "taichi/program/program.h"
 #include "taichi/runtime/llvm/aot_artifact_integrity.h"
@@ -401,6 +404,75 @@ std::set<Stmt *> cpu_dispatch_extents(Block *root) {
   }
   return extents;
 }
+
+// CUDA can launch an immutable host range directly, including checked
+// expressions of multiple extents. Prove that every use of a shape read
+// feeds such a range. A body use, even through a shared intermediate,
+// keeps that descriptor path eligible for exact specialization.
+std::set<Stmt *> cuda_dispatch_extents(Kernel &kernel,
+                                       const CompileConfig &config) {
+  auto *root = kernel.ir->as<Block>();
+  if (config.debug || (kernel.autodiff_mode != AutodiffMode::kNone &&
+                       kernel.autodiff_mode != AutodiffMode::kReverse))
+    return {};
+
+  // Check the source rank before resolving any host descriptor offsets.
+  // Only the leading extent is independent of dense addressing pitches.
+  bool candidate = false;
+  for (const auto &stmt : root->statements) {
+    auto *shape = stmt->cast<ExternalTensorShapeAlongAxisStmt>();
+    if (!shape)
+      continue;
+    const auto param = kernel.nested_parameters.find(shape->arg_id);
+    if (shape->arg_id.size() != 1 || param == kernel.nested_parameters.end() ||
+        param->second.ptype != ParameterType::kNdarray ||
+        param->second.total_dim <= param->second.element_shape.size() ||
+        unsigned(shape->axis) >= param->second.total_dim - param->second.element_shape.size())
+      return {};
+    candidate |= shape->axis == 0;
+  }
+  if (!candidate)
+    return {};
+
+  // Cooperative code can require a particular launch configuration or
+  // shared allocation. Leave its full specialization policy intact.
+  if (irpass::analysis::any_statement(root, [](Stmt *s) {
+        auto *alloc = s->cast<AllocaStmt>();
+        return s->is<InternalFuncStmt>() || s->is<GlobalThreadIndexStmt>() ||
+               s->is<DynamicSharedPtrStmt>() || (alloc && alloc->is_shared);
+      }))
+    return {};
+
+  // The portable reader reconstructs operators before ordinary type
+  // checking. Use the same typed bounds and ABI as JIT offloading.
+  irpass::type_check(root, config);
+  StmtUseIndex uses;
+  uses.rebuild(root, root);
+  std::set<Stmt *> dispatch, extents;
+  for (auto it = root->statements.rbegin(); it != root->statements.rend(); ++it) {
+    auto *stmt = it->get();
+    if (auto *loop = stmt->cast<RangeForStmt>()) {
+      // Reverse AD keeps the outer parallel domain. Nested loops and all
+      // adjoint storage remain outside this proof.
+      if (!loop->strictly_serialized && !loop->model_block_dim &&
+          !loop->one_to_one && loop->device_options.empty() &&
+          describe_host_range_bounds(loop->begin, loop->end, kernel.args_type))
+        dispatch.insert(loop);
+      continue;
+    }
+    const auto &users = uses.users(stmt);
+    if (users.empty() ||
+        !std::all_of(users.begin(), users.end(),
+                     [&](Stmt *user) { return dispatch.count(user); }))
+      continue;
+    dispatch.insert(stmt);
+    if (auto *shape = stmt->cast<ExternalTensorShapeAlongAxisStmt>();
+        shape && shape->axis == 0)
+      extents.insert(stmt);
+  }
+  return extents;
+}
+
 // Only the outcome of a direct threshold test needs to be fixed. A capacity
 // computed from the same axis must continue to read the real descriptor.
 // Reject other consumers (in particular loop bounds) for the entire path,
@@ -1101,9 +1173,13 @@ class UnifiedModule final : public aot::Module {
 
       kernel = read_source();
       note_gradients(*kernel);
-      const auto dispatch_extents = arch_is_cpu(arch()) && !needs_bound_device && absent.empty()
-                                        ? cpu_dispatch_extents(kernel->ir->as<Block>())
-                                        : std::set<Stmt *>{};
+      std::set<Stmt *> dispatch_extents;
+      if (!needs_bound_device && absent.empty()) {
+        if (arch_is_cpu(arch()))
+          dispatch_extents = cpu_dispatch_extents(kernel->ir->as<Block>());
+        else if (arch() == Arch::cuda)
+          dispatch_extents = cuda_dispatch_extents(*kernel, cfg);
+      }
       std::set<std::vector<int>> dispatch_paths, other_extents;
       irpass::analysis::gather_statements(kernel->ir.get(), [&](Stmt *stmt) {
         if (auto *arg = stmt->cast<ArgLoadStmt>()) {
@@ -1157,10 +1233,19 @@ class UnifiedModule final : public aot::Module {
         else
           extent_cuts_.erase(name);
       }
-      for (const auto &path : dispatch_paths)
-        if (!other_extents.count(path))
+      // Preserve lazy materialization even when all shape reads are
+      // launch inputs. CUDA already evaluates them for each bound grid.
+      const bool defer = needs_bound_device || !reads.empty() ||
+                         !layout_reads.empty() || descriptor_reads_.count(name);
+      for (const auto &path : dispatch_paths) {
+        if (other_extents.count(path))
+          continue;
+        if (arch() == Arch::cuda)
+          reads.erase(path);
+        else
           first_dispatch_counts_[name].try_emplace(path);
-      if (needs_bound_device || !reads.empty() || !layout_reads.empty() || descriptor_reads_.count(name))
+      }
+      if (defer)
         return deferred(name, *kernel, cfg,
                         irpass::analysis::gather_kernel_runtime_dependencies(*kernel->ir).runtime_affine_arrays);
     } else {

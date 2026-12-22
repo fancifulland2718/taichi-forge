@@ -614,6 +614,114 @@ def test_unified_cuda_exact_products_keep_wide_sum(tmp_path, monkeypatch):
         assert len(re.findall(r"\badd(?:\.[a-z]+)*\.f64\b", asm)) == 4
 
 
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_unified_cuda_distinguishes_grid_from_body_extents(tmp_path):
+    from contextlib import ExitStack, closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.kernel
+    def scatter(out: ti.types.ndarray(ti.i32, 1), bias: ti.i32):
+        for i in range(out.shape[0]):
+            out[i] = i + bias
+
+    @ti.kernel
+    def pairs(out: ti.types.ndarray(ti.i32, 1)):
+        for i in range((out.shape[0] + 1) // 2):
+            out[i] = i + 1
+
+    @ti.kernel
+    def mixed(out: ti.types.ndarray(ti.i32, 1)):
+        for i in range(out.shape[0]):
+            out[i] = out.shape[0] - i
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    for kernel in (scatter, pairs, mixed):
+        producer.add_kernel(kernel)
+    path = tmp_path / "grids.tcm"
+    producer.archive(str(path))
+    ti.reset()
+    with Runtime("cuda") as runtime, runtime.load_module(path) as module, ExitStack() as stack:
+        kept = []
+        for name in ("scatter", "pairs", "mixed"):
+            kernel = module.kernel(name)
+            seen = set()
+            for n, bias in ((5, 4), (513, 4), (8195, 4), (257, 7), (5, 4)):
+                out = stack.enter_context(closing(runtime.ndarray("i32", (n,))))
+                out.fill(0)
+                if name == "scatter":
+                    bound = kernel.bind(out, Scalar("i32", bias))
+                    constants = (1,)
+                    identity = bias
+                    expected = np.arange(n) + bias
+                elif name == "pairs":
+                    bound = kernel.bind(out)
+                    constants = ()
+                    identity = None
+                    expected = np.zeros(n)
+                    expected[: (n + 1) // 2] = np.arange((n + 1) // 2) + 1
+                else:
+                    bound = kernel.bind(out)
+                    constants = ()
+                    identity = n
+                    expected = n - np.arange(n)
+                with ti.compile_profile() as profile:
+                    call = stack.enter_context(bound.prepare(specialize=True, constant_args=constants))
+                    with closing(call.submit()) as ticket:
+                        ticket.wait()
+                compiled = any(row["path"].endswith("cpp.compile.kernel")
+                               for row in profile.records(include_python=False))
+                assert compiled == (identity not in seen), (name, n, bias)
+                seen.add(identity)
+                np.testing.assert_array_equal(out.to_numpy(), expected)
+                kept.append((call, out, expected))
+        for call, out, expected in reversed(kept):
+            out.fill(0)
+            with closing(call.submit()) as ticket:
+                ticket.wait()
+            np.testing.assert_array_equal(out.to_numpy(), expected)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_unified_cuda_reuses_reverse_grid_without_reusing_gradients(tmp_path):
+    from contextlib import ExitStack, closing
+    import numpy as np
+    from taichi_forge_runtime.aot import AotError, Runtime
+
+    vec = ti.types.ndarray(ti.f32, 1, needs_grad=True)
+
+    @ti.kernel
+    def square(x: vec, y: vec):
+        for i in range(y.shape[0]):
+            y[i] = x[i] * x[i]
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(square.grad, name="reverse")
+    path = tmp_path / "reverse.tcm"
+    producer.archive(str(path))
+    ti.reset()
+    with Runtime("cuda") as runtime, runtime.load_module(path) as module, ExitStack() as stack:
+        kernel = module.kernel("reverse")
+        for n, seed, miss in ((17, -2, True), (1025, 3, False), (17, 1, False)):
+            x, y, dx, dy = (stack.enter_context(closing(runtime.ndarray("f32", n))) for _ in range(4))
+            values = np.arange(n, dtype=np.float32) * 0.25
+            x.write(values.tobytes())
+            dx.fill(0)
+            dy.write(np.full(n, seed, np.float32).tobytes())
+            if n == 1025:
+                with pytest.raises(AotError):
+                    kernel.bind(x, y, gradients={0: dx}).prepare(specialize=True)
+            bound = kernel.bind(x, y, gradients={0: dx, 1: dy})
+            with ti.compile_profile() as profile, bound.prepare(specialize=True) as call:
+                with closing(call.submit()) as ticket:
+                    ticket.wait()
+            compiled = any(row["path"].endswith("cpp.compile.kernel")
+                           for row in profile.records(include_python=False))
+            assert compiled == miss
+            np.testing.assert_array_equal(dx.to_numpy(), 2 * values * seed)
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_cpu_reuses_varying_dispatch_extents(tmp_path):
     from array import array
