@@ -166,9 +166,10 @@ def _tail_separation(names):
 
 
 _GUARDED_ENTRY = "__forge_aot_guarded_iteration_"
+_BLOCK_ENTRY = "__forge_aot_block_while_"
 
 
-def _trial_name(name, payload, alternate=None, *, joined=False, direct=False):
+def _trial_name(name, payload, alternate=None, *, joined=False, direct=False, block=False):
     # Keep private plan names short and independent of JSON key order.
     # The inventory binds both plans, including the gated kernel entries.
     import hashlib
@@ -180,6 +181,8 @@ def _trial_name(name, payload, alternate=None, *, joined=False, direct=False):
     prefix = "__forge_aot_tail_" if joined else "__forge_aot_masked_"
     if direct:
         prefix = "__forge_aot_guarded_"
+    if block:
+        prefix = "__forge_aot_block_"
     return prefix + key(payload) + "_" + (key(alternate) if alternate else "")
 
 
@@ -205,7 +208,7 @@ def _validate_tail(original, loop, alternate, replacement, public):
     return names
 
 
-def _validate_guarded(original, loop, alternate, public):
+def _validate_guarded(original, loop, alternate, public, *, block=False):
     index = original["operations"].index(loop)
     body = loop["body"]
     count = loop["max_iterations"]
@@ -220,9 +223,13 @@ def _validate_guarded(original, loop, alternate, public):
         raise ValueError("Expected public guarded iteration bindings")
     names = list(dict.fromkeys(bindings))
     ops = alternate["operations"]
+    prefix = _GUARDED_ENTRY
+    if block:
+        prefix = f"{_BLOCK_ENTRY}{count}_"
+        count = 1
     if (len(ops) != len(original["operations"]) - 1 + count
-            or not ops[index].get("entry", "").startswith(_GUARDED_ENTRY)
-            or any(op.get("entry", "").startswith(_GUARDED_ENTRY) for op in original["operations"])
+            or not ops[index].get("entry", "").startswith(prefix)
+            or any(op.get("entry", "").startswith((_GUARDED_ENTRY, _BLOCK_ENTRY)) for op in original["operations"])
             or ops[index:index + count] != [dict(kind="kernel", entry=ops[index]["entry"], arguments=names)] * count
             or not alternate.get("constraints") or alternate["constraints"].pop() != _tail_separation(names)):
         raise ValueError("Invalid guarded iteration bindings or repetitions")
@@ -258,7 +265,7 @@ def _trial_plan(module, name, payload, inventory, arguments=None):
             except (KeyError, FileNotFoundError):
                 return None
     prefixes = tuple("execution:" + _trial_name(name, payload, **mode)
-                     for mode in ({}, {"joined": True}, {"direct": True}))
+                     for mode in ({}, {"joined": True}, {"direct": True}, {"block": True}))
     matches = [line[len("execution:"):] for line in inventory if line.startswith(prefixes)]
     if not matches:
         return None
@@ -266,13 +273,14 @@ def _trial_plan(module, name, payload, inventory, arguments=None):
         raise ValueError("Ambiguous observed control alternate")
     candidate = module.execution_plan(matches[0])
     joined = matches[0].startswith("__forge_aot_tail_")
-    direct = matches[0].startswith("__forge_aot_guarded_")
-    if matches[0] != _trial_name(name, payload, candidate, joined=joined, direct=direct):
+    block = matches[0].startswith("__forge_aot_block_")
+    direct = block or matches[0].startswith("__forge_aot_guarded_")
+    if matches[0] != _trial_name(name, payload, candidate, joined=joined, direct=direct, block=block):
         raise ValueError("Changed observed control alternate")
     # Joined candidates also need exact ordered arguments and storage separation.
     alternate = json.loads(candidate.to_json())
     if direct:
-        names = _validate_guarded(original, loops[0], alternate, payload.argument_names)
+        names = _validate_guarded(original, loops[0], alternate, payload.argument_names, block=block)
     else:
         replacements = [op for op in alternate["operations"] if op["kind"] == "while"]
         if len(replacements) != 1 or replacements[0].pop("lowering", None) != dict(kind="cuda_masked", version=1):
@@ -289,29 +297,38 @@ def _trial_plan(module, name, payload, inventory, arguments=None):
     return candidate
 
 
-def _guarded_conditionals(trial, payload, capture):
-    """Share only the validated ordinary iteration, never a gate-v1 packet."""
+def _guarded_recordings(trial, payload, capture):
+    """Return the ordinary recordings and any remaining adaptive trial."""
     from ._plan import ExecutionPlan
 
     if trial is None:
-        return None
+        return None, trial
     candidate = json.loads(trial.to_json())
     if any(op["kind"] == "while" for op in candidate["operations"]):
-        return None
-    # _trial_plan verified the repeated entry, all bindings and the
+        return None, trial
+    # _trial_plan verified the entry and repetition count, all bindings and the
     # separation proof. _outputs matched exactly one loop in both plans.
-    iteration = next(op for op in candidate["operations"] if op["entry"].startswith(_GUARDED_ENTRY))
+    iteration = next(op for op in candidate["operations"] if op["entry"].startswith((_GUARDED_ENTRY, _BLOCK_ENTRY)))
+    block = iteration["entry"].startswith(_BLOCK_ENTRY)
 
     def replace(plan):
         doc = json.loads(plan.to_json())
         loop = next(op for op in doc["operations"] if op["kind"] == "while")
         # Each conditional turn already enters with a true predicate.
         # Keep the initial check, exit boundary and original budget.
-        loop["body"] = [iteration]
+        if block:
+            # This ordinary entry owns the entire bounded loop. Replace
+            # exactly one region at the capture's own operation offset.
+            doc["operations"][doc["operations"].index(loop)] = iteration
+        else:
+            loop["body"] = [iteration]
         return ExecutionPlan(doc["operations"], resources=doc.get("resources"),
                              constraints=doc.get("constraints", []) + [candidate["constraints"][-1]])
 
-    return replace(payload), replace(capture)
+    if block:
+        # One recording per frame, with no speculative sibling.
+        return (trial, replace(capture)), None
+    return (replace(payload), replace(capture)), trial
 
 
 def _prepare_pair(module, payload, capture, capacity, shared, arrays):
@@ -360,7 +377,7 @@ class ObservedGraph:
         self._alternate = self._policy = None
         self._lock = threading.RLock()
         self._requested = False
-        pair = _guarded_conditionals(trial, payload, capture)
+        pair, trial = _guarded_recordings(trial, payload, capture)
         if pair is not None:
             try:
                 self._payload, self._pool = _prepare_pair(module, *pair, capacity, shared, arrays)
