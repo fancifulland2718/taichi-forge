@@ -266,7 +266,7 @@ def test_helper_declaration_proof_rejects_other_changes(tmp_path):
 def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch):
     import subprocess
 
-    from taichi_forge_build import FrozenBuildCache, publish_indexed_library
+    from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
 
     src, cache = tmp_path / "src", tmp_path / "cache"
@@ -311,28 +311,27 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("rollback launched a worker"))
         assert export("rollback", 1) == original
-    edited = export("edited", 7)
+    export("edited", 7)
     stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
     assert stats["rebuilt_helpers"] == ["switch_ops.adjust"]
     # The unchanged scalar ABI permits an implementation-only replacement.
     assert stats["standalone_value_functions"] == ["switch_ops.adjust"]
     assert stats["value_function_emissions"] == 1
     assert not stats["rebuilt_kernels"] and not stats["unified_root_emissions"]
-    clean = export("clean", 7, tmp_path / "fresh")
+    export("clean", 7, tmp_path / "fresh")
     # A clean build embeds the new helper directly. Incremental delivery
     # routes the original symbols to that same typed implementation.
     import hashlib
     import zipfile
-    from pathlib import Path
 
-    def entries(files):
-        rows = json.loads(files[Path("package.json")])["base"]["entries"]
+    def entries(name):
+        rows = open_indexed_library(tmp_path / name).unified_document()["base"]["entries"]
         return {row["definition"]: symbol for symbol, row in rows.items()}
 
     callers = {"switch_first.run", "switch_second.run"}
-    assert entries(edited) == entries(original)
-    assert entries(clean).keys() == entries(edited).keys() == callers | {"switch_peer.run"}
-    assert entries(clean)["switch_peer.run"] == entries(edited)["switch_peer.run"]
+    assert entries("edited") == entries("original")
+    assert entries("clean").keys() == entries("edited").keys() == callers | {"switch_peer.run"}
+    assert entries("clean")["switch_peer.run"] == entries("edited")["switch_peer.run"]
     with zipfile.ZipFile(tmp_path / "edited/code.tcm") as incremental, zipfile.ZipFile(
             tmp_path / "clean/code.tcm") as fresh:
         name = "switch_ops.adjust"
@@ -340,16 +339,14 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
         body = incremental.read("value_functions/" + digest + ".bc")
         assert hashlib.sha256(body).hexdigest() == digest
         routes = json.loads(incremental.read("value_routes.json"))[name][abi]
-        assert list(routes.values()) == [sorted(entries(edited)[k] for k in callers)]
+        assert list(routes.values()) == [sorted(entries("edited")[k] for k in callers)]
         direct = json.loads(fresh.read("value_routes.json"))[name][abi]
-        assert direct == {digest: sorted(entries(clean)[k] for k in callers)}
+        assert direct == {digest: sorted(entries("clean")[k] for k in callers)}
     # Reconstruct the same evolving relation from the distribution alone.
-    previous = None
     selected, peer_units = {}, set()
     for name, expected in (("original", 6), ("joined", 6), ("shared", 8), ("changed", 8),
                            ("rollback", 6), ("edited", 12), ("clean", 12)):
-        target = tmp_path / ("indexed-" + name)
-        publish_indexed_library(tmp_path / name, target, previous=previous)
+        target = tmp_path / name
         library = open_indexed_library(target)
         joined = name in ("joined", "shared")
         users = callers | ({"switch_peer.via"} if joined else set())
@@ -366,14 +363,7 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
             assert other.run(5) == 4 and hasattr(other, "via") == joined
             if joined:
                 assert other.via(5) == 10 + expected
-        previous = target
     assert len(peer_units) == 1
     assert selected["original"] == selected["joined"] == selected["rollback"]
     assert selected["changed"] == selected["shared"] != selected["original"]
     assert selected["edited"] == selected["clean"] == {digest}
-
-    for name, expected in (("rollback", 6), ("edited", 12), ("clean", 12)):
-        with Runtime("cpu") as runtime, load_package(runtime, tmp_path / name) as package:
-            assert package.module("switch_first").run(5) == expected
-            assert package.module("switch_second").run(5) == 2 * expected
-            assert package.module("switch_peer").run(5) == 4

@@ -1765,7 +1765,12 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
                 manifest = ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
                                                  artifact_format="unified-bc-library", source_root=src,
                                                  build_cache=index, files_only=files_only)
-            published = json.loads((output / "package.json").read_bytes())
+            from taichi_forge_runtime.aot import open_indexed_library
+
+            reader = open_indexed_library(output)
+            published = reader.unified_document()
+            published["base"]["files"].update({"objects/" + key + ".json.z": key
+                                                for key in reader.document["sections"].values()})
             _, raw = (index.directory / "last-build").read_bytes().split(b"\n", 1)
             recorded = json.loads(raw)["files"]["code.tcm"]
             assert recorded == published["tcm_sha256"] == hashlib.sha256((output / "code.tcm").read_bytes()).hexdigest()
@@ -2049,7 +2054,8 @@ def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, 
             assert roots == original_roots
             assert fixed == original_fixed
             assert stats["value_function_emissions"] == 1
-            published = json.loads((output / "package.json").read_bytes())["base"]
+            from taichi_forge_runtime.aot import open_indexed_library
+            published = open_indexed_library(output).unified_document()["base"]
             assert published["sources"][path.stem] == hashlib.sha256(text.encode("utf8")).hexdigest()
             assert list(selected) == ["separate_values.left"]
             assert len(selected["separate_values.left"]) == 1

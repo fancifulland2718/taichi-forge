@@ -36568,7 +36568,8 @@ def test_frozen_upstream_body_reuses_downstream_kernel(tmp_path, monkeypatch):
             obj.write(2)
             assert obj.read() == (12 if source == changed else 6)
             assert package.module("scene").Scene().sample() == 7
-    seed = select_manifest(json.loads((tmp_path / "seed/package.json").read_bytes()), "x64")
+    from taichi_forge_runtime.aot import open_indexed_library
+    seed = select_manifest(open_indexed_library(tmp_path / "seed").unified_document(), "x64")
     reader, = (s for s, row in seed["entries"].items() if row["definition"] == "pipeline.Pipeline.read")
     assert code["edited"][reader] == code["seed"][reader]
     assert rejections["seed"] and rejections["edited"] and rejections["seed"].isdisjoint(rejections["edited"])

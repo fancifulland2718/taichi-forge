@@ -127,23 +127,24 @@ See [Producing and consuming a package](#producing-and-consuming-a-package) for 
 
 ## Producing and consuming a package
 
-### Inspect and deliver an indexed library (experimental)
+### Inspect and deliver a unified library
 
-Choose one of the following paths on a build machine with a matching runtime. Both write a self-contained indexed directory at a fresh path. The regular export defaults are unchanged.
+Unified package exports now write an indexed version 3 directory. Deploy the whole directory with a matching runtime. The same directory works with ordinary imports in an AOT execution session and with explicit loading. Existing version 2 directories can still be opened or migrated.
 
-**Direct build.** Make the example module above importable. The producer shares completed capture records within this build and writes the index directly. It needs no intermediate unified distribution.
+Both spellings of the unified format use the same producer, index and incremental records. The return value of `export_package` remains a logical manifest. Its file inventory now includes the section objects. Use `files_only=True` to package files without expanding definitions. Use `taichi_forge_build.export_indexed_library` when the small descriptor itself is the desired return value.
 
 ```python
 import small_engine
-from taichi_forge_build import export_indexed_library
+import taichi_forge as ti
 
-export_indexed_library(
+ti.aot.export_package(
     small_engine, "dist/indexed", source_root="src",
     arch=["x64"], build_cache="build/indexed-cache",
+    artifact_format="unified-bitcode-library", files_only=True,
 )
 ```
 
-For a subsequent edit, run in a fresh process with the same cache and a new output path. Retain previous outputs for verified whole-package hits. Declare additional recipe inputs with `FrozenBuildCache.for_unified` when required. Storage format is part of the request. A Host argument change can update only Host files and provenance. A compatible typed edit can update the archive and provenance while preserving the caller definitions. A changed binding can require rebuilding callers. The selected compiler may use a temporary unified slice. If a local update is declined, the producer can rebuild the full package. Set `TI_AOT_BUILD_LOG=1` to distinguish those paths.
+For a subsequent edit, run in a fresh process with the same cache and a new output path. Retain previous outputs for verified whole-package hits. Declare additional recipe inputs with `FrozenBuildCache.for_unified` when required. A Host argument change can update only Host files and provenance. A compatible typed edit can update the archive and provenance while preserving the caller definitions. A changed binding can require rebuilding callers. The selected compiler may use a temporary unified slice. If a local update is declined, the producer can rebuild the full package. Set `TI_AOT_BUILD_LOG=1` to distinguish those paths.
 
 **Migration.** If you already have a complete unified version 2 directory, keep it for comparison and rollback and publish from it instead.
 

@@ -382,6 +382,9 @@ class IndexedLibrary:
                 for name, row in base["entry_bindings"].items()
             }
         base.update(entries=self._entries(shared=runtime or shared), module_roots=self.document["exports"])
+        return self.unified_header(base)
+
+    def unified_header(self, base):
         return dict(kind="forge_unified_definition_library", version=2, base=base,
                     **{key: self.document[key] for key in ("targets", "target_capabilities", "tcm_sha256")})
 

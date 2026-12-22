@@ -2178,7 +2178,9 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     For a target-specific package, select one ``arch`` or use the active backend.
     An explicit target initializes a cold Runtime or must match the active backend.
     With ``artifact_format="unified-bitcode-library"``, produce one portable LLVM
-    library. Omitting ``arch`` allows x64, CUDA and Vulkan consumers. One arch
+    library. The directory stores an indexed descriptor and objects. The
+    returned mapping is a logical manifest with the complete file inventory.
+    Omitting ``arch`` allows x64, CUDA and Vulkan consumers. One arch
     or a list restricts the allowed consumers. Prepare resolves supported device
     predicates and compiles the executable on the consuming backend.
     A completed package is retained at the reported staging path if publication fails.
@@ -2237,7 +2239,10 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     if artifact_format == "unified-bc-library":
         from ._unified_package import export_library
 
-        return export_library(package, output, arch, caps, source_root, build_cache, files_only=files_only)
+        from taichi_forge_build._indexed import export_result
+
+        descriptor = export_library(package, output, arch, caps, source_root, build_cache, files_only=files_only)
+        return export_result(output, descriptor, files_only=files_only)
     from taichi_forge_build._build_log import build_log
 
     log = build_log("producer")

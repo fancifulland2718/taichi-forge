@@ -13,7 +13,7 @@ from ._build_log import build_environment, build_log
 from ._digests import _hash, checked_file_digest, file_digest, unchanged_file_digest
 from ._toolchain import WHEEL_ONLY_SOURCES, forge_sources, source_identity
 
-_RECORD_VERSION = 6
+_RECORD_VERSION = 7
 _HISTORY_LIMIT = 3
 # Current, bounded history, and one free slot for atomic publication.
 _SLOTS = range(_HISTORY_LIMIT + 2)
@@ -224,9 +224,7 @@ class FrozenBuildCache:
         # output before importing the frontend. Bind that same input snapshot
         # to the actual request. Direct exporters always check their request.
         if self.context == self.recipe_context:
-            # A pre-import check does not declare the experimental storage
-            # format. Indexed hits must always be bound to the actual request.
-            self._declared_key = None if indexed else self.key
+            self._declared_key = self.key
         worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
         self.context = self._unified_recipe_context() + _encoded(
             ["indexed-v3" if indexed else "unified-bc-library", roots, targets, capabilities, options,

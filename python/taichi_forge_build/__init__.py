@@ -23,7 +23,7 @@ def export_indexed_library(package, output, *, source_root, arch=None, caps=None
     cache = build_cache.producer_cache if isinstance(build_cache, FrozenBuildCache) else build_cache
     if cache is not None and Path(cache).resolve().is_relative_to(out):
         raise ValueError("Build cache index must be outside the package output")
-    return export_library(package, out, arch, caps, root, build_cache, indexed=True)
+    return export_library(package, out, arch, caps, root, build_cache)
 
 
 __all__ = ["FrozenBuildCache", "publish_indexed_library", "export_indexed_library"]

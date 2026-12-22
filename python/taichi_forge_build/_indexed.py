@@ -42,6 +42,24 @@ class CaptureSlots:
         return dict(capture_references=self.references, distinct_capture_records=len(self._slots))
 
 
+def export_result(directory, descriptor, *, files_only):
+    """Preserve the logical export API without persisting a second manifest."""
+    reader = IndexedLibrary(directory, descriptor)
+    if files_only:
+        # Packaging needs the actual payload inventory, never device definitions.
+        from ._frozen import manifest_for_files
+
+        base = dict(reader.section("context"), module_roots=descriptor["exports"], **reader.section("host"))
+        result = manifest_for_files(reader.unified_header(base))
+    else:
+        result = reader.unified_document()
+    files = dict(result["base"]["files"])
+    for key in descriptor["sections"].values():
+        files["objects/" + key + ".json.z"] = key
+    result["base"]["files"] = files
+    return result
+
+
 def build_metadata(directory, document=None):
     """Read just the declared inputs used by the frozen and Host schedulers."""
     if document is None:

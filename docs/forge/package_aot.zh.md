@@ -127,23 +127,24 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 
 ## 生产与消费
 
-### 检索和交付索引库（实验性）
+### 检索和交付统一库
 
-在构建机上使用匹配的 Runtime，任选以下一种方式生成独立目录。目标目录须为新路径。常规导出的默认格式保持不变。
+统一库导出直接生成第 3 版索引目录。交付整个目录并使用匹配的 Runtime。AOT 执行会话中的普通导入和显式加载都使用这个目录。已有第 2 版目录仍可打开或迁移。
 
-**直接构建。** 让构建进程可以导入上文的示例模块。生产端在本次构建中共享已完成的捕获记录，直接写出索引，无需先生成统一库交付目录。
+统一库格式的两种拼写共用生产、索引和增量记录。`export_package` 仍返回逻辑清单，文件列表包含各分区对象。只打包文件时设置 `files_only=True`，可跳过定义展开。只需要小型描述文件时可调用 `taichi_forge_build.export_indexed_library`。
 
 ```python
 import small_engine
-from taichi_forge_build import export_indexed_library
+import taichi_forge as ti
 
-export_indexed_library(
+ti.aot.export_package(
     small_engine, "dist/indexed", source_root="src",
     arch=["x64"], build_cache="build/indexed-cache",
+    artifact_format="unified-bitcode-library", files_only=True,
 )
 ```
 
-修改后在新进程中使用同一缓存和新的输出路径。保留之前的输出目录，以便校验后复用整包。若还有其他配方输入，使用 `FrozenBuildCache.for_unified` 声明。构建请求区分存储格式。仅修改 Host 调用实参时，可能只需更新 Host 文件和来源记录。类型兼容的函数改动可以更新归档和来源记录，保留调用入口的定义。绑定改变时可能需要重编调用方。局部编译可使用临时统一库切片。局部更新不成立时，生产端可回退到完整构建。设置 `TI_AOT_BUILD_LOG=1` 可以区分这些路径。
+修改后在新进程中使用同一缓存和新的输出路径。保留之前的输出目录，以便校验后复用整包。若还有其他配方输入，使用 `FrozenBuildCache.for_unified` 声明。仅修改 Host 调用实参时，可能只需更新 Host 文件和来源记录。类型兼容的函数改动可以更新归档和来源记录，保留调用入口的定义。绑定改变时可能需要重编调用方。局部编译可使用临时统一库切片。局部更新不成立时，生产端可回退到完整构建。设置 `TI_AOT_BUILD_LOG=1` 可以区分这些路径。
 
 **迁移旧包。** 已有完整的第 2 版统一库时，也可以直接从它发布索引库。保留原目录用于对照和回退。
 

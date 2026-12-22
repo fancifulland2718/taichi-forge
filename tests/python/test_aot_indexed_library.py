@@ -417,24 +417,35 @@ def test_indexed_runtime_without_frontend_or_producer(tmp_path, monkeypatch):
 
     try:
         app = importlib.import_module(module.stem)
-        ti.aot.export_package(app, old, source_root=src, arch=["x64"], artifact_format="unified-bc-library",
-                              build_cache=recipe())
-        result = export_indexed_library(app, direct, source_root=src, arch=["x64"], build_cache=recipe())
-        assert result == IndexedLibrary(direct).document
+        logical = ti.aot.export_package(app, old, source_root=src, arch=["x64"],
+                                        artifact_format="unified-bc-library", build_cache=recipe())
+        assert logical["base"]["entries"]
+        assert {p.relative_to(old).as_posix() for p in old.rglob("*") if p.is_file()} == (
+            set(logical["base"]["files"]) | {"package.json", "code.tcm"})
         stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
         assert stats["capture_references"] == 2 and stats["distinct_capture_records"] == 1
-        assert IndexedLibrary(direct).unified_document() == json.loads((old / "package.json").read_bytes())
         with monkeypatch.context() as patch:
-            patch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("format switch launched producer"))
+            patch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("shared recipe launched producer"))
+            result = export_indexed_library(app, direct, source_root=src, arch=["x64"], build_cache=recipe())
+            assert result == IndexedLibrary(direct).document == IndexedLibrary(old).document
             back = ti.aot.export_package(app, tmp_path / "back", source_root=src, arch=["x64"],
-                                         artifact_format="unified-bc-library", build_cache=recipe())
-            assert back == json.loads((old / "package.json").read_bytes())
-            assert export_indexed_library(app, tmp_path / "again", source_root=src, arch=["x64"],
-                                          build_cache=recipe()) == result
+                                         artifact_format="unified-bitcode-library", build_cache=recipe())
+            assert back == logical
+            patch.setattr(IndexedLibrary, "_entries", lambda *a, **kw: pytest.fail("expanded device records"))
+            inventory = ti.aot.export_package(app, tmp_path / "again", source_root=src, arch=["x64"],
+                                              artifact_format="unified-bc-library", build_cache=recipe(),
+                                              files_only=True)
+            assert "entries" not in inventory["base"]
+            assert inventory["base"]["files"] == logical["base"]["files"]
     finally:
         sys.modules.pop(module.stem, None)
+    # A legacy distribution is an input fixture, not a second producer.
+    import shutil
+    legacy = tmp_path / "legacy"
+    shutil.copytree(old, legacy, ignore=shutil.ignore_patterns("objects"))
+    (legacy / "package.json").write_text(json.dumps(IndexedLibrary(old).unified_document()))
     new = tmp_path / "new"
-    publish_indexed_library(old, new)
+    publish_indexed_library(legacy, new)
     script = """
 from pathlib import Path
 import sys
@@ -457,7 +468,7 @@ with Runtime("cpu") as rt, load_package(rt, Path(sys.argv[2])) as package:
 assert not {"taichi_forge", "taichi_forge_build"} & sys.modules.keys()
 """
     path = Path(taichi_forge_runtime.__file__).resolve().parent.parent
-    for package in (old, new, direct):
+    for package in (legacy, old, new, direct):
         subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script, str(path), str(package)], check=True)
 
     discover = """

@@ -239,10 +239,9 @@ def _worker(request):
         projection = _Projection(directory, Path(request["staging"]),
                                  cache_links=selection is None and cache is not None and cache.object_context is not None,
                                  previous=previous)
-        if "indexed" in request:
-            from taichi_forge_build._indexed import CaptureSlots
+        from taichi_forge_build._indexed import CaptureSlots
 
-            projection.capture_slots = CaptureSlots()
+        projection.capture_slots = CaptureSlots()
         try:
             manifest, documents = _export_package(
                 directory, declarations, source_root, (), "unified-bc-library", compilation,
@@ -261,8 +260,7 @@ def _worker(request):
         if cache is not None and cache.object_context is not None:
             counts = compilation.module._aot_builder._streaming_export_statistics()
             counts.update(preflight_seconds=preflight - start, compile_and_seal_seconds=time.perf_counter() - preflight)
-            if "indexed" in request:
-                counts.update(projection.capture_slots.statistics())
+            counts.update(projection.capture_slots.statistics())
             counts["unified_archive_reuses"] = int(projection.reused)
             counts["entry_projection_reuses"] = cache.entry_projection_hits
             counts["entry_projection_records"] = len(cache.entry_projections)
@@ -350,15 +348,11 @@ def _worker(request):
         if host_queries is not None:
             statistics["host_queries"] = host_queries.record
         (directory.parent / "portable-statistics.json").write_bytes(_bytes(statistics))
-    if "indexed" in request:
-        from taichi_forge_build._indexed import write_production_index
+    from taichi_forge_build._indexed import write_production_index
 
-        # The worker owns the live declarations. Move only the descriptor
-        # across the process boundary, never an expanded portable view.
-        del manifest["frontend_target"]
-        write_production_index(projection.staging, manifest, *request["indexed"])
-    else:
-        (directory / "view.json").write_bytes(_bytes(manifest))
+    # Full exports and private relink inputs share one representation.
+    del manifest["frontend_target"]
+    write_production_index(projection.staging, manifest, request["targets"], request["capabilities"])
     if log:
         log.finish()
 
@@ -780,13 +774,10 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
 
 
 def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None,
-                   files_only=False, indexed=False):
+                   files_only=False):
     from taichi_forge._lib import core
     from taichi_forge_build import FrozenBuildCache
-    from taichi_forge_build._digests import file_digest
-    from taichi_forge_build._frozen import manifest_for_files
     from taichi_forge_build._build_log import build_log
-    from taichi_forge_runtime.aot._package_manifest import encode_manifest
     from ._package import PackageExportError, _publish_package
     from ._package_sources import package_roots
 
@@ -819,7 +810,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
         # One recipe can request different roots, targets or compiler settings.
         build_cache = frozen.producer_cache
         restored = frozen.restore_unified_export(output, root_files, targets, capability_sets, options,
-                                                 files_only=files_only, indexed=indexed)
+                                                 files_only=files_only, indexed=True)
         if restored is not None:
             if log:
                 log.finish()
@@ -829,7 +820,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
     with tempfile.TemporaryDirectory(prefix=".forge-unified-build-", dir=output.parent) as temporary:
         workspace = Path(temporary)
         request = dict(directory=str(workspace), compiler=core.__file__, options=options,
-                       roots=root_files,
+                       roots=root_files, targets=targets, capabilities=capability_sets,
                        source_root=str(Path(source_root).resolve()) if source_root else None,
                        cache=str(Path(build_cache).resolve()) if build_cache is not None else None)
         if frozen is not None:
@@ -838,8 +829,6 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             request["toolchain_files"] = source_records(frozen.memo)
         if numerical_slice is not None:
             request["numerical_slice"] = numerical_slice
-        if indexed:
-            request["indexed"] = [targets, capability_sets]
         request_path = workspace / "request.json"
         env = os.environ.copy()
         if frozen is not None:
@@ -870,16 +859,8 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 result.check_returncode()
             if log:
                 log.stage("publish package and cache")
-            if indexed:
-                document = json.loads((staging / "package.json").read_bytes())
-                digest = document["tcm_sha256"]
-            else:
-                base = json.loads((workspace / "portable" / "view.json").read_bytes())
-                del base["frontend_target"]
-                digest = file_digest(staging / "code.tcm")
-                document = dict(kind="forge_unified_definition_library", version=2, base=encode_manifest(base),
-                                targets=targets, target_capabilities=capability_sets, tcm_sha256=digest)
-                (staging / "package.json").write_bytes(_bytes(document))
+            document = json.loads((staging / "package.json").read_bytes())
+            digest = document["tcm_sha256"]
             complete = True
             _publish_package(staging, output)
             if build_cache is not None:
@@ -891,4 +872,4 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 shutil.rmtree(staging)
     if log:
         log.finish()
-    return manifest_for_files(document) if files_only else document
+    return document
