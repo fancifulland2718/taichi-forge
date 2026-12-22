@@ -67,6 +67,68 @@ def test_torch_batch_rebinds_dense_arguments_and_releases_first_storage(monkeypa
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_shape_cache_rebinds_all_slots_and_guards_hits():
+    torch = _torch()
+    if not ti.interop.capabilities()["providers"]["torch_cuda"]["cached_array_shapes"]:
+        pytest.skip("requires native Torch CUDA layout support")
+
+    @ti.kernel
+    def assign(
+        src: ti.types.ndarray(ti.math.vec2, 1),
+        axis: ti.template(),
+        factor: ti.f32,
+        dst: ti.types.ndarray(ti.f32, 2),
+        bias: ti.i32,
+    ):
+        for i, j in dst:
+            dst[i, j] = factor * src[i * dst.shape[1] + j][axis] + bias + src.shape[0]
+
+    launch = ti.interop.launch_torch_batch
+    with torch.cuda.stream(torch.cuda.Stream()):
+        def call(rows, cols, n, axis, scale):
+            src = torch.arange(n * 2 + 2, device="cuda", dtype=torch.float32)[2:].view(n, 2)
+            out = torch.empty((rows, cols), device="cuda")
+            launch([(assign, (src, axis, scale, out, scale + 1))])
+            expected = scale * src[: rows * cols, axis] + (scale + 1) + n
+            torch.testing.assert_close(out, expected.view_as(out))
+            return src, out
+
+        src, out = call(4, 8, 32, 0, 2)
+        cached = assign._primal._torch_batch_layout.borrowed
+        assert cached.hits == 0
+        ref = weakref.ref(src)
+        del src, out
+        gc.collect()
+        assert ref() is None
+        call(4, 8, 32, 0, 3)
+        assert cached.hits == 1
+        call(8, 4, 32, 0, 2)
+        call(8, 4, 36, 0, 2)
+        src, out = call(8, 4, 36, 1, 4)
+        assert cached.hits == 1
+        old = out.clone()
+        with pytest.raises(TypeError, match="scalar"):
+            launch([(assign, (src, 1, 2.0, out, "bad"))])
+        torch.testing.assert_close(out, old)
+        w = torch.ones_like(out, requires_grad=True)
+        with ti.interop.torch_cuda_saved_values() as saved:
+            loss = (out * w).sum()
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            launch([(assign, (src, 1, 3.0, torch.from_dlpack(out), 7))])
+        with saved.consume():
+            (grad,) = torch.autograd.grad(loss, w)
+        torch.testing.assert_close(grad, old)
+        launch([(assign, (src, 1, 3.0, out, 7))])
+        torch.testing.assert_close(out, 3 * src[:32, 1].view_as(out) + 43)
+        assert cached.hits == 3
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    call(4, 8, 32, 0, 5)
+    current = assign._primal._torch_batch_layout.borrowed
+    assert current is not cached and current.hits == 0
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_torch_batch_strict_validation_precedes_submission():
     torch = _torch()
 

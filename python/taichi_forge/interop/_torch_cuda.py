@@ -58,6 +58,7 @@ def capabilities():
         "worker_handoff": True,
         "input_packing": True,
         "strided_torch_stages": True,
+        "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
         "forge_ndarray_export": _can_export(),
         "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
@@ -493,6 +494,9 @@ class _Layout:
             else:
                 raise TypeError(f"Unsupported Torch batch parameter {param.name}")
 
+        factory = getattr(_ti_core, "_TorchCudaArrayLayout", None)
+        self.borrowed = factory([slot[0] for _, slot, _ in self.arrays]) if factory and self.arrays else None
+
     def prepare(self, kernel, args, device, default, torch, ranges, scratch):
         if len(args) != len(kernel.arguments):
             raise TypeError(f"Expected {len(kernel.arguments)} arguments, got {len(args)}")
@@ -504,6 +508,7 @@ class _Layout:
             signature.append(kernel.mapper._make_cache_key(value))
         bindings = []
         noncompact = None
+        borrowed = self.borrowed if ranges is None else None
         for index, slot, dims in self.arrays:
             value = args[index]
             if isinstance(value, torch.Tensor):
@@ -525,6 +530,7 @@ class _Layout:
                 bindings.append((slot, value, shape[:rank]))
                 value.record_stream(default)
             elif isinstance(value, _DENSE_ARRAYS):
+                borrowed = None
                 _check_dense(value)
                 signature.append((kernel.mapper._make_cache_key(value.element_type), len(value.shape)))
                 bindings.append((slot, value, None))
@@ -551,6 +557,33 @@ class _Layout:
         copies = ()
         if noncompact:
             copies = _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges, scratch)
+        # The cached layout is only for direct compact Torch bindings.
+        # Recheck live protections before every bind, including cache hits.
+        if borrowed is not None and not copies:
+            arrays = []
+            prog = impl.get_runtime().prog
+            for slot, value, shape in bindings:
+                ptr, size = value.data_ptr(), value.nbytes
+                if _torch_saved._live:
+                    _torch_saved.check((ptr, ptr + size), prog, compiled, slot)
+                arrays.append((ptr, size, shape))
+            context = borrowed.bind(compiled, arrays)
+        else:
+            context = self._bind(compiled, bindings, ranges, noncompact)
+        for index, slot, kind in self.scalars:
+            value = args[index]
+            if kind == "real" and isinstance(value, (int, float)):
+                context.set_arg_float(slot, float(value))
+            elif kind == "signed" and isinstance(value, int):
+                context.set_arg_int(slot, value)
+            elif kind == "unsigned" and isinstance(value, int):
+                context.set_arg_uint(slot, value)
+            else:
+                raise TypeError(f"Invalid {kind} scalar at argument {index}")
+        return compiled, context, copies
+
+    @staticmethod
+    def _bind(compiled, bindings, ranges, noncompact):
         context = compiled.make_launch_context()
         for slot, value, shape in bindings:
             if shape is None:
@@ -569,17 +602,7 @@ class _Layout:
                 # Opaque arguments still conflict with every prior use.
                 write = not _torch_saved.read_only(impl.get_runtime().prog, compiled, slot)
                 ranges.append((ptr, ptr + size, write))
-        for index, slot, kind in self.scalars:
-            value = args[index]
-            if kind == "real" and isinstance(value, (int, float)):
-                context.set_arg_float(slot, float(value))
-            elif kind == "signed" and isinstance(value, int):
-                context.set_arg_int(slot, value)
-            elif kind == "unsigned" and isinstance(value, int):
-                context.set_arg_uint(slot, value)
-            else:
-                raise TypeError(f"Invalid {kind} scalar at argument {index}")
-        return compiled, context, copies
+        return context
 
 
 def launch_torch_batch(commands, *, pack_inputs=False):

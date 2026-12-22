@@ -1,14 +1,21 @@
 #include "taichi/python/export_torch_cuda.h"
 
 #ifdef TI_WITH_CUDA
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "taichi/analysis/graph_kernel_metadata.h"
 #include "taichi/analysis/range_dispatch.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/program/kernel.h"
+#include "taichi/program/launch_context_builder.h"
+#define TI_RUNTIME_HOST
+#include "taichi/program/context.h"
+#undef TI_RUNTIME_HOST
 #include "taichi/program/program.h"
 #include "taichi/python/dlpack_compat.h"
 #include "taichi/rhi/cuda/cuda_context.h"
@@ -82,6 +89,75 @@ py::object collective_write_slots(Program &program, Kernel &kernel) {
   return writes;
 }
 
+// Cache just the canonical shape bytes of the last all-Torch invocation.
+// Always create a fresh context with its own definition lease. The ordinary
+// setter generates the template with null pointers, before scalar binding.
+// This object never retains a Tensor, device address, context or Kernel.
+class TorchCudaArrayLayout {
+ public:
+  explicit TorchCudaArrayLayout(std::vector<int> slots) {
+    for (int index : slots) {
+      slots_.push_back({index});
+      data_.push_back({index, TypeFactory::DATA_PTR_POS_IN_NDARRAY});
+      grad_.push_back({index, TypeFactory::GRAD_PTR_POS_IN_NDARRAY});
+    }
+  }
+
+  using Binding = std::tuple<uintptr_t, uint64, std::vector<int64>>;
+
+  LaunchContextBuilder bind(py::object compiled,
+                            const std::vector<Binding> &arrays) {
+    if (arrays.size() != slots_.size() || arrays.empty())
+      throw py::value_error("Unexpected number of CUDA array arguments");
+    auto &kernel = compiled.cast<Kernel &>();
+    auto ctx = kernel.make_launch_context();
+    auto *buffer = ctx.get_context().arg_buffer;
+    bool hit = previous_ && previous_().is(compiled) &&
+               bytes_.size() == ctx.arg_buffer_size;
+    for (size_t i = 0; hit && i < arrays.size(); ++i)
+      hit = shapes_[i] == std::get<2>(arrays[i]);
+
+    if (hit) {
+      std::memcpy(buffer, bytes_.data(), bytes_.size());
+      ++hits_;
+    } else {
+      std::vector<std::vector<int64>> shapes;
+      for (size_t i = 0; i < arrays.size(); ++i) {
+        const auto &shape = std::get<2>(arrays[i]);
+        ctx.set_arg_external_array_with_shape(slots_[i], 0,
+                                              std::get<1>(arrays[i]), shape);
+        shapes.push_back(shape);
+      }
+      // Publish only after all ranks and indexing limits were checked.
+      py::weakref previous(compiled);
+      std::vector<char> bytes(buffer, buffer + ctx.arg_buffer_size);
+      shapes_ = std::move(shapes);
+      bytes_ = std::move(bytes);
+      previous_ = std::move(previous);
+    }
+    for (size_t i = 0; i < arrays.size(); ++i) {
+      const auto ptr = std::get<0>(arrays[i]);
+      ctx.array_ptrs[data_[i]] = reinterpret_cast<void *>(ptr);
+      ctx.array_ptrs[grad_[i]] = nullptr;
+      ctx.set_array_runtime_size(slots_[i], std::get<1>(arrays[i]));
+      ctx.set_array_device_allocation_type(
+          slots_[i], LaunchContextBuilder::DevAllocType::kCudaDevicePointer);
+    }
+    return ctx;
+  }
+
+  uint64 hits() const {
+    return hits_;
+  }
+
+ private:
+  uint64 hits_{0};
+  std::vector<std::vector<int>> slots_, data_, grad_;
+  std::vector<std::vector<int64>> shapes_;
+  std::vector<char> bytes_;
+  py::object previous_;
+};
+
 void check_torch_context(int ordinal) {
   void *current = nullptr;
   CUDADriver::get_instance().context_get_current(&current);
@@ -150,6 +226,10 @@ py::capsule cuda_array_capsule(Program &program, Ndarray &array, int ordinal) {
 }  // namespace
 
 void export_torch_cuda(py::module &m) {
+  py::class_<TorchCudaArrayLayout>(m, "_TorchCudaArrayLayout")
+      .def(py::init<std::vector<int>>())
+      .def("bind", &TorchCudaArrayLayout::bind)
+      .def_property_readonly("hits", &TorchCudaArrayLayout::hits);
   m.def("_torch_cuda_collective_write_slots", &collective_write_slots);
   m.def("_check_torch_cuda_context", &check_torch_context);
   m.def("_torch_cuda_array_capsule", &cuda_array_capsule);
