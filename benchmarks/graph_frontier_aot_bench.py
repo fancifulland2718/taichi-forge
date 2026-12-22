@@ -45,7 +45,10 @@ def produce(arch, path, compare=False, side=128, artifact=None, sm=None, workloa
 
         ops = kernels(side)
         schedule = list(range(7))
-        for mode in ("probe", "reader", "masked", "control", "hand"):
+        modes = ["probe", "reader", "masked", "control", "hand"]
+        if block_hand:
+            modes.append("hand_block")
+        for mode in modes:
             graph, _, _ = build(mode, ops, side, 16, schedule, 512, early_history=True,
                                 maskable=compare and mode in ("probe", "reader"))
             if mode in ("control", "hand"):
@@ -76,7 +79,7 @@ def produce(arch, path, compare=False, side=128, artifact=None, sm=None, workloa
 
 
 def _inputs(schedule, batches, batch_size):
-    patterns = dict(mixed=range(7), short=(0, 3, 4), long=(1, 2), empty=(0,))
+    patterns = dict(mixed=range(7), short=(0, 3, 4), long=(1, 2), empty=(0,), full=(3,), overflow=(4,))
     names = ("long", "empty", "mixed") if schedule == "shift" else (schedule,)
     groups = np.array_split(np.arange(batches), len(names))
     kinds = [np.resize(patterns[name], batch_size * len(group)) for name, group in zip(names, groups)]
@@ -95,8 +98,6 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, b
             if schedule != "mixed":
                 raise ValueError("The projected solver uses a fixed four-load cycle")
             modes = ["conditional", "auto", "hand"]
-            if b"execution:hand_block" in (path / "module" / "__content__").read_bytes().splitlines():
-                modes.append("hand_block")
             kinds = np.arange(batches * batch_size + 4) % 4
             groups = [np.arange(batches)]
             solutions = refs["solutions"]
@@ -113,12 +114,23 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, b
                           history=(4 * len(kinds),))
             keys = ("display.generation", "display.depth", "display.active", "display.status", "display.total")
             budget = 16
+        if b"execution:hand_block" in (path / "module" / "__content__").read_bytes().splitlines():
+            modes.append("hand_block")
         unobserved = set() if solve else {"control", "hand"}
         if only is not None:
             if only not in modes:
                 raise ValueError(f"Choose one of {modes} for this module")
             modes = [only]
         cases, reports = {}, {}
+        work = {}
+        if not solve:
+            # Reference work, independent of which path is actually recorded.
+            # Overflow stops after expanding the seed. At budget exhaustion
+            # the newly discovered last frontier is not processed.
+            expanded = (distance < history[:, :1]).sum(axis=1)
+            chosen = kinds[:batches * batch_size]
+            work = dict(expanded_items=int(expanded[chosen].sum()),
+                        fixed_scan_items=int(size * history[chosen, 0].sum()))
         begin = perf_counter_ns()
         rt = scope.enter_context(Runtime(arch))
         module = scope.enter_context(rt.load_module(str(path / "module")))
@@ -138,7 +150,7 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, b
             modes.append("baseline")
         print(json.dumps(dict(load_ms=(perf_counter_ns() - begin) / 1e6, schedule=schedule,
                               logical_levels=int(history[kinds[:batches * batch_size], 0].sum()),
-                              unrolled_levels=batches * batch_size * budget)))
+                              unrolled_levels=batches * batch_size * budget, **work)))
         for mode in reversed(modes) if reverse else modes:
             state = {}
             owner, entry = (previous, target) if mode == "baseline" else (module, mode)
@@ -245,9 +257,9 @@ if __name__ == "__main__":
     parser.add_argument("path", type=Path)
     parser.add_argument("--compare", action="store_true", help="Allow masked trials on eligible observed loops at export")
     parser.add_argument("--block-hand", action="store_true",
-                        help="Also export a specialized single-block CUDA solver including initialization")
+                        help="Also export a specialized CUDA block schedule for the solver or frontier")
     parser.add_argument("--side", type=int, default=128, help="Export grid dimension")
-    parser.add_argument("--schedule", choices=("mixed", "short", "long", "empty", "shift"), default="mixed")
+    parser.add_argument("--schedule", choices=("mixed", "short", "long", "empty", "full", "overflow", "shift"), default="mixed")
     parser.add_argument("--batches", type=int, default=19)
     parser.add_argument("--period", type=int, choices=(0, 1, 2, 4, 8, 16), default=8)
     parser.add_argument("--baseline", type=Path, help="Interleave a matching exported auto or probe plan")
@@ -263,9 +275,13 @@ if __name__ == "__main__":
         parser.error("At most three captures can be held until a batch finishes")
     if options.side < 4 or options.batches < 3:
         parser.error("Use a side of at least four and at least three batches")
-    if options.block_hand and (options.action != "produce" or options.arch != "cuda"
-                               or options.workload != "solve" or options.side not in (64, 128, 256, 512)):
-        parser.error("--block-hand requires CUDA solve export with side 64, 128, 256 or 512")
+    if options.block_hand:
+        if options.action != "produce" or options.arch != "cuda":
+            parser.error("--block-hand requires CUDA export")
+        if options.workload == "solve" and options.side not in (64, 128, 256, 512):
+            parser.error("Use solve side 64, 128, 256 or 512 for --block-hand")
+        if options.workload == "frontier" and not 16 < options.side <= 128:
+            parser.error("Use frontier side 17 to 128 for --block-hand")
     if options.action == "produce":
         if options.workload == "solve" and options.side % 2:
             parser.error("Use an even size for the projected solve")

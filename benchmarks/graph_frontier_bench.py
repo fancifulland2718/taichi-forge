@@ -61,6 +61,56 @@ def finish(generation: S, depth: S, active: S, status: S, history: V):
     generation[None] += 1
 
 
+@ti.func
+def visit_neighbors(distance: ti.template(), queue: ti.template(), counts: ti.template(),
+                    depth: ti.template(), limit: ti.template(), i: ti.i32, side: ti.template()):
+    size = ti.static(side * side)
+    current = depth[None] % 2
+    node = queue[size * current + i]
+    x, y = node // side, node % side
+    for dx, dy in ti.static(((1, 0), (-1, 0), (0, 1), (0, -1))):
+        if 0 <= x + dx < side and 0 <= y + dy < side:
+            adjacent = (x + dx) * side + y + dy
+            if ti.atomic_min(distance[adjacent], depth[None] + 1) == size:
+                slot = ti.atomic_add(counts[1 - current], 1)
+                if slot < limit[None]:
+                    queue[size * (1 - current) + slot] = adjacent
+
+
+@ti.func
+def publish_level(counts: ti.template(), depth: ti.template(), active: ti.template(),
+                  limit: ti.template(), status: ti.template()):
+    current = depth[None] % 2
+    counts[current] = 0
+    n = counts[1 - current]
+    active[None] = ti.min(n, limit[None])
+    status[None] = ti.cast(n > limit[None], ti.i32)
+    depth[None] += 1
+
+
+@ti.kernel
+def hand_block(distance: V, queue: V, counts: V, depth: S, active: S, limit: S, status: S,
+               side: ti.template(), budget: ti.template(), width: ti.template()):
+    # Specialized schedule for this bounded queue. The test and the
+    # publication are inlined; every lane reaches both barrier sites.
+    ti.loop_config(block_dim=width)
+    for lane in range(width):
+        turn = 0
+        while turn < budget:
+            live = active[None]
+            if not ti.simt.block.sync_all_nonzero(int(live > 0 and status[None] == 0)):
+                break
+            i = lane
+            while i < live:
+                visit_neighbors(distance, queue, counts, depth, limit, i, side)
+                i += width
+            ti.simt.block.sync()
+            if lane == 0:
+                publish_level(counts, depth, active, limit, status)
+            ti.simt.block.sync()
+            turn += 1
+
+
 def kernels(side, dynamic_range=False):
     size = side * side
 
@@ -94,26 +144,12 @@ def kernels(side, dynamic_range=False):
     def expand(distance: V, queue: V, counts: V, depth: S, active: S, limit: S, status: S):
         for i in range(active[None] if ti.static(dynamic_range) else size):
             if i < active[None] and status[None] == 0:
-                current = depth[None] % 2
-                node = queue[size * current + i]
-                x, y = node // side, node % side
-                for dx, dy in ti.static(((1, 0), (-1, 0), (0, 1), (0, -1))):
-                    if 0 <= x + dx < side and 0 <= y + dy < side:
-                        adjacent = (x + dx) * side + y + dy
-                        if ti.atomic_min(distance[adjacent], depth[None] + 1) == size:
-                            slot = ti.atomic_add(counts[1 - current], 1)
-                            if slot < limit[None]:
-                                queue[size * (1 - current) + slot] = adjacent
+                visit_neighbors(distance, queue, counts, depth, limit, i, side)
 
     @ti.kernel
     def advance(counts: V, depth: S, active: S, limit: S, status: S):
         if active[None] > 0 and status[None] == 0:
-            current = depth[None] % 2
-            counts[current] = 0
-            n = counts[1 - current]
-            active[None] = ti.min(n, limit[None])
-            status[None] = ti.cast(n > limit[None], ti.i32)
-            depth[None] += 1
+            publish_level(counts, depth, active, limit, status)
 
     return init, test, expand, advance
 
@@ -141,7 +177,12 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         sequence.dispatch(expand, distance, queue, counts, depth, active, limit, status)
         sequence.dispatch(advance, counts, depth, active, limit, status)
 
-    if mode in ("hand", "masked"):
+    if mode == "hand_block":
+        if ti.lang.impl.current_cfg().arch != ti.cuda or not 256 < size <= 16384:
+            raise ValueError("The hand frontier block requires CUDA and 257 to 16384 cells")
+        builder.dispatch(hand_block, distance, queue, counts, depth, active, limit, status,
+                         template_args={"side": side, "budget": budget, "width": 512 if size > 4096 else 256})
+    elif mode in ("hand", "masked"):
         for _ in range(budget):
             level(builder)
     else:
