@@ -380,6 +380,94 @@ def wide(x: ti.f64) -> ti.f64:
             assert "run producer worker" not in log
 
 
+def test_shared_formula_does_not_rebuild_peer_template_contexts(tmp_path, monkeypatch):
+    from taichi_forge.aot._package_declaration_replay import select
+    from taichi_forge_runtime.aot import Runtime, load_package
+    from taichi_forge_runtime.aot._package_manifest import decode_manifest
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    model = src / "neighbors.py"
+    monkeypatch.delitem(sys.modules, model.stem, raising=False)
+    source = """import taichi_forge as ti
+@ti.func
+def cap(x):
+    return ti.min(x, LIMIT)
+
+@ti.data_oriented
+class State:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.x = scope.field(ti.f32, shape=())
+
+    @ti.kernel
+    def predict(self) -> ti.f32:
+        return cap(self.x[None])
+
+    @ti.kernel
+    def mixed(self) -> ti.f32:
+        return cap(self.x[None]) + cap(0.5)
+
+    @ti.kernel
+    def add(self, peer: ti.template()):
+        self.x[None] += peer.x[None]
+
+    def update(self, peer: 'State'):
+        self.add(peer)
+
+@ti.data_oriented
+class Derived(State):
+    pass
+"""
+
+    def build(label, limit, *, change_peer=False):
+        text = source.replace("LIMIT", str(limit))
+        if change_peer:
+            text = text.replace("+= peer.x", "-= peer.x")
+        model.write_text(text)
+        dest = tmp_path / label
+        cache = tmp_path / ("fresh-" + label if label.startswith("clean") else "cache")
+        try:
+            ti.aot.export_package(importlib.import_module(model.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(model.stem, None)
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            host = package.module(model.stem)
+            for cls in (host.State, host.Derived):
+                a, b = cls(), host.State()
+                a.x[None], b.x[None] = 2.0, 0.5
+                assert a.predict() == limit
+                assert a.mixed() == limit + min(0.5, limit)
+                a.update(b)
+                assert a.x[None] == (1.5 if change_peer else 2.5)
+                assert b.x[None] == 0.5
+                b.update(b)
+                assert b.x[None] == (0.0 if change_peer else 1.0)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        if label == "seed":
+            records = json.loads((cache / "portable/declarations/latest.json").read_bytes())["resolved_sources"]
+            manifest = decode_manifest(json.loads((dest / "package.json").read_bytes())["base"])
+            assert select(records, [model.stem], [], src, manifest, helper="neighbors.cap")
+            # Even when the edited function has the same scalar ABI, an
+            # unproven peer tuple must force normal declaration resolution.
+            owners = manifest["function_entries"]["neighbors.State.add"]["owners"]
+            owners["neighbors.State"][0]["inputs"]["peer"] = "neighbors.Derived"
+            assert select(records, [model.stem], [], src, manifest, helper="neighbors.cap") is None
+        if label == "edit":
+            assert stats["reused_declaration_modules"] == [model.stem]
+            assert stats["unified_root_emissions"] == stats["sealed_caller_relinks"] == 1
+        if label == "peer":
+            assert "reused_declaration_modules" not in stats
+            assert stats["rebuilt_kernel"] == "neighbors.State.add"
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    build("seed", 1.0)
+    assert build("edit", 0.25) == build("clean", 0.25)
+    assert build("peer", 0.25, change_peer=True) == build("clean-peer", 0.25, change_peer=True)
+
+
 def test_method_scalar_projection_keeps_calling_convention_and_other_inputs():
     from taichi_forge_build._kernel_edits import source_bodies
 

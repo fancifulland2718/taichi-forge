@@ -98,6 +98,29 @@ def _formula_binding(node, namespace=None):
         return None  # Optional proof, never impose a new expression depth limit.
 
 
+def _peer_methods(module, schemas, definitions, function_inputs):
+    """Recognize bound template calls with their own separate owner contexts."""
+    methods = {(d["owner"], d["function_identity"]): d for d in definitions
+               if d.get("owner") and d.get("free_template")}
+    peers = {}
+    for owner in schemas:
+        identity = module + "." + owner
+        for call in function_inputs.get(identity, ()):
+            target = call["definition"]
+            method = methods.get((owner, target))
+            inputs = call["owner_inputs"]
+            # A free kernel or a field argument can add paths directly to
+            # the ordinary receiver witness. Keep discovery for those cases.
+            if (not method or method["node"] is not call["node"] or call["field_inputs"]
+                    or call["templates"] or call["resources"] or len(inputs) < 2
+                    or inputs.get(call["receiver"]) != identity or set(inputs) != set(method["function_templates"])):
+                return None
+            row = peers.setdefault(method["name"], dict(target=target, receiver=call["receiver"],
+                                                        parameters=list(method["function_templates"]), inputs=[]))
+            row["inputs"].append(inputs)
+    return peers
+
+
 def record_sources(sources, hosts, function_inputs, factory_calls, imported, inventory):
     """Index resolved schemas before the numerical pass projects or consumes them."""
     from taichi_forge_build._kernel_edits import dsl_modules
@@ -150,11 +173,13 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                 record["formulas"] = formulas
             if getattr(tree, "_package_owner_contexts", None):
                 record["contexts"] = tree._package_owner_contexts
-            if name in hosts and not any(function_inputs.get(name + "." + k) or factory_calls.get(name + "." + k)
-                                         for k in schemas):
+            if name in hosts and not any(factory_calls.get(name + "." + k) for k in schemas):
                 host, version, only, requirements = hosts[name]
-                if not host.uses_algorithms and not record.get("contexts"):
+                peers = _peer_methods(name, schemas, definitions, function_inputs)
+                if peers is not None and not host.uses_algorithms and not record.get("contexts"):
                     record["host"] = [host.names, host.offsets, version, only, requirements]
+                    if peers:
+                        record["peer_methods"] = peers
             records[name] = record
     return records
 
@@ -183,6 +208,21 @@ def select(records, modules, kernels, source_root, manifest, *, helper=None):
     selected = owner_sources(records, modules)
     if not selected:
         return None
+    # Only unchanged, separately bound peers can be left in the baseline.
+    # Match every published owner tuple, including inherited receivers.
+    peers = [(module, method, row) for module in modules
+             for method, row in selected[module].get("peer_methods", {}).items()]
+    for module, method, row in peers:
+        owner = module + "." + method.rsplit(".", 1)[0]
+        descriptor = manifest.get("function_entries", {}).get(row["target"], {})
+        cases = descriptor.get("owners", {}).get(owner, ())
+        published = sorted(tuple(sorted(case.get("inputs", {}).items())) for case in cases)
+        expected = sorted(tuple(sorted(inputs.items())) for inputs in row["inputs"])
+        if (descriptor.get("receiver") != row["receiver"] or descriptor.get("templates") != row["parameters"]
+                or any(not case.get("context") or case["values"] or case.get("resources") or case.get("fields")
+                       for case in cases)
+                or published != expected):
+            return None
     parsed = {}
     for kernel in kernels:
         name = source_module(manifest, kernel)
@@ -200,6 +240,8 @@ def select(records, modules, kernels, source_root, manifest, *, helper=None):
             return None
     missing = manifest["dependencies"]["missing_modules"]
     replay = dict(sources=selected, missing={k: missing[k] for k in modules if k in missing})
+    if peers:
+        replay["peers"] = [(name, method) for name, method, _ in peers]
     if helper:
         name, _, key = helper.rpartition(".")
         if key not in selected.get(name, {}).get("formulas", {}):
@@ -235,6 +277,7 @@ def declarations(inputs, cache, replay):
     """Refresh actual code and method resolution without scanning unrelated imports."""
     from ._package import _analyze
     from ._package_contexts import HostContexts
+    from taichi_forge_build._numerical_slice import SliceUnavailable
 
     files, namespaces, discovery, modules, imported, arch, roots, _ = inputs
     sources, local = [], {}
@@ -248,8 +291,6 @@ def declarations(inputs, cache, replay):
         schemas = json.loads(zlib.decompress(base64.b64decode(record["schemas"])), object_hook=_decode)
         sources.append((name, path, relative, text, tree, kind, schemas, definitions))
     if "formula" in replay:
-        from taichi_forge_build._numerical_slice import SliceUnavailable
-
         name, key = replay["formula"]
         current = local[name].get(key)
         expected = replay["sources"][name]["formulas"][key]
@@ -260,4 +301,20 @@ def declarations(inputs, cache, replay):
             base = local[module][original]
             definitions.append(dict(base, owner=owner, name=owner + "." + base["node"].name,
                                     inherited=True, requires_owner=False))
+    if replay.get("peers"):
+        from ._package_function_inputs import discover
+
+        # Resolve live descriptors through the normal template binder. Empty
+        # owner sets mark unselected methods without materializing their calls.
+        peers = [(name, method, replay["sources"][name]["peer_methods"][method]) for name, method in replay["peers"]]
+        templates = {row["target"]: dict(receiver=row["receiver"], owners={}) for _, _, row in peers}
+        calls, errors = discover(sources, imported, template_calls=templates)
+        if calls or errors:
+            raise SliceUnavailable("Unexpected template calls during declaration replay")
+        bound = {(name, d["name"]): d for name, *_, definitions in sources for d in definitions}
+        for name, method, row in peers:
+            definition = bound.get((name, method), {})
+            if (definition.get("function_identity") != row["target"]
+                    or list(definition.get("function_templates", ())) != row["parameters"]):
+                raise SliceUnavailable(f"Changed template binding in {name}.{method}")
     return sources, namespaces, discovery, modules, imported, HostContexts(imported), {}, {}, arch, roots
