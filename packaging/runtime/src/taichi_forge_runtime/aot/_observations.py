@@ -289,10 +289,46 @@ def _trial_plan(module, name, payload, inventory, arguments=None):
     return candidate
 
 
+def _guarded_conditionals(trial, payload, capture):
+    """Share only the validated ordinary iteration, never a gate-v1 packet."""
+    from ._plan import ExecutionPlan
+
+    if trial is None:
+        return None
+    candidate = json.loads(trial.to_json())
+    if any(op["kind"] == "while" for op in candidate["operations"]):
+        return None
+    # _trial_plan verified the repeated entry, all bindings and the
+    # separation proof. _outputs matched exactly one loop in both plans.
+    iteration = next(op for op in candidate["operations"] if op["entry"].startswith(_GUARDED_ENTRY))
+
+    def replace(plan):
+        doc = json.loads(plan.to_json())
+        loop = next(op for op in doc["operations"] if op["kind"] == "while")
+        # Each conditional turn already enters with a true predicate.
+        # Keep the initial check, exit boundary and original budget.
+        loop["body"] = [iteration]
+        return ExecutionPlan(doc["operations"], resources=doc.get("resources"),
+                             constraints=doc.get("constraints", []) + [candidate["constraints"][-1]])
+
+    return replace(payload), replace(capture)
+
+
+def _prepare_pair(module, payload, capture, capacity, shared, arrays):
+    call = module.prepare_execution(payload, shared)
+    try:
+        pool = _ObservationPool(module, capture, capacity, arguments=shared, arrays=arrays)
+    except BaseException:
+        call.close()
+        raise
+    return call, pool
+
+
 class ObservedGraph:
     """Prepared payload and capture calls sharing persistent public bindings."""
 
     def __init__(self, module, name, arguments, capacity):
+        from ._c_api import AotError
         from ._runtime import _dtype, _name
 
         _name(name)
@@ -324,19 +360,25 @@ class ObservedGraph:
         self._alternate = self._policy = None
         self._lock = threading.RLock()
         self._requested = False
-        self._payload = module.prepare_execution(payload, shared)
-        try:
-            self._pool = _ObservationPool(module, capture, capacity, arguments=shared, arrays=arrays)
+        pair = _guarded_conditionals(trial, payload, capture)
+        if pair is not None:
             try:
-                self._payload.initialize()
-                self._pool.initialize()
-                if trial is not None:
-                    self._prepare_trial(module, trial, capture, shared)
-            except BaseException:
-                self._pool.close()
-                raise
+                self._payload, self._pool = _prepare_pair(module, *pair, capacity, shared, arrays)
+            except AotError as error:
+                if error.code not in (-1, -11):
+                    raise
+                # Rejected before initialization. Release every partial
+                # frame and avoid retrying the same optional entry.
+                pair = trial = None
+        if pair is None:
+            self._payload, self._pool = _prepare_pair(module, payload, capture, capacity, shared, arrays)
+        try:
+            self._payload.initialize()
+            self._pool.initialize()
+            if trial is not None:
+                self._prepare_trial(module, trial, capture, shared)
         except BaseException:
-            self._payload.close()
+            self.close()
             raise
 
     def _prepare_trial(self, module, trial, capture, shared):

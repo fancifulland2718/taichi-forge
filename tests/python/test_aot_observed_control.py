@@ -465,3 +465,70 @@ def test_guarded_iteration_keeps_latch_for_body_predicate_access(tmp_path, monke
             assert run._alternate.info["launches"] == 1
             assert arrays["counter"].to_numpy().item() == 3
             assert arrays["checks"].to_numpy().item() == 4
+
+
+@pytest.mark.parametrize("failure", (None, -1, -11, -2))
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_guarded_conditionals_share_code_and_roll_back_before_initialization(tmp_path, monkeypatch, failure):
+    require_routes()
+    graph, args = _guarded_graph()
+    module = ti.aot.Module()
+    base, capture = module.add_observed_graph("step", graph)
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        arrays = _state(runtime, args)
+        prepare = loaded.prepare_execution
+        partial, originals = [], []
+
+        def record(plan, bindings, **kwargs):
+            doc = json.loads(plan.to_json())
+            loop = next((op for op in doc["operations"] if op["kind"] == "while"), None)
+            if loop is None:
+                return prepare(plan, bindings, **kwargs)
+            if len(loop["body"]) > 1:
+                originals.append(plan.to_json())
+                return prepare(plan, bindings, **kwargs)
+            entry, = loop["body"]
+            assert entry["entry"].startswith("__forge_aot_guarded_iteration_")
+            assert loop["max_iterations"] == 8 and not loop["condition"]
+            assert doc["constraints"][-1] == _observations._tail_separation(entry["arguments"])
+            if failure is not None and len(partial) == 2:
+                raise AotError("prepare", failure, "injected second slot failure")
+            call = prepare(plan, bindings, **kwargs)
+            partial.append(call)
+            return call
+
+        monkeypatch.setattr(loaded, "prepare_execution", record)
+        if failure == -2:
+            with pytest.raises(AotError, match="injected"):
+                loaded.prepare_observed_graph("step", arrays, capacity=2)
+            assert not originals and len(partial) == 2
+            assert all(call._handle is None for call in partial)
+            return
+
+        with loaded.prepare_observed_graph("step", arrays, capacity=2) as run:
+            assert arrays["starts"].to_numpy().item() == 0
+            if failure is None:
+                assert not originals and len(partial) == 3
+                assert run._capture_trial
+                monkeypatch.setattr(run._policy, "_order", (False,) * 12)
+            else:
+                assert run._policy is None and len(partial) == 2
+                assert all(call._handle is None for call in partial)
+                assert originals == [base.to_json(), capture.to_json(), capture.to_json()]
+            total = 0
+            for step, limit in enumerate((0, 1, 8, 11, 2, 0), 1):
+                arrays["limit"].fill(limit)
+                total += min(limit, 8)
+                if step % 2:
+                    run.submit().wait()
+                else:
+                    with run.submit(observations=True) as lease:
+                        assert run.read(lease) == {"before.starts": step, "observation.counter": min(limit, 8),
+                                                   "observation.total": total, "observation.hits": 16 * total}
+                assert arrays["starts"].to_numpy().item() == step
+                assert arrays["checks"].to_numpy().item() == total + step
+                assert arrays["predicate"].to_numpy().item() == (-7 if limit > 8 else 0)
+            assert run._payload.info["launches"] == 3
+            assert sum(s.call.info["launches"] for s in run._pool._slots) == 3
