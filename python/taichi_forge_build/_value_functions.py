@@ -187,12 +187,14 @@ def compile_values(request, table):
 
 
 def superseded_units(roots, imports, routes, implementations):
-    """A slot stays in caller IR. Its bytes can go only if every use is redirected."""
+    """Find slots fully served by the separately stored selected bodies."""
     redirected = defaultdict(set)
     for name, variants in implementations.items():
-        for abi, selected in variants.items():
+        for abi in variants:
             for slot, symbols in routes[name][abi].items():
-                if slot != selected:
+                # A newly joined caller may already import the selected digest.
+                # The loader uses the same value record even for that caller.
+                if symbols:
                     redirected[slot].update(symbols)
     if not redirected:
         return set()
@@ -211,6 +213,20 @@ def superseded_units(roots, imports, routes, implementations):
                     del redirected[slot]
     # A route without a matching import is not evidence for removal.
     return {slot for slot, users in redirected.items() if not users}
+
+
+def restore_direct_units(routes, implementations, archive, defaults):
+    """Retire an override when every surviving slot imports its selected digest."""
+    for name, variants in list(implementations.items()):
+        for abi, selected in list(variants.items()):
+            if routes[name][abi].keys() == {selected}:
+                # Its last old caller can disappear in a different module. The
+                # incoming slice need not contain the surviving caller's body.
+                if "code_units/" + selected + ".bc" not in archive.spans and selected not in defaults:
+                    defaults[selected] = archive.source.read("value_functions/" + selected + ".bc")
+                del variants[abi]
+        if not variants:
+            del implementations[name]
 
 
 def _copy_with_defaults(members, dst, retained, defaults):

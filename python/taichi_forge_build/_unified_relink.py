@@ -485,11 +485,12 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             source = current_deps if symbol in new_symbols else deps
             if symbol in source["imports"]:
                 imports[unit] = source["imports"][symbol]
-        from ._value_functions import superseded_units
+        from ._value_functions import restore_direct_units, superseded_units
 
         fresh, defaults = {}, {}
         if part.value_edits:
             fresh, defaults = part.value_edits.bind(manifest, getattr(part, "linked_value_types", {}), implementations)
+        restore_direct_units(routes, implementations, old.archive, defaults)
         retired = superseded_units(roots, imports, routes, implementations)
         _stage_units(old, part, (new_units | defaults.keys()) - retired, (old_units - live) | retired,
                      directory, defaults)

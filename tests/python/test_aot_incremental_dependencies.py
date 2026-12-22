@@ -596,6 +596,55 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
     assert selected["edited"] == selected["clean"] == {digest}
 
 
+def test_rejoining_callers_store_only_the_selected_body(tmp_path):
+    import zipfile
+
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
+
+    src = tmp_path / "src"
+    src.mkdir()
+    modules = ["gain_first", "gain_second"]
+    helper = "gain_ops.gain"
+    cache = tmp_path / "cache"
+
+    def build(label, offset, left, right):
+        (src / "gain_ops.py").write_text(
+            f"import taichi_forge as ti\n@ti.func\ndef gain(x):\n    return x + {offset}\n")
+        for module, use in zip(modules, [left, right]):
+            expr = "gain(x)" if use else "x - 1"
+            (src / (module + ".py")).write_text(
+                "import taichi_forge as ti\nfrom gain_ops import gain\n"
+                f"@ti.kernel\ndef run(x: ti.i32) -> ti.i32:\n    return {expr}\n")
+        out = tmp_path / label
+        export_indexed_library(modules, out, source_root=src, arch=["x64"], build_cache=cache,
+                               distribution=dict(name="gain", default=modules[0], exports=modules))
+        lib = open_indexed_library(out)
+        users = {m + ".run" for m, active in zip(modules, [left, right]) if active}
+        assert set(lib.consumers(helper)) == users
+        calls = [call for name in users for row in lib.implementations(name).values() for call in row["calls"]]
+        selected, = {call["selected"] for call in calls}
+        slots = {call["original"] for call in calls}
+        with zipfile.ZipFile(out / "code.tcm") as archive:
+            copies = [p for p in archive.namelist() if p.endswith("/" + selected + ".bc")]
+            assert len(copies) == 1
+            assert all(lib.storage(name)["units"][selected] == copies[0] for name in users)
+            assert not any("code_units/" + slot + ".bc" in archive.namelist() for slot in slots - {selected})
+            assert bool(json.loads(archive.read("value_implementations.json"))) == (slots != {selected})
+        with Runtime("cpu") as rt, load_package(rt, out) as package:
+            for module, active in zip(modules, [left, right]):
+                assert package.module(module).run(5) == (5 + offset if active else 4)
+        return slots, selected
+
+    first, _ = build("original", 1, True, False)
+    _, new = build("edit", 2, True, False)
+    assert build("join", 2, True, True) == (first | {new}, new)
+    assert build("leave", 2, False, True) == ({new}, new)
+    build("next", 3, False, True)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
+
+
 def test_retiring_a_typed_body_requires_every_importing_symbol():
     from taichi_forge_build._value_functions import superseded_units
 
