@@ -47,6 +47,74 @@ def _external_reader(loaded, source, n):
     )
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_repeated_group_request_still_allocates_each_root(tmp_path, monkeypatch):
+    from taichi_forge.aot._component import Component, DenseField, Dimension
+
+    @ti.data_oriented
+    class Pair:
+        def __init__(self):
+            self.n = 3
+            self.x, self.y = ti.field(ti.i32), ti.field(ti.i32)
+            for field in (self.x, self.y):
+                builder = ti.FieldsBuilder()
+                builder.dense(ti.i, self.n).place(field)
+                builder.finalize()
+
+        @ti.kernel
+        def step(self):
+            for i in range(self.n):
+                self.x[i] += 1
+                self.y[i] += 2
+
+        def record(self, builder):
+            builder.dispatch(self.step)
+
+    model = Pair()
+    env = Component(n=Dimension(), x=DenseField(ti.i32, ("n",), "left"),
+                    y=DenseField(ti.i32, ("n",), "right"))
+    module = ti.aot.Module()
+    env.compile_graph(model.record).export(module, "pair")
+    path = tmp_path / "pair.tcm"
+    module.archive(str(path))
+    with Runtime(ti.cfg.arch.name) as runtime, runtime.load_module(path) as loaded:
+        component = loaded.component("pair")
+        schemas = component.contract["groups"]
+        assert len(schemas) == 2 and schemas["left"] == schemas["right"]
+        api = runtime._api
+        api.load_dense_snode_groups()
+        call = api.call
+        requests = []
+
+        def track(function, *args):
+            if function is api.ti_create_dense_snode_group_ext:
+                requests.append(args[1:])
+                if len(requests) == 4:
+                    raise MemoryError("second root")
+            return call(function, *args)
+
+        monkeypatch.setattr(api, "call", track)
+        with component.instantiate({"n": 5}) as old:
+            old.initialize({"x": struct.pack("<i", 7) * 5}, zero=("y",))
+            with old.prepare() as reader:
+                before = set(runtime._resources)
+                with pytest.raises(MemoryError, match="second root"):
+                    component.instantiate({"n": 8})
+                assert set(runtime._resources) == before
+                with component.instantiate({"n": 8}) as fresh:
+                    fresh.initialize(zero=("x", "y"))
+                    with fresh.prepare() as other:
+                        other.run()
+                        reader.run()
+                    assert fresh.resource("x").read() == struct.pack("<i", 1) * 8
+                    assert fresh.resource("y").read() == struct.pack("<i", 2) * 8
+                assert old.resource("x").read() == struct.pack("<i", 8) * 5
+                assert old.resource("y").read() == struct.pack("<i", 2) * 5
+        assert not runtime._dense_layouts
+        assert len(requests) == 6 and requests[0] != requests[2] == requests[4]
+        for first, second in zip(requests[::2], requests[1::2]):
+            assert first[0] is second[0] and first[1] is second[1]
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_kernel_plan_after_last_close_rechecks_new_storage(tmp_path):
     from contextlib import closing

@@ -13,7 +13,8 @@ from ._runtime import NdArray, _Memory, _dtype, _shape, _write_native_shape
 class _DenseLayout:
     """Address-free native layout shared only within one runtime."""
 
-    def __init__(self, document):
+    def __init__(self, document, key=None):
+        self.key = key
         self.document = document
         self.size = json.loads(document)["root_size"]
 
@@ -61,13 +62,21 @@ class DenseSNodeGroup:
             raise TypeError("Dense group dimensions require explicit integer bindings")
         if not isinstance(schema, str):
             raise TypeError("Dense group schema must be serialized native schema JSON")
+        key = schema.encode("utf8"), json.dumps(dimensions).encode("utf8")
+        return cls._create(runtime, key)
+
+    def _new_root(self):
+        """Repeat the encoded request under the instance construction lock."""
+        return self._create(self._memory._runtime, self._memory.layout.key)
+
+    @classmethod
+    def _create(cls, runtime, key):
+        # The native compiler validates every complete request and allocates
+        # an independent zeroed root even when its layout is already live.
         with runtime._lock:
             runtime._check()
             api = runtime._api
             api.load_dense_snode_groups()
-            # Same complete key as the native layout compiler. Creation still
-            # validates the request and allocates an independent zeroed root.
-            key = schema.encode("utf8"), json.dumps(dimensions).encode("utf8")
             handle = api.call(api.ti_create_dense_snode_group_ext, runtime._handle, *key)
             memory = None
             try:
@@ -80,7 +89,7 @@ class DenseSNodeGroup:
                     api.call(query, runtime._handle, handle, C.byref(size), None)
                     buffer = C.create_string_buffer(size.value)
                     api.call(query, runtime._handle, handle, C.byref(size), buffer)
-                    layout = _DenseLayout(buffer.value)
+                    layout = _DenseLayout(buffer.value, key)
                     runtime._dense_layouts[key] = layout
                 memory = _GroupMemory._from_import(runtime, handle, layout.size)
                 memory.layout = layout

@@ -1101,11 +1101,18 @@ class ComponentInstance:
             raise
 
     def _allocate_groups(self, component, contract, runtime):
+        # Equal schema documents name exactly the same parameters. Their
+        # values are fixed for this instance only. Never reuse a root handle.
+        first = {}
         for name, schema in contract["groups"].items():
-            required = component._group_parameters[name]
-            self._groups[name] = runtime.dense_snode_group(
-                schema, {key: self._dimensions[key] for key in required}
-            )
+            if schema in first:
+                self._groups[name] = first[schema]._new_root()
+            else:
+                required = component._group_parameters[name]
+                self._groups[name] = runtime.dense_snode_group(
+                    schema, {key: self._dimensions[key] for key in required}
+                )
+                first[schema] = self._groups[name]
         return self._groups
 
     def _zero_private_arrays(self, names):
