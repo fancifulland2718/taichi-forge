@@ -138,7 +138,7 @@ struct PreparedDomainInstance final : RuntimeClient {
 };
 
 // Only the decoded document is independent of buffers, submissions and
-// backend admission. Its lifetime is bounded by the live module bindings.
+// backend admission. It holds no module, allocation or recording alive.
 struct ParsedExecutionPlan {
   std::string document;
   aot::ExecutionPlan plan;
@@ -1059,14 +1059,19 @@ class PreparedExecutionRegistry {
   }
   std::shared_ptr<const ParsedExecutionPlan> find_plan(
       AotModule *module, const char *text, std::size_t size) const {
-    // Reuse the module's existing live set, under the submission lock. No
-    // history of retired shapes or second index of owning strings is needed.
+    // A replacement may be constructed after its predecessor has closed.
+    // Match the entire document, even for equal-size plans of one module.
+    auto matches = [&](const auto &parsed) {
+      return parsed && parsed->document.size() == size &&
+             parsed->document.compare(0, size, text, size) == 0;
+    };
+    if (recent_module_ == module && matches(recent_plan_))
+      return recent_plan_;
     auto found = modules_.find(module);
     if (found != modules_.end()) {
       for (auto handle : found->second) {
         const auto &parsed = entries_.at(handle)->parsed;
-        if (parsed && parsed->document.size() == size &&
-            parsed->document.compare(0, size, text, size) == 0)
+        if (matches(parsed))
           return parsed;
       }
     }
@@ -1094,6 +1099,19 @@ class PreparedExecutionRegistry {
       remove_dependencies(handle, *entry);
       entries_.erase(handle);
       throw;
+    }
+    // Keep one decoded ordinary kernel plan per runtime across an empty
+    // live set. Auxiliary copies and domain initialization must not displace
+    // it. Publish only after successful binding and dependency registration.
+    if (!entry->domain && entry->parsed && entry->parsed != recent_plan_ &&
+        !entry->parsed->plan.storage_ring) {
+      const auto &ops = entry->parsed->plan.operations;
+      if (std::any_of(ops.begin(), ops.end(), [](const auto &op) {
+            return std::holds_alternative<aot::ExecutionPlan::Kernel>(op);
+          })) {
+        recent_module_ = entry->owner;
+        recent_plan_ = entry->parsed;
+      }
     }
     return handle;
   }
@@ -1247,6 +1265,10 @@ class PreparedExecutionRegistry {
     retire(resources_, resource, synchronize, instances_only);
   }
   void retire_module(AotModule *module) {
+    if (recent_module_ == module) {
+      recent_module_ = nullptr;
+      recent_plan_.reset();
+    }
     retire(modules_, module);
   }
   void clear(bool synchronize) {
@@ -1257,6 +1279,8 @@ class PreparedExecutionRegistry {
     if (synchronize && !entries_.empty() &&
         runtime_.runtime_fault_domain()->backend_calls_safe())
       runtime_.wait();
+    recent_module_ = nullptr;
+    recent_plan_.reset();
     modules_.clear();
     memories_.clear();
     resources_.clear();
@@ -1334,6 +1358,8 @@ class PreparedExecutionRegistry {
     entry.external_resources.clear();
   }
   Runtime &runtime_;
+  AotModule *recent_module_{nullptr};
+  std::shared_ptr<const ParsedExecutionPlan> recent_plan_;
   std::unordered_map<TiPreparedExecution, std::unique_ptr<PreparedExecution>>
       entries_;
   std::unordered_map<AotModule *, std::unordered_set<TiPreparedExecution>>

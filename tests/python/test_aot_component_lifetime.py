@@ -47,6 +47,54 @@ def _external_reader(loaded, source, n):
     )
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_kernel_plan_after_last_close_rechecks_new_storage(tmp_path):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import AotError, ExecutionPlan
+
+    @ti.kernel
+    def add(src: ti.types.ndarray(ti.i32, 1), dst: ti.types.ndarray(ti.i32, 1)):
+        for i in src:
+            dst[i] = src[i] + 1
+
+    artifact = ti.aot.Module()
+    artifact.add_kernel(add)
+    path = tmp_path / "replace.tcm"
+    artifact.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    def plan(src, dst):
+        return ExecutionPlan(
+            [dict(kind="kernel", entry="add", arguments=[src, dst])],
+            constraints=[dict(kind="disjoint", left="x", right="y")],
+        )
+
+    forward, reverse = plan("x", "y"), plan("y", "x")
+    assert len(forward.to_json()) == len(reverse.to_json())
+    with Runtime(arch) as runtime:
+        for _ in range(2):
+            with runtime.load_module(path) as module:
+                baseline = set(runtime._resources)
+                for n, recipe in ((3, forward), (11, forward), (5, reverse), (7, forward)):
+                    with closing(runtime.ndarray("i32", n)) as x, closing(runtime.ndarray("i32", n)) as y:
+                        x.write(struct.pack("<i", 10) * n)
+                        y.write(struct.pack("<i", 20) * n)
+                        with pytest.raises(AotError, match="disjoint|overlap"):
+                            module.prepare_execution(recipe, dict(x=x, y=x))
+                        with closing(runtime.ndarray("f32", n)) as wrong:
+                            with pytest.raises(AotError, match="dtype"):
+                                module.prepare_execution(recipe, dict(x=x, y=wrong))
+                        with module.prepare_execution(recipe, dict(y=y, x=x)) as call:
+                            call.initialize()
+                            call.run()
+                        a, b = (10, 11) if recipe is forward else (21, 20)
+                        assert x.read() == struct.pack("<i", a) * n
+                        assert y.read() == struct.pack("<i", b) * n
+                    assert set(runtime._resources) == baseline
+            assert not runtime._resources
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_plan_array_slots_keep_names_and_independent_shapes(tmp_path, monkeypatch):
     from contextlib import ExitStack, closing
