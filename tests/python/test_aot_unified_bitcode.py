@@ -1094,6 +1094,30 @@ def test_small_unit_blocks_keep_insertions_local_and_aliases_unique():
     assert len(after - groups()) <= 1
 
 
+def test_damaged_baseline_recovers_only_requested_intact_roots(tmp_path):
+    import os
+    from contextlib import ExitStack
+    from taichi_forge.aot._unified_package import _packed_root_recovery
+    from taichi_forge.aot._unified_unit_blocks import block_name, stripe_units
+
+    units = [b"BC\xc0\xde" + bytes([n]) * 1400 for n in range(5)]
+    rows = [(hashlib.sha256(raw).hexdigest(), len(raw)) for raw in units]
+    groups = [rows[:2], rows[2:]]
+    damaged = tmp_path / "old.tcm"
+    with zipfile.ZipFile(damaged, "w") as archive:
+        archive.writestr("unified_llvm.json", json.dumps(dict(version=3, unit_blocks=groups)))
+        # First block gone, second block still has valid ZIP size and CRC.
+        archive.writestr(block_name(groups[1]), stripe_units([units[2], units[3][:-1] + b"x", units[4]]))
+    (tmp_path / "baseline-path").write_bytes(os.fsencode(damaged))
+    with ExitStack() as files:
+        recover = _packed_root_recovery(tmp_path, files)
+        for number in (0, 3, 2):
+            recover(json.dumps(dict(unit=rows[number][0])))
+    saved = tmp_path / "relinked"
+    assert {path.name: path.read_bytes() for path in saved.iterdir()} == {rows[2][0]: units[2]}
+    assert not (tmp_path / "baseline-members.index").exists()
+
+
 def test_slice_cache_restores_packed_units_without_authorizing_archive_reuse(tmp_path):
     from types import SimpleNamespace
     from taichi_forge.aot._unified_package import _record_leaf_cache, _restore_leaf_cache, _reuse_archive
@@ -2263,7 +2287,14 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
             0 if name in ("cold", "fresh") else 2 if name == "warm" else 1)
         assert record["produce"]["unified_archive_reuses"] == int(name == "warm")
         with zipfile.ZipFile(output / "code.tcm") as archive:
-            unit_count = sum(key.startswith("code_units/") for key in archive.namelist())
+            # Capture statistics count logical units even when several roots
+            # share a compressed record. Each root must have exactly one home.
+            index = json.loads(archive.read("unified_llvm.json"))
+            digests = [k[11:-3] for k in archive.namelist() if k.startswith("code_units/")]
+            digests.extend(key for group in index.get("unit_blocks", ()) for key, _ in group)
+            unit_count = len(digests)
+            assert len(set(digests)) == unit_count
+            assert set(index["entries"].values()) <= set(digests)
         referenced = record["produce"]["unified_referenced_units"]
         if name in ("warm", "recapture"):
             assert referenced == unit_count

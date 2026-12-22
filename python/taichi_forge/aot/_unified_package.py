@@ -17,6 +17,7 @@ import tempfile
 import time
 import warnings
 import zipfile
+import zlib
 
 
 def _bytes(value, *, sort_keys=False):
@@ -256,6 +257,9 @@ def _worker(request, *, previous_declarations=None):
             from ._package_helper_relink import HelperRelinker
             proofs = previous.get("value_proofs") if selection is not None and previous else None
             cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files, value_proofs=proofs)
+            bodies = directory.parent / "bodies"
+            if (bodies / "baseline-path").is_file():
+                cache.recover_root = _packed_root_recovery(bodies, files)
         # The incremental linker consumes this slice and publishes a complete
         # library. Its temporary archive never becomes a whole-library baseline.
         projection = _Projection(directory, Path(request["staging"]),
@@ -435,7 +439,6 @@ def _write_table(archive, name, data):
     the low bits of those keys as stable boundaries, even after insertion or
     removal. Resetting the deflate window does not alter the logical member.
     """
-    import zlib
     from taichi_forge_build._indexed import deflate_table
 
     if len(data) < 32 * 1024 or len(data) >= zipfile.ZIP64_LIMIT // 2:
@@ -754,6 +757,44 @@ def _pin_baseline(archive, expected, workspace):
     (workspace / "bodies" / "baseline-members.index").unlink(missing_ok=True)
     snapshot.unlink(missing_ok=True)
     return False
+
+
+def _packed_root_recovery(bodies, files):
+    """Offer a verified root to the native closure check when the whole archive no longer matches."""
+    from ._unified_unit_blocks import block_name, index_blocks, unpack_units, verify_unit
+
+    unreadable = (OSError, KeyError, TypeError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error)
+    # This archive can locate bytes only. Never borrow its slots, compressed
+    # records or membership proofs. Helpers still have individual members.
+    try:
+        path = os.fsdecode((bodies / "baseline-path").read_bytes())
+        archive = files.enter_context(zipfile.ZipFile(path))
+        groups = json.loads(archive.read("unified_llvm.json"))["unit_blocks"]
+        packed = {}
+        for group in groups:
+            try:
+                packed.update(index_blocks(archive, {"unit_blocks": [group]}))
+            except unreadable:
+                continue  # A missing block need not invalidate its neighbours.
+    except unreadable:
+        return None
+    if not packed:
+        return None
+
+    def recover(native):
+        try:
+            digest = json.loads(native)["unit"]
+            if digest in packed:
+                group, _ = packed.pop(digest)
+                lanes = unpack_units(group, archive.read(block_name(group)))
+                data = verify_unit(digest, lanes[digest])
+                target = bodies / "relinked"
+                target.mkdir(exist_ok=True)
+                (target / digest).write_bytes(data)
+        except unreadable:
+            pass  # An unreadable lane is an ordinary cache miss.
+
+    return recover
 
 
 def _save_retry(directory, workspace, cache, builder):

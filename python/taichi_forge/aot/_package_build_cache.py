@@ -451,6 +451,7 @@ class PackageBuildCache:
         self.entry_family_hits = 0
         self.capture_syntax = {}
         self.relinker = None
+        self.recover_root = None
         self.call_offsets = {}
         self.object_context = None
         self.native_context = None
@@ -534,6 +535,12 @@ class PackageBuildCache:
                 return None
         return value_digest((self.object_context, dependencies))
 
+    def _restore_native(self, builder, symbol, native, tree_ids=None):
+        if self.recover_root is not None:
+            self.recover_root(native)
+        restore = builder._restore_build_object
+        return restore(symbol, native, tree_ids) if tree_ids else restore(symbol, native)
+
     def restore_object(self, key, module):
         objects = self.previous.get("objects")
         if not isinstance(objects, dict) or key not in objects:
@@ -548,7 +555,7 @@ class PackageBuildCache:
                 return None  # Recompute aliases against this build's declarations.
         except (KeyError, TypeError, ValueError):
             return None
-        if not module._aot_builder._restore_build_object(symbol, native):
+        if not self._restore_native(module._aot_builder, symbol, native):
             return None
         # Aliases can extend the live manifest after this cache hit.
         from copy import deepcopy
@@ -973,8 +980,7 @@ class PackageBuildCache:
             except (KeyError, IndexError, AttributeError, EOFError, OSError, ValueError, TypeError,
                     zipfile.BadZipFile, zlib.error, TaichiCompilationError):
                 continue
-            restore = module._aot_builder._restore_build_object
-            if not (restore(symbol, native, tree_ids) if tree_ids else restore(symbol, native)):
+            if not self._restore_native(module._aot_builder, symbol, native, tree_ids):
                 continue
             if self.relinker and (facts.get("typed_leaves") or facts.get("method_units")):
                 self.relinker.retain(json.loads(native), self.previous, self.call_offsets,
@@ -1002,7 +1008,7 @@ class PackageBuildCache:
         if isinstance(record, dict):
             native = record.get("native")
             if (isinstance(native, str) and record.get("digest") == value_digest((key, native))
-                    and builder._restore_build_object(symbol, native, [tree])):
+                    and self._restore_native(builder, symbol, native, [tree])):
                 module._exported_kernels[symbol] = key
                 module._content.append("kernel:" + symbol)
                 self.objects[key] = record
