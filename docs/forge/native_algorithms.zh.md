@@ -667,6 +667,28 @@ Graph-owned indirect packet：finalizer 在一次 dispatch 中发布 count 与 g
 finalize 与首个 consumer 之间的普通标量和 ndarray dispatch。编译器能确定访问关系，
 且本次绑定证明中间写入与计数存储不重叠时，JIT 可省略准备调度。把写入改绑到
 计数存储或重叠视图时恢复准备。启用 telemetry 或无法确定绑定关系时使用保守录制。
+Vulkan JIT 使用默认策略时，`finalize_next()` 和首个有界消费者之间可以插入
+一个或多个 `observe`。这些操作只读取声明的标量并写入私有快照缓冲，发布时生成
+的间接参数仍然有效。快照仍在声明位置打包。后续用户调度可能改写数据，不能把
+前一份参数直接带过这个边界。比如两个有界消费者中间有一次观测，第二个消费者
+仍会准备自己的参数。负责重置和规范化源计数的动作也不会跨过观测提前读取。
+
+对于没有结构化控制、使用 Graph 自有间接参数且最多四个观测槽的合格录制，
+运行时可以把普通命令、间接调度和快照按原顺序录在一起。不采样时只移除打包命令。
+每个实际使用的采样槽可以各有一份录制，另有一份不采样录制，常驻开销可能增加。
+显式调度状态、大观测环、需要动态别名验证的替代路径或不满足条件的原生动作
+保留原执行方式。若要对照以前的相邻复用策略，在构造图之前设置
+`TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY=reuse_consecutive`。
+
+```sh
+python benchmarks/worklist_observed_pipeline_bench.py --samples 144
+python benchmarks/worklist_observed_pipeline_bench.py --schedule dense --exact 3 --tail 0
+```
+
+基准在设备上依次生成、处理、保存当前工作项。每批请求一份显示，另外保留
+`--exact` 份精确结果，再执行 `--tail` 步不采样。批末反序取回并检查所有代次。
+`p50` 和 `p95` 四列依次为每步提交、整批尾等待、整批取回和每步总时间，单位微秒。
+
 把 `worklist.next_extent.dispatch_state(block_dim)` 同时传给两端，
 仍是显式 packet publication 的兼容路线。CPU/CUDA 使用相同 source-level 组合但不消费该
 packet；CPU 使用 exact scheduler chunk，CUDA 则在所有受支持 driver 上使用 exact logical
