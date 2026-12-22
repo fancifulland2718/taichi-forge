@@ -6321,7 +6321,7 @@ def _snapshot_reads_only(ir, name):
 
 
 def _snapshot_scalar_phases(name, events, prove):
-    """Split an ordered Vulkan scalar only at proven complete definitions.
+    """Split an ordered private scalar only at proven complete definitions.
 
     A snapshot sees the preceding definition. A current reader (including a
     possible loop read) keeps that definition live even across a snapshot.
@@ -6381,7 +6381,11 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # invocation's allocation live. Track first use separately from liveness.
     first_use = {}
     non_readers = set()
-    phases = {name: [] for name in private} if vulkan_control and fresh is not None else {}
+    # Ordered solve conditions always execute. The branch itself is a
+    # barrier for every scalar it can touch, but unrelated scratch can
+    # have separate definitions on either side, including on CUDA.
+    ordered = any(getattr(node, "_ordered_condition", ()) for node in spec.structured_control_roots)
+    phases = {name: [] for name in private} if fresh is not None and (vulkan_control or ordered) else {}
     selectors = set()
     checked = {}
     uses = {}
@@ -6438,11 +6442,6 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # this selector, apart from observations after its full definition.
     if selectors:
         fresh.update(name for name in selectors if uses[name] == 1)
-    # Treat an ordered branch as one mandatory use of every argument
-    # in its checks, loops and arms. Only external single-definition
-    # chains may disappear. Never split reuse phases across this boundary.
-    if spec.max_structured_depth > 1:
-        phases.clear()
 
     # A producer must be the sole remaining use of each destination. Only
     # a proven snapshot-only reader can release its inputs. A second writer,
@@ -6510,7 +6509,9 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             required.update(arg.name for arg in dispatch.args if arg.name in private)
         else:
             skip.add(id(dispatch))
-    if len(skip) == len(records):
+    # An ordered solve and the selected arm remain even if every plain
+    # dispatch outside the branch only computes display data.
+    if len(skip) == len(records) and not ordered:
         return set()
     if fresh is not None:
         for key in skip:
@@ -15794,8 +15795,11 @@ class _GraphInstance:
             shared["snapshot_producer_skips"] = node.dispatch_count - payload.dispatch_count
             shared["variant_physical_dispatches"] = payload.physical_dispatch_count
             return node._include_other_cache(shared, stats)
-        payload = variants.get(node)
+        if node not in variants:
+            return stats
+        payload = variants[node]
         if payload is None:
+            stats["snapshot_producer_skips"] = node.dispatch_count if idle else 0
             return stats
         other = payload._selected_stats(diagnostic)
         if idle:

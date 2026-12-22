@@ -437,3 +437,126 @@ def test_ordered_idle_tail_preserves_late_alias_and_diagnostics(redeclare):
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("reader", ["display", "before", "after", "both", "arm", "previous", "partial", "effect"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_reused_display_scalar_around_ordered_condition(monkeypatch, reader):
+    @ti.kernel
+    def partial(x: S, score: S):
+        if x[None] > 0:
+            score[None] = x[None] ** 2
+
+    @ti.kernel
+    def publish(x: S, score: S, result: S):
+        score[None] = x[None] ** 2
+        result[None] += 7
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    b = ti.graph.GraphBuilder()
+    x, checks, status, result = [
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("x", "checks", "status", "result")
+    ]
+    pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
+    score = b.private_ndarray("score", ti.i32, ())
+    if reader == "previous":
+        b.observe(score, name="old")
+    b.dispatch(square_score, x, score)
+    b.observe(score, name="before")
+    if reader in ("before", "both"):
+        b.dispatch(use_old_flag, score, result)
+    cond, check, body, yes = [b.create_sequential() for _ in range(4)]
+    check.dispatch(evaluate_active, x, pred, checks, status)
+    body.dispatch(advance, x)
+    cond.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
+                    carried_state=(x,), max_iterations=2)
+    yes.dispatch(set_case, result, template_args=dict(delta=10))
+    if reader == "arm":
+        yes.dispatch(use_old_flag, score, result)
+    b.if_then_else(cond, yes, predicate=x)
+    if reader == "effect":
+        b.dispatch(publish, x, score, result)
+    else:
+        b.dispatch(partial if reader == "partial" else square_score, x, score)
+    b.observe(score, name="after")
+    if reader in ("after", "both"):
+        b.dispatch(use_old_flag, score, result)
+    b.dispatch(advance, x)
+    g = b.compile()
+    assert g._optional_snapshot_workspace == (reader == "display")
+    g._instance._fixed_runtime_args["score"].fill(12)
+    args = frame(0)
+    args["result"] = ti.ndarray(ti.i32, shape=())
+    args["result"].fill(0)
+    bound = g.bind(args)
+    held, total, old = [], 0, 12
+    for i, value in enumerate((5, 1, 6, 0, 3, 7, 1, 2)):
+        args["x"].fill(value)
+        if i == 2:
+            assert g.request_observation()
+            with pytest.raises(RuntimeError, match="alias|distinct|different"):
+                g.submit(dict(args, x=args["status"]), observations="requested")
+            assert g.latest_observation_stats()["request_pending"] and args["result"][None] == total
+        mode = (True, True, "requested", False, "requested", False, False, True)[i]
+        telemetry = "summary" if i == 5 else False
+        t = g.submit(bound if i % 2 else args, observations=mode, telemetry=telemetry)
+        t.wait()
+        terminal = max(0, value - 2)
+        first = value ** 2
+        last = first if reader == "partial" and not terminal else terminal ** 2
+        if reader in ("before", "both") or (reader == "arm" and terminal):
+            total += first
+        if reader in ("after", "both"):
+            total += last
+        total += 10 * bool(terminal) + 7 * (reader == "effect")
+        assert args["x"][None] == terminal - 1 and args["result"][None] == total
+        expected = dict(before=dict(score=first), after=dict(score=last))
+        if reader == "previous":
+            expected["old"] = dict(score=old)
+        old = last
+        omitted = sum(s.get("snapshot_producer_skips", 0) for s in g._graph_stats if isinstance(s, dict))
+        skipped = dict(g._instance._executable.last_skipped)
+        assert omitted == sum(node.dispatch_count - (payload.dispatch_count if payload else 0)
+                              for node, payload in skipped.items())
+        if mode is True:
+            held.append((t, expected))
+        elif i == 4:
+            assert g.poll_observations().values == expected
+        elif telemetry:
+            assert t.telemetry().regions[0].logical_iterations == 2
+        else:
+            assert omitted == {"display": 2, "before": 1, "after": 1}.get(reader, 0)
+        if i == 2:
+            assert g.latest_observation_stats()["request_pending"]
+            assert held[0][0].observations() == held[0][1]
+    g.close()
+    for t, expected in reversed(held):
+        assert t.observations() == expected
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_only_external_dispatches_are_snapshots():
+    b = ti.graph.GraphBuilder()
+    x, checks, status = [
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0) for name in ("x", "checks", "status")
+    ]
+    pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
+    score = b.private_ndarray("score", ti.i32, ())
+    cond, check, body, yes = [b.create_sequential() for _ in range(4)]
+    check.dispatch(evaluate_active, x, pred, checks, status)
+    body.dispatch(advance, x)
+    cond.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
+                    carried_state=(x,), max_iterations=2)
+    yes.dispatch(advance, x)
+    b.if_then_else(cond, yes, predicate=x)
+    b.dispatch(square_score, x, score)
+    b.observe(score)
+    g = b.compile()
+    assert g._optional_snapshot_workspace
+    a = frame(7)
+    g.submit(a, observations=False).wait()
+    assert a["x"][None] == 4 and a["checks"][None] == 3
+    assert g._instance._executable.last_skipped
+    assert g.submit(a).observations()["observation"]["score"] == 1
+    g.close()
