@@ -237,3 +237,39 @@ def test_saved_graph_nested_pack_write():
     torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.full_like(x, 2))
     g.run(frame)
     torch.testing.assert_close(t, torch.full_like(t, 9))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_graph_waits_for_consume_return_edge_after_last_unpack():
+    torch = _torch()
+
+    @ti.kernel
+    def publish(dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] = 7
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(publish, _arg("dst"))
+    graph = builder.compile()
+    a = ti.ndarray(ti.f32, 8192)
+    bound = graph.bind({"dst": a})
+    graph.submit(bound).wait()
+    a.fill(2)
+    worker = torch.cuda.Stream()
+    with torch.cuda.stream(worker), ti.interop.torch_cuda_access(a) as (target,):
+        x = torch.ones_like(target, requires_grad=True)
+        with ti.interop.torch_cuda_saved_values() as saves:
+            loss = (x * target).sum()
+    with pytest.raises(ValueError, match="after backward") as error:
+        with torch.cuda.stream(worker), saves.consume():
+            torch.cuda._sleep(2000000)
+            (grad,) = torch.autograd.grad(loss, x)
+            # Autograd released the pack, but the worker has yet to publish
+            # the return edge. A reentrant submission could race its reads.
+            with pytest.raises(RuntimeError, match="saved for backward"):
+                graph.submit(bound)
+            raise ValueError("after backward")
+    graph.submit(bound).wait()
+    torch.testing.assert_close(grad, torch.full_like(grad, 2))
+    torch.testing.assert_close(target, torch.full_like(target, 7))
+    assert error.value.args == ("after backward",)

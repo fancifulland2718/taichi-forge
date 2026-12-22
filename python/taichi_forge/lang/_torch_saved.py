@@ -165,15 +165,22 @@ class SavedValues:
         """
         from taichi_forge.interop._torch_cuda import torch_cuda_access
 
-        tensors = tuple(entry.tensor for entry in self._pending)
-        if pipeline is None:
-            handoff = torch_cuda_access(*tensors)
-        else:
-            # A staged backward must only read the saved inputs and
-            # produce fresh results. Grad accumulation is not implicit.
-            handoff = pipeline.access(reads=tensors)
-        with handoff:
-            yield
+        # Hold the interval registrations as well as the storage. Autograd
+        # can release a pack before a reentrant writer sees the return event.
+        pending = tuple(self._pending)
+        try:
+            tensors = tuple(entry.tensor for entry in pending)
+            if pipeline is None:
+                handoff = torch_cuda_access(*tensors)
+            else:
+                # A staged backward must only read the saved inputs and
+                # produce fresh results. Grad accumulation is not implicit.
+                handoff = pipeline.access(reads=tensors)
+            with handoff:
+                yield
+        finally:
+            # An exception traceback may retain this frame.
+            del pending
 
     def _pack(self, value):
         import torch
