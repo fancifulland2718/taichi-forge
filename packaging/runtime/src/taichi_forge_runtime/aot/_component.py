@@ -133,6 +133,23 @@ def _resource_source_index(sources):
     return result
 
 
+class _PhaseBindings:
+    """Project declarations once. Instance values, owners and extents stay live."""
+
+    def __init__(self, contract, plan):
+        names = set(plan.argument_names)
+        self.bindings = {symbol: binding for symbol, binding in contract["bindings"].items()
+                         if symbol in names}
+        self.values = {binding["name"]: contract["values"][binding["name"]]
+                       for binding in self.bindings.values() if binding["kind"] == "value"}
+        self.arguments = {name: spec for name, spec in contract["explicit"].items() if name in names}
+        self.resources = frozenset(binding["name"] for binding in self.bindings.values()
+                                   if binding["kind"] == "resource")
+        # Explicit arrays and native resources can alias a borrowed Field.
+        self.read_only_inputs = all(spec[0] not in ("ndarray", "acceleration_structure")
+                                    for spec in self.arguments.values())
+
+
 class Component:
     """Loaded component code and immutable compiler-produced resource facts.
 
@@ -675,6 +692,7 @@ class Component:
             }
             self._aliases = aliases
             self._member_requests = None
+            self._phase_bindings = {}
             source_facts = contract.get("compilation", {}).get("input_sources")
             self._resource_sources = None if source_facts is None else MappingProxyType(
                 _resource_source_index(source_facts))
@@ -744,14 +762,16 @@ class Component:
                 else self._initializer_plan if initialization else self._operation_plan(operation))
         if plan is None:
             raise ValueError("Component has no registered instance initializer")
-        contract = self._binding_contract
-        names = set(plan.argument_names)
-        return deepcopy(dict(
-            values={binding["name"]: contract["values"][binding["name"]]
-                    for symbol, binding in contract["bindings"].items()
-                    if symbol in names and binding["kind"] == "value"},
-            arguments={name: spec for name, spec in contract["explicit"].items() if name in names},
-        ))
+        phase = self._phase(plan)
+        return deepcopy(dict(values=phase.values, arguments=phase.arguments))
+
+    def _phase(self, plan):
+        # Only original component phases reach here, never a per-call
+        # workspace snapshot. Concurrent queries can compute the same facts.
+        phase = self._phase_bindings.get(plan)
+        if phase is None:
+            phase = self._phase_bindings.setdefault(plan, _PhaseBindings(self._binding_contract, plan))
+        return phase
 
     def _setup_plan(self, name):
         self._module._check()
@@ -1260,25 +1280,13 @@ class ComponentInstance:
         return all(use.domain is domain or (share and use.read_only) or not use.live()
                    for use in self._uses)
 
-    def _read_only_inputs(self, plan):
-        # External Field effects are compiler-proven at contract load. An
-        # explicit array or native resource might alias the same storage via
-        # another argument, so keep those calls on the original ordered path.
-        explicit = self._component._binding_contract["explicit"]
-        return all(explicit[name][0] not in ("ndarray", "acceleration_structure")
-                   for name in plan.argument_names if name in explicit)
-
     def _phase_inputs(self, plan):
         if not self._borrowed:
             return (), False
-        # Explicit resources could alias an input through a separate slot.
-        # Keep the whole input set and the original ordering in that case.
-        if not self._read_only_inputs(plan):
+        phase = self._component._phase(plan)
+        if not phase.read_only_inputs:
             return tuple(self._borrowed.values()), False
-        bindings = self._component._binding_contract["bindings"]
-        used = {bindings[name]["name"] for name in plan.argument_names
-                if name in bindings and bindings[name]["kind"] == "resource"}
-        return tuple(value for key, value in self._borrowed.items() if key in used), True
+        return tuple(value for key, value in self._borrowed.items() if key in phase.resources), True
 
     @staticmethod
     def _input_owners(inputs, execution_domain, read_only):
@@ -1448,13 +1456,11 @@ class ComponentInstance:
             entry=contract["name"],
         )
         values, bindings = dict(values or {}), dict(arguments or {})
-        names = set(plan.argument_names)
-        required_values = {binding["name"] for symbol, binding in contract["bindings"].items()
-                           if symbol in names and binding["kind"] == "value"}
-        if set(values) != required_values or set(bindings) != set(contract["explicit"]) & names:
+        phase = self._component._phase(plan)
+        if values.keys() != phase.values.keys() or bindings.keys() != phase.arguments.keys():
             raise ValueError("Component value/explicit argument inputs differ from its contract")
         for symbol, value in tuple(bindings.items()):
-            descriptor = contract["explicit"][symbol]
+            descriptor = phase.arguments[symbol]
             if descriptor[0] in ("ndarray", "acceleration_structure"):
                 # Resource type, runtime, dimensions and lifetime remain
                 # the existing native preparation contract's authority.
@@ -1464,16 +1470,14 @@ class ComponentInstance:
                 if descriptor[0] == "scalar"
                 else plan.value(self._component._module, symbol, value)
             )
-        for symbol, binding in contract["bindings"].items():
-            if symbol not in names:
-                continue
+        for symbol, binding in phase.bindings.items():
             kind, name = binding["kind"], binding["name"]
             if kind == "resource":
                 bindings[symbol] = self._resources[name]
             elif kind == "dimension":
                 bindings[symbol] = resolved[name]
             else:
-                schema = contract["values"][name]
+                schema = phase.values[name]
                 bindings[symbol] = (
                     plan.value(self._component._module, symbol, values[name])
                     if schema[2]
@@ -1556,9 +1560,7 @@ class ComponentInstance:
                     raise RuntimeError("State initialization requires closing prepared calls at a cold boundary")
                 if self._model_initialized and not reset:
                     raise ValueError("Component state is already initialized; use reset=True explicitly")
-                required = (set(self._resources) if finish else {
-                    binding["name"] for symbol, binding in component._binding_contract["bindings"].items()
-                    if symbol in plan.argument_names and binding["kind"] == "resource"})
+                required = self._resources.keys() if finish else component._phase(plan).resources
                 if not required <= self._initialized:
                     raise ValueError("Component resources require explicit consumer initialization before state initialization")
                 inputs, read_only = self._phase_inputs(plan)
