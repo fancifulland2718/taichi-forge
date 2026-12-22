@@ -263,6 +263,29 @@ For a known CUDA target, compare default bitcode with `--artifact cuda-cubin
 --sm 120` (replace 120 with the deployment capability). This requires
 ptxas and moves work to export. The binary has no implicit PTX fallback.
 
+### Combining the serial end of an iteration with its check
+
+Use the same observed Graph API. When a single condition kernel uses scalar
+i32 arrays and the last body kernel ends in a serial task, the exporter can
+combine the ordered pair in the private gated CUDA candidate. An initial
+parallel range stays separate. The first check runs outside the loop.
+Each executed iteration updates the state before checking once, including
+the last iteration at the budget. Inactive iterations leave the check
+counter untouched but still incur scheduling and gating costs.
+
+The combined kernel must remove one compiled task and preserve the earlier
+task types. The pair takes ordinary public arrays. Distinct symbols need
+distinct owned storage at prepare time. Aliases, imports and uncertain
+separation retain the original conditional path. Explicit compile overrides,
+task policies, multiple condition kernels, labels and unknown effects retain
+separate dispatches. Hand schedules, fixed choices and the two public plans
+are unchanged. Older consumers can ignore the private candidate.
+
+For CUDA binaries and PTX the benchmark reports gated task entries and code
+bytes. Entries can be shared, so these counts do not measure driver submissions.
+The number of prepared frames and snapshot slots is unchanged. Include their
+preparation cost when comparing short runs.
+
 ## Native graph boundary
 
 Native graph support is intentionally narrow:

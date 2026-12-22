@@ -49,9 +49,18 @@ def produce(arch, path, compare=False, side=128, artifact=None, sm=None, workloa
             else:
                 module.add_observed_graph(mode, graph)
     module.save(str(path / "module"))
-    print(json.dumps(dict(export_ms=(perf_counter_ns() - begin) / 1e6,
-                          bytes=sum(f.stat().st_size for f in (path / "module").rglob("*") if f.is_file()),
-                          plans=len(module._execution_plans), kernels=len(module._exported_kernels))))
+    stats = dict(export_ms=(perf_counter_ns() - begin) / 1e6,
+                 bytes=sum(f.stat().st_size for f in (path / "module").rglob("*") if f.is_file()),
+                 plans=len(module._execution_plans), kernels=len(module._exported_kernels))
+    if artifact in ("cuda-cubin", "cuda-ptx"):
+        # Count compiled entry points once per artifact. The masked loop
+        # also launches its latch on each iteration, even after early exit.
+        metadata = json.loads((path / "module" / "aot_metadata.json").read_bytes())
+        gated = [item["value"] for item in metadata["cuda_artifacts"]
+                 if item["key"].startswith("__forge_aot_gated_kernel_")]
+        stats["gated_code_bytes"] = sum(item["size"] for item in gated)
+        stats["gated_task_entries"] = sum(len(item["entry_names"]) for item in gated)
+    print(json.dumps(stats))
     if workload == "solve":
         history, solutions = zip(*(reference(load, side, 8) for load in loads))
         np.savez(path / "expected.npz", history=history, solutions=solutions, loads=loads)
