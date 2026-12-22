@@ -392,6 +392,80 @@ def wide(x: ti.f64) -> ti.f64:
             assert "full declaration scope" not in log
 
 
+def test_active_route_proof_requires_the_same_caller_abi_and_unit():
+    from types import SimpleNamespace
+    from taichi_forge_build._helper_relink import _applied_calls
+
+    def view(implementations, routes):
+        files = {"value_implementations.json": json.dumps(implementations),
+                 "value_routes.json": json.dumps({"lib.cap": routes})}
+        archive = SimpleNamespace(source=SimpleNamespace(read=files.__getitem__))
+        return SimpleNamespace(index={"version": 5}, archive=archive)
+
+    original = view({"lib.cap": {"f32": "updated"}}, {"f32": {"base": ["one", "two"]}, "f64": {"wide": ["one"]}})
+    mapping = {"one": "a", "two": "b"}
+    routes = {"f32": {"updated": ["a", "b"]}, "f64": {"wide": ["a"]}}
+    assert _applied_calls(original, view({}, routes), mapping) == {"one": {"lib.cap"}, "two": {"lib.cap"}}
+    del routes["f64"]
+    assert _applied_calls(original, view({}, routes), mapping) == {"two": {"lib.cap"}}
+    for fresh in ({"f32": {"base": ["b"]}}, {"f64": {"updated": ["b"]}}, {"f32": {"updated": ["a"]}}, {}):
+        assert not _applied_calls(original, view({}, fresh), mapping)
+
+
+def test_caller_edit_uses_the_active_bound_implementation(tmp_path, monkeypatch, capfd):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    path = src / "active_bound.py"
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+    source = """import taichi_forge as ti
+@ti.func
+def cap(x):
+    return ti.min(x, LIMIT)
+
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.x = scope.field(ti.f32, shape=())
+
+    @ti.kernel
+    def changed(self) -> ti.f32:
+        return cap(self.x[None]) + OFFSET
+
+    @ti.kernel
+    def retained(self) -> ti.f32:
+        return cap(self.x[None]) + cap(0.5)
+"""
+    cache = tmp_path / "cache"
+    for label, limit, offset in (("seed", 1.0, 0.0), ("edit", 0.25, 0.0), ("caller", 0.25, 1.0),
+                                 ("next", 0.75, 1.0), ("back", 0.75, 0.0), ("restore", 1.0, 0.0)):
+        path.write_text(source.replace("LIMIT", str(limit)).replace("OFFSET", str(offset)))
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        log = capfd.readouterr().err
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model()
+            model.x[None] = 2.0
+            assert model.changed() == limit + offset
+            assert model.retained() == limit + min(limit, 0.5)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        if label in ("caller", "back"):
+            assert "rebuilding public root" not in log
+            assert stats["rebuilt_kernel"] == "active_bound.Model.changed"
+            assert stats["unified_root_emissions"] == 1
+        elif label != "seed":
+            assert stats["value_function_emissions"] == 1
+            assert stats["unified_root_emissions"] == 0
+
+
 def test_value_routes_require_complete_caller_replacement():
     from taichi_forge_build._helper_relink import unreferenced_helpers
 

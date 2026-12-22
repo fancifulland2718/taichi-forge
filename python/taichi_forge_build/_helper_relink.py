@@ -219,11 +219,43 @@ def _match_dispatch(old, part, mapping):
     return targets
 
 
-def _entry_dependencies(entry, helpers):
+def _applied_calls(old, part, mapping):
+    """Match a fresh caller to the typed implementation selected at load time."""
+    if old.index["version"] != 5 or part.index["version"] != 5:
+        return {}
+    active = json.loads(old.archive.source.read("value_implementations.json"))
+    if not active or json.loads(part.archive.source.read("value_implementations.json")):
+        return {}
+    previous = json.loads(old.archive.source.read("value_routes.json"))
+    current = json.loads(part.archive.source.read("value_routes.json"))
+
+    def calls(routes, implementations):
+        result = defaultdict(list)
+        for abi, units in routes.items():
+            for unit, symbols in units.items():
+                for symbol in symbols:
+                    result[symbol].append((abi, implementations.get(abi, unit)))
+        return result
+
+    matches = defaultdict(set)
+    for name, implementations in active.items():
+        before = calls(previous.get(name, {}), implementations)
+        after = calls(current.get(name, {}), {})
+        for symbol, uses in before.items():
+            # The new capture must independently prove every ABI and body.
+            # An inline call has no complete route and cannot match.
+            if (symbol in mapping and any(abi in implementations for abi, _ in uses)
+                    and sorted(uses) == sorted(after.get(mapping[symbol], ()))):
+                matches[symbol].add(name)
+    return matches
+
+
+def _entry_dependencies(entry, helpers, applied=()):
     dependencies = dict(entry.get("dependencies", {}))
     for kind in ("functions", "methods"):
         if kind in dependencies:
-            dependencies[kind] = [(name, ref[:2] if ".".join(ref[:2]) in helpers else ref)
+            allowed = set(helpers).union(applied) if kind == "functions" else helpers
+            dependencies[kind] = [(name, ref[:2] if ".".join(ref[:2]) in allowed else ref)
                                   for name, ref in dependencies[kind]]
     return dependencies
 
@@ -272,6 +304,7 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
             if any(prior.get(k) != v for k, v in part.manifest.get(table, {}).items()):
                 raise SliceUnavailable("Changed resource declarations in " + table)
     mapping = {s: after[k] for k, s in before.items()}
+    applied = None
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
         replaced = {"symbol", "dependencies"}
@@ -282,8 +315,14 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
             schema = part.manifest.get("owners", {}).get(owner, {})
             if _same_field_slots(left["captures"], right["captures"], schema):
                 replaced.add("captures")
+        # A standalone edit leaves the old function reference in the entry.
+        # Compare live implementations only for an otherwise unchanged ABI.
+        if (applied is None and not field_edit and kernels and not helpers
+                and left.get("dependencies") != right.get("dependencies")):
+            applied = _applied_calls(old, part, mapping)
+        matching = applied.get(s, ()) if applied else ()
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
-                or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)
+                or _entry_dependencies(left, helpers, matching) != _entry_dependencies(right, helpers, matching)
                 or new != s and new in old.manifest["entries"]):
             raise SliceUnavailable("Changed entry binding: " + left["definition"])
     return mapping, _match_dispatch(old.manifest, part.manifest, mapping)
