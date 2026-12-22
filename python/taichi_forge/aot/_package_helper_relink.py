@@ -136,6 +136,7 @@ class HelperRelinker:
             for digest, rows in _map(native.pop("producer_offsets", ())).items():
                 self.offsets[digest] = _map(rows)
         observed = defaultdict(list)
+        mixed = set()
         methods = defaultdict(list)
         incomplete = set()
         referenced = {ref[:2] for ref in code.functions.values()}
@@ -144,8 +145,12 @@ class HelperRelinker:
             src = function.func
             ident = (src.__module__, src.__qualname__)
             contextual = function.classfunc
-            if src in inlined or ident not in (bound if contextual else referenced):
+            if ident not in (bound if contextual else referenced):
                 continue
+            if src in inlined:
+                if contextual or native is None:
+                    continue
+                mixed.add(ident)
             wrapper = getattr(_callable(*ident), "func", None)
             if getattr(wrapper, "func", None) is not src:
                 continue
@@ -193,7 +198,15 @@ class HelperRelinker:
                     key = ref, _syntax_key(source), abi
                     if self.compiled.setdefault(key, digest) != digest:
                         self.compiled[key] = None
-            (method_records if ident in methods else records).append([ref, source, variants])
+            if ident in mixed:
+                # This caller embeds an inline use and must be compiled again.
+                # Its independently lowered calls can still supply code to
+                # other callers. Never expose these as replaceable leaves.
+                facts.setdefault("mixed_value_calls", []).append([ref, source, variants])
+            else:
+                (method_records if ident in methods else records).append([ref, source, variants])
+        if "mixed_value_calls" in facts:
+            facts["mixed_value_calls"].sort()
         if method_records:
             facts["method_units"] = sorted(method_records)
             self._record_method_calls(facts)

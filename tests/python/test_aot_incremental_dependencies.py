@@ -208,6 +208,56 @@ class Model:
     check_helper(build("split", "i64", 9), 2)
 
 
+def test_mixed_inline_caller_supplies_only_its_observed_value_abi(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    model = src / "mixed_calls.py"
+    monkeypatch.delitem(sys.modules, model.stem, raising=False)
+    source = """import taichi_forge as ti
+
+@ti.func
+def bound(x):
+    return ti.min(ti.max(x, 0.0), LIMIT)
+
+@ti.kernel
+def mixed(x: ti.f32) -> ti.f32:
+    return bound(x) + bound(0.5)
+
+@ti.kernel
+def other(x: ti.f32) -> ti.f32:
+    return bound(x)
+
+@ti.kernel
+def wide(x: ti.f64) -> ti.f64:
+    return bound(x)
+"""
+    cache = tmp_path / "cache"
+    for label, limit in (("seed", 1.0), ("lower", 0.25), ("back", 1.0)):
+        model.write_text(source.replace("LIMIT", str(limit)))
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(model.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(model.stem, None)
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            host = package.module(model.stem)
+            assert host.mixed(2.0) == limit + min(0.5, limit)
+            assert host.other(2.0) == host.wide(2.0) == limit
+            exact = 0.125 + 2.0 ** -40
+            assert host.wide(exact) == exact
+        if label != "seed":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            # Only the f32 device call has a replacement in the mixed entry.
+            # Its constant use and the distinct f64 signature still need code.
+            assert stats["compiled_definitions"] == ["mixed_calls.mixed", "mixed_calls.wide"]
+            assert stats["sealed_caller_relinks"] == 1
+            assert stats["unified_root_emissions"] == 2
+
+
 def test_method_scalar_projection_keeps_calling_convention_and_other_inputs():
     from taichi_forge_build._kernel_edits import source_bodies
 
