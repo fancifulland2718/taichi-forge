@@ -54,9 +54,13 @@ def _dimensions(declarations, supplied):
         result[name] = value
         return value
 
-    for name in declarations:
-        resolve(name)
-    return result
+    try:
+        for name in declarations:
+            resolve(name)
+        return result
+    finally:
+        # Do not keep the input and resolved maps in a recursive closure.
+        del resolve
 
 
 def _phase_range_checks(contract, phases):
@@ -1519,12 +1523,16 @@ class ComponentInstance:
         if set(updates) & self._component._layout_dimensions:
             raise ValueError("Changing layout dimensions requires a new component instance")
         contract = self._component._binding_contract
-        resolved = _dimensions(contract["dimensions"], {**self._inputs, **updates})
-        check_constraints(
-            contract.get("constraints", {}), resolved.__getitem__,
-            contract.get("compilation", {}).get("constraint_sources"),
-            entry=contract["name"],
-        )
+        # The instance admitted its own integer inputs and derived extents
+        # together. Overrides are local to one call, never a new default.
+        resolved = self._dimensions
+        if updates:
+            resolved = _dimensions(contract["dimensions"], {**self._inputs, **updates})
+            check_constraints(
+                contract.get("constraints", {}), resolved.__getitem__,
+                contract.get("compilation", {}).get("constraint_sources"),
+                entry=contract["name"],
+            )
         values, bindings = dict(values or {}), dict(arguments or {})
         phase = self._component._phase(plan)
         if values.keys() != phase.values.keys() or bindings.keys() != phase.arguments.keys():

@@ -6,6 +6,30 @@ from taichi_forge_runtime.aot import ExecutionPlan, Scalar
 from taichi_forge_runtime.aot._plan import _MAX_EXECUTION_PLAN_VERSION
 
 
+def test_temporary_copy_plan_does_not_wait_for_cyclic_collection():
+    import gc
+    import weakref
+
+    def build(valid):
+        plan = ExecutionPlan.__new__(ExecutionPlan)
+        operation = dict(kind="copy", source="x", destination="y")
+        if valid:
+            plan.__init__([operation], initialization=[operation])
+        else:
+            with pytest.raises(ValueError):
+                plan.__init__([operation], initialization=[dict(kind="invalid")])
+        return weakref.ref(plan)
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for valid in (True, False):
+            assert build(valid)() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
 def test_specialization_intent_snapshots_indices_and_requires_v28():
     selected = dict(constant_args=[1])
     operation = dict(kind="kernel", entry="step", arguments=["out", "mode"], specialization=selected)

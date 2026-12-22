@@ -251,6 +251,17 @@ class ExecutionPlan:
         if "initialization" in document and not document["initialization"]:
             raise ValueError("Execution initialization must be a nonempty operation array")
 
+        self.binding_strategy = document.get("binding_strategy")
+        from ._submission_recipe import validate_submission_recipe
+
+        validate_submission_recipe(document.get("submission_recipe"), operations, self.binding_strategy)
+        if self.binding_strategy is not None:
+            for operation in operations:
+                if isinstance(operation, dict) and (
+                    operation.get("kind") in ("branch", "while", "cuda_parallel", "vulkan_parallel") or "launch" in operation
+                ):
+                    raise ValueError("CUDA binding frames require a flat fixed replay sequence")
+
         def validate_flat_kernels(regions):
             if any(item["kind"] != "kernel" or "launch" in item for region in regions for item in region):
                 raise ValueError("CUDA control requires flat kernels without launch overrides")
@@ -589,20 +600,15 @@ class ExecutionPlan:
                         _name(column["output"])
                         arguments.update((column["values"], column["output"]))
 
-        self.binding_strategy = document.get("binding_strategy")
-        from ._submission_recipe import validate_submission_recipe
-
-        validate_submission_recipe(document.get("submission_recipe"), operations, self.binding_strategy)
-        if self.binding_strategy is not None:
-            for operation in operations:
-                if isinstance(operation, dict) and (
-                    operation.get("kind") in ("branch", "while", "cuda_parallel", "vulkan_parallel") or "launch" in operation
-                ):
-                    raise ValueError("CUDA binding frames require a flat fixed replay sequence")
-        validate_steps(operations)
-        replay = set(arguments)
-        if "initialization" in document:
-            validate_steps(document["initialization"])
+        try:
+            validate_steps(operations)
+            replay = set(arguments)
+            if "initialization" in document:
+                validate_steps(document["initialization"])
+        finally:
+            # Recursive visitor captures the plan through validate_lowering.
+            # Drop its self-reference even when a nested region is rejected.
+            del validate_steps
         self.kernel_entries = tuple(dict.fromkeys(kernels))
         self.argument_names = external_arguments(
             document.get("resources", []), document.get("gradients", {}), arguments
