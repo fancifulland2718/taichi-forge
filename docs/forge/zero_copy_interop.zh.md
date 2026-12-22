@@ -262,6 +262,31 @@ torch.testing.assert_close(du, torch.full_like(u, 8.0))
 
 `reads` 接受由同设备稠密 Torch CUDA 张量或合格的 Forge 原生数组组成的元组或列表。进入时按当前存储借用，作用域内只读，退出时交回依赖，异常时也一样。额外读取不会自动快照、计入前向保存次数或延续到下一次反向。若同一区间另有前向保存值，它仍按原有寿命保护。可运行 `python benchmarks/torch_cuda_graph_training.py`，对照延后生成标签时的分开交接、合并交接和提前覆盖。
 
+### 合并多次前向的损失
+
+一次反向用到多次独立保护的前向时，把相关保存记录一起传入。即使反向途中释放了最后一份保存引用，Forge 也会等这次读完再写。所有这些前向和反向都要在同一 CUDA 设备、同一条流上执行。
+
+```python
+with torch.cuda.stream(stream):
+    w = torch.ones(32, device="cuda", requires_grad=True)
+    left = torch.full_like(w, 2)
+    right = torch.full_like(w, 5)
+    with ti.interop.torch_cuda_saved_values() as first:
+        a = w * left
+    with ti.interop.torch_cuda_saved_values() as second:
+        b = w * right
+    loss = (a + b).sum()
+    with first.consume(also=(second,)):
+        (dw,) = torch.autograd.grad(loss, w)
+torch.testing.assert_close(dw, torch.full_like(dw, 7))
+```
+
+`also` 接受元组或列表，重复传入同一组只计一次。各组独立决定快照并分别计数。每次反向都要列全相关组，包括 `retain_graph=True` 后的再次反向。Forge 无法从损失推断其他组。前向已经执行完，后续反向仍可能需要原值。
+
+在流水线中用 `first.consume(also=(second,), reads=(late,), pipeline=pipe)` 登记一个读取阶段。沿用上文的紧凑布局和新分配输出要求。晚到的输入仍放在 `reads` 里。漏列一组可能导致后续写入抢在设备读完之前执行。流水线阶段不能嵌套。如果一个作用域已覆盖全部保存值，沿用 `saves.consume()` 即可。
+
+运行 `python benchmarks/torch_cuda_joint_backward.py` 可比较手工排序、嵌套交接、合并交接，以及流水线里手工列出第二组输入和直接传入保存记录的代价。Forge 在流水线退出后消费新梯度，计时包含缓冲区复用。
+
 ### 比较训练缓冲区的归属
 
 若输入已经在 Torch 中，请直接用 `from_dlpack` 借用。若由 Forge 每步重新生成输入和标签，可以先分配两块 `ti.ndarray`，把原数组绑定给 Graph，再用 `torch_cuda_view` 把同一分配交给 Torch。两种做法都要安排流依赖并保护反向所需的值。

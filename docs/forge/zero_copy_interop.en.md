@@ -379,6 +379,46 @@ for another backward. Independent saves of the same bytes remain protected.
 Run `python benchmarks/torch_cuda_graph_training.py` to compare separate
 and combined handoffs with early reuse when Graph produces labels.
 
+### Combining losses from separate forwards
+
+When one backward uses several protected forwards, pass their scopes together.
+This gives Forge one return dependency even if autograd releases the last
+reference to a saved tensor inside backward. Use the same CUDA device and
+stream for all these forwards and their backward.
+
+```python
+with torch.cuda.stream(stream):
+    w = torch.ones(32, device="cuda", requires_grad=True)
+    left = torch.full_like(w, 2)
+    right = torch.full_like(w, 5)
+    with ti.interop.torch_cuda_saved_values() as first:
+        a = w * left
+    with ti.interop.torch_cuda_saved_values() as second:
+        b = w * right
+    loss = (a + b).sum()
+    with first.consume(also=(second,)):
+        (dw,) = torch.autograd.grad(loss, w)
+torch.testing.assert_close(dw, torch.full_like(dw, 7))
+```
+
+Pass a tuple or list in `also`. Repeating a scope is harmless. Each scope
+keeps its own snapshot policy and counters. Include all participating
+scopes on each backward, including after `retain_graph=True`. Forge cannot
+infer the other scopes from a loss. Completing forward does not permit
+overwriting a value still saved for backward.
+
+For a staged backward, use
+`first.consume(also=(second,), reads=(late,), pipeline=pipe)` as a single
+read stage under the same compactness and fresh-output rules as above.
+Keep late inputs in `reads`. Omitting a scope can let a subsequent writer
+run before the device finishes reading its values. Stages cannot nest.
+If one scope already covers all the saves, keep using `saves.consume()`.
+
+Run `python benchmarks/torch_cuda_joint_backward.py` to compare manual
+ordering, nested and joint handoffs, and staged reads with a hand-written
+or automatically collected second read set. Forge consumes the fresh
+gradient after pipeline exit and the timing includes buffer reuse.
+
 ### Comparing ownership of training buffers
 
 If the inputs already live in Torch, borrow them with `from_dlpack`. If Forge
