@@ -607,7 +607,8 @@ def test_rebuild_array_method_after_standalone_edit_once(tmp_path, monkeypatch, 
     (src / "fixed.py").write_text("import taichi_forge as ti\n@ti.kernel\ndef fixed(x: ti.f32) -> ti.f32:\n    return x\n")
     modules = ["forecast", "fixed"]
 
-    def build(label, delta, extra="", directory=cache):
+    def build(label, delta, extra="", directory=cache, *, spare=False):
+        field = "        scope.spare = scope.field(ti.f32, shape=self.n)" if spare else ""
         (src / "forecast.py").write_text(f"""import taichi_forge as ti
 @ti.func
 def gain(x):
@@ -620,6 +621,7 @@ class Batch:
         self.n = n
         scope.dim("n")
         scope.values = scope.field(ti.f32, shape=self.n)
+{field}
 
     @ti.kernel
     def step(self, x: ti.types.ndarray(dtype=ti.f32, ndim=1)):
@@ -648,13 +650,34 @@ def peer(x: ti.f32) -> ti.f32:
     assert prior.implementations("forecast.peer") == updated.implementations("forecast.peer")
     cold = build("clean", 3, " + 2.0", tmp_path / "fresh")
     assert updated.implementations("forecast.Batch.step") == cold.implementations("forecast.Batch.step")
-    for name in ("edited", "clean"):
+    # The new caller imports the current body directly. The peer still
+    # reaches the same physical unit via its older slot. A layout-only edit
+    # must restore both without regenerating either caller.
+    capfd.readouterr()
+    build("extended", 3, " + 2.0", spare=True)
+    log = capfd.readouterr().err
+    assert "emitted=1" not in log and "entry scope insufficient" not in log
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["unified_capture_restores"] == 2 and stats["unified_root_emissions"] == 0
+    build("reference", 3, " + 2.0", tmp_path / "independent", spare=True)
+
+    def files(name):
+        root = tmp_path / name
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    assert files("extended") == files("reference")
+    for name in ("edited", "clean", "extended", "reference"):
         with Runtime("cpu") as rt, load_package(rt, tmp_path / name) as pkg:
             engine = pkg.module("forecast")
             first, second = engine.Batch(), engine.Batch(2)
+            if name in ("extended", "reference"):
+                first.spare[4] = 23
+                assert second.spare[1] == 0
             first.step(np.full(5, 7, np.float32))
             second.step(np.full(2, 4, np.float32))
             rt.wait()
+            if name in ("extended", "reference"):
+                assert first.spare[4] == 23
             assert (first.values[4], second.values[1], engine.peer(2.0)) == (12, 9, 5)
 
 
@@ -729,6 +752,37 @@ def test_rejoining_callers_store_only_the_selected_body(tmp_path):
     build("next", 3, False, True)
     stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
     assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
+
+
+def test_slice_cache_reuses_only_the_selected_digest(tmp_path):
+    import hashlib
+    import zipfile
+    from taichi_forge.aot._unified_package import _CompressedMembers, _pin_baseline, _write_units
+
+    bodies = tmp_path / "bodies"
+    bodies.mkdir()
+    (bodies / "units.bin").write_bytes(b"")
+    source = tmp_path / "prior.tcm"
+    data = b"BC\xc0\xdebody"
+    key = hashlib.sha256(data).hexdigest()
+    missing, unrelated = "a" * 64, "b" * 64
+    (bodies / "units.index").write_text(key + " baseline\n")
+    for payload in (data, data + b"!"):
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("value_functions/" + key + ".bc", payload)
+            archive.writestr("value_functions/" + unrelated + ".bc", b"ignored")
+            archive.writestr("value_implementations.json", json.dumps({"f": {"x": key, "y": missing}}))
+        assert _pin_baseline(source, hashlib.sha256(source.read_bytes()).hexdigest(), tmp_path)
+        name = "code_units/" + key + ".bc"
+        assert (bodies / "baseline-members.index").read_text().splitlines() == [name]
+        with zipfile.ZipFile(tmp_path / "baseline.tcm") as prior, zipfile.ZipFile(tmp_path / "out", "w") as out:
+            baseline = _CompressedMembers(prior)
+            if payload == data:
+                _write_units(out, bodies, baseline, {}, {"entries": {}})
+                assert out.read(name) == data
+            else:
+                with pytest.raises(ValueError, match="Invalid unified LLVM unit"):
+                    _write_units(out, bodies, baseline, {}, {"entries": {}})
 
 
 def test_retiring_a_typed_body_requires_every_importing_symbol():

@@ -188,16 +188,19 @@ class HelperRelinker:
             source, _ = _syntax(wrapper._definition, self.syntax, portable=True)
             ref = _definition(wrapper.func)
             variants = sorted({(abi, digest) for _, abi, digest in calls})
-            for abi, digest in variants:
-                if digest:
-                    key = ref, _syntax_key(source), abi
-                    if self.compiled.setdefault(key, digest) != digest:
-                        self.compiled[key] = None
+            self._remember_variants(ref, source, variants)
             (method_records if ident in methods else records).append([ref, source, variants])
         if method_records:
             facts["method_units"] = sorted(method_records)
             self._record_method_calls(facts)
         return sorted(records)
+
+    def _remember_variants(self, ref, source, variants):
+        for abi, digest in variants:
+            if digest:
+                key = tuple(ref), _syntax_key(source), abi
+                if self.compiled.setdefault(key, digest) != digest:
+                    self.compiled[key] = None
 
     def _record_method_calls(self, facts):
         calls = {abi: self.method_calls[abi] for _, _, variants in facts.get("method_units", ())
@@ -375,7 +378,12 @@ class HelperRelinker:
                 facts["method_calls"] = {abi: call for abi, call in facts["method_calls"].items() if abi in active}
         return True
 
-    def retain(self, native, previous, current):
+    def retain(self, native, previous, current, *, restored_leaves=()):
+        # A validated restored caller proves the same independent value bodies
+        # as a freshly emitted one. Never infer a contextual method from it.
+        for ref, source, variants in restored_leaves:
+            if all(unit in native["imports"] for _, unit in variants):
+                self._remember_variants(ref, source, variants)
         for unit in (native["unit"], *native["imports"]):
             if unit in current:
                 continue

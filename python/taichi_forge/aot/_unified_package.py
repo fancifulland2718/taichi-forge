@@ -486,6 +486,25 @@ def _require_entry_blocks(manifest):
     manifest["runtime_requirements"] = sorted(set(manifest.get("runtime_requirements", ())) | {REQUIREMENT})
 
 
+def _selected_units(archive):
+    """Physical value records can satisfy exact imports of the same digest."""
+    if "value_implementations.json" not in archive.NameToInfo:
+        return {}
+    table = json.loads(archive.read("value_implementations.json"))
+    if not isinstance(table, dict) or any(not isinstance(row, dict) for row in table.values()):
+        raise ValueError("Invalid unified value implementations")
+    result = {}
+    for variants in table.values():
+        for digest in variants.values():
+            if (not isinstance(digest, str) or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)):
+                raise ValueError("Invalid unified value digest")
+            name = "value_functions/" + digest + ".bc"
+            if name in archive.NameToInfo:
+                result[digest] = name
+    return result
+
+
 class _CompressedMembers:
     """Transfer local ZIP records from a verified Forge archive, in new link order."""
 
@@ -503,11 +522,19 @@ class _CompressedMembers:
             return {}
         return index_blocks(self.source, json.loads(self.source.read("unified_llvm.json")))
 
+    @cached_property
+    def selected_units(self):
+        return _selected_units(self.source) if self.source is not None else {}
+
+    def unit_member(self, digest):
+        name = "code_units/" + digest + ".bc"
+        return name if name in self.spans else self.selected_units.get(digest, name)
+
     def read_unit(self, digest):
         from ._unified_unit_blocks import block_name, unpack_units
 
         if digest not in self.packed_units:
-            return self.source.read("code_units/" + digest + ".bc")
+            return self.source.read(self.unit_member(digest))
         group, _ = self.packed_units[digest]
         # A partial relink can split or merge an old group. Retain just the
         # last decoded block; unchanged groups transfer their compressed bytes.
@@ -635,7 +662,7 @@ def _write_units(archive, directory, baseline, roots, manifest):
             elif digest in baseline.packed_units:
                 sizes[digest] = baseline.packed_units[digest][1]
             else:
-                member = baseline.spans.get("code_units/" + digest + ".bc")
+                member = baseline.spans.get(baseline.unit_member(digest))
                 if member is None:
                     raise ValueError(f"Missing referenced unified LLVM unit: {digest}")
                 sizes[digest] = member[0].file_size
@@ -711,6 +738,10 @@ def _pin_baseline(archive, expected, workspace):
         if digest.hexdigest() == expected:
             with zipfile.ZipFile(snapshot) as previous:
                 members = [name for name in previous.namelist() if name.startswith(("code_units/", "records/"))]
+                # A restored caller may import a selected body directly while
+                # an older caller still redirects to it. Never alias an old
+                # slot to a different digest. The writer verifies the bytes.
+                members.extend("code_units/" + key + ".bc" for key in _selected_units(previous))
                 if any(name.startswith("unit_blocks/") for name in previous.namelist()):
                     from ._unified_unit_blocks import index_blocks
                     packed = index_blocks(previous, json.loads(previous.read("unified_llvm.json")))

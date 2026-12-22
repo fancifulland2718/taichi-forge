@@ -977,7 +977,8 @@ class PackageBuildCache:
             if not (restore(symbol, native, tree_ids) if tree_ids else restore(symbol, native)):
                 continue
             if self.relinker and (facts.get("typed_leaves") or facts.get("method_units")):
-                self.relinker.retain(json.loads(native), self.previous, self.call_offsets)
+                self.relinker.retain(json.loads(native), self.previous, self.call_offsets,
+                                     restored_leaves=facts.get("typed_leaves", ()))
                 if changes:
                     self.relinker.restores += 1
             identity = kernel, key
