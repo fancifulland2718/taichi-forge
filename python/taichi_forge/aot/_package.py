@@ -2521,6 +2521,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
 
         entries = {}
         compiled_definitions = []
+        input_methods = {}
         input_families = getattr(tree, "_package_input_families", {})
         inherited_templates = set()
         for definition in definitions:
@@ -2530,15 +2531,14 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 continue
             variants = input_families.get(definition["owner"])
             if variants:
+                # Remember each source method's concrete names when expanding
+                # receivers. Only their final symbols depend on code generation.
+                methods = input_methods[definition["name"]] = {}
                 for variant in variants:
                     context = variant["owner"].rpartition(".")[2]
-                    compiled_definitions.append(
-                        {
-                            **definition,
-                            "owner": context,
-                            "name": context + definition["name"][len(definition["owner"]) :],
-                        }
-                    )
+                    method = context + definition["name"][len(definition["owner"]):]
+                    methods[variant["owner"]] = method
+                    compiled_definitions.append({**definition, "owner": context, "name": method})
             else:
                 compiled_definitions.append(definition)
         function_definitions = set()
@@ -2869,6 +2869,18 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                             if d["kind"] in ("kernel", "pyfunc") and not d.get("requires_owner")
                             and not d.get("error_interface")
                             and (numerical_slice is None or numerical_slice.needs(name, d)))
+        projected, minimum_version, producer_only, runtime_requirements = host_projections.pop(name)
+        retained = {}
+        if input_methods or numerical_slice is not None:
+            entries_to_build = list(entries_to_build)
+            planned = {d["name"] for d in entries_to_build}
+            input_methods = {key: methods for key, methods in input_methods.items()
+                             if not planned.isdisjoint(methods.values())}
+            if numerical_slice is not None:
+                # Check the fixed Host text and recover unvisited slots before
+                # emitting any code for a template that cannot be linked.
+                planned.update(input_methods)
+                retained = numerical_slice.retained_host_entries(projected, planned, relative)
         if log:
             stats = compilation.streaming_export_statistics if compilation.portable else None
             entries_to_build = log.definitions(entries_to_build, name, source_index + 1, len(sources), stats)
@@ -3612,38 +3624,15 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 )
             if compilation.static_preparation is not None:
                 compilation.static_preparation.release_entry(kernel)
-        for definition in definitions:
-            variants = input_families.get(definition["owner"])
-            if (
-                not variants
-                or definition["kind"] not in ("kernel", "pyfunc")
-                or definition.get("requires_owner")
-                or definition.get("error_interface")
-                # Template methods already use function_entries with their
-                # typed receiver and actual call tuples, including inherited
-                # methods. They have no ordinary per-owner member entry.
-                or definition.get("free_template")
-            ):
-                continue
-            if numerical_slice is not None and not any(
-                variant["owner"].rpartition(".")[2] + definition["name"][len(definition["owner"]):] in entries
-                for variant in variants
-            ):
-                continue
-            methods = {
-                variant["owner"]: entries[
-                    variant["owner"].rpartition(".")[2] + definition["name"][len(definition["owner"]) :]
-                ]["symbol"]
-                for variant in variants
-            }
-            identity = json.dumps([name + "." + definition["name"], methods], sort_keys=True).encode()
+        for method, concrete in input_methods.items():
+            methods = {owner: entries[key]["symbol"] for owner, key in concrete.items()}
+            identity = json.dumps([name + "." + method, methods], sort_keys=True).encode()
             symbol = "inputs_" + hashlib.sha256(identity).hexdigest()
             first = next(iter(methods.values()))
             code_symbol = manifest.get("entry_bindings", {}).get(first, {}).get("code", first)
             contract = manifest["entry_families"].get(first) or manifest["entries"][code_symbol]
             manifest["entry_families"][symbol] = dict(arguments=contract["arguments"], owner_inputs=methods)
-            entries[definition["name"]] = dict(symbol=symbol)
-        projected, minimum_version, producer_only, runtime_requirements = host_projections.pop(name)
+            entries[method] = dict(symbol=symbol)
         # The private package retains its projection. An unpackaged JIT caller
         # may independently need the original device helpers or Field factory.
         # Never divert an exported root, numerical entry, or resource owner.
@@ -3657,8 +3646,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 name == root or name.startswith(root + ".") for root in export_roots)
             if free_helpers and (helper_module or name in factory_modules) and not implicit_root:
                 manifest.setdefault("jit_dependency_modules", []).append(name)
-        host_source = (projected.bind(entries) if numerical_slice is None
-                       else numerical_slice.bind_host(projected, entries, relative))
+        host_source = projected.bind({**retained, **entries} if retained else entries)
         payloads["host/" + relative.as_posix()] = host_source.encode("utf8")
         versions[name] = max(manifest["version"], minimum_version)
         manifest["producer_only"].extend(producer_only)

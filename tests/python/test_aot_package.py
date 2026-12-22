@@ -10438,7 +10438,8 @@ def test_rebuilt_recording_recovers_shared_value_routes(tmp_path):
     assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
 
 
-def test_recorded_write_expansion_rebuilds_only_the_owning_root(tmp_path, monkeypatch, capfd):
+@pytest.mark.parametrize("dtype,emissions", [("ti.f32", 1), ("ti.i32", 3)])
+def test_recorded_write_expansion_rebuilds_only_the_owning_root(tmp_path, monkeypatch, capfd, dtype, emissions):
     from taichi_forge_build import export_indexed_library
     from taichi_forge_runtime.aot import open_indexed_library
 
@@ -10459,15 +10460,20 @@ def test_recorded_write_expansion_rebuilds_only_the_owning_root(tmp_path, monkey
         return open_indexed_library(out)
 
     source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("self.update(i)", "self.values[i] += 1.0")
+    source = source.replace("ti.i32", dtype)
     original = build("original", source, cache)
     capfd.readouterr()
     changed = source.replace("self.values[i] += 1.0", "self.values[i] += 1.0\n            self.unused[i] += 2")
     linked = build("linked", changed, cache)
     log = capfd.readouterr().err
-    assert "Projected Host changed in write_scope.py" in log
+    initial, reason, _ = log.partition("Projected Host changed in write_scope.py")
+    assert reason and "emitted=" not in initial
+    # Different element types also require a new save and restore implementation.
+    assert log.count("emitted=1") == emissions
     assert "local rebuild declined" not in log and "WinError" not in log
     stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
     assert stats["rebuilt_public_root"] == name
+    assert stats["unified_root_emissions"] == emissions
     assert original.implementations("independent.twice") == linked.implementations("independent.twice")
     assert linked.document == build("cold", changed, tmp_path / "fresh").document
     with Runtime("cpu") as rt, load_package(rt, tmp_path / "linked") as package:

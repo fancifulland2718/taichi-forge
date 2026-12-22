@@ -213,20 +213,19 @@ class NumericalSlice:
             shift = match.end() - end
         return ProjectedHost.from_bound(source, names, positions), version, only, requirements
 
-    def bind_host(self, projected, entries, relative):
-        if self.definitions is None:
-            return projected.bind(entries)
-        if self.template_calls is None and all(name in entries for name in projected.names):
-            return projected.bind(entries)
+    def retained_host_entries(self, projected, planned, relative):
+        if self.definitions is None or (self.template_calls is None and planned.issuperset(projected.names)):
+            return {}
         # Recover only the unvisited slots from the previously published Host
         # template. Compare every intervening literal, including its suffix.
         previous = projected.source if self.replay else (self.host / relative).read_bytes().decode("utf8")
         if self.added_entries:
             from ._host_arguments import kernel_bindings
 
-            prior = {n: {"symbol": s} for n, s in kernel_bindings(ast.parse(previous).body).items()}
-            if set(projected.names) <= prior.keys() | entries.keys():
-                return projected.bind({**prior, **entries})
+            prior = kernel_bindings(ast.parse(previous).body)
+            missing = set(projected.names) - planned
+            if missing <= prior.keys():
+                return {n: {"symbol": prior[n]} for n in missing}
         old_pos = new_pos = 0
         prior = {}
         for start, end, slot in projected.offsets:
@@ -242,4 +241,4 @@ class NumericalSlice:
             old_pos, new_pos = match.end(), end
         if previous[old_pos:] != projected.source[new_pos:]:
             raise SliceUnavailable(f"Projected Host changed in {relative}")
-        return projected.bind({**{n: {"symbol": s} for n, s in prior.items()}, **entries})
+        return {n: {"symbol": s} for n, s in prior.items() if n not in planned}
