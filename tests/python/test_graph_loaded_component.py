@@ -48,6 +48,12 @@ def test_loaded_components_share_code_with_safe_instance_bindings(tmp_path, monk
         second = component.instantiate(dict(capacity=37, active=35))
         for instance in (first, second):
             instance.initialize(zero=component.contract["resources"])
+        # Composition must not materialize compiler entries, storage or
+        # provenance to recover the public symbols of these two instances.
+        def no_full_copy(*args, **kwargs):
+            raise AssertionError("Unexpected full component contract read")
+
+        monkeypatch.setattr(component._sections, "read", no_full_copy)
         mode = "device" if ti.cfg.arch == ti.cuda else "preserve"
         builder = ti.graph.GraphBuilder()
         sequence = builder.create_sequential()
