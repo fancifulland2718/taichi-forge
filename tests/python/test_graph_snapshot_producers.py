@@ -416,6 +416,15 @@ def test_busy_display_uses_its_own_slot_and_recovers_demand(monkeypatch):
     graph, args = _build(_reset_sum, capacity=65)
     bound = graph.bind(args)
     args["x"].fill(1)
+    if ti.lang.impl.current_cfg().arch == ti.cuda:
+        assert not graph._slot_local_probes
+        graph.close()
+        # Exercise failure recovery for the candidate retained by the MPM benchmark.
+        with monkeypatch.context() as patch:
+            patch.setattr(_graph, "_prefer_slot_local_probes", lambda executable: True)
+            graph, args = _build(_reset_sum, capacity=65)
+        bound = graph.bind(args)
+        args["x"].fill(1)
     held = graph.submit(bound)
     held.wait()
     instance = graph._instance

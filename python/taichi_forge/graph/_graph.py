@@ -14148,7 +14148,6 @@ class _CudaWhileSubmissionRegion:
             caches[without_snapshot] = _ti_core.CompiledGraphJITCache()
         self._conditional_cache = caches[without_snapshot]
         self._last_conditional_cache = self._conditional_cache
-        self._has_private_args = any(getattr(node, "fixed_runtime_args", None) for node in (*before, *after))
         self._snapshot = None
         body = (control._chunks[1],) if control.max_iterations else ()
         prefix = (*before, control._condition)
@@ -14215,8 +14214,7 @@ class _CudaWhileSubmissionRegion:
                 args = dict(args)
                 for key, source in private:
                     args[key] = frame[source]
-            if probe_slot is not None and (self._has_private_args or self._snapshot is not None):
-                key = ("capture" if self._snapshot is not None else "probe", probe_slot)
+                key = ("capture", probe_slot)
                 caches = control._native_region_caches
                 if key not in caches:
                     caches[key] = _ti_core.CompiledGraphJITCache()
@@ -14553,13 +14551,13 @@ class _GraphExecutable:
                 probe_slot = prepared.probe_slot if context is not None else None
                 if probe_slot is not None and self._probe_region is not None:
                     regions = (self._probe_region,)
-                for node in regions:
-                    if isinstance(node, _CudaWhileSubmissionRegion) and probe_slot is not None:
-                        node.run(context, temporaries, probe_slot=probe_slot)
-                    elif _is_structured_control_node(node):
-                        node.run_for_submission(context, temporaries)
-                    else:
-                        node.run(context, temporaries)
+                    self._probe_region.run(context, temporaries, probe_slot=probe_slot)
+                else:
+                    for node in regions:
+                        if _is_structured_control_node(node):
+                            node.run_for_submission(context, temporaries)
+                        else:
+                            node.run(context, temporaries)
                 self.last_skipped = idle or ()
                 self.last_regions = regions
                 self.last_snapshot_skipped = skip_capture
@@ -14585,6 +14583,15 @@ class _GraphExecutable:
         finally:
             if context is not None:
                 context.end()
+
+
+def _prefer_slot_local_probes(executable):
+    # Straight-line CUDA replay already records one graph per display slot.
+    # On the MPM grid, overlapping those graphs shortened submit but lost
+    # end-to-end time. Require an inline conditional capture on CUDA.
+    return impl.current_cfg().arch == _ti_core.Arch.vulkan or (
+        isinstance(executable, _GraphExecutable) and executable._probe_region is not None
+    )
 
 
 class _GraphInstance:
@@ -20613,19 +20620,16 @@ class Graph:
         )
         # Idle elision alone is insufficient: a probe may read another
         # private value. Rotation requires a fresh definition for every one.
-        self._slot_local_probes = (
+        eligible_probes = (
             self._optional_snapshot_workspace
             and self._instance._exclusive_internal_storage
-            and self._instance._observation_arena.capacity <= 4
+            and 1 < self._instance._observation_arena.capacity <= 4
             and not getattr(self._spec, "_storage_plans", ())
             and self._spec._fresh_snapshot_outputs == self._spec.fixed_runtime_args.keys()
         )
-        if (
-            self._slot_local_probes
-            and self._instance._executable is not None
-            and self._instance._observation_arena.capacity > 1
-        ):
+        if eligible_probes and isinstance(self._instance._executable, _GraphExecutable):
             self._instance._executable.prepare_probe_region()
+        self._slot_local_probes = eligible_probes and _prefer_slot_local_probes(self._instance._executable)
         if self._cuda_concurrent_workspace_pair:
             self._workspace_pool.materialize_pair()
         self._latest_instance = self._instance
