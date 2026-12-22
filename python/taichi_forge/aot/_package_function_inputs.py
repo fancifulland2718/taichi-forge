@@ -1985,6 +1985,10 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
 
         while pending:
             function, arguments, chain, call_site = pending.popleft()
+            if consulted is not None and function in kernels:
+                # Graph dispatch reaches record() directly, without forward_call.
+                # The first use of a helper cannot be in the old callee inventory.
+                consulted.add(function)
             identity = (function, tuple(sorted(arguments.items())))
             module = functions[function][0]
             # Call-site coverage is per incoming edge, but source facts are per

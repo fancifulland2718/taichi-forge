@@ -10595,7 +10595,10 @@ def independent(x):
     sources, _, _, _, imported, _, calls, factories, _, _ = _preflight_package(
         package, inputs=inputs, portable=True, build_cache=cache)
     records = record_sources(sources, {}, calls, factories, imported, cache.inventory_functions)
-    assert set(records[package.model.__name__]["formulas"]) == {"independent"}
+    record = records[package.model.__name__]
+    assert set(record["formulas"]) == {"independent"}
+    assert "Model.step" not in record["unobserved_kernels"]
+    assert "Model.unrelated" in record["unobserved_kernels"]
 
 
 @test_utils.test(arch=[ti.cpu], offline_cache=False)

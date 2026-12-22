@@ -424,7 +424,9 @@ def rebuild(work, request, recovery, *, isolated=False):
             # Require both the old inventory exclusion and a new live binding.
             replay = selection.get("replay")
             module = source_module(old.manifest, kernels[0])
-            if not replay or not set(request["literal_calls"]) <= replay["sources"][module].get("formulas", {}).keys():
+            record = replay["sources"][module] if replay else {}
+            if (kernels[0][len(module) + 1:] not in record.get("unobserved_kernels", ())
+                    or not set(request["literal_calls"]) <= record.get("formulas", {}).keys()):
                 raise SliceUnavailable("Missing declaration evidence for changed calls")
             replay["literal_calls"] = [(module, key) for key in request["literal_calls"]]
         if selected_templates is not None and functions:

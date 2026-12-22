@@ -9,6 +9,7 @@ import base64
 import copy
 import hashlib
 import importlib
+import inspect
 import json
 from pathlib import Path
 import zlib
@@ -128,6 +129,7 @@ def _peer_methods(module, schemas, definitions, function_inputs):
 def record_sources(sources, hosts, function_inputs, factory_calls, imported, inventory):
     """Index resolved schemas before the numerical pass projects or consumes them."""
     from taichi_forge_build._kernel_edits import dsl_modules, local_formulas
+    from ._package_input_families import source_class
 
     records = {}
     origins = {id(d["node"]): (name, d["name"]) for name, *_, definitions in sources
@@ -138,6 +140,7 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
         dependencies = set()
         inherited = []
         stable = candidates = None
+        unobserved = []
         bindings = {}
         formulas = {}
         for d in definitions:
@@ -152,6 +155,13 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                     _, stable = dsl_modules(tree.body)
                     candidates = local_formulas(tree.body, stable)
                 bindings[d["name"]] = _bindings(d["node"], stable if d.get("owner") else (), candidates)
+                if inventory is not None and candidates and d.get("owner"):
+                    cls = vars(imported[name]).get(source_class(tree, d["owner"]))
+                    if inspect.isclass(cls):
+                        kernel = inspect.getattr_static(cls, d["node"].name, None)
+                        if (inspect.isfunction(kernel) and vars(kernel).get("_is_wrapped_kernel") is True
+                                and id(kernel) not in inventory):
+                            unobserved.append(d["name"])
             elif (inventory is not None and d["kind"] == "func" and not d.get("owner")
                   and not d.get("closure_definition") and not d.get("error_interface")):
                 namespace = vars(imported[name])
@@ -176,6 +186,7 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                           bindings=bindings, schemas=base64.b64encode(zlib.compress(raw, 1)).decode())
             if formulas:
                 record["formulas"] = formulas
+                record["unobserved_kernels"] = sorted(unobserved)
             if getattr(tree, "_package_owner_contexts", None):
                 record["contexts"] = tree._package_owner_contexts
             if name in hosts and not any(factory_calls.get(name + "." + k) for k in schemas):
