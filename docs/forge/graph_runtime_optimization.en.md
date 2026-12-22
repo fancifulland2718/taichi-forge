@@ -236,9 +236,16 @@ Important current boundaries:
   Recheck both cold and steady costs. A specialized solver may be faster.
 - A solve can be part of the condition passed to `if_then_else` or
   `switch`. Append one or more eligible flat loops and ordinary direct
-  kernels to the condition sequence. Finish it with a kernel that writes
-  a **distinct** i32 selector from the current terminal state. In eligible
-  CUDA and Vulkan `auto` submissions, the condition executes once before
+  kernels to the condition sequence. An existing scalar i32 argument of
+  a loop check or an unconditional dispatch can select the arm directly.
+  For example, if `changed` already encodes 0 for success, 1 for unfinished
+  and -1 for invalid input, use `switch(solve, [accept, reject],
+  selector=changed, default_region=invalid)`. Keep the loop predicate,
+  counter and status distinct from this argument. Initialize it even for
+  zero iterations. A binding confined to a loop body does not qualify.
+  Writes after the last check still affect selection. When the state
+  needs translation, finish the sequence with a classifier instead.
+  In eligible CUDA and Vulkan `auto` submissions, the condition runs once before
   choosing an arm. A loop inside an arm is still guarded and does not
   qualify. Synchronous execution retains its trace and control reports.
   Standalone plans preserve the same order. Loop telemetry keeps the
@@ -249,15 +256,22 @@ Important current boundaries:
   overwrites it, and neither preparation nor the arms reference it.
   A prior read, an unproven indexed load or a retained scratch dependency
   can keep the ordinary workspace lease. Closing a display never removes
-  the solve or the selected arm.
+  the solve or the selected arm. Independent private scalars outside the
+  branch can also use the slot after a proven full write. All mandatory
+  readers and producers still run on unsampled steps.
   Compare `python benchmarks/graph_projected_commit_bench.py --mode ordered`
   with `split`, `hand`, `guarded`, `portable` and CUDA-only `block`.
   Use `--storage bound` to supply the selector, or `--storage indexed`
-  to classify by looking up the original load again.
+  to classify by looking up the original load again. Use `--mode direct`
+  to select on the existing state. Add `--device-only` to time batches
+  without host snapshots and check the device history afterwards.
+  In `benchmarks/graph_frontier_commit_bench.py --mode direct` the queue
+  always has positive capacity, so overflow leaves a nonempty frontier.
+  A queue that can truncate to zero needs a separate overflow check.
 - Vulkan supports bounded native while replay. A region
   is limited to eight chunks of at most 64 iterations each (512 total).
   Profiler/dispatch-cache configurations can prevent this replay route.
-- The supported asynchronous depth-two GPU shape is an outer while containing
+- Another supported asynchronous depth-two GPU shape is an outer while containing
   one or more ordered inner whiles, with eligible dispatch/action gaps. There
   is no separate region-count cap; structured-control capability schema 9
   reports `nested_native_max_ordered_inner_regions=None` when available.

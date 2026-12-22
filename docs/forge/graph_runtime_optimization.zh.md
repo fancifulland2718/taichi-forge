@@ -186,7 +186,11 @@ host WHILE 使用执行计划版本 26，frontend/native 需匹配私有 ABI 144
   `block`。加上 `--schedule mixed`，让七种载荷在每批八步中轮换。
   同时比较冷启动和稳态成本，专用求解器可能更快。
 - 求解可以直接写进 `if_then_else` 或 `switch` 的条件序列。在序列里放入一个或多个
-  合格的单层循环和普通直接调度，最后用分类内核根据当步终态写入**独立的** i32 选择器。
+  合格的单层循环和普通直接调度。可以直接用循环检查或无条件调度中已有的 i32 标量选择
+  分支。例如 `changed` 的 0、1、-1 分别表示成功、未完成、输入无效时，可以直接写
+  `switch(solve, [accept, reject], selector=changed, default_region=invalid)`。
+  该标量须与循环谓词、计数器和状态码独立，零次迭代时也要有初值。仅循环体引用的
+  绑定不适用。末次检查后的写入仍会影响选择。需要转换时可以在末尾加分类内核。
   CUDA 和 Vulkan 上合格的 `auto` 提交会先执行一次条件序列，再选择分支。分支体内的
   循环仍受选择结果约束，不适用这条路径。同步执行保留原来的跟踪和控制报告，独立执行
   计划保留相同顺序。循环遥测保留嵌套路径，每次求值报告一次调用。父分支和条件中的
@@ -194,13 +198,17 @@ host WHILE 使用执行计划版本 26，frontend/native 需匹配私有 ABI 144
   Vulkan 上，如果 Graph 私有标量选择器只用于这个分支，能够证明最后单个分类内核
   完整覆盖它，且准备阶段和分支体均未引用它，就可以使用观测槽中的私有存储。
   先读旧值、无法证明的索引读取或其他存储依赖可能需要保留原来的工作区租约。
-  关闭显示也会照常执行求解和选中的分支。
+  分支外的独立私有标量经证明完整覆写后也可复用槽内存储。关闭显示后，求解、选中的
+  分支、必需的生产与消费仍照常执行。
   使用 `python benchmarks/graph_projected_commit_bench.py --mode ordered` 与
   `split`、`hand`、`guarded`、`portable` 和 CUDA 专用 `block` 比较。
   `--storage bound` 由应用绑定选择器，`--storage indexed` 重新索引原载荷进行分类。
+  `--mode direct` 直接使用已有终态。加上 `--device-only` 可关闭主机快照计时，事后核对
+  设备历史。`benchmarks/graph_frontier_commit_bench.py --mode direct` 的队列容量
+  始终为正，溢出后前沿仍非空。若队列可能截断至零，仍须另行判断溢出。
 - Vulkan 原生 replay 支持有界 while。单 region 最多八个 chunk，
   每个最多 64 轮、合计 512 轮；profiler/dispatch-cache 配置可能阻止该路径。
-- GPU 可异步执行的二层形状是 outer while 内含一个或更多有序 inner while，间隔为合格 dispatch/action。
+- GPU 还支持另一种异步二层形状，即 outer while 内含一个或更多有序 inner while，间隔为合格 dispatch/action。
   不单独限制 region 数量；结构控制能力 schema 9 在路线可用时报告
   `nested_native_max_ordered_inner_regions=None`。
   每个 loop 需要独立 counter；predicate、counter、可选 status 是同一 runtime 的互异单元素 i32 数组。
