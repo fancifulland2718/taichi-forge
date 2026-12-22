@@ -1,4 +1,4 @@
-"""CUDA BFS with one binding across changes in display demand and polling.
+"""Device BFS with one binding across changes in display demand and polling.
 
 Sample Graph-owned storage at batch boundaries. This diagnostic run includes
 statistics queries, so use graph_frontier_policy_bench.py for throughput.
@@ -16,6 +16,7 @@ from graph_frontier_bench import batch, build, check_entry, kernels, reference
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
     parser.add_argument("--entry", action="store_true", help="Pair incoming and final frontiers across slow polling")
     parser.add_argument("--reader", action="store_true", help="Also save the exact coverage on every step")
     parser.add_argument("--samples", type=int, default=48, help="Batches per phase")
@@ -24,7 +25,7 @@ def main():
     if args.samples < 1:
         parser.error("expected a positive number of batches")
     os.environ.setdefault("TI_GRAPH_OBSERVATION_SLOTS", "3")
-    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    ti.init(arch=getattr(ti, args.arch), enable_fallback=False, offline_cache=False)
     side, budget, length = 128, 16, 16
     schedule = list(range(7))
     refs = [reference(side, budget, kind) for kind in schedule]
@@ -35,8 +36,9 @@ def main():
     case = build(mode, kernels(side), side, budget, schedule, steps, maskable=True,
                  early_history=args.early_history, entry=args.entry)
     graph, _, data = case
-    def local_captures():
-        return sum(slot.get("probe_captures", 0) for slot in graph._instance._observation_arena._slots)
+
+    def probe_count(key):
+        return sum(slot.get(key, 0) for slot in graph._instance._observation_arena._slots)
 
     rows = []
     index = 0
@@ -46,7 +48,8 @@ def main():
         memory = graph.execution_stats().memory
         acquisitions = memory.workspace_lane_acquisitions
         waits = memory.internal_storage_waits
-        local = local_captures()
+        local = probe_count("probe_captures")
+        scratch = probe_count("probe_reuses")
         policy = graph._control_policy
         masked = policy.masked_batches if policy else None
         peaks = {}
@@ -87,14 +90,19 @@ def main():
         assert end["pending"] == 0
         delta = {k: end[k] - start[k] for k in ("delivered", "superseded", "skipped")}
         used = memory.workspace_lane_acquisitions - acquisitions
-        rotated = local_captures() - local
+        rotated = probe_count("probe_captures") - local
+        reused = probe_count("probe_reuses") - scratch
         assert rotated <= delta["delivered"] + delta["superseded"]
-        assert used + rotated == (length * args.samples if args.reader else delta["delivered"] + delta["superseded"])
+        captures = delta["delivered"] + delta["superseded"]
+        assert used + rotated + reused == (length * args.samples if args.reader else captures)
+        assert reused <= length * args.samples - captures
+        if not args.reader or args.arch == "cuda":
+            assert not reused
         memory = graph.execution_stats().memory
         assert memory.observation_host_readback_bytes == end["delivered"] * (24 if args.entry else 20)
         assert memory.observation_arena_waits == 0
         rows.append(dict(period=period, poll_each_batch=drain, peak=peaks, acquisitions=used,
-                         local_captures=rotated, workspace_waits=memory.internal_storage_waits - waits,
+                         local_captures=rotated, scratch=reused, workspace_waits=memory.internal_storage_waits - waits,
                          host=memory.observation_host_readback_bytes, pending_request=end["request_pending"],
                          last_generation=previous if previous != initial_generation else None, final_poll_us=poll_us,
                          masked_batches=policy.masked_batches - masked if policy else None, **delta))
@@ -105,7 +113,7 @@ def main():
     assert data["generation"][None] == steps
     np.testing.assert_array_equal(data["history"].to_numpy().reshape(-1, 4), expected)
     np.testing.assert_array_equal(data["distance"].to_numpy(), refs[(steps - 1) % len(refs)][1])
-    print(json.dumps(dict(mode=mode, steps=steps, phases=rows, totals=graph.latest_observation_stats()), indent=2))
+    print(json.dumps(dict(arch=args.arch, mode=mode, steps=steps, phases=rows, totals=graph.latest_observation_stats()), indent=2))
     graph.close()
 
 

@@ -13,6 +13,8 @@ only, keeping the adaptive policy and the numerical kernels unchanged.
 --coverage also records the number of components above a fixed threshold.
 A device reader consumes that reduction after the first snapshot, before
 the parent advances the step. The hand schedules own the scratch scalar.
+--unobserved-tail adds more solves before waiting or reading any results.
+Coverage and the other device records remain mandatory in that tail.
 """
 import argparse
 import json
@@ -179,10 +181,10 @@ def build(mode, size, loads, steps, budget, *, observed=False, after_publish=Fal
         cond = parent.create_sequential()
         cond.dispatch(condition, changed, predicate, checks)
         solve.while_loop(cond, body, predicate=predicate, counter=count, control_inputs=(changed, checks),
-                         carried_state=(x, changed), max_iterations=budget, masked_execution=mode == "auto")
+                         carried_state=(x, changed), max_iterations=budget, masked_execution=mode in ("auto", "public"))
     parent.append(solve)
     if coverage:
-        above = port("above") if mode in ("hand", "hand_block") else parent.private_ndarray("above", ti.i32, ())
+        above = port("above") if mode in ("hand", "hand_block", "public") else parent.private_ndarray("above", ti.i32, ())
         parent.dispatch(measure_coverage, x, above)
         parent.observe(step, count, checks, predicate, above, name="solve")
         parent.dispatch(record_coverage, step, above, port("coverage", steps))
@@ -213,6 +215,9 @@ def reference(load, size, budget):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
+    parser.add_argument("--unobserved-tail", type=int, default=0,
+                        help="Additional steps without snapshots after each sampled batch")
     parser.add_argument("--size", type=int, default=256)
     parser.add_argument("--budget", type=int, default=8)
     parser.add_argument("--samples", type=int, default=48)
@@ -223,7 +228,7 @@ def main():
     parser.add_argument("--rotate-display", action="store_true",
                         help="Move the displayed solve among the first three positions, retaining all other results")
     parser.add_argument("--coverage", action="store_true", help="Save a reduction in both the snapshot and device history")
-    parser.add_argument("--only", choices=("conditional", "auto", "hand", "hand_block", "segmented", "shared"),
+    parser.add_argument("--only", choices=("conditional", "auto", "hand", "hand_block", "segmented", "shared", "attached", "public"),
                         help="Run one route in isolation to include its own cold costs")
     parser.add_argument("--raw-first", action="store_true",
                         help="Submit the first solve with a dictionary before reusing the binding")
@@ -245,24 +250,32 @@ def main():
 
         if int(os.environ.get("TI_GRAPH_OBSERVATION_SLOTS", "4")) < 3:
             parser.error("--rotate-display needs at least three slots for equal delivery")
-    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    if a.unobserved_tail < 0 or (a.unobserved_tail and not a.snapshots):
+        parser.error("--unobserved-tail requires snapshots and a non-negative length")
+    if a.arch == "vulkan" and a.only in ("hand_block", "segmented"):
+        parser.error("this control requires CUDA")
+    ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
     from taichi_forge.graph._graph import _GraphExecutable, _cuda_structured_control_routes
 
-    if len(_cuda_structured_control_routes()) != 2:
+    if a.arch == "cuda" and len(_cuda_structured_control_routes()) != 2:
         raise RuntimeError("This comparison requires both CUDA control routes")
     loads = np.array([-1, 1, 4096, 2.0 ** -10], np.float32)
     refs = [reference(load, a.size, a.budget) for load in loads]
     coverage = [np.count_nonzero(x > np.float32(THRESHOLD)) for _, x in refs]
-    steps = 1 + a.rounds * a.samples
+    width = a.rounds + a.unobserved_tail
+    steps = 1 + width * a.samples
+    sampled = 1 + a.rounds * a.samples
     rows, cases, times = {}, {}, {}
     modes = [a.only] if a.only else ["conditional", "auto", "hand"]
-    if a.snapshots and not a.only:
+    if a.snapshots and not a.only and a.arch == "cuda":
         modes.append("segmented")
-    if a.only == "shared" and not a.coverage:
-        parser.error("--only shared requires --coverage")
+    if a.only in ("shared", "attached", "public") and not a.coverage:
+        parser.error("this storage comparison requires --coverage")
     if a.coverage and not a.only:
         modes.append("shared")
-        if a.size in (64, 128, 256, 512):
+        if a.unobserved_tail:
+            modes.extend(("attached", "public"))
+        if a.arch == "cuda" and a.size in (64, 128, 256, 512):
             modes.append("hand_block")
 
     def check(values, index):
@@ -278,9 +291,12 @@ def main():
         if mode == "segmented":
             with patch.object(_GraphExecutable, "prepare_probe_region"):
                 cases[mode] = build("auto", a.size, loads, steps + len(loads), a.budget, **options)
-        elif mode == "shared":
+        elif mode in ("shared", "attached"):
             cases[mode] = build("auto", a.size, loads, steps + len(loads), a.budget, **options)
-            cases[mode][0]._slot_local_probes = False
+            if mode == "shared":
+                cases[mode][0]._slot_local_probes = False
+            else:
+                cases[mode][0]._reuse_idle_probes = False
         else:
             cases[mode] = build(mode, a.size, loads, steps + len(loads), a.budget, **options)
         g, bound, _ = cases[mode]
@@ -307,6 +323,8 @@ def main():
                 else:
                     tickets = [g.submit(bound) for _ in range(a.rounds)]
                 last = tickets[-1]
+                for _ in range(a.unobserved_tail):
+                    last = g.submit(bound, observations=False)
             else:
                 for _ in range(a.rounds):
                     last = g.submit(bound)
@@ -320,11 +338,11 @@ def main():
                     assert sample is not None and sample.sequence == display.sequence and sample.index == batch + 1
                     decoded.insert(a.rounds - before_display - 1, sample.values)
             end = perf_counter_ns() if a.snapshots else finished
-            times[mode].append(((returned - start) / a.rounds / 1e3, (end - start) / a.rounds / 1e3,
-                                (finished - returned) / 1e3, (end - finished) / a.rounds / 1e3))
+            times[mode].append(((returned - start) / width / 1e3, (end - start) / width / 1e3,
+                                (finished - returned) / 1e3, (end - finished) / width / 1e3))
             if a.snapshots:
                 for position, values in enumerate(decoded):
-                    check(values, (batch + 1) * a.rounds - position)
+                    check(values, batch * width + a.rounds - position)
             if g._control_policy is not None and g._control_policy.masked_batches:
                 rows[mode].setdefault("first_masked_batch", len(times[mode]))
                 rows[mode].setdefault("first_masked_batch_ms", (end - start) / 1e6)
@@ -340,8 +358,8 @@ def main():
         stats = g.execution_stats()
         cold_us = 1000 * rows[mode]["build_ms"] + rows[mode]["first_us"]
         rows[mode].update(submit_us=float(np.median(submit)), mean_us=float(complete.mean()),
-                          inclusive_us=float((cold_us + complete.sum() * a.rounds) / steps),
-                          worst_batch_ms=float(complete.max() * a.rounds / 1000),
+                          inclusive_us=float((cold_us + complete.sum() * width) / steps),
+                          worst_batch_ms=float(complete.max() * width / 1000),
                           worst_batch=int(complete.argmax()) + 1,
                           p95_us=float(np.percentile(complete, 95)), last_half_us=float(np.median(complete[a.samples // 2:])),
                           masked_batches=policy.masked_batches if policy else None,
@@ -356,12 +374,16 @@ def main():
                 np.testing.assert_array_equal(args["coverage"].to_numpy()[:steps],
                                               [coverage[i % 4] for i in range(steps)])
                 local = sum(slot.get("probe_captures", 0) for slot in g._instance._observation_arena._slots)
-                assert memory.workspace_lane_acquisitions + local == steps
+                scratch = sum(slot.get("probe_reuses", 0) for slot in g._instance._observation_arena._slots)
+                assert memory.workspace_lane_acquisitions + local + scratch == steps
+                assert local <= sampled and scratch <= steps - sampled
+                if mode in ("attached", "shared") or a.arch == "cuda":
+                    assert not scratch
                 if mode == "shared":
                     assert not local
-                rows[mode].update(local=local, storage_waits=memory.internal_storage_waits,
+                rows[mode].update(local=local, scratch=scratch, storage_waits=memory.internal_storage_waits,
                                   public_bytes=4 if "above" in args else 0)
-            assert memory.observation_host_readback_bytes == (24 if a.coverage else 20) * steps
+            assert memory.observation_host_readback_bytes == (24 if a.coverage else 20) * sampled
             assert memory.observation_arena_slots <= memory.observation_arena_capacity
             rows[mode].update(p50_us=float(np.median(complete)), batch_tail_us=float(np.median(tail)),
                               decode_us=float(np.median(decode)), slots=memory.observation_arena_slots,
