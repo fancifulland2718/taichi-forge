@@ -201,7 +201,13 @@ def set_case(result: S, delta: ti.template()):
     result[None] += delta
 
 
-@pytest.mark.parametrize("prior", [False, True])
+@ti.kernel
+def compute_score(status: S, score: S):
+    # Remain observable after convergence and on unsampled steps.
+    score[None] = status[None] - 9
+
+
+@pytest.mark.parametrize("prior", [None, "flag", "score"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_rotate_only_after_first_use_proof(monkeypatch, prior):
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
@@ -212,9 +218,10 @@ def test_rotate_only_after_first_use_proof(monkeypatch, prior):
     ]
     pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
     flag = b.private_ndarray("flag", ti.i32, ())
+    score = b.private_ndarray("score", ti.i32, ())
     cond, check, body, yes, no = [b.create_sequential() for _ in range(5)]
     if prior:
-        cond.dispatch(use_old_flag, flag, x)
+        cond.dispatch(use_old_flag, score if prior == "score" else flag, x)
     check.dispatch(evaluate_active, x, pred, checks, status)
     body.dispatch(advance, x)
     cond.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
@@ -223,24 +230,29 @@ def test_rotate_only_after_first_use_proof(monkeypatch, prior):
     yes.dispatch(set_case, result, template_args=dict(delta=10))
     no.dispatch(set_case, result, template_args=dict(delta=1))
     b.if_then_else(cond, yes, predicate=flag, else_region=no)
-    b.observe(result, x)
+    # This independent producer and reader must execute even with
+    # snapshots disabled. A prior use inside the loop prefix blocks reuse.
+    b.dispatch(compute_score, status, score)
+    b.observe(result, x, score)
+    b.dispatch(use_old_flag, score, result)
     graph = b.compile()
     assert graph._slot_local_probes == (not prior)
     args = inputs(4)
     del args["flag"]
     if prior:
-        graph._instance._fixed_runtime_args["flag"].fill(0)
+        graph._instance._fixed_runtime_args[prior].fill(0)
     bound = graph.bind(args)
     value, previous, total = 4, 0, 0
     held = []
     for i in range(24):
         value = max(0, value + (previous if prior else 0) - 2)
-        previous = value
+        previous = value + int(prior == "score")
         total += 10 if value else 1
         mode = False if i % 4 == 2 else "exact_and_latest"
         ticket = graph.submit(bound, observations=mode)
         if mode:
-            held.append((ticket, dict(x=value, result=total)))
+            held.append((ticket, dict(x=value, result=total, score=value + 1)))
+        total += value + 1
     ticket.wait()
     assert graph.poll_observations().values["observation"] == held[-1][1]
     assert args["result"][None] == total

@@ -6428,10 +6428,12 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # this selector, apart from observations after its full definition.
     if selectors:
         fresh.update(name for name in selectors if uses[name] == 1)
-    if spec.max_structured_depth > 1:
-        # The enclosing branch remains a mandatory reader. Only the
-        # selector proof above crosses this boundary, never elision.
-        return set()
+    # A nested condition is opaque to elision. Still check full writes to
+    # independent scalars outside it. A mandatory consumer can share the
+    # producer's frame without removing any commands on unsampled steps.
+    allow_elision = spec.max_structured_depth <= 1
+    if not allow_elision:
+        phases.clear()
 
     # A producer must be the sole remaining use of each destination. Only
     # a proven snapshot-only reader can release its inputs. A second writer,
@@ -6460,7 +6462,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
         ):
             sampled = outputs <= needed_by_snapshot
             sole_use = all(uses.get(name) == 1 for name in outputs)
-            optional = sampled and sole_use
+            optional = allow_elision and sampled and sole_use
             # Vulkan binds the actual arguments on each submission. A
             # current reader need not export its input just to use fresh
             # storage. Keep CUDA's existing inline recording qualification.
