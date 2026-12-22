@@ -2228,12 +2228,19 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
             else:
                 assert stats["helper_caller_relinks"] == 1
     stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
-    if tuple_result:
-        # This changes the result structure and entry bindings. The recorded
-        # isolated public root owns both callers.
-        assert stats["rebuilt_public_root"] == path.stem
-    elif frozen:
+    if frozen:
+        # The helper result changes, but both public signatures stay fixed.
+        # Rediscover both callers, even for a tensor-to-tuple transition.
         assert stats["rebuilt_helpers"] == [path.stem + ".scale"] and "sealed_caller_relinks" not in stats
+        assert set(stats["rebuilt_kernels"]) == {path.stem + ".first", path.stem + ".second"}
+    if tuple_result:
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), tmp_path / "fresh", arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=tmp_path / "cold")
+        finally:
+            sys.modules.pop(path.stem, None)
+        for name in ("code.tcm", "package.json"):
+            assert (tmp_path / "hot" / name).read_bytes() == (tmp_path / "fresh" / name).read_bytes()
     assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
     ti.init(arch=ti.cpu, enable_fallback=False)
     try:
