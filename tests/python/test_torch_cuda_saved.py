@@ -834,3 +834,27 @@ def test_worker_read_owner_is_watched_only_by_its_own_saves():
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream), pytest.raises(RuntimeError, match="version"), groups[0].consume():
         torch.autograd.grad(loss, w)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_many_declared_reads_keep_enclosing_and_duplicate_owners():
+    torch = _torch()
+    x = torch.arange(256, device="cuda", dtype=torch.float32)
+    rows = x.split(8)
+    weight = torch.ones_like(rows[0], requires_grad=True)
+    for index in (0, 1, 2):
+        broad = torch.from_dlpack(x)
+        small = torch.from_dlpack(rows[-2])
+        same = torch.from_dlpack(rows[-2])
+        detached = torch.from_dlpack(rows[-2])
+        separate = torch.ones_like(weight)
+        inputs = (small, *reversed(rows), broad, same, separate)
+        with ti.interop.torch_cuda_access(reads=inputs), ti.interop.torch_cuda_saved_values() as saves:
+            first = (weight * separate).sum()
+            last = (weight * detached).sum()
+        (broad, small, same)[index].add_(1)
+        with saves.consume():
+            (ok,) = torch.autograd.grad(first, weight)
+        torch.testing.assert_close(ok, separate)
+        with pytest.raises(RuntimeError, match="version"), saves.consume():
+            torch.autograd.grad(last, weight)

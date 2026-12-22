@@ -235,6 +235,27 @@ class _ReadStage:
     def __init__(self, tensors):
         self.tensors = tensors
         self.ranges = None
+        self.starts = None
+
+    def candidates(self, lo, hi):
+        if self.ranges is None:
+            self.ranges = tuple((source, *span(source)) for source in self.tensors)
+            return self.ranges
+        if len(self.ranges) <= 16:
+            return self.ranges
+        if self.starts is None:
+            # Amortize sorting only when a large declaration saves again.
+            self.ranges = sorted(self.ranges, key=lambda entry: entry[1])
+            self.starts = [start for _, start, _ in self.ranges]
+            self.ends = []
+            last = 0
+            for _, _, end in self.ranges:
+                # A long enclosing read can end after many later starts.
+                last = max(last, end)
+                self.ends.append(last)
+        first = bisect_right(self.ends, lo)
+        stop = bisect_left(self.starts, hi)
+        return self.ranges[first:stop]
 
     def __enter__(self):
         self.previous = getattr(_collectors, "reads", ())
@@ -252,9 +273,7 @@ def _read_versions(value, bounds):
     lo, hi = bounds
     owners = {}
     for stage in _collectors.reads:
-        if stage.ranges is None:
-            stage.ranges = tuple((source, *span(source)) for source in stage.tensors)
-        for source, start, end in stage.ranges:
+        for source, start, end in stage.candidates(lo, hi):
             if source is value or lo >= end or start >= hi or source.device != value.device:
                 continue
             if source.is_inference():
