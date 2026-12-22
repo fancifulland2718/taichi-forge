@@ -248,6 +248,42 @@ field selections. Copy only the fields a reader needs, and keep the full
 publication for consumers that need rollback state. Preparing the set does
 not submit any transfers or make several destination writes atomic.
 
+For delayed reads, reserve a fixed set of independent destinations with
+`SnapshotFrames` from the same example. Here both sources fit either
+destination. Each draw reads its destination and writes separate output.
+The second frame is consumed first.
+
+```python
+from snapshot_copies import SnapshotFrames
+
+with SnapshotFrames(["position"], [left, right]) as frames:
+    with frames.capture(source) as first:
+        first.wait()
+        delayed = first.share()
+    with delayed, frames.capture(updated) as second:
+        second.wait()
+        draw[second.destination].run()
+        draw[delayed.destination].run()
+```
+
+Each capture and each `share()` reserves a read of the same selected bytes
+until that reader closes. Close every reader explicitly, including on discard.
+Waiting checks the copy and leaves the reservation intact. Submit the last
+read on the same ordinary queue before closing. This orders the next write
+behind that read, even when the read is still running. Keep a reader until
+the end of any host access. Raw aliases do not reserve storage. Do not write
+through them, retire destinations or use another queue.
+
+When the set is full, `capture` checks at most the oldest released copy and
+returns `None` if no destination is ready. Check for this before entering a
+context when availability is uncertain. `wait=True` can wait for a released
+copy, never for another reader to give up a frame. Source changes can still
+prepare and close calls with the usual costs. Only the copied prefix belongs
+to the new frame. A larger tail may still contain older data. On submission
+or completion failure stop publishing, release readers and close the scope.
+Keep the instances alive for cleanup and discard suspect data. The example
+does not roll back writes or choose which results to drop.
+
 For a large state set, the application can check its publication once per
 loaded component and use the published names directly. Suppose the set
 contains the state to preserve and one demand counter that must keep its

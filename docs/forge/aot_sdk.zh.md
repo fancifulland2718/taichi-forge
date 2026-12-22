@@ -199,6 +199,35 @@ with SnapshotCopies(["position"]) as copies:
 对应调用。字段选择不同的读者分组管理。投影可只选需要的字段，需要回滚状态的使用者
 仍须保留完整发布集合。准备整组时不传输数据，后续多个目标的写入各自生效。
 
+延迟读取时，可用同一示例中的 `SnapshotFrames` 预留一组固定且互相独立的目标。
+下面两个源都能放入任一目标。每个绘制调用读取对应目标，写入各自的输出。
+先消费第二帧，再读第一帧。
+
+```python
+from snapshot_copies import SnapshotFrames
+
+with SnapshotFrames(["position"], [left, right]) as frames:
+    with frames.capture(source) as first:
+        first.wait()
+        delayed = first.share()
+    with delayed, frames.capture(updated) as second:
+        second.wait()
+        draw[second.destination].run()
+        draw[delayed.destination].run()
+```
+
+每次捕获取得一份读取权，`share()` 为同一份数据增加一个读者。即使放弃读取，
+也要显式关闭每个读者。等待只检查复制完成，仍保留读取权。关闭前须在同一普通队列
+提交最后一次读取，后续写入就会排在该读取之后，无需等它执行完毕。主机访问期间
+须保留读者。裸别名不会预留存储。不得通过别名写入、退役目标或改用其他队列。
+
+没有空位时，`capture` 最多查询一份已放弃且提交最早的复制。仍无可用目标时
+返回 `None`，无法预知余量时应先检查返回值再进入上下文。`wait=True` 可以等待
+已交回的复制完成，不会等待其他读者交还帧。换源仍有准备和关闭调用的原有成本。
+新帧只包含复制的前缀，较大目标的尾部可能保留旧值。提交或完成检查失败后停止发布，
+释放读者并关闭管理对象，保留实例直到清理结束，丢弃可疑数据。示例不回滚写入，
+也不决定舍弃哪些结果。
+
 状态较多时，应用可以对已加载组件核验一次发布集合，直接使用集合里的资源名。
 假设集合中除要保留的状态外，只有一个需求计数器需要保留新实例的初值。
 只需按声明的属性路径（路径分段序列）解析该计数器。
