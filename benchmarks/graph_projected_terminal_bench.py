@@ -137,6 +137,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--samples", type=int, default=64)
     parser.add_argument("--sync", action="store_true")
+    parser.add_argument("--schedule", choices=("short", "mixed"), default="short",
+                        help="Use mixed for a seven-load cycle that rotates across eight-step batches")
     a = parser.parse_args()
     if a.mode == "portable":
         a.sync = True
@@ -145,7 +147,10 @@ def main():
     if a.mode == "block" and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
         parser.error("the block solver requires CUDA and a single full block")
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
-    loads = np.array([-1, 1, 4096, 2.0 ** -10], np.float32)
+    schedule = [-1, 1, 4096, 2.0 ** -10]
+    if a.schedule == "mixed":
+        schedule.extend([0, 2048, 0.5])
+    loads = np.array(schedule, np.float32)
     refs = [reference(load, a.size, a.budget) for load in loads]
     centers = [-1.0 if row[2] else float(x[a.size // 2]) for row, x in refs]
     timed = 1 + a.samples * a.rounds
@@ -174,9 +179,26 @@ def main():
     assert m.observation_host_readback_bytes == 16 * timed
     # Count control reads separately. Check that the complete numerical
     # field agrees even when the following consumer rejected that solve.
+    delivery = []
     with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
         for step in range(timed, timed + n):
-            check(once(), step)
+            if a.sync:
+                check(once(), step)
+            else:
+                before = ti.runtime.stats()
+                queue = _graph._queue_submission_snapshot()
+                ticket = graph.submit(bound)
+                submitted = ti.runtime.stats()
+                after = _graph._queue_submission_snapshot()
+                check(ticket.observations(), step)
+                finished = ti.runtime.stats()
+                delivery.append(dict(
+                    submissions=submitted.submission.graph_backend_submissions - before.submission.graph_backend_submissions,
+                    submit_waits=submitted.synchronization.backend_waits - before.synchronization.backend_waits,
+                    read_waits=finished.synchronization.backend_waits - submitted.synchronization.backend_waits,
+                    queue_calls=None if not queue else after["queue_submit_calls"] - queue["queue_submit_calls"],
+                    buffers=None if not queue else after["submitted_command_buffers"] - queue["submitted_command_buffers"],
+                ))
             if "count" in args:
                 assert args["count"][None] == refs[step % n][0][0]
             np.testing.assert_array_equal(args["x"].to_numpy(), refs[step % n][1])
@@ -206,6 +228,7 @@ def main():
                           inclusive_us=((warm - start_ns) / 1000 + whole.sum() * a.rounds) / timed,
                           known=m.persistent_bytes, slot_waits=m.observation_arena_waits,
                           storage_waits=m.internal_storage_waits, reads=reads.call_count, telemetry=counters,
+                          delivery=delivery,
                           exact=timed, display=a.samples, host=m.observation_host_readback_bytes)))
     graph.close()
 

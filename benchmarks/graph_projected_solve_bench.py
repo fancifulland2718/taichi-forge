@@ -48,7 +48,7 @@ def check(changed: ti.template(), predicate: ti.template(), checks: ti.template(
 def initialize(x: X, loads: X, step: S, changed: S, predicate: S, checks: S, count: S, hand: ti.template()):
     count[None] = 0
     checks[None] = 0
-    changed[None] = int(loads[step[None] % 4] > 0.0)
+    changed[None] = int(loads[step[None] % loads.shape[0]] > 0.0)
     for i in x:
         x[i] = 0.0
     if ti.static(hand):
@@ -68,7 +68,7 @@ def relax(x: ti.template(), loads: ti.template(), step: ti.template(), changed: 
         neighbors += x[i - 1]
     if i + 1 < size:
         neighbors += x[i + 1]
-    value = ti.max(0.0, 0.5 * loads[step[None] % 4] + 0.125 * neighbors)
+    value = ti.max(0.0, 0.5 * loads[step[None] % loads.shape[0]] + 0.125 * neighbors)
     if ti.abs(value - x[i]) > TOL:
         ti.atomic_or(changed[None], 1)
     x[i] = value
@@ -111,7 +111,7 @@ def hand_block(x: X, loads: X, step: S, changed: S, predicate: S, checks: S, cou
         if j == 0:
             count[None] = 0
             checks[None] = 0
-            changed[None] = int(loads[step[None] % 4] > 0.0)
+            changed[None] = int(loads[step[None] % loads.shape[0]] > 0.0)
             check(changed, predicate, checks)
         ti.simt.block.sync()
         turn = 0
