@@ -6226,6 +6226,24 @@ def _snapshot_dispatch_effects(node):
     return effects
 
 
+def _fresh_branch_selector(node, candidates, prove):
+    """Recognize a private decision written in full before packet generation."""
+    if getattr(node, "_vulkan_branch", None) is None:
+        return None
+    name = node.predicate if isinstance(node, _CompiledIfGraphNode) else node.selector
+    if name not in candidates or name in node._native_branches.recording_runtime_arg_names:
+        return None
+    condition = node._condition
+    if (not _plain_snapshot_segment(condition) or condition.publication_variant is not None
+            or condition.dispatch_count != 1):
+        return None
+    dispatch, = condition.recording_dispatches
+    indices = [i for i, arg in enumerate(dispatch.args) if arg.name == name]
+    if len(indices) != 1 or not prove(dispatch.kernel, indices):
+        return None
+    return name
+
+
 def _snapshot_control_reads(node, names):
     """Prove Vulkan reads of an earlier scalar definition at a control boundary."""
     if not names or node._has_nested_control:
@@ -6325,6 +6343,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     first_use = {}
     non_readers = set()
     phases = {name: [] for name in private} if vulkan_control and fresh is not None else {}
+    selectors = set()
     uses = {}
     records = []
     for position, node in enumerate(_ordered_submission_nodes(spec.nodes)):
@@ -6338,6 +6357,10 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             # Every possible use keeps the producer live. Only a proved
             # read after a definition can share that invocation's frame.
             names = node.recording_runtime_arg_names
+            if phases:
+                selector = _fresh_branch_selector(node, phases.keys() - first_snapshot.keys(), prove)
+                if selector is not None:
+                    selectors.add(selector)
             reads = _snapshot_control_reads(node, names & first_use.keys()) if vulkan_control else ()
             for name in names:
                 if name not in reads:
@@ -6361,6 +6384,11 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
                     if name in phases:
                         phases[name].append(("read" if read else "define", dispatch, ir))
                 uses[name] = uses.get(name, 0) + 1
+
+    # Count before any elision. Only the branch itself may reference
+    # this selector, apart from observations after its full definition.
+    if selectors:
+        fresh.update(name for name in selectors if uses[name] == 1)
 
     # A producer must be the sole remaining use of each destination. Only
     # a proven snapshot-only reader can release its inputs. A second writer,

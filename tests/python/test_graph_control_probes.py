@@ -1210,3 +1210,79 @@ def test_branch_condition_keeps_only_fresh_readonly_scalars_on_observation_slots
         if "probe" in slot:
             assert slot["probe_bytes"] == 4 and set(slot["probe"]) == {"total"}
     graph.close()
+
+
+@pytest.mark.parametrize("kind", ["if", "switch"])
+@pytest.mark.parametrize("access", ["fresh", "previous", "accumulate", "conditional", "arm", "before"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, debug=False)
+def test_private_branch_selector_needs_an_unconditional_fresh_decision(kind, access, monkeypatch):
+    @ti.kernel
+    def classify(active: S, flag: S, mode: ti.template()):
+        if ti.static(mode == "previous"):
+            # A read hidden in the short-circuit expression must block rotation.
+            flag[None] = int(active[None] != 0 and flag[None] == 0)
+        elif ti.static(mode == "conditional"):
+            if active[None] > 0:
+                flag[None] = 1
+        elif ti.static(mode == "accumulate"):
+            flag[None] = ti.select(active[None] == 0, flag[None], 1)
+        else:
+            flag[None] = ti.select(active[None] == 0, 0, 1)
+
+    @ti.kernel
+    def adjust(value: S, delta: ti.template()):
+        value[None] += delta
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    b = ti.graph.GraphBuilder()
+    active, value = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, n, ti.i32, ndim=0) for n in ("active", "value")]
+    flag = b.private_ndarray("decision", ti.i32, ())
+    if access == "before":
+        b.observe(flag, name="old")
+    cond, yes, no = [b.create_sequential() for _ in range(3)]
+    cond.dispatch(classify, active, flag, template_args={"mode": access})
+    yes.dispatch(adjust, value, template_args={"delta": 1})
+    if access == "arm":
+        yes.dispatch(adjust, flag, template_args={"delta": -1})
+    no.dispatch(adjust, value, template_args={"delta": -1})
+    if kind == "if":
+        b.if_then_else(cond, yes, predicate=flag, else_region=no)
+    else:
+        b.switch(cond, [no, yes], selector=flag)
+    b.observe(flag, value, name="after")
+    graph = b.compile()
+    assert graph._slot_local_probes == (access == "fresh")
+    assert not graph._optional_snapshot_workspace
+    graph._instance._fixed_runtime_args["decision"].fill(0)
+    result = ti.ndarray(ti.i32, shape=())
+    result.fill(0)
+    frames = []
+    for current in (0, 1):
+        source = ti.ndarray(ti.i32, shape=())
+        source.fill(current)
+        frames.append(graph.bind(dict(active=source, value=result)))
+    old = total = 0
+    held = []
+    for i, current in enumerate([1, 1, 0, 0, 1] * 5):
+        if access == "previous":
+            choice = current * (1 - old)
+        elif access in ("accumulate", "conditional"):
+            choice = max(current, old)
+        else:
+            choice = current
+        total += 1 if choice else -1
+        new = 0 if access == "arm" else choice
+        capture = i % 4 != 3
+        ticket = graph.submit(frames[current], observations="exact_and_latest" if capture else False)
+        if capture:
+            record = dict(after=dict(decision=new, value=total))
+            if access == "before":
+                record["old"] = dict(decision=old)
+            held.append((ticket, record))
+        old = new
+    ticket.wait()
+    assert result[None] == total
+    assert graph.poll_observations().values == held[-1][1]
+    graph.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected

@@ -62,6 +62,61 @@ bool setup_statement(Stmt *stmt) {
          stmt->is<UnaryOpStmt>() || stmt->is<BinaryOpStmt>();
 }
 
+int snapshot_scalar_index(Stmt *address) {
+  auto *ptr = address->cast<ExternalPtrStmt>();
+  if (!ptr || ptr->ndim != 0 || !ptr->indices.empty() ||
+      !ptr->element_shape.empty() || ptr->is_grad || ptr->byte_offset ||
+      ptr->byte_stride || ptr->boundary != BoundaryMode::kUnsafe) {
+    return -1;
+  }
+  auto *arg = ptr->base_ptr->cast<ArgLoadStmt>();
+  if (!arg || arg->arg_depth != 0 || arg->arg_id.size() != 1) {
+    return -1;
+  }
+  return arg->arg_id.front();
+}
+
+// Even a single comparison may lower to a short-circuited boolean
+// temporary. Inspect both arms, never credit a conditional store as a
+// definition, and reject reads of any not-yet-initialized destination.
+bool snapshot_scalar_input(Stmt *stmt, const std::set<int> &pending) {
+  if (setup_statement(stmt) || stmt->is<ExternalPtrStmt>()) {
+    return true;
+  }
+  if (auto *select = stmt->cast<TernaryOpStmt>()) {
+    return select->op_type == TernaryOpType::select;
+  }
+  if (auto *load = stmt->cast<GlobalLoadStmt>()) {
+    const int index = snapshot_scalar_index(load->src);
+    return index >= 0 && !pending.count(index);
+  }
+  auto local_boolean = [](Stmt *address) {
+    auto *slot = address->cast<AllocaStmt>();
+    return slot && !slot->is_shared &&
+           slot->ret_type.ptr_removed() == PrimitiveType::u1;
+  };
+  if (auto *load = stmt->cast<LocalLoadStmt>()) {
+    return local_boolean(load->src);
+  }
+  if (auto *store = stmt->cast<LocalStoreStmt>()) {
+    return local_boolean(store->dest);
+  }
+  if (auto *branch = stmt->cast<IfStmt>()) {
+    for (auto *arm : {branch->true_statements.get(),
+                      branch->false_statements.get()}) {
+      if (arm) {
+        for (const auto &item : arm->statements) {
+          if (!snapshot_scalar_input(item.get(), pending)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+  return local_boolean(stmt);
+}
+
 class ValueBuilder {
  public:
   ValueBuilder(Kernel *kernel,
@@ -271,35 +326,17 @@ bool graph_overwrites_snapshot_scalars(const CompileConfig &config,
 
   // A whole-kernel write or atomic effect alone cannot distinguish a
   // fresh reduction from an accumulator. Every destination must have a
-  // dominating, direct scalar store before reading it or entering control
-  // flow. A derived scalar may first read a different scalar argument. The
-  // caller proves private destinations cannot alias those inputs.
+  // dominating, direct scalar store before reading it. The caller
+  // proves private destinations cannot alias the other inputs.
   for (const auto &statement : ir->as<Block>()->statements) {
-    if (setup_statement(statement.get()) || statement->is<ExternalPtrStmt>()) {
+    if (snapshot_scalar_input(statement.get(), pending)) {
       continue;
     }
     auto *store = statement->cast<GlobalStoreStmt>();
-    auto *load = statement->cast<GlobalLoadStmt>();
-    if (!load && !store) {
+    if (!store) {
       return false;
     }
-    auto *ptr = (load ? load->src : store->dest)->cast<ExternalPtrStmt>();
-    if (!ptr || ptr->ndim != 0 || !ptr->indices.empty() ||
-        !ptr->element_shape.empty() || ptr->is_grad || ptr->byte_offset ||
-        ptr->byte_stride || ptr->boundary != BoundaryMode::kUnsafe) {
-      return false;
-    }
-    auto *arg = ptr->base_ptr->cast<ArgLoadStmt>();
-    if (!arg || arg->arg_depth != 0 || arg->arg_id.size() != 1) {
-      return false;
-    }
-    const int index = arg->arg_id.front();
-    if (load) {
-      if (pending.count(index)) {
-        return false;
-      }
-      continue;
-    }
+    const int index = snapshot_scalar_index(store->dest);
     if (!pending.erase(index)) {
       return false;
     }
