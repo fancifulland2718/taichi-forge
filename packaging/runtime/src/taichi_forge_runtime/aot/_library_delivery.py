@@ -41,8 +41,9 @@ def _inventory(directory):
     host = lib.section("host")
     files = {}
     for relative, key in host["files"].items():
-        _validate_name(relative)
         name = host.get("host_paths", {}).get(relative, relative)
+        if name != relative:
+            _validate_name(relative)
         _validate_name(name)
         if name in files or name == "package.json":
             raise ValueError("Duplicate indexed payload")
@@ -51,9 +52,10 @@ def _inventory(directory):
     index["code.tcm"] = lib.document["tcm_sha256"]
     if files.keys() & index.keys() or "host/__init__.py" not in host["files"]:
         raise ValueError("Invalid indexed payload inventory")
+    for name in index:
+        _validate_name(name)
     files.update(index)
     for name, key in files.items():
-        _validate_name(name)
         if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
             raise ValueError("Invalid indexed payload digest")
     return raw, files
@@ -74,16 +76,61 @@ def _transfer(source, target=None, length=None, *, check=None):
             length -= len(chunk)
 
 
-def _verify(directory, files):
+def _sources(directory, files):
+    # The import loader and transport agree about direct Host files. A
+    # link, redirected payload or non-Host member still needs resolution.
+    from ._unified_library import _host_tree
+
+    tree = dict(_host_tree(directory))
+    return {name: tree.get(name) or _member(directory, name) for name in files}
+
+
+def _verify(paths, files):
     for name, key in files.items():
         check = hashlib.sha256()
-        with _member(directory, name).open("rb") as src:
+        with paths[name].open("rb") as src:
             _transfer(src, check=check)
         if check.hexdigest() != key:
             raise ValueError("Changed indexed payload: " + name)
 
 
-def _code_plan(old, new, literals, expected):
+class _VerifiedBase:
+    """Check the base in physical order as the plan visits its records.
+
+    Hash skipped bytes too, including removed units and the old directory.
+    A backwards reference rereads only its range, never hashes it twice.
+    """
+
+    def __init__(self, source):
+        self.source = source
+        self.source.seek(0)
+        self.checked = 0
+        self.digest = hashlib.sha256()
+
+    def seek(self, offset):
+        if offset > self.checked:
+            self.source.seek(self.checked)
+            _transfer(self.source, length=offset - self.checked, check=self.digest)
+            self.checked = offset
+        else:
+            self.source.seek(offset)
+
+    def read(self, size):
+        start = self.source.tell()
+        data = self.source.read(size)
+        if start + len(data) > self.checked:
+            self.digest.update(data[self.checked - start:])
+            self.checked = start + len(data)
+        return data
+
+    def finish(self, expected):
+        self.source.seek(self.checked)
+        _transfer(self.source, check=self.digest)
+        if self.digest.hexdigest() != expected:
+            raise ValueError("Changed indexed payload: code.tcm")
+
+
+def _code_plan(old, new, literals, base_digest, expected):
     """Match complete local records even when their order or offsets changed."""
     plan = []
     check = hashlib.sha256()
@@ -99,6 +146,7 @@ def _code_plan(old, new, literals, expected):
 
     with zipfile.ZipFile(old) as prior, zipfile.ZipFile(new) as current:
         previous = record_spans(prior)
+        source = _VerifiedBase(prior.fp)
         records = record_spans(current)
         for name in reversed(records):
             item, count = records[name]
@@ -109,7 +157,7 @@ def _code_plan(old, new, literals, expected):
             current.fp.seek(start)
             if length == count:
                 offset = old_item.header_offset
-                prior.fp.seek(offset)
+                source.seek(offset)
                 # Only commit this prefix if the whole record matches. A
                 # mismatch replays it into the literal stream from its start.
                 candidate = check.copy()
@@ -117,7 +165,7 @@ def _code_plan(old, new, literals, expected):
                 while remaining:
                     n = min(_BLOCK, remaining)
                     data = current.fp.read(n)
-                    if len(data) != n or data != prior.fp.read(n):
+                    if len(data) != n or data != source.read(n):
                         break
                     candidate.update(data)
                     remaining -= n
@@ -131,7 +179,7 @@ def _code_plan(old, new, literals, expected):
 
         # The directory includes physical offsets. A helper update normally
         # leaves the entire prefix untouched. Never reconstruct ZIP metadata.
-        prior.fp.seek(prior.start_dir)
+        source.seek(prior.start_dir)
         current.fp.seek(current.start_dir)
         while True:
             data = current.fp.read(8192)
@@ -139,11 +187,12 @@ def _code_plan(old, new, literals, expected):
                 break
             check.update(data)
             offset = prior.fp.tell()
-            if data == prior.fp.read(len(data)):
+            if data == source.read(len(data)):
                 append(offset, len(data))
             else:
                 append(None, len(data))
                 literals.write(data)
+        source.finish(base_digest)
     if check.hexdigest() != expected:
         raise ValueError("Changed indexed payload: code.tcm")
     return plan
@@ -165,10 +214,12 @@ def write_update(previous, current, destination):
     destination = _fresh(destination, previous, current)
     base, before = _inventory(previous)
     target, after = _inventory(current)
-    _verify(previous, before)
     changed = {name for name, key in after.items() if before.get(name) != key}
+    old = _sources(previous, before)
+    new = _sources(current, after)
+    _verify(old, {name: key for name, key in before.items() if name != "code.tcm" or name not in changed})
     # Changed files are verified while streaming the exact delivered bytes.
-    _verify(current, {name: key for name, key in after.items() if name not in changed})
+    _verify(new, {name: key for name, key in after.items() if name not in changed})
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         stage = Path(tmp) / "update"
         with zipfile.ZipFile(stage, "w") as z:
@@ -179,20 +230,21 @@ def write_update(previous, current, destination):
                 native.compress_type = zipfile.ZIP_DEFLATED
                 with z.open(native, "w", force_zip64=True) as literals:
                     try:
-                        plan = _code_plan(previous / "code.tcm", current / "code.tcm", literals, after["code.tcm"])
+                        plan = _code_plan(old["code.tcm"], new["code.tcm"],
+                                          literals, before["code.tcm"], after["code.tcm"])
                     except zipfile.BadZipFile as exc:
                         raise ValueError("Invalid indexed payload: code.tcm") from exc
             stored = set()
             for name in sorted(changed - {"code.tcm"}):
                 key = after[name]
                 if key in stored:
-                    _verify(current, {name: key})
+                    _verify(new, {name: key})
                 else:
                     item = zipfile.ZipInfo("payload/" + key)
                     if not name.startswith("objects/"):
                         item.compress_type = zipfile.ZIP_DEFLATED
                     check = hashlib.sha256()
-                    with _member(current, name).open("rb") as src, z.open(item, "w", force_zip64=True) as dst:
+                    with new[name].open("rb") as src, z.open(item, "w", force_zip64=True) as dst:
                         _transfer(src, dst, check=check)
                     if check.hexdigest() != key:
                         raise ValueError("Payload changed during publication: " + name)
@@ -206,9 +258,10 @@ def write_update(previous, current, destination):
                 native_bytes=sum(length for offset, length in plan if offset is None))
 
 
-def _restore_code(previous, z, plan, dst, check):
-    with (previous / "code.tcm").open("rb") as old, z.open("native") as literals:
-        size = os.fstat(old.fileno()).st_size
+def _restore_code(path, base_digest, z, plan, dst, check):
+    with path.open("rb") as handle, z.open("native") as literals:
+        size = os.fstat(handle.fileno()).st_size
+        old = _VerifiedBase(handle)
         for span in plan:
             if not isinstance(span, list) or len(span) != 2:
                 raise ValueError("Invalid update span")
@@ -222,6 +275,7 @@ def _restore_code(previous, z, plan, dst, check):
                     raise ValueError("Invalid update base offset")
                 old.seek(offset)
                 _transfer(old, dst, length, check=check)
+        old.finish(base_digest)
         if literals.read(1):
             raise ValueError("Trailing native update data")
 
@@ -248,18 +302,26 @@ def apply_update(previous, update, destination):
         if target.document["version"] != 4:
             raise ValueError("Delivery requires indexed library version 4")
         expected = {"package.json", "update.json"}
+        sources = _sources(previous, before)
+        directories = {stage}
 
         def install(name, key):
-            path = _member(stage, name)
-            path.parent.mkdir(parents=True, exist_ok=True)
+            # The private staging tree starts empty. Only regular files
+            # with validated inventory names are created in it.
+            path = stage / name
+            if path.parent not in directories:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if stage not in path.parent.resolve(strict=True).parents:
+                    raise ValueError("Indexed payload escapes package")
+                directories.add(path.parent)
             check = hashlib.sha256()
             with path.open("xb") as dst:
                 if before.get(name) == key:
-                    with _member(previous, name).open("rb") as src:
+                    with sources[name].open("rb") as src:
                         _transfer(src, dst, check=check)
                 elif name == "code.tcm":
                     expected.add("native")
-                    _restore_code(previous, z, doc["code"], dst, check)
+                    _restore_code(sources[name], before[name], z, doc["code"], dst, check)
                 else:
                     payload = "payload/" + key
                     expected.add(payload)
@@ -275,7 +337,8 @@ def apply_update(previous, update, destination):
         first = "objects/" + host + ".json.z"
         install(first, host)
         _, after = _inventory(stage)
-        _verify(previous, {name: key for name, key in before.items() if after.get(name) != key})
+        _verify(sources, {name: key for name, key in before.items()
+                          if name != "code.tcm" and after.get(name) != key})
         for name, key in after.items():
             if name != first:
                 install(name, key)

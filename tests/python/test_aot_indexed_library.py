@@ -643,6 +643,18 @@ def test_indexed_update_moves_records_and_installs_an_independent_tree(tmp_path,
     assert not installed.exists()
     with pytest.raises(ValueError, match="outside"):
         IndexedLibrary(old).apply_update(packet, old / "nested")
+    # The discarded middle record still belongs to the verified baseline.
+    code = old / "code.tcm"
+    raw = code.read_bytes()
+    with zipfile.ZipFile(code) as archive:
+        position = archive.getinfo("remove").header_offset + 30 + len("remove")
+    code.write_bytes(raw[:position] + bytes([raw[position] ^ 1]) + raw[position + 1:])
+    with pytest.raises(ValueError, match="code.tcm"):
+        IndexedLibrary(old).apply_update(packet, installed)
+    with pytest.raises(ValueError, match="code.tcm"):
+        IndexedLibrary(new).write_update(old, tmp_path / "bad_packet")
+    assert not installed.exists() and not (tmp_path / "bad_packet").exists()
+    code.write_bytes(raw)
     # No reference to the producer output survives publication.
     new.rename(tmp_path / "offline")
     assert IndexedLibrary(old).apply_update(packet, installed) == json.loads(expected[Path("package.json")])
@@ -654,6 +666,34 @@ def test_indexed_update_moves_records_and_installs_an_independent_tree(tmp_path,
     with pytest.raises(ValueError, match="catalog.json"):
         IndexedLibrary(old).apply_update(packet, tmp_path / "bad")
     assert not (tmp_path / "bad").exists()
+
+
+def test_update_verifies_retired_gaps_and_overlapping_references_once():
+    import io
+    from taichi_forge_runtime.aot._library_delivery import _VerifiedBase
+
+    class Observed(io.BytesIO):
+        total = 0
+
+        def read(self, n):
+            data = super().read(n)
+            self.total += len(data)
+            return data
+
+    raw = bytes(range(256)) * 8193
+    stream = Observed(raw)
+    stream.seek(33)
+    reader = _VerifiedBase(stream)
+    reader.seek(10)
+    assert reader.read(40) == raw[10:50]
+    reader.seek(30)
+    assert reader.read(40) == raw[30:70]
+    reader.seek(1400000)
+    assert reader.read(30) == raw[1400000:1400030]
+    reader.seek(5)
+    assert reader.read(8) == raw[5:13]
+    reader.finish(hashlib.sha256(raw).hexdigest())
+    assert stream.total == len(raw) + 28
 
 
 def test_indexed_update_rejects_damage_and_unsafe_inventories(tmp_path):
