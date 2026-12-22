@@ -186,7 +186,7 @@ with torch.cuda.stream(stream):
 
 微分由调用方负责。传入已分离的张量或使用 `torch.no_grad()`，用 `ctx.save_for_backward` 保存所需值，并提供反向计算。直接写指针不会更新 Torch 版本计数，请使用独立输出，避免覆盖已保存的数据。不支持 Forge 自动微分、打印、标量返回或 CUDA Graph 捕获。可从 `ti.interop.capabilities()["providers"]["torch_cuda"]` 查询后端和原生绑定条件，提交时仍需通过运行时检查。
 
-能力项 `cached_array_shapes` 表示原生扩展可以复用形状信息。即时批次中，数组参数均为直接借用的连续 Torch 张量时，每个内核最多保留最近两种形状布局。只有编译后的内核对象和所有逻辑形状都匹配时才复用。每次仍检查布局和保护范围，创建新提交上下文，并重新绑定地址、字节数和标量。换尺寸、切换特化或重置运行时都不会复用错误的布局。混合数组、需要整理的命令和流水线批次仍逐项绑定。
+能力项 `cached_array_shapes` 支持每个内核保留最近两种纯 Torch 形状布局。`cached_mixed_shapes` 为带 Forge 数组的调用独立保留最多八种布局，包括混用 Torch 张量的情况。流水线和显式整理后的输入也能复用连续布局。只有编译后的内核对象和所有逻辑形状都匹配时才复用。每次仍检查布局和保护范围，创建新提交上下文，并重新绑定 Torch 指针和字节数、Forge 分配引用和元素数以及标量。缺少相应的原生绑定支持时仍逐项绑定。
 
 ### 仅为允许复制的输入整理布局
 
@@ -781,10 +781,37 @@ torch.testing.assert_close(result[64:], torch.full_like(result[64:], 6))
 进入 `workers.on(stream)` 时，该流等待调用流先前的工作并成为当前流。退出时即使抛出异常，也记录已提交工作的完成事件。将无关任务放在该块之后，避免调用方额外等待。退出整个组时，调用流只等待每条工作流最后一次登记的事件。已经写入的内容不会撤销。
 
 - 在进入组的线程和流上逐段提交。同一流上的多次使用按流顺序执行。不同流之间没有自动依赖，互相依赖的操作可以放在同一条流上。调用流在组退出后才能使用汇总结果。
-- 组只管理流顺序。先让输入和预分配输出就绪，在外层声明读写并保留存储。先退出组，再退出 `torch_cuda_access`、`pipe.access` 或 `saves.consume`。未声明的队列仍须由模块交回完成依赖。反向仍在对应前向流上进行，单独保护保存值。仅支持同设备，不能用于 CUDA Graph 捕获。
+- `on` 只管理流顺序。先让输入和预分配输出就绪，在外层声明读写并保留存储。先退出组，再退出 `torch_cuda_access`、`pipe.access` 或 `saves.consume`。未声明的队列仍须由模块交回完成依赖。反向仍在对应前向流上进行，单独保护保存值。仅支持同设备，不能用于 CUDA Graph 捕获。
 - 对已满足布局要求的批次，可直接向 `launch_torch_batch` 传参。允许批内整理时可用 `pack_inputs=True`。手动调用 `.contiguous()` 时须确认输入只读、已就绪且允许复制。若返回新张量，按新张量的 `nbytes` 计入数据整理开销。对输出或原地参数这样处理会把写入留在临时缓冲区。
 
 用上面的 `--reverse-pairs` 命令比较 `workers` 与 `manual_fan`。两者都用两条流独立计算、按最后使用事件交回并等待同一完成点。前者负责异常交回，后者用手写的 `finally` 交回。短任务可能受额外的流切换和检查开销影响。
+
+### 交回独立工作流新分配的 Torch 结果
+
+能力项 `worker_apply` 可用时，用 `workers.apply(stream, operation, *inputs)` 传入已就绪的 Torch 张量。下面在工作流上计算损失和导数，退出组后在调用流使用两项结果。临时目标无需手工保活。
+
+```python
+worker = torch.cuda.Stream()
+with torch.cuda.stream(torch.cuda.default_stream()):
+    image = torch.full((32, 2), 3.0, device="cuda")[:, 0]
+
+    def objective(x, target):
+        y = x.detach().requires_grad_()
+        loss = (y - target).square().sum()
+        (grad,) = torch.autograd.grad(loss, y)
+        return loss.detach(), grad
+
+    with ti.interop.torch_cuda_workers() as workers:
+        loss, grad = workers.apply(worker, objective, image, torch.ones_like(image))
+    assert loss.item() == 128
+    torch.testing.assert_close(grad, torch.full_like(image, 4))
+```
+
+- 使用同一设备上由 Torch 分配器管理的步幅型 CUDA 张量。只读传入的输入，在工作流上返回新分配的单个张量或非空张量元组。交接不额外整理或克隆数据。接口拒绝不可调整大小的存储及已知输入的别名。能调整大小本身无法证明所有权和新分配。外部存储、预分配输出或别名可用 `on` 加外层访问声明，并保留所有者。
+- 等待事件只能约束执行顺序，分配器仍需知道另一条流何时读完。`apply` 为输入登记工作流，为结果登记调用流，均使用 `record_stream`。在交接前持续保留张量，对经过检查的访问保留输入读和待完成的输出写。算子抛错时也会接回已提交的工作，输入保护持续到退出组。
+- 保持存储绑定不变。组内不得消费结果，包括交给另一个工作流。退出组后在进入组的流上使用。其他流、隐藏访问、后续晚读及单独反向所需的保存值仍须另行交接与保护。无法拦截直接的 Torch 写入。
+
+运行 `python benchmarks/torch_cuda_worker_results.py`，再加 `--reverse` 重跑，比较两份梯度反馈给 Forge 时的单流、固定事件、`on` 和 `apply`。
 
 ### 从发布到外部读取之间也要保护原值
 

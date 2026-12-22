@@ -220,13 +220,16 @@ Forge AD, printing, returned scalars and CUDA Graph capture are excluded.
 Inspect `ti.interop.capabilities()["providers"]["torch_cuda"]` for the
 backend and native binding requirements. Runtime checks still apply.
 
-The `cached_array_shapes` capability indicates native shape reuse. In
-immediate batches with only directly borrowed compact Torch arrays, each
-kernel keeps at most two layouts. Reuse requires the same compiled kernel
-object and matching logical shapes for every array. Each call still checks
-layouts and protected ranges, creates a fresh launch context and binds
-current addresses, byte counts and scalars. Mixed arrays, commands that
-need packing and pipeline batches retain individual bindings.
+The `cached_array_shapes` capability allows up to two shape layouts
+per kernel for Torch-only arrays. With `cached_mixed_shapes`, an independent
+cache holds up to eight layouts for batches containing Forge arrays,
+including mixtures with Torch tensors. Pipeline calls and explicitly
+packed inputs can use the compact layouts too. Reuse requires the same
+compiled kernel and all logical shapes. Each call checks layouts and
+protected ranges and creates a fresh launch context. Torch pointers and
+byte counts, Forge allocation references and element counts, and scalars
+are bound again. Without the corresponding native binder, the batch falls
+back to binding each argument individually.
 
 ### Packing noncompact read-only inputs on request
 
@@ -514,7 +517,7 @@ Submitted writes remain in effect.
   Repeated uses of one stream stay ordered. Different workers have no
   implicit dependency on each other. Put dependent operations on one
   stream. Consume combined results on the caller after group exit.
-- The group only orders streams. Make inputs and preallocated outputs
+- `on` only orders streams. Make inputs and preallocated outputs
   ready, declare accesses and retain storage in the enclosing scope.
   Exit the group before leaving `torch_cuda_access`, `pipe.access` or
   `saves.consume`. Modules must join any hidden queues themselves.
@@ -532,6 +535,53 @@ command. Both submit independent work on two streams and join last-use
 events at the same completion boundary. The former handles exceptional
 exits automatically. The latter uses explicit `finally` blocks. Stream
 switching and checks can add noticeable overhead for short tasks.
+
+### Returning fresh Torch allocations from independent workers
+
+With `worker_apply`, pass ready Torch tensors to
+`workers.apply(stream, operation, *inputs)`. This example computes a
+loss and its derivative on a worker. The caller consumes both after
+group exit. The temporary target needs no separate lifetime management.
+
+```python
+worker = torch.cuda.Stream()
+with torch.cuda.stream(torch.cuda.default_stream()):
+    image = torch.full((32, 2), 3.0, device="cuda")[:, 0]
+
+    def objective(x, target):
+        y = x.detach().requires_grad_()
+        loss = (y - target).square().sum()
+        (grad,) = torch.autograd.grad(loss, y)
+        return loss.detach(), grad
+
+    with ti.interop.torch_cuda_workers() as workers:
+        loss, grad = workers.apply(worker, objective, image, torch.ones_like(image))
+    assert loss.item() == 128
+    torch.testing.assert_close(grad, torch.full_like(image, 4))
+```
+
+- Use strided Torch CUDA tensors on the same device, backed by the Torch
+  allocator. Read only the supplied inputs. Return one fresh tensor or a
+  nonempty tuple of fresh tensors from this worker. No packing or cloning
+  is added. Nonresizable storage and known input aliases are rejected.
+  Resizability alone cannot prove ownership or freshness. For foreign
+  storage, preallocated outputs or aliases use `on` with a declared
+  enclosing access and retain the owner.
+- A wait orders execution. It cannot tell the allocator about the last
+  read on a different stream. `apply` also calls `record_stream` for
+  inputs on the worker and results on the caller. It retains the tensors
+  through the join and reserves input reads and pending output writes
+  against checked accesses. If the operation raises, preceding work still
+  joins and the input reservation lasts until group exit.
+- Keep storage bindings stable. Do not consume a result inside the group,
+  including from another worker. Use the entering stream after exit.
+  Other streams, hidden accesses, later reads and saved values for a
+  separate backward still require their own handoffs and protection.
+  The helper cannot intercept raw Torch writes.
+
+Run `python benchmarks/torch_cuda_worker_results.py` and repeat with
+`--reverse` to compare single-stream execution, fixed events, `on` and
+`apply` for two gradients feeding a Forge update.
 
 ### Reserving data before a queued reader runs
 
