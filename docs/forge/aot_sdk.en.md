@@ -183,6 +183,39 @@ either owner retires the transfer. Existing prepared calls on the other
 instance remain bound. With an independent execution domain, pass the same
 `execution_domain` to both instances’ calls and the transfer.
 
+For repeated snapshots, keep one prepared copy for each source and
+destination pair while the selected fields and bindings stay fixed. Submit
+each copy again after updating the source. On the ordinary queue, submit
+the consumer before the next overwrite of its destination.
+Wait for the ticket when you need to check completion. Keeping a ticket alone
+does not preserve the bytes of a previous snapshot.
+
+```python
+from contextlib import ExitStack, closing
+
+with ExitStack() as scope:
+    copies = []
+    for dst in (left, right):
+        copy = scope.enter_context(dst.prepare_copy_from(current, ["position"]))
+        copy.initialize()
+        copies.append(copy)
+    for _ in range(frame_count):
+        advance.run()
+        for copy, draw in zip(copies, (draw_left, draw_right)):
+            with closing(copy.submit()) as ticket:
+                ticket.wait()
+            draw.run()
+```
+
+Here the two destinations have independent storage. All calls use the same
+ordinary queue. Closing a copy after each frame can also wait for unrelated
+domains. Scope the copies to the lifetime of the pair instead. Replacing one
+destination requires rebinding only its copy and its own consumers. Replacing
+the source requires two new copies. Closing the old source retires both old
+copies. Check the new extents before rebinding. Each live copy retains both
+owners and its recording. Host readback and owner retirement may still wait
+more broadly.
+
 For a large state set, the application can check its publication once per
 loaded component and use the published names directly. Suppose the set
 contains the state to preserve and one demand counter that must keep its

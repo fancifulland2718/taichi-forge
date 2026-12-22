@@ -147,6 +147,33 @@ with candidate.prepare_copy_from(current, ["position", "velocity"]) as transfer:
 独立调用仍可使用。若使用独立执行域，两个实例的调用和复制须传入同一个
 `execution_domain`。
 
+反复制作快照时，只要所选字段和绑定不变，每对源、目标实例只需准备一次复制调用。
+更新源内容后再次提交复制即可。
+在普通有序队列上，下次覆盖目标之前先提交读取它的调用。需要检查完成状态时等待票据。
+票据只记录完成状态，无法保留旧快照的内容。
+
+```python
+from contextlib import ExitStack, closing
+
+with ExitStack() as scope:
+    copies = []
+    for dst in (left, right):
+        copy = scope.enter_context(dst.prepare_copy_from(current, ["position"]))
+        copy.initialize()
+        copies.append(copy)
+    for _ in range(frame_count):
+        advance.run()
+        for copy, draw in zip(copies, (draw_left, draw_right)):
+            with closing(copy.submit()) as ticket:
+                ticket.wait()
+            draw.run()
+```
+
+这里两个目标各有独立存储，所有调用都在同一普通队列上。逐帧关闭复制调用可能连带等待
+无关执行域。可将复制调用保留到这对实例停止配合时。只替换一个目标时，重新绑定该目标的
+复制和消费调用即可。关闭源实例会让两条旧复制调用都退役。重新绑定前应核对新尺寸。
+每条存活的复制调用都保留源、目标和录制对象。宿主读回和实例退役仍可能扩大等待范围。
+
 状态较多时，应用可以对已加载组件核验一次发布集合，直接使用集合里的资源名。
 假设集合中除要保留的状态外，只有一个需求计数器需要保留新实例的初值。
 只需按声明的属性路径（路径分段序列）解析该计数器。

@@ -1471,6 +1471,87 @@ def test_prepared_state_copy_preserves_bindings_and_initialized_tail(tmp_path, d
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_snapshot_copies_follow_only_replaced_endpoints(tmp_path, monkeypatch):
+    from contextlib import ExitStack, closing
+
+    path = _export(tmp_path)
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime("cuda" if ti.cfg.arch == ti.cuda else "cpu"))
+        step = enter(rt.load_module(path)).component("step")
+
+        def writer(instance, increment):
+            call = enter(instance.prepare(values=dict(gravity=[increment, 3, 4])))
+            call.initialize()
+            return call
+
+        def bind(src, dst):
+            copy = enter(dst.prepare_copy_from(src, ["alias_x"]))
+            copy.initialize()
+            return copy
+
+        source = enter(_instance(step, 7, 3))
+        advance = writer(source, 2)
+        left, right = [enter(_instance(step, n, 3)) for n in (13, 17)]
+        right.initialize(dict(x=struct.pack("<17f", *([-1] * 17))))
+        draw = writer(right, 5)
+        a, b = bind(source, left), bind(source, right)
+        stable = draw._handle, b._handle
+        resources = set(rt._resources)
+        wait = rt.wait
+        waits = []
+        saved = []
+        with monkeypatch.context() as patch:
+            patch.setattr(rt, "wait", lambda: (waits.append(True), wait())[-1])
+            for _ in range(4):
+                advance.run()
+                saved.append(enter(closing(a.submit())))
+                b.submit().close()
+                with closing(draw.submit()) as done:
+                    done.wait()
+                assert set(rt._resources) == resources
+            assert not waits
+        assert _x(left) == (8,) * 3 + (0,) * 10
+        assert _x(right) == (13,) * 3 + (0,) * 4 + (-1,) * 10
+
+        # Reject a small destination before replacing either live reader.
+        with _instance(step, 5, 3) as small:
+            with pytest.raises(ValueError, match="leading extent"):
+                small.prepare_copy_from(source, ["x"])
+        advance.run()
+        with closing(a.submit()) as pending:
+            successor = enter(_instance(step, 15, 3))
+            replacement = bind(source, successor)
+            left.close()
+            pending.wait()
+        with pytest.raises(RuntimeError, match="closed"):
+            a.submit()
+        assert (draw._handle, b._handle) == stable
+        with closing(replacement.submit()) as first, closing(b.submit()) as second:
+            source.close()
+            second.wait()
+            first.wait()
+        for ticket in reversed(saved):
+            ticket.wait()
+        for call in (advance, replacement, b):
+            with pytest.raises(RuntimeError, match="closed"):
+                call.submit()
+        assert _x(successor) == (10,) * 3 + (0,) * 12
+        assert _x(right) == (10,) * 3 + (0,) * 4 + (-1,) * 10
+
+        # A new source needs new copies. Neither destination needs a new
+        # allocation or a new consumer. The larger prefix replaces old data.
+        grown = enter(_instance(step, 11, 3))
+        writer(grown, 7).run()
+        with closing(bind(grown, right).submit()) as updated:
+            updated.wait()
+        draw.run()
+        assert draw._handle == stable[0]
+        assert _x(right) == (12,) * 3 + (0,) * 8 + (-1,) * 6
+        assert _x(successor) == (10,) * 3 + (0,) * 12
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_component_retires_owned_memory_in_one_batch_and_retries(tmp_path, monkeypatch):
     path = _export(tmp_path)
     arch = "cpu" if ti.cfg.arch == ti.cpu else "cuda"
