@@ -428,8 +428,9 @@ def rebuild(work, request, recovery, *, isolated=False):
             replay = selection.get("replay")
             module = source_module(old.manifest, kernels[0])
             record = replay["sources"][module] if replay else {}
-            if (kernels[0][len(module) + 1:] not in record.get("unobserved_kernels", ())
-                    or not set(request["formula_calls"]) <= record.get("formulas", {}).keys()):
+            targets = set(record.get("formulas", ())).union(record.get("observed_formulas", ()))
+            if (helpers or kernels[0][len(module) + 1:] not in record.get("unobserved_kernels", ())
+                    or not set(request["formula_calls"]) <= targets):
                 raise SliceUnavailable("Missing declaration evidence for changed calls")
             replay["formula_calls"] = [(module, key) for key in request["formula_calls"]]
         if selected_templates is not None and functions:
@@ -685,6 +686,7 @@ def rebuild(work, request, recovery, *, isolated=False):
         # module. A partial query cannot re-certify the original exclusions.
         for record in (before.get("resolved_sources") or {}).values():
             record.pop("formulas", None)
+            record.pop("observed_formulas", None)
     committed = _commit_declarations(before, current, mapping, removed, added)
     records.write_bytes(encoded(committed))
     excluded = set(partial_state.get("value_exclusions", ()))

@@ -10533,6 +10533,58 @@ class Side:
     assert package.model.constructors == 0
 
 
+def test_unrecorded_caller_can_use_unchanged_recorded_formula(tmp_path, monkeypatch, capfd):
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "shared_recorded_call"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, 1.0)
+""").replace("self.update(i)", "self.values[i] += cap(2.0)").replace("ti.i32", "ti.f32")
+    source = source.replace("self.unused[i] += 3", "self.unused[i] += OFFSET")
+    cache = tmp_path / "cache"
+
+    def build(label, term, target="step", fresh=False):
+        text = source.replace("OFFSET", term).replace("builder.dispatch(solver.step)",
+                                                      f"builder.dispatch(solver.{target})")
+        (src / (name + ".py")).write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=tmp_path / "fresh" if fresh else cache)
+        finally:
+            sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        if not fresh and label != "seed":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            if target == "step":
+                assert stats.get("rebuilt_kernel") == name + ".Model.unrelated", log
+                assert stats["reused_declaration_modules"] == [name]
+                assert stats["unified_root_emissions"] == 1
+            else:
+                assert stats["rebuilt_public_root"] == name
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model(5)
+            backup, = model.checkpoint.copies
+            assert backup.source is (model.values if target == "step" else model.unused)
+            model.step()
+            model.unrelated()
+            backup.save()
+            getattr(model, target)()
+            backup.restore()
+            assert model.values[0] == 1.0 and model.unused[0] == (3.0 if term == "3.0" else 1.0)
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    seed = build("seed", "3.0")
+    assert build("added", "cap(3.0)") == build("cold", "cap(3.0)", fresh=True)
+    assert build("removed", "3.0") == seed
+    build("rerouted", "cap(3.0)", "unrelated")
+
+
 @pytest.mark.parametrize("first", [True, False])
 def test_graph_inventory_rechecks_observed_calls_and_host_routing(tmp_path, monkeypatch, capfd, first):
     src = tmp_path / "src"
@@ -10604,6 +10656,7 @@ def independent(x):
     records = record_sources(sources, {}, calls, factories, imported, cache.inventory_functions)
     record = records[package.model.__name__]
     assert set(record["formulas"]) == {"independent"}
+    assert set(record["observed_formulas"]) == {"recorded"}
     assert "Model.step" not in record["unobserved_kernels"]
     assert "Model.unrelated" in record["unobserved_kernels"]
 

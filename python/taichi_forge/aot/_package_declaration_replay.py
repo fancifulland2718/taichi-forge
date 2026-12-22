@@ -62,7 +62,7 @@ def _bindings(node, stable, formulas=None):
     return hashlib.sha256(json.dumps([args, items]).encode()).hexdigest()
 
 
-def _formula_binding(node, namespace=None):
+def _formula_binding(node, namespace=None, *, exact=False):
     """Match coefficient edits syntactically, then resolve intrinsics in the producer."""
     args = node.args
     if (not args.args or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg or args.defaults
@@ -91,6 +91,8 @@ def _formula_binding(node, namespace=None):
                 or not proof.locals.issubset(n.id for n in ast.walk(value) if isinstance(n, ast.Name))):
             return None
     try:
+        if exact:
+            return hashlib.sha256(ast.dump(node).encode()).hexdigest()
         shape = copy.deepcopy(node)
         for part in ast.walk(shape.body[0].value):
             if isinstance(part, ast.Constant):
@@ -140,6 +142,7 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
         unobserved = []
         bindings = {}
         formulas = {}
+        observed = {}
         for d in definitions:
             if d.get("inherited"):
                 origin = origins.get(id(d["node"]))
@@ -162,10 +165,14 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
             elif (inventory is not None and d["kind"] == "func" and not d.get("owner")
                   and not d.get("closure_definition") and not d.get("error_interface")):
                 namespace = vars(imported[name])
-                if d["name"] in namespace and id(namespace[d["name"]]) not in inventory:
-                    binding = _formula_binding(d["node"], namespace)
+                if d["name"] in namespace:
+                    # Another kernel may already use this formula in a recording.
+                    # Only an unchanged definition can gain an independent caller.
+                    consulted = id(namespace[d["name"]]) in inventory
+                    binding = _formula_binding(d["node"], namespace, exact=consulted)
                     if binding:
-                        formulas[d["name"]] = binding
+                        targets = observed if consulted else formulas
+                        targets[d["name"]] = binding
         else:
             for schema in schemas.values():
                 for item in schema.values():
@@ -183,6 +190,9 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                           bindings=bindings, schemas=base64.b64encode(zlib.compress(raw, 1)).decode())
             if formulas:
                 record["formulas"] = formulas
+            if observed:
+                record["observed_formulas"] = observed
+            if formulas or observed:
                 record["unobserved_kernels"] = sorted(unobserved)
             if getattr(tree, "_package_owner_contexts", None):
                 record["contexts"] = tree._package_owner_contexts
@@ -201,7 +211,7 @@ def register_formulas(cache, records):
     """Restrict optional branch proofs to owners outside the resource inventory."""
     for module, record in records.items():
         # Partial rediscovery can retire the exclusion without retiring the module.
-        names = frozenset(record.get("formulas", ()))
+        names = frozenset(record.get("formulas", ())).union(record.get("observed_formulas", ()))
         for method in record.get("unobserved_kernels", ()):
             cache.capture_syntax["formulas", module, method] = names
 
@@ -317,9 +327,11 @@ def declarations(inputs, cache, replay):
         checks.append(replay["formula"])
     for name, key in checks:
         current = local[name].get(key)
-        expected = replay["sources"][name]["formulas"][key]
+        record = replay["sources"][name]
+        exact = key in record.get("observed_formulas", {})
+        expected = record["observed_formulas" if exact else "formulas"][key]
         namespace = vars(imported[name])
-        if not current or _formula_binding(current["node"], namespace) != expected:
+        if not current or _formula_binding(current["node"], namespace, exact=exact) != expected:
             raise SliceUnavailable(f"Changed numerical expression in {name}.{key}")
         if replay.get("formula_calls"):
             from taichi_forge.lang.kernel_impl import Func
