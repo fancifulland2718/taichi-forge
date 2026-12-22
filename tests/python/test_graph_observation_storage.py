@@ -399,3 +399,38 @@ def test_exact_overflow_detaches_only_bytes_and_survives_copy_failure(monkeypatc
         "end": {"x2": 0xE0000001, "x0": -1},
     }
     assert arena.stats["host_readback_bytes"] == 48
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_latest_packet_retries_decode_without_copying_or_losing_wide_values(monkeypatch):
+    @ti.kernel
+    def decrement(x: ti.types.ndarray(ti.i64, ndim=0)):
+        x[None] -= 1
+
+    builder = ti.graph.GraphBuilder()
+    dtypes = (ti.i64, ti.f32, ti.u64, ti.f64)
+    ports = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, f"x{i}", dt, ndim=0) for i, dt in enumerate(dtypes)]
+    args = {p.name: ti.ndarray(dt, shape=()) for p, dt in zip(ports, dtypes)}
+    for value, initial in zip(args.values(), (-(2**60), 0.25, 2**63 + 3, 2.0 ** -40)):
+        value[None] = initial
+    builder.dispatch(decrement, ports[0])
+    builder.observe(*ports)
+    graph = builder.compile()
+    arena = graph._instance._observation_arena
+    ticket = graph.submit(args, observations="latest")
+    ticket.wait()
+
+    def fail(packet):
+        raise MemoryError("decode")
+
+    with monkeypatch.context() as m:
+        m.setattr(arena, "_decode", fail)
+        with pytest.raises(MemoryError, match="decode"):
+            graph.poll_observations()
+    assert graph.latest_observation_stats()["pending"] == 1
+    sample = graph.poll_observations()
+    assert sample.sequence == ticket.sequence
+    assert sample.values["observation"] == {"x0": -(2**60) - 1, "x1": 0.25, "x2": 2**63 + 3, "x3": 2.0 ** -40}
+    assert graph.poll_observations() is None
+    assert arena.stats["materializations"] == 1 and arena.stats["host_readback_bytes"] == 28
+    graph.close()

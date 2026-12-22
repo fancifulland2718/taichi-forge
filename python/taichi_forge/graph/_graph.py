@@ -787,24 +787,27 @@ class _GraphObservationState:
             self._arena._record_wait()
             completion.wait()
 
-    def materialize(self):
-        release = False
-        with self._lock:
-            if self._result is not None:
-                return self._arena._decode(self._result)
+    def _read_locked(self):
+        if self._result is None:
             if self._released:
                 raise TaichiRuntimeError("Graph observation snapshot was discarded")
             self._wait_locked()
-            result = self._arena._read_slot(
+            self._result = self._arena._read_slot(
                 self._slot,
                 tail_readback_attached=self._tail_readback_attached,
             )
-            self._result = result
+        return self._result
+
+    def materialize(self):
+        with self._lock:
+            # Leave the packet pending if allocating the public mappings
+            # fails. A retry must not lose a latest sample or repeat its copy.
+            result = self._arena._decode(self._read_locked())
+            release = not self._released
             self._released = True
-            release = True
         if release:
             self._arena._release(self._slot, self)
-        return self._arena._decode(result)
+        return result
 
     def discard(self):
         release = False
@@ -840,20 +843,15 @@ class _GraphObservationState:
         return True
 
     def make_reusable(self):
-        release = False
         with self._lock:
             if self._released:
                 return
-            self._wait_locked()
-            if not self._discarded and not self.latest:
-                self._result = self._arena._read_slot(
-                    self._slot,
-                    tail_readback_attached=self._tail_readback_attached,
-                )
+            if self._discarded or self.latest:
+                self._wait_locked()
+            else:
+                self._read_locked()
             self._released = True
-            release = True
-        if release:
-            self._arena._release(self._slot, self)
+        self._arena._release(self._slot, self)
 
 
 class _GraphObservationArenaLease:
