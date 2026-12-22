@@ -584,3 +584,61 @@ def test_ordered_captures_straddle_one_loop_and_a_late_alias(monkeypatch, budget
     if adaptive:
         assert trials[("capture", 2)] is not normal[("capture", 2)]
     graph.close()
+
+
+@test_utils.test(arch=[ti.vulkan, ti.cuda], offline_cache=False)
+def test_exact_probe_uses_free_slots_before_waiting_for_a_private_chain(monkeypatch):
+    class Held:
+        ready = False
+
+        def done(self):
+            return self.ready
+
+        def wait(self):
+            raise AssertionError("independent exact snapshot waited on the canonical workspace")
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, args = build(mixed=True, derived=True)
+    if not graph._slot_local_probes:
+        graph.close()
+        pytest.skip("Requires slot-local control captures")
+    bound = graph.bind(args)
+    args["limit"].fill(1)
+    first = graph.submit(bound)
+    first.wait()
+    instance = graph._instance
+    original = instance._exclusive_internal_completion
+    fence = Held()
+    instance._exclusive_internal_completion = fence
+    try:
+        args["limit"].fill(4)
+        second = graph.submit(bound)
+        second.wait()
+        assert second._observation._slot["probe_bytes"] == 8
+        args["limit"].fill(0)
+        third = graph.submit(bound)
+        third.wait()
+        assert third._observation._slot is not second._observation._slot
+        assert instance._exclusive_internal_completion is fence
+        assert graph.request_observation()
+        graph.submit(bound, observations="requested").wait()
+        assert graph.latest_observation_stats()["request_pending"]
+        assert second.observations()["sample"] == dict(score=81, counter=4)
+        args["limit"].fill(3)
+        graph.submit(bound, observations="requested").wait()
+        assert graph.poll_observations().values["sample"] == dict(score=49, counter=3)
+        assert instance._exclusive_internal_completion is fence
+        assert graph.execution_stats().memory.workspace_lane_acquisitions == 1
+    finally:
+        instance._exclusive_internal_completion = original
+    args["limit"].fill(2)
+    # Exact pressure spills only the oldest result. Reading in reverse
+    # must still return both the old and the new versions of that slot.
+    fourth = graph.submit(bound)
+    fifth = graph.submit(bound)
+    for ticket in (fifth, fourth):
+        assert ticket.observations()["sample"] == dict(score=25, counter=2)
+    assert third.observations()["sample"] == dict(score=1, counter=0)
+    assert first.observations()["sample"] == dict(score=9, counter=1)
+    assert graph.execution_stats().memory.observation_arena_slots == 3
+    graph.close()

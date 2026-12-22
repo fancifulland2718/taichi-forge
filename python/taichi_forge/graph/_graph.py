@@ -21561,15 +21561,21 @@ class Graph:
                     and workspace_lane is None
                     and not telemetry_enabled
                 )
-                early_slot = optional_workspace and latest and not idle
+                # A lossless ticket can also own fresh probe scratch. Acquire
+                # its slot first: if the ring is full, preserve the oldest
+                # result before reusing any address. Only displays may skip.
+                exact_probe = (
+                    observations is True and self._slot_local_probes
+                    and admission is None and wait_mode == "default"
+                )
+                early_slot = optional_workspace and not idle and (latest or exact_probe)
                 if early_slot:
-                    observation_lease = self._instance.acquire_observation_lease(latest=True)
+                    observation_lease = self._instance.acquire_observation_lease(latest=latest)
                 skip_workspace = optional_workspace and (
                     not observations or idle or (early_slot and observation_lease is None)
                 )
-                # A second admitted display must not wait on the canonical
-                # scalar or replace its completion. Exact and explicit lane
-                # submissions retain the normal reservation protocol.
+                # Never replace the canonical fence when using local storage.
+                # A local address stays with its slot across consumer changes.
                 slot_capture = early_slot and observation_lease is not None and self._slot_local_probes
                 local_probe = slot_capture and (
                     observation_lease.has_probe or not self._instance.exclusive_internal_storage_available
