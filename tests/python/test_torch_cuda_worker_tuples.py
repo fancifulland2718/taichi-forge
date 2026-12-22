@@ -32,8 +32,8 @@ def test_sort_publishes_values_and_indices_together():
         x.fill_(5)
         for slot in slots:
             with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(
-                    reads=(slot,)
-                ):
+                reads=(slot,)
+            ):
                 pytest.fail("a read join published a write")
         group.join(order)
         with ti.interop.torch_cuda_access(reads=slots) as (a, b):
@@ -104,10 +104,49 @@ def test_invalid_tuple_keeps_all_reservations_after_dispatch():
             assert ticket.closed
             for slot in slots:
                 with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(
-                        reads=(slot,)
-                    ):
+                    reads=(slot,)
+                ):
                     pytest.fail("published a failed call")
         with ti.interop.torch_cuda_access(writes=slots) as (a, b):
             assert a.eq(1).all()
             a.zero_()
             b.zero_()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_pair_keeps_l1_zero_and_next_float_distinct_through_reverse_backward():
+    torch = _torch()
+    owner, side = torch.cuda.Stream(), torch.cuda.Stream()
+    slots = ti.ndarray(ti.f32, 16), ti.ndarray(ti.f32, 16)
+
+    def neighbors(x, y, *, out):
+        return out[0].copy_(x), torch.nextafter(x, y, out=out[1])
+
+    with torch.cuda.stream(owner), ti.interop.torch_cuda_workers() as workers:
+        x = torch.full((16,), 0.5, device="cuda")
+        y = torch.ones_like(x)
+        weight = y.clone().requires_grad_()
+        pair = workers.apply(side, neighbors, x, y, out=slots)
+        workers.join(pair[0])
+        with ti.interop.torch_cuda_access(reads=slots) as (exact, above):
+            with ti.interop.torch_cuda_saved_group(protect=True) as first:
+                zero = (weight * exact - x).abs().mean()
+            with ti.interop.torch_cuda_saved_group(protect=True) as second:
+                positive = (weight * above - x).abs().mean()
+
+        ticket = ti.interop.defer_torch_cuda_read(x)
+        with second.consume():
+            (slope,) = torch.autograd.grad(positive, weight)
+        torch.testing.assert_close(slope, torch.nextafter(x, y) / x.numel(), atol=0, rtol=0)
+        # The second destination still holds a value for the older graph.
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            workers.apply(side, neighbors, ticket, y, out=slots[::-1])
+        assert not ticket.closed
+        with first.consume():
+            (flat,) = torch.autograd.grad(zero, weight)
+        assert flat.eq(0).all()
+        newer = workers.apply(side, neighbors, ticket, y, out=slots[::-1])
+        workers.join(newer[1])
+        assert ticket.closed
+        with ti.interop.torch_cuda_access(reads=slots) as (a, b):
+            assert a.gt(b).all()
