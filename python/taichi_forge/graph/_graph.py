@@ -1306,6 +1306,28 @@ def _pack_structured_submission_telemetry(
 
 
 @kernel_impl.kernel
+def _pack_predicate_telemetry(
+    predicate: ndarray_type.ndarray(dtype=i32),
+    status: ndarray_type.ndarray(dtype=i32),
+    destination: ndarray_type.ndarray(dtype=i32, ndim=1),
+    offset: i32,
+    begin: i32,
+):
+    destination[offset] = predicate[impl.static([0] * len(predicate.shape))]
+    destination[offset + 2] = status[impl.static([0] * len(status.shape))]
+    if begin:
+        # Initialize both counter words. The gated body writes directly
+        # into this ticket's final word, including across Vulkan chunks.
+        destination[offset + 1] = 0
+        destination[offset + 4] = 0
+
+
+@kernel_impl.kernel
+def _count_graph_iteration(destination: ndarray_type.ndarray(dtype=i32, ndim=1), index: i32):
+    destination[index] += 1
+
+
+@kernel_impl.kernel
 def _pack_bounded_pipeline_telemetry(
     extent_state: ndarray_type.ndarray(dtype=i32, ndim=1),
     destination: ndarray_type.ndarray(dtype=i32, ndim=1),
@@ -1591,6 +1613,11 @@ class _GraphStructuredTelemetryRecorder:
 
     def _capture(self, index, node, context, phase):
         predicate = self._control_value(context, node.predicate, "predicate")
+        if node._predicate_submission:
+            status = self._control_value(context, node.status, "status") if node.status is not None else predicate
+            offset = index * self._VALUES_PER_REGION + phase * self._VALUES_PER_PHASE
+            _pack_predicate_telemetry(predicate, status, self._storage, offset, int(phase == 0))
+            return
         counter = self._control_value(context, node.counter, "counter")
         status = (
             self._control_value(context, node.status, "status")
@@ -1835,7 +1862,11 @@ class _GraphStructuredTelemetryArena:
             return
         sources = {}
         for node in self.nodes:
-            names = (node.predicate, node.counter, node.status or node.counter)
+            if node._predicate_submission:
+                node.prepare_counted_submission()
+                names = (node.predicate, node.status or node.predicate)
+            else:
+                names = (node.predicate, node.counter, node.status or node.counter)
             if arguments is not None:
                 inputs = tuple(arguments[name] for name in names)
             else:
@@ -1854,7 +1885,10 @@ class _GraphStructuredTelemetryArena:
                     if rank not in sources:
                         sources[rank] = ScalarNdarray(i32, (1,) * rank)
                 inputs = tuple(sources[ranks[name]] for name in names)
-            _pack_structured_submission_telemetry._primal.ensure_compiled(*inputs, destination, 0)
+            if node._predicate_submission:
+                _pack_predicate_telemetry._primal.ensure_compiled(*inputs, destination, 0, 1)
+            else:
+                _pack_structured_submission_telemetry._primal.ensure_compiled(*inputs, destination, 0)
         if any(item["count_source"] == "device_extent" for item in self._bounded_sources()):
             extent_state = ScalarNdarray(i32, (2,))
             _pack_bounded_pipeline_telemetry._primal.ensure_compiled(
@@ -6481,6 +6515,16 @@ def _plain_snapshot_segment(node):
     )
 
 
+def _generated_control_names(node):
+    branch = getattr(node, "_vulkan_branch", None)
+    if branch is not None:
+        return (branch.fixed_runtime_args.keys() - node._native_branches.recording_runtime_arg_names
+                - node._condition.recording_runtime_arg_names)
+    if isinstance(node, _CompiledWhileGraphNode) and node._predicate_submission and node._submission_counter:
+        return {node._submission_counter}
+    return set()
+
+
 def _control_probe_bindings(spec):
     """Keep branch-local packets on the canonical ordered device stream."""
     fixed = spec.fixed_runtime_args
@@ -6492,10 +6536,7 @@ def _control_probe_bindings(spec):
     # nonexclusive packets, never a user input or branch scratch array.
     generated = set()
     for node in spec.structured_control_roots:
-        branch = getattr(node, "_vulkan_branch", None)
-        if branch is not None:
-            generated.update(branch.fixed_runtime_args.keys() - node._native_branches.recording_runtime_arg_names
-                             - node._condition.recording_runtime_arg_names)
+        generated.update(_generated_control_names(node))
     frame = {}
     for name, value in fixed.items():
         if isinstance(value, GraphOwnedNdarray):
@@ -8286,6 +8327,28 @@ class _CompiledWhileGraphNode:
                     f"Graph while {name!r} native nested lowering unavailable: "
                     f"{self._native_upgrade_reason}"
                 )
+        # Synchronous diagnostics still need a caller counter to report
+        # exact iterations after replay. Submission only consumes the
+        # predicate. Keep native_required and nested contracts unchanged.
+        self._predicate_submission = (
+            self.counter is None and self._native_upgrade_eligible and self._native_submission_eligible
+            and lowering_mode == "auto" and not self._has_nested_control
+            and not impl.current_cfg().debug and self.max_iterations <= 0x7fffffff
+            and not self.source_native_count and not self.temporary_actions
+            and condition._component_capture is None and body._component_capture is None
+            and all(_plain_snapshot_segment(part) and part.publication_variant is None
+                    and part.physical_dispatch_count == part.dispatch_count
+                    for part in dependency_nodes)
+            and (arch != _ti_core.Arch.vulkan or self.compound_chunk_count <= 8)
+        )
+        self._counted_submission = None
+        self._submission_counter = self.counter
+        if self._predicate_submission and arch == _ti_core.Arch.vulkan and self.max_iterations:
+            # The existing Vulkan packet ABI reserves a separate counter
+            # binding. Only synchronous terminal readback reads this word.
+            scope = condition.create_sequential(private_scope=True)
+            self._submission_counter = scope.private_ndarray("counter", i32, (), exclusive_submission=False).name
+            self.fixed_runtime_args.update(scope._fixed_runtime_args)
         if self._native_upgrade_eligible and self.counter is None:
             if lowering_mode == "native_required":
                 raise TaichiRuntimeError(
@@ -8304,8 +8367,7 @@ class _CompiledWhileGraphNode:
             if arch in (_ti_core.Arch.x64, _ti_core.Arch.arm64)
             else (
                 self.lowering_mode in ("auto", "native_required")
-                and self._native_upgrade_eligible
-                and self.counter is not None
+                and (self._predicate_submission or (self._native_upgrade_eligible and self.counter is not None))
                 and self._native_submission_eligible
             )
         )
@@ -8355,7 +8417,29 @@ class _CompiledWhileGraphNode:
     def supports_native_submission(self):
         return self._supports_native_submission
 
-    def run_for_submission(self, context, temporaries=None):
+    def prepare_counted_submission(self):
+        if self._counted_submission is not None or not self.max_iterations:
+            return
+        # Reuse the exact recorded tasks, including the tail condition.
+        # Insert one tick at the start of the gated span. Never instrument
+        # an ordinary replay or change its capture key.
+        vulkan = impl.current_cfg().arch == _ti_core.Arch.vulkan
+        source = self._vulkan_structured if vulkan else self._chunks[1]
+        boundary = self.condition_dispatch_count if vulkan else 0
+        builder = _new_runtime_graph_builder(())
+        prefix = "__ti_while_telemetry"
+        while prefix in self.recording_runtime_arg_names or prefix + "_index" in self.recording_runtime_arg_names:
+            prefix += "_"
+        symbols = (Arg(ArgKind.NDARRAY, prefix, i32, ndim=1), Arg(ArgKind.SCALAR, prefix + "_index", i32))
+        tick = gen_cpp_kernel(_count_graph_iteration, symbols)
+        metadata = source.compiled_graph._dispatch_metadata
+        for i, (dispatch, desc) in enumerate(zip(source.recording_dispatches, metadata, strict=True)):
+            if i == boundary:
+                builder.dispatch(tick, symbols, "")
+            builder.dispatch(dispatch.kernel, dispatch.args, desc["dispatch_label"])
+        self._counted_submission = builder.compile(), _ti_core.CompiledGraphJITCache(), prefix
+
+    def run_for_submission(self, context, temporaries=None, *, measurement=None):
         if not self.supports_native_submission:
             raise TaichiRuntimeError(
                 "Graph while submission requires a submission-capable "
@@ -8471,13 +8555,23 @@ class _CompiledWhileGraphNode:
                     "synchronous fallback is disabled"
                 )
             return
-        if impl.current_cfg().arch == _ti_core.Arch.vulkan:
-            if self.max_iterations == 0:
-                self._condition.run(context)
-                return
+        if self.max_iterations == 0:
+            self._condition.run(context)
+            return
+        vulkan = impl.current_cfg().arch == _ti_core.Arch.vulkan
+        source = self._vulkan_structured if vulkan else self._chunks[1]
+        graph, cache = source.compiled_graph, self._native_jit_cache
+        flattened_args = context.flattened_args(source.recording_runtime_arg_names)
+        if measurement is not None:
+            recorder, index = measurement
+            graph, cache, prefix = self._counted_submission
+            flattened_args = dict(flattened_args)
+            flattened_args.update(_GraphRunContext()._flatten_runtime_args({prefix: recorder._storage}))
+            flattened_args[prefix + "_index"] = index * recorder._VALUES_PER_REGION + recorder._VALUES_PER_PHASE + 1
+        if vulkan:
             runtime_args = context.runtime_args()
             predicate_object = runtime_args[self.predicate]
-            counter_object = runtime_args[self.counter]
+            counter_object = runtime_args[self._submission_counter]
             status_object = (
                 runtime_args[self.status] if self.status is not None else None
             )
@@ -8505,13 +8599,10 @@ class _CompiledWhileGraphNode:
                     "Native Vulkan Graph while submission exceeds the fixed "
                     "eight-slot compound chunk budget"
                 )
-            flattened_args = context.flattened_args(
-                self._vulkan_structured.recording_runtime_arg_names
-            )
-            submitted = self._vulkan_structured.compiled_graph.jit_submit_bounded_vulkan_compound_cached(
+            submitted = graph.jit_submit_bounded_vulkan_compound_cached(
                 context.compile_config(),
                 flattened_args,
-                self._native_jit_cache,
+                cache,
                 predicate_ndarray,
                 counter_ndarray,
                 self.condition_dispatch_count,
@@ -8529,8 +8620,6 @@ class _CompiledWhileGraphNode:
             return
 
         self._condition.run(context)
-        if self.max_iterations == 0:
-            return
         predicate_object = context.runtime_args()[self.predicate]
         predicate_ndarray = getattr(predicate_object, "arr", None)
         if predicate_ndarray is None:
@@ -8538,14 +8627,14 @@ class _CompiledWhileGraphNode:
                 "Native CUDA Graph while submission requires an ndarray predicate"
             )
         native_run = (
-            self._chunks[1].compiled_graph.jit_run_bounded_cuda_masked_cached
+            graph.jit_run_bounded_cuda_masked_cached
             if self._cuda_control_lowering == "cuda_masked_bounded_graph"
-            else self._chunks[1].compiled_graph.jit_run_bounded_cuda_cached
+            else graph.jit_run_bounded_cuda_cached
         )
         submitted = native_run(
             context.compile_config(),
-            context.flattened_args(self.recording_runtime_arg_names),
-            self._native_jit_cache,
+            flattened_args,
+            cache,
             predicate_ndarray,
             self.max_iterations,
             True,
@@ -9337,6 +9426,12 @@ class _CompiledWhileGraphNode:
             self._native_jit_cache.retire_snode_tree_runtime_state()
         else:
             self._native_jit_cache.clear_runtime_state()
+        if self._counted_submission is not None:
+            if preserve_executables:
+                self._counted_submission[1].retire_snode_tree_runtime_state()
+            else:
+                self._counted_submission[1].clear_runtime_state()
+                self._counted_submission = None
         for cache in (*self._native_region_caches.values(), *self._trial_masked_caches.values()):
             if cache is not None:
                 if preserve_executables:
@@ -9363,6 +9458,8 @@ class _CompiledWhileGraphNode:
     def debug_graph_stats(self):
         chunk_stats = tuple(node.debug_graph_stats for node in self._chunks.values())
         condition_stats = (self._condition.debug_graph_stats,)
+        if self._counted_submission is not None:
+            chunk_stats += (self._counted_submission[1]._debug_graph_stats(),)
         if self._native_region_caches:
             # Preserve the standalone loop's diagnostic positions. The fused
             # submission cache can be unused by run() or telemetry replay.
@@ -9379,7 +9476,7 @@ class _CompiledWhileGraphNode:
                 *condition_stats,
                 *chunk_stats,
             )
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._predicate_submission:
             return (*condition_stats, *chunk_stats)
         if self._vulkan_structured is not None:
             return (
@@ -9397,6 +9494,8 @@ class _CompiledWhileGraphNode:
     def snapshot_graph_stats(self):
         chunk_stats = tuple(node.snapshot_graph_stats for node in self._chunks.values())
         condition_stats = (self._condition.snapshot_graph_stats,)
+        if self._counted_submission is not None:
+            chunk_stats += (self._counted_submission[1]._debug_graph_stats(False),)
         if self._native_region_caches:
             return (
                 self._native_jit_cache._debug_graph_stats(False),
@@ -9411,7 +9510,7 @@ class _CompiledWhileGraphNode:
                 *condition_stats,
                 *chunk_stats,
             )
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._predicate_submission:
             return (*condition_stats, *chunk_stats)
         return (
             self._native_jit_cache._debug_graph_stats(False),
@@ -12599,6 +12698,15 @@ def _clone_recipe_sequential(sequence, control_recipe, *, assembly=None):
             child = _clone_structured_recipe_node(
                 item[1], control_recipe, assembly=assembly
             )
+            # The parent copied its child's generated packet declarations
+            # when it was recorded. A rebuilt child owns new declarations.
+            # Rebind just that projection, never a user or provider alias.
+            for name in _generated_control_names(item[1]) & _generated_control_names(child):
+                previous = item[1].fixed_runtime_args[name]
+                current = child.fixed_runtime_args[name]
+                if (clone._fixed_runtime_args.get(name) is previous and type(previous) is _GraphInternalNdarraySpec
+                        and not previous.exclusive_submission and current == previous):
+                    clone._fixed_runtime_args[name] = current
             clone._items[index] = ("structured", child)
             clone._ir_nodes[index] = child.ir_node
         elif item[0] == "dispatch" and assembly is not None:
@@ -15082,7 +15190,11 @@ class _GraphExecutable:
                 for index, telemetry_node in telemetry_entries:
                     telemetry.begin_region(index, telemetry_node, context)
                 try:
-                    run(context, temporaries)
+                    index, root = telemetry_entries[0]
+                    if root._predicate_submission:
+                        run(context, temporaries, measurement=(telemetry, index))
+                    else:
+                        run(context, temporaries)
                 finally:
                     for index, telemetry_node in reversed_telemetry_entries:
                         telemetry.end_region(index, telemetry_node, context)

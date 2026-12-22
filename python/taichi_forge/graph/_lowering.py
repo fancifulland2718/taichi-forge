@@ -787,7 +787,7 @@ def _while(context, node):
         lowering = dict(
             kind="vulkan_structured",
             version=1,
-            counter=context.binding(node.counter),
+            counter=context.binding(node._submission_counter),
             chunks=[
                 dict(iterations=count, strategy=names[strategy])
                 for count, strategy in zip(node._vulkan_chunk_iterations, strategies, strict=True)

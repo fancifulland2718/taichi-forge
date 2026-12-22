@@ -268,8 +268,9 @@ def test_vulkan_branch_rejects_whole_chain_with_multi_task_effect():
     graph.close()
 
 
+@pytest.mark.parametrize("embedded", [False, True])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_frozen_vulkan_branches_keep_distinct_packets_for_a_reused_selector(tmp_path):
+def test_frozen_vulkan_branches_keep_distinct_packets_for_a_reused_selector(tmp_path, embedded):
     from taichi_forge_runtime.aot import Runtime
 
     @ti.kernel
@@ -288,10 +289,13 @@ def test_frozen_vulkan_branches_keep_distinct_packets_for_a_reused_selector(tmp_
 
     # The second decision depends on the first payload. Both decisions
     # must remain available even after the default arm clears the flag.
-    b.if_then_else(sequence((flag, 1, 0)), sequence((x, 0, 2), (x, 7, 1), (flag, 1, -1)),
+    parent = b.create_sequential() if embedded else b
+    parent.if_then_else(sequence((flag, 1, 0)), sequence((x, 0, 2), (x, 7, 1), (flag, 1, -1)),
                    predicate=flag, else_region=sequence((x, 0, 5)))
-    b.switch(sequence((flag, 1, 1)), [sequence((x, 0, 99)), sequence((x, 1, -1), (x, 3, 1))],
+    parent.switch(sequence((flag, 1, 1)), [sequence((x, 0, 99)), sequence((x, 1, -1), (x, 3, 1))],
              selector=flag, default_region=sequence((x, 2, 1), (flag, 0, -10)))
+    if embedded:
+        b.append(parent)
     frozen = b.freeze()
     args = dict(flag=ti.ndarray(ti.i32, shape=1), x=ti.ndarray(ti.i32, shape=769))
     args["x"].fill(0)
