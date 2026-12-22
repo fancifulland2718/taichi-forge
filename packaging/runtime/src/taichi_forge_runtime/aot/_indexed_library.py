@@ -41,6 +41,18 @@ def digest(data):
 SLOT_FIELDS = ("arguments", "captures")
 
 
+class _SlotDigests(dict):
+    """Share validation work across queries without hashing unused interfaces."""
+
+    def __init__(self, slots):
+        super().__init__()
+        self.slots = slots
+
+    def __missing__(self, index):
+        self[index] = key = digest(encode(self.slots[index]))
+        return key
+
+
 def interface_key(row, identities):
     # Slot numbers are local to one table. Keep definition links stable
     # when introducing a slot ahead of an existing interface.
@@ -340,7 +352,7 @@ class IndexedLibrary:
                 or not isinstance(data["slots"], list) or not all(isinstance(v, dict) for v in data["slots"])):
             raise ValueError("Invalid interface slot table")
         slots = data["slots"]
-        return data["rows"], slots, [digest(encode(slot)) for slot in slots]
+        return data["rows"], slots, _SlotDigests(slots)
 
     def _entries(self, selected=None, *, shared=False):
         rows, slots, identities = self._interfaces
@@ -472,13 +484,13 @@ class IndexedLibrary:
             result.setdefault(binding["code"], {})[key] = binding
         return result
 
-    def storage(self, definition, *, owner=None):
+    def storage(self, definition, *, owner=None, symbol=None):
         """Locate roots and active typed bodies, counting shared ZIP records once.
 
         Ranges include the local header and compressed payload, excluding the
         central directory. These are code locations, not a runnable slice.
         """
-        variants = self.implementations(definition, owner=owner)
+        variants = self.implementations(definition, owner=owner, symbol=symbol)
         units, records = self._native[3]
         needed = {row["unit"] for row in variants.values()}
         needed.update(call["selected"] for row in variants.values() for call in row["calls"])
@@ -491,7 +503,7 @@ class IndexedLibrary:
             selected[name] = dict(offset=offset, size=size)
         return dict(units=locations, records=selected)
 
-    def trace(self, definition, target, *, owner=None):
+    def trace(self, definition, target, *, owner=None, symbol=None):
         """Trace entry choices without importing Host modules or preparing code."""
         from ._package import _entry_contract
         from ._unified_library import select_manifest
@@ -499,7 +511,7 @@ class IndexedLibrary:
         target = "x64" if target == "cpu" else target
         if target not in self.document["targets"]:
             raise ValueError("Unavailable library target")
-        variants = self.implementations(definition, owner=owner)
+        variants = self.implementations(definition, owner=owner, symbol=symbol)
         selection = self.section("selection")
         bindings = {key: row for symbol in variants for key, row in self._bindings.get(symbol, {}).items()}
         entries = self._entries(variants)
@@ -567,7 +579,7 @@ class IndexedLibrary:
         """Retrieve the concrete input choices recorded for a source owner."""
         return deepcopy(self.section("selection").get("input_families", {}).get(owner, []))
 
-    def implementations(self, definition, *, owner=None):
+    def implementations(self, definition, *, owner=None, symbol=None):
         """Resolve concrete symbols, including input-bound source methods."""
         symbols = self._names.get(definition)
         if symbols is None:
@@ -585,6 +597,10 @@ class IndexedLibrary:
                 if parent in families and owner is not None:
                     raise ValueError(f"Select a concrete owner for {definition} from input_bindings({parent!r})")
                 raise KeyError(definition)
+        if symbol is not None:
+            if symbol not in symbols:
+                raise KeyError((definition, symbol))
+            symbols = {symbol}
         entries, _, _, _ = self._native
         calls, _ = self._calls
         return {symbol: dict(unit=entries[symbol], calls=deepcopy(calls.get(symbol, [])))

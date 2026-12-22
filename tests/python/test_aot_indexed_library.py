@@ -150,6 +150,9 @@ def test_indexed_trace_uses_target_and_logical_layout_overrides(tmp_path):
     reader = open_indexed_library(out)
     trace = reader.trace("a", "cpu", owner="top")
     assert trace["layouts"]["a"][0]["declaration"] is None
+    assert reader.trace("common", "cpu", owner="top", symbol="a") == trace
+    with pytest.raises(KeyError):
+        reader.trace("b", "cpu", owner="top", symbol="a")
     nested = reader.trace("b", "cpu", owner="top")["layouts"]["b"][0]
     assert nested["source"]["choices"] == [["bool", True]] and nested["owner"] == "child"
     field = trace["layouts"]["alias"][0]
@@ -160,6 +163,28 @@ def test_indexed_trace_uses_target_and_logical_layout_overrides(tmp_path):
     assert {"host", "provenance"}.isdisjoint(reader._sections)
     with pytest.raises(ValueError, match="Unknown layout owner"):
         reader.trace("a", "cpu", owner="missing")
+
+
+def test_trace_checks_selected_slots_and_preserves_dispatch_context(tmp_path):
+    source, doc = _library(tmp_path)
+    base = doc["base"]
+    base["entries"]["b"]["arguments"][0]["dtype"] = "f32"
+    base["entry_families"]["choice"]["variants"].append(dict(symbol="b", selection={"active": False}))
+    (source / "package.json").write_text(json.dumps(doc))
+    target = tmp_path / "indexed"
+    publish_indexed_library(source, target)
+    reader = IndexedLibrary(target)
+    with pytest.raises(KeyError):
+        reader.implementations("a", symbol="b")
+    assert "interfaces" not in reader._sections
+    trace = reader.trace("common", "cpu", symbol="a")
+    assert set(trace["contracts"]) == {"a", "alias"}
+    assert trace["families"] == base["entry_families"]
+    assert len(reader._interfaces[2]) == 1
+    trace["contracts"]["a"]["arguments"][0].clear()
+    assert reader.trace("common", "cpu", symbol="a")["contracts"]["a"]["arguments"] == [{"dtype": "i32"}]
+    assert reader.trace("common", "cpu", symbol="b")["contracts"]["b"]["arguments"] == [{"dtype": "f32"}]
+    assert len(reader._interfaces[2]) == 2
 
 
 def test_indexed_slots_survive_reordering_without_aliasing_or_wrong_links(tmp_path):
@@ -683,6 +708,9 @@ def test_indexed_storage_and_relink_share_record_ranges(tmp_path, monkeypatch):
     publish_indexed_library(source, target)
     reader = IndexedLibrary(target)
     layout = reader.storage("common")
+    chosen = reader.storage("common", symbol="b")
+    assert set(chosen["units"]) == {b, body}
+    assert chosen["records"] == layout["records"]
     assert layout["units"][a] == layout["units"][b] == block_name(group)
     assert layout["units"][body] == "value_functions/" + body + ".bc"
     assert len(layout["records"]) == 2
