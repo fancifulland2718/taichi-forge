@@ -6016,42 +6016,48 @@ def _snapshot_only_dispatches(spec):
             for arg in dispatch.args:
                 uses[arg.name] = uses.get(arg.name, 0) + 1
 
+    # A producer must be the sole remaining use of each destination. Only
+    # a proven snapshot-only reader can release its inputs. A second writer,
+    # a control input or a current reader stops propagation.
+    needed_by_snapshot = set(first_snapshot)
     candidates = {}
     retained = set()
-    for position, dispatch, ir in records:
+    for position, dispatch, ir in reversed(records):
         outputs = {e.resource for e in ir.effects if _effect_publishes_resource(e)}
         if (
-            outputs and outputs <= private
+            outputs and outputs <= private and outputs <= needed_by_snapshot
             and not ir.opaque
             and all(effect.runtime_bound for effect in ir.effects)
             and all(effect == "atomic" for effect in ir.side_effects)
-            and all(name not in first_snapshot or first_snapshot[name] > position for name in outputs)
+            and all(
+                uses.get(name) == 1 and (name not in first_snapshot or first_snapshot[name] > position)
+                for name in outputs
+            )
         ):
-            candidates[id(dispatch)] = outputs
-        else:
-            retained.update(id(arg) for arg in dispatch.args)
+            indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
+            if prove(dispatch.kernel, indices):
+                candidates[id(dispatch)] = outputs
+                for arg in dispatch.args:
+                    if arg.name in private and arg.name not in outputs:
+                        uses[arg.name] -= 1
+                        needed_by_snapshot.add(arg.name)
+                continue
+        retained.update(id(arg) for arg in dispatch.args)
 
-    # Only a proven snapshot-only consumer releases its input references.
-    # A producer must be the sole remaining use of *each* destination. Thus
-    # a second writer, a control input or a current reader stops propagation.
-    needed_by_snapshot = set(first_snapshot)
+    # Check public input validation against the final mandatory commands,
+    # regardless of where they occur. If a command must stay to validate a
+    # binding, restore its private dependencies too. Do not let two optional
+    # commands vouch for each other merely because they share an input.
+    required = set()
     skip = set()
     for _, dispatch, _ in reversed(records):
         outputs = candidates.get(id(dispatch))
-        if not outputs or not outputs <= needed_by_snapshot or any(uses.get(name) != 1 for name in outputs):
+        if not outputs:
             continue
-        inputs = [arg for arg in dispatch.args if arg.name not in outputs]
-        # Public inputs must still undergo native binding and shape checks.
-        # Private scalars are materialized and validated by the Graph itself.
-        if any(arg.name not in private and id(arg) not in retained for arg in inputs):
-            continue
-        indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
-        if prove(dispatch.kernel, indices):
+        if outputs & required or any(arg.name not in private and id(arg) not in retained for arg in dispatch.args):
+            required.update(arg.name for arg in dispatch.args if arg.name in private)
+        else:
             skip.add(id(dispatch))
-            for arg in inputs:
-                if arg.name in private:
-                    uses[arg.name] -= 1
-                    needed_by_snapshot.add(arg.name)
     return skip if len(skip) < len(records) else set()
 
 

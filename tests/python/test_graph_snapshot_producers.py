@@ -347,3 +347,51 @@ def test_snapshot_chain_releases_only_proven_input_uses(reader):
     else:
         assert sample["display"]["four"] == 48
     graph.close()
+
+
+@pytest.mark.parametrize("mandatory_first", [True, False])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_current_reader_preserves_shared_input_validation(mandatory_first):
+    builder = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    y = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "y", ti.i32, ndim=0)
+    live, sample = (builder.private_ndarray(key, ti.i32, ()) for key in ("live", "sample"))
+    for target in ((live, sample) if mandatory_first else (sample, live)):
+        builder.dispatch(_reset_sum, x, target)
+    builder.observe(live, sample)
+    builder.dispatch(_read, live, y)
+    graph = builder.compile()
+    args = {"x": ti.ndarray(ti.i32, shape=5), "y": ti.ndarray(ti.i32, shape=())}
+    args["x"].fill(4)
+    graph.submit(args, observations=False).wait()
+    assert args["y"][None] == 20
+    assert graph._graph_stats[0]["snapshot_producer_skips"] == 1
+    args["x"].fill(2)
+    assert graph.submit(args).observations()["observation"] == dict(live=10, sample=10)
+    graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_unshared_public_input_restores_its_private_producer():
+    @ti.kernel
+    def add(value: SCALAR, extra: SCALAR, out: SCALAR):
+        out[None] = value[None] + extra[None]
+
+    builder = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    extra = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "extra", ti.i32, ndim=0)
+    raw, total = (builder.private_ndarray(key, ti.i32, ()) for key in ("raw", "total"))
+    builder.dispatch(_increment, x)
+    builder.dispatch(_reset_sum, x, raw)
+    # The only use of extra must still pass through native validation.
+    builder.dispatch(add, raw, extra, total)
+    builder.observe(total)
+    graph = builder.compile()
+    args = {"x": ti.ndarray(ti.i32, shape=5), "extra": ti.ndarray(ti.i32, shape=())}
+    args["x"].fill(0)
+    args["extra"].fill(7)
+    graph.submit(args, observations=False).wait()
+    assert graph._graph_stats[0]["snapshot_producer_skips"] == 0
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == 1
+    assert graph.submit(args).observations()["observation"]["total"] == 17
+    graph.close()
