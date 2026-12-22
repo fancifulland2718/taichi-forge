@@ -354,9 +354,37 @@ torch.testing.assert_close(right, torch.full_like(right, 7))
 
 - 算子须保证每个结果都是 Torch 新分配的存储或已声明输入的只读视图。声明全部共享参数，保持绑定和尺寸固定，其他队列须交回阶段流。已有目标必须提前声明 `writes`，不能把原地更新当作借用结果。
 - 每个张量对应一次独立读取。多个读者可重复传同一个结果。缺失梯度 `None` 保留位置，不登记读取。用 `close()` 取消不用的读取。成功登记后即使作用域抛错也会交回已提交的依赖。部分失败时丢弃无效结果。
-- 只有新存储获得新的写入事件。借用结果须与一个已声明读取共享 Torch 存储且类型相同，只能引用该读取包含的元素。对于非连续输入，流水线根据起始偏移和各轴步幅检查元素覆盖，支持常见切片、轴置换、单元素轴和广播轴。外包范围可能有空隙。无法证明覆盖的布局、重新导入的重叠别名和与声明目标共用存储的结果会被拒绝。
+- 只有新存储获得新的写入事件。借用结果须与一个已声明读取共享 Torch 存储且类型相同，只能引用该读取包含的元素。对于非连续输入，流水线根据起始偏移和各轴步幅检查元素覆盖，支持常见切片、轴置换、单元素轴和广播轴。外包范围可能有空隙。无法证明覆盖的布局和与声明目标共用存储的结果会被拒绝。默认拒绝重新导入的独立重叠别名。
 - 不复制，不隐式分离梯度。待登记张量须无需梯度且具有版本计数。步幅结果须启用 `allow_strided=True`。Forge 批次整理非连续只读输入仍须显式选择 `pack_inputs=True`。整组校验失败时不会留下部分结果登记，先退出流水线再在外部使用未发布的结果。
 - Torch CUDA 能力字段为 `deferred_results`。已知是新分配且无需防止提前复用时保留 `pipe.publish`。运行 `python benchmarks/torch_cuda_deferred_results.py --delay 2000000`，可比较手工判断、整批登记、显式复制诊断输入和双缓冲轮换。
+
+### 接收经 DLPack 返回的只读子视图
+
+外部模块可以返回新结果，也可以把输入切片经 DLPack 交回。新的包装对象可能有独立的 Torch 版本计数。用 `pipe.defer_call` 只传入声明的张量，接收每个结果的待执行读取。切片由模块选择，调用方无需重复选择规则或访问模块内部缓冲区。
+
+```python
+def sensor(x):
+    crop = x[1:, 2::2]
+    return torch.from_dlpack(crop), crop.square()
+
+
+samples = torch.arange(32, device="cuda", dtype=torch.float32).reshape(4, 8)
+worker = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+    with torch.cuda.stream(worker):
+        raw, energy = pipe.defer_call(sensor, samples, rebind_aliases=True)
+    squared = pipe.apply(torch.square, raw)
+    with pipe.access(reads=(energy, squared)) as (expected, actual):
+        torch.testing.assert_close(actual, expected)
+    assert raw.closed and energy.closed
+```
+
+- 在生产流上调用，传入至少一个已就绪且有版本计数的只读输入。模块收到独立的张量元数据，底层存储共享。使用当前流或在返回前接回内部工作，保持输入不变，不保留未声明的用途。调用期间保护输入免受经过检查的写入，正常返回时核对版本。失败也会接回已提交工作，已经发生的写入不会撤销。
+- 返回一个分离梯度的张量或符合 `defer_results` 约定的非空元组。已有访问阶段或反向上下文时可直接用 `pipe.defer_results(*values, rebind_aliases=True)`。两个接口默认均拒绝独立包装的重叠别名。Torch CUDA 能力项为 `deferred_call` 和 `rebind_result_aliases`。
+- 主动启用重建后，非空且存储大小固定的外部别名只提供布局。流水线核对类型、偏移、步幅和元素覆盖，在已声明的读取上零复制重建视图，沿用其存储、版本计数和原写入依赖。重建时使用 Torch 管理的输入或直接传入 Forge ndarray。另一层独立 DLPack 包装无法证明所有权。所有者有歧义、覆盖不能证明或与声明目标共用存储时拒绝。新分配的结果须由 Torch 管理。
+- 交接后停用外部别名。独立指针写入可能绕过版本检查。保持绑定不变，声明所有用途。一次读取在消费或取消后结束，其他读取和反向保存值仍可能阻止复用。对非连续批次输入，可比较显式整理和模块在合法访问期间主动复制的代价。
+
+运行 `python benchmarks/torch_cuda_alias_results.py`，分别使用 `--stride 1` 和 `--stride 2`，再加 `--reverse` 交换初始顺序。
 
 ### 拆分带行填充的上游梯度
 

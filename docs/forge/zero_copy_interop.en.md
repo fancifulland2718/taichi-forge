@@ -802,8 +802,8 @@ torch.testing.assert_close(right, torch.full_like(right, 7))
   elements. For a strided input the pipeline checks the starting offset
   and advances along its axes. This covers common slices, permutations,
   singleton and broadcast dimensions. An enclosing span can contain holes.
-  Unproven layouts, reimported aliases and storage shared with a declared
-  destination are rejected.
+  Unproven layouts and storage shared with a declared destination are
+  rejected. Independent reimported aliases are rejected by default.
 - No copies or automatic gradient removal. Use detached, versioned inputs
   to the reservation call. Enable `allow_strided=True` for strided results.
   A Forge batch still needs explicit `pack_inputs=True` to pack eligible
@@ -814,6 +814,61 @@ torch.testing.assert_close(right, torch.full_like(right, 7))
   `python benchmarks/torch_cuda_deferred_results.py --delay 2000000` to
   compare manual selection, queued results, explicit diagnostic copies and
   rotating two buffers for a slow reader.
+
+### Receiving a read-only subview through DLPack
+
+An external module can return either a fresh result or an input slice
+with independent DLPack metadata. A new wrapper need not share the
+original Torch version counter. Use `pipe.defer_call` to pass only the
+declared tensors and receive one pending read per result. The module
+chooses the slice. The caller needs neither a second copy of that choice
+nor access to the module's internal buffers.
+
+```python
+def sensor(x):
+    crop = x[1:, 2::2]
+    return torch.from_dlpack(crop), crop.square()
+
+
+samples = torch.arange(32, device="cuda", dtype=torch.float32).reshape(4, 8)
+worker = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+    with torch.cuda.stream(worker):
+        raw, energy = pipe.defer_call(sensor, samples, rebind_aliases=True)
+    squared = pipe.apply(torch.square, raw)
+    with pipe.access(reads=(energy, squared)) as (expected, actual):
+        torch.testing.assert_close(actual, expected)
+    assert raw.closed and energy.closed
+```
+
+- Call on the producing stream with one or more ready, versioned read
+  inputs. The module receives separate tensor metadata, sharing the
+  underlying storage. It must use this stream or join its own work,
+  leave the inputs unchanged and retain no hidden uses. The call guards
+  checked writes and checks input versions on normal return. A failure
+  still hands back submitted work. Changes are not rolled back.
+- Return one detached tensor or a nonempty tuple following
+  `defer_results`. Inside an existing stage or backward use
+  `pipe.defer_results(*values, rebind_aliases=True)` directly.
+  Both APIs default to rejecting independent overlapping wrappers.
+  The Torch CUDA capability flags are `deferred_call` and
+  `rebind_result_aliases`.
+- With the option enabled a nonempty fixed-storage alias supplies only
+  the geometry. The pipeline checks dtype, offset, strides and element
+  coverage, then reconstructs a view of the declared read without
+  copying. Its storage, version and original writer govern the read.
+  For this reconstruction use Torch-managed inputs or pass the Forge
+  ndarray directly. Another independent DLPack wrapper cannot identify
+  an owner. Ambiguous owners, unproven coverage and aliases of declared
+  destinations are rejected. Fresh allocations must be Torch-owned.
+- Retire foreign aliases after handoff. Independent raw writes can
+  bypass version checks. Keep bindings stable and declare every user.
+  A read ends on consumption or cancellation. Sibling reads and saved
+  values may still prevent reuse. For a noncompact batch input compare
+  explicit packing with copying in the module while it has valid access.
+
+Run `python benchmarks/torch_cuda_alias_results.py` with `--stride 1`
+and `--stride 2`. Repeat with `--reverse` for the opposite starting order.
 
 ### Splitting a padded gradient
 
