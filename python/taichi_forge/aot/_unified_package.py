@@ -208,7 +208,7 @@ def _worker(request):
                 mode = "cold"
             log.stage(f"{mode}: resolve declarations")
         host_queries = None
-        if selection is not None and selection.host_query_builds and cache is not None:
+        if not replay and selection is not None and selection.host_query_builds and cache is not None:
             from taichi_forge_build._numerical_slice import HostDeclarationQueries
 
             host_queries = HostDeclarationQueries(selection.host_query_builds, selection.edited_helper, files,

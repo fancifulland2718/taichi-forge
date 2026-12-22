@@ -228,6 +228,25 @@ def test_incremental_worker_requires_a_fresh_program_and_source_tree(tmp_path, m
         ti.reset()
 
 
+def test_declaration_formula_keeps_operand_kinds_and_requires_real_intrinsics():
+    import ast
+    from taichi_forge.aot._package_declaration_replay import _formula_binding
+
+    def key(expression, module=ti):
+        node = ast.parse("def bound(x): return " + expression).body[0]
+        return _formula_binding(node, {"ti": module})
+
+    initial = key("ti.min(x, 1.0)")
+    assert initial and key("ti.min(x, 0.25)") == initial
+    assert key("ti.min(x, 1)") != initial
+    assert key("ti.max(x, 1.0)") != initial
+    fake = ModuleType("fake")
+    fake.min = min
+    assert key("ti.min(x, 1.0)", fake) is None
+    for other in ("x[0] * 2.0", "ti.static(x + 1.0)", "x * 2.0 + bias", "ti.cast(x + 1, ti.i32)"):
+        assert key(other) is None
+
+
 def test_mixed_inline_caller_supplies_only_its_observed_value_abi(tmp_path, monkeypatch, capfd):
     from taichi_forge_runtime.aot import Runtime, load_package
 
@@ -282,6 +301,7 @@ def wide(x: ti.f64) -> ti.f64:
             # Its constant use and the distinct f64 signature still need code.
             assert stats["compiled_definitions"] == ["mixed_calls.mixed", "mixed_calls.wide"]
             assert stats["sealed_caller_relinks"] == 1
+            assert stats["reused_declaration_modules"] == ["mixed_calls"]
             assert stats["unified_root_emissions"] == 2
         if label == "lower":
             # A failed lowering can retain the builder through its traceback.

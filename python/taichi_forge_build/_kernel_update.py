@@ -403,12 +403,14 @@ def rebuild(work, request, recovery, *, isolated=False):
             if selected_templates:
                 modules = sorted(set(modules) | {source_module(old.manifest, owner) for name in selected_templates
                                                  for owner in functions[name]["owners"]})
-        if (kernels and not helpers and not (structural or family_root or added_kernels or selected_templates)
+        formula = helpers[0] if sealed and bound_edit else None
+        if ((formula or kernels and not helpers) and not (structural or family_root or added_kernels or selected_templates)
                 and request.get("body_only") and not request.get("method_family_edits")
-                and not selection and set(actions).isdisjoint(old.manifest["closure_entries"])):
+                and selection.keys() <= {"host_query_builds", "edited_helper"}
+                and set(actions).isdisjoint(old.manifest["closure_entries"])):
             from taichi_forge.aot._package_declaration_replay import select
 
-            replay = select(before.get("resolved_sources"), modules, kernels, source, old.manifest)
+            replay = select(before.get("resolved_sources"), modules, kernels, source, old.manifest, helper=formula)
             if replay:
                 selection["replay"] = replay
         if selected_templates is not None and functions:
@@ -642,6 +644,11 @@ def rebuild(work, request, recovery, *, isolated=False):
         for name in list(records_by_module):
             if name in changed_modules or structural and _root_update.belongs(name, structural):
                 del records_by_module[name]
+    if not selection.get("replay"):
+        # Rediscovery can introduce a new inventory consumer in another
+        # module. A partial query cannot re-certify the original exclusions.
+        for record in (before.get("resolved_sources") or {}).values():
+            record.pop("formulas", None)
     committed = _commit_declarations(before, current, mapping, removed, added)
     records.write_bytes(encoded(committed))
     excluded = set(partial_state.get("value_exclusions", ()))

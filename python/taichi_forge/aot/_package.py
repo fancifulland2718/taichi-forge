@@ -1959,8 +1959,14 @@ def _preflight_package(package, *, arch=None, source_root=None, inputs=None, bui
         preflight_cache = build_cache.directory
     if inputs is None:
         inputs = _package_source_inputs(package, arch, source_root, build_cache=preflight_cache)
-    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax(host_queries):
-        return _resolve_declarations(inputs, build_cache, portable, template_calls, selected_modules)
+    # A recording graph can follow a device helper while proving resource
+    # dependencies. Only unobserved formulas may skip that query on an edit.
+    consulted = set() if portable and build_cache is not None and host_queries is None else None
+    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax(host_queries, consulted):
+        result = _resolve_declarations(inputs, build_cache, portable, template_calls, selected_modules)
+    if consulted is not None:
+        build_cache.inventory_functions = {id(fn) for fn in consulted}
+    return result
 
 
 def _resolve_declarations(inputs, build_cache, portable, template_calls=None, selected_modules=None):
@@ -2463,7 +2469,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     if compilation.portable and cache is not None and source_root and numerical_slice is None:
         from ._package_declaration_replay import record_sources
 
-        cache.resolved_sources = record_sources(sources, host_projections, function_inputs, factory_calls)
+        cache.resolved_sources = record_sources(sources, host_projections, function_inputs, factory_calls,
+                                                imported_modules, getattr(cache, "inventory_functions", None))
     from ._primitive_exports import export_host_unique_recipes
     export_host_unique_recipes(module, sources, host_projections)
     if log:

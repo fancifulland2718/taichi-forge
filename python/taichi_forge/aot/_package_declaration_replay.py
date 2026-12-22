@@ -6,6 +6,7 @@ in the producer cache. No live owner, Python callable or device state is saved.
 """
 import ast
 import base64
+import copy
 import hashlib
 import importlib
 import json
@@ -41,7 +42,48 @@ def _bindings(node):
     return hashlib.sha256(json.dumps([args, items]).encode()).hexdigest()
 
 
-def record_sources(sources, hosts, function_inputs, factory_calls):
+def _formula_binding(node, namespace=None):
+    """Match coefficient edits syntactically, then resolve intrinsics in the producer."""
+    args = node.args
+    if (not args.args or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg or args.defaults
+            or len(node.body) != 1 or not isinstance(node.body[0], ast.Return)):
+        return None
+    value = node.body[0].value
+    if not isinstance(value, (ast.Call, ast.BinOp, ast.UnaryOp)):
+        return None
+    # Only a single arithmetic expression. Never mask an index, static
+    # condition, type argument, global coefficient or resource access.
+    has_literal = False
+    for term in ast.walk(value):
+        if isinstance(term, ast.Constant) and type(term.value) in (int, float):
+            has_literal = True
+        elif not isinstance(term, (ast.Name, ast.Load, ast.Attribute, ast.BinOp, ast.UnaryOp,
+                                   ast.operator, ast.unaryop, ast.Call)):
+            return None
+        elif isinstance(term, ast.Call) and (len(term.args) != 2 or term.keywords):
+            return None
+    if not has_literal:
+        return None
+    if namespace is not None:
+        from taichi_forge.lang.ast._inline_ir import BOUND_FUNCTIONS, IndependentValueSyntax
+
+        proof = IndependentValueSyntax(ast.Module(body=[node], type_ignores=[]), None)
+        dependencies = proof.dependency_key(namespace)
+        bounds = {id(op) for op in BOUND_FUNCTIONS}
+        if (dependencies is None or any(kind != "call" or key[1] not in bounds for _, kind, key in dependencies)
+                or not proof.locals.issubset(n.id for n in ast.walk(value) if isinstance(n, ast.Name))):
+            return None
+    try:
+        shape = copy.deepcopy(node)
+        for part in ast.walk(shape.body[0].value):
+            if isinstance(part, ast.Constant):
+                part.value = type(part.value)(0)
+        return hashlib.sha256(ast.dump(shape).encode()).hexdigest()
+    except RecursionError:
+        return None  # Optional proof, never impose a new expression depth limit.
+
+
+def record_sources(sources, hosts, function_inputs, factory_calls, imported, inventory):
     """Index resolved schemas before the numerical pass projects or consumes them."""
     records = {}
     origins = {id(d["node"]): (name, d["name"]) for name, *_, definitions in sources
@@ -52,6 +94,7 @@ def record_sources(sources, hosts, function_inputs, factory_calls):
         dependencies = set()
         inherited = []
         bindings = {}
+        formulas = {}
         for d in definitions:
             if d.get("inherited"):
                 origin = origins.get(id(d["node"]))
@@ -61,6 +104,13 @@ def record_sources(sources, hosts, function_inputs, factory_calls):
                 inherited.append((d["owner"], *origin))
             elif d["kind"] == "kernel" and not d.get("free_template") and not d.get("closure_definition"):
                 bindings[d["name"]] = _bindings(d["node"])
+            elif (inventory is not None and d["kind"] == "func" and not d.get("owner")
+                  and not d.get("closure_definition") and not d.get("error_interface")):
+                namespace = vars(imported[name])
+                if d["name"] in namespace and id(namespace[d["name"]]) not in inventory:
+                    binding = _formula_binding(d["node"], namespace)
+                    if binding:
+                        formulas[d["name"]] = binding
         else:
             for schema in schemas.values():
                 for item in schema.values():
@@ -76,6 +126,8 @@ def record_sources(sources, hosts, function_inputs, factory_calls):
                 continue
             record = dict(order=order, path=relative.as_posix(), dependencies=sorted(dependencies), inherited=inherited,
                           bindings=bindings, schemas=base64.b64encode(zlib.compress(raw, 1)).decode())
+            if formulas:
+                record["formulas"] = formulas
             if getattr(tree, "_package_owner_contexts", None):
                 record["contexts"] = tree._package_owner_contexts
             if name in hosts and not any(function_inputs.get(name + "." + k) or factory_calls.get(name + "." + k)
@@ -101,7 +153,7 @@ def owner_sources(records, modules):
     return dict(sorted(selected.items(), key=lambda row: row[1]["order"]))
 
 
-def select(records, modules, kernels, source_root, manifest):
+def select(records, modules, kernels, source_root, manifest, *, helper=None):
     """Follow only the owners needed to build the selected implementations."""
     from taichi_forge_build._kernel_edits import _definitions
     from taichi_forge_build._unified_relink import source_module
@@ -125,7 +177,18 @@ def select(records, modules, kernels, source_root, manifest):
         if node is None or _bindings(node) != record["bindings"].get(key):
             return None
     missing = manifest["dependencies"]["missing_modules"]
-    return dict(sources=selected, missing={k: missing[k] for k in modules if k in missing})
+    replay = dict(sources=selected, missing={k: missing[k] for k in modules if k in missing})
+    if helper:
+        name, _, key = helper.rpartition(".")
+        if key not in selected.get(name, {}).get("formulas", {}):
+            return None
+        record = selected[name]
+        tree = ast.parse((source_root / record["path"]).read_bytes())
+        node = dict(_definitions(tree.body)).get(key)
+        if not node or _formula_binding(node) != record["formulas"][key]:
+            return None
+        replay["formula"] = (name, key)
+    return replay
 
 
 def source_inputs(replay, roots, source_root, arch):
@@ -162,6 +225,14 @@ def declarations(inputs, cache, replay):
             tree._package_owner_contexts = record["contexts"]
         schemas = json.loads(zlib.decompress(base64.b64decode(record["schemas"])), object_hook=_decode)
         sources.append((name, path, relative, text, tree, kind, schemas, definitions))
+    if "formula" in replay:
+        from taichi_forge_build._numerical_slice import SliceUnavailable
+
+        name, key = replay["formula"]
+        current = local[name].get(key)
+        expected = replay["sources"][name]["formulas"][key]
+        if not current or _formula_binding(current["node"], vars(imported[name])) != expected:
+            raise SliceUnavailable(f"Changed numerical expression in {name}.{key}")
     for name, *_, definitions in sources:
         for owner, module, original in replay["sources"][name]["inherited"]:
             base = local[module][original]

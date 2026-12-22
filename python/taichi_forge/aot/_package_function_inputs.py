@@ -109,11 +109,12 @@ _declaration_syntax = ContextVar("aot_declaration_syntax", default=None)
 
 
 @contextmanager
-def reuse_declaration_syntax(host_queries=None):
+def reuse_declaration_syntax(host_queries=None, consulted=None):
     # A projected body has its own AST identity. In-place constructor
     # normalization invalidates that body. Live bindings are resolved per pass.
     syntax = _DeclarationSyntax()
     syntax.host_queries = host_queries
+    syntax.consulted = consulted
     token = _declaration_syntax.set(syntax)
     try:
         yield
@@ -529,7 +530,8 @@ def discover(sources, imported, *, preparation_receivers=None, preparation_guard
                                            preparation_guards, resource_inventory)
     return _discover(sources, imported, preparation_receivers=preparation_receivers,
                      preparation_guards=preparation_guards, resource_inventory=resource_inventory,
-                     template_calls=template_calls)
+                     template_calls=template_calls,
+                     consulted=syntax.consulted if syntax is not None and resource_inventory is not None else None)
 
 
 def _discover(sources, imported, *, preparation_receivers=None, preparation_guards=None, resource_inventory=None,

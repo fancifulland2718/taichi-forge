@@ -10534,6 +10534,29 @@ class Side:
 
 
 @test_utils.test(arch=[ti.cpu], offline_cache=False)
+def test_graph_inventory_excludes_observed_coefficients_from_declaration_replay(tmp_path, monkeypatch):
+    from taichi_forge.aot._package import _package_source_inputs, _preflight_package
+    from taichi_forge.aot._package_build_cache import PackageBuildCache
+    from taichi_forge.aot._package_declaration_replay import record_sources
+
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def recorded(x):
+    return ti.max(x, 0.0)
+@ti.func
+def independent(x):
+    return x * 2.0
+""").replace("self.values[i] += 1", "self.values[i] += recorded(self.values[i])")
+    package = _source_package(tmp_path, monkeypatch, source)
+    inputs = _package_source_inputs(package, ti.cpu, None)
+    cache = PackageBuildCache(tmp_path / "cache", inputs[0], inputs[3], inputs[6], (), "unified-bc-library")
+    sources, _, _, _, imported, _, calls, factories, _, _ = _preflight_package(
+        package, inputs=inputs, portable=True, build_cache=cache)
+    records = record_sources(sources, {}, calls, factories, imported, cache.inventory_functions)
+    assert set(records[package.model.__name__]["formulas"]) == {"independent"}
+
+
+@test_utils.test(arch=[ti.cpu], offline_cache=False)
 @pytest.mark.parametrize("argument, independent", [("ti.Vector([self.values[i]])", True), ("self.values", False)])
 def test_graph_inventory_tracks_tensor_formula_resource_arguments(tmp_path, monkeypatch, argument, independent):
     from taichi_forge.aot._package import _package_source_inputs, _preflight_package
