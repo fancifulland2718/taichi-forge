@@ -1287,3 +1287,80 @@ def test_private_branch_selector_needs_an_unconditional_fresh_decision(kind, acc
     graph.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("source", ["raw", "derived", "save_last", "body_write", "opaque_body"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_repeated_loop_input_keeps_only_the_consumed_definition(monkeypatch, source):
+    from dataclasses import replace
+    from taichi_forge.graph import _graph
+
+    @ti.kernel
+    def update(x: V, counter: S, total: S):
+        x[0] += 1
+        counter[None] += 1
+        total[None] -= 1
+
+    b = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    counter, predicate, result = (ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+                                  for name in ("counter", "predicate", "result"))
+    total, score = (b.private_ndarray(k, ti.i32, ()) for k in ("total", "score"))
+
+    def snapshot(name):
+        b.dispatch(measure, x, total)
+        b.dispatch(squared, total, score)
+        b.observe(score, name=name)
+
+    snapshot("before")
+    check, body = b.create_sequential(), b.create_sequential()
+    limit = score if source == "derived" else total
+    check.dispatch(evaluate, counter, limit, predicate)
+    if source == "body_write":
+        body.dispatch(update, x, counter, total)
+    else:
+        body.dispatch(advance, x, counter)
+    b.while_loop(check, body, predicate=predicate, counter=counter, max_iterations=5,
+                 control_inputs=(counter, limit), carried_state=(counter, x))
+    snapshot("after")
+    if source == "save_last":
+        b.dispatch(consume_both, counter, x, score, result)
+    else:
+        b.dispatch(consume, counter, x, result)
+
+    with monkeypatch.context() as patch:
+        if source == "opaque_body":
+            effects = _graph._snapshot_dispatch_effects
+
+            def obscure_body(node):
+                commands = effects(node)
+                if {"x", "predicate"} <= node.recording_runtime_arg_names:
+                    return tuple(replace(ir, opaque=True) for ir in commands)
+                return commands
+
+            patch.setattr(_graph, "_snapshot_dispatch_effects", obscure_body)
+        g = b.compile()
+    args = {k: ti.ndarray(ti.i32, shape=()) for k in ("counter", "predicate", "result")}
+    args["x"] = ti.ndarray(ti.i32, shape=2)
+    bound = g.bind(args)
+    held = []
+    for i, value in enumerate((1, 0, 1, 3, 2, 0)):
+        args["x"].fill(value)
+        args["counter"].fill(0)
+        capture = i in (0, 3, 5)
+        t = g.submit(bound if i % 2 else args, observations=capture)
+        t.wait()
+        raw = 2 * value
+        visits = min(5, {"body_write": value, "derived": raw ** 2}.get(source, raw))
+        final = (raw + visits) ** 2
+        assert args["counter"][None] == visits and args["x"][0] == -1
+        assert args["result"][None] == value + 11 * visits + (final if source == "save_last" else 0)
+        if capture:
+            held.append((t, dict(before=dict(score=raw ** 2), after=dict(score=final))))
+        else:
+            skipped = dict(g._instance._executable.last_skipped)
+            omitted = sum(n.dispatch_count - (p.dispatch_count if p else 0) for n, p in skipped.items())
+            assert omitted == {"raw": 3, "save_last": 1}.get(source, 2)
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected

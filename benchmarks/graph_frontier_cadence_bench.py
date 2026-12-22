@@ -322,7 +322,7 @@ def main():
         if mode in ("reader_shared", "reader_attached") or a.arch == "cuda":
             assert not scratch
         row = rows[mode]
-        if a.median_rank and a.arch == "vulkan" and mode != "reader_unrolled":
+        if a.median_rank and mode != "reader_unrolled":
             skipped = graph._instance._executable.last_skipped
             row["last_skips"] = sum(node.dispatch_count - (payload.dispatch_count if payload else 0)
                                     for node, payload in dict(skipped).items())

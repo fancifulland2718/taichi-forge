@@ -6290,32 +6290,42 @@ def _fresh_branch_selector(node, candidates, prove):
 
 
 def _snapshot_control_reads(node, names):
-    """Prove Vulkan reads of an earlier scalar definition at a control boundary."""
+    """Prove reads of an earlier scalar definition at a control boundary."""
     if not names or node._has_nested_control:
         return set()
     if isinstance(node, _CompiledWhileGraphNode):
-        packet = node._vulkan_structured if node.max_iterations else node._condition
+        if not node.max_iterations:
+            packets = (node._condition,)
+        elif node._vulkan_structured is not None:
+            packets = (node._vulkan_structured,)
+        else:
+            # CUDA runs the entry check, then zero or more copies of
+            # the body and check. Inspect both even on a zero-trip input.
+            packets = (node._condition, node._chunks.get(1))
         # These have additional backend uses outside the dispatch effects.
         candidates = names.difference((node.predicate, node.counter, node.status, *node.carried_state))
     elif getattr(node, "_vulkan_branch", None) is not None:
         # Only accept inputs confined to the condition. The indirect
         # sequence includes the selector, packet writers and every arm.
-        packet = node._condition
+        packets = (node._condition,)
         candidates = names.difference(node._vulkan_branch.recording_runtime_arg_names)
     else:
         return set()
-    if not candidates or not _plain_snapshot_segment(packet) or packet.publication_variant is not None:
+    if not candidates:
         return set()
     seen = set()
-    effects = _snapshot_dispatch_effects(packet)
-    if len(effects) != packet.dispatch_count:
-        return set()
-    for dispatch, ir in zip(packet.recording_dispatches, effects):
-        for arg in dispatch.args:
-            if arg.name in candidates:
-                if not _snapshot_reads_only(ir, arg.name):
-                    return set()
-                seen.add(arg.name)
+    for packet in packets:
+        if not _plain_snapshot_segment(packet) or packet.publication_variant is not None:
+            return set()
+        effects = _snapshot_dispatch_effects(packet)
+        if len(effects) != packet.dispatch_count:
+            return set()
+        for dispatch, ir in zip(packet.recording_dispatches, effects):
+            for arg in dispatch.args:
+                if arg.name in candidates:
+                    if not _snapshot_reads_only(ir, arg.name):
+                        return set()
+                    seen.add(arg.name)
     return seen
 
 
@@ -6346,6 +6356,8 @@ def _snapshot_scalar_phases(name, events, targets):
     identities so a display-only chain can release just the definitions it
     consumed. A missing proof invalidates the entire split.
     """
+    if sum(kind == "define" for kind, _, _ in events) < 2:
+        return None
     readers = {}
     sampled = set()
     current = None
@@ -6362,8 +6374,6 @@ def _snapshot_scalar_phases(name, events, targets):
         else:
             # A possible control read never belongs to an optional dispatch.
             readers[current].add(id(dispatch) if dispatch is not None else None)
-    if len(readers) < 2:
-        return None
     return {key: users for key, users in readers.items() if key in sampled or users}
 
 
@@ -6400,6 +6410,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # scalar below, including every use inside an ordered decision.
     phases = {name: [] for name in private} if fresh is not None else {}
     selectors = set()
+    cuda_inputs = set()
     checked = {}
     uses = {}
     records = []
@@ -6427,7 +6438,12 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
                 selector = _fresh_branch_selector(node, phases.keys() - first_snapshot.keys(), prove)
                 if selector is not None:
                     selectors.add(selector)
-            reads = _snapshot_control_reads(node, names & first_use.keys()) if vulkan_control else ()
+            reads = _snapshot_control_reads(node, names & first_use.keys() & phases.keys())
+            if not vulkan_control:
+                # Separating a later definition does not authorize changing
+                # the captured address used by a CUDA loop.
+                cuda_inputs.update(reads)
+                non_readers.update(reads)
             for name in names:
                 if name not in reads:
                     non_readers.add(name)
@@ -6553,6 +6569,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
         spec._has_optional_phase = not definitions.keys().isdisjoint(skip)
         for key in skip:
             fresh.update(candidates[key])
+        fresh.difference_update(cuda_inputs)
     return skip
 
 
