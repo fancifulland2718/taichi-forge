@@ -38,14 +38,19 @@ void capture_masked_while_graph(const NestedPredicateGraphLayout &layout,
                                 void *stream,
                                 const MaskedGraphCapture &payload) {
   const auto cost = predicate_layout_cost(layout);
-  if (!payload || !cost || !cost->total_actions(false))
+  if (!payload || !cost || !cost->total_actions(false) ||
+      (layout.direct_predicate &&
+       (!layout.inners.empty() || !continue_while_nonzero ||
+        layout.predicate != layout.gate)))
     throw std::invalid_argument("Invalid CUDA masked while graph layout");
   for (std::size_t dispatch = 0; dispatch < layout.initial_dispatches; ++dispatch)
     payload(dispatch);
   for (std::uint64_t outer = 0; outer < layout.iterations; ++outer) {
-    driver_graph_latch_while(reinterpret_cast<void *>(layout.predicate),
-                             reinterpret_cast<void *>(layout.gate),
-                             continue_while_nonzero, stream);
+    if (!layout.direct_predicate) {
+      driver_graph_latch_while(reinterpret_cast<void *>(layout.predicate),
+                               reinterpret_cast<void *>(layout.gate),
+                               continue_while_nonzero, stream);
+    }
     auto cursor = layout.initial_dispatches;
     for (const auto &inner : layout.inners) {
       for (; cursor < inner.body_begin; ++cursor)

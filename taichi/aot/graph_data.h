@@ -607,6 +607,7 @@ struct CompiledGraphDebugSnapshot {
   bool diagnostics_previously_enabled{false};
   bool diagnostics_counters_complete{true};
   bool replay_attribution_enabled{false};
+  bool masked_direct_predicate{false};
   uint64_t replay_calls{0};
   uint64_t replay_total_ns{0};
   uint64_t replay_snode_guard_ns{0};

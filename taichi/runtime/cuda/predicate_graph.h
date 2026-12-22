@@ -28,6 +28,8 @@ struct NestedPredicateGraphLayout {
   std::size_t initial_dispatches{0};
   std::size_t dispatches{0};
   std::vector<Inner> inners;
+  // Flat JIT only. All gated packets read the stable predicate directly.
+  bool direct_predicate{false};
 };
 
 // Stateless masked recording over the same physical layout. Empty inners

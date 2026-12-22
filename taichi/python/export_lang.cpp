@@ -7175,6 +7175,7 @@ void export_lang(py::module &m) {
         result["exact_replays"] = stats.exact_replays;
         result["patched_replays"] = stats.patched_replays;
         result["masked_captures"] = stats.masked_captures;
+        result["masked_direct_predicate"] = snapshot.masked_direct_predicate;
         result["masked_replays"] = stats.masked_replays;
         result["masked_patched_replays"] = stats.masked_patched_replays;
         result["recaptures"] = stats.recaptures;

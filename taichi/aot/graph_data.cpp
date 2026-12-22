@@ -1512,6 +1512,7 @@ struct CompiledGraphCudaState {
   void *masked_gate{nullptr};
   void *masked_inner_gate{nullptr};
   bool masked_mode{false};
+  bool masked_direct_predicate{false};
   bool masked_nested_mode{false};
   bool device_update_nested_mode{false};
   cuda::NestedPredicateGraphControls nested_update;
@@ -1634,6 +1635,7 @@ struct CompiledGraphCudaState {
     conditional_max_iterations = 0;
     conditional_continue_while_nonzero = true;
     masked_mode = false;
+    masked_direct_predicate = false;
     masked_nested_mode = false;
     device_update_nested_mode = false;
     masked_control_type = -1;
@@ -3004,6 +3006,87 @@ void prepare_open_gate(CompiledGraphCudaState &state, void *stream) {
   driver.memsetd32_async(state.open_gate, 1u, 1, stream);
 }
 
+// Only the final single-thread check may change the decision for the
+// next iteration. This proof concerns the *bound allocation*, not a symbol.
+// A write by any earlier task (including another condition dispatch) needs
+// a separate latch. No condition, counter update or other effect is removed.
+bool cuda_while_predicate_stable(
+    const CompiledGraph &graph,
+    const std::vector<CudaGraphArgSignatureEntry> &signature,
+    const DeviceAllocation &predicate,
+    std::size_t begin,
+    std::size_t end) {
+  if (begin >= end || graph.has_parallel_dispatch_groups() ||
+      graph.has_indirect_dispatches()) {
+    return false;
+  }
+  auto *device = static_cast<cuda::CudaDevice *>(predicate.device);
+  bool publishes = false;
+  for (auto i = begin; i < end; ++i) {
+    const auto &dispatch = graph.dispatches[i];
+    const auto &owner = dispatch.jit_execution_handle();
+    if (!owner || !owner->active() || !dispatch.argument_bindings.empty() ||
+        dispatch.source_dispatches.size() != 1 ||
+        dispatch.jit_invocation->task_launch_plan) {
+      return false;
+    }
+    const auto &compiled = owner->compiled();
+    const auto &metadata = compiled.graph_metadata();
+    if (!metadata.available || metadata.opaque ||
+        metadata.version != GraphKernelMetadata::kVersion ||
+        std::any_of(metadata.side_effects.begin(), metadata.side_effects.end(),
+                    [](const auto &effect) { return effect != "atomic"; })) {
+      return false;
+    }
+    if (i + 1 == end) {
+      const auto *llvm =
+          dynamic_cast<const LLVM::CompiledKernelData *>(&compiled);
+      if (!llvm) {
+        return false;
+      }
+      const auto &tasks = llvm->get_internal_data().compiled_data.tasks;
+      if (tasks.size() != 1 || tasks[0].task_type != OffloadedTaskType::serial ||
+          tasks[0].grid_dim != 1 || tasks[0].block_dim != 1 ||
+          tasks[0].range_bounds || tasks[0].host_block_dim) {
+        return false;
+      }
+    }
+    for (const auto &effect : metadata.effects) {
+      if (effect.resource_kind != "argument" || effect.is_grad ||
+          effect.arg_id.size() != 1 || effect.arg_id[0] < 0 ||
+          std::size_t(effect.arg_id[0]) >= dispatch.symbolic_args.size() ||
+          (effect.access != "read" && effect.access != "write" &&
+           effect.access != "read_write" && effect.access != "atomic")) {
+        return false;
+      }
+      if (effect.access == "read") {
+        continue;
+      }
+      const auto &arg = dispatch.symbolic_args[effect.arg_id[0]];
+      // The signature already resolves ndarray and qualified storage
+      // arguments under the submission guard. Compare whole allocations
+      // conservatively, including distinct views and argument names.
+      const auto entry = std::find_if(
+          signature.begin(), signature.end(), [&](const auto &candidate) {
+            return candidate.name == arg.name;
+          });
+      if (entry == signature.end() || entry->tag != ArgKind::kNdarray ||
+          entry->device != device ||
+          device->get_alloc_info({entry->device, entry->alloc_id}).is_imported) {
+        return false;
+      }
+      if (entry->alloc_id == predicate.alloc_id) {
+        if (i + 1 != end || entry->byte_offset != 0 ||
+            entry->byte_size != sizeof(std::int32_t)) {
+          return false;
+        }
+        publishes = true;
+      }
+    }
+  }
+  return publishes;
+}
+
 bool try_run_cuda_masked_control_graph(
     const CompiledGraph &graph,
     const CompileConfig &compile_config,
@@ -3182,8 +3265,15 @@ bool try_run_cuda_masked_control_graph(
                              CompiledGraphFallbackReason::resource_unavailable);
     return false;
   }
+  // Exact replays retain the same leases and need no new analysis.
+  // A patch may introduce an alias even with the same selector and shape.
+  const bool direct_predicate =
+      is_while && shared_condition_count && continue_while_nonzero &&
+      cuda_while_predicate_stable(graph, signature->entries,
+                                  selector_allocation, prefix_count, body_end);
   const bool structurally_compatible =
       topology_matches && state->graph_exec &&
+      state->masked_direct_predicate == direct_predicate &&
       cuda_graph_signatures_are_structurally_compatible(state->signature,
                                                         signature->entries);
   if (structurally_compatible) {
@@ -3240,12 +3330,18 @@ bool try_run_cuda_masked_control_graph(
   }
 
   void *capture_stream = state->ensure_capture_stream();
-  try {
-    cuda::driver_graph_prepare_mask_latch();
-  } catch (...) {
-    return structural_fallback();
+  auto *selector_ptr = selector_device->get_alloc_info(selector_allocation).ptr;
+  state->masked_direct_predicate = direct_predicate;
+  if (!direct_predicate) {
+    try {
+      cuda::driver_graph_prepare_mask_latch();
+    } catch (...) {
+      return structural_fallback();
+    }
+    driver.malloc(&state->masked_gate, sizeof(std::uint32_t));
   }
-  driver.malloc(&state->masked_gate, sizeof(std::uint32_t));
+  // The predicate belongs to the caller. Never store it in the owned gate.
+  auto *iteration_gate = direct_predicate ? selector_ptr : state->masked_gate;
   if (shared_condition_count) {
     prepare_open_gate(*state, capture_stream);
   }
@@ -3274,7 +3370,7 @@ bool try_run_cuda_masked_control_graph(
         dynamic_cast<const LLVM::CompiledKernelData &>(*compiled_kernel_data);
     const bool gated =
         i >= prefix_count - shared_condition_count && i < body_end;
-    auto *gate = i < prefix_count ? state->open_gate : state->masked_gate;
+    auto *gate = i < prefix_count ? state->open_gate : iteration_gate;
     const auto &registration = cache.kernels[i].execution_handle->registration();
     auto handle = gated
                       ? launcher->register_llvm_kernel_graph_gated(llvm_ckd, registration)
@@ -3292,7 +3388,8 @@ bool try_run_cuda_masked_control_graph(
     const bool prepared =
         gated ? launcher->prepare_cuda_graph_gated_launch(
                     handle, launch_ctx, capture_packet.packet,
-                    gate, expected, capture_stream)
+                    gate, expected, capture_stream,
+                    direct_predicate && i >= prefix_count)
               : launcher->prepare_cuda_graph_launch(
                     handle, launch_ctx, capture_packet.packet, capture_stream);
     if (!prepared) {
@@ -3302,7 +3399,6 @@ bool try_run_cuda_masked_control_graph(
     state->packets.push_back(std::move(capture_packet));
   }
 
-  auto *selector_ptr = selector_device->get_alloc_info(selector_allocation).ptr;
   driver.stream_synchronize(capture_stream);
   auto capture_lock =
       CUDAContext::get_instance().get_graph_capture_lock_guard();
@@ -3322,7 +3418,8 @@ bool try_run_cuda_masked_control_graph(
     if (is_while) {
       cuda::NestedPredicateGraphLayout layout;
       layout.predicate = reinterpret_cast<std::uintptr_t>(selector_ptr);
-      layout.gate = reinterpret_cast<std::uintptr_t>(state->masked_gate);
+      layout.gate = reinterpret_cast<std::uintptr_t>(iteration_gate);
+      layout.direct_predicate = direct_predicate;
       layout.iterations = max_iterations;
       layout.initial_dispatches = prefix_count;
       layout.dispatches = body_end;
@@ -5744,6 +5841,10 @@ CompiledGraphDebugSnapshot CompiledGraphJITCache::debug_graph_stats() {
   auto finalize = [&](CompiledGraphStats result) {
     CompiledGraphDebugSnapshot snapshot;
     snapshot.stats = result;
+#if defined(TI_WITH_CUDA)
+    snapshot.masked_direct_predicate = cuda_graph_state &&
+        cuda_graph_state->graph_exec && cuda_graph_state->masked_direct_predicate;
+#endif
     snapshot.known_deferred_host_argument_bytes = deferred_host_argument_bytes;
     snapshot.diagnostics_previously_enabled =
         diagnostics_previously_enabled;

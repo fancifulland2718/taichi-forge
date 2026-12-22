@@ -1234,9 +1234,16 @@ bool KernelLauncher::prepare_cuda_graph_gated_launch(Handle handle,
                                                      GraphLaunchPacket &packet,
                                                      void *gate,
                                                      std::uint32_t expected,
-                                                     void *stream) {
+                                                     void *stream,
+                                                     bool direct_predicate) {
   if (!prepare_cuda_graph_gated_packet(handle, ctx, packet, gate, expected))
     return false;
+  if (direct_predicate) {
+    const std::uint32_t nonzero = 1;
+    std::memcpy(packet.argument_prefix.data() +
+                    offsetof(GraphExecutionGateBinding, reserved),
+                &nonzero, sizeof(nonzero));
+  }
   CUDADriver::get_instance().malloc_async(
       &packet.device_arg_buffer, packet.device_arg_buffer_size, stream);
   CUDADriver::get_instance().memcpy_host_to_device_async(
@@ -2118,7 +2125,7 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel_graph_gated(
   ctx->launch_abi = KernelLaunchABI::graph_gate_v1;
   auto *executor = get_runtime_executor();
   auto data = LLVM::make_cuda_graph_gated_kernel(
-      compiled.get_internal_data().compiled_data);
+      compiled.get_internal_data().compiled_data, /*jit_predicate_mode=*/true);
   ctx->runtime_context_abi = LLVM::runtime_context_abi(*data.module);
   ctx->sparse_runtime_view_abi = LLVM::sparse_runtime_view_abi(*data.module);
   ctx->runtime_state = LLVM::runtime_state_use(*data.module);

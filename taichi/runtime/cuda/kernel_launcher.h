@@ -297,7 +297,8 @@ class KernelLauncher : public LLVM::KernelLauncher {
                                        GraphLaunchPacket &packet,
                                        void *gate,
                                        std::uint32_t expected,
-                                       void *stream);
+                                       void *stream,
+                                       bool direct_predicate = false);
   bool prepare_cuda_graph_gated_packet(Handle handle,
                                        LaunchContextBuilder &ctx,
                                        GraphLaunchPacket &packet,

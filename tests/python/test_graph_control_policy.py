@@ -344,3 +344,90 @@ def test_dictionary_capture_before_or_after_shared_preparation(bound_first, monk
     assert args["checks"][None] == 3 * (5 + bound_first)
     assert args["total"][None] == 2 * (5 + bound_first)
     graph.close()
+
+
+@ti.kernel
+def signed_check(counter: S, limit: S, predicate: S, checks: S):
+    predicate[None] = 0
+    if counter[None] < limit[None]:
+        predicate[None] = -7 if counter[None] % 2 == 0 else 23
+    checks[None] += 1
+
+
+@ti.kernel
+def parallel_check(counter: S, limit: S, predicate: S, checks: S):
+    for i in range(65):
+        if i == 64:
+            predicate[None] = int(counter[None] < limit[None])
+        checks[None] += 1
+
+
+@ti.kernel
+def clear_slot(slot: S):
+    slot[None] = 0
+
+
+@ti.kernel
+def tick(counter: S):
+    counter[None] += 1
+
+
+@pytest.mark.parametrize("condition_kind", ["serial", "parallel", "trailing_effect"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_masked_predicate_stability_depends_on_bound_writes(monkeypatch, condition_kind):
+    require_routes()
+    builder = ti.graph.GraphBuilder()
+    names = ("count", "starts", "limit", "predicate", "checks", "total", "slot")
+    values = {name: ti.ndarray(ti.i32, shape=()) for name in names}
+    for value in values.values():
+        value.fill(0)
+    count, starts, limit, predicate, checks, total, slot = (
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0) for name in names
+    )
+    builder.dispatch(start, count, starts)
+    condition = builder.create_sequential()
+    condition.dispatch(parallel_check if condition_kind == "parallel" else signed_check,
+                       count, limit, predicate, checks)
+    if condition_kind == "trailing_effect":
+        condition.dispatch(audit, checks)
+    body = builder.create_sequential()
+    # Aliasing slot to predicate must not turn off tick or the next check.
+    body.dispatch(clear_slot, slot)
+    body.dispatch(tick, count)
+    builder.while_loop(condition, body, predicate=predicate, counter=count,
+                       control_inputs=(count, limit, checks), carried_state=(count,),
+                       max_iterations=8, masked_execution=True)
+    builder.dispatch(finish, count, total)
+    graph = builder.compile()
+    policy = graph._control_policy
+    begin = policy.begin
+
+    def trial(*args):
+        serial = begin(*args)
+        policy.masked = True
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+    control = graph._spec.structured_while_roots[0]
+    actions = {"serial": 1, "parallel": 65, "trailing_effect": 3}[condition_kind]
+    expected = 0
+    # Fill both replay slots before introducing a write alias. Reusing
+    # the LRU executable must recheck the proof even with identical shapes
+    # and an unchanged predicate allocation.
+    x, y, alias = values["slot"], ti.ndarray(ti.i32, shape=()), values["predicate"]
+    schedule = ((x, 0), (x, 11), (y, 2), (alias, 3), (alias, 10), (y, 1), (x, 4), (x, 0))
+    for step, (target, n) in enumerate(schedule, 1):
+        values["limit"].fill(n)
+        bound = graph.bind(dict(values, slot=target))
+        graph.submit(bound).wait()
+        stats = control._trial_masked_caches[False]._debug_graph_stats(False)
+        assert stats["last_path"].startswith("cuda_masked_")
+        assert stats["masked_direct_predicate"] == (condition_kind == "serial" and target is not alias)
+        expected += min(n, 8)
+        assert values["starts"][None] == step
+        assert values["count"][None] == min(n, 8)
+        assert values["total"][None] == expected
+        assert values["checks"][None] == actions * (expected + step)
+        nonzero = 1 if condition_kind == "parallel" else -7
+        assert values["predicate"][None] == (nonzero if n > 8 else 0)
+    graph.close()
