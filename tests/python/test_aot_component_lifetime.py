@@ -648,6 +648,25 @@ def test_component_host_batches_validate_before_transfer_and_keep_owners(tmp_pat
             with pytest.raises(abi.AotError, match="logical shape"):
                 api.call(upload, rt._handle, 2, arrays, pointers, sizes)
             assert a.read_resources(data) == snapshot
+            # Duplicate native destinations must retain caller order even
+            # if their neighbors form an otherwise mergeable run.
+            arrays = (abi.NdArray * 3)(*(a.resource(k)._descriptor(rt) for k in ("y", "x", "y")))
+            blocks = [C.create_string_buffer(c * 28) for c in (b"l", b"m", b"r")]
+            pointers = (C.c_void_p * 3)(*(C.addressof(block) for block in blocks))
+            sizes = (C.c_uint64 * 3)(28, 28, 28)
+            assert api.call(upload, rt._handle, 3, arrays, pointers, sizes)
+            assert a.read_resources(["y", "x"]) == dict(y=b"r" * 28, x=b"m" * 28)
+            # Failure after dispatch cannot be treated as an optional miss.
+            with monkeypatch.context() as patch:
+                def fail(function, *args):
+                    result = invoke(function, *args)
+                    if function is upload:
+                        raise RuntimeError("after upload")
+                    return result
+
+                patch.setattr(api, "call", fail)
+                with pytest.raises(RuntimeError, match="after upload"):
+                    a.initialize(data)
             with a.prepare(values=dict(gravity=[1, 2, 3])) as call:
                 with pytest.raises(RuntimeError, match="closing prepared"):
                     a.initialize(data)
@@ -660,6 +679,15 @@ def test_component_host_batches_validate_before_transfer_and_keep_owners(tmp_pat
             assert a.resource("x").read() == b"c" * 28
         with pytest.raises(RuntimeError, match="closed"):
             a.read_resources(["x"])
+        # Large contiguous members do not need an extra staging copy.
+        with code.instantiate(dict(capacity=140000, active=3)) as large:
+            payload = dict(y=b"y" * 560000, x=b"x" * 560000)
+            with monkeypatch.context() as patch:
+                patch.setattr(api, "ndarray_batch_transfer", lambda direction: upload if direction else download)
+                calls.clear()
+                large.initialize(payload)
+                assert large.read_resources(payload) == payload
+                assert calls == [(upload, 2, 1), (download, 2, 1)]
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
@@ -744,6 +772,10 @@ def test_component_copy_preserves_unselected_gap_and_rejects_interleaving(tmp_pa
         with code.instantiate(dict(n=7)) as a, code.instantiate(dict(n=7)) as b:
             assert len(a._groups) == 1
             a.initialize(dict(left=b"l" * 28, gap=b"x" * 28, right=b"r" * 28))
+            a.initialize(dict(right=b"R" * 28, left=b"L" * 28))
+            assert a.read_resources(["right", "left"]) == dict(right=b"R" * 28, left=b"L" * 28)
+            assert a.resource("gap").read() == b"x" * 28
+            a.initialize(dict(left=b"l" * 28, right=b"r" * 28))
             b.initialize(dict(gap=b"g" * 28))
             with b.prepare_copy_from(a, ["right", "left"]) as move:
                 move.initialize()

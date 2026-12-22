@@ -1146,11 +1146,15 @@ class ComponentInstance:
             if any(key not in self._initialized or key not in self._component._dense_upload_resources for key in keys):
                 raise ValueError("Download requires initialized owned dense component resources")
             arrays = [self._resources[key] for key in keys]
-            buffers = [bytearray(array.nbytes) for array in arrays]
-            if not NdArray._try_transfer_batch(runtime, arrays, buffers, to_device=False):
-                for array, buffer in zip(arrays, buffers):
+            result = {name: bytearray(array.nbytes) for name, array in zip(names, arrays)}
+            if not NdArray._try_transfer_batch(runtime, arrays, result.values(), to_device=False):
+                for array, buffer in zip(arrays, result.values()):
                     array.read_into(buffer)
-            return {name: bytes(buffer) for name, buffer in zip(names, buffers)}
+            # Release each writable export as we freeze it, rather than
+            # keeping a second complete checkpoint alongside the first.
+            for name in names:
+                result[name] = bytes(result[name])
+            return result
 
     def _fresh_dense_zero(self, selected):
         """Credit a first explicit zero request only on untouched private roots."""

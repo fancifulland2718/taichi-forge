@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <unordered_set>
 #include "argument_binding.h"
 
@@ -19,6 +20,7 @@
 #include "taichi/common/virtual_dir.h"
 #include "taichi/common/utils.h"
 #include "taichi/common/json.h"
+#include "taichi/runtime/native_array_contract.h"
 #include "taichi/runtime/vulkan_execution_domain.h"
 #ifdef TI_WITH_LLVM
 #include "taichi/rhi/cpu/cpu_device.h"
@@ -975,6 +977,92 @@ taichi::lang::DevicePtr resolve_memory_slice(Runtime &runtime,
   return allocation.allocation.get_ptr(allocation.byte_offset + slice.offset);
 }
 
+// Merge small adjacent CUDA transfers only within one allocation. Disjoint
+// handles alone do not prove disjoint writes (including imported aliases).
+// If ranges overlap, retain the original ordered batch. Host destinations
+// are scattered in input order, even when their device ranges are reversed.
+std::optional<TiBool> transfer_adjacent(
+    Runtime &runtime,
+    const std::vector<taichi::lang::DevicePtr> &pointers,
+    const std::vector<size_t> &bytes,
+    const void **sources,
+    void **targets) {
+  using namespace taichi::lang;
+  // Bound temporary Host storage. Larger transfers already amortize the
+  // per-copy overhead and go directly through the same synchronous batch.
+  constexpr size_t max_staging = 1024 * 1024;
+  size_t total = 0;
+  for (auto size : bytes) {
+    if (size > max_staging - total)
+      return std::nullopt;
+    total += size;
+  }
+  struct Part {
+    uint64_t address;
+    size_t index;
+  };
+  std::vector<Part> order;
+  order.reserve(bytes.size());
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    const auto range =
+        resolve_native_storage_range(runtime.arch, pointers[i], bytes[i]);
+    order.push_back({range.memory_offset, i});
+  }
+  std::sort(order.begin(), order.end(), [](const Part &a, const Part &b) {
+    return a.address < b.address;
+  });
+  std::vector<DevicePtr> runs;
+  std::vector<size_t> lengths;
+  std::vector<size_t> offsets(bytes.size());
+  size_t cursor = 0;
+  uint64_t end = 0;
+  for (const auto &[address, i] : order) {
+    if (address < end)
+      return std::nullopt;
+    if (!runs.empty() && address == end &&
+        pointers[i].device == runs.back().device &&
+        pointers[i].alloc_id == runs.back().alloc_id &&
+        pointers[i].offset == runs.back().offset + lengths.back()) {
+      lengths.back() += bytes[i];
+    } else {
+      runs.push_back(pointers[i]);
+      lengths.push_back(bytes[i]);
+    }
+    offsets[i] = cursor;
+    cursor += bytes[i];
+    end = address + bytes[i];  // Overflow checked by range resolution.
+  }
+  if (runs.size() == bytes.size())
+    return std::nullopt;
+
+  std::vector<char> staging(total);
+  std::vector<const void *> inputs;
+  std::vector<void *> outputs;
+  cursor = 0;
+  for (auto length : lengths) {
+    if (sources)
+      inputs.push_back(staging.data() + cursor);
+    else
+      outputs.push_back(staging.data() + cursor);
+    cursor += length;
+  }
+  const auto count = static_cast<int>(runs.size());
+  if (sources) {
+    for (size_t i = 0; i < bytes.size(); ++i)
+      std::memcpy(staging.data() + offsets[i], sources[i], bytes[i]);
+    const auto status = check_transfer_result(upload_data(
+        runtime.get(), runs.data(), inputs.data(), lengths.data(), count));
+    return status == RhiResult::success ? TI_TRUE : TI_FALSE;
+  }
+  if (check_transfer_result(readback_data(runtime.get(), runs.data(),
+                                          outputs.data(), lengths.data(),
+                                          count)) != RhiResult::success)
+    return TI_FALSE;
+  for (size_t i = 0; i < bytes.size(); ++i)
+    std::memcpy(targets[i], staging.data() + offsets[i], bytes[i]);
+  return TI_TRUE;
+}
+
 TiBool try_transfer_ndarrays(TiRuntime handle,
                              uint32_t count,
                              const TiNdArray *arrays,
@@ -1009,6 +1097,8 @@ TiBool try_transfer_ndarrays(TiRuntime handle,
     bytes.push_back(static_cast<size_t>(sizes[i]));
   }
   runtime.wait();
+  if (auto result = transfer_adjacent(runtime, pointers, bytes, sources, targets))
+    return *result;  // Never retry a device error.
   const auto status = check_transfer_result(
       sources ? upload_data(runtime.get(), pointers.data(), sources, bytes.data(),
                             static_cast<int>(count))
