@@ -45,6 +45,20 @@ def test_repeated_large_section_reads_keep_json_copy_semantics(sort_keys, monkey
         _SectionSnapshot(snapshot._data)
 
 
+def test_flat_sections_skip_string_walk(monkeypatch):
+    from taichi_forge_runtime.aot import _component_info
+
+    def unexpected(*args):
+        pytest.fail("walked a flat array")
+
+    monkeypatch.setattr(_component_info, "_share_snapshot_strings", unexpected)
+    for value in ([0] * 24000, [f'key-{{"{i}' for i in range(6000)]):
+        snapshot = _component_info._SectionSnapshot(value)
+        assert len(snapshot._data) >= 65536
+        assert snapshot.read() == value
+        assert snapshot.read() == value
+
+
 def test_large_snapshot_shares_only_immutable_values():
     import marshal
     from taichi_forge_runtime.aot._component_info import _SectionSnapshot

@@ -266,7 +266,9 @@ class _SectionSnapshot:
             # Concurrent first readers may independently encode the same
             # section. Publish one complete immutable value before returning.
             try:
-                if len(data) >= 65536:
+                # Only walk sections containing nonempty JSON objects. Flat
+                # arrays can pay for this walk on every read if packing loses.
+                if len(data) >= 65536 and '{"' in data:
                     _share_snapshot_strings(result, {})
                 packed = marshal.dumps(result)
             except (ValueError, OverflowError, RecursionError):
