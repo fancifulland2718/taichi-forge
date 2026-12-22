@@ -1278,6 +1278,32 @@ with torch.cuda.stream(stream):
 通过显示统计区分共享与 staging 提交，分别记录独占/共享 GPU 内存和 host 内存。
 不能仅凭指针相同或 capability 查询就认定实际执行没有传输。
 
+## 在决定是否重试前回读 CUDA 计数
+
+先查询 `ti.interop.capabilities()["providers"]["torch_cuda"]["readback"]`。主机需要确切数值时，用 `torch_cuda_readback` 显式请求复制。例如，渲染器提交计数回读后可继续提交不会越界的工作，在发布结果前检查容量。溢出处理和重试仍由渲染器决定。
+
+```python
+def count_snapshot(a, b):
+    return ti.interop.torch_cuda_readback((a, b))
+
+
+with torch.cuda.stream(torch.cuda.Stream()):
+    x = torch.tensor([11, 19], dtype=torch.int64, device="cuda")
+    first = count_snapshot(x[:1], x[1:])
+    x.add_(1)
+    second = count_snapshot(x[:1], x[1:])
+    assert first.packed_bytes == first.host_bytes == 16
+    assert [v.item() for v in second.wait()] == [12, 20]
+    assert [v.item() for v in first.wait()] == [11, 19]
+```
+
+- 传入非空列表或元组，元素可以是 Torch 自有的紧凑、脱离梯度的 CUDA 张量，可导出的稠密 Forge 数组，或这两类来源的排队读取。各项须非空且同为 i32、i64、f32 或 f64。Torch 来源在当前流上就绪，工作流结果须先接回。无效布局会在消耗排队读取前被拒绝。开始读取后打包或复制失败会消耗这些读取。原生读取的回程依赖提交失败时，Forge 会先等待执行读取的流，再释放保护并抛出异常。
+- 单个来源直接复制到锁页主机内存，多个来源先在 CUDA 上打包。`packed_bytes` 统计写入打包缓冲区的字节数，`host_bytes` 统计传给主机的字节数。应用先前做的打包另计。严格借用和 Vulkan 的 `readback_batch` 行为不变。
+- 入队后可在提交流上复用输入。Forge 默认流承接原生存储的最后一次读取，多项在打包后交回，单项在复制后交回。排队读取在消费前保护原字节，不保存历史副本。其他写入者仍需自行排序。
+- `done()` 查询复制事件，`wait()` 等到本次复制完成，后续工作不在等待范围内。重复调用返回同一个 CPU 张量元组，保留输入顺序和形状。各次请求独立持有存储。限制未消费请求和保留结果的数量可控制锁页内存。Torch 分配器可以缓存已归还的块。即使没有显式主机等待，首次使用和分配仍有成本。
+
+运行 `python benchmarks/torch_cuda_readback.py`，再加 `--native` 测试 Forge 计数。加 `--tail-cycles 16000000` 比较主机决策和后续工作全部完成的时间，用 `--reverse` 反向复测。
+
 ## Vulkan 批量快照
 
 `ticket = ti.interop.readback_batch([counts, colors])` 在当前 Vulkan 计算队列上捕获两个数组在这一时点的值。提交返回后可以继续改写源数组，也可以先取后一批的结果。`ticket.done()` 查询这一批的队列完成状态。`counts_np, colors_np = ticket.wait()` 首次等待并取回 NumPy 数组，后续调用复用同一结果。

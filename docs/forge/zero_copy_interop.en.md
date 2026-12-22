@@ -2086,6 +2086,57 @@ Use display statistics to distinguish shared and staged submissions. Measure
 dedicated/shared GPU memory and host memory separately; do not infer transfer-free
 execution from a pointer or capability query alone.
 
+## Read CUDA counters before deciding whether to retry
+
+Check `ti.interop.capabilities()["providers"]["torch_cuda"]["readback"]`.
+When a host decision needs exact values, `torch_cuda_readback` requests
+an explicit copy. A renderer can submit a count snapshot, enqueue safe
+bounded work, and check capacity before publishing results. The renderer
+still owns the overflow policy and any retry.
+
+```python
+def count_snapshot(a, b):
+    return ti.interop.torch_cuda_readback((a, b))
+
+
+with torch.cuda.stream(torch.cuda.Stream()):
+    x = torch.tensor([11, 19], dtype=torch.int64, device="cuda")
+    first = count_snapshot(x[:1], x[1:])
+    x.add_(1)
+    second = count_snapshot(x[:1], x[1:])
+    assert first.packed_bytes == first.host_bytes == 16
+    assert [v.item() for v in second.wait()] == [12, 20]
+    assert [v.item() for v in first.wait()] == [11, 19]
+```
+
+- Pass a nonempty list or tuple of compact, detached CUDA tensors owned by
+  Torch, exportable dense Forge arrays, or pending reads of either. Use
+  nonempty inputs of one type, i32, i64, f32 or f64. Supply Torch values
+  ready on the current stream. Join worker outputs before submission.
+  Invalid layouts fail before pending reads are consumed. Once the read
+  starts, a failed pack or copy consumes those reads. If the return
+  dependency for a native read fails, Forge waits on the reader stream
+  before releasing reservations and propagating the error.
+- One source copies directly to pinned CPU storage. Multiple sources
+  first use a contiguous CUDA buffer. `packed_bytes` counts bytes written
+  into that buffer and `host_bytes` counts bytes transferred to the host.
+  Count earlier application packing separately. No change to strict
+  borrowing or Vulkan `readback_batch`.
+- Reuse inputs on the submitting stream after enqueue. The Forge default
+  stream receives the last native read, after packing or after the single
+  copy. A pending read protects bytes until submission, not an immutable
+  historical value. Order other writers yourself.
+- `done()` polls the copy event. `wait()` waits through that copy and returns
+  the same tuple of CPU tensors in input order and shapes on repeated calls.
+  Later stream work falls outside the wait. Each ticket has independent
+  storage. Bound outstanding requests and retained results to limit pinned
+  memory. The Torch allocator can cache released blocks. Allocation and
+  first use can incur costs even when no explicit host wait is requested.
+
+Run `python benchmarks/torch_cuda_readback.py` with and without `--native`.
+Add `--tail-cycles 16000000` to compare host decision latency with the
+time to finish later work. Repeat with `--reverse` for the other order.
+
 ## Vulkan snapshots and PyTorch CUDA storage
 
 Use `ticket = ti.interop.readback_batch([counts, colors])` on the Vulkan compute queue. The ticket captures the arrays before later writes. Poll with `ticket.done()` and consume the NumPy results in input order with `counts_np, colors_np = ticket.wait()`. Each ticket owns one packed host-readable allocation. The native submission pins the resources, records the copies and a transfer-write to host-read barrier, then records a queue-prefix completion. The first wait maps, invalidates and copies once. Subsequent waits return the cached arrays. Consume tickets before resetting their Program. Materialized results survive reset. Bound the number of outstanding tickets to bound staging memory. [Khronos synchronization examples](https://docs.vulkan.org/guide/latest/synchronization_examples.html)
