@@ -1304,6 +1304,39 @@ with torch.cuda.stream(torch.cuda.Stream()):
 
 运行 `python benchmarks/torch_cuda_readback.py`，再加 `--native` 测试 Forge 计数。加 `--tail-cycles 16000000` 比较主机决策和后续工作全部完成的时间，用 `--reverse` 反向复测。
 
+### 回读流水线阶段写入的计数
+
+先查询 `ti.interop.capabilities()["providers"]["torch_cuda"]["pipeline_readback"]`。
+工作流写入计数后，在两个阶段之间切到执行复制的流，调用 `pipe.readback`。
+独立函数看不到流水线历史。在另一条流上直接调用它，若未先安排对写入的等待，可能读到旧值。
+
+```python
+def pipeline_counts():
+    writer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    counts = torch.empty(2, device="cuda", dtype=torch.int64)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(writer), pipe.access(writes=(counts,)):
+            counts.fill_(17)
+        with torch.cuda.stream(reader):
+            ticket = pipe.readback([counts[:1], counts[1:]])
+        with pipe.access(writes=(counts,)):
+            counts.zero_()
+    return ticket
+
+
+ticket = pipeline_counts()
+assert ticket.packed_bytes == ticket.host_bytes == 16
+assert [t.item() for t in ticket.wait()] == [17, 17]
+```
+
+来源限制和返回对象与上节相同。即使开启 `allow_strided=True`，仍需提供紧凑来源。在同一流水线或关联流水线内声明所有冲突访问。独立工作组的结果需先汇合。若另一关联作用域仍在，且没有数据需要提前交回，关联读取方可在提交后调用 `peer.return_only()`。
+
+- 读取等待字节范围重叠的写入，包括关联流水线的写入。单项复制的完成事件同时约束后续写入。多项打包结束后，其他流就可以复用原始来源。复制流上的后续阶段仍按流内顺序排在传输之后。
+- 即使已退出流水线，消费主机值时仍要调用 `ticket.wait()`。应用控制在途请求和保留的 CPU 结果数量，决定何时检查容量以及如何重试。
+- 若阶段事件记录失败，流水线先同步该流，再释放借用并抛出异常。若向默认流交回已记录的工作失败，则等待已记录的事件。恢复等待依赖 CUDA 仍能完成工作。部分写入不会回滚。
+
+运行 `python benchmarks/torch_cuda_pipeline_readback.py`，加上和去掉 `--tail-cycles 16000000` 各测一次，再加 `--reverse` 反向复测。分别比较主机决策和全部工作完成的耗时。对照组 `staged` 同样按范围排序，由应用显式打包计数。
+
 ## Vulkan 批量快照
 
 `ticket = ti.interop.readback_batch([counts, colors])` 在当前 Vulkan 计算队列上捕获两个数组在这一时点的值。提交返回后可以继续改写源数组，也可以先取后一批的结果。`ticket.done()` 查询这一批的队列完成状态。`counts_np, colors_np = ticket.wait()` 首次等待并取回 NumPy 数组，后续调用复用同一结果。

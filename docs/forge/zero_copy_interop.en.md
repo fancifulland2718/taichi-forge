@@ -2137,6 +2137,57 @@ Run `python benchmarks/torch_cuda_readback.py` with and without `--native`.
 Add `--tail-cycles 16000000` to compare host decision latency with the
 time to finish later work. Repeat with `--reverse` for the other order.
 
+### Reading counters written by a pipeline stage
+
+Check `ti.interop.capabilities()["providers"]["torch_cuda"]["pipeline_readback"]`.
+When a worker stage writes a counter, call `pipe.readback` between stages
+on the stream that should perform the copy. The standalone function has
+no access to pipeline history. Calling it on another stream without
+ordering the writer first can return an old value.
+
+```python
+def pipeline_counts():
+    writer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    counts = torch.empty(2, device="cuda", dtype=torch.int64)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(writer), pipe.access(writes=(counts,)):
+            counts.fill_(17)
+        with torch.cuda.stream(reader):
+            ticket = pipe.readback([counts[:1], counts[1:]])
+        with pipe.access(writes=(counts,)):
+            counts.zero_()
+    return ticket
+
+
+ticket = pipeline_counts()
+assert ticket.packed_bytes == ticket.host_bytes == 16
+assert [t.item() for t in ticket.wait()] == [17, 17]
+```
+
+The source requirements and ticket are the same as above. Even with
+`allow_strided=True`, supply compact sources. Declare every conflicting
+access in this pipeline or a linked peer. Join independent worker results
+before use. A linked reader can call `peer.return_only()` after submitting
+the request if another scope stays open and no data needs to return early.
+
+- The read waits for overlapping writes, including peer writes. With one
+  source, the copy event also orders later writes. With several sources,
+  later writes can reuse the originals once packing finishes. A later
+  stage on the copy stream still follows the transfer in stream order.
+- Wait on the ticket to consume the host values, even after pipeline exit.
+  Bound both pending requests and retained CPU results. The application
+  decides when to check capacity and what to retry.
+- If recording a stage event fails, the pipeline synchronizes that stream
+  before releasing its loans and propagating the error. If returning
+  recorded work to the default stream fails, it waits on recorded events.
+  These recovery waits assume CUDA can still complete work. They do not
+  undo partial writes.
+
+Run `python benchmarks/torch_cuda_pipeline_readback.py` with and without
+`--tail-cycles 16000000`, then repeat with `--reverse`. Compare the time to
+the host decision and the time to finish all work. The staged control also
+orders by range and packs the counters explicitly.
+
 ## Vulkan snapshots and PyTorch CUDA storage
 
 Use `ticket = ti.interop.readback_batch([counts, colors])` on the Vulkan compute queue. The ticket captures the arrays before later writes. Poll with `ticket.done()` and consume the NumPy results in input order with `counts_np, colors_np = ticket.wait()`. Each ticket owns one packed host-readable allocation. The native submission pins the resources, records the copies and a transfer-write to host-read barrier, then records a queue-prefix completion. The first wait maps, invalidates and copies once. Subsequent waits return the cached arrays. Consume tickets before resetting their Program. Materialized results survive reset. Bound the number of outstanding tickets to bound staging memory. [Khronos synchronization examples](https://docs.vulkan.org/guide/latest/synchronization_examples.html)
