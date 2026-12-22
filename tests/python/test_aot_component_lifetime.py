@@ -651,6 +651,35 @@ def _x(instance):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_retained_closed_instances_release_retired_storage_wrappers(tmp_path):
+    path = _export(tmp_path)
+    with Runtime("cuda" if ti.cfg.arch == ti.cuda else "cpu") as rt, rt.load_module(path) as module:
+        code = module.component("step")
+        with _instance(code, 7, 3) as peer:
+            baseline = set(rt._resources)
+            shells = []
+            references = []
+            for n in (7, 13, 7, 19):
+                with _instance(code, n, 3) as state:
+                    shells.append(state)
+                    references.extend(weakref.ref(array) for array in state._resources.values())
+                    references.extend(weakref.ref(group) for group in state._groups.values())
+                    stale = state.borrow("x")
+                assert set(rt._resources) == baseline
+                assert state.dimensions["capacity"] == n
+                with pytest.raises(RuntimeError, match="closed"):
+                    _ = stale.resource
+                with pytest.raises(RuntimeError, match="closed"):
+                    _ = state.nbytes
+                with pytest.raises(RuntimeError, match="closed"):
+                    _ = state.layout
+                state.close()
+            gc.collect()
+            assert references and all(ref() is None for ref in references)
+            assert _x(peer) == (0,) * 7
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_component_member_requests_rebind_current_roots_after_failure(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot._dense_group import DenseSNodeGroup
 
@@ -1241,6 +1270,7 @@ def test_dense_domain_replacement_retires_members_before_private_roots(tmp_path,
                 with pytest.raises(RuntimeError, match="injected root"):
                     old.close()
                 assert members <= destroyed and not roots & destroyed
+                assert old._groups and old._resources
             old.close()
             old.close()
         assert roots | members <= destroyed

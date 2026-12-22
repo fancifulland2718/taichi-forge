@@ -849,8 +849,11 @@ class _FieldInputBinding:
 
     @property
     def resource(self):
+        # Close swaps out the table after revocation. Keep a consistent
+        # lookup even if the owner retires immediately after the check.
+        resources = self.owner._resources
         self._check()
-        return self.owner._resources[self.name]
+        return resources[self.name]
 
 
 class _CopyMembers:
@@ -1120,20 +1123,23 @@ class ComponentInstance:
     @property
     def layout(self):
         """Actual native SNode layout facts, including complete root storage."""
+        groups = self._groups
         self._check()
-        return {**{name: group.layout for name, group in self._groups.items()},
+        return {**{name: group.layout for name, group in groups.items()},
                 **json.loads(json.dumps(self._component._fixed_layouts))}
 
     @property
     def nbytes(self):
         """Root and independent-array bytes; excludes code and driver overhead."""
+        groups, resources, borrowed = self._groups, self._resources, self._borrowed
+        fixed = self._fixed_state
         self._check()
-        if self._fixed_state is not None:
+        if fixed is not None:
             raise NotImplementedError("Sparse allocator usage is dynamic; fixed root bytes are not total storage usage")
         contract = self._component._binding_contract
-        return sum(group.nbytes for group in self._groups.values()) + sum(
-            self._resources[name].nbytes for name, resource in contract["resources"].items()
-            if resource.get("kind") == "ndarray" and name not in self._borrowed)
+        return sum(group.nbytes for group in groups.values()) + sum(
+            resources[name].nbytes for name, resource in contract["resources"].items()
+            if resource.get("kind") == "ndarray" and name not in borrowed)
 
     def resource(self, name):
         with self._component._module._runtime._lock:
@@ -1691,13 +1697,16 @@ class ComponentInstance:
         if self._fixed_state is not None:
             self._fixed_state.close()
         self._retired = True
-        # A caller may keep closed instance objects for diagnostics. Only
-        # drop borrowed references after successful teardown, outside the
-        # submission lock: dropping the last owner can itself run close().
-        # Host-released domain calls retain their actual inputs separately.
-        for name in self._borrowed:
-            self._resources.pop(name, None)
-        self._borrowed.clear()
+        # Keep dimensions for diagnostics, but no retired array or root
+        # wrappers. Swap tables only after successful teardown so failures
+        # can retry and readers that passed validation keep their lookup.
+        # Domain calls retain their actual inputs separately. Dropping a
+        # final borrowed owner can run close(), outside the submission lock.
+        self._resources = {}
+        self._groups = {}
+        self._fixed_state = None
+        self._initialized.clear()
+        self._borrowed = {}
 
     def __enter__(self):
         self._check()
