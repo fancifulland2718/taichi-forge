@@ -476,6 +476,63 @@ with torch.cuda.stream(stream):
   to compare explicit events, immediate and staged ordering, and copy costs
   for early overwrite.
 
+### Keeping an opaque workspace until the last backward
+
+Check `saved_workspace` in the Torch CUDA provider capabilities. A custom
+`torch.autograd.Function` may borrow a plan or a native scratch slot per
+forward. Storing a strong reference on `ctx` can keep the slot busy while a
+caller retains the loss for logging. Returning it on the first backward
+breaks repeated gradients. Instead, tie the lease to Torch's saved tensors.
+This small example uses an immutable weight for the duration of the call.
+
+```python
+from types import SimpleNamespace
+
+
+class WeightedSquare(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, plan):
+        ctx.state = ti.interop.torch_cuda_save_workspace(ctx, plan, x)
+        return x.square() * plan.weight
+
+    @staticmethod
+    def backward(ctx, dy):
+        plan, (x,) = ctx.state.unpack(ctx)
+        return dy * x * (2 * plan.weight), None
+
+
+x = torch.ones(8, device="cuda", requires_grad=True)
+y = WeightedSquare.apply(x, SimpleNamespace(weight=3.0))
+for retain in (True, False):
+    (dx,) = torch.autograd.grad(y.sum(), x, retain_graph=retain)
+    torch.testing.assert_close(dx, torch.full_like(x, 6.0))
+```
+
+- Call this once in forward in place of `ctx.save_for_backward`. Give it a
+  non-tensor owner, followed by CUDA tensors on the Forge device or `None`.
+  Read the owner and saved tuple together through `unpack(ctx)`. This checks
+  the runtime generation and uses Torch's normal unpack path, including
+  input version checks. Keep only the weak handle on the context.
+- A one-byte CPU tensor holds the owner through its Python buffer. There is
+  no device transfer. Torch can drop that reference on final backward or
+  graph discard. Other references, including retained saved tensors or a
+  traceback, can delay release. Do not let the lease refer to this graph,
+  its context or its outputs. Keep the owner's contents stable.
+- Use eager execution with ordinary saves or Forge save hooks. The CPU
+  marker does not count as a CUDA save or a snapshot. Hooks that copy or
+  reconstruct the marker can release the owner early and make unpack fail.
+  For offload, recomputation or other incompatible hooks, keep a strong
+  lease on the context instead and budget for its longer lifetime.
+- Lifetime alone does not guard hidden aliases or synchronize GPU reads.
+  Use the group's `workspace()` for separately retained input aliases.
+  Order the final use before reusing a slot. Quarantine a partially written
+  slot on failure if its state cannot be reused safely.
+
+Run `python benchmarks/torch_cuda_save_workspace.py` with and without
+`--protect` for a native scratch pool, retained gradients and live losses.
+Pool bytes measure the logical capacity of the arrays, excluding allocator
+overhead. An idle slot is still allocated.
+
 ### Letting Torch consume a Forge result
 
 With the same tensors and stream, import managed views once and enqueue all

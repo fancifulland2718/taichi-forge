@@ -304,6 +304,40 @@ with torch.cuda.stream(stream):
 - 保护覆盖普通 CUDA 内核的直接数组参数、严格批次、导出数组的常用写入方法及 `pipe.access(writes=...)`。无法证明只读的重叠参数会被拒绝。无法确认地址的受管外部视图也可能被保守拒绝。Torch 原位修改仍检查版本，独立指针别名和第三方写入可能绕过保护。请在提交前声明所有可能写入的缓冲区，或显式快照。声明本身不能证明其他执行队列已经完成。
 - 限单设备、单提交线程的普通 CUDA 操作。此功能占用 Torch 的 `saved_tensors_hooks`，只支持稠密 strided 张量。不要与其他保存钩子、重算、图捕获或运行时重置混用。仅包住会保存共享数据的部分可降低开销。用 `python benchmarks/torch_cuda_saved.py` 对照手写事件、两种交接与提前覆盖的复制成本。
 
+### 让自定义算子的工作区随反向保存值释放
+
+查询 Torch CUDA 提供方的 `saved_workspace`。自定义 `torch.autograd.Function` 每次前向可能借用一个计划或原生工作槽。将强引用直接放在 `ctx` 上，会让保留的损失张量继续占用槽位。在第一次反向时交还，又会破坏保留图上的重复求导。可以把工作区的租约交给 Torch 的保存机制管理。下面用调用期间保持不变的权重演示。
+
+```python
+from types import SimpleNamespace
+
+
+class WeightedSquare(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, plan):
+        ctx.state = ti.interop.torch_cuda_save_workspace(ctx, plan, x)
+        return x.square() * plan.weight
+
+    @staticmethod
+    def backward(ctx, dy):
+        plan, (x,) = ctx.state.unpack(ctx)
+        return dy * x * (2 * plan.weight), None
+
+
+x = torch.ones(8, device="cuda", requires_grad=True)
+y = WeightedSquare.apply(x, SimpleNamespace(weight=3.0))
+for retain in (True, False):
+    (dx,) = torch.autograd.grad(y.sum(), x, retain_graph=retain)
+    torch.testing.assert_close(dx, torch.full_like(x, 6.0))
+```
+
+- 在前向中以一次 `torch_cuda_save_workspace` 代替 `ctx.save_for_backward`。传入非张量的所有者，再列出 Forge 当前设备上的 CUDA 张量或 `None`。上下文只保存弱句柄。反向通过 `unpack(ctx)` 一起取回所有者和保存值元组。此操作检查运行时代次，沿用 Torch 的解包及输入版本检查。
+- 一个字节的 CPU 张量通过 Python 缓冲区持有所有者，无设备传输。最后一次反向或丢弃计算图时，Torch 可以释放这份引用。其他引用、外部保留的保存值或异常回溯可能延长寿命。租约不得反向持有本次计算图、上下文或输出。保持所有者内容稳定。
+- 限普通 eager 保存或 Forge 保存钩子。CPU 标记不计入 CUDA 保存或快照统计。复制或重建标记的钩子可能提前释放所有者，使解包失败。使用卸载、重算或其他不兼容钩子时，应显式在上下文中保留强引用并计入更长的占用。
+- 管理对象寿命不会保护隐式别名或等待 GPU 完成。另行保留输入别名时使用保存组的 `workspace()`。复用槽位前排好最后一次访问的依赖。部分写入后无法安全复用的槽位应由应用隔离。
+
+运行 `python benchmarks/torch_cuda_save_workspace.py`，分别加上或去掉 `--protect`，对照原生工作槽、重复反向及保留损失时的开销。池容量只统计数组逻辑字节，未计分配器开销。空闲槽仍占用分配。
+
 ### 反向还要读取前向之后才生成的数据
 
 如果标签或上游梯度由 Forge 在前向之后生成，可以用 `saves.consume(reads=(late,))` 把它和保存值放在同一次交接里。沿用上文的 `stream`，下例在反向提交后立即复用梯度输入。
