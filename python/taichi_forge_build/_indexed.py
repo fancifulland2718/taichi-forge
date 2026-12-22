@@ -1,6 +1,7 @@
 """Write indexed distributions from producer records or a completed unified library."""
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import zlib
@@ -10,6 +11,28 @@ from taichi_forge_runtime.aot._indexed_library import (
 )
 
 from ._digests import file_digest
+
+
+def deflate_table(data, level, *, raw=False):
+    """Allow exact range reuse across edits of digest-bearing tables."""
+    codec = zlib.compressobj(level, zlib.DEFLATED, -15 if raw else 15)
+    start = 0
+    chunks = []
+    for match in re.finditer(rb"[0-9a-f]{64}", data):
+        end = match.end()
+        if end - start >= 4096 and data[end - 1] == ord("0"):
+            chunks.append(codec.compress(data[start:end]) + codec.flush(zlib.Z_FULL_FLUSH))
+            start = end
+    chunks.append(codec.compress(data[start:]) + codec.flush())
+    return chunks
+
+
+def _section_bytes(name, data):
+    # Resetting the window in repetitive schemas loses significant sharing.
+    # Only split frequently edited inventories with high-entropy keys.
+    if name in ("definitions", "host", "provenance") and len(data) >= 32768:
+        return b"".join(deflate_table(data, 1))
+    return zlib.compress(data, 1)
 
 
 class CaptureSlots:
@@ -80,7 +103,7 @@ def metadata_updates(document, base, *, host=False):
     if host:
         parts["host"] = {key: base[key] for key in PARTS["host"] if key in base}
     for name, part in parts.items():
-        data = zlib.compress(encode(part), 1)
+        data = _section_bytes(name, encode(part))
         key = sections[name] = digest(data)
         if key not in before:
             updates["objects/" + key + ".json.z"] = data
@@ -191,7 +214,7 @@ def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=
                     continue
             except (ValueError, OSError, zlib.error):
                 pass
-        data = zlib.compress(raw, 1)
+        data = _section_bytes(name, raw)
         key = sections[name] = digest(data)
         path = objects / (key + ".json.z")
         if not path.exists():

@@ -808,6 +808,38 @@ def test_indexed_update_reuses_sorted_tables_and_moved_directory(tmp_path):
         assert not (tmp_path / "rejected").exists()
 
 
+def test_indexed_update_reuses_sections_without_recompressing(tmp_path, monkeypatch):
+    import zlib
+
+    source, doc = _library(tmp_path)
+    sources = {f"pkg.m{i}": hashlib.sha256(str(i).encode()).hexdigest() for i in range(1700)}
+    doc["base"]["sources"] = sources
+    (source / "package.json").write_text(json.dumps(doc))
+    old = IndexedLibrary(tmp_path / "old", publish_indexed_library(source, tmp_path / "old"))
+    sources["pkg.m99"] = "c" * 64
+    (source / "package.json").write_text(json.dumps(doc))
+    new = IndexedLibrary(tmp_path / "new", publish_indexed_library(source, tmp_path / "new"))
+    packet = tmp_path / "update"
+    stats = new.write_update(old.directory, packet)
+    assert stats["size"] < len(new._read("provenance")) // 2
+    with zipfile.ZipFile(packet) as z:
+        payloads = {name: z.read(name) for name in z.namelist()}
+    meta = json.loads(payloads["update.json"])
+    assert meta["sections"].keys() == {"provenance"} and not meta["code"]
+    with monkeypatch.context() as patch:
+        patch.setattr(zlib, "compressobj", lambda *a, **k: pytest.fail("installer recompressed a section"))
+        patch.setattr(zlib, "compress", lambda *a, **k: pytest.fail("installer recompressed a section"))
+        old.apply_update(packet, tmp_path / "installed")
+    assert IndexedLibrary(tmp_path / "installed")._read("provenance") == new._read("provenance")
+    for plans in ({"other": [[0, 1]]}, {"provenance": [[-1, 1]]}, {"provenance": [[0, 1, [1]]]}):
+        with zipfile.ZipFile(tmp_path / "bad", "w") as z:
+            for name, data in payloads.items():
+                z.writestr(name, json.dumps(dict(meta, sections=plans)) if name == "update.json" else data)
+        with pytest.raises(ValueError):
+            old.apply_update(tmp_path / "bad", tmp_path / "out")
+        assert not (tmp_path / "out").exists()
+
+
 def test_indexed_update_rejects_damage_and_unsafe_inventories(tmp_path):
     source, doc = _library(tmp_path)
     old, new = tmp_path / "old", tmp_path / "new"

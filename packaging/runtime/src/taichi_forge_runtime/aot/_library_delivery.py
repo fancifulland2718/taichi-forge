@@ -123,11 +123,11 @@ class _VerifiedBase:
             self.checked = start + len(data)
         return data
 
-    def finish(self, expected):
+    def finish(self, expected, name="code.tcm"):
         self.source.seek(self.checked)
         _transfer(self.source, check=self.digest)
         if self.digest.hexdigest() != expected:
-            raise ValueError("Changed indexed payload: code.tcm")
+            raise ValueError("Changed indexed payload: " + name)
 
 
 def _parts(data, *, directory=False):
@@ -173,6 +173,16 @@ def _table_parts(archive, previous, current):
     return parts
 
 
+def _append(plan, offset, count):
+    if not count:
+        return
+    if plan and ((offset is None and plan[-1][0] is None) or
+                 (plan[-1][0] is not None and plan[-1][0] + plan[-1][1] == offset)):
+        plan[-1][1] += count
+    else:
+        plan.append([offset, count])
+
+
 def _directory_runs(plan):
     """Batch adjacent copies separated by four-byte offset replacements.
 
@@ -201,20 +211,11 @@ def _code_plan(old, new, literals, base_digest, expected):
     plan = []
     check = hashlib.sha256()
 
-    def append(offset, count):
-        if not count:
-            return
-        if plan and ((offset is None and plan[-1][0] is None) or
-                     (plan[-1][0] is not None and plan[-1][0] + plan[-1][1] == offset)):
-            plan[-1][1] += count
-        else:
-            plan.append([offset, count])
-
     def reuse(data, parts, *, directory=False):
         check.update(data)
         for _, chunk in _parts(data, directory=directory):
             offset = parts.get(chunk)
-            append(offset, len(chunk))
+            _append(plan, offset, len(chunk))
             if offset is None:
                 literals.write(chunk)
 
@@ -246,13 +247,13 @@ def _code_plan(old, new, literals, base_digest, expected):
                     remaining -= n
                 if not remaining:
                     check = candidate
-                    append(offset, count)
+                    _append(plan, offset, count)
                     continue
                 current.fp.seek(start)
             if parts and _table(name, count):
                 reuse(current.fp.read(count), parts)
             else:
-                append(None, count)
+                _append(plan, None, count)
                 _transfer(current.fp, literals, count, check=check)
 
         # Offset changes need not resend thousands of unchanged names.
@@ -264,7 +265,7 @@ def _code_plan(old, new, literals, base_digest, expected):
             before = source.read(len(data))
             if data == before:
                 check.update(data)
-                append(offset, len(data))
+                _append(plan, offset, len(data))
             else:
                 runs = {chunk: offset + pos for pos, chunk in _parts(before, directory=True) if len(chunk) >= 16}
                 reuse(data, runs, directory=True)
@@ -282,6 +283,29 @@ def _fresh(destination, *sources):
         raise ValueError("Use a fresh destination outside the published library")
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _section_delta(previous, current, key):
+    """Reuse already compressed ranges without requiring the same local zlib."""
+    if not (4096 <= current.stat().st_size <= 8 * _BLOCK and previous.stat().st_size <= 8 * _BLOCK):
+        return None
+    target = current.read_bytes()
+    if digest(target) != key:
+        raise ValueError("Changed indexed section during publication")
+    parts = {chunk: start for start, chunk in _parts(previous.read_bytes()) if len(chunk) >= 128}
+    plan, literals = [], bytearray()
+    for _, chunk in _parts(target):
+        offset = parts.get(chunk)
+        _append(plan, offset, len(chunk))
+        if offset is None:
+            literals.extend(chunk)
+    if len(literals) + len(encode(plan)) + 128 < len(target):
+        return plan, literals
+    return None
+
+
+def _object_name(key):
+    return "objects/" + key + ".json.z"
 
 
 def write_update(previous, current, destination):
@@ -310,6 +334,9 @@ def write_update(previous, current, destination):
                                           literals, before["code.tcm"], after["code.tcm"])
                     except zipfile.BadZipFile as exc:
                         raise ValueError("Invalid indexed payload: code.tcm") from exc
+            sections = {}
+            prior = _object(base)["sections"]
+            roles = {key: name for name, key in _object(target)["sections"].items()}
             stored = set()
             for name in sorted(changed - {"code.tcm"}):
                 key = after[name]
@@ -317,6 +344,14 @@ def write_update(previous, current, destination):
                     _verify(new, {name: key})
                 else:
                     item = zipfile.ZipInfo("payload/" + key)
+                    if key in roles and name == _object_name(key):
+                        role = roles[key]
+                        delta = _section_delta(old[_object_name(prior[role])], new[name], key)
+                        if delta is not None:
+                            sections[role], payload = delta
+                            z.writestr(item, payload)
+                            stored.add(key)
+                            continue
                     if not name.startswith("objects/"):
                         item.compress_type = zipfile.ZIP_DEFLATED
                     check = hashlib.sha256()
@@ -325,8 +360,10 @@ def write_update(previous, current, destination):
                     if check.hexdigest() != key:
                         raise ValueError("Payload changed during publication: " + name)
                     stored.add(key)
-            version = 2 if any(len(span) == 3 for span in plan) else 1
+            version = 2 if sections or any(len(span) == 3 for span in plan) else 1
             doc = dict(kind=_KIND, version=version, base=digest(base), target=digest(target), code=plan)
+            if sections:
+                doc["sections"] = sections
             z.writestr(zipfile.ZipInfo("update.json"), encode(doc), compress_type=zipfile.ZIP_DEFLATED)
         # An atomic no-clobber publication, including when two writers race.
         os.link(stage, destination)
@@ -352,12 +389,12 @@ def _patched_run(old, literals, length, widths):
     return data
 
 
-def _restore_code(path, base_digest, z, plan, dst, check, version):
-    with path.open("rb") as handle, z.open("native") as literals:
+def _restore_ranges(path, base_digest, z, plan, dst, check, *, payload, batched=False):
+    with path.open("rb") as handle, z.open(payload) as literals:
         size = os.fstat(handle.fileno()).st_size
         old = _VerifiedBase(handle)
         for span in plan:
-            if not isinstance(span, list) or not (len(span) == 2 or version == 2 and len(span) == 3):
+            if not isinstance(span, list) or not (len(span) == 2 or batched and len(span) == 3):
                 raise ValueError("Invalid update span")
             offset, length = span[:2]
             if type(length) is not int or length <= 0:
@@ -374,9 +411,9 @@ def _restore_code(path, base_digest, z, plan, dst, check, version):
                     dst.write(data)
                 else:
                     _transfer(old, dst, length, check=check)
-        old.finish(base_digest)
+        old.finish(base_digest, path.name)
         if literals.read(1):
-            raise ValueError("Trailing native update data")
+            raise ValueError("Trailing update data")
 
 
 def apply_update(previous, update, destination):
@@ -403,6 +440,19 @@ def apply_update(previous, update, destination):
         expected = {"package.json", "update.json"}
         sources = _sources(previous, before)
         directories = {stage}
+        plans = doc.get("sections", {})
+        if not isinstance(plans, dict) or (plans and doc["version"] != 2):
+            raise ValueError("Invalid indexed section update")
+        prior = _object(base)["sections"]
+        patches = {}
+        for role, spans in plans.items():
+            if role not in prior or not isinstance(spans, list) or not spans:
+                raise ValueError("Invalid indexed section update")
+            key = target.document["sections"][role]
+            if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key) or key in patches:
+                raise ValueError("Invalid indexed section target")
+            patches[key] = (_object_name(prior[role]), spans)
+        used = set()
 
         def install(name, key):
             # The private staging tree starts empty. Only regular files
@@ -420,12 +470,18 @@ def apply_update(previous, update, destination):
                         _transfer(src, dst, check=check)
                 elif name == "code.tcm":
                     expected.add("native")
-                    _restore_code(sources[name], before[name], z, doc["code"], dst, check, doc["version"])
+                    _restore_ranges(sources[name], before[name], z, doc["code"], dst, check,
+                                    payload="native", batched=doc["version"] == 2)
                 else:
                     payload = "payload/" + key
                     expected.add(payload)
-                    with z.open(payload) as src:
-                        _transfer(src, dst, check=check)
+                    if key in patches:
+                        original, spans = patches[key]
+                        _restore_ranges(sources[original], before[original], z, spans, dst, check, payload=payload)
+                        used.add(key)
+                    else:
+                        with z.open(payload) as src:
+                            _transfer(src, dst, check=check)
             if check.hexdigest() != key:
                 raise ValueError("Changed indexed payload: " + name)
 
@@ -441,7 +497,7 @@ def apply_update(previous, update, destination):
         for name, key in after.items():
             if name != first:
                 install(name, key)
-        if expected != set(z.namelist()) or bool(doc["code"]) != ("native" in expected):
+        if used != patches.keys() or expected != set(z.namelist()) or bool(doc["code"]) != ("native" in expected):
             raise ValueError("Unexpected update members")
         if os.path.lexists(destination):
             raise FileExistsError(destination)

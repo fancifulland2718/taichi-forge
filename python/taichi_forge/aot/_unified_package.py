@@ -408,21 +408,13 @@ def _write_table(archive, name, data):
     the low bits of those keys as stable boundaries, even after insertion or
     removal. Resetting the deflate window does not alter the logical member.
     """
-    import re
     import zlib
+    from taichi_forge_build._indexed import deflate_table
 
     if len(data) < 32 * 1024 or len(data) >= zipfile.ZIP64_LIMIT // 2:
         _write_member(archive, name, data)
         return
-    codec = zlib.compressobj(_COMPRESSION_LEVEL, zlib.DEFLATED, -15)
-    start = 0
-    chunks = []
-    for match in re.finditer(rb"[0-9a-f]{64}", data):
-        end = match.end()
-        if end - start >= 4096 and data[end - 1] == ord("0"):
-            chunks.append(codec.compress(data[start:end]) + codec.flush(zlib.Z_FULL_FLUSH))
-            start = end
-    chunks.append(codec.compress(data[start:]) + codec.flush())
+    chunks = deflate_table(data, _COMPRESSION_LEVEL, raw=True)
 
     # As in _CompressedMembers, zipfile still owns the central directory.
     # The record is small enough for a normal local header even in ZIP64.

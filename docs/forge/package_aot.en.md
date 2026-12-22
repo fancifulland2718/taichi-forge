@@ -222,6 +222,8 @@ installed = open_indexed_library("releases/previous")
 installed.apply_update("inbox/step.update", "releases/current")
 ```
 
+Updates that reuse compressed section ranges or batch archive offsets require an installer that supports update version 2. This Runtime also accepts version 1. The indexed directory remains version 4. Ship a full directory if the installer cannot read the update. The installer copies exact compressed bytes from the base and the packet without recompressing tables.
+
 Open `releases/current` normally. Installation verifies the previous files and the reconstructed target before publishing a complete independent directory. Keep space for both releases until consumers switch. The packet contains changed Host and index objects, plus instructions for copying matching native records and the remaining literal bytes. `size` measures the whole packet on disk. `native_bytes` counts literal archive bytes before packet compression.
 
 Digests check integrity and do not authenticate a publisher. Keep both inputs immutable during publication and installation. A mismatched or damaged base requires the correct base or a full distribution. The procedure reduces transfer when records survive a rebuild. It still reads complete releases, writes a complete installation and preserves normal opening checks.
