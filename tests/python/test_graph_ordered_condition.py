@@ -20,7 +20,8 @@ def consume(status: S, flag: S, result: S, tag: ti.template()):
     status[None] = -8
 
 
-def program(kind, *, embedded=False, second=False, mode="auto", guarded=False, observe=True):
+def program(kind, *, embedded=False, second=False, mode="auto", guarded=False, observe=True,
+            direct=False, tail=None, budget=3):
     b = ti.graph.GraphBuilder()
     target = b.create_sequential() if embedded else b
     x, checks, status, flag, result = [
@@ -29,24 +30,30 @@ def program(kind, *, embedded=False, second=False, mode="auto", guarded=False, o
     ]
     cond = b.create_sequential()
     arms = [b.create_sequential() for _ in range(3)]
-    for i, limit in enumerate((3, 2) if second else (3,)):
+    for i, limit in enumerate((budget, 2) if second else (budget,)):
         pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "pred" if i else "predicate", ti.i32, ndim=1)
         code = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "code", ti.i32, ndim=0) if second and not i else status
         check, body = b.create_sequential(), b.create_sequential()
         check.dispatch(evaluate_active, x, pred, checks, code)
         body.dispatch(advance, x)
+        if tail == "body":
+            body.dispatch(advance, flag)
         owner = arms[0] if guarded else cond
         owner.while_loop(check, body, predicate=pred, status=code, control_inputs=(x, checks),
                          carried_state=(x,), max_iterations=limit, lowering_mode=mode)
         if second and not i:
             owner.dispatch(advance, x)
-    cond.dispatch(decide, status, flag)
+    selector = x if direct else flag
+    if not direct and tail != "body":
+        cond.dispatch(decide, status, flag)
+    if tail in ("mutate", "unrelated"):
+        cond.dispatch(advance, x if tail == "mutate" else flag)
     for arm, bias in zip(arms, (100, 200, 300)):
         arm.dispatch(consume, status, flag, result, template_args=dict(tag=bias))
     if kind == "if":
-        target.if_then_else(cond, arms[1], predicate=flag, else_region=arms[0])
+        target.if_then_else(cond, arms[1], predicate=selector, else_region=arms[0])
     else:
-        target.switch(cond, arms[:2], selector=flag, default_region=arms[2])
+        target.switch(cond, arms[:2], selector=selector, default_region=arms[2])
     if embedded:
         b.append(target)
     if observe:
@@ -75,9 +82,10 @@ def expected(kind, value, second=False):
 
 @pytest.mark.parametrize("kind", ["if", "switch"])
 @pytest.mark.parametrize("second", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
-def test_ordered_condition_consumes_current_terminal(monkeypatch, kind, second):
-    frozen = program(kind, embedded=True, second=second)
+def test_ordered_condition_consumes_current_terminal(monkeypatch, kind, second, direct):
+    frozen = program(kind, embedded=True, second=second, direct=direct)
     sync = frozen.compile()
     sync.run(inputs(7, second))
     assert sync.latest_observations()["observation"] == expected(kind, 7, second)
@@ -88,7 +96,9 @@ def test_ordered_condition_consumes_current_terminal(monkeypatch, kind, second):
     assert g.request_observation()
     bad = inputs(7, second)
     with pytest.raises(RuntimeError, match="different|distinct|alias"):
-        g.submit(dict(bad, flag=bad["status"]), observations="exact_and_requested")
+        alias = dict(bad)
+        alias["x" if direct else "flag"] = bad["status"]
+        g.submit(alias, observations="exact_and_requested")
     assert bad["checks"][None] == 0 and g.latest_observation_stats()["request_pending"]
 
     def forbidden(*args, **kwargs):
@@ -117,9 +127,36 @@ def test_ordered_condition_consumes_current_terminal(monkeypatch, kind, second):
             assert regions[-1].final_status == 10 + expected(kind, value, second)["x"]
 
 
+@pytest.mark.parametrize("budget", [0, 3])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_terminal_choice_respects_intervening_dispatches(budget):
+    # The independent write must not force a classifier. A write through
+    # another binding of x must affect selection, even after a zero-trip loop.
+    for tail, alias in (("unrelated", False), ("mutate", False), ("unrelated", True)):
+        g = program("switch", direct=True, tail=tail, budget=budget).compile()
+        for value in (0, 1, 4, 6):
+            args = inputs(value)
+            if alias:
+                args["flag"] = args["x"]
+            ticket = g.submit(args, telemetry="summary")
+            terminal = max(0, value - budget)
+            decision = terminal - int(alias or tail == "mutate")
+            tag = {0: 100, 1: 200}.get(decision, 300)
+            assert ticket.observations()["observation"] == dict(
+                result=tag + terminal + 10, x=-5 if alias else decision,
+                checks=min(value, budget) + 1, flag=-5, status=-8,
+            )
+            region, = ticket.telemetry().regions
+            assert region.logical_iterations == min(value, budget)
+            assert region.final_status == terminal + 10
+        g.close()
+
+
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
 def test_preserve_guarded_and_portable_conditions():
-    for options in (dict(mode="portable"), dict(guarded=True)):
+    # A body-only selector has no unconditional source, even if the
+    # chosen input happens to need at least one iteration.
+    for options in (dict(mode="portable"), dict(guarded=True), dict(tail="body")):
         g = program("if", **options).compile()
         a = inputs(6)
         with pytest.raises(RuntimeError, match="submission-capable"):
@@ -130,13 +167,14 @@ def test_preserve_guarded_and_portable_conditions():
         g.close()
 
 
+@pytest.mark.parametrize("direct", [False, True])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
-def test_ordered_switch_standalone(tmp_path):
+def test_ordered_switch_standalone(tmp_path, direct):
     from taichi_forge_runtime.aot import Runtime
 
     backend = "cuda" if ti.lang.impl.current_cfg().arch == ti.cuda else "vulkan"
     module = ti.aot.Module()
-    module.add_execution_plan("step", program("switch", observe=False).compile())
+    module.add_execution_plan("step", program("switch", observe=False, direct=direct).compile())
     module.save(str(tmp_path))
     ti.reset()
     with Runtime(backend) as runtime, runtime.load_module(tmp_path) as loaded:

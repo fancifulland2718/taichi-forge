@@ -880,7 +880,7 @@ def _parallel(context, node):
 
 
 def _branch(context, node):
-    from taichi_forge.graph._graph import _CompiledIfGraphNode
+    from taichi_forge.graph._graph import _CompiledIfGraphNode, _CompiledWhileGraphNode
 
     if context.arch == core.Arch.vulkan and node._vulkan_branch is not None:
         _node(context, node._condition)
@@ -930,12 +930,17 @@ def _branch(context, node):
         lowering = "cpu"
     else:
         raise TaichiRuntimeError("AOT Graph requires its selected backend branch recipe")
-    # CUDA branch plans require a flat classifier. Execute its ordered
-    # preparation once before the branch, including the final loop check.
+    # CUDA requires a flat condition. If the loop itself supplied the
+    # decision, emit it once and latch the existing value without running
+    # its final check again (a check may have visible side effects).
     if node._ordered_condition:
         for part in node._ordered_condition[:-1]:
             _node(context, part)
-    condition = context.region(_node, node._submission_condition)
+    if isinstance(node._submission_condition, _CompiledWhileGraphNode):
+        _node(context, node._submission_condition)
+        condition = []
+    else:
+        condition = context.region(_node, node._submission_condition)
     if lowering == "cuda_masked" and any(op["kind"] != "kernel" or "launch" in op for op in condition):
         raise TaichiRuntimeError("AOT masked branch requires a flat kernel condition without launch overrides")
     context.operations.append(

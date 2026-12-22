@@ -7267,6 +7267,18 @@ def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, c
     return _compile_plain_sequential_runtime_node((region,), name="vulkan_branch"), decision.name
 
 
+def _branch_selector_source(parts, selector):
+    # Find the binding in unconditional work. A loop checks its condition
+    # even at zero budget. Its body alone may never provide a value.
+    # This identifies the argument, not a value to latch early. All parts
+    # (including intervening writes) still precede the branch decision.
+    for part in reversed(parts):
+        source = part._condition if isinstance(part, _CompiledWhileGraphNode) else part
+        if selector in source.recording_runtime_arg_names:
+            return source
+    return None
+
+
 def _ordered_branch_condition(node, condition, selector):
     """Recognize an unconditional prefix, never a loop inside a selected arm."""
     if (not node._has_nested_control or node.lowering_mode != "auto"
@@ -7283,10 +7295,7 @@ def _ordered_branch_condition(node, condition, selector):
                 return ()
         elif not _plain_snapshot_segment(part) or part.publication_variant is not None:
             return ()
-    # The classifier must remain an ordinary condition after the prefix.
-    if not _plain_snapshot_segment(parts[-1]) or selector not in parts[-1].recording_runtime_arg_names:
-        return ()
-    return parts
+    return parts if _branch_selector_source(parts, selector) is not None else ()
 
 
 def _select_branch_lowering(node, condition, selector, kind, cases, mode, recipe):
@@ -7294,8 +7303,10 @@ def _select_branch_lowering(node, condition, selector, kind, cases, mode, recipe
     node._vulkan_branch = None
     if arch == _ti_core.Arch.vulkan and mode in ("auto", "native_required"):
         if not node._has_nested_control or node._ordered_condition:
+            source = (_branch_selector_source(node._ordered_condition, selector)
+                      if node._ordered_condition else node._condition)
             recording = _vulkan_branch_sequence(
-                condition, node._submission_condition, node._native_branches, selector, cases,
+                condition, source, node._native_branches, selector, cases,
                 node._native_branch_dispatch_counts,
             )
             if recording is not None:
@@ -9624,6 +9635,9 @@ def _branch_submission_eligible(node):
     if not node._cuda_control_lowering or impl.current_cfg().debug:
         return False
     for region in (node._submission_condition, node._native_branches):
+        if isinstance(region, _CompiledWhileGraphNode):
+            # Already admitted as a full loop in the unconditional prefix.
+            continue
         if not isinstance(region, _CompiledCGraphNode) or region.source_native_count:
             return False
         dispatches = _recordable_backend_dispatches(region, "cuda")
