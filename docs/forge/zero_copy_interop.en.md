@@ -1984,11 +1984,11 @@ torch.testing.assert_close(dst, a.square().t() + 1)
 torch.testing.assert_close(bank[:, ::2], torch.full_like(dst, -1))
 ```
 
-- `pipe.apply` can return a view on fresh storage. The pipeline checks
+- Without `out=`, `pipe.apply` can return a view on fresh storage. The pipeline checks
   for overlap between the result storage and all supplied input storages,
   including offset DLPack aliases. It tracks the whole new storage as
   written. The operation must still guarantee freshness. Use
-  `pipe.access(writes=...)` for existing destinations.
+  `out=` for disjoint Forge destinations or `pipe.access(writes=...)` for in-place work.
 - Reads can broadcast. For writes, axes are checked in increasing stride
   order. The pipeline rejects ambiguous overlap and broadcast destinations.
   Dependencies and saved-value checks cover enclosing byte ranges including
@@ -2085,6 +2085,66 @@ call includes setup cost. Compare like-for-like layouts and completion boundarie
 Use display statistics to distinguish shared and staged submissions. Measure
 dedicated/shared GPU memory and host memory separately; do not infer transfer-free
 execution from a pointer or capability query alone.
+
+### Write Torch results into existing Forge arrays
+
+Check `ti.interop.capabilities()["providers"]["torch_cuda"]["pipeline_forge_out"]`.
+Use `pipe.apply(op, *inputs, out=dst)` for a Torch operation that writes
+a dense Forge array or a nonempty tuple of such arrays. For example, a
+stable sort produces values and indices with different element types.
+
+```python
+def pipeline_sort():
+    sorter, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+    keys = torch.tensor([2., 1., 1., -1.], device="cuda", dtype=torch.float32)
+    values = ti.ndarray(ti.f32, 4)
+    indices = ti.ndarray(ti.i64, 4)
+
+    def stable(x, *, out):
+        return torch.sort(x, stable=True, out=out)
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(sorter):
+            pair = pipe.apply(stable, keys, out=(values, indices))
+        with torch.cuda.stream(consumer):
+            squared = pipe.apply(torch.square, pair.values)
+            order = pipe.readback([indices])
+        with pipe.access(writes=(values,)) as (dst,):
+            dst.zero_()
+    return squared, order
+
+
+squared, order = pipeline_sort()
+assert squared.tolist() == [1., 1., 1., 4.]
+assert order.wait()[0].tolist() == [3, 1, 2, 0]
+```
+
+- Declare every input, including pending reads. The operation receives
+  Torch tensors and the destination views as the keyword argument `out`.
+  Write all outputs on the current stream and return those exact objects
+  in order, with unchanged bindings and layouts. Named tuples such as
+  the sort result keep their fields. The views alias the slots, so save
+  or consume a result before overwriting it.
+- The pipeline checks destination conflicts before consuming pending
+  reads. Input and output byte ranges must be disjoint and destinations
+  cannot overlap each other. Use `pipe.access` for in-place work. A
+  protected backward value can still block a write. A stage does not
+  automatically save or differentiate an operation.
+- One event covers the inputs and all outputs. Keep using declared
+  stages, including when passing a returned view to a linked pipeline.
+  Subsequent reads and writes wait only for the conflicting stages.
+  If the call raises or returns invalid outputs, pending reads used by
+  the operation are consumed. Treat all destinations as partially written
+  and overwrite them before relying on their contents.
+- The handoff does not copy results. The operation can allocate scratch.
+  Only the explicit readback above transfers indices to the host. The
+  final assertions also consume results on the host. If an operation lacks
+  an output argument, explicitly copy fresh results into the slots in a
+  declared stage or use the fresh results directly.
+
+Run `python benchmarks/torch_cuda_worker_sort.py` and repeat with
+`--reverse`. Compare `pipeline_out` with the same slots bound by hand
+in `pipeline`, the fixed events in `manual`, and the explicit `copy` path.
 
 ## Read CUDA counters before deciding whether to retry
 

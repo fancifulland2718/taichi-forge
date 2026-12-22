@@ -1228,7 +1228,7 @@ torch.testing.assert_close(dst, a.square().t() + 1)
 torch.testing.assert_close(bank[:, ::2], torch.full_like(dst, -1))
 ```
 
-- `pipe.apply` 仍要求算子返回新存储上的张量，可以是新分配上的视图。流水线检查返回存储与已声明输入存储的字节重叠，包括起始地址不同的 DLPack 别名，并为整个新存储登记写入。算子负责保证存储确实是新分配的。已有输出请用 `pipe.access(writes=...)`。
+- 未传 `out=` 时，`pipe.apply` 要求算子返回新存储上的张量，可以是新分配上的视图。流水线检查返回存储与已声明输入存储的字节重叠，包括起始地址不同的 DLPack 别名，并为整个新存储登记写入。算子负责保证存储确实是新分配的。分离的 Forge 输出可用 `out=`，原地操作用 `pipe.access(writes=...)`。
 - 读取允许广播。写入时按步幅从小到大检查各轴，无法证明元素互不重叠就拒绝，包括广播目的地。跨流依赖和保存值保护覆盖含空隙的外包区间，因此不相交的交错视图也可能相互等待或被保守拒绝。只声明实际使用的视图，不要调整大小、换绑或在未交回的队列使用它们。
 - `saves.consume(pipeline=pipe)` 可在此模式下登记步幅保存值和晚到的梯度输入。仍在原前向流反向，用 `writes` 声明已有目标。Torch 算子本身的布局限制和内部复制仍由调用方核实。此选项不会替 Forge 内核整理数据或写回临时输出。内核输入需要整理时仍须显式选择 `pack_inputs=True`。
 
@@ -1277,6 +1277,44 @@ with torch.cuda.stream(stream):
 
 通过显示统计区分共享与 staging 提交，分别记录独占/共享 GPU 内存和 host 内存。
 不能仅凭指针相同或 capability 查询就认定实际执行没有传输。
+
+### 将 Torch 结果写入已有的 Forge 数组
+
+查询 `ti.interop.capabilities()["providers"]["torch_cuda"]["pipeline_forge_out"]`。
+如果 Torch 算子能直接写入一个稠密 Forge 数组或由这类数组组成的非空元组，可用 `pipe.apply(op, *inputs, out=dst)`。例如，稳定排序会同时产生类型不同的数值和下标。
+
+```python
+def pipeline_sort():
+    sorter, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+    keys = torch.tensor([2., 1., 1., -1.], device="cuda", dtype=torch.float32)
+    values = ti.ndarray(ti.f32, 4)
+    indices = ti.ndarray(ti.i64, 4)
+
+    def stable(x, *, out):
+        return torch.sort(x, stable=True, out=out)
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(sorter):
+            pair = pipe.apply(stable, keys, out=(values, indices))
+        with torch.cuda.stream(consumer):
+            squared = pipe.apply(torch.square, pair.values)
+            order = pipe.readback([indices])
+        with pipe.access(writes=(values,)) as (dst,):
+            dst.zero_()
+    return squared, order
+
+
+squared, order = pipeline_sort()
+assert squared.tolist() == [1., 1., 1., 4.]
+assert order.wait()[0].tolist() == [3, 1, 2, 0]
+```
+
+- 显式传入所有输入，包括排队读取。算子收到 Torch 张量和关键字参数 `out` 指定的目标视图。应在当前流上写完所有目标，并依次返回传入的视图对象，保持绑定和布局不变。排序等算子的具名元组仍可按字段访问。结果与槽共享存储，覆盖前先保存或消费。
+- 流水线在消费排队读取前检查目标冲突。输入与输出的字节范围必须分离，输出之间也不能重叠。原地操作用 `pipe.access`。反向仍在保护的值会阻止覆盖。提交阶段不会自动保存数值或为算子求导。
+- 一次事件记录覆盖全部输入和输出。后续继续用已声明的阶段，包括把返回的视图交给关联流水线时。后续读写按冲突范围等待。调用抛错或返回错误目标时，已交给算子的排队读取会被消费。所有目标都可能只写了一部分，应先完整重写再依赖其内容。
+- 交接不复制结果。算子内部仍可分配临时空间。上例显式回读把下标传到主机，末尾断言也会在主机消费结果。算子缺少输出参数时，可以直接使用新分配的结果，或在声明读写的阶段内显式复制到目标槽。
+
+运行 `python benchmarks/torch_cuda_worker_sort.py`，再加 `--reverse` 反向复测。比较 `pipeline_out`、手工绑定同一组槽的 `pipeline`、固定事件 `manual` 与显式复制 `copy`。
 
 ## 在决定是否重试前回读 CUDA 计数
 

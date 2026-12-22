@@ -49,7 +49,7 @@ def main():
     owner = torch.cuda.default_stream()
     ready, done = torch.cuda.Event(), torch.cuda.Event()
     result = torch.empty(n, device="cuda")
-    modes = ["direct", "manual", "pipeline", "fresh", "copy", "tuple"]
+    modes = ["direct", "manual", "pipeline", "pipeline_out", "fresh", "copy", "tuple"]
     if args.reverse:
         modes.reverse()
 
@@ -70,10 +70,13 @@ def main():
                 finally:
                     worker.record_event(done)
             owner.wait_event(done)
-        elif mode == "pipeline":
-            with ti.interop.torch_cuda_pipeline() as pipe:
-                with torch.cuda.stream(worker), pipe.access(reads=(x,), writes=slots) as bound:
-                    stable(bound[0], out=bound[1:])
+        elif mode in ("pipeline", "pipeline_out"):
+            with ti.interop.torch_cuda_pipeline() as pipe, torch.cuda.stream(worker):
+                if mode == "pipeline_out":
+                    pipe.apply(stable, x, out=slots)
+                else:
+                    with pipe.access(reads=(x,), writes=slots) as bound:
+                        stable(bound[0], out=bound[1:])
         else:
             with ti.interop.torch_cuda_workers() as group:
                 if mode == "tuple":
