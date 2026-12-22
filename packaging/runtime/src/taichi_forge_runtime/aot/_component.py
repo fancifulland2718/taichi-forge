@@ -995,6 +995,9 @@ class ComponentInstance:
         self._fixed_state = None
         self._uses = weakref.WeakSet()
         self._domain_storage = False
+        # Allocation zeroing alone publishes no use. Once bound or written,
+        # even a failed transfer must not regain this proof.
+        self._allocation_only = True
         self._storage_exposed = False
         self._transfer_active = False
         self._close_lock = threading.RLock()
@@ -1127,6 +1130,7 @@ class ComponentInstance:
         if (not names or runtime.arch != "cuda" or runtime._borrower is not None
                 or not runtime._domain_owners or self._groups or self._fixed_state is not None):
             return False
+        self._allocation_only = False
         arrays = {f"dst{i}": self._resources[name] for i, name in enumerate(names)}
         if any(not isinstance(a.dtype, str) or not a.nbytes or a.nbytes % 4 for a in arrays.values()):
             return False
@@ -1269,6 +1273,7 @@ class ComponentInstance:
                 raise ValueError("Download requires initialized owned dense component resources")
             arrays = [self._resources[key] for key in keys]
             result = {name: bytearray(array.nbytes) for name, array in zip(names, arrays)}
+            self._allocation_only = False
             if not NdArray._try_transfer_batch(runtime, arrays, result.values(), to_device=False):
                 for array, buffer in zip(arrays, result.values()):
                     array.read_into(buffer)
@@ -1278,13 +1283,17 @@ class ComponentInstance:
                 result[name] = bytes(result[name])
             return result
 
+    def _private_dense_allocation(self):
+        runtime = self._component._module._runtime
+        return (type(self) is ComponentInstance and self._allocation_only and bool(self._groups)
+                and runtime.arch == "cuda" and runtime._borrower is None and not runtime._debug
+                and not runtime._pending and bool(runtime._domain_owners) and not self._storage_exposed
+                and self._fixed_state is None)
+
     def _fresh_dense_zero(self, selected):
         """Credit a first explicit zero request only on untouched private roots."""
         runtime = self._component._module._runtime
-        if (type(self) is not ComponentInstance or runtime.arch != "cuda"
-                or runtime._borrower is not None or runtime._debug or runtime._pending
-                or not runtime._domain_owners or self._storage_exposed or self._initialized
-                or self._state_generation or self._fixed_state is not None or not self._groups):
+        if self._initialized or self._state_generation or not self._private_dense_allocation():
             return False
         # The allocation's zero fill has its own CUDA initialization event.
         # Domain bindings acquire it before first use. Require the same flat
@@ -1337,6 +1346,7 @@ class ComponentInstance:
         from ._runtime import NdArray
 
         runtime = self._component._module._runtime
+        self._allocation_only = False
         if NdArray._try_transfer_batch(runtime, [self._resources[key] for key in selected],
                                        selected.values(), to_device=True):
             self._initialized.update(selected)
@@ -1380,6 +1390,7 @@ class ComponentInstance:
             use = _BindingUse(call, owner, read_only, by_owner.get(owner, ()))
             call._retain_binding_owner(use)
             owner._uses.add(use)
+            owner._allocation_only = False
             owner._domain_storage = use.domain is not None
 
     @property
@@ -1653,6 +1664,7 @@ class ComponentInstance:
                     binding._check()
                 bindings = self._bindings(plan, values, dimensions, arguments)
                 plan = self._snapshot_plan(plan, bindings)
+                self._allocation_only = False
                 self._transfer_active = True
                 runtime._binding_epoch += 1
             try:
@@ -1769,6 +1781,11 @@ class ComponentInstance:
                 private = (self._domain_storage and runtime.arch == "cuda" and runtime._borrower is None
                            and not self._storage_exposed and self._fixed_state is None
                            and not self._has_live_bindings())
+                # Rejected candidates have no submitted users at all. Only
+                # private dense roots have the native initialization fence.
+                if not private and self._private_dense_allocation() and not self._borrowed:
+                    private = all(getattr(view, "_group_owner", None) is not None
+                                  for view in self._resources.values())
                 if not private and any((item._kind, item._handle) in runtime._resources for item in memories):
                     runtime.wait()
                 for item in memories:

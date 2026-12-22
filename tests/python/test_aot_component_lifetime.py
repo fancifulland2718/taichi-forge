@@ -1688,6 +1688,72 @@ def test_dense_domain_replacement_retires_members_before_private_roots(tmp_path,
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_rejected_dense_candidates_retire_without_draining_peers(tmp_path, monkeypatch):
+    from contextlib import ExitStack, closing
+
+    path = _export(tmp_path)
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime("cuda"))
+        step = enter(rt.load_module(path)).component("step")
+        lane, peer = [enter(rt.execution_domain(capacity=8, instance_capacity=1)) for _ in range(2)]
+        old, other = [enter(_instance(step, 7, 3)) for _ in range(2)]
+        values = dict(gravity=[2, 3, 4])
+        calls = [enter(obj.prepare(values=values, execution_domain=d)) for obj, d in ((old, lane), (other, peer))]
+        for call in calls:
+            call.initialize()
+        baseline = set(rt._resources), set(rt._dense_layouts)
+        wait, destroy = rt.wait, rt._destroy_resource
+        private = ("capacity", "alias", "unused")
+        for mode in private + ("raw", "loan", "reset", "failed_upload", "ordinary"):
+            candidate = enter(_instance(step, 13, 3))
+            if mode == "raw":
+                alias = candidate.resource("alias_x")
+            elif mode == "loan":
+                alias = candidate.borrow("x").resource
+            elif mode == "reset":
+                candidate.initialize(zero=["x"])
+            elif mode == "failed_upload":
+                with pytest.raises(ValueError, match="exactly nbytes"):
+                    candidate.initialize({"x": b"short"})
+            elif mode == "ordinary":
+                with candidate.prepare(values=values) as call:
+                    call.run()
+            tickets = [enter(closing(call.submit())) for call in calls]
+            if mode == "capacity":
+                with pytest.raises(RuntimeError, match="instance capacity"):
+                    candidate.prepare(values=values, execution_domain=lane)
+            elif mode == "alias":
+                with pytest.raises(ValueError, match="aliased"):
+                    candidate.prepare_copy_from(old, ["x", "alias_x"], execution_domain=lane)
+            waits = []
+            with monkeypatch.context() as patch:
+                patch.setattr(rt, "wait", lambda: (waits.append(True), wait())[-1])
+                if mode == "capacity":
+                    root = next(iter(candidate._groups.values()))._memory._handle
+
+                    def fail_root(kind, handle):
+                        if kind == "memory" and handle == root:
+                            raise RuntimeError("injected root retirement failure")
+                        destroy(kind, handle)
+
+                    patch.setattr(rt, "_destroy_resource", fail_root)
+                    with pytest.raises(RuntimeError, match="injected root"):
+                        candidate.close()
+                    patch.setattr(rt, "_destroy_resource", destroy)
+                candidate.close()
+                candidate.close()
+            assert len(waits) == int(mode not in private), mode
+            if mode in ("raw", "loan"):
+                with pytest.raises(RuntimeError, match="closed"):
+                    alias.read()
+            for ticket in reversed(tickets):
+                ticket.wait()
+            assert (set(rt._resources), set(rt._dense_layouts)) == baseline
+        assert _x(old) == _x(other) == (16,) * 3 + (0,) * 4
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_first_dense_zero_does_not_upload_over_a_live_domain(tmp_path, monkeypatch):
     from contextlib import ExitStack, closing
 
