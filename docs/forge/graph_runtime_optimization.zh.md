@@ -185,6 +185,19 @@ host WHILE 使用执行计划版本 26，frontend/native 需匹配私有 ABI 144
   对比完整交付。在独立进程中分别测量 `counted`、`guarded`、`portable` 和 CUDA 专用
   `block`。加上 `--schedule mixed`，让七种载荷在每批八步中轮换。
   同时比较冷启动和稳态成本，专用求解器可能更快。
+- 求解可以直接写进 `if_then_else` 或 `switch` 的条件序列。在序列里放入一个或多个
+  合格的单层循环和普通直接调度，最后用分类内核根据当步终态写入**独立的** i32 选择器。
+  CUDA 和 Vulkan 上合格的 `auto` 提交会先执行一次条件序列，再选择分支。分支体内的
+  循环仍受选择结果约束，不适用这条路径。同步执行保留原来的跟踪和控制报告，独立执行
+  计划保留相同顺序。循环遥测保留嵌套路径，每次求值报告一次调用。父分支和条件中的
+  控制资源仍须通过原有别名检查。
+  Vulkan 上，如果 Graph 私有标量选择器只用于这个分支，能够证明最后单个分类内核
+  完整覆盖它，且准备阶段和分支体均未引用它，就可以使用观测槽中的私有存储。
+  先读旧值、无法证明的索引读取或其他存储依赖可能需要保留原来的工作区租约。
+  关闭显示也会照常执行求解和选中的分支。
+  使用 `python benchmarks/graph_projected_commit_bench.py --mode ordered` 与
+  `split`、`hand`、`guarded`、`portable` 和 CUDA 专用 `block` 比较。
+  `--storage bound` 由应用绑定选择器，`--storage indexed` 重新索引原载荷进行分类。
 - Vulkan 原生 replay 支持有界 while。单 region 最多八个 chunk，
   每个最多 64 轮、合计 512 轮；profiler/dispatch-cache 配置可能阻止该路径。
 - GPU 可异步执行的二层形状是 outer while 内含一个或更多有序 inner while，间隔为合格 dispatch/action。

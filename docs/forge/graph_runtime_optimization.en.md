@@ -234,6 +234,26 @@ Important current boundaries:
   Run `counted`, `guarded`, `portable` and CUDA-only `block` in fresh processes.
   Add `--schedule mixed` for a seven-load cycle across eight-step batches.
   Recheck both cold and steady costs. A specialized solver may be faster.
+- A solve can be part of the condition passed to `if_then_else` or
+  `switch`. Append one or more eligible flat loops and ordinary direct
+  kernels to the condition sequence. Finish it with a kernel that writes
+  a **distinct** i32 selector from the current terminal state. In eligible
+  CUDA and Vulkan `auto` submissions, the condition executes once before
+  choosing an arm. A loop inside an arm is still guarded and does not
+  qualify. Synchronous execution retains its trace and control reports.
+  Standalone plans preserve the same order. Loop telemetry keeps the
+  nested path and reports one invocation per condition evaluation.
+  Existing alias checks apply across the condition and its parent.
+  On Vulkan a Graph-owned private scalar selector can use an observation
+  slot if its sole use is this branch, a single final classifier provably
+  overwrites it, and neither preparation nor the arms reference it.
+  A prior read, an unproven indexed load or a retained scratch dependency
+  can keep the ordinary workspace lease. Closing a display never removes
+  the solve or the selected arm.
+  Compare `python benchmarks/graph_projected_commit_bench.py --mode ordered`
+  with `split`, `hand`, `guarded`, `portable` and CUDA-only `block`.
+  Use `--storage bound` to supply the selector, or `--storage indexed`
+  to classify by looking up the original load again.
 - Vulkan supports bounded native while replay. A region
   is limited to eight chunks of at most 64 iterations each (512 total).
   Profiler/dispatch-cache configurations can prevent this replay route.
