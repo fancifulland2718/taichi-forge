@@ -36029,7 +36029,8 @@ def update(x, y, z):
     assert shape(kernel) != shape(kernel.replace("    for i", "    def nested():\n        return 1\n    for i"))
 
 
-def test_frozen_kernel_formula_reuses_owner_declarations(tmp_path, monkeypatch):
+def test_frozen_kernel_formula_reuses_owner_declarations(tmp_path, monkeypatch, capfd):
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     src = tmp_path / "app"
     src.mkdir()
     base = src / "base.py"
@@ -36085,6 +36086,7 @@ ti.aot.export_package([derived, base, peer], out, arch=[ti.cpu], build_cache=bui
         if tag == "comment":
             assert not counts["rebuilt_kernels"] and not counts["unified_root_emissions"]
         if tag in ("formula", "repeat"):
+            assert "replay declarations in isolated linker" in capfd.readouterr().err
             assert counts["reused_declaration_modules"] == ["base", "derived"]
             assert counts["rebuilt_kernel"] == "base.Base.write"
             assert counts["unified_root_emissions"] == 1

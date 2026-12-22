@@ -862,10 +862,8 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
 
 def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None,
                    files_only=False):
-    from taichi_forge._lib import core
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_build._build_log import build_log
-    from ._package import PackageExportError, _publish_package
     from ._package_sources import package_roots
 
     log = build_log("request")
@@ -904,6 +902,43 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             return restored
         if log and frozen.last:
             log.write("no matching receipt or isolated edit; resolving the full declaration scope")
+    return _produce(output, root_files, targets, capability_sets, options, source_root, build_cache, numerical_slice,
+                    frozen=frozen, log=log, run_worker=_spawn_worker)
+
+
+def _spawn_worker(request):
+    from ._package import PackageExportError
+
+    workspace = Path(request["directory"])
+    request_path = workspace / "request.json"
+    env = os.environ.copy()
+    if "toolchain_files" in request:
+        env.update(PYTHONPYCACHEPREFIX=str(workspace / "bytecode"), PYTHONDONTWRITEBYTECODE="1")
+    env["PYTHONPATH"] = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
+    # A Program owns the frontend's field trees, kernel factories and target
+    # selection. Isolate those lifetimes from the caller and from one another.
+    worker = ("import sys; from pathlib import Path; "
+              "from taichi_forge.aot._unified_package import _run_worker; "
+              "_run_worker(Path(sys.argv[1]))")
+    request_path.write_bytes(_bytes(request))
+    result = subprocess.run([sys.executable, "-c", worker, str(request_path)], env=env)
+    if result.returncode:
+        if "numerical_slice" in request and result.returncode == 3:
+            from taichi_forge_build._numerical_slice import SliceUnavailable
+            reason = workspace / "slice-unavailable.txt"
+            if reason.is_file():
+                raise SliceUnavailable(reason.read_text(encoding="utf8"))
+        error_path = workspace / "export-error.txt"
+        if error_path.is_file():
+            raise PackageExportError(error_path.read_text(encoding="utf8"))
+        result.check_returncode()
+
+
+def _produce(output, root_files, targets, capability_sets, options, source_root, build_cache, numerical_slice,
+             *, frozen=None, log=None, run_worker):
+    from taichi_forge._lib import core
+    from ._package import _publish_package
+
     with tempfile.TemporaryDirectory(prefix=".forge-unified-build-", dir=output.parent) as temporary:
         workspace = Path(temporary)
         request = dict(directory=str(workspace), compiler=core.__file__, options=options,
@@ -916,34 +951,13 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             request["toolchain_files"] = source_records(frozen.memo)
         if numerical_slice is not None:
             request["numerical_slice"] = numerical_slice
-        request_path = workspace / "request.json"
-        env = os.environ.copy()
-        if frozen is not None:
-            env.update(PYTHONPYCACHEPREFIX=str(workspace / "bytecode"), PYTHONDONTWRITEBYTECODE="1")
-        env["PYTHONPATH"] = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
-        # A Program owns the frontend's field trees, kernel factories and target
-        # selection. Isolate those lifetimes from the caller and from one another.
-        worker = ("import sys; from pathlib import Path; "
-                  "from taichi_forge.aot._unified_package import _run_worker; "
-                  "_run_worker(Path(sys.argv[1]))")
         staging = Path(tempfile.mkdtemp(prefix=".forge-package-", dir=output.parent))
         complete = False
         try:
             request["staging"] = str(staging)
-            request_path.write_bytes(_bytes(request))
             if log:
                 log.stage("run producer worker")
-            result = subprocess.run([sys.executable, "-c", worker, str(request_path)], env=env)
-            if result.returncode:
-                if numerical_slice is not None and result.returncode == 3:
-                    from taichi_forge_build._numerical_slice import SliceUnavailable
-                    reason = workspace / "slice-unavailable.txt"
-                    if reason.is_file():
-                        raise SliceUnavailable(reason.read_text(encoding="utf8"))
-                error_path = workspace / "export-error.txt"
-                if error_path.is_file():
-                    raise PackageExportError(error_path.read_text(encoding="utf8"))
-                result.check_returncode()
+            run_worker(request)
             if log:
                 log.stage("publish package and cache")
             document = json.loads((staging / "package.json").read_bytes())

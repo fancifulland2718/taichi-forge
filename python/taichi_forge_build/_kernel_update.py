@@ -174,6 +174,19 @@ def _publish_bound(work, request, state, plan, routes, log):
                               routes=routes, modules=[plan["ident"][0]])
 
 
+def _replay_worker(request):
+    """Run one compiler in the disposable linker, with normal producer GC."""
+    import gc
+    from taichi_forge.aot._unified_package import _worker
+
+    gc.enable()
+    try:
+        # Keep the ordinary wire representation and isolate mutable inputs.
+        _worker(json.loads(encoded(request)))
+    finally:
+        gc.disable()
+
+
 def rebuild(work, request, recovery):
     from taichi_forge.aot._unified_package import export_library
     from ._build_log import build_log
@@ -428,9 +441,28 @@ def rebuild(work, request, recovery):
         del declarations
 
         def build_selected():
+            numerical_slice = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
+            # Only a fresh, one-shot linker can own the producer Program. A
+            # replay already knows the source origins, so defer application
+            # imports until after init, just like a separate producer. Retry
+            # without replay always starts a fresh interpreter.
+            replay = selection.get("replay")
+            if (__name__ == "__main__" and replay and not request.get("helpers")
+                    and not any(m.partition(".")[0] in sys.modules for m in replay["sources"])):
+                from taichi_forge.aot._unified_package import _produce
+                from taichi_forge.lang import impl
+
+                if impl.get_runtime().prog is None:
+                    if log:
+                        log.write("replay declarations in isolated linker")
+                    files = [(m, str(source / replay["sources"][m]["path"])) for m in roots]
+                    _produce(compiled, files, old.document["targets"], old.document["target_capabilities"],
+                             request.get("options") or {}, source, local, numerical_slice,
+                             run_worker=_replay_worker)
+                    return
             export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                            old.document["target_capabilities"], source, local, options=request.get("options"),
-                           numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
+                           numerical_slice=numerical_slice)
 
         try:
             build_selected()
@@ -665,7 +697,7 @@ if __name__ == "__main__":
 
     # This one-shot linker builds large acyclic JSON trees. Scanning their
     # live containers for cycles repeatedly costs more than decoding them.
-    # The compiler runs in its own interpreter and keeps its normal GC policy.
+    # Declaration replay temporarily restores the producer's normal GC.
     gc.disable()
     work = Path(sys.argv[1])
     try:
