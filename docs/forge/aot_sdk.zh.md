@@ -84,6 +84,15 @@ runtime 的 host 内存统计反映当前执行器，不计入独立 AOT owner �
 `contract_sections("configuration", "host_resource_sets")` 复制指定且存在的顶层字段，
 也可以通过 `input_sources()` 查询输入来源。
 
+多个函数分别读取不同字段时，可以向它们传入同一份
+`facts = component.contract_view()`。例如，读取 `facts["target"]` 和
+`facts["compilation"]["input_sources"]` 可以跳过编译条目的解码。
+冷检查和加载后的单组件、组件族均支持此映射。顶层和 `compilation` 下的键固定，
+遍历键或检查键是否存在不会解码对应值。每个视图保留序列化快照和自己读取过的
+分段副本。对副本的修改只在同一视图内可见。需要隔离的读者应各取一个视图。
+需要完整可写字典时使用 `component.contract`。模块关闭后仍可读取已有视图，
+视图不提供设备资源的访问权限。
+
 扩容时先初始化候选实例，按应用的回滚规则选择要保留的状态。下面两个实例由同一个
 已加载组件创建，使用默认有序队列。
 

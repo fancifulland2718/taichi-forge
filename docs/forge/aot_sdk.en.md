@@ -105,6 +105,18 @@ For cold inspection, `contract_sections("configuration", "host_resource_sets")`
 copies the requested top-level keys that are present. Both inspected and loaded
 components also expose `input_sources()` for input provenance.
 
+When several helpers need different fields, pass them a single
+`facts = component.contract_view()`. For example, `facts["target"]` and
+`facts["compilation"]["input_sources"]` leave compiler entries undecoded.
+Both inspected and loaded components and variant families support this
+mapping. Top-level keys and keys under `compilation` are fixed. Iterating
+those keys or testing membership does not decode values. Each view retains
+the serialized snapshot and its own copies of the sections it reads.
+Changes to those copies are visible within that view only. Use a separate
+view for each independent reader and `component.contract` for a complete
+mutable dictionary. A view can outlive the module and grants no access to
+its device resources.
+
 To grow state, initialize a candidate instance first. Choose the values to keep
 according to the application’s rollback rules. In this example both instances
 use the same loaded component and the ordinary ordered queue.
