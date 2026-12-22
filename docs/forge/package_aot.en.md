@@ -178,9 +178,49 @@ print(entry["implementations"], entry["contracts"])
 
 For a method, pass the concrete schema name as `owner=` to inspect target layouts, provider paths and field groups. A missing declaration can indicate an external or dynamic binding. Actual inputs and resource presence are checked during preparation. `source_consumers(qualified_name)` groups recorded source dependencies by revision. `consumers(qualified_name)` reports typed routes in the archive. A source observation can be inlined or have no separately recorded implementation. After a typed replacement the original source observation can remain intact. Check the selected digest under `implementations` for the effective typed body. Neither query authorizes incremental reuse.
 
+Use `symbol=` on `implementations`, `trace` or `storage` to select a physical variant within the definition. The example takes the first symbol for inspection. It makes no prediction about dispatch. The trace keeps logical aliases of that variant and the surrounding selection rules.
+
+```python
+name = "small_engine.twice"
+symbol = next(iter(library.implementations(name)))
+detail = library.trace(name, "x64", symbol=symbol)
+storage = library.storage(name, symbol=symbol)
+print(storage["imports"], storage["unindexed"])
+print(sum(record["size"] for record in storage["records"].values()))
+```
+
+With native capture evidence, the producer records imported units once per distinct root. `storage` follows these references and the active typed replacements per symbol. `unindexed` lists symbols without a recorded import set, including older exports. For those symbols only roots and recorded typed calls are known. An empty import list by itself cannot establish that a kernel is a leaf.
+
+The byte total counts distinct local records in `code.tcm`, including compressed data and local headers. Several units may share one block. This excludes the directory, contracts, resources and Host files. The first lookup verifies the entire archive. These ranges alone cannot be executed.
+
 The descriptor addresses eight sections by digest. Definitions use ordered references to shared argument and capture slots. Logical bindings retain their overrides. Opening verifies the payloads and keeps source discovery data compressed until `package.manifest` is requested. That property materializes the complete mutable view and may use substantially more memory.
 
 To update a migrated distribution, publish a completed export to another fresh path with `previous="dist/indexed"`. Publication checks each previous section against the new serialized records and regenerates missing or damaged objects. It still reads the unified manifest, checks the round trip and copies the payloads. The new directory is self-contained. Retire an older distribution only after consumers have switched. Publishing an incomplete producer slice cannot supply missing application modules.
+
+#### Delivering an update between indexed releases
+
+On the producer, keep the exact previous version 4 directory and finish the new version 4 export first. Write the packet to a new path outside both directories on a filesystem supporting hard links.
+
+```python
+from taichi_forge_runtime.aot import open_indexed_library
+
+current = open_indexed_library("dist/current")
+stats = current.write_update("dist/previous", "out/step.update")
+print(stats["size"], stats["native_bytes"])
+```
+
+Transfer the packet over a trusted channel. The receiver needs the matching installation and a runtime with update support. Choose a fresh destination outside the previous installation.
+
+```python
+from taichi_forge_runtime.aot import open_indexed_library
+
+installed = open_indexed_library("releases/previous")
+installed.apply_update("inbox/step.update", "releases/current")
+```
+
+Open `releases/current` normally. Installation verifies the previous files and the reconstructed target before publishing a complete independent directory. Keep space for both releases until consumers switch. The packet contains changed Host and index objects, plus instructions for copying matching native records and the remaining literal bytes. `size` measures the whole packet on disk. `native_bytes` counts literal archive bytes before packet compression.
+
+Digests check integrity and do not authenticate a publisher. Keep both inputs immutable during publication and installation. A mismatched or damaged base requires the correct base or a full distribution. The procedure reduces transfer when records survive a rebuild. It still reads complete releases, writes a complete installation and preserves normal opening checks.
 
 ### One LLVM library for x64, CUDA and Vulkan
 

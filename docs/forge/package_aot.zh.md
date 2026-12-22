@@ -178,9 +178,49 @@ print(entry["implementations"], entry["contracts"])
 
 查询方法时可以通过 `owner=` 指定具体的所有者声明，查看目标设备上的布局、提供者路径和字段组。动态绑定或外部提供的资源可能缺少对应声明。实际输入和资源是否存在仍由准备阶段检查。`source_consumers(qualified_name)` 按源码版本返回已记录的依赖者，`consumers(qualified_name)` 返回归档中记录的类型化调用关系。源码依赖可能已内联或没有单独的实现记录。替换类型化实现后，入口仍可能保留原来的源码观测。实际采用的函数体以 `implementations` 中的 `selected` 摘要为准。两种查询都不能单独证明允许复用。
 
+在 `implementations`、`trace` 或 `storage` 中传入 `symbol=`，可以只查该定义下的一个物理变体。下面取第一个符号演示检索。实际分派仍取决于调用输入。查询会保留该变体的逻辑别名和关联的选择规则。
+
+```python
+name = "small_engine.twice"
+symbol = next(iter(library.implementations(name)))
+detail = library.trace(name, "x64", symbol=symbol)
+storage = library.storage(name, symbol=symbol)
+print(storage["imports"], storage["unindexed"])
+print(sum(record["size"] for record in storage["records"].values()))
+```
+
+有原生捕获证据时，生产端为每个独立的数值根记录一份导入单元集合。`storage` 沿集合检索，并按符号应用当前类型化替换。`unindexed` 列出没有导入记录的符号，旧包中也可能出现这种情况。此时只能定位根和已有记录的类型化调用。仅凭空的导入列表无法断定该入口没有依赖。
+
+上例把 `code.tcm` 中的本地记录按物理位置去重，计算包含本地文件头和压缩数据的字节数。多个单元可能共用一个块。结果不含归档目录、契约、资源和 Host 文件。首次查询仍会校验完整归档。单独抽取这些区间无法执行入口。
+
 描述文件通过摘要引用八个分区。定义按顺序引用共享的参数和捕获槽位，逻辑绑定保留各自的覆盖项。打开时校验文件，源码发现信息保持压缩。读取 `package.manifest` 会展开完整的可变清单，可能明显增加内存占用。
 
 更新迁移得到的发行目录时，从新完成的统一库发布到另一个新路径，传入 `previous="dist/indexed"`。发布器逐个比较旧分区与本次序列化记录，缺失或损坏的部分重新生成。仍需读取统一清单、核对还原结果并复制交付文件。新目录可独立消费，确认消费者切换后即可移除旧发行目录。若输入只是局部编译切片，转换无法补齐缺少的应用模块。
+
+#### 在两版索引库之间交付更新
+
+生产端保留准确的上一版发行目录，并先完成新版导出。两者都使用版本 4。更新文件须写入两个发行目录之外的新路径，所在文件系统需要支持硬链接。
+
+```python
+from taichi_forge_runtime.aot import open_indexed_library
+
+current = open_indexed_library("dist/current")
+stats = current.write_update("dist/previous", "out/step.update")
+print(stats["size"], stats["native_bytes"])
+```
+
+通过可信渠道传递更新文件。消费端只需匹配的旧安装和支持更新的 Runtime。将新目录放在旧安装之外，使用尚不存在的路径。
+
+```python
+from taichi_forge_runtime.aot import open_indexed_library
+
+installed = open_indexed_library("releases/previous")
+installed.apply_update("inbox/step.update", "releases/current")
+```
+
+安装时核验旧文件和还原后的目标，再发布完整独立的目录。正常打开 `releases/current` 即可。切换消费者之前要为两版保留足够空间。更新文件包含变化的 Host 和索引对象、复用原生记录的区间以及其余新增字节。`size` 是更新文件落盘大小，`native_bytes` 是写入更新文件前需要传输的原生归档原始字节数。
+
+摘要用于检查完整性，发布者身份需另行核实。生成和安装期间应保持输入不变。旧安装不匹配或已损坏时，须恢复匹配的基线或直接交付完整目录。重建后能保留原记录时，这种方式可以减少传输量。生成和安装仍要读取完整发行内容，安装要写出完整目录，正常打开时的校验不变。
 
 ### x64、CUDA 和 Vulkan 共用一个 LLVM 库
 
