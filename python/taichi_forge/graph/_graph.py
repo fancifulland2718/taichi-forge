@@ -6497,12 +6497,19 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             inputs = names & first_use.keys() & phases.keys()
             reads = _snapshot_control_reads(node, inputs)
             arm_reads = _snapshot_arm_reads(node, inputs)
+            # A condition or a possibly untaken arm can be the first
+            # reader of the preceding submission. Check those arguments
+            # separately so an unknown one cannot weaken an existing proof.
+            leading = (names & phases.keys()) - first_use.keys()
+            carried = _snapshot_control_reads(node, leading) | _snapshot_arm_reads(node, leading)
             # Separating a later definition does not authorize changing
             # the address used by a recorded branch arm or a CUDA loop.
-            pinned = arm_reads if vulkan_control else reads | arm_reads
+            pinned = carried | arm_reads
+            if not vulkan_control:
+                pinned.update(reads)
             pinned_inputs.update(pinned)
             non_readers.update(pinned)
-            reads.update(arm_reads)
+            reads.update(arm_reads, carried)
             for name in names:
                 if name not in reads:
                     non_readers.add(name)
