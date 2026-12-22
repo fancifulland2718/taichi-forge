@@ -591,3 +591,93 @@ def test_displaced_display_survives_failed_exact_and_retry_then_expires(monkeypa
     assert graph.poll_observations().values == {"observation": {"x": 49}}
     assert graph.poll_observations() is None
     graph.close()
+
+
+@pytest.mark.parametrize("case", ["replace", "full", "exact", "preserve", "copy_error", "decode_error"])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_concurrent_ticket_read_does_not_serialize_independent_slots(monkeypatch, case):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+
+    @ti.kernel
+    def bump(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(bump, x)
+    builder.observe(x, name="early")
+    builder.dispatch(bump, x)
+    builder.observe(x, name="late")
+    graph = builder.compile()
+    value = ti.ndarray(ti.i32, shape=())
+    value.fill(0)
+    bound = graph.bind({"x": value})
+    arena = graph._instance._observation_arena
+    first = graph.submit(bound)
+    peer_display = case in ("replace", "preserve")
+    peer = graph.submit(bound, observations="latest" if peer_display else True)
+    peer.wait()
+    first.wait()
+
+    def expected(i):
+        return {"early": {"x": 2 * i - 1}, "late": {"x": 2 * i}}
+
+    entered, resume = threading.Event(), threading.Event()
+    method = "_decode" if case == "decode_error" else "_read_slot"
+    original = getattr(arena, method)
+
+    def interrupt(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert resume.wait(10), "submission blocked behind a ticket reader"
+            if case.endswith("_error"):
+                raise MemoryError("interrupted reader")
+        return original(*args, **kwargs)
+
+    requested = case in ("replace", "full", "decode_error")
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(arena, method, interrupt)
+        reader = pool.submit(first.observations)
+        try:
+            assert entered.wait(10)
+            if requested:
+                assert graph.request_observation()
+            third = graph.submit(bound, observations="requested" if requested else True)
+            third.wait()
+            assert not reader.done()
+            assert value[None] == 6
+            if case == "full":
+                assert graph.latest_observation_stats()["request_pending"]
+                assert graph.poll_observations() is None
+            elif requested:
+                sample = graph.poll_observations()
+                assert sample.sequence == third.sequence and sample.values == expected(3)
+            else:
+                assert third.observations() == expected(3)
+                if peer_display:
+                    assert graph.poll_observations().values == expected(2)
+            if not peer_display:
+                assert peer.observations() == expected(2)
+        finally:
+            resume.set()
+        if case.endswith("_error"):
+            with pytest.raises(MemoryError, match="interrupted reader"):
+                reader.result()
+        else:
+            assert reader.result() == expected(1)
+    if case == "full":
+        graph.submit(bound, observations="requested").wait()
+        assert graph.poll_observations().values == expected(4)
+    assert not graph.latest_observation_stats()["request_pending"]
+    graph.close()
+    # A failed copy retains its slot, a failed decode retains its bytes.
+    # Both can be retried after the peer has been reused and the graph closed.
+    assert first.observations() == expected(1)
+    first.observations()["early"].clear()
+    assert first.observations() == expected(1)
+    count = 2 if case == "replace" else 3
+    assert arena.stats["materializations"] == count
+    assert arena.stats["host_readback_bytes"] == count * 8

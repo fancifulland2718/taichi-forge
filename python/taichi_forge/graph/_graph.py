@@ -811,14 +811,17 @@ class _GraphObservationState:
 
     def materialize(self):
         with self._lock:
-            # Leave the packet pending if allocating the public mappings
-            # fails. A retry must not lose a latest sample or repeat its copy.
-            result = self._arena._decode(self._read_locked())
+            packet = self._read_locked()
+            # A failed poll must leave even a non-newest display eligible
+            # for retry. An exact ticket already owns its immutable bytes.
+            result = self._arena._decode(packet) if self.latest else None
             release = not self._released
             self._released = True
         if release:
             self._arena._release(self._slot, self)
-        return result
+        # No device storage or state lock is needed to build independent
+        # dictionaries. Other submissions can proceed during host decode.
+        return result if result is not None else self._arena._decode(packet)
 
     def discard(self):
         release = False
@@ -857,18 +860,24 @@ class _GraphObservationState:
         self._arena._release(self._slot, self)
         return True
 
-    def make_reusable(self, *, preserve_display=False):
-        with self._lock:
-            if self._released:
-                return
-            # Ring pressure already requires this completion. Keep at most
-            # one Graph-owned packet, never copy an obsolete or closing one.
-            if self._discarded or (self.latest and not (preserve_display and self.newest)):
-                self._wait_locked()
-            else:
-                self._read_locked()
-            self._released = True
+    def make_reusable(self, *, preserve_display=False, wait_for_reader=True):
+        if not self._lock.acquire(blocking=wait_for_reader):
+            return False
+        try:
+            if not self._released:
+                # Keep at most one Graph-owned packet. Never copy an
+                # obsolete or closing display.
+                if self._discarded or (self.latest and not (preserve_display and self.newest)):
+                    self._wait_locked()
+                else:
+                    self._read_locked()
+                self._released = True
+        finally:
+            self._lock.release()
+        # A reader can be between marking the packet released and
+        # returning its slot. Release checks the current owner by identity.
         self._arena._release(self._slot, self)
+        return True
 
 
 def _with_probe_frame(prepared, slot, *, capture):
@@ -1075,11 +1084,28 @@ class _GraphObservationArena:
             if any(state._discarded and state.try_reclaim() for state in states):
                 continue
             if latest:
-                if not any(state.try_reclaim() for state in sorted(states, key=lambda item: item.sequence)):
+                # Exact tickets cannot be reclaimed for display. In
+                # particular, never join an exact reader's host copy.
+                displays = (state for state in states if state.latest)
+                if not any(state.try_reclaim() for state in sorted(displays, key=lambda item: item.sequence)):
                     return None
             else:
                 oldest = min(states, key=lambda item: item.sequence)
-                oldest.make_reusable(preserve_display=True)
+                if oldest.make_reusable(preserve_display=True, wait_for_reader=False):
+                    continue
+                # The oldest packet is being read. Only displace a peer
+                # that is already complete, preserving its bytes as usual.
+                # Saturation still requires backpressure if none is ready.
+                for state in states:
+                    if state is oldest or not state._attached:
+                        continue
+                    completion = state._completion
+                    if completion is not None and not completion.done():
+                        continue
+                    if state.make_reusable(preserve_display=True, wait_for_reader=False):
+                        break
+                else:
+                    oldest.make_reusable(preserve_display=True)
 
     def available_probe(self):
         # A ticket owns the packed bytes, not the inputs to the pack.
