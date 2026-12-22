@@ -188,8 +188,8 @@ _collectors = local()
 
 
 @contextmanager
-def collect(device, stream):
-    group = SavedValues(device, ())
+def collect(device, stream, targets=()):
+    group = SavedValues(device, targets)
     group._owner = (get_ident(), stream)
     previous = getattr(_collectors, "stack", ())
     _collectors.stack = (*previous, group)
@@ -291,21 +291,26 @@ class SavedValues:
             return _Packed(tensor, (0, 0))
         if tensor.device != self._device or torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Saved CUDA values require the same device and no graph capture")
+        bounds = span(tensor)
+        copied = _overlaps(bounds, self._targets)
         groups = getattr(_collectors, "stack", ())
         if groups:
             owner = (get_ident(), torch.cuda.current_stream(self._device).cuda_stream)
             for group in groups:
                 if group._device != self._device or group._owner != owner:
                     raise RuntimeError("Collect protected forwards on the same device and CUDA stream")
-        bounds = span(tensor)
-        copied = _overlaps(bounds, self._targets)
+                # Torch invokes only the innermost hook. Combine the active
+                # selectors on the original range before making any copy.
+                if not copied and group is not self and group._targets:
+                    copied = _overlaps(bounds, group._targets)
         if copied:
             tensor = tensor.clone()
             bounds = span(tensor)
         packed = _Packed(tensor, bounds)
         self._remember(packed, bounds, copied)
         for group in groups:
-            group._remember(packed, bounds, copied)
+            if group is not self:
+                group._remember(packed, bounds, copied)
         return packed
 
     def _remember(self, packed, bounds, copied):

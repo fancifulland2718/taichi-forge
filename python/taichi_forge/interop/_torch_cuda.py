@@ -53,6 +53,8 @@ def capabilities():
         "scoped_byte_dependencies": True,
         "saved_values": True,
         "saved_group": True,
+        "saved_group_protection": True,
+        "saved_group_snapshot": True,
         "deferred_read": True,
         "deferred_batch_read": True,
         "strided_deferred_read": True,
@@ -392,6 +394,23 @@ def torch_cuda_access(*tensors, reads=(), writes=()):
             yield resolved if converted else None
 
 
+def _snapshot_buffers(snapshot, prog, device, torch, *, group=False):
+    if isinstance(snapshot, (torch.Tensor, Ndarray, ExternalDenseView, _DeferredRead)):
+        raise TypeError("Pass a sequence of snapshot buffers")
+    # Selecting a queued input does not enter its read stage or cancel it.
+    buffers = _resolve_arrays(tuple(snapshot), prog, device, torch, [] if group else None)
+    for tensor in buffers:
+        if not isinstance(tensor, torch.Tensor) or tensor.device != device:
+            raise TypeError(f"Expected snapshot buffers on {device}")
+        if tensor.layout != torch.strided or tensor.is_nested:
+            raise BufferError("Expected dense strided snapshot buffers")
+        if not group and not tensor.is_contiguous():
+            raise BufferError("Expected compact snapshot buffers")
+    # A caller may rebind its wrapper or finish a deferred read while the
+    # policy is active. Pin the selected allocations only through forward.
+    return tuple(tensor.detach() for tensor in buffers)
+
+
 @contextmanager
 def torch_cuda_saved_values(*, snapshot=()):
     """Protect actual Torch saves against Forge writes until autograd releases them.
@@ -403,32 +422,40 @@ def torch_cuda_saved_values(*, snapshot=()):
     import torch
 
     prog, device, _, _ = _streams()
-    if isinstance(snapshot, (torch.Tensor, Ndarray, ExternalDenseView)):
-        raise TypeError("Pass a sequence of snapshot buffers")
-    buffers = _resolve_arrays(tuple(snapshot), prog, device, torch)
-    targets = []
-    for tensor in buffers:
-        if not isinstance(tensor, torch.Tensor) or tensor.device != device:
-            raise TypeError(f"Expected snapshot buffers on {device}")
-        if tensor.layout != torch.strided or not tensor.is_contiguous():
-            raise BufferError("Expected compact snapshot buffers")
-        targets.append(_torch_saved.span(tensor))
-    saves = _torch_saved.SavedValues(device, targets)
+    buffers = _snapshot_buffers(snapshot, prog, device, torch)
+    saves = _torch_saved.SavedValues(device, tuple(map(_torch_saved.span, buffers)))
     with torch.autograd.graph.saved_tensors_hooks(saves._pack, _torch_saved._Packed.unpack):
         yield saves
 
 
 @contextmanager
-def torch_cuda_saved_group():
-    """Collect CUDA saves from protected forwards without installing another hook.
+def torch_cuda_saved_group(*, protect=False, snapshot=()):
+    """Collect CUDA saves across modules on one thread and CUDA stream.
 
-    Wrap the calls to modules that use torch_cuda_saved_values. Only those
-    saves participate. Snapshot choices stay local to the modules. Use the
-    returned group's consume() for backward on the same stream and thread.
+    By default only nested Forge save hooks participate. Set protect=True
+    to install a hook for ordinary Torch operations in this scope as well.
+    An explicit snapshot selection applies to every participating save,
+    including those in nested modules. Each overlapping save is copied
+    once, even when several scopes request it. Strided ranges include gaps.
+    Selecting a deferred read leaves the actual handoff to its consumer.
+
+    Use the group's consume() for backward on the collecting stream.
     """
-    _, device, current, _ = _streams()
-    with _torch_saved.collect(device, current.cuda_stream) as group:
-        yield group
+    import torch
+
+    if type(protect) is not bool:
+        raise TypeError("protect must be a bool")
+    prog, device, current, _ = _streams()
+    targets = ()
+    if not isinstance(snapshot, tuple) or snapshot:
+        buffers = _snapshot_buffers(snapshot, prog, device, torch, group=True)
+        targets = tuple(map(_torch_saved.span, buffers))
+    with _torch_saved.collect(device, current.cuda_stream, targets) as group:
+        if protect:
+            with torch.autograd.graph.saved_tensors_hooks(group._pack, _torch_saved._Packed.unpack):
+                yield group
+        else:
+            yield group
 
 
 def _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges, scratch):
