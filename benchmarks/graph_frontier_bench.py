@@ -201,7 +201,7 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
             raise ValueError("The hand frontier block requires CUDA and 257 to 16384 cells")
         builder.dispatch(hand_block, distance, queue, counts, depth, active, limit, status,
                          template_args={"side": side, "budget": budget, "width": 512 if size > 4096 else 256})
-    elif mode in ("hand", "masked"):
+    elif mode in ("hand", "masked", "unrolled"):
         for _ in range(budget):
             level(builder)
     else:
@@ -219,7 +219,7 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         # A mandatory writer shares the segment with a sampled reduction.
         builder.dispatch(publish, generation, depth, active, status, history)
     if mode not in ("hand", "control"):
-        total = builder.private_ndarray("total", ti.i32, ())
+        total = port("total") if mode in ("public", "unrolled") else builder.private_ndarray("total", ti.i32, ())
         builder.dispatch(reached, distance, total)
         extra = (incoming,) if manual else ()
         builder.observe(generation, depth, active, status, total, *extra, name="display")
