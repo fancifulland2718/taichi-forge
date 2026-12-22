@@ -66,6 +66,7 @@ def capabilities():
         "strided_torch_stages": True,
         "pipeline_publish": True,
         "deferred_results": True,
+        "pipeline_write_status": True,
         "backward_writes": True,
         "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
         "forge_ndarray_export": _can_export(),
@@ -914,6 +915,42 @@ class _TorchCudaPipeline:
                 # Keep reads and writes distinct: a subsequent read cannot
                 # replace a writer that other readers still need to await.
                 self._history[key, lo, hi, write] = stamp
+
+    def write_status(self, buffer):
+        """Inspect a potential write on the current Torch stream without waiting.
+
+        'protected' requires releasing a live reservation first. 'pending'
+        indicates a conflicting event on another stream that this stream has
+        not waited for yet. 'ordered' means no such incomplete event was
+        found. Query on the default stream for a Forge batch.
+
+        This is a scheduling hint for declared ranges in this pipeline, not
+        a reservation, layout check or host completion test. The pipeline
+        still performs its normal entry fence, checks and ordering at use.
+        """
+        import torch
+
+        self._check_submission()
+        prog, device, stream, _ = _streams()
+        if isinstance(buffer, _ACCESS_ARRAYS):
+            buffer = _export(buffer, prog, device, torch)
+        if not isinstance(buffer, torch.Tensor) or buffer.device != device:
+            raise TypeError(f"Expected a Torch tensor on {device} or an eligible Forge array")
+        if buffer.layout != torch.strided or buffer.is_nested:
+            raise BufferError("Expected a dense strided buffer")
+        lo, hi = _torch_saved.span(buffer)
+        if _torch_saved._live.overlaps(lo, hi):
+            return "protected"
+
+        # Use the recorded access, never the live tail of a worker. A write
+        # conflicts with both readers and writers. Do not consume the event
+        # or change _seen: the caller may pick another slot.
+        key = stream.cuda_stream
+        seen = self._seen.get(key, {})
+        for (src, start, end, _), (seq, event) in self._history.items():
+            if src != key and lo < end and start < hi and seq > seen.get(src, -1) and not event.query():
+                return "pending"
+        return "ordered"
 
     def launch_batch(self, commands, *, pack_inputs=False):
         """Order a batch by its original ranges, with no immediate return edge.
