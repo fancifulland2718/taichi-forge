@@ -244,3 +244,23 @@ def test_strided_subview_requires_element_coverage_before_reserving_any_result()
             assert a.stride() == crop.stride() and a.data_ptr() == crop.data_ptr()
             assert b.data_ptr() == rows.data_ptr()
         assert selected.closed and diagonal.closed
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_subview_reader_cannot_cross_reset():
+    torch = _torch()
+    bank = torch.ones((2, 40), device="cuda")
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as old:
+        with old.access(reads=(bank[:, :32],)):
+            (stale,) = old.defer_results(bank[1, :32])
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as fresh:
+        with pytest.raises(RuntimeError, match="runtime"):
+            fresh.apply(torch.neg, stale)
+        assert not stale.closed
+        stale.close()
+        with fresh.access(reads=(bank[:, :32],)):
+            (current,) = fresh.defer_results(bank[1, :32])
+        result = fresh.apply(torch.neg, current)
+    assert current.closed and result.eq(-1).all()

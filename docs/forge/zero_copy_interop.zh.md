@@ -351,9 +351,35 @@ torch.testing.assert_close(right, torch.full_like(right, 7))
 
 - 算子须保证每个结果都是 Torch 新分配的存储或已声明输入的只读视图。声明全部共享参数，保持绑定和尺寸固定，其他队列须交回阶段流。已有目标必须提前声明 `writes`，不能把原地更新当作借用结果。
 - 每个张量对应一次独立读取。多个读者可重复传同一个结果。缺失梯度 `None` 保留位置，不登记读取。用 `close()` 取消不用的读取。成功登记后即使作用域抛错也会交回已提交的依赖。部分失败时丢弃无效结果。
-- 只有新存储获得新的写入事件。借用结果须与一个已声明读取共享 Torch 存储且类型相同，范围须落在该连续读取内。若读取本身不连续，则起点和轴要匹配，允许轴置换、单元素轴和广播轴变化。仅地址相同无法证明所有权。重新导入的别名、步幅空隙、与已声明目标共用存储或不合格的布局可能被拒绝。
+- 只有新存储获得新的写入事件。借用结果须与一个已声明读取共享 Torch 存储且类型相同，只能引用该读取包含的元素。对于非连续输入，流水线根据起始偏移和各轴步幅检查元素覆盖，支持常见切片、轴置换、单元素轴和广播轴。外包范围可能有空隙。无法证明覆盖的布局、重新导入的重叠别名和与声明目标共用存储的结果会被拒绝。
 - 不复制，不隐式分离梯度。待登记张量须无需梯度且具有版本计数。步幅结果须启用 `allow_strided=True`。Forge 批次整理非连续只读输入仍须显式选择 `pack_inputs=True`。整组校验失败时不会留下部分结果登记，先退出流水线再在外部使用未发布的结果。
 - Torch CUDA 能力字段为 `deferred_results`。已知是新分配且无需防止提前复用时保留 `pipe.publish`。运行 `python benchmarks/torch_cuda_deferred_results.py --delay 2000000`，可比较手工判断、整批登记、显式复制诊断输入和双缓冲轮换。
+
+### 拆分带行填充的上游梯度
+
+检查 Torch CUDA 能力字段 `strided_result_subviews`。下例中，`a` 的梯度可以借用带行填充输入的第二行，`b` 的梯度则新分配。两者一起交接，当步更新和诊断各自登记一次对第一个梯度的读取。这里复用前面的 `stream` 和 `add` 内核，取消不用的第二个梯度。
+
+```python
+a = torch.ones(32, device="cuda", requires_grad=True)
+b = torch.ones_like(a, requires_grad=True)
+pool = torch.full((2, 40), 3.0, device="cuda")
+force = pool[:, :32]
+out = torch.empty_like(a)
+with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+    with torch.cuda.stream(stream):
+        with pipe.access(reads=(a, b)), ti.interop.torch_cuda_saved_group(protect=True) as saves:
+            pair = torch.stack((b, a - b.square()))
+        with saves.consume(pipeline=pipe, reads=(force,)):
+            ga, gb = torch.autograd.grad(pair, (a, b), grad_outputs=force)
+            first, second, monitor = pipe.defer_results(ga, gb, ga)
+    pipe.launch_batch([(add, (first, out, 1.0))])
+    second.close()
+    check = pipe.apply(torch.square, monitor)
+torch.testing.assert_close(out, torch.full_like(out, 4))
+torch.testing.assert_close(check, torch.full_like(check, 9))
+```
+
+每份登记保护自身的外包范围，含步幅间隙。其他保存值和读者仍然有效。即使字节范围不相交，Torch 写入同一存储的其他视图也可能递增共享版本计数。消费前保持版本不变。运行 `python benchmarks/torch_cuda_shared_pipeline.py --ground` 比较固定调度、显式复制和自动交接。
 
 ### 交接后增加读者
 

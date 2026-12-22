@@ -724,11 +724,12 @@ torch.testing.assert_close(right, torch.full_like(right, 7))
   reservation. Cancel unused reads with `close()`. A later body exception
   still orders published work. Discard invalid values after partial failure.
 - Only fresh storage acquires a new writer event. A borrowed result must
-  share Torch storage and dtype with a declared read and fit inside that
-  compact read. For noncompact reads, the starting address and axes must
-  match up to permutation, singleton and broadcast axes. A matching address
-  alone cannot establish ownership. Reimported aliases, holes, storage shared
-  with a declared destination and unsupported layouts can be rejected.
+  share Torch storage and dtype with a declared read and use only its
+  elements. For a strided input the pipeline checks the starting offset
+  and advances along its axes. This covers common slices, permutations,
+  singleton and broadcast dimensions. An enclosing span can contain holes.
+  Unproven layouts, reimported aliases and storage shared with a declared
+  destination are rejected.
 - No copies or automatic gradient removal. Use detached, versioned inputs
   to the reservation call. Enable `allow_strided=True` for strided results.
   A Forge batch still needs explicit `pack_inputs=True` to pack eligible
@@ -739,6 +740,42 @@ torch.testing.assert_close(right, torch.full_like(right, 7))
   `python benchmarks/torch_cuda_deferred_results.py --delay 2000000` to
   compare manual selection, queued results, explicit diagnostic copies and
   rotating two buffers for a slow reader.
+
+### Splitting a padded gradient
+
+Check `strided_result_subviews` in Torch CUDA capabilities. Here the
+gradient for `a` can borrow the second row of a padded input, while the
+gradient for `b` is fresh. Pass both through the same handoff. The update
+and the monitor each reserve one read of the first gradient. This example
+uses the earlier `stream` and `add` kernel and cancels the unused second
+gradient.
+
+```python
+a = torch.ones(32, device="cuda", requires_grad=True)
+b = torch.ones_like(a, requires_grad=True)
+pool = torch.full((2, 40), 3.0, device="cuda")
+force = pool[:, :32]
+out = torch.empty_like(a)
+with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+    with torch.cuda.stream(stream):
+        with pipe.access(reads=(a, b)), ti.interop.torch_cuda_saved_group(protect=True) as saves:
+            pair = torch.stack((b, a - b.square()))
+        with saves.consume(pipeline=pipe, reads=(force,)):
+            ga, gb = torch.autograd.grad(pair, (a, b), grad_outputs=force)
+            first, second, monitor = pipe.defer_results(ga, gb, ga)
+    pipe.launch_batch([(add, (first, out, 1.0))])
+    second.close()
+    check = pipe.apply(torch.square, monitor)
+torch.testing.assert_close(out, torch.full_like(out, 4))
+torch.testing.assert_close(check, torch.full_like(check, 9))
+```
+
+Each reservation protects its own enclosing span, including gaps. Other
+live saves and readers still apply. A Torch write to a sibling view can
+increment the shared version counter even for disjoint bytes. Keep the
+version stable until consumption. Compare fixed scheduling, explicit
+copies and automatic handoff with
+`python benchmarks/torch_cuda_shared_pipeline.py --ground`.
 
 ### Adding a reader after handoff
 
