@@ -1910,7 +1910,7 @@ def _host_projection(
         namespace = builder = host_contexts = construction_schema = entries = deferred_entries = None
 
 
-def _package_source_inputs(package, arch, source_root, *, build_cache=None, discovery_roots=None):
+def _package_source_inputs(package, arch, source_root, *, build_cache=None, discovery_roots=None, tail_proof=None):
     import taichi_forge as ti
 
     packages = package_roots(package, source_root) if discovery_roots is None else ()
@@ -1935,8 +1935,8 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None, disc
     else:
         from ._package_sources import application_sources
 
-        # The audit orders the complete inventory by module. Import in this
-        # order even when a dependency is itself named as a discovery start.
+        # Both import phases use the complete inventory, independent of
+        # which modules were explicitly named as discovery starts.
         paths, namespaces, dependency_report = application_sources(
             discovery_roots, source_root, source_snapshots=snapshots, build_cache=build_cache)
     program = ti.lang.impl.get_runtime().prog
@@ -1946,12 +1946,31 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None, disc
     application_modules = set(paths) | set(namespaces) if source_root is not None else None
     source_files, imported_modules, syntax = [], {}, {}
     selected_modules = {item.__name__: item for item in packages}
-    for name, (path, relative) in paths.items():
+    order = list(paths)
+    tail = {}
+    if discovery_roots is not None:
+        from ._package_sources import declaration_tail, independent_declarations
+
+        tail = declaration_tail(source_root, dependency_report)
+        order.sort(key=tail.__contains__)
+    for name in order:
+        path, relative = paths[name]
         if name in snapshots:
             text, syntax[name] = snapshots.pop(name)
         else:
             text = path.read_text(encoding="utf8")
+        observe = tail_proof is not None and name in tail
+        if observe:
+            independent = independent_declarations(name, tail[name])
+            before = set(sys.modules)
         imported = selected_modules[name] if name in selected_modules else importlib.import_module(name)
+        if observe:
+            # Dynamic imports can bypass the static graph. A leaf cannot be
+            # cut off if it initialized early or brought in another module.
+            if independent and sys.modules.keys() - before == {name}:
+                tail_proof.append(name)
+            else:
+                tail_proof.clear()
         if ti.lang.impl.get_runtime().prog is not program or ti.lang.impl.current_cfg().arch != target_arch:
             raise PackageExportError(f"Module import changed the selected export Runtime: {name}")
         if Path(imported.__file__).resolve() != path:
@@ -1959,6 +1978,8 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None, disc
         imported_modules[name] = imported
         source_files.append((name, path, relative, text))
     if discovery_roots is not None:
+        source_files.sort(key=lambda row: row[0])
+        imported_modules = {name: imported_modules[name] for name in paths}
         packages = tuple(imported_modules[name] for name, _ in discovery_roots)
     return source_files, namespaces, dependency_report, application_modules, imported_modules, target_arch, packages, syntax
 

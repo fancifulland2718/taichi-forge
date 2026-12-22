@@ -22,12 +22,32 @@ from ._unified_relink import (
 )
 
 
-def _commit_declarations(before, after, mapping, removed_rejections, new_rejections):
-    # The ordinary producer indexed only selected actions. Keep every
-    # unvisited scope, including its negative and layout proofs.
+def _retire_declarations(before, mapping):
     for rows in before["captures"].values():
         for old in rows.keys() & mapping.keys():
             del rows[old]
+    retired = {old for old, new in mapping.items() if old != new}
+    if retired:
+        # Projection keys include a capture digest. Retire the superseded
+        # projection when replacing it, instead of accumulating edit history.
+        import base64
+        import zlib
+
+        projections = before["entry_projections"]
+        for key, record in list(projections.items()):
+            if "symbol" not in record:
+                # Upgrade older private cache records once. The payload is
+                # still validated by previous_projection before consumption.
+                entry, _, _ = json.loads(zlib.decompress(base64.b64decode(record["payload"])))
+                record["symbol"] = entry["symbol"]
+            if record["symbol"] in retired:
+                del projections[key]
+
+
+def _commit_declarations(before, after, mapping, removed_rejections, new_rejections):
+    # The ordinary producer indexed only selected actions. Keep every
+    # unvisited scope, including its negative and layout proofs.
+    _retire_declarations(before, mapping)
     for key, rows in after["captures"].items():
         before["captures"].setdefault(key, {}).update(rows)
     for group in ("entry_families", "method_inputs", "layouts", "module_syntax",
@@ -45,22 +65,6 @@ def _commit_declarations(before, after, mapping, removed_rejections, new_rejecti
             raise ValueError("New or changed resource rejection")
     if "unreplayable_callables" in before:
         before["unreplayable_callables"] = sorted(set(before["unreplayable_callables"]).union(after["unreplayable_callables"]))
-    retired = {old for old, new in mapping.items() if old != new}
-    if retired:
-        # Projection keys include a capture digest. Retire the superseded
-        # projection when replacing it, instead of accumulating edit history.
-        import base64
-        import zlib
-
-        projections = before["entry_projections"]
-        for key, record in list(projections.items()):
-            if "symbol" not in record:
-                # Upgrade older private cache records once. The payload is
-                # still validated by previous_projection before consumption.
-                entry, _, _ = json.loads(zlib.decompress(base64.b64decode(record["payload"])))
-                record["symbol"] = entry["symbol"]
-            if record["symbol"] in retired:
-                del projections[key]
     before["entry_projections"].update(after["entry_projections"])
     return before
 
@@ -337,7 +341,7 @@ def rebuild(work, request, recovery):
                 if log:
                     log.write(f"{error}; rebuilding source scope {structural}")
         if structural:
-            if isinstance(structural, list):
+            if isinstance(structural, list) and not request.get("boundary"):
                 structural = _root_update.module_scope(source, old.manifest["dependencies"], structural)
 
             def in_scope(name):
@@ -345,7 +349,37 @@ def rebuild(work, request, recovery):
 
             _restore_scalar_imports(old, deps, before["objects"], in_scope)
             ownership = _root_update.plan(old, structural, deps)
-            report = _root_update.discover(source, cache, old.manifest, structural)
+            if request.get("boundary"):
+                old.manifest["module_roots"], report = request["boundary"]
+                if not set(structural).intersection(report["visited"]):
+                    tail = state["produce"].get("declaration_tail", [])
+                    removed, targets = ownership
+                    if (not removed or removed != targets or tail[-len(structural):] != structural
+                            or any(in_scope(origin) for origin in deps["missing"].values())):
+                        raise ValueError("Missing independent declaration proof")
+                    stage = work / "complete"
+                    stage.mkdir()
+                    document, _ = _root_update.link(old, None, structural, report, ownership, deps,
+                                                    {"imports": {}}, stage, distribution=request.get("distribution"))
+                    for module in structural:
+                        before["module_syntax"].pop(module, None)
+                        before.get("resolved_sources", {}).pop(module, None)
+                    before.update(key=None, inputs={})
+                    _retire_declarations(before, dict.fromkeys(removed))
+                    records.parent.mkdir(parents=True)
+                    records.write_bytes(encoded(before))
+                    state.pop("link", None)
+                    state.pop("host_queries", None)
+                    state.update(tcm_sha256=document["tcm_sha256"],
+                                 produce=dict(retired_modules=structural, unified_root_emissions=0,
+                                              declaration_tail=tail[:-len(structural)]))
+                    (work / "next.json").write_bytes(encoded(state))
+                    if log:
+                        log.write(f"retired {len(removed)} independent entries without production")
+                        log.finish()
+                    return True
+            else:
+                report = _root_update.discover(source, cache, old.manifest, structural)
             selection["retained_functions"] = old.manifest.get("function_entries", {})
             selection["package_roots"] = old.manifest["module_roots"]
             selection["source_root"] = str(source)
@@ -509,10 +543,17 @@ def rebuild(work, request, recovery):
                         log.write("replay declarations in isolated linker" if replay else
                                   "discover selected declarations in isolated linker")
                     declarations = None
+                    prefix = None
+                    if request.get("boundary"):
+                        prefix = _producer_roots(source, old.manifest["module_roots"], origins, audit["local_roots"])
+                        if not prefix:
+                            raise SliceUnavailable("Cannot prove application import order")
                     _produce(compiled, files, old.document["targets"], old.document["target_capabilities"],
                              request.get("options") or {}, source, local, numerical_slice,
-                             run_worker=lambda req: _selected_worker(req, before))
+                             run_worker=lambda req: _selected_worker(dict(req, import_prefix=prefix), before))
                     return
+            if request.get("boundary"):
+                raise SliceUnavailable("Source extension requires a fresh application")
             if not records.exists():
                 records.parent.mkdir(parents=True, exist_ok=True)
                 records.write_bytes(declarations if declarations is not None else verified_declarations())

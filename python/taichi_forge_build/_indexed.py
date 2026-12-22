@@ -386,7 +386,7 @@ def write_production_index(stage, manifest, targets, capabilities, *, prior=None
     if not partial and "application_modules" in manifest:
         from taichi_forge_runtime.aot._distribution import publication
 
-        if prior is not None:
+        if prior is not None and distribution is None:
             distribution = prior.distribution
         distribution = publication(manifest, distribution)
     base = _retained_pool(manifest, prior) if prior is not None else None

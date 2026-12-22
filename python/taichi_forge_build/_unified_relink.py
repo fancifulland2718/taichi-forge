@@ -24,12 +24,12 @@ def encoded(value):
     return json.dumps(value, separators=(",", ":")).encode()
 
 
-def write_linked_manifest(view, manifest, out):
+def write_linked_manifest(view, manifest, out, *, distribution=None):
     from ._indexed import write_production_index
 
     document = view.document
     return write_production_index(out, manifest, document["targets"], document["target_capabilities"],
-                                  prior=view.library)
+                                  prior=view.library, distribution=distribution)
 
 
 class View:

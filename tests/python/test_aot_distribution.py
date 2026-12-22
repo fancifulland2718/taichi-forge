@@ -217,7 +217,7 @@ def test_rediscovery_and_structural_edit_preserve_unrelated_entries(application,
             assert not hasattr(pkg.module("lookup"), "query")
 
 
-def test_changed_inventory_needs_production_and_rechecks_routes(application, tmp_path, monkeypatch):
+def test_independent_declaration_tail_rechecks_routes(application, tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package
 
     cache = tmp_path / "cache"
@@ -233,13 +233,62 @@ def test_changed_inventory_needs_production_and_rechecks_routes(application, tmp
     monkeypatch.setattr(_unified_package, "_spawn_worker", observe)
     extended = dict(routes, lookup="dist_query")
     expanded = application("expanded", [1, 0], extended, cache=cache)
-    assert calls == [["dist_query", "dist_solver"]]
+    assert not calls
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["rebuilt_modules"] == ["dist_query"]
+    assert stats["unified_root_emissions"] == 1
+    reduced = application("reduced", [0, 2], routes, cache=cache)
+    assert not calls
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["retired_modules"] == ["dist_query"]
+    assert stats["unified_root_emissions"] == 0
+    assert not (reduced / "host/dist_query.py").exists()
+    assert open_indexed_library(reduced).build_metadata()["module_roots"] == ["dist_internal", "dist_solver"]
+    cold = application("cold", [2, 0], routes, cache=tmp_path / "cold-cache")
+    assert open_indexed_library(reduced).build_metadata() == open_indexed_library(cold).build_metadata()
+    with Runtime("cpu") as rt, load_package(rt, reduced) as pkg:
+        assert pkg.host.step(3) == 10
+        with pytest.raises(ModuleNotFoundError):
+            pkg.module("lookup")
+    clean = application("expanded-cold", [0, 1], extended, cache=tmp_path / "expanded-cache")
+    assert open_indexed_library(expanded).document == open_indexed_library(clean).document
+    calls.clear()
     with pytest.raises(ValueError, match="Unresolved public Host module"):
         application("invalid", [0, 2], extended, cache=cache)
     assert calls[-1] == ["dist_internal", "dist_solver"]
     assert not (tmp_path / "invalid").exists()
     with Runtime("cpu") as rt, load_package(rt, expanded) as pkg:
         assert pkg.host.step(pkg.module("lookup").query(1)) == 16
+
+
+@pytest.mark.parametrize("change", ["initialization", "simultaneous", "dynamic"])
+def test_discovery_extension_requires_an_independent_import_suffix(application, tmp_path, monkeypatch, change):
+    from taichi_forge.aot import _unified_package
+
+    src = tmp_path / "src"
+    query = src / "dist_query.py"
+    solver = src / "dist_solver.py"
+    if change == "initialization":
+        query.write_text("probe = tuple(range(4))\n" + query.read_text())
+    if change == "dynamic":
+        solver.write_text("import importlib\nimportlib.import_module('dist_' + 'query')\n" + solver.read_text())
+    cache = tmp_path / "cache"
+    routes = {"engine.solve": "dist_solver"}
+    application("initial", [0], routes, cache=cache)
+    if change == "simultaneous":
+        query.write_text(query.read_text().replace("x + 4", "x + 5"))
+    producer = _unified_package._spawn_worker
+    calls = []
+
+    def observe(request):
+        calls.append([name for name, _ in request["roots"]])
+        return producer(request)
+
+    monkeypatch.setattr(_unified_package, "_spawn_worker", observe)
+    expanded = application("expanded", [1, 0], dict(routes, lookup="dist_query"), cache=cache)
+    assert calls == [["dist_query", "dist_solver"]]
+    with Runtime("cpu") as rt, load_package(rt, expanded) as pkg:
+        assert pkg.module("lookup").query(2) == (7 if change == "simultaneous" else 6)
 
 
 def test_publication_composes_with_proven_local_changes(application, tmp_path, monkeypatch):
@@ -296,6 +345,11 @@ def test_publication_needs_complete_input_and_output_proofs(application, tmp_pat
 
     cache = tmp_path / "cache"
     public = {"engine.solve": "dist_solver"}
+    if change == "root":
+        # This module initializes application state. Removing it still needs
+        # the full producer even when its kernels were never publicly routed.
+        query = tmp_path / "src/dist_query.py"
+        query.write_text("probe = tuple(range(4))\n" + query.read_text())
     first = application("initial", [0, 1], public, cache=cache)
     if change == "source":
         (tmp_path / "src/new_input.txt").write_text("untracked build input")

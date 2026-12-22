@@ -115,3 +115,99 @@ def application_sources(roots, source_root, *, source_snapshots=None, build_cach
             parent = parent.rpartition(".")[0]
     namespaces = sorted(parents - result.keys())
     return result, namespaces, report
+
+
+def declaration_tail(source_root, report):
+    """Import independent free-kernel declarations after application initialization.
+
+    Only functions with an inert interface may follow the shared import prefix.
+    An import into the tail, including one from another leaf, disqualifies it.
+    """
+    incoming = {edge["module"] for edge in report["import_edges"] if edge["importer"]}
+    tail = {}
+    for name in report["visited"]:
+        if name in incoming:
+            continue
+        path = Path(source_root) / report["missing_modules"][name]["path"]
+        if path.name != "__init__.py":
+            tree = ast.parse(path.read_bytes())
+            if _free_kernels(tree):
+                tail[name] = tree
+    return tail
+
+
+def _free_kernels(tree):
+    dsl = None
+    kernels = False
+    for i, node in enumerate(tree.body):
+        if i == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        if isinstance(node, ast.Import) and len(node.names) == 1:
+            alias = node.names[0]
+            if dsl or alias.name not in ("taichi", "taichi_forge"):
+                return False
+            dsl = alias.asname or alias.name
+            continue
+        if isinstance(node, ast.ImportFrom) and node.level and node.module:
+            if any(a.name == "*" or (a.asname or a.name) == dsl for a in node.names):
+                return False
+            continue
+        if not isinstance(node, ast.FunctionDef) or not dsl or node.name == dsl or getattr(node, "type_params", ()):
+            return False
+        args = node.args
+        if args.defaults or any(v is not None for v in args.kw_defaults):
+            return False
+        annotations = [a.annotation for a in (*args.posonlyargs, *args.args, *args.kwonlyargs,
+                                               args.vararg, args.kwarg) if a] + [node.returns]
+        if not node.decorator_list:
+            if any(annotations):
+                return False
+            continue
+        if [ast.unparse(d) for d in node.decorator_list] != [dsl + ".kernel"]:
+            return False
+        if any(not _scalar_or_array(a, dsl) for a in annotations if a):
+            return False
+        kernels = True
+    return kernels
+
+
+def independent_declarations(name, tree):
+    """Check live bindings before executing a candidate, without invoking module hooks."""
+    import sys
+    from importlib.util import resolve_name
+
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            origin = resolve_name("." * node.level + node.module, name.rpartition(".")[0])
+            owner = sys.modules.get(origin)
+            if type(owner) is not ModuleType or any(a.name not in vars(owner) for a in node.names):
+                return False
+        if isinstance(node, ast.Import):
+            alias = node.names[0]
+            dsl = alias.asname or alias.name
+        if not isinstance(node, ast.FunctionDef) or not node.decorator_list:
+            continue
+        # The import order must not depend on an edit inside a kernel body.
+        # Prove the absence of captures and Python calls separately.
+        names = {dsl, *(arg.arg for arg in node.args.args)}
+        for statement in node.body:
+            for use in ast.walk(statement):
+                if isinstance(use, ast.Name) and use.id not in names:
+                    return False
+                if isinstance(use, ast.Attribute) and not (_scalar_or_array(use, dsl)
+                                                          or ast.unparse(use) == dsl + ".cast"):
+                    return False
+                if isinstance(use, ast.Call) and ast.unparse(use.func) != dsl + ".cast":
+                    return False
+    return True
+
+
+def _scalar_or_array(node, dsl):
+    if isinstance(node, ast.Call):
+        if (ast.unparse(node.func) != dsl + ".types.ndarray" or len(node.args) != 1
+                or any(k.arg != "ndim" or not isinstance(k.value, ast.Constant)
+                       or type(k.value.value) is not int for k in node.keywords)):
+            return False
+        node = node.args[0]
+    return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == dsl
+            and node.attr in {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "f32", "f64"})

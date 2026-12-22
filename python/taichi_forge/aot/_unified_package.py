@@ -153,6 +153,15 @@ def _worker(request, *, previous_declarations=None):
     producer_runtime = ti.lang.impl.get_runtime()
     roots = []
     discovery_roots = request["roots"] if request.get("distribution") else None
+    tail_proof = []
+    if request.get("import_prefix"):
+        # Replay the cold application's imports, but only resolve and produce
+        # the selected declarations below.
+        _package_source_inputs((), ti.cpu, request["source_root"], build_cache=cache_dir,
+                               discovery_roots=request["import_prefix"], tail_proof=tail_proof)
+        added = [name for name, _ in request["roots"]]
+        if tail_proof[-len(added):] != added:
+            raise ValueError("Independent declarations executed outside the application tail")
     if discovery_roots is None:
         for name, filename in request["roots"]:
             module = importlib.import_module(name)
@@ -173,7 +182,7 @@ def _worker(request, *, previous_declarations=None):
             inputs = _package_declaration_replay.source_inputs(replay, roots, source_root, ti.cpu)
         else:
             inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir,
-                                            discovery_roots=discovery_roots)
+                                            discovery_roots=discovery_roots, tail_proof=tail_proof)
             roots = inputs[6]
         if selection is not None and selection.receiver_families:
             family_roots = selection.family_roots(inputs[4])
@@ -271,6 +280,8 @@ def _worker(request, *, previous_declarations=None):
             counts = compilation.module._aot_builder._streaming_export_statistics()
             counts.update(preflight_seconds=preflight - start, compile_and_seal_seconds=time.perf_counter() - preflight)
             counts.update(projection.capture_slots.statistics())
+            if tail_proof:
+                counts["declaration_tail"] = tail_proof
             counts["unified_archive_reuses"] = int(projection.reused)
             counts["entry_projection_reuses"] = cache.entry_projection_hits
             counts["entry_projection_records"] = len(cache.entry_projections)

@@ -261,7 +261,7 @@ class FrozenBuildCache:
         if indexed and distribution:
             # Only these receipts imported the complete source inventory in
             # canonical order, independent of which modules started discovery.
-            kind = "indexed-application"
+            kind = "indexed-application-v2"
 
         def request_context(starts, contract):
             return recipe + _encoded([kind, starts, targets, capabilities, options, contract, worker_path, environment])
@@ -277,7 +277,11 @@ class FrozenBuildCache:
             previous_context = library = changes = None
             if indexed and distribution:
                 previous_context, library, changes = self._publication_context(roots, distribution, request_context)
-            if previous_context and self._key(self.snapshot_files, previous_context) == self.last["key"]:
+            boundary = changes.pop("boundary", None) if changes else None
+            unchanged = previous_context and self._key(self.snapshot_files, previous_context) == self.last["key"]
+            if boundary and not unchanged:
+                return None
+            if unchanged and not boundary:
                 files = self._republish(output, library, changes)
                 if not files:
                     return None
@@ -288,13 +292,14 @@ class FrozenBuildCache:
             else:
                 publication = (previous_context, changes) if previous_context else None
                 rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only,
-                                              _host_receipt=receipt, _publication=publication)
+                                              _host_receipt=receipt, _publication=publication, _boundary=boundary)
                 if not rebuilt:
                     return None
         document = rebuilt if isinstance(rebuilt, dict) else json.loads((output / "package.json").read_bytes())
         if rebuilt:
             self._record(output, inputs_verified=True, tcm_digest=document["tcm_sha256"],
-                         verified_files=receipt or None)
+                         verified_files=receipt or None,
+                         discovery=changes["discovery"][1] if boundary else None)
         return manifest_for_files(document) if files_only else document
 
     def _publication_context(self, roots, distribution, request_context):
@@ -321,8 +326,22 @@ class FrozenBuildCache:
             changes = {}
             if starts != roots:
                 _, _, report = application_sources(roots, self.kernel_root, build_cache=self.producer_cache)
-                if report["visited"] != evidence["visited"] or report["local_roots"] != evidence["local_roots"]:
+                if report["local_roots"] != evidence["local_roots"]:
                     return None, None, None
+                if report["visited"] != evidence["visited"]:
+                    from taichi_forge.aot._package_sources import declaration_tail
+
+                    old, new = set(evidence["visited"]), set(report["visited"])
+                    if not (old < new or new < old):
+                        return None, None, None
+                    small, large = (evidence, report) if old < new else (report, evidence)
+                    delta = sorted(old ^ new)
+                    small_tail = list(declaration_tail(self.kernel_root, small))
+                    if (not set(delta).issubset(large["roots"])
+                            or list(declaration_tail(self.kernel_root, large)) != small_tail + delta
+                            or not self.is_recorded_output(previous)):
+                        return None, None, None
+                    changes["boundary"] = delta
                 changes["discovery"] = ([name for name, _ in roots], report)
             if prior != distribution:
                 changes["distribution"] = distribution
@@ -717,15 +736,15 @@ class FrozenBuildCache:
         return None
 
     def rebuild_kernel(self, output, *, options=None, worker_path=None, files_only=False, _host_receipt=None,
-                       _publication=None):
+                       _publication=None, _boundary=None):
         """Try local unified kernel edits using the previous complete frozen result."""
         if not self.last.get("producer_records"):
             return False
         previous = Path(self.last["output"])
         previous_context, publication = _publication or (None, None)
-        edits = self._local_edits(previous, previous_context)
-        structural = None
-        if edits is None:
+        edits = None if _boundary else self._local_edits(previous, previous_context)
+        structural = _boundary
+        if edits is None and not structural:
             try:
                 structural = self._structural_edit(previous, previous_context)
             except (OSError, KeyError, ValueError, TypeError):
@@ -734,7 +753,7 @@ class FrozenBuildCache:
                 return False
         kernels, helpers, host, builds = edits or ([], [], {}, None)
         changes = None
-        if isinstance(structural, list):
+        if isinstance(structural, list) and not _boundary:
             from ._kernel_edits import helper_changes
 
             try:
@@ -774,6 +793,8 @@ class FrozenBuildCache:
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
                            records=self.last["producer_records"], structural=structural,
+                           boundary=publication["discovery"] if _boundary else None,
+                           distribution=publication.get("distribution") if _boundary else None,
                            body_only=all(proof is None or isinstance(proof, (bytes, dict))
                                          for _, _, proof, _ in host.values()),
                            helper_changes=changes, interface_edits=getattr(self, "_helper_interface_edits", []),
@@ -981,7 +1002,7 @@ class FrozenBuildCache:
         except OSError:
             pass
 
-    def _record(self, output, *, inputs_verified, tcm_digest=None, verified_files=None):
+    def _record(self, output, *, inputs_verified, tcm_digest=None, verified_files=None, discovery=None):
         output = Path(output).resolve()
         if self.key is None or self.directory.is_relative_to(output):
             return
@@ -1030,7 +1051,9 @@ class FrozenBuildCache:
                 host_arguments = {}
                 helper_scopes = {}
                 candidates = rows
-                if inputs_verified:
+                if discovery is not None:
+                    candidates = {str(Path(row["path"])) for row in discovery["missing_modules"].values()}
+                elif inputs_verified:
                     candidates = previous.keys() | projected | self._changed_module_paths
                 elif manifest is not None:
                     # The recipe key and python_sources still cover the whole
