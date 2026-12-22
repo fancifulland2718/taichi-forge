@@ -1285,7 +1285,7 @@ Forge pointer writes bypass Torch version counters. Keep every alias of bytes ne
 
 ### `ti.interop.torch_cuda_saved_values(*, snapshot=())`
 
-Wrap Torch forward operations to protect CUDA storage needed by backward. Borrow by default, or snapshot saves overlapping explicitly selected buffers. Use the returned object's `consume()` or `consume(pipeline=pipe)` for backward reads. Python JIT Graph submissions check possible writes through the current bindings. Waiting on a ticket does not release a saved value. See [saved values and stream dependencies](zero_copy_interop.en.md#protecting-values-needed-for-backward).
+Wrap Torch forward operations to protect CUDA storage needed by backward. Borrow by default, or snapshot saves overlapping explicitly selected buffers. Use the returned object's `consume()` or `consume(pipeline=pipe)` for backward reads. Pass `reads=(late,)` to borrow late labels or upstream gradients in the same stage. These inputs are read only during this stage and add no snapshots. Python JIT Graph submissions check possible writes through the current bindings. Waiting on a ticket does not release a saved value. See [saved values and stream dependencies](zero_copy_interop.en.md#protecting-values-needed-for-backward).
 
 ### `ti.interop.torch_cuda_view(array)`
 

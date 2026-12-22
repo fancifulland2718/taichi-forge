@@ -236,9 +236,31 @@ with torch.cuda.stream(stream):
 ```
 
 - `snapshot=(buffer,)` 选择当前设备上的连续张量或合格的 Forge 原生数组。每次保存的范围与它相交时复制**整个被保存的张量**。未命中的保存值仍按借用处理。步幅视图按含空隙的外包字节区间保守判定。不要在作用域中调整大小或重绑存储。`saved_count`、`snapshot_count`、`snapshot_bytes` 分别统计累计 CUDA 保存次数、快照次数和快照逻辑字节，不含算子工作区。
-- 保存作用域不排序。让前向在数据就绪的流上运行。在相同流上用 `with saves.consume():` 包住反向，自动保活仍需读取的存储，退出时向 Forge 默认流排入返回依赖，包括异常前提交的工作。已发生的写入不会撤销。每次反向都要交接。若所有共享读取均来自这组非空、连续的保存值，且只产生新结果，可在流水线中使用 `with saves.consume(pipeline=pipe):` 包住 `torch.autograd.grad`。它登记一个读阶段。其他共享输入、已有梯度缓冲区或隐式写入需要单独声明，不能靠这个读阶段覆盖。
+- 保存作用域不排序。让前向在数据就绪的流上运行。在相同流上用 `with saves.consume():` 包住反向，自动保活仍需读取的存储，退出时向 Forge 默认流排入返回依赖，包括异常前提交的工作。已发生的写入不会撤销。每次反向都要交接。若只产生新结果，且保存值与额外输入合起来非空、全部连续并覆盖所有共享读取，可以用 `with saves.consume(pipeline=pipe, reads=(late,)):` 包住 `torch.autograd.grad`。这只登记一个读阶段。已有梯度缓冲区和隐式写入需要单独声明。
 - 保护覆盖普通 CUDA 内核的直接数组参数、严格批次、导出数组的常用写入方法及 `pipe.access(writes=...)`。无法证明只读的重叠参数会被拒绝。无法确认地址的受管外部视图也可能被保守拒绝。Torch 原位修改仍检查版本，独立指针别名和第三方写入可能绕过保护。请在提交前声明所有可能写入的缓冲区，或显式快照。声明本身不能证明其他执行队列已经完成。
 - 限单设备、单提交线程的普通 CUDA 操作。此功能占用 Torch 的 `saved_tensors_hooks`，只支持稠密 strided 张量。不要与其他保存钩子、重算、图捕获或运行时重置混用。仅包住会保存共享数据的部分可降低开销。用 `python benchmarks/torch_cuda_saved.py` 对照手写事件、两种交接与提前覆盖的复制成本。
+
+### 反向还要读取前向之后才生成的数据
+
+如果标签或上游梯度由 Forge 在前向之后生成，可以用 `saves.consume(reads=(late,))` 把它和保存值放在同一次交接里。沿用上文的 `stream`，下例在反向提交后立即复用梯度输入。
+
+```python
+with torch.cuda.stream(stream):
+    u = torch.ones(32, device="cuda", requires_grad=True)
+    scale = torch.full_like(u, 2.0)
+    with ti.interop.torch_cuda_saved_values() as saves:
+        prediction = u * scale
+
+late = ti.ndarray(ti.f32, 32)
+cotangent = ti.interop.torch_cuda_view(late)
+late.fill(4)
+with torch.cuda.stream(stream), saves.consume(reads=(late,)):
+    (du,) = torch.autograd.grad(prediction, u, grad_outputs=cotangent)
+late.fill(0)
+torch.testing.assert_close(du, torch.full_like(u, 8.0))
+```
+
+`reads` 接受由同设备稠密 Torch CUDA 张量或合格的 Forge 原生数组组成的元组或列表。进入时按当前存储借用，作用域内只读，退出时交回依赖，异常时也一样。额外读取不会自动快照、计入前向保存次数或延续到下一次反向。若同一区间另有前向保存值，它仍按原有寿命保护。可运行 `python benchmarks/torch_cuda_graph_training.py`，对照延后生成标签时的分开交接、合并交接和提前覆盖。
 
 ### 何时可以让 Graph 再次写入
 

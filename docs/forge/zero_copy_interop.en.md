@@ -299,11 +299,11 @@ with torch.cuda.stream(stream):
 - Saving does not order streams. Run forward on a stream with ready inputs.
   Wrap each backward on that same stream in `with saves.consume():` to hold
   pending storage through the return edge to the Forge default stream, even
-  on exceptions. Submitted writes are never rolled back. For a nonempty set
-  of compact saves covering all shared reads, use
-  `with saves.consume(pipeline=pipe):` around `torch.autograd.grad` producing
-  fresh outputs. This registers one read stage. Additional shared inputs,
-  existing gradient buffers and hidden writes require separate declarations.
+  on exceptions. Submitted writes are never rolled back. For fresh outputs,
+  use `with saves.consume(pipeline=pipe, reads=(late,)):` around
+  `torch.autograd.grad` when the combined set of saves and additional inputs
+  is nonempty, compact and covers all shared reads. This registers one read
+  stage. Existing gradient buffers and hidden writes need separate declarations.
 - Checks cover direct array arguments of ordinary CUDA kernels, strict
   batches, common mutations of exported arrays and declared
   `pipe.access(writes=...)` stages. Overlapping arguments require a read-only
@@ -347,6 +347,37 @@ consumers explicitly. The scope orders the whole stream, including any
 unrelated commands submitted inside it. Close managed views after last use.
 Run `benchmarks/torch_cuda_batch.py` to compare eager, managed and borrowed
 submission at a common completion point.
+
+### Reading inputs produced after forward
+
+If Forge produces a label or upstream gradient after forward, pass it in
+`saves.consume(reads=(late,))` to share one handoff with the saved tensors.
+This example reuses `stream` from above and overwrites the gradient input
+as soon as backward has been submitted.
+
+```python
+with torch.cuda.stream(stream):
+    u = torch.ones(32, device="cuda", requires_grad=True)
+    scale = torch.full_like(u, 2.0)
+    with ti.interop.torch_cuda_saved_values() as saves:
+        prediction = u * scale
+
+late = ti.ndarray(ti.f32, 32)
+cotangent = ti.interop.torch_cuda_view(late)
+late.fill(4)
+with torch.cuda.stream(stream), saves.consume(reads=(late,)):
+    (du,) = torch.autograd.grad(prediction, u, grad_outputs=cotangent)
+late.fill(0)
+torch.testing.assert_close(du, torch.full_like(u, 8.0))
+```
+
+Pass a tuple or list of dense Torch CUDA tensors or eligible native Forge
+arrays on the same device. Each additional input is borrowed at entry and
+read only during this scope. Exit publishes the dependency even on error.
+These reads add no snapshots or forward saves and must be declared again
+for another backward. Independent saves of the same bytes remain protected.
+Run `python benchmarks/torch_cuda_graph_training.py` to compare separate
+and combined handoffs with early reuse when Graph produces labels.
 
 ### When a Graph can write again
 
