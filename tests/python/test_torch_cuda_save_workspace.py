@@ -122,3 +122,72 @@ def test_workspace_rejects_misplaced_arguments():
         save(ctx, torch.ones(1, device="cuda"))
     with pytest.raises(TypeError, match="saved tensors"):
         save(ctx, object(), torch.ones(1, device="cpu"))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_marker_is_separate_from_saved_snapshots():
+    torch = _torch()
+    live = weakref.WeakSet()
+    op = _operator(torch, live)
+    x = torch.full((8,), 2.0, device="cuda", requires_grad=True)
+    with ti.interop.torch_cuda_saved_group(protect=True, snapshot=(x,)) as group:
+        y = op(x, 3)
+    assert (group.saved_count, group.snapshot_count, group.snapshot_bytes) == (1, 1, x.nbytes)
+    x.detach().fill_(10)
+    with group.consume():
+        (grad,) = torch.autograd.grad(y.sum(), x)
+    torch.testing.assert_close(grad, torch.full_like(x, 12))
+    assert not live
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_failed_backward_never_reuses_a_live_lease():
+    torch = _torch()
+    live = weakref.WeakSet()
+
+    class Lease:
+        pass
+
+    class FailOnce(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            lease = Lease()
+            live.add(lease)
+            ctx.state = ti.interop.torch_cuda_save_workspace(ctx, lease)
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, dy):
+            lease, saved = ctx.state.unpack(ctx)
+            assert not saved
+            if not hasattr(lease, "failed"):
+                lease.failed = True
+                raise RuntimeError("injected failure")
+            return dy
+
+    x = torch.ones(4, device="cuda", requires_grad=True)
+    y = FailOnce.apply(x)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        torch.autograd.grad(y.sum(), x)
+    assert len(live) == 1
+    (grad,) = torch.autograd.grad(y.sum(), x)
+    torch.testing.assert_close(grad, x)
+    assert not live
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_generation_is_checked_before_reuse():
+    torch = _torch()
+    live = weakref.WeakSet()
+    op = _operator(torch, live)
+    x = torch.ones(4, device="cuda", requires_grad=True)
+    y = op(x, 3)
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    with pytest.raises(RuntimeError, match="another Forge runtime"):
+        torch.autograd.grad(y.sum(), x)
+    del y
+    gc.collect()
+    assert not live
+    (grad,) = torch.autograd.grad(op(x, 4).sum(), x)
+    torch.testing.assert_close(grad, 8 * x)
