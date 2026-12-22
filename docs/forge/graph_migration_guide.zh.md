@@ -147,8 +147,15 @@ with loaded.prepare_observed_graph("step", arguments, capacity=3) as step:
   满槽则在提交前抛出 `WorkspaceBusyError`。使用 `"requested"` 时，多次请求可以合并。
   满槽仍执行当步计算，保留待处理请求，直到按需采样成功。
 - 等待或轮询完成后仍可持有租约。调用 `read` 按 `观测名.参数名` 取得主机副本，
-  每个观测的同类型值一次读回。主机传输可能等待之后的提交。读完调用 `release`，
-  放弃结果可用 `discard`，槽位仍须等到设备完成后才能复用。
+  每个观测的同类型值共用存储。读完调用 `release`，放弃结果可用 `discard`，
+  槽位仍须等到设备完成后才能复用。
+- 可以先继续提交，再用 `step.read(lease)` 等待该次采样。使用主机可见的私有输出时，
+  读取已完成的快照无需等待后续工作。使用后续结果前仍须单独等它完成。独立运行时
+  在 Vulkan 上用主机可读存储，在设备匹配且支持统一寻址的普通 CUDA 主上下文中
+  用页锁定主机存储。预算需计入每个槽位各组存储的驱动分配开销。
+- 直接调用 `read` 可保持结果私有。访问 `lease.arrays` 后可能有其他写者，
+  该槽位即使复用也按队列顺序传输。借用运行时和不支持这类存储的路径同样走
+  有序传输，可能等待后续提交。执行完成检查和映射过程中的错误继续向调用者报告。
 - CUDA 和 Vulkan 验证覆盖标量 ndarray 观测、扁平标量及数组调度，以及已选用的单层
   原生 while 循环。私有标量每步首次使用前须完整覆盖。当前读者或循环条件依赖的
   生产者在关闭采样时仍保留。无法证明安全的图和输出重名会在导出时被拒绝。
@@ -157,6 +164,10 @@ with loaded.prepare_observed_graph("step", arguments, capacity=3) as step:
 可用 [MPM 对照](../../benchmarks/graph_observed_aot_bench.py) 和
 [工作队列遍历](../../benchmarks/graph_frontier_aot_bench.py) 分开测量准备、执行和读回。
 每个槽位独立准备资源。短循环使用手工展开和掩码仍可能更快。
+复用 MPM 导出目录，运行[延迟读取基准](../../benchmarks/graph_observation_tail_bench.py)
+`python -I benchmarks/graph_observation_tail_bench.py cuda <目录> --independent`。
+加 `--defer` 省去首次等待，或加 `--expose` 验证有序读回。比较读取前后仍有工作
+未完成的窗口数，评估吞吐时计入最后一次等待。
 
 ## Native graph 边界
 

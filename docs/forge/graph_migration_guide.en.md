@@ -181,9 +181,18 @@ with loaded.prepare_observed_graph("step", arguments, capacity=3) as step:
   only by a successful requested capture.
 - Wait or poll completion independently of consumption. Keep the lease until
   done reading. `read` returns a host copy keyed by `observation.argument`.
-  Same-type values in each observation share a transfer. A host transfer may
-  wait for later submissions too. Release after use or discard an unwanted
-  lease. Discarded slots still require completion before reuse.
+  Same-type values in each observation share storage. Release after use or
+  discard an unwanted lease. Discarded slots still require completion before reuse.
+- You can queue more steps before calling `step.read(lease)`. It waits for
+  that capture. With private host-visible outputs, reading a completed result
+  leaves later work pending. Wait for that work separately before using its
+  results. The standalone runtime uses host-readable storage on Vulkan and
+  pinned host storage on matching ordinary CUDA primary contexts with unified
+  addressing. Budget for driver allocation overhead per group in each slot.
+- Use `read` directly to preserve private ownership. Accessing `lease.arrays`
+  permits other writers, so that slot uses ordered transfers even on reuse.
+  Borrowed runtimes and unsupported storage paths also use ordered transfers,
+  which can wait for later submissions. Completion and mapping failures propagate.
 - Tested on CUDA and Vulkan with scalar ndarray observations, flat scalar
   and ndarray kernels and selected single-level native while regions. Private
   scalars must be fully overwritten before any use on each replay. A current
@@ -195,6 +204,11 @@ See the [MPM comparison](../../benchmarks/graph_observed_aot_bench.py) and
 [frontier traversal](../../benchmarks/graph_frontier_aot_bench.py). Compare
 complete steps including transfers and cold preparation. Each slot prepares
 its own resources. A short masked traversal may still favor static unrolling.
+With the same MPM export, run the [delayed read benchmark](../../benchmarks/graph_observation_tail_bench.py)
+using `python -I benchmarks/graph_observation_tail_bench.py cuda <directory> --independent`.
+Use `--defer` to omit the initial wait or `--expose` to exercise ordered reads.
+Compare pending counts before and after the read and include the final wait
+when measuring throughput.
 
 ## Native graph boundary
 
