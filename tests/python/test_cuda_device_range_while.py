@@ -14,7 +14,7 @@ from tests.python.test_device_range_plan import select
 from tests.python.test_graph_cuda_while_region import _require_conditional
 
 
-def build_step(budget, *, embedded=True, adaptive=False):
+def build_step(budget, *, embedded=True, adaptive=False, observed=False):
     @ti.kernel
     def initialize(limits: ti.types.ndarray(ti.i32, 1), out: ti.types.ndarray(ti.i32, 1),
                    counter: ti.types.ndarray(ti.i32, 1)):
@@ -71,6 +71,15 @@ def build_step(budget, *, embedded=True, adaptive=False):
     if embedded:
         builder.append(step)
         builder.dispatch(publish, out)
+    if observed:
+        @ti.kernel
+        def sample(out: ti.types.ndarray(ti.i32, 1), value: ti.types.ndarray(ti.i32, 0)):
+            value[None] = out[65]
+
+        value = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "value", ti.i32, ndim=0)
+        arrays["value"] = ti.ndarray(ti.i32, ())
+        builder.dispatch(sample, out, value)
+        builder.observe(value)
     return builder.compile(), arrays
 
 
@@ -251,4 +260,29 @@ def test_cuda_range_while_aot_explicit_adjoint(tmp_path):
     square.grad(x, y, count)
     np.testing.assert_array_equal(y.to_numpy()[:6], [9, 9, 9, 9, 9, -1])
     np.testing.assert_array_equal(x.grad.to_numpy()[:6], [6, 6, 6, 6, 6, 0])
+    graph.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_observed_cuda_while_keeps_selected_range(tmp_path):
+    from taichi_forge_runtime.aot import Runtime
+
+    _require_conditional()
+    graph, args = build_step(4, embedded=False, adaptive=True, observed=True)
+    if graph._control_policy is None:
+        pytest.skip("Masked control unavailable")
+    module = ti.aot.Module()
+    module.add_observed_graph("step", graph)
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        state = {key: runtime.ndarray("i32", arg.shape) for key, arg in args.items()}
+        with loaded.prepare_observed_graph("step", dict(state, scale=3), capacity=1) as run:
+            assert run._policy is None
+            for n, limit in ((65, 2), (1, 0), (0, 8), (33, 3)):
+                state["limits"].from_numpy(np.array([n, limit, -99], dtype=np.int32))
+                state["out"].fill(-1)
+                with run.submit(observations=True) as lease:
+                    assert run.read(lease)["observation.value"] == min(4, limit) * 3
+                np.testing.assert_array_equal(state["out"].to_numpy(), expected_step(n, limit, 4, 3, embedded=False))
     graph.close()

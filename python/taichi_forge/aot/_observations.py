@@ -29,6 +29,7 @@ class ObservedExport:
         # Every prepared slot owns its scratch. A first read of yesterday's
         # scratch would depend on the selected slot, even for retained work.
         pending = set(private)
+        trial_kernels = set()
         self.arrays = set()
         reserved = set(private).union(spec.runtime_arg_names)
         for node in spec.nodes:
@@ -66,12 +67,16 @@ class ObservedExport:
                 for part in parts:
                     if not graph._plain_snapshot_segment(part):
                         raise TaichiRuntimeError("Observed loops require flat scalar/ndarray dispatches")
+                    if self.compare:
+                        trial_kernels.update(d.kernel for d in part.recording_dispatches)
                     self.arrays.update(arg.name for d in part.recording_dispatches
                                        for arg in d.args if arg.tag == graph.ArgKind.NDARRAY and arg.name not in private)
                 continue
             if (not graph._plain_snapshot_segment(node) or node.snode_tree_dependency_info
                     or node.publication_variant is not None):
                 raise TaichiRuntimeError("Observed export requires flat scalar/ndarray dispatches")
+            if self.compare:
+                trial_kernels.update(d.kernel for d in node.recording_dispatches)
             sources = node.compiled_graph._physical_jit_execution_sources
             if len(sources) != node.dispatch_count:
                 raise TaichiRuntimeError("Observation requires one physical kernel per dispatch")
@@ -88,6 +93,11 @@ class ObservedExport:
                             or not core._graph_overwrites_snapshot_scalars(dispatch.kernel, indices)):
                         raise TaichiRuntimeError("Observed export requires fresh private scalars on every replay")
                     pending.difference_update(names)
+        # A selected range controller needs ordinary code and cannot share
+        # this CUDA recording with a masked loop, even outside its body.
+        if self.compare and any(task.requested_range_dispatch == "device"
+                                for kernel in trial_kernels for task in graph._kernel_task_manifests(kernel)):
+            self.compare = False
         self.skip = graph._snapshot_only_dispatches(spec)
 
     def emit(self, context, node, lower):
