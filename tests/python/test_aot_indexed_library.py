@@ -420,6 +420,35 @@ def test_indexed_relink_preserves_live_rules_and_detaches_only_used_slots(tmp_pa
     assert set(retired.relink_manifest()["entries"]) == {"b"}
 
 
+def test_host_publication_checks_retired_files_and_writes_each_output_once(tmp_path, monkeypatch):
+    from taichi_forge_build._frozen import _copy_verified, _output_files
+
+    base = tmp_path / "base"
+    (base / "objects").mkdir(parents=True)
+    (base / "objects/old").write_bytes(b"obsolete")
+    (base / "host").mkdir()
+    (base / "host/source.py").write_bytes(b"before")
+    (base / "code.tcm").write_bytes(b"retained")
+    expected = _output_files(base)
+    changes = {"objects/old": None, "objects/new": b"fresh", "host/source.py": b"after"}
+    out = tmp_path / "updated"
+    writes = []
+    original = Path.open
+
+    def observe(self, mode="r", *args, **kwargs):
+        if self.is_relative_to(out) and mode != "rb":
+            writes.append(self.relative_to(out).as_posix())
+        return original(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe)
+    receipt = _copy_verified(base, out, expected, updates=changes)
+    assert sorted(writes) == ["code.tcm", "host/source.py", "objects/new"]
+    assert receipt == _output_files(out)
+    assert (out / "host/source.py").read_bytes() == b"after"
+    (base / "objects/old").write_bytes(b"tampered")
+    assert not _copy_verified(base, tmp_path / "invalid", expected, updates=changes)
+
+
 def test_direct_indexed_updates_do_not_rebuild_untouched_definitions(tmp_path, monkeypatch):
     import importlib
     from taichi_forge_runtime.aot import Runtime, load_package
@@ -462,6 +491,12 @@ def test_direct_indexed_updates_do_not_rebuild_untouched_definitions(tmp_path, m
     build("seed", 2, 1)
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("Host edit launched producer"))
+        import taichi_forge_build._frozen as frozen
+
+        def no_rescan(*args, **kwargs):
+            pytest.fail("Host-only publication reread the finished tree")
+
+        patch.setattr(frozen, "_output_files", no_rescan)
         changes, _ = build("host", 4, 1)
     assert changes == {"host", "provenance"}
     changes, stats = build("joined", 4, 1, True)

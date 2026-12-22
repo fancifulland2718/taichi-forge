@@ -70,19 +70,36 @@ def _entries(root, *, inputs=False):
                 raise OSError(f"Untracked special file in frozen tree: {entry.path}")
 
 
-def _copy_verified(previous, stage, expected):
+def _copy_verified(previous, stage, expected, *, updates=None):
+    """Verify the complete predecessor, writing only the final publication."""
     stage.mkdir()
+    changes = {os.fspath(Path(name)): data for name, data in (updates or {}).items()}
     actual = {}
     for name, path in _entries(previous):
         target = stage / name
         if path is None:
             target.mkdir(parents=True, exist_ok=True)
             actual[name] = None
+        elif name in changes:
+            # Changed and retired files are still part of the base proof.
+            actual[name] = file_digest(path)
         else:
-            target.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "rb") as reader, target.open("xb") as writer:
                 actual[name] = _hash(reader, writer)
-    return actual == expected
+    if actual != expected:
+        return None
+    for name, data in changes.items():
+        if data is None:
+            if actual.pop(name, None) is None:
+                return None
+        else:
+            target = stage / name
+            if not target.resolve().is_relative_to(stage.resolve()):
+                raise ValueError("Host update escapes package")
+            with target.open("xb") as stream:
+                stream.write(data)
+            actual[name] = hashlib.sha256(data).hexdigest()
+    return actual
 
 
 def _output_files(root, *, tcm_digest=None):
@@ -234,15 +251,18 @@ class FrozenBuildCache:
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
         rebuilt = None
+        receipt = {}
         if self.reuse(output):
             self._record_copy(output)
         else:
-            rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only)
+            rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only,
+                                          _host_receipt=receipt)
             if not rebuilt:
                 return None
         document = rebuilt if isinstance(rebuilt, dict) else json.loads((output / "package.json").read_bytes())
         if rebuilt:
-            self._record(output, inputs_verified=True, tcm_digest=document["tcm_sha256"])
+            self._record(output, inputs_verified=True, tcm_digest=document["tcm_sha256"],
+                         verified_files=receipt or None)
         return manifest_for_files(document) if files_only else document
 
     def _snapshot(self):
@@ -608,7 +628,7 @@ class FrozenBuildCache:
             return root
         return None
 
-    def rebuild_kernel(self, output, *, options=None, worker_path=None, files_only=False):
+    def rebuild_kernel(self, output, *, options=None, worker_path=None, files_only=False, _host_receipt=None):
         """Try local unified kernel edits using the previous complete frozen result."""
         if not self.last.get("producer_records"):
             return False
@@ -650,7 +670,7 @@ class FrozenBuildCache:
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             work = Path(tmp)
             if host and not (kernels or helpers):
-                return self._update_host_arguments(previous, output, work, host)
+                return self._update_host_arguments(previous, output, work, host, _host_receipt)
             baseline = previous
             if host:
                 baseline = work / "host-update"
@@ -685,7 +705,7 @@ class FrozenBuildCache:
             result = subprocess.run([*command, str(work)], env=env)
             if result.returncode == 0 and request["check_unused_helper"] and (work / "unused-helper").is_file():
                 name, old, new = self._helper_source_edit
-                return self._update_host_arguments(previous, output, work, {name: (old, new, None, None)})
+                return self._update_host_arguments(previous, output, work, {name: (old, new, None, None)}, _host_receipt)
             if result.returncode == 5:
                 if log:
                     log.write("typed implementation or binding changed; rebuilding affected callers")
@@ -750,16 +770,11 @@ class FrozenBuildCache:
 
         try:
             updates = projected_argument_files(previous, self.kernel_root, changes, self.last["files"]["package.json"])
-            if not updates or not _copy_verified(previous, stage, self.last["files"]):
-                return False
-            from ._indexed import apply_updates
-
-            apply_updates(stage, updates)
-            return True
+            return updates and _copy_verified(previous, stage, self.last["files"], updates=updates)
         except (ValueError, SyntaxError, OSError, KeyError, TypeError):
             return False
 
-    def _update_host_arguments(self, previous, output, work, changes):
+    def _update_host_arguments(self, previous, output, work, changes, receipt):
         latest = self.producer_cache / "unified/latest.json"
         try:
             native_record, declarations = self._producer_inputs()
@@ -774,7 +789,8 @@ class FrozenBuildCache:
             if file_digest(declarations) != declarations_digest:
                 return False
             stage = work / "complete"
-            if not self._stage_host_arguments(previous, stage, changes) or self._snapshot() != self.key:
+            files = self._stage_host_arguments(previous, stage, changes)
+            if not files or self._snapshot() != self.key:
                 return False
             state["output"] = str(output)
             state["produce"] = dict(compiled_definitions=[], rebuilt_kernels=[], rebuilt_helpers=[],
@@ -782,6 +798,8 @@ class FrozenBuildCache:
             next_record = work / "next.json"
             next_record.write_bytes(_encoded(state))
             stage.rename(output)
+            if receipt is not None:
+                receipt.update(files)
         except (ValueError, SyntaxError, OSError, KeyError, TypeError):
             return False
         try:
@@ -848,12 +866,14 @@ class FrozenBuildCache:
         except OSError:
             pass
 
-    def _record(self, output, *, inputs_verified, tcm_digest=None):
+    def _record(self, output, *, inputs_verified, tcm_digest=None, verified_files=None):
         output = Path(output).resolve()
         if self.key is None or self.directory.is_relative_to(output):
             return
         try:
-            files = _output_files(output, tcm_digest=tcm_digest)
+            # The Host-only transaction already verified each copied byte and
+            # hashed its replacements. Never adopt an edit after publication.
+            files = verified_files if verified_files is not None else _output_files(output, tcm_digest=tcm_digest)
             if tcm_digest is not None and files.get("code.tcm") is None:
                 return
             snapshot = self.snapshot_files
