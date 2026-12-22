@@ -419,6 +419,53 @@ ordering, nested and joint handoffs, and staged reads with a hand-written
 or automatically collected second read set. Forge consumes the fresh
 gradient after pipeline exit and the timing includes buffer reuse.
 
+### Collecting saves across module boundaries
+
+When the participating modules depend on the input, wrap their calls in
+`torch_cuda_saved_group()`. Each module still protects its own operations
+with `torch_cuda_saved_values()` and can return just its result. Nesting
+ordinary save scopes alone can miss inner saves because Torch uses only
+the innermost hook. A group installs no extra hook.
+
+```python
+def project(w, feature):
+    with ti.interop.torch_cuda_saved_values():
+        return w * feature
+
+
+with torch.cuda.stream(stream):
+    w = torch.ones(32, device="cuda", requires_grad=True)
+    features = [torch.full_like(w, v) for v in (2, 5, 3)]
+    with ti.interop.torch_cuda_saved_group() as group:
+        loss = sum(project(w, feature).sum() for feature in features)
+    with group.consume():
+        (dw,) = torch.autograd.grad(loss, w)
+torch.testing.assert_close(dw, torch.full_like(dw, 10))
+```
+
+- The group observes CUDA saves made through Forge hooks while it is
+  active. Unguarded operations, earlier saves and saves on other threads
+  are outside its scope. Consumption raises if the group never collected a
+  CUDA save. A nonzero count cannot establish that every module participated.
+- The group tracks live saves without keeping the graph alive, including
+  after a partial forward or discarded output. Modules choose their own
+  snapshots. Nested groups count shared snapshots independently without
+  making another copy.
+- Collect and consume on one thread, device and stream. Enter
+  `group.consume()` for each backward. Use
+  `group.consume(pipeline=pipe, reads=(late,))` for a staged read with late
+  inputs. This orders all surviving saves in the group, even branches the
+  loss does not use. Use smaller groups or explicit `also` lists for tighter
+  control. Stages reject noncompact saves. Use immediate consumption outside
+  the pipeline when appropriate.
+- Groups do not coordinate gradient accumulation across streams. Torch may
+  add synchronization when graphs on different streams share a leaf. Keep
+  direct borrowing when the last reader is known and writes are ordered.
+
+Run `python benchmarks/torch_cuda_joint_backward.py --alternate` to compare
+manual ordering, explicit lists and group collection with a third branch
+on alternating steps.
+
 ### Comparing ownership of training buffers
 
 If the inputs already live in Torch, borrow them with `from_dlpack`. If Forge

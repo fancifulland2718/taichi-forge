@@ -287,6 +287,33 @@ torch.testing.assert_close(dw, torch.full_like(dw, 7))
 
 运行 `python benchmarks/torch_cuda_joint_backward.py` 可比较手工排序、嵌套交接、合并交接，以及流水线里手工列出第二组输入和直接传入保存记录的代价。Forge 在流水线退出后消费新梯度，计时包含缓冲区复用。
 
+### 由调用方收集模块内的保存值
+
+当参与损失的模块随输入变化时，可以用 `torch_cuda_saved_group()` 包住这次组合。模块仍用 `torch_cuda_saved_values()` 标出需要保护的计算，只需返回结果。普通保存作用域嵌套时，Torch 只使用最内层的钩子，外层可能漏掉内层保存值。收集组本身不安装钩子。
+
+```python
+def project(w, feature):
+    with ti.interop.torch_cuda_saved_values():
+        return w * feature
+
+
+with torch.cuda.stream(stream):
+    w = torch.ones(32, device="cuda", requires_grad=True)
+    features = [torch.full_like(w, v) for v in (2, 5, 3)]
+    with ti.interop.torch_cuda_saved_group() as group:
+        loss = sum(project(w, feature).sum() for feature in features)
+    with group.consume():
+        (dw,) = torch.autograd.grad(loss, w)
+torch.testing.assert_close(dw, torch.full_like(dw, 10))
+```
+
+- 组只收集作用域内通过 Forge 保存钩子实际保存的 CUDA 值。未保护的运算、进入组之前的保存和其他线程的保存不会自动加入。没有收集过任何 CUDA 保存值时，`consume()` 会拒绝执行。已有部分记录时，组无法判断是否还有遗漏。
+- 组跟踪仍存活的记录，不延长计算图寿命。嵌套组共享记录，每组的计数包含其范围内的快照，重复统计不代表再次复制。模块自行指定 `snapshot`。即使丢弃输出或前向中途抛错，也按实际保留的记录保护。
+- 在同一线程、设备和流上收集及消费。每次反向都进入 `group.consume()`。晚到输入可用 `group.consume(pipeline=pipe, reads=(late,))`。返回依赖覆盖该组全部存活记录，可能包含本次损失没有用到的分支。需要缩小范围时可分组或用 `also` 明列。流水线遇非紧凑保存值会拒绝，适合直接交接时可在流水线外用普通消费。
+- 组不安排不同流之间的梯度累积。两条流同时持有引用同一叶节点的计算图时，Torch 可能增加同步。已知最后使用者且能保证原值不被提前覆盖时，可继续直接借用。
+
+用 `python benchmarks/torch_cuda_joint_backward.py --alternate` 在隔步加入第三个分支的条件下比较手工排序、列出保存记录和按组收集。
+
 ### 比较训练缓冲区的归属
 
 若输入已经在 Torch 中，请直接用 `from_dlpack` 借用。若由 Forge 每步重新生成输入和标签，可以先分配两块 `ti.ndarray`，把原数组绑定给 Graph，再用 `torch_cuda_view` 把同一分配交给 Torch。两种做法都要安排流依赖并保护反向所需的值。
