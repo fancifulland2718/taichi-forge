@@ -407,6 +407,53 @@ Run `python benchmarks/torch_cuda_pipeline.py --reverse-pairs`. The
 `declared` mode shares a declaration between outputs, `separate` returns
 each independently and `relay` explicitly joins a delegated worker.
 
+### Joining CUDA workers at their last use
+
+Use a single stream when the operator can run directly on the current
+stream. If a module needs multiple streams, nest `torch_cuda_workers()`
+inside the handoff. Using the arrays and streams above, these independent
+operations each write half of the output.
+
+```python
+other = torch.cuda.Stream()
+with torch.cuda.stream(bridge), ti.interop.torch_cuda_access(reads=(src,), writes=(dst,)) as (x, y):
+    with ti.interop.torch_cuda_workers() as workers:
+        with workers.on(worker):
+            torch.add(x[:64], 2, out=y[:64])
+        with workers.on(other):
+            torch.add(x[64:], 3, out=y[64:])
+torch.testing.assert_close(result[:64], torch.full_like(result[:64], 5))
+torch.testing.assert_close(result[64:], torch.full_like(result[64:], 6))
+```
+
+Each `workers.on(stream)` waits for prior caller work and makes that
+stream current. Block exit records an event even on exceptions. Submit
+unrelated work after the block to keep it out of the dependency. At group
+exit the caller waits on the last registered event per worker stream.
+Submitted writes remain in effect.
+
+- Submit blocks from the thread and stream that entered the group.
+  Repeated uses of one stream stay ordered. Different workers have no
+  implicit dependency on each other. Put dependent operations on one
+  stream. Consume combined results on the caller after group exit.
+- The group only orders streams. Make inputs and preallocated outputs
+  ready, declare accesses and retain storage in the enclosing scope.
+  Exit the group before leaving `torch_cuda_access`, `pipe.access` or
+  `saves.consume`. Modules must join any hidden queues themselves.
+  Protect saved values separately and run backward on the corresponding
+  forward stream. Use one device and stay outside CUDA Graph capture.
+- Pass compact arguments straight to `launch_torch_batch`. Explicitly
+  call `.contiguous()` only on read-only inputs that may be copied.
+  If it returns a new tensor, count its `nbytes` as layout conversion
+  traffic for the destination. Doing this to an output or in-place
+  operand could leave writes in a temporary buffer.
+
+Compare `workers` with `manual_fan` using the same `--reverse-pairs`
+command. Both submit independent work on two streams and join last-use
+events at the same completion boundary. The former handles exceptional
+exits automatically. The latter uses explicit `finally` blocks. Stream
+switching and checks can add noticeable overhead for short tasks.
+
 ### Reserving data before a queued reader runs
 
 A producer ticket can complete before the external reader submits any work.

@@ -447,6 +447,30 @@ torch.testing.assert_close(result, torch.full_like(result, 4))
 
 运行 `python benchmarks/torch_cuda_pipeline.py --reverse-pairs`。其中 `declared` 让两个输出共用一次声明，`separate` 分别交回，`relay` 通过额外工作流执行并显式接回。
 
+### 在最后一次使用后交回多条 CUDA 流
+
+如果算子可以直接使用当前流，沿用单流写法即可。模块需要多条流时，在交接范围内用 `torch_cuda_workers()` 接回独立的工作。沿用上面的数组和流，两个算子分别写入输出的两半。
+
+```python
+other = torch.cuda.Stream()
+with torch.cuda.stream(bridge), ti.interop.torch_cuda_access(reads=(src,), writes=(dst,)) as (x, y):
+    with ti.interop.torch_cuda_workers() as workers:
+        with workers.on(worker):
+            torch.add(x[:64], 2, out=y[:64])
+        with workers.on(other):
+            torch.add(x[64:], 3, out=y[64:])
+torch.testing.assert_close(result[:64], torch.full_like(result[:64], 5))
+torch.testing.assert_close(result[64:], torch.full_like(result[64:], 6))
+```
+
+进入 `workers.on(stream)` 时，该流等待调用流先前的工作并成为当前流。退出时即使抛出异常，也记录已提交工作的完成事件。将无关任务放在该块之后，避免调用方额外等待。退出整个组时，调用流只等待每条工作流最后一次登记的事件。已经写入的内容不会撤销。
+
+- 在进入组的线程和流上逐段提交。同一流上的多次使用按流顺序执行。不同流之间没有自动依赖，互相依赖的操作可以放在同一条流上。调用流在组退出后才能使用汇总结果。
+- 组只管理流顺序。先让输入和预分配输出就绪，在外层声明读写并保留存储。先退出组，再退出 `torch_cuda_access`、`pipe.access` 或 `saves.consume`。未声明的队列仍须由模块交回完成依赖。反向仍在对应前向流上进行，单独保护保存值。仅支持同设备，不能用于 CUDA Graph 捕获。
+- 对已满足布局要求的批次，可直接向 `launch_torch_batch` 传参。只有调用方确认允许复制的只读输入才显式调用 `.contiguous()`。若返回新张量，按新张量的 `nbytes` 计入数据整理开销。对输出或原地参数这样处理会把写入留在临时缓冲区。
+
+用上面的 `--reverse-pairs` 命令比较 `workers` 与 `manual_fan`。两者都用两条流独立计算、按最后使用事件交回并等待同一完成点。前者负责异常交回，后者用手写的 `finally` 交回。短任务可能受额外的流切换和检查开销影响。
+
 ### 从发布到外部读取之间也要保护原值
 
 生产者的票据完成时，排队等待的外部模块可能还没提交读取。若提交方无法保证这段时间内无人覆盖，可在发布后立即用 `defer_torch_cuda_read` 为每个未来读者登记一次读取。它保留原分配并阻止受检查的 Forge 写入。登记本身不提交流等待。下例等两帧到齐再共用一次交接。

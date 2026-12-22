@@ -6,7 +6,7 @@ This measures ordering on this device, not simultaneous kernel execution.
 """
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from statistics import median
 from time import perf_counter_ns
 
@@ -38,6 +38,7 @@ def main():
     default = torch.cuda.default_stream()
     worker = torch.cuda.Stream()
     bridge = torch.cuda.Stream() if options.reverse_pairs else None
+    workers = (worker, torch.cuda.Stream()) if options.reverse_pairs else ()
     shape = (3, options.height, options.width)
     if options.owner == "forge":
         images = [ti.ndarray(ti.f32, shape) for _ in range(2)]
@@ -61,6 +62,15 @@ def main():
     width = 2 if options.reverse_pairs else 1
     batches = [range(i, min(i + width, len(frames))) for i in range(0, len(frames), width)]
 
+    @contextmanager
+    def manual_worker(stream, events):
+        stream.wait_stream(bridge)
+        with torch.cuda.stream(stream):
+            try:
+                yield
+            finally:
+                events.append(stream.record_event())
+
     def run(mode, trace=False):
         ready, done = [], [None] * len(frames)
         slots = [None, None]
@@ -76,13 +86,13 @@ def main():
                     launch([(publish, (source, level))])
                     if trace:
                         ready.append(default.record_event(torch.cuda.Event(enable_timing=True)))
-                    if mode in ("deferred", "paired", "declared", "separate", "relay"):
+                    if mode in ("deferred", "paired", "declared", "separate", "relay", "manual_fan", "workers"):
                         image = ti.interop.defer_torch_cuda_read(source)
                     elif mode == "clone":
                         image = image.clone()
                     pending.append((i, image, result))
 
-                if mode in ("paired", "declared", "relay"):
+                if mode in ("paired", "declared", "relay", "manual_fan", "workers"):
                     # All results may return together. Share one handoff and
                     # hold both reservations until the entire pair is ordered.
                     inputs = [image for _, image, _ in pending]
@@ -92,6 +102,22 @@ def main():
                         if mode == "paired"
                         else ti.interop.torch_cuda_access(reads=inputs, writes=outputs)
                     )
+                    if mode in ("manual_fan", "workers"):
+                        events = []
+                        group = ti.interop.torch_cuda_workers() if mode == "workers" else nullcontext()
+                        with torch.cuda.stream(bridge), access as values, group as team:
+                            try:
+                                for idx in reversed(range(len(pending))):
+                                    i, _, result = pending[idx]
+                                    stream = workers[idx]
+                                    with team.on(stream) if team else manual_worker(stream, events):
+                                        consume(values[idx], result)
+                                        if trace:
+                                            done[i] = stream.record_event(torch.cuda.Event(enable_timing=True))
+                            finally:
+                                for event in events:
+                                    bridge.wait_event(event)
+                        continue
                     # Simulate a module that owns a separate work queue.
                     # Its caller must bring the last use back even on errors.
                     delegated = mode == "relay"
@@ -148,7 +174,7 @@ def main():
 
     modes = ("immediate", "manual", "pipeline")
     if options.reverse_pairs:
-        modes += ("deferred", "paired", "declared", "separate", "relay", "clone")
+        modes += ("deferred", "paired", "declared", "separate", "relay", "manual_fan", "workers", "clone")
         print(f"explicit clone {views[0].nbytes} bytes/frame, all other modes borrow the image")
     for mode in modes:
         run(mode)
