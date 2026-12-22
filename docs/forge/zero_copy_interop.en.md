@@ -669,7 +669,7 @@ When the participating modules depend on the input, wrap their calls in
 `torch_cuda_saved_group()`. Each module still protects its own operations
 with `torch_cuda_saved_values()` and can return just its result. Nesting
 ordinary save scopes alone can miss inner saves because Torch uses only
-the innermost hook. A group installs no extra hook.
+the innermost hook. By default a group installs no extra hook.
 
 ```python
 def project(w, feature):
@@ -687,12 +687,12 @@ with torch.cuda.stream(stream):
 torch.testing.assert_close(dw, torch.full_like(dw, 10))
 ```
 
-- The group observes CUDA saves made through Forge hooks while it is
+- The default group observes CUDA saves made through Forge hooks while it is
   active. Unguarded operations, earlier saves and saves on other threads
   are outside its scope. Consumption raises if the group never collected a
   CUDA save. A nonzero count cannot establish that every module participated.
 - The group tracks live saves without keeping the graph alive, including
-  after a partial forward or discarded output. Modules choose their own
+  after a partial forward or discarded output. Modules can choose local
   snapshots. Nested groups count shared snapshots independently without
   making another copy.
 - Collect and consume on one thread, device and stream. Enter
@@ -709,6 +709,55 @@ torch.testing.assert_close(dw, torch.full_like(dw, 10))
 Run `python benchmarks/torch_cuda_joint_backward.py --alternate` to compare
 manual ordering, explicit lists and group collection with a third branch
 on alternating steps.
+
+#### Letting the caller select early reuse
+
+If a protected module runs beside an ordinary Torch operation, a nonempty
+group can still miss the ordinary operation. Set `protect=True` to install
+a Forge save hook for the surrounding code. Keep the scope narrow. A hook
+around the whole model can capture many more saves than a hook around the
+loss. In this example the module above saves `a` and plain Torch saves `b`.
+Only the caller knows that the first allocation will be reused early.
+
+```python
+with torch.cuda.stream(stream):
+    w = torch.ones(32, device="cuda", requires_grad=True)
+    early = torch.full_like(w, 2)
+    late = torch.full_like(w, 4)
+    queued = ti.interop.defer_torch_cuda_read(early)
+    with ti.interop.torch_cuda_saved_group(protect=True, snapshot=(queued,)) as group:
+        with ti.interop.torch_cuda_access(queued, late) as (a, b):
+            loss = (project(w, a) + w * b).sum()
+    assert queued.closed and group.saved_count == 2
+    assert group.snapshot_count == 1 and group.snapshot_bytes == early.nbytes
+    with ti.interop.torch_cuda_access(writes=(early,)):
+        early.fill_(9)
+    with group.consume():
+        (dw,) = torch.autograd.grad(loss, w)
+torch.testing.assert_close(dw, torch.full_like(dw, 6))
+```
+
+- The two options are independent. With no `snapshot` selection at any
+  level the hooks borrow all saves. Without `protect=True`, a selection
+  applies only to saves that already pass through a Forge hook. A local
+  hook and all active groups contribute their selections. Matching several
+  selections copies the full saved tensor once per save. Repeated saves can
+  observe different contents at the same address even with equal versions.
+- Group selectors accept same-device dense strided Torch tensors, eligible
+  Forge arrays, direct Torch CUDA imports and pending deferred reads. Both
+  the selector and saved tensor include stride gaps in overlap checks.
+  Selecting a queued input keeps its storage through the scope and leaves
+  the read pending. Inside an active read use its resolved tensor instead.
+  Keep storage sizes fixed. Other readers and unsnapshotted saves can still
+  prevent reuse.
+- The group does not order forward or detect hidden writes. Declare access,
+  return any worker streams, and order each backward on the collecting
+  stream. Other threads and unrelated save hooks can bypass collection.
+  Avoid checkpointing, capture and runtime reset inside the scope.
+- Check `saved_group_protection` and `saved_group_snapshot` in Torch CUDA
+  capabilities. Run `python benchmarks/torch_cuda_group_reuse.py` to
+  compare two buffers, a manual clone, immediate protected use and two
+  queued paths with a separate current reader and reverse backward.
 
 ### Comparing ownership of training buffers
 

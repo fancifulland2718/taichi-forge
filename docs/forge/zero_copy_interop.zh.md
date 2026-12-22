@@ -313,7 +313,7 @@ torch.testing.assert_close(dw, torch.full_like(dw, 7))
 
 ### 由调用方收集模块内的保存值
 
-当参与损失的模块随输入变化时，可以用 `torch_cuda_saved_group()` 包住这次组合。模块仍用 `torch_cuda_saved_values()` 标出需要保护的计算，只需返回结果。普通保存作用域嵌套时，Torch 只使用最内层的钩子，外层可能漏掉内层保存值。收集组本身不安装钩子。
+当参与损失的模块随输入变化时，可以用 `torch_cuda_saved_group()` 包住这次组合。模块仍用 `torch_cuda_saved_values()` 标出需要保护的计算，只需返回结果。普通保存作用域嵌套时，Torch 只使用最内层的钩子，外层可能漏掉内层保存值。收集组默认不安装钩子。
 
 ```python
 def project(w, feature):
@@ -331,12 +331,39 @@ with torch.cuda.stream(stream):
 torch.testing.assert_close(dw, torch.full_like(dw, 10))
 ```
 
-- 组只收集作用域内通过 Forge 保存钩子实际保存的 CUDA 值。未保护的运算、进入组之前的保存和其他线程的保存不会自动加入。没有收集过任何 CUDA 保存值时，`consume()` 会拒绝执行。已有部分记录时，组无法判断是否还有遗漏。
-- 组跟踪仍存活的记录，不延长计算图寿命。嵌套组共享记录，每组的计数包含其范围内的快照，重复统计不代表再次复制。模块自行指定 `snapshot`。即使丢弃输出或前向中途抛错，也按实际保留的记录保护。
+- 默认只收集作用域内通过 Forge 保存钩子实际保存的 CUDA 值。未保护的运算、进入组之前的保存和其他线程的保存不会自动加入。没有收集过任何 CUDA 保存值时，`consume()` 会拒绝执行。已有部分记录时，组无法判断是否还有遗漏。
+- 组跟踪仍存活的记录，不延长计算图寿命。嵌套组共享记录，每组的计数包含其范围内的快照，重复统计不代表再次复制。模块可以自行指定 `snapshot`。即使丢弃输出或前向中途抛错，也按实际保留的记录保护。
 - 在同一线程、设备和流上收集及消费。每次反向都进入 `group.consume()`。晚到输入可用 `group.consume(pipeline=pipe, reads=(late,))`。返回依赖覆盖该组全部存活记录，可能包含本次损失没有用到的分支。需要缩小范围时可分组或用 `also` 明列。默认流水线拒绝非连续保存值。可选用 `allow_strided=True` 或在流水线外直接交接。
 - 组不安排不同流之间的梯度累积。两条流同时持有引用同一叶节点的计算图时，Torch 可能增加同步。已知最后使用者且能保证原值不被提前覆盖时，可继续直接借用。
 
 用 `python benchmarks/torch_cuda_joint_backward.py --alternate` 在隔步加入第三个分支的条件下比较手工排序、列出保存记录和按组收集。
+
+#### 由调度方选择提前复用的存储
+
+受保护模块旁边还有普通 Torch 运算时，即使组中已有保存记录，也可能漏掉普通运算。用 `protect=True` 为外围代码安装 Forge 保存钩子。尽量缩小作用域，覆盖整个模型可能比只覆盖损失多收集许多保存值。下例中，前面的模块保存 `a`，普通 Torch 运算保存 `b`，只有调用方知道第一块存储要提前复用。
+
+```python
+with torch.cuda.stream(stream):
+    w = torch.ones(32, device="cuda", requires_grad=True)
+    early = torch.full_like(w, 2)
+    late = torch.full_like(w, 4)
+    queued = ti.interop.defer_torch_cuda_read(early)
+    with ti.interop.torch_cuda_saved_group(protect=True, snapshot=(queued,)) as group:
+        with ti.interop.torch_cuda_access(queued, late) as (a, b):
+            loss = (project(w, a) + w * b).sum()
+    assert queued.closed and group.saved_count == 2
+    assert group.snapshot_count == 1 and group.snapshot_bytes == early.nbytes
+    with ti.interop.torch_cuda_access(writes=(early,)):
+        early.fill_(9)
+    with group.consume():
+        (dw,) = torch.autograd.grad(loss, w)
+torch.testing.assert_close(dw, torch.full_like(dw, 6))
+```
+
+- 两个选项独立生效。各层都不指定 `snapshot` 时，保存值全部借用。不开启 `protect=True` 时，选择只对已经经过 Forge 钩子的保存生效。局部钩子与所有活跃组的选择合并，一次保存同时命中多层时只复制一次完整保存张量。即使地址和版本相同，多次保存也可能读到不同内容。
+- 组可选择同设备的稠密步幅 Torch 张量、合格的 Forge 数组、Torch CUDA 直接导入或尚未消费的延迟读取。选择范围和保存范围都包含步幅空隙。选中延迟读取会将存储保留到组作用域结束，读取仍待消费。已进入读取阶段时请传解析出的张量。保持存储尺寸固定。其他读者和没有快照的保存值仍会阻止提前复用。
+- 组不安排前向顺序，也无法发现隐藏写入。仍须声明访问，交回工作流，在收集时的流上交接每次反向。其他线程或第三方保存钩子可能绕过收集。作用域内避免使用检查点重算、图捕获和运行时重置。
+- Torch CUDA 能力字段为 `saved_group_protection` 和 `saved_group_snapshot`。运行 `python benchmarks/torch_cuda_group_reuse.py` 比较双缓冲、手工克隆、立即消费并保护反向及两种排队交接，覆盖独立当步读取和逆序反向。
 
 ### 比较训练缓冲区的归属
 

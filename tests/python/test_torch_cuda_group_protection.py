@@ -175,3 +175,29 @@ def test_group_selection_validation_storage_lifetime_and_version():
     selected.add_(1)
     with pytest.raises(RuntimeError, match="version"), observed.consume():
         torch.autograd.grad(result.sum(), w)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_group_repeated_publication_does_not_cache_snapshot_by_address():
+    torch = _torch()
+    x = ti.ndarray(ti.f32, 64)
+    try:
+        view = ti.interop.torch_cuda_view(x)
+    except ValueError as exc:
+        if "stream-ordered runtime storage" in str(exc):
+            pytest.skip("requires CUDA stream-ordered allocations")
+        raise
+    w = torch.ones_like(view, requires_grad=True)
+    with ti.interop.torch_cuda_saved_group(protect=True, snapshot=(x,)) as group:
+        ti.interop.launch_torch_batch([(_fill, (x, 2.0))])
+        first = w * view
+        version = view._version
+        ti.interop.launch_torch_batch([(_fill, (x, 5.0))])
+        assert view._version == version
+        with ti.interop.torch_cuda_saved_values():
+            second = w * view
+    ti.interop.launch_torch_batch([(_fill, (x, -1.0))])
+    assert group.snapshot_count == 2 and group.snapshot_bytes == 2 * view.nbytes
+    with group.consume():
+        (grad,) = torch.autograd.grad((first + 3 * second).sum(), w)
+    torch.testing.assert_close(grad, torch.full_like(w, 17))
