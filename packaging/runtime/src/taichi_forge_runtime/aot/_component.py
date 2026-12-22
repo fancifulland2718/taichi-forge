@@ -872,13 +872,24 @@ def _copy_spans(pairs):
         return None
     source = pairs[0][1]._group_owner
     target = pairs[0][2]._group_owner
+    # Siblings bind the same declared paths. Identical native layouts
+    # prove the same offsets, but neither root nor member liveness.
+    layout = source._memory.layout
+    shared = layout is not None and layout is target._memory.layout
+    if shared:
+        target._memory._check()
     spans, separate = [], []
     for paths, old, new in pairs:
         if not paths or getattr(new, "_group_owner", None) is not target:
             # Schema selectors have no direct root path to compare.
             return None
         before = source._flat_span(paths, old)
-        after = target._flat_span(paths, new) if before else None
+        if before and shared and old.shape == new.shape and old.nbytes == new.nbytes:
+            # Dtype and element shape were checked by prepare_copy_from.
+            new._memory._check()
+            after = before
+        else:
+            after = target._flat_span(paths, new) if before else None
         if after is None:
             separate.append((paths, old, new))
         else:

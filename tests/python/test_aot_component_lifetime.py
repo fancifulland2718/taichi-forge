@@ -970,6 +970,20 @@ def test_component_copy_keeps_independent_packed_children_in_mixed_roots(tmp_pat
                 expected = {k: data.get(k, b"") + v[len(data.get(k, b"")):] for k, v in initial.items()}
                 assert target.read_resources(initial) == expected
         assert plans == [(4, 2), (4, 3)]
+        # Equal layouts can use one projection proof. Both the fresh
+        # destination and its individual member handles are still checked.
+        same = enter(code.instantiate(dict(n=7)))
+        root = next(iter(same._groups.values()))
+        with monkeypatch.context() as patch:
+            patch.setattr(root, "_flat_span", lambda *_: pytest.fail("reprojected equal layout"))
+            with same.prepare_copy_from(a, ["left", "right"], execution_domain=domain) as move:
+                move.initialize()
+                with closing(move.submit()) as ticket:
+                    ticket.wait()
+            assert same.read_resources(["left", "right"]) == {k: data[k] for k in ("left", "right")}
+            same.resource("right").close()
+            with pytest.raises(RuntimeError, match="closed"):
+                same.prepare_copy_from(a, ["left", "right"], execution_domain=domain)
         with pytest.raises(RuntimeError, match="packed storage"):
             c.prepare_copy_from(a, [*data, "payload"], execution_domain=domain)
         # An opaque selector or a partial projection of the same child must
