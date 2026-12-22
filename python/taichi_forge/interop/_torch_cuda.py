@@ -67,6 +67,7 @@ def capabilities():
         "worker_join": True,
         "worker_join_reads": True,
         "worker_forge_inputs": _can_export(),
+        "worker_deferred_reads": True,
         "input_packing": True,
         "string_templates": True,
         "strided_torch_stages": True,
@@ -224,8 +225,11 @@ class _TorchCudaWorkers:
         """Submit an independent Torch operation and transfer allocator use.
 
         Provide ready read-only Torch CUDA tensors or exportable Forge
-        ndarrays. The operation receives Torch tensors. Native inputs also
-        return to the Forge default stream. Return one tensor or a nonempty
+        ndarrays, directly or via pending reads. The operation receives
+        Torch tensors. A pending read is consumed on operation entry. Its
+        guard transfers to the group through join, even on partial failure.
+        Native inputs also return to the Forge default stream.
+        Return one tensor or a nonempty
         tuple of tensors in fresh Torch storage. Consume results on
         the entering stream after join or group exit. This does not order hidden
         work, preserve values for backward or replace an enclosing pipeline.
@@ -241,17 +245,21 @@ class _TorchCudaWorkers:
                 raise ValueError("Worker operations require Torch-owned storage")
             return _storage_bounds(tensor)
 
-        native = any(isinstance(t, _DENSE_ARRAYS) for t in inputs)
+        resolve = any(isinstance(t, _WORKER_INPUTS) for t in inputs)
+        native = resolve and any(_native_source(t) for t in inputs)
         with self._on(stream, native):
-            # Only an explicit current Forge ndarray proves the allocation's
-            # lifetime and release stream. Never infer it from an address.
-            pins = ()
-            if native:
+            pins = deferred = ()
+            if resolve:
                 prog, device, _, _ = _streams()
-                resolved, sources, pins = [], [], []
-                for value in inputs:
-                    if isinstance(value, _DENSE_ARRAYS):
-                        value = _export(value, prog, device, torch)
+                resolved, sources, pins, deferred = [], [], [], []
+                for source in inputs:
+                    value = source
+                    if isinstance(source, _DeferredRead):
+                        value = source._resolve()
+                        deferred.append(source)
+                    elif isinstance(source, _DENSE_ARRAYS):
+                        value = _export(source, prog, device, torch)
+                    if _native_source(source):
                         pins.append(value.untyped_storage())
                         sources.append(_storage_bounds(value))
                     else:
@@ -271,8 +279,15 @@ class _TorchCudaWorkers:
             for tensor in inputs:
                 if not native or tensor.untyped_storage().resizable():
                     tensor.record_stream(stream)
+            # The call already owns the read reservations and allocation
+            # leases. Closing a submitted ticket must never open a write
+            # window, including when the operation raises after enqueueing.
             with _torch_saved._ReadStage(inputs):
-                result = operation(*inputs)
+                if deferred:
+                    with _consume_deferred(nullcontext(), deferred):
+                        result = operation(*inputs)
+                else:
+                    result = operation(*inputs)
             outputs = result if isinstance(result, tuple) else (result,)
             if not outputs:
                 raise ValueError("Return at least one fresh worker tensor")
@@ -516,7 +531,8 @@ def _buffer_span(buffer, prog, device, torch):
 class _DeferredRead:
     """One future read. Storage lifetime and execution order are independent."""
 
-    def __init__(self, tensor, *, copied=False):
+    def __init__(self, tensor, *, copied=False, native=False):
+        self._native = native
         self._snapshot_bytes = tensor.nbytes if copied else 0
         self._thread = get_ident()
         self._generation = impl.runtime_generation()
@@ -584,11 +600,21 @@ class _DeferredRead:
         return self._tensor
 
 
+_WORKER_INPUTS = _DENSE_ARRAYS + (_DeferredRead,)
+
+
+def _native_source(value):
+    # A pending read inherits release ordering only from a known Forge
+    # export. Fixed storage alone cannot establish allocator provenance.
+    return isinstance(value, _DENSE_ARRAYS) or (isinstance(value, _DeferredRead) and value._native)
+
+
 def defer_torch_cuda_read(value, *, allow_strided=False, snapshot=(), pipeline=None):
     """Reserve CUDA data for one later read stage on the submitting thread.
 
-    Pass the handle to torch_cuda_access, a pipeline read, consume(reads=...)
-    or a proven read-only array slot in a batch. With allow_strided=True
+    Pass the handle to torch_cuda_access, a pipeline read, consume(reads=...),
+    workers.apply with eligible storage, or a proven read-only array slot
+    in a batch. With allow_strided=True
     reserve a strided view including gaps. The consumer's own layout and
     copy policy still apply.
     The read stage orders device work and closes it, even on body exceptions.
@@ -614,6 +640,7 @@ def defer_torch_cuda_read(value, *, allow_strided=False, snapshot=(), pipeline=N
         if not isinstance(pipeline, _TorchCudaPipeline):
             raise TypeError("Expected a Torch CUDA pipeline")
         pipeline._check_submission()
+    native = _native_source(value)
     exported = isinstance(value, _ACCESS_ARRAYS)
     if exported:
         value = _export(value, prog, device, torch)
@@ -631,7 +658,7 @@ def defer_torch_cuda_read(value, *, allow_strided=False, snapshot=(), pipeline=N
             else:
                 result = pipeline.apply(torch.clone, tensor)
         return _DeferredRead(result, copied=True)
-    return _DeferredRead(tensor)
+    return _DeferredRead(tensor, native=native)
 
 
 def _check_deferred(value, device, torch, allow_strided):
@@ -1211,7 +1238,7 @@ def _rebind_result(reads, origins, result):
         match = view
         # Another DLPack wrapper could itself have lost the allocation's
         # version counter. A direct Forge array supplies a pinned export.
-        managed |= isinstance(origin, _DENSE_ARRAYS) or source.untyped_storage().resizable()
+        managed |= _native_source(origin) or source.untyped_storage().resizable()
     if match is None:
         raise ValueError("Deferred alias must be covered by a declared read")
     if not managed:
@@ -1500,7 +1527,17 @@ class _TorchCudaPipeline:
         pending = []
         try:
             for result in results:
-                pending.append(None if result is None else _DeferredRead(result.detach()))
+                if result is None:
+                    pending.append(None)
+                    continue
+                # Only propagate native ordering through the canonical
+                # storage, including a checked rebind. Never match pointers.
+                storage = result.untyped_storage()
+                native = not storage.resizable() and any(
+                    _native_source(origin) and source.untyped_storage() is storage
+                    for origin, source in zip(origins, reads)
+                )
+                pending.append(_DeferredRead(result.detach(), native=native))
             ranges.extend(produced)
             return tuple(pending)
         except BaseException:
@@ -1660,6 +1697,7 @@ class _TorchCudaPipeline:
         for reader, tensor, version, total, release in prepared:
             old = reader._release
             reader._tensor, reader._version = tensor, version
+            reader._native = False
             reader._snapshot_bytes, reader._release = total, release
             old()
         return sum(tensor.nbytes for tensor in copies.values())

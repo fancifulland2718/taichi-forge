@@ -853,3 +853,138 @@ def test_native_worker_failed_record_drains_issuing_stream(monkeypatch):
             workers.join_reads(x)
     with ti.interop.torch_cuda_access(writes=(x,)):
         pass
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_queued_native_slice_returns_only_declared_range():
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["worker_deferred_reads"]
+    default = torch.cuda.default_stream()
+    owner, side = torch.cuda.Stream(), torch.cuda.Stream()
+    bank = ti.ndarray(ti.f32, (2, 128))
+    alias = ti.interop.torch_cuda_view(bank)
+    alias.fill_(3)
+    original = ti.interop.defer_torch_cuda_read(bank)
+
+    def delayed(x, y):
+        assert x is ticket.tensor and x is y
+        assert x.data_ptr() == alias[1].data_ptr() and x.stride() == (2,)
+        with pytest.raises(RuntimeError, match="active"):
+            ticket.close()
+        torch.cuda._sleep(2000000)
+        return x * y
+
+    with torch.cuda.stream(owner):
+        with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+            (row,) = pipe.defer_call(lambda x: x[1], original)
+            (view,) = pipe.defer_call(lambda x: torch.from_dlpack(x[::2]), row, rebind_aliases=True)
+        assert original.closed and row.closed
+        ticket = ti.interop.defer_torch_cuda_read(view, allow_strided=True)
+        assert ticket.snapshot_bytes == 0
+        with ti.interop.torch_cuda_workers() as workers:
+            out = workers.apply(side, delayed, ticket, ticket)
+            assert ticket.closed and not view.closed
+            assert workers.join_reads(alias[0]) == 0
+            with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(alias[1],)):
+                pytest.fail("queued reader lost at dispatch")
+            assert workers.join_reads(alias[1]) == 1
+            with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(bank,)):
+                pytest.fail("independent reader lost at join")
+            view.close()
+            with torch.cuda.stream(default), ti.interop.torch_cuda_access(writes=(bank,)):
+                alias.fill_(7)
+            workers.join(out)
+        torch.testing.assert_close(out, torch.full_like(out, 9))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_deferred_validation_is_atomic_and_foreign_storage_stays_foreign():
+    torch = _torch()
+    side = torch.cuda.Stream()
+    bank = ti.ndarray(ti.f32, 64)
+    alias = ti.interop.torch_cuda_view(bank)
+    alias.fill_(4)
+    ready = ti.interop.defer_torch_cuda_read(bank)
+    unknown = ti.interop.defer_torch_cuda_read(torch.from_dlpack(alias))
+    x = torch.ones_like(alias)
+    stale = ti.interop.defer_torch_cuda_read(x)
+    x.add_(1)
+    with ti.interop.torch_cuda_workers() as workers:
+        with pytest.raises(ValueError, match="Torch-owned"):
+            workers.apply(side, torch.add, ready, unknown)
+        with pytest.raises(RuntimeError, match="changed version"):
+            workers.apply(side, torch.add, ready, stale)
+        assert not ready.closed and not stale.closed and not unknown.closed
+        stale.close()
+        unknown.close()
+        fresh = ti.interop.defer_torch_cuda_read(x)
+        y = workers.apply(side, torch.add, ready, fresh)
+        assert ready.closed and fresh.closed
+        with pytest.raises(RuntimeError, match="closed"):
+            workers.apply(side, torch.square, ready)
+        assert workers.join_reads(x) == 1
+        assert workers.join_reads(bank) == 0
+        workers.join(y)
+    torch.testing.assert_close(y, torch.full_like(y, 6))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_deferred_error_retains_native_loan_until_close():
+    import gc
+
+    from taichi_forge._lib.utils import ti_python_core as core
+
+    torch = _torch()
+    owner, side = torch.cuda.Stream(), torch.cuda.Stream()
+    bank = ti.ndarray(ti.f32, 8192)
+    ti.interop.torch_cuda_view(bank).fill_(4)
+    ticket = ti.interop.defer_torch_cuda_read(bank)
+
+    def partial(t):
+        torch.cuda._sleep(2000000)
+        t.sum()
+        raise LookupError("partial read")
+
+    gc.collect()
+    before = core.query_int64("cuda_async_free_calls")
+    with torch.cuda.stream(owner), ti.interop.torch_cuda_workers() as workers:
+        with pytest.raises(LookupError, match="partial read"):
+            workers.apply(side, partial, ticket)
+        assert ticket.closed
+        with pytest.raises(RuntimeError, match="failed worker"):
+            workers.join_reads(bank)
+        del bank
+        gc.collect()
+        assert core.query_int64("cuda_async_free_calls") == before
+    assert core.query_int64("cuda_async_free_calls") == before + 1
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_deferred_snapshot_drops_native_return(monkeypatch):
+    torch = _torch()
+    default = torch.cuda.default_stream()
+    owner, side = torch.cuda.Stream(), torch.cuda.Stream()
+    bank = ti.ndarray(ti.f32, 64)
+    alias = ti.interop.torch_cuda_view(bank)
+    alias.fill_(5)
+    a = ti.interop.defer_torch_cuda_read(bank)
+    b = ti.interop.defer_torch_cuda_read(a)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        assert pipe.snapshot_reads([a, b], before_writing=(bank,)) == alias.nbytes
+    alias.fill_(1)
+    waited = []
+    wait = torch.cuda.Stream.wait_event
+
+    def trace(stream, event):
+        waited.append(stream)
+        wait(stream, event)
+
+    with torch.cuda.stream(owner), ti.interop.torch_cuda_workers() as workers:
+        y = workers.apply(side, torch.add, a, b)
+        assert a.closed and b.closed and a.snapshot_bytes == b.snapshot_bytes == alias.nbytes
+        assert workers.join_reads(bank) == 0
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", trace)
+            workers.join(y)
+        assert waited == [owner] and default not in waited
+        torch.testing.assert_close(y, torch.full_like(y, 10))
