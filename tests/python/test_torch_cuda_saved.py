@@ -191,3 +191,25 @@ def test_saved_multiple_graphs_discard_failure_and_fresh_output():
             with pipe.access(writes=(y.detach(),)):
                 pytest.fail("sigmoid saved its output")
     torch.testing.assert_close(torch.autograd.grad(y.sum(), x)[0], y * (1 - y))
+
+
+def test_saved_interval_index_matches_open_ranges_during_out_of_order_release():
+    from taichi_forge.lang._torch_saved import _Intervals
+
+    class Owner:
+        pass
+
+    index = _Intervals()
+    ranges = [(i % 17, i % 17 + i % 13 + 1) for i in range(256)]
+    owners = [Owner() for _ in ranges]
+    for i, (lo, hi) in enumerate(ranges):
+        index.add(owners[i], lo, hi)
+    for i in range(256):
+        owners[(37 * i) % 256] = None
+        assert len(index) == 255 - i
+        for start in range(31):
+            end = start + i % 4
+            assert index.overlaps(start, end) == any(
+                obj is not None and max(lo, start) < min(hi, end)
+                for obj, (lo, hi) in zip(owners, ranges)
+            )

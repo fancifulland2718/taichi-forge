@@ -1,5 +1,7 @@
 """Borrowed CUDA values retained by Torch autograd. No eager Torch import."""
 
+from bisect import bisect_left, bisect_right, insort
+from threading import RLock
 from weakref import WeakKeyDictionary, WeakSet, finalize
 
 from taichi_forge._lib import core as _ti_core
@@ -8,7 +10,36 @@ from taichi_forge._lib import core as _ti_core
 # Only integer intervals, never a strong reference back into the graph.
 # A pack can outlive the hook scope, be unpacked more than once, or be
 # discarded without any unpack. Only destruction ends that particular loan.
-_live = {}
+class _Intervals:
+    """Multiset of nonempty half-open ranges, including identical saves."""
+
+    def __init__(self):
+        self._starts = []
+        self._ends = []
+        self._lock = RLock()
+
+    def __len__(self):
+        return len(self._starts)
+
+    def add(self, owner, lo, hi):
+        with self._lock:
+            insort(self._starts, lo)
+            insort(self._ends, hi)
+            finalize(owner, self._release, lo, hi)
+
+    def _release(self, lo, hi):
+        with self._lock:
+            self._starts.pop(bisect_left(self._starts, lo))
+            self._ends.pop(bisect_left(self._ends, hi))
+
+    def overlaps(self, lo, hi):
+        # Subtract saves already ended at lo from those started before hi.
+        # Neither a long tape nor nested views require scanning every save.
+        with self._lock:
+            return lo < hi and bisect_left(self._starts, hi) > bisect_right(self._ends, lo)
+
+
+_live = _Intervals()
 
 
 def span(tensor):
@@ -59,7 +90,7 @@ def _read_only(prog, kernel, slot):
 
 
 def check(bounds, prog=None, kernel=None, slot=None):
-    if _overlaps(bounds, tuple(_live.values())):
+    if _live.overlaps(*bounds):
         if kernel is not None and _read_only(prog, kernel, slot):
             return
         raise RuntimeError(
@@ -96,9 +127,7 @@ class _Packed:
         # even for saves we did not copy (including CPU intermediates).
         self.version = tensor._version
         if bounds[0] < bounds[1]:
-            key = id(self)
-            _live[key] = bounds
-            finalize(self, _live.pop, key)
+            _live.add(self, *bounds)
 
     def unpack(self):
         if self.tensor._version != self.version:
