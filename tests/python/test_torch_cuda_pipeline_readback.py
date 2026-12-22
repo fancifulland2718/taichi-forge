@@ -385,3 +385,76 @@ def test_retirement_failure_preserves_loans_and_ticket_does_not_hold_pipeline(mo
     gc.collect()
     assert ref() is None
     assert request.wait()[0].eq(17).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_readback_through_reduction_inherits_only_recorded_dependencies(monkeypatch):
+    torch = _torch()
+    writer, worker, reader = (torch.cuda.Stream() for _ in range(3))
+    old, newer = (ti.ndarray(ti.f32, 128) for _ in range(2))
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(writer), pipe.access(writes=(old,)) as (dst,):
+            dst.fill_(3)
+        with torch.cuda.stream(worker):
+            first = pipe.apply(torch.sum, old)
+        # Advance both streams before submitting the first readback. A
+        # lookup in the real-time wait table would retire newer early.
+        with torch.cuda.stream(writer), pipe.access(writes=(newer,)) as (dst,):
+            dst.fill_(7)
+        with torch.cuda.stream(worker):
+            second = pipe.apply(torch.sum, newer)
+        with torch.cuda.stream(reader):
+            ticket = pipe.readback([first], as_values=True)
+        assert len(pipe._loans) == 4
+        assert ticket.wait() == (384.0,)
+        assert len(pipe._loans) == 2
+        assert {k[1] for k in pipe._loans} == {dst.data_ptr()}
+
+        waits = []
+        wait = torch.cuda.Stream.wait_event
+
+        def trace(stream, event):
+            if stream == reader:
+                waits.append(event)
+            return wait(stream, event)
+
+        with monkeypatch.context() as patch, torch.cuda.stream(reader):
+            patch.setattr(torch.cuda.Stream, "wait_event", trace)
+            # The indirect wait already covered the old writer.
+            again = pipe.readback([old], as_values=True)
+            assert not waits
+            last = pipe.readback([second], as_values=True)
+            assert waits == [pipe._tails[worker.cuda_stream][1]]
+        assert last.wait() == (896.0,)
+        assert not pipe._loans
+        assert again.wait() == (3.0,) * 128
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_failed_indirect_wait_does_not_claim_a_producer(monkeypatch):
+    torch = _torch()
+    a, b, c = (torch.cuda.Stream() for _ in range(3))
+    src = ti.ndarray(ti.f32, 8)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(a), pipe.access(writes=(src,)) as (v,):
+            v.fill_(5)
+        with torch.cuda.stream(b):
+            loss = pipe.apply(torch.sum, src)
+        event = pipe._tails[b.cuda_stream][1]
+        wait = torch.cuda.Stream.wait_event
+
+        def fail(stream, marker):
+            if marker is event:
+                raise LookupError("failed wait")
+            return wait(stream, marker)
+
+        with torch.cuda.stream(c), monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", fail)
+            with pytest.raises(LookupError, match="failed wait"):
+                pipe.readback([loss])
+            assert a.cuda_stream not in pipe._seen[c.cuda_stream]
+            assert b.cuda_stream not in pipe._seen[c.cuda_stream]
+            assert len(pipe._loans) == 2
+        with torch.cuda.stream(c):
+            assert pipe.readback([loss], as_values=True).wait() == (40.0,)
+        assert not pipe._loans

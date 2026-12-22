@@ -1639,12 +1639,19 @@ class _PipelineOrder:
             if self.history[key][0] <= seen.get(key[0], -1):
                 del self.loans[key]
 
+    def stamp(self, stream, event):
+        # Freeze the dependencies at record time. Waiting for this event
+        # cannot prove anything about later waits on the producer stream.
+        # Keep sequence numbers only, never a chain of earlier events.
+        seen = self.seen.get(stream)
+        return self.sequence, event, seen.copy() if seen else None
+
     def enter(self, default):
         # The new owner's preceding work joins the default stream before
         # this call. Even a worker used by an older scope needs this fence.
         event = default.record_event()
         self.sequence += 1
-        self.start = (self.sequence, event)
+        self.start = self.stamp(default.cuda_stream, event)
         self.users += 1
 
 
@@ -1682,11 +1689,18 @@ class _TorchCudaPipeline:
             self._order.busy = False
 
     def _wait(self, stream, dependencies):
-        seen = self._seen.setdefault(stream.cuda_stream, {})
-        for src, (seq, event) in dependencies.items():
+        key = stream.cuda_stream
+        seen = self._seen.setdefault(key, {})
+        for src, (seq, event, prior) in dependencies.items():
             if seq > seen.get(src, -1):
                 stream.wait_event(event)
                 seen[src] = seq
+                # Copies and later conflicting uses can be separated by
+                # several workers. Only inherit a successfully waited prefix.
+                if prior:
+                    for other, through in prior.items():
+                        if other != key and through > seen.get(other, -1):
+                            seen[other] = through
 
     def retire_completed(self):
         """Poll recorded stages between submissions in a long-lived group.
@@ -1706,7 +1720,7 @@ class _TorchCudaPipeline:
     def _retire_completed(self):
         # A long pipeline can visit a different slice every frame. Query
         # each distinct event once per sweep, never wait for a slow reader.
-        events = dict(self._history.values())
+        events = {seq: event for seq, event, _ in self._history.values()}
         done = {seq for seq, event in events.items() if event.query()}
         if done:
             # Sibling scopes keep references to both dictionaries.
@@ -1749,7 +1763,7 @@ class _TorchCudaPipeline:
                     completion = stream.record_event()
                 else:
                     stream.record_event(completion)
-                stamp = (order.sequence, completion)
+                stamp = order.stamp(key, completion)
             except BaseException:
                 # There is no event for peers or a later retry to wait on.
                 # Complete this stream before dropping any native pins,
@@ -1791,7 +1805,7 @@ class _TorchCudaPipeline:
         # or change _seen: the caller may pick another slot.
         key = stream.cuda_stream
         seen = self._seen.get(key, {})
-        for (src, start, end, _), (seq, event) in self._history.items():
+        for (src, start, end, _), (seq, event, _) in self._history.items():
             if src != key and lo < end and start < hi and seq > seen.get(src, -1) and not event.query():
                 return "pending"
         return "ordered"
@@ -1807,7 +1821,7 @@ class _TorchCudaPipeline:
         the pipeline has already returned. Set as_values=True for a flat
         tuple of Python numbers instead of shaped host tensors.
         Between stages on the submitting thread, wait() also drops storage
-        loans covered by the completed copy and its direct dependencies.
+        loans covered by the completed copy and its recorded dependencies.
         """
         with self._submission():
             return _readback(sources, self, pack, as_values)
@@ -2211,7 +2225,7 @@ class _TorchCudaPipeline:
         except BaseException:
             # A failed return must not make outstanding writes visible
             # early. Only drain recorded prefixes, not live worker tails.
-            for _, event in self._tails.values():
+            for _, event, _ in self._tails.values():
                 event.synchronize()
             self._loans.clear()
             self._tails.clear()
