@@ -406,6 +406,30 @@ torch.testing.assert_close(diagnostic, torch.full_like(diagnostic, 4))
 - 复制会在当前 Torch 流上读取。流水线的两个阶段之间传入同一个 `pipeline=pipe`，让复制与之前的写入及后续读写正确排序。在流水线外按 `torch_cuda_access` 的约定提供已就绪的输入。步幅数据需在登记和流水线分别启用 `allow_strided=True`。范围包含步幅空隙，复制可能改变步幅。调用方须保持绑定稳定并声明外部访问，隐藏写入仍有风险。
 - 可查询 Torch CUDA 的 `deferred_read_fanout` 和 `deferred_read_snapshot`。如果所有读取均可先行完成，直接交接能省去登记成本。严格共享的延迟读者需要推迟复用或轮换缓冲区。可运行 `python benchmarks/torch_cuda_deferred_results.py --queued --delay 2000000` 比较。
 
+### 读者排队后再腾出缓冲区
+
+调度方可能在读取登记已经分发后才发现需要复用原槽。优先使用空闲槽，或者在时序允许时提前提交读者。如果允许复制，在同一流水线或已关联的流水线中，阶段之间调用 `snapshot_reads`。明确列出允许迁移的读者和即将写入的缓冲区。队列沿用原来的登记，可以逆序消费。
+
+```python
+slot = torch.full((32,), 2.0, device="cuda")
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with pipe.access(reads=(slot,)):
+        first, second = pipe.defer_results(slot, slot)
+    copied = pipe.snapshot_reads([first, second], before_writing=(slot,))
+    with pipe.access(writes=(slot,)):
+        slot.fill_(9)
+    b = pipe.apply(torch.neg, second)
+    a = pipe.apply(torch.square, first)
+assert copied == 128
+torch.testing.assert_close(a, torch.full_like(a, 4))
+torch.testing.assert_close(b, torch.full_like(b, -2))
+```
+
+- 以元组或列表传入尚未提交的读取登记。只有与 `before_writing` 重叠的读取会迁移。命中时在当前流复制**整个逻辑值**，判断重叠时包含步幅间隙。处理步幅值需要流水线启用 `allow_strided=True`，复制可能改变步幅。
+- 返回本次实际复制的逻辑字节数。共享 Torch 存储且类型、偏移、形状和步幅相同的视图共用一份副本。每份登记的 `snapshot_bytes` 累计该读者的逻辑快照字节，含共享副本，不要相加估算实际流量。
+- 先校验和复制，再替换登记指向的值。复制失败保留原登记。未列出的读者和保存值继续受保护。后续仍使用同组受检查写入。迁移后再选择交回范围，先前选定的范围仍指向原存储。不要并发修改、换绑或消费这些登记。
+- Torch CUDA 能力字段为 `pipeline_snapshot_reads`。运行 `python benchmarks/torch_cuda_queued_snapshots.py --delay 1000000` 比较提前复制、手工替换、按需快照与直接交接。
+
 ### 诊断排队期间复用缓冲区
 
 消费顺序固定时可直接交接。延迟变化时，调度方可在流水线阶段之间检查候选缓冲区。在计划执行写入的 Torch 流上查询，Forge 批次则在默认流上查询。下例沿用前面的工作流 `stream`，只提前提交读取 `slot` 的诊断。

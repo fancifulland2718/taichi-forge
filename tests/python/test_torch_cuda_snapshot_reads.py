@@ -144,3 +144,37 @@ def test_repeated_snapshot_rechecks_versions_and_rejects_stale_readers():
         with pytest.raises(RuntimeError, match="runtime"):
             current.snapshot_reads([b], before_writing=(data,))
         b.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_snapshot_registration_failure_rolls_back_without_merging_dlpack_owners(monkeypatch):
+    torch = _torch()
+    data = torch.full((64,), 3.0, device="cuda")
+    alias = torch.from_dlpack(data)
+    a, b = map(ti.interop.defer_torch_cuda_read, (data, alias))
+    staged = []
+
+    def reject(tensor):
+        staged.append(tensor)
+        raise MemoryError("second reservation")
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with monkeypatch.context() as patch:
+            pin = a._pin
+
+            def remember(tensor):
+                staged.append(tensor)
+                return pin(tensor)
+
+            patch.setattr(a, "_pin", remember)
+            patch.setattr(b, "_pin", reject)
+            with pytest.raises(MemoryError, match="second reservation"):
+                pipe.snapshot_reads([a, b], before_writing=(data,))
+        assert a.overlaps(data) and b.overlaps(data)
+        assert len(staged) == 2 and staged[0].data_ptr() != staged[1].data_ptr()
+        assert all(pipe.write_status(tensor) != "protected" for tensor in staged)
+        assert pipe.snapshot_reads([a, b], before_writing=(data,)) == data.nbytes * 2
+        pipe.launch_batch([(_fill, (data, 7.0))])
+        with pipe.access(reads=(a, b)) as (left, right):
+            value = left + right
+    assert value.eq(6).all() and data.eq(7).all()

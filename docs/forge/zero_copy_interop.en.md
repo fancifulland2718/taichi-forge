@@ -823,6 +823,48 @@ torch.testing.assert_close(diagnostic, torch.full_like(diagnostic, 4))
   slot or rotate buffers. Compare these choices with
   `python benchmarks/torch_cuda_deferred_results.py --queued --delay 2000000`.
 
+### Making room after readers have been queued
+
+A scheduler may learn that a slot must be reused after it has already
+distributed pending reads. Prefer a free slot or submit the readers first
+if the schedule allows. If copying is acceptable, call `snapshot_reads`
+between stages on the same pipeline or a linked one. Pass only the readers
+you can move and the buffers you plan to write. The queues keep their
+original handles and can consume them in either order.
+
+```python
+slot = torch.full((32,), 2.0, device="cuda")
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with pipe.access(reads=(slot,)):
+        first, second = pipe.defer_results(slot, slot)
+    copied = pipe.snapshot_reads([first, second], before_writing=(slot,))
+    with pipe.access(writes=(slot,)):
+        slot.fill_(9)
+    b = pipe.apply(torch.neg, second)
+    a = pipe.apply(torch.square, first)
+assert copied == 128
+torch.testing.assert_close(a, torch.full_like(a, 4))
+torch.testing.assert_close(b, torch.full_like(b, -2))
+```
+
+- Pass a tuple or list of pending reads. Only reads overlapping
+  `before_writing` move. A match copies the **entire logical value** on
+  the current stream. Gaps count for overlap. Use `allow_strided=True`
+  on the pipeline for strided values. Cloning can change strides.
+- The return value counts logical bytes copied in this call. Equal views
+  with the same Torch storage, dtype, offset, shape and strides share one
+  copy. Each handle's `snapshot_bytes` counts its cumulative logical
+  snapshots, including shared ones. Do not sum these counters for traffic.
+- Validation and copying precede replacement. On a copy failure the
+  original reads remain reserved. Unlisted readers and saved tensors keep
+  their protection. Use a checked write and keep using the same group.
+  Select return ranges **after** moving readers. Earlier selections refer
+  to their original storage. Do not mutate, rebind or consume the handles
+  concurrently.
+- Check `pipeline_snapshot_reads` in Torch CUDA capabilities. Compare
+  early copying, queue replacement, late snapshots and direct handoff with
+  `python benchmarks/torch_cuda_queued_snapshots.py --delay 1000000`.
+
 ### Reusing a slot while diagnostics are queued
 
 Use direct handoff when the order is fixed. For variable delays the
