@@ -80,10 +80,28 @@ def guarded_publish(loads: X, step: S, predicate: S, x: X, field: X, version: S,
             field[i] = x[i]
 
 
+@ti.func
+def prior_count(step: ti.template(), above: ti.template()):
+    # The initial field is below both thresholds. Never load scratch
+    # before the first publication, even on a rejected first solve.
+    value = 0
+    if step[None] > 0:
+        value = above[None]
+    return value
+
+
 @ti.kernel
-def guarded_record(step: S, version: S, above: S, counts: V, accepted: ti.template()):
+def record_prior(step: S, above: S, counts: V):
+    counts[step[None]] = prior_count(step, above)
+
+
+@ti.kernel
+def guarded_record(step: S, version: S, above: S, counts: V, accepted: ti.template(), trial: ti.template()):
     if (version[None] == step[None]) == accepted:
-        counts[step[None]] = above[None]
+        if ti.static(trial):
+            counts[step[None]] = prior_count(step, above)
+        else:
+            counts[step[None]] = above[None]
 
 
 @ti.kernel
@@ -155,7 +173,7 @@ def active_difference(initial: S, final: S, delta: S):
 
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
           shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False,
-          active_change=False, entry=False, split_count=False, ordered_counts=None):
+          active_change=False, entry=False, split_count=False, ordered_counts=None, trial=False):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -191,27 +209,30 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         if shared is None:
             args["counts"].fill(-1)
 
-    def sample_field(stage):
-        if not coverage and reader != stage and not (conditional and stage == "before"):
+    def sample_field(stage, source):
+        required = "after" if trial else "before"
+        if not coverage and reader != stage and not (conditional and stage == required):
             return
-        above = b.private_ndarray("published", ti.i32, ()) if split_count and stage == "after" else counter
+        above = counter
+        if split_count and stage != required:
+            above = b.private_ndarray("candidate" if trial else "published", ti.i32, ())
         if coverage and ratio:
-            active = initial if active_change and stage == "before" else final
+            active = initial if active_change and stage != "after" else final
         if coverage and fused:
-            b.dispatch(fused_fraction, field, above, active, share)
+            b.dispatch(fused_fraction, source, above, active, share)
         elif fixed_thresholds:
             if coverage and joint:
-                b.dispatch(count_pair, field, above, active, high, low)
+                b.dispatch(count_pair, source, above, active, high, low)
             else:
-                b.dispatch(count_above, field, above, high)
+                b.dispatch(count_above, source, above, high)
                 if coverage and ratio:
-                    b.dispatch(count_above, field, active, low)
+                    b.dispatch(count_above, source, active, low)
         elif coverage and joint:
-            b.dispatch(histogram, field, above, active)
+            b.dispatch(histogram, source, above, active)
         else:
-            b.dispatch(measure_coverage, field, above, template_args={"threshold": DISPLAY_THRESHOLD})
+            b.dispatch(measure_coverage, source, above, template_args={"threshold": DISPLAY_THRESHOLD})
             if coverage and ratio:
-                b.dispatch(measure_coverage, field, active, template_args={"threshold": THRESHOLD})
+                b.dispatch(measure_coverage, source, active, template_args={"threshold": THRESHOLD})
         if coverage and ratio and not fused:
             b.dispatch(fraction, above, active, share)
         if coverage and active_change and stage == "after":
@@ -237,7 +258,8 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
             initial = raw("initial")
         final = raw("active")
         share = b.private_ndarray("share", ti.i32, ())
-    sample_field("before")
+    if not trial:
+        sample_field("before", field)
 
     checked = mode in ("direct", "ordered", "split", "portable")
     options = dict(entry=start_checked, check=pending) if checked else {}
@@ -246,7 +268,8 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         b.append(solve)
         b.dispatch(guarded_publish, rhs, step, predicate, x, field, version, events)
         if conditional:
-            b.dispatch(guarded_record, step, version, counter, counts, template_args=dict(accepted=reader == "accepted"))
+            b.dispatch(guarded_record, step, version, counter, counts,
+                       template_args=dict(accepted=reader == "accepted", trial=trial))
     else:
         if mode == "split":
             b.append(solve)
@@ -263,10 +286,12 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         for code, arm in enumerate(arms):
             arm.dispatch(stamp, step, version, events, template_args=dict(code=code))
             if conditional and (code == 0) == (reader == "accepted"):
-                arm.dispatch(record_coverage, step, counter, counts)
+                arm.dispatch(record_prior if trial else record_coverage, step, counter, counts)
         b.switch(solve, arms[:2], selector=selector, default_region=arms[2],
                  lowering_mode="portable" if mode == "portable" else "auto")
-    sample_field("after")
+    if trial:
+        sample_field("trial", x)
+    sample_field("after", field)
     b.dispatch(consume, step, version, field, sample)
     b.observe(step, version, sample, name="read")
     b.dispatch(finish, step, version, sample, port("history", steps), port("readings", steps, ti.f32))

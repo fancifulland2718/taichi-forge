@@ -14,6 +14,9 @@ the prior cleanup before any command of the next step.
 The accepted/rejected readers save the pre-commit count only in matching
 arms after publication. The split mode gives the post-commit scan a new
 counter so the branch never sees its destination (requires --ratio).
+With --trial compare the tentative solution with the committed field after
+the decision. The selected arm reads the previous publication's high count
+before the trial scan reuses it. The last scan supplies the next decision.
 The ordered modes opt only raw counts out of exclusive submission on this
 single ordered stream. With ordered_high only the high count opts out,
 so a joint scan still writes an exclusive active count.
@@ -50,7 +53,7 @@ class Case:
                        ratio=a.ratio, joint=a.joint, fused=label == "fused",
                        fixed_thresholds=a.fixed_thresholds and label != "fused",
                        active_change=a.active_change, entry=a.entry, split_count=label == "split",
-                       ordered_counts=ordered.get(label))
+                       ordered_counts=ordered.get(label), trial=a.trial)
         start = perf_counter_ns()
         if label == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
@@ -151,6 +154,7 @@ def main():
     p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")
     p.add_argument("--ratio", action="store_true", help="Display the high fraction of active components")
     p.add_argument("--joint", action="store_true", help="Compute both ratio inputs in one range loop")
+    p.add_argument("--trial", action="store_true", help="Compare trial and published fields, carry the last count")
     p.add_argument("--reader", choices=("before", "after", "accepted", "rejected"))
     p.add_argument("--size", type=int, default=4096)
     p.add_argument("--budget", type=int, default=6)
@@ -165,6 +169,8 @@ def main():
         p.error("use an even size and positive counts")
     if {"block", "block_single", "block_wait"}.intersection(a.modes) and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
         p.error("block requires a single full CUDA block")
+    if a.trial and a.reader not in ("accepted", "rejected"):
+        p.error("--trial requires a conditional --reader")
     if "split" in a.modes and not a.ratio:
         p.error("split requires --ratio")
     if "fused" in a.modes and not a.ratio:
@@ -201,9 +207,13 @@ def main():
         read = dict(step=i, version=-code if code else i, sample=-1.0 if code else float(x[i % a.size]))
         before = dict(step=i, share=old_share) if a.ratio else dict(step=i, above=old)
         after = dict(step=i, share=share) if a.ratio else dict(step=i, above=total)
+        if a.trial:
+            trial_share = (10000 * totals[j]) // max(1, active[j])
+            before = dict(step=i, share=trial_share) if a.ratio else dict(step=i, above=totals[j])
         if a.active_change:
-            after["delta"] = active_count - old_active
-        expected.append(dict(before=before, after=after, read=read, done=dict(step=i + 1)))
+            after["delta"] = active_count - (active[j] if a.trial else old_active)
+        expected.append(dict(after=after, read=read, done=dict(step=i + 1)))
+        expected[-1]["trial" if a.trial else "before"] = before
         if a.entry:
             expected[-1]["entry"] = dict(step=i, version=-3, sample=-2.0)
 
