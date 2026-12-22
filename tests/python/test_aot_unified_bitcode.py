@@ -724,6 +724,58 @@ def test_unified_gpu_keeps_independent_ranges_out_of_layout_variants(tmp_path):
                 np.testing.assert_array_equal(y.to_numpy(), 3 - np.arange(b))
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_index_check_uses_current_extent_and_device_values(tmp_path):
+    from contextlib import ExitStack, closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    vec = ti.types.ndarray(ti.i32, 1)
+
+    @ti.kernel
+    def lookup(keys: vec, values: vec, result: vec):
+        for i in range(6):
+            k = keys[i]
+            result[i] = -1
+            if 0 <= k < values.shape[0]:
+                result[i] = values[k]
+
+    @ti.kernel
+    def mixed(keys: vec, values: vec, result: vec):
+        for i in range(6):
+            k = keys[i]
+            result[i] = -1
+            if 0 <= k < values.shape[0]:
+                result[i] = values[k] + values.shape[0]
+
+    source = ti.aot.Module(artifact_format="unified-bc-library")
+    source.add_kernel(lookup)
+    source.add_kernel(mixed)
+    path = tmp_path / "indices.tcm"
+    source.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(path) as module, ExitStack() as stack:
+        keys = stack.enter_context(closing(runtime.ndarray("i32", 6)))
+        result = stack.enter_context(closing(runtime.ndarray("i32", 6)))
+        for name in ("lookup", "mixed"):
+            kernel = module.kernel(name)
+            for step, n in enumerate((3, 7, 4, 3)):
+                values = stack.enter_context(closing(runtime.ndarray("i32", n)))
+                values.from_numpy(np.arange(n, dtype=np.int32) + 10 * step)
+                with ti.compile_profile() as profile, kernel.bind(keys, values, result).prepare(specialize=True) as call:
+                    for k in (np.array([-1, 0, 2, 3, 4, 6], np.int32), np.arange(n - 2, n + 4, dtype=np.int32)):
+                        keys.from_numpy(k)
+                        with closing(call.submit()) as ticket:
+                            ticket.wait()
+                        expected = np.where((k >= 0) & (k < n), k + 10 * step + (n if name == "mixed" else 0), -1)
+                        np.testing.assert_array_equal(result.to_numpy(), expected)
+                compiled = any(r["path"].endswith("cpp.compile.kernel")
+                               for r in profile.records(include_python=False))
+                limit = 3 if name == "mixed" else (1 if arch == "cuda" else 2)
+                assert compiled == (step < limit), (name, n)
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_unified_cuda_reuses_reverse_grid_without_reusing_gradients(tmp_path):
     from contextlib import ExitStack, closing

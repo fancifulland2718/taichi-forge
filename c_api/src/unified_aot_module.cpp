@@ -480,30 +480,76 @@ std::vector<int> shape_path(const ExternalTensorShapeAlongAxisStmt &extent) {
   return path;
 }
 
+// The index comes from device data, so the comparison must execute on
+// every invocation. Keep both operands live as in JIT. In particular, do
+// not turn a failed bounds check into a promise about the index.
+bool compares_loaded_index(Stmt *user, Stmt *extent) {
+  auto *op = user->cast<BinaryOpStmt>();
+  if (!op)
+    return false;
+  Stmt *index = nullptr;
+  if (op->rhs == extent &&
+      (op->op_type == BinaryOpType::cmp_lt || op->op_type == BinaryOpType::cmp_ge))
+    index = op->lhs;
+  if (op->lhs == extent &&
+      (op->op_type == BinaryOpType::cmp_gt || op->op_type == BinaryOpType::cmp_le))
+    index = op->rhs;
+  auto *load = index ? index->cast<GlobalLoadStmt>() : nullptr;
+  return load && load->src->is<ExternalPtrStmt>() &&
+         load->src->ret_type.ptr_removed() == PrimitiveType::i32;
+}
+
 // Different reads of the same ABI word may have different consumers,
 // including reads in nested blocks or introduced by an inlined helper.
-using DispatchPaths = std::set<std::vector<int>>;
+using RuntimePaths = std::set<std::vector<int>>;
 
 template <typename Observe>
-DispatchPaths collect_dispatch_paths(Block *root,
-                                     const std::set<Stmt *> &extents,
-                                     Observe observe) {
-  DispatchPaths paths;
-  for (auto *stmt : extents)
-    paths.insert(shape_path(*stmt->as<ExternalTensorShapeAlongAxisStmt>()));
+RuntimePaths collect_runtime_paths(Block *root,
+                                   const std::set<Stmt *> &dispatch,
+                                   bool allow_index_checks,
+                                   Observe observe) {
+  RuntimePaths paths, exact;
+  std::vector<ExternalTensorShapeAlongAxisStmt *> pending;
+  bool has_check = false;
   irpass::analysis::gather_statements(root, [&](Stmt *stmt) {
     observe(stmt);
-    if (paths.empty())
-      return false;
     if (auto *arg = stmt->cast<ArgLoadStmt>()) {
       if (!arg->is_ptr && arg->arg_id.size() > 1 && arg->ret_type == PrimitiveType::i32)
-        paths.erase(arg->arg_id);
+        exact.insert(arg->arg_id);
     } else if (auto *extent = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
-      if (!extents.count(stmt))
-        paths.erase(shape_path(*extent));
+      if (dispatch.count(stmt))
+        paths.insert(shape_path(*extent));
+      else
+        pending.push_back(extent);
+    } else if (allow_index_checks && !has_check) {
+      if (auto *op = stmt->cast<BinaryOpStmt>()) {
+        has_check = (op->lhs->is<ExternalTensorShapeAlongAxisStmt>() &&
+                     compares_loaded_index(op, op->lhs)) ||
+                    (op->rhs->is<ExternalTensorShapeAlongAxisStmt>() &&
+                     compares_loaded_index(op, op->rhs));
+      }
     }
     return false;
   });
+  // Build the full index only for a possible data-dependent check.
+  // Container operands (e.g. a nested loop bound) must also veto reuse.
+  StmtUseIndex uses;
+  for (auto *extent : pending) {
+    if (has_check && extent->axis == 0 && extent->arg_id.size() == 1) {
+      if (!uses.valid())
+        uses.rebuild(root);
+      const auto &users = uses.users(extent);
+      if (!users.empty() && std::all_of(users.begin(), users.end(), [&](Stmt *user) {
+            return compares_loaded_index(user, extent);
+          })) {
+        paths.insert(shape_path(*extent));
+        continue;
+      }
+    }
+    exact.insert(shape_path(*extent));
+  }
+  for (const auto &path : exact)
+    paths.erase(path);
   return paths;
 }
 
@@ -1047,11 +1093,9 @@ class UnifiedModule final : public aot::Module {
         bool needs_binding = false;
         auto source = read_generic(needs_binding);
         if (needs_binding)
-          return DispatchPaths{};
+          return RuntimePaths{};
         const auto extents = gpu_dispatch_extents(*source, cfg);
-        if (extents.empty())
-          return DispatchPaths{};
-        return collect_dispatch_paths(source->ir->as<Block>(), extents, [](Stmt *) {});
+        return collect_runtime_paths(source->ir->as<Block>(), extents, true, [](Stmt *) {});
       };
     }
     auto load_layouts = [this, read_generic, cfg] {
@@ -1266,8 +1310,9 @@ class UnifiedModule final : public aot::Module {
           note_descriptor(base->arg_id, base->is_grad);
         }
       };
-      const auto dispatch_paths =
-          collect_dispatch_paths(kernel->ir->as<Block>(), dispatch_extents, observe);
+      const auto runtime_paths = collect_runtime_paths(
+          kernel->ir->as<Block>(), dispatch_extents,
+          !cfg.debug && !needs_bound_device && absent.empty(), observe);
       // Texture extents and descriptor metadata are not ndarray shape facts.
       for (auto it = reads.begin(); it != reads.end();) {
         const auto &path = *it;
@@ -1296,10 +1341,10 @@ class UnifiedModule final : public aot::Module {
           extent_cuts_.erase(name);
       }
       // Preserve lazy materialization even when all shape reads are
-      // launch inputs. GPU tasks already evaluate them for each bound grid.
+      // launch inputs or compared against live data.
       const bool defer = needs_bound_device || !reads.empty() ||
                          !layout_reads.empty() || descriptor_reads_.count(name);
-      for (const auto &path : dispatch_paths) {
+      for (const auto &path : runtime_paths) {
         if (!arch_is_cpu(arch()))
           reads.erase(path);
         else
@@ -1355,7 +1400,7 @@ class UnifiedModule final : public aot::Module {
   std::atomic<bool> used_{false};
   std::map<std::string, std::set<std::vector<int>>> specialization_reads_;
   std::map<std::string, ExtentCuts> extent_cuts_;
-  std::map<std::string, std::function<DispatchPaths()>> pending_grids_;
+  std::map<std::string, std::function<RuntimePaths()>> pending_grids_;
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;
   std::map<std::string, std::set<std::vector<int>>> layout_reads_;
   std::map<std::string, std::set<std::vector<int>>> descriptor_reads_;
