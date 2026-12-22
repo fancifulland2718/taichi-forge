@@ -417,7 +417,7 @@ def torch_cuda_saved_group():
         yield group
 
 
-def _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges):
+def _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges, scratch):
     """Validate original byte ranges before substituting private compact buffers."""
     prog = impl.get_runtime().prog
     writes = []
@@ -448,8 +448,19 @@ def _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges):
     # Allocate on the consuming stream. Populate only after the stage waits
     # and any earlier commands in this batch have executed. Never cache data
     # across commands, even when the source wrapper and address are unchanged.
-    with torch.cuda.stream(default):
-        copies = {key: (src, torch.empty(src.shape, dtype=src.dtype, device=src.device)) for key, src in sources.items()}
+    # All kernels and copies execute in order on the same default stream.
+    # Reuse capacity within this batch, never between simultaneous inputs.
+    copies = {}
+    used = {}
+    for key, src in sources.items():
+        layout = (src.dtype, src.shape)
+        index = used.get(layout, 0)
+        used[layout] = index + 1
+        buffers = scratch.setdefault(layout, [])
+        if index == len(buffers):
+            with torch.cuda.stream(default):
+                buffers.append(torch.empty(src.shape, dtype=src.dtype, device=src.device))
+        copies[key] = (src, buffers[index])
     for i, (slot, value, shape) in enumerate(bindings):
         if slot in noncompact:
             bindings[i] = (slot, copies[id(value)][1], shape)
@@ -481,7 +492,7 @@ class _Layout:
             else:
                 raise TypeError(f"Unsupported Torch batch parameter {param.name}")
 
-    def prepare(self, kernel, args, device, default, torch, ranges, pack_inputs):
+    def prepare(self, kernel, args, device, default, torch, ranges, scratch):
         if len(args) != len(kernel.arguments):
             raise TypeError(f"Expected {len(kernel.arguments)} arguments, got {len(args)}")
         signature = []
@@ -500,7 +511,7 @@ class _Layout:
                 if value.layout != torch.strided or value.is_conj() or value.is_neg():
                     raise BufferError(f"Argument {index} must be a compact, untransformed Torch tensor")
                 if not value.is_contiguous():
-                    if not pack_inputs:
+                    if scratch is None:
                         raise BufferError(f"Argument {index} must be a compact, untransformed Torch tensor")
                     if noncompact is None:
                         noncompact = set()
@@ -538,7 +549,7 @@ class _Layout:
             raise TypeError("Torch batches require kernels without print")
         copies = ()
         if noncompact:
-            copies = _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges)
+            copies = _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges, scratch)
         context = compiled.make_launch_context()
         for slot, value, shape in bindings:
             if shape is None:
@@ -605,6 +616,7 @@ def _launch_batch(commands, pipeline, pack_inputs):
         return 0 if pack_inputs else None
     prog, device, caller, default = _streams()
     pending = []
+    scratch = {} if pack_inputs else None
     ranges = [] if pipeline is not None else None
     for function, args in commands:
         if not getattr(function, "_is_wrapped_kernel", False) or function._is_classkernel:
@@ -615,7 +627,7 @@ def _launch_batch(commands, pipeline, pack_inputs):
         layout = kernel._torch_batch_layout
         if layout is None:
             layout = kernel._torch_batch_layout = _Layout(kernel)
-        pending.append(layout.prepare(kernel, args, device, default, torch, ranges, pack_inputs))
+        pending.append(layout.prepare(kernel, args, device, default, torch, ranges, scratch))
     config, caps = prog.config(), prog.get_device_caps()
     order = _handoff(caller, default) if pipeline is None else pipeline._stage(default, ranges)
     packed_bytes = 0

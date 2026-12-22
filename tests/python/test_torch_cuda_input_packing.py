@@ -24,8 +24,12 @@ def test_input_packing_sees_prior_commands_and_counts_actual_copies():
             a[i] = value
 
     @ti.kernel
-    def add(scale: ti.template(), a: ti.types.ndarray(ti.f32, 1), b: ti.types.ndarray(ti.f32, 1),
-            dst: ti.types.ndarray(ti.f32, 1)):
+    def add(
+        scale: ti.template(),
+        a: ti.types.ndarray(ti.f32, 1),
+        b: ti.types.ndarray(ti.f32, 1),
+        dst: ti.types.ndarray(ti.f32, 1),
+    ):
         for i in dst:
             dst[i] = scale * a[i] + b[i]
 
@@ -144,6 +148,33 @@ def test_pipeline_packs_after_last_writer_and_keeps_backward_input_protected():
     torch.testing.assert_close(out, torch.full_like(out, 6))
     torch.testing.assert_close(grad[:, 0], torch.full_like(tail, 2))
     torch.testing.assert_close(grad[:, 1], torch.full_like(tail, 4))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_packing_reuses_storage_across_commands_but_preserves_distinct_operands(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def combine(a: ti.types.ndarray(ti.f32, 1), b: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
+        for i in out:
+            out[i] += 2 * a[i] - b[i]
+
+    x = torch.arange(128, dtype=torch.float32, device="cuda")
+    left, right = x[::2], x[1::2]
+    out = torch.zeros_like(left)
+    addresses = []
+    original = torch.Tensor.copy_
+
+    def trace(dst, src, *args, **kwargs):
+        if src is left or src is right:
+            addresses.append(dst.data_ptr())
+        return original(dst, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", trace)
+    ops = [(combine, (left, right, out)), (combine, (right, left, out))] * 8
+    assert ti.interop.launch_torch_batch(ops, pack_inputs=True) == 16 * x.nbytes
+    assert len(addresses) == 32 and len(set(addresses)) == 2
+    torch.testing.assert_close(out, 8 * (left + right))
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
