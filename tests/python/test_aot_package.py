@@ -10704,9 +10704,18 @@ def cap(x):
     if local:
         source = source.replace("return ti.min(x, LIMIT)", "scaled = x * LIMIT\n    return ti.min(scaled, LIMIT)")
     cache = tmp_path / "cache"
-    for label, use, limit in (("seed", False, 1.0), ("add", True, 1.0), ("edit", True, 0.25),
-                              ("remove", False, 0.25)):
-        text = source.replace("LIMIT", str(limit)).replace("TERM", "cap(3.0)" if use else "3.0")
+    stages = [("seed", False, 1.0), ("add", True, 1.0), ("edit", True, 0.25), ("remove", False, 0.25)]
+    if local:
+        # The retained caller was built at 1.0. Reintroduce the recorded
+        # caller at a different coefficient, then restore the original value.
+        # Both must follow further edits even when only one needs redirection.
+        stages += [("rejoin", True, 0.25), ("restore", True, 1.0), ("again", True, 0.75),
+                   ("integer", True, 0.75)]
+    for label, use, limit in stages:
+        text = source.replace("TERM", "cap(3.0)" if use else "3.0")
+        if label == "integer":
+            text = text.replace("return ti.min(scaled, LIMIT)", "return ti.cast(ti.min(scaled, LIMIT), ti.i32)")
+        text = text.replace("LIMIT", str(limit))
         (src / (name + ".py")).write_text(text)
         dest = tmp_path / label
         try:
@@ -10715,7 +10724,12 @@ def cap(x):
         finally:
             sys.modules.pop(name, None)
         stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
-        if label == "edit":
+        if label == "integer":
+            assert set(stats["rebuilt_kernels"]) == {name + ".Model.step", name + ".Model.unrelated"}
+            # Both calls must be recaptured. Their loops differ only in
+            # field binding, so a single new native root can serve both.
+            assert stats["unified_root_emissions"] == stats["unified_root_reuses"] == 1
+        elif label in ("edit", "restore", "again"):
             assert stats["value_function_emissions"] == 1 and stats["unified_root_emissions"] == 0
         elif label != "seed":
             assert stats["rebuilt_kernel"] == name + ".Model.step"
@@ -10724,9 +10738,13 @@ def cap(x):
             model = package.host.Model(4)
             copy, = model.checkpoint.copies
             assert copy.source is model.values
+            copy.save()
             model.step()
             model.unrelated()
-            assert model.values[0] == (limit if use else 3.0) and model.unused[0] == limit
+            expected = int(limit) if label == "integer" else limit
+            assert model.values[0] == (expected if use else 3.0) and model.unused[0] == expected
+            copy.restore()
+            assert model.values[0] == 0.0 and model.unused[0] == expected
 
 
 def test_unrecorded_caller_can_use_unchanged_recorded_formula(tmp_path, monkeypatch, capfd):
