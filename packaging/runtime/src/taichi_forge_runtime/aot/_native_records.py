@@ -51,3 +51,38 @@ def unit_records(archive, index, replacements):
         for key in variants.values():
             units[key] = "value_functions/" + key + ".bc"
     return units, records
+
+
+def pack_imports(roots, imports):
+    """Each native root owns a set of imported units, even across entry aliases."""
+    ordered = sorted(set(roots.values()))
+    keys = sorted({key for root in ordered for key in imports.get(root, ())})
+    ids = {key: n for n, key in enumerate(keys)}
+    # Missing capture evidence must be distinguishable from a known leaf.
+    return dict(units=keys, roots=[sorted({ids[key] for key in imports[root]}) if root in imports else None
+                                  for root in ordered])
+
+
+def read_imports(archive, roots):
+    import json
+
+    if "unit_imports.json" not in archive.NameToInfo:
+        return {}
+    table = json.loads(archive.read("unit_imports.json"))
+    ordered = sorted(set(roots.values()))
+    if not isinstance(table, dict) or set(table) != {"units", "roots"}:
+        raise ValueError("Invalid native import table")
+    units, rows = table["units"], table["roots"]
+    if (not isinstance(rows, list) or len(rows) != len(ordered) or not isinstance(units, list)
+            or any(not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key)
+                   for key in units) or units != sorted(set(units))):
+        raise ValueError("Invalid native import inventory")
+    result = {}
+    for unit, row in zip(ordered, rows):
+        if row is None:
+            continue
+        if (not isinstance(row, list) or any(type(i) is not int or not 0 <= i < len(units) for i in row)
+                or row != sorted(set(row))):
+            raise ValueError("Invalid native import references")
+        result[unit] = tuple(units[i] for i in row)
+    return result

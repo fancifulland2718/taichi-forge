@@ -491,9 +491,19 @@ class IndexedLibrary:
         central directory. These are code locations, not a runnable slice.
         """
         variants = self.implementations(definition, owner=owner, symbol=symbol)
-        units, records = self._native[3]
+        (units, records), imports = self._native[3:]
         needed = {row["unit"] for row in variants.values()}
-        needed.update(call["selected"] for row in variants.values() for call in row["calls"])
+        dependencies, unindexed = {}, []
+        for name, row in variants.items():
+            active = {call["original"]: call["selected"] for call in row["calls"]}
+            original = imports.get(row["unit"])
+            if original is None:
+                # Older distributions can still describe individual typed
+                # calls. Never infer a complete dependency set from them.
+                unindexed.append(name)
+                original = active
+            dependencies[name] = sorted({active.get(key, key) for key in original} | set(active.values()))
+            needed.update(dependencies[name])
         locations = {key: units.get(key, "code_units/" + key + ".bc") for key in sorted(needed)}
         selected = {}
         for name in locations.values():
@@ -501,7 +511,7 @@ class IndexedLibrary:
                 raise ValueError("Missing implementation record: " + name)
             offset, size = records[name]
             selected[name] = dict(offset=offset, size=size)
-        return dict(units=locations, records=selected)
+        return dict(units=locations, records=selected, imports=dependencies, unindexed=unindexed)
 
     def trace(self, definition, target, *, owner=None, symbol=None):
         """Trace entry choices without importing Host modules or preparing code."""
@@ -554,16 +564,16 @@ class IndexedLibrary:
             with zipfile.ZipFile(stream) as archive:
                 def read(name):
                     return _object(archive.read(name)) if name in archive.NameToInfo else {}
-                from ._native_records import unit_records
+                from ._native_records import read_imports, unit_records
 
                 index = read("unified_llvm.json")
                 overrides = read("value_implementations.json")
                 return (index["entries"], read("value_routes.json"), overrides,
-                        unit_records(archive, index, overrides))
+                        unit_records(archive, index, overrides), read_imports(archive, index["entries"]))
 
     @cached_property
     def _calls(self):
-        _, routes, overrides, _ = self._native
+        routes, overrides = self._native[1:3]
         by_entry, by_helper = {}, {}
         for helper, signatures in routes.items():
             for signature, units in signatures.items():
@@ -601,7 +611,7 @@ class IndexedLibrary:
             if symbol not in symbols:
                 raise KeyError((definition, symbol))
             symbols = {symbol}
-        entries, _, _, _ = self._native
+        entries = self._native[0]
         calls, _ = self._calls
         return {symbol: dict(unit=entries[symbol], calls=deepcopy(calls.get(symbol, [])))
                 for symbol in sorted(symbols)}

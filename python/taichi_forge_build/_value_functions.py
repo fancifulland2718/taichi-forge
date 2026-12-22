@@ -11,7 +11,8 @@ from pathlib import Path
 from ._sealed_callers import _payload
 
 
-def value_function_index(records, manifest, exclusions=None, *, dependency_rows=None, prior_rows=None):
+def value_function_index(records, manifest, exclusions=None, *, dependency_rows=None, prior_rows=None,
+                         root_imports=None):
     """Record typed outlined uses at publication. Missing or inlined uses need their callers."""
     from taichi_forge_runtime.aot._package_manifest import decode_manifest
 
@@ -30,7 +31,12 @@ def value_function_index(records, manifest, exclusions=None, *, dependency_rows=
                     continue
                 payload = _payload(record)
                 facts = payload[2 if capture else 1]
-                imports = json.loads(payload[0])["imports"] if capture else None
+                native = json.loads(payload[0]) if capture else None
+                imports = native["imports"] if capture else None
+                if capture and root_imports is not None:
+                    unit = native["unit"]
+                    if root_imports.setdefault(unit, imports) != imports:
+                        raise ValueError("Conflicting imports for native root " + unit)
                 # Reuse this decode for the first incremental edit as well.
                 if dependency_rows is not None:
                     key = dependency_key(symbol, record, capture)

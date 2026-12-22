@@ -257,6 +257,7 @@ def _worker(request):
             raise
         if log:
             log.stage("record producer results and retire compiler")
+        root_imports = {}
         if cache is not None and cache.object_context is not None:
             counts = compilation.module._aot_builder._streaming_export_statistics()
             counts.update(preflight_seconds=preflight - start, compile_and_seal_seconds=time.perf_counter() - preflight)
@@ -285,7 +286,9 @@ def _worker(request):
                 record = compilation.module._aot_builder._build_object_key(symbol, None)
                 if not record:
                     break
-                native_imports.update(json.loads(record)["imports"])
+                native = json.loads(record)
+                native_imports.update(native["imports"])
+                root_imports[native["unit"]] = native["imports"]
             else:
                 declarations["uncaptured_imports"] = sorted(native_imports)
             (directory.parent / "portable-declarations.json").write_bytes(_bytes(declarations))
@@ -302,16 +305,28 @@ def _worker(request):
         dependency_rows = {} if selection is None else None
         prior_rows = load_dependency_rows(Path(cache_dir) / "unified", previous) if selection is None else None
         value_routes = value_function_index(declarations, manifest, exclusions,
-                                            dependency_rows=dependency_rows, prior_rows=prior_rows)
+                                            dependency_rows=dependency_rows, prior_rows=prior_rows,
+                                            root_imports=root_imports)
         if dependency_rows is not None:
             rows_digest = write_dependency_rows(directory.parent, dependency_rows)
         del prior_rows, dependency_rows
+    retained = None
     if projection.reused:
         destination = projection.staging / "code.tcm"
         with zipfile.ZipFile(destination) as archive:
             stored = json.loads(archive.read("value_routes.json")) if "value_routes.json" in archive.namelist() else {}
             selected = (json.loads(archive.read("value_implementations.json")) if stored else {})
-        if stored != value_routes or selected:
+            from taichi_forge_runtime.aot._native_records import read_imports
+
+            index = json.loads(archive.read("unified_llvm.json"))
+            entries = index["entries"]
+            published = read_imports(archive, entries)
+            requested = {key: tuple(sorted(set(root_imports[key]))) for key in set(entries.values()) if key in root_imports}
+        if stored != value_routes or selected or published != requested:
+            # The link receipt already proved identical contract inputs, so
+            # finish() skipped encoding them. Preserve the actual members
+            # when only the call or import inventory needs refreshing.
+            retained = ((name, path.removeprefix("records/")) for name, path in index["members"].items())
             destination.replace(directory.parent / "baseline.tcm")
             projection.reused = False
     if not projection.reused:
@@ -326,8 +341,9 @@ def _worker(request):
             roots = {row["key"]: row["value"] for row in rows}
             if len(roots) != len(rows) or (not roots and (selection is None or manifest["entries"])):
                 raise ValueError("Invalid unified LLVM entry table")
-            _write_library(archive, baseline, roots, _module_members(module, manifest, documents),
-                           directory.parent / "bodies", manifest, value_routes=value_routes)
+            records = retained if retained is not None else _module_members(module, manifest, documents)
+            _write_library(archive, baseline, roots, records,
+                           directory.parent / "bodies", manifest, value_routes=value_routes, root_imports=root_imports)
     elif log:
         log.write("reused complete code.tcm")
     if log:
@@ -484,7 +500,8 @@ class _CompressedMembers:
         target.start_dir = target.fp.tell()
 
 
-def _write_library(archive, baseline, roots, records, directory, manifest, *, value_bindings=(), value_routes=None, implementations=None):
+def _write_library(archive, baseline, roots, records, directory, manifest, *, value_bindings=(),
+                   value_routes=None, implementations=None, root_imports=None):
     """Link logical records and numerical units in the same order for full and partial builds."""
     members = {}
     written = set()
@@ -514,6 +531,10 @@ def _write_library(archive, baseline, roots, records, directory, manifest, *, va
             raise ValueError("Cannot mix legacy and fixed unified helper bindings")
         index.update(version=5, unit_blocks=blocks)
         _write_member(archive, "value_routes.json", _bytes(value_routes, sort_keys=True))
+    if root_imports:
+        from taichi_forge_runtime.aot._native_records import pack_imports
+
+        _write_member(archive, "unit_imports.json", _bytes(pack_imports(roots, root_imports)))
     _write_member(archive, "unified_llvm.json", _bytes(index))
     if value_routes:
         from taichi_forge_build._value_functions import write_implementations

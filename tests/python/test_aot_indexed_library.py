@@ -479,6 +479,9 @@ def test_direct_indexed_updates_do_not_rebuild_untouched_definitions(tmp_path, m
         reader = IndexedLibrary(tmp_path / label)
         impl, = reader.implementations("direct_indexed.first").values()
         call, = impl["calls"]
+        locations = reader.storage("direct_indexed.first")
+        assert not locations["unindexed"]
+        assert set(locations["units"]) == {impl["unit"], call["selected"]}
         return call["selected"]
 
     assert selected("helper") == selected("withdraw") != selected("seed")
@@ -720,6 +723,7 @@ def test_indexed_storage_and_relink_share_record_ranges(tmp_path, monkeypatch):
     reader = IndexedLibrary(target)
     layout = reader.storage("common")
     chosen = reader.storage("common", symbol="b")
+    assert chosen["unindexed"] == ["b"]
     assert set(chosen["units"]) == {b, body}
     assert chosen["records"] == layout["records"]
     assert layout["units"][a] == layout["units"][b] == block_name(group)
@@ -743,3 +747,36 @@ def test_indexed_storage_and_relink_share_record_ranges(tmp_path, monkeypatch):
         linker.copy_retained(dst, src.namelist())
         assert positions == [0]
     assert (tmp_path / "new.tcm").read_bytes() == original
+
+
+
+def test_native_imports_include_untyped_units_and_distinguish_unknown_roots(tmp_path):
+    from taichi_forge_runtime.aot._native_records import pack_imports
+
+    source, doc = _library(tmp_path)
+    a, b, original, other, replacement = (digit * 64 for digit in "abcde")
+    entries = {"a": a, "b": b}
+    imports = pack_imports(entries, {a: [other, original], b: []})
+    code = source / "code.tcm"
+
+    def publish(label):
+        with zipfile.ZipFile(code, "w") as z:
+            z.writestr("unified_llvm.json", json.dumps(dict(entries=entries)))
+            z.writestr("unit_imports.json", json.dumps(imports))
+            z.writestr("value_routes.json", json.dumps({"f": {"i32": {original: ["a"]}}}))
+            z.writestr("value_implementations.json", json.dumps({"f": {"i32": replacement}}))
+            z.writestr("value_functions/" + replacement + ".bc", b"replacement")
+            for key in (a, b, other, original):
+                z.writestr("code_units/" + key + ".bc", key.encode())
+        doc["tcm_sha256"] = hashlib.sha256(code.read_bytes()).hexdigest()
+        (source / "package.json").write_text(json.dumps(doc))
+        publish_indexed_library(source, tmp_path / label)
+        return IndexedLibrary(tmp_path / label)
+
+    layout = publish("valid").storage("common")
+    assert layout["imports"] == {"a": [other, replacement], "b": []}
+    assert set(layout["units"]) == {a, b, other, replacement}
+    assert not layout["unindexed"]
+    imports["roots"][0] = [-1]
+    with pytest.raises(ValueError, match="native import"):
+        publish("bad").storage("common")

@@ -409,8 +409,17 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             merge_routes(routes, removed | new_symbols, current_routes, new_symbols, implementations,
                          sealed=getattr(part, "sealed_call_sites", (None, {})))
             part.linked_value_types = value_types(routes)
+        from taichi_forge_runtime.aot._native_records import read_imports
+
+        # Retain native-only accessors. New and replaced roots must come from
+        # the incoming slice, even when an entry keeps the same symbol.
+        imports = read_imports(old.archive.source, index["entries"])
+        for symbol, unit in roots.items():
+            source = current_deps if symbol in new_symbols else deps
+            if symbol in source["imports"]:
+                imports[unit] = source["imports"][symbol]
         linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings,
-                              value_routes=routes, implementations=implementations)
+                              value_routes=routes, implementations=implementations, root_imports=imports)
 
 
 def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=(), additions=()):
