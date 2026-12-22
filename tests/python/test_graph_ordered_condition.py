@@ -380,3 +380,60 @@ def test_ordered_probe_needs_unconditional_matching_argument(source):
     assert args["checks"][None] == 1 and args["result"][None] == 0
     assert g.submit(args).observations()["observation"]["score"] == (1 if source == "same_name" else 6)
     g.close()
+
+
+@pytest.mark.parametrize("redeclare", [False, True])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_ordered_idle_tail_preserves_late_alias_and_diagnostics(redeclare):
+    b = ti.graph.GraphBuilder()
+    x, checks, status, result = [
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("x", "checks", "status", "result")
+    ]
+    pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
+    score = b.private_ndarray("score", ti.i32, ())
+    cond, check, body, yes = [b.create_sequential() for _ in range(4)]
+    check.dispatch(evaluate_active, x, pred, checks, status)
+    body.dispatch(advance, x)
+    cond.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
+                    carried_state=(x,), max_iterations=2)
+    yes.dispatch(set_case, result, template_args=dict(delta=10))
+    b.if_then_else(cond, yes, predicate=x)
+    b.dispatch(advance, x)
+    b.dispatch(compute_score, status, score)
+    b.observe(x, score, name="before")
+    b.dispatch(use_old_flag, result, checks)
+    target = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0) if redeclare else x
+    b.dispatch(advance, target)
+    b.observe(x, checks, result, name="after")
+    g = b.compile()
+    members, tail = g._spec._idle_tail
+    assert len(members) == (0 if redeclare else 2)
+    held = []
+    for sample, alias, telemetry in ((True, False, False), (False, True, False), (False, False, False),
+                                     (False, True, "summary"), (True, True, False)):
+        a = frame(4)
+        a["result"] = ti.ndarray(ti.i32, shape=())
+        a["result"].fill(0)
+        args = dict(a, result=a["x"]) if alias else a
+        ticket = g.submit(g.bind(args), observations=sample, telemetry=telemetry)
+        ticket.wait()
+        # With aliasing, the second segment must see the first decrement.
+        after = dict(x=10, checks=14, result=10) if alias else dict(x=0, checks=13, result=10)
+        assert all(args[key][None] == value for key, value in after.items())
+        if sample:
+            held.append((ticket, dict(before=dict(x=11 if alias else 1, score=3), after=after)))
+        elif telemetry:
+            assert ticket.telemetry().regions[0].logical_iterations == 2
+            assert not g._instance._executable.last_skipped
+        elif not redeclare:
+            assert tail.dispatch_count == 3
+            report = g.execution_stats()
+            assert sum(segment.persistent_argument_bytes for segment in report.segments) <= report.memory.persistent_bytes
+            for member in members:
+                stats = g._instance._segment_stats(member, False)
+                assert not stats["diagnostics_counters_complete"]
+                assert stats["known_compiled_dispatches"] != stats["variant_physical_dispatches"]
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected

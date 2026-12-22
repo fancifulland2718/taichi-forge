@@ -6628,6 +6628,52 @@ def _optional_control_segments(spec):
     return variants
 
 
+def _vulkan_idle_tail(spec, variants):
+    # Only the final top-level run after an ordered decision. Re-record
+    # existing dispatches in place without fusion or crossing control.
+    if not variants or impl.current_cfg().arch != _ti_core.Arch.vulkan:
+        return (), None
+    members = []
+    for node in reversed(spec.nodes):
+        if isinstance(node, _CompiledObservationGraphNode):
+            continue
+        if not isinstance(node, _CompiledCGraphNode):
+            if not getattr(node, "_ordered_condition", ()):
+                return (), None
+            break
+        payload = variants.get(node, node)
+        if payload is not None:
+            if payload.fixed_runtime_args or not _plain_snapshot_segment(payload):
+                return (), None
+            members.append(node)
+    else:
+        return (), None
+    if len(members) < 2 or not any(node in variants for node in members):
+        return (), None
+    members.reverse()
+    arguments = {}
+    commands = []
+    for node in members:
+        payload = variants.get(node, node)
+        effects = _recording_dispatch_ir_nodes(payload, payload.dispatch_count)
+        for dispatch, ir in zip(payload.recording_dispatches, effects):
+            if not isinstance(ir, DispatchNode):
+                return (), None
+            for arg in dispatch.args:
+                if arguments.setdefault(arg.name, arg) is not arg:
+                    return (), None
+            commands.append((dispatch, ir))
+    builder = _new_runtime_graph_builder(())
+    for dispatch, ir in commands:
+        builder.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
+    combined = _CompiledCGraphNode(
+        builder.compile(), len(commands), arguments.keys(),
+        SequentialRegion(tuple(ir for _, ir in commands), name="idle_tail"),
+        recording_dispatches=tuple(d for d, _ in commands),
+    )
+    return tuple(members), combined
+
+
 def _record_snapshot(capture, node, reserved, index):
     """Record the existing pack kernels with collision-free private names."""
     remap = dict(node._pack_inputs)
@@ -13173,6 +13219,7 @@ class _GraphSpec:
         self.temporary_actions = _merge_temporary_actions(self.nodes)
         self._temporary_binding_cache = {}
         self._snapshot_payloads = None
+        self._idle_tail = (), None
         self._fresh_snapshot_outputs = set()
         # Mutable compatibility dictionaries still need a fresh owner check on
         # every replay. The cache skips only the exhaustive layout/alias proof
@@ -14703,6 +14750,8 @@ class _GraphSpec:
     def invalidate_runtime(self, preserve_executables=False):
         self._temporary_binding_cache.clear()
         self._memory_recipe_binding_cache.clear()
+        if self._idle_tail[1] is not None:
+            self._idle_tail[1].invalidate_runtime(preserve_executables=preserve_executables)
         if self._snapshot_payloads:
             for payload in self._snapshot_payloads.values():
                 if payload is not None:
@@ -15120,7 +15169,9 @@ class _GraphExecutable:
         # invalidation; each WHILE owns both standalone and region caches.
         # As with the original nodes, the spec owns the alternate JIT caches.
         if spec._snapshot_payloads is None:
-            spec._snapshot_payloads = _optional_control_segments(spec)
+            variants = _optional_control_segments(spec)
+            spec._idle_tail = _vulkan_idle_tail(spec, variants)
+            spec._snapshot_payloads = variants
         optional = self._optional_segments = spec._snapshot_payloads
         self.last_skipped = ()
         self.last_regions = ()
@@ -15149,6 +15200,9 @@ class _GraphExecutable:
             elif self._cuda_submission_regions:
                 self._idle_regions = self._without_snapshots(self._cuda_submission_regions)
             else:
+                members, tail = spec._idle_tail
+                if tail is not None:
+                    retained = (*retained[:-len(members)], tail)
                 self._idle_steps = self._build_submission_steps(retained)
 
     def prepare_probe_region(self):
@@ -15718,10 +15772,32 @@ class _GraphInstance:
     def _segment_stats(self, node, diagnostic):
         stats = node._selected_stats(diagnostic)
         variants = self.spec._snapshot_payloads
-        if not variants or (payload := variants.get(node)) is None:
+        if not variants:
+            return stats
+        members, tail = self.spec._idle_tail
+        idle = self._executable is not None and bool(self._executable.last_skipped)
+        if node in members:
+            # Charge the shared cache once. Keep logical segment positions
+            # without attributing aggregate task counts to individual runs.
+            owner = node is members[0]
+            if not idle:
+                if owner:
+                    node._include_other_cache(stats, tail._selected_stats(diagnostic))
+                stats["snapshot_producer_skips"] = 0
+                return stats
+            shared = tail._selected_stats(diagnostic)
+            if not owner:
+                shared = dict(_empty_backend_stats(), backend=shared["backend"], last_path=shared["last_path"],
+                              last_fallback_reason=shared["last_fallback_reason"])
+            shared["diagnostics_counters_complete"] = False
+            payload = variants.get(node, node)
+            shared["snapshot_producer_skips"] = node.dispatch_count - payload.dispatch_count
+            shared["variant_physical_dispatches"] = payload.physical_dispatch_count
+            return node._include_other_cache(shared, stats)
+        payload = variants.get(node)
+        if payload is None:
             return stats
         other = payload._selected_stats(diagnostic)
-        idle = self._executable is not None and node in self._executable.last_skipped
         if idle:
             stats, other = other, stats
         stats["snapshot_producer_skips"] = node.dispatch_count - payload.dispatch_count if idle else 0
