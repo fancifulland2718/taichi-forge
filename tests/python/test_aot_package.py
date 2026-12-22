@@ -10291,14 +10291,7 @@ class Model:
 '''
 
 
-@pytest.mark.parametrize("write_input", [False, True])
-@pytest.mark.parametrize("vector", [False, True])
-def test_unified_recording_preserves_value_call_write_set(tmp_path, monkeypatch, write_input, vector):
-    src = tmp_path / "src"
-    src.mkdir()
-    monkeypatch.syspath_prepend(str(src))
-    name = "recorded_values"
-    monkeypatch.delitem(sys.modules, name, raising=False)
+def _recorded_value_source(write_input, vector):
     source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
 @ti.func
 def cap(x):
@@ -10322,7 +10315,18 @@ def cap(x):
         body += "\n            self.mutate(i)"
         source = source.replace("def update(self, i):", "def mutate(self, i):").replace(
             "self.values[i] += 1", "self.unused[i] += 1")
-    (src / (name + ".py")).write_text(source.replace("self.update(i)", body))
+    return source.replace("self.update(i)", body)
+
+
+@pytest.mark.parametrize("write_input", [False, True])
+@pytest.mark.parametrize("vector", [False, True])
+def test_unified_recording_preserves_value_call_write_set(tmp_path, monkeypatch, write_input, vector):
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    name = "recorded_values"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    (src / (name + ".py")).write_text(_recorded_value_source(write_input, vector))
     dest = tmp_path / "out"
 
     def check(model):
@@ -10351,6 +10355,45 @@ def cap(x):
         sys.modules.pop(name, None)
     with Runtime("cpu") as rt, load_package(rt, dest) as package:
         check(package.host.Model(5))
+
+
+def test_indexed_recording_invalidates_value_call_proof(tmp_path):
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    name = "recorded_projection"
+    src = tmp_path / "src"
+    src.mkdir()
+    cache = tmp_path / "cache"
+    pure = _recorded_value_source(write_input=False, vector=True)
+    # Leave the caller, ABI and observed positive input unchanged. Another
+    # input may now draw a random number, so the old proof must not survive.
+    opaque = pure.replace("    length = v.norm()", """    length = v.norm()
+    if v[0] < 0.0:
+        length += ti.random(ti.f32)""")
+
+    def build(label, source, index):
+        (src / (name + ".py")).write_text(source)
+        out = tmp_path / label
+        export_indexed_library([name], out, source_root=src, arch=["x64"], build_cache=index,
+                               distribution=dict(name=name, default=name, exports=[name]))
+        with Runtime("cpu") as rt, load_package(rt, out) as package:
+            model = package.host.Model(5)
+            expected = [model.values, model.unused] if source == opaque else [model.values]
+            copies = model.checkpoint.copies
+            assert len(copies) == len(expected)
+            assert {id(c.source) for c in copies} == set(map(id, expected))
+            model.unused[0] = 0.5
+            model.step()
+            assert model.values[0] == 1.5 and model.unused[0] == 0.5
+        return open_indexed_library(out).document
+
+    original = build("original", pure, cache)
+    changed = build("changed", opaque, cache)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["rebuilt_kernels"] == [name + ".Model.step"]
+    assert changed == build("cold", opaque, tmp_path / "fresh")
+    assert original == build("restored", pure, cache)
 
 
 def test_replacing_recording_recomputes_package_version(tmp_path):
