@@ -409,8 +409,8 @@ checks its version before sampling.
 Eligible Vulkan and CUDA JIT recordings can consider each definition
 independently with straight-line kernels, loops or ordered solve conditions.
 An ordered decision must leave this scalar untouched throughout its checks,
-loops and arms. Each count must fully overwrite that
-scalar unconditionally, without other writes or side effects. Unsampled
+loops and arms. Each count must fully overwrite its private
+outputs unconditionally, without other side effects. Unsampled
 steps can omit both display counts. Saving the first count on device
 before overwriting it keeps that reduction live. A read of the preceding
 invocation's count or a possible use in an arm prevents this split.
@@ -438,6 +438,40 @@ and slot count stay unchanged. Reading the packet does not release a
 busy scalar. Reuse and close respect its separate completion. Compare
 with `late`, which disables this first allocation on unsampled steps.
 Check recording memory and tail waits alongside whole-step time.
+
+### Display a ratio and keep a raw count on device
+
+Count field components above two thresholds. Display the high count
+as a fraction of the low count in basis points, using zero for an empty
+field. Observe just the ratio. Reuse the same private scalars before and
+after a conditional commit. An unsampled step can omit four reductions
+and two conversions. Saving the post-commit high count on device keeps
+that reduction. If one pass produces both counts, either live output
+keeps the entire pass.
+
+Graph checks every reader of each definition, including consumers
+restored for public argument validation. All outputs must be distinct
+private scalars fully overwritten before use. Partial writes, visible
+side effects and unknown access prevent this optimization.
+
+A subsequent device loop can use a count to find the median distance
+before the same address holds a display rank. For eligible non-nested
+loops, Graph checks the entry condition and all possible body and check
+reads, even on zero trips. A read keeps its input producer live. On CUDA
+this proof leaves the loop's captured addresses unchanged. Adding a
+device rank reader with `--record-rank` keeps the second reduction too.
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --ratio --modes direct pair guarded_single guarded fused
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --joint --reader after --modes direct pair guarded_single guarded fused
+python benchmarks/graph_frontier_cadence_bench.py --arch cuda --median-rank --result-only --cadence burst
+```
+
+`--joint` counts both thresholds in one loop. The `fused` pair also
+computes the fraction in that kernel. The `omitted` field counts automatic
+dispatch omissions on the final unsampled verification step, outside the
+timing window. Compare whole steps with matching readers and display
+cadence. Check first use and cache residency separately.
 
 ### Comparing CUDA schedules with one loop definition
 
