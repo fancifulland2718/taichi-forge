@@ -57,6 +57,7 @@ def capabilities():
         "saved_group_protection": True,
         "saved_group_snapshot": True,
         "saved_group_workspace": True,
+        "saved_workspace": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1330,6 +1331,74 @@ def _snapshot_buffers(snapshot, prog, device, torch, *, allow_views=False):
     # A caller may rebind its wrapper or finish a deferred read while the
     # policy is active. Pin the selected allocations only through forward.
     return tuple(tensor.detach() for tensor in buffers)
+
+
+class _WorkspaceAnchor(bytearray):
+    """One byte of host storage. Its buffer owner holds the opaque lease."""
+
+
+class _SavedWorkspace:
+    def __init__(self, anchor, marker):
+        self._anchor = ref(anchor)
+        self._address = marker.data_ptr()
+        self._generation = impl.runtime_generation()
+
+    def unpack(self, ctx):
+        """Return (workspace, saved_tensors) during this function's backward."""
+        import torch
+
+        if self._generation != impl.runtime_generation():
+            raise RuntimeError("Saved workspace belongs to another Forge runtime")
+        _streams()
+        # Always go through Torch, including on retained backward. This checks
+        # input versions and rejects a second backward after graph release.
+        saved = ctx.saved_tensors
+        anchor = self._anchor()
+        marker = saved[-1] if saved else None
+        if (
+            anchor is None
+            or not isinstance(marker, torch.Tensor)
+            or marker.device.type != "cpu"
+            or marker.dtype != torch.uint8
+            or marker.shape != (1,)
+            or marker.data_ptr() != self._address
+        ):
+            raise RuntimeError("Saved workspace requires the original context and storage-preserving CPU save hooks")
+        return anchor.workspace, saved[:-1]
+
+
+def torch_cuda_save_workspace(ctx, workspace, *tensors):
+    """Save an opaque workspace lease alongside a custom Function's tensors.
+
+    In eager forward assign the returned handle to ctx instead of calling
+    save_for_backward separately. In backward use handle.unpack(ctx). The
+    handle is weak: a retained graph keeps the lease, while releasing the
+    saves can return it even if the output tensor is still alive.
+
+    The lease must not reference this graph or its outputs. Save tensors
+    explicitly for version checks. Use ordinary saves or hooks preserving
+    the one-byte CPU marker's storage (including Forge save hooks). Keep
+    workspace reads ordered with subsequent reuse, including on failure.
+    This manages Python lifetime only, without any CUDA completion signal.
+    """
+    import torch
+
+    _, device, _, _ = _streams()
+    if not isinstance(ctx, torch.autograd.function.FunctionCtx):
+        raise TypeError("Expected a Torch autograd Function context")
+    if workspace is None or isinstance(workspace, torch.Tensor):
+        raise TypeError("Pass a non-tensor workspace and save tensors separately")
+    for tensor in tensors:
+        if tensor is not None and (not isinstance(tensor, torch.Tensor) or tensor.device != device):
+            raise TypeError(f"Expected saved tensors on {device} or None")
+    # frombuffer keeps its Python buffer owner alive through detach and
+    # repacking. Tensor attributes would be lost on such wrappers. Do not
+    # keep the marker or owner on ctx: ctx can outlive the final backward.
+    anchor = _WorkspaceAnchor(1)
+    anchor.workspace = workspace
+    marker = torch.frombuffer(anchor, dtype=torch.uint8)
+    ctx.save_for_backward(*tensors, marker)
+    return _SavedWorkspace(anchor, marker)
 
 
 @contextmanager
