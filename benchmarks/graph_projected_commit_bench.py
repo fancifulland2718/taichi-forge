@@ -123,8 +123,27 @@ def fused_fraction(field: X, above: S, active: S, share: S):
     share[None] = (10000 * above[None]) // ti.max(1, active[None])
 
 
+@ti.kernel
+def count_above(field: X, above: S, threshold: ti.f32):
+    above[None] = 0
+    for i in field:
+        if field[i] > threshold:
+            above[None] += 1
+
+
+@ti.kernel
+def count_pair(field: X, above: S, active: S, high: ti.f32, low: ti.f32):
+    above[None] = 0
+    active[None] = 0
+    for i in field:
+        if field[i] > high:
+            above[None] += 1
+        if field[i] > low:
+            active[None] += 1
+
+
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
-          shared=None, public_count=False, ratio=False, joint=False, fused=False):
+          shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -142,11 +161,23 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         args["step"].fill(0)
         args["events"].fill(0)
 
+    if fixed_thresholds and (coverage or reader):
+        high = b.private_scalar("high", ti.f32, DISPLAY_THRESHOLD)
+        if coverage and ratio:
+            low = b.private_scalar("low", ti.f32, THRESHOLD)
+
     def sample_field(stage):
         if not coverage and reader != stage:
             return
         if coverage and fused:
             b.dispatch(fused_fraction, field, above, active, share)
+        elif fixed_thresholds:
+            if coverage and joint:
+                b.dispatch(count_pair, field, above, active, high, low)
+            else:
+                b.dispatch(count_above, field, above, high)
+                if coverage and ratio:
+                    b.dispatch(count_above, field, active, low)
         elif coverage and joint:
             b.dispatch(histogram, field, above, active)
         else:

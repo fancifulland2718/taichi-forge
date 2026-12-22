@@ -6,6 +6,8 @@ of these counts in device history even when no display was requested.
 With --ratio display the high count as a fraction of the active count in
 basis points (zero for an empty field). The device reader still needs the
 raw high count. Fused is a guarded pair with a single traversal per count pair.
+With --fixed-thresholds bind cutoffs as immutable Graph scalars instead
+of compiling a kernel per threshold. The fused control keeps its literals.
 Pass multiple modes for randomly interleaved steady-state measurements.
 The _single modes keep the same hand kernels in one graph with private scratch.
 Use one mode per fresh process when comparing setup and first use.
@@ -33,7 +35,8 @@ class Case:
             mode = "direct"
         params = (mode, a.size, loads, steps, a.budget)
         options = dict(reader=a.reader, public_count=manual and bool(a.reader),
-                       ratio=a.ratio, joint=a.joint, fused=label == "fused")
+                       ratio=a.ratio, joint=a.joint, fused=label == "fused",
+                       fixed_thresholds=a.fixed_thresholds and label != "fused")
         start = perf_counter_ns()
         if label == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
@@ -122,6 +125,7 @@ def main():
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "retained", "late", "pair", "hand", "guarded", "block",
                             "hand_single", "guarded_single", "block_single", "fused"))
+    p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--ratio", action="store_true", help="Display the high fraction of active components")
     p.add_argument("--joint", action="store_true", help="Compute both ratio inputs in one range loop")
     p.add_argument("--reader", choices=("before", "after"))
