@@ -442,8 +442,8 @@ class IndexedLibrary:
                         or set(pair[1]).intersection(("definition", "symbol", *INTERFACE))):
                     raise ValueError("Invalid definition link")
                 rows[symbol] = (definition, *pair)
-        if "_native" in vars(self) and self._native[5] is not None:
-            self._native[5].check_definitions(rows)
+        if "_native" in vars(self) and self._native.catalog is not None:
+            self._native.catalog.check_definitions(rows)
         return rows
 
     @cached_property
@@ -597,12 +597,13 @@ class IndexedLibrary:
         document within each entry_records block. These ranges cannot run alone.
         """
         variants = self.implementations(definition, owner=owner, symbol=symbol)
-        (units, records, contracts), imports, catalog = self._native[3:]
+        native = self._native
+        records, contracts, catalog = native.records, native.contracts, native.catalog
         needed = {row["unit"] for row in variants.values()}
         dependencies, unindexed = {}, []
         for name, row in variants.items():
             active = {call["original"]: call["selected"] for call in row["calls"]}
-            original = imports.get(row["unit"])
+            original = native.imports.get(row["unit"])
             if original is None:
                 # Older distributions can still describe individual typed
                 # calls. Never infer a complete dependency set from them.
@@ -610,7 +611,7 @@ class IndexedLibrary:
                 original = active
             dependencies[name] = sorted({active.get(key, key) for key in original} | set(active.values()))
             needed.update(dependencies[name])
-        locations = {key: units.get(key, "code_units/" + key + ".bc") for key in sorted(needed)}
+        locations = {key: native.location(key) for key in sorted(needed)}
         selected = {}
         for name in locations.values():
             if name not in records:
@@ -694,18 +695,13 @@ class IndexedLibrary:
             with zipfile.ZipFile(stream) as archive:
                 def read(name):
                     return _object(archive.read(name)) if name in archive.NameToInfo else {}
-                from ._native_records import read_imports, unit_records
-                from ._entry_catalog import load_catalog
+                from ._native_records import NativeIndex
 
-                index = read("unified_llvm.json")
-                overrides = read("value_implementations.json")
-                return (index["entries"], read("value_routes.json"), overrides,
-                        unit_records(archive, index, overrides), read_imports(archive, index["entries"]),
-                        load_catalog(index, archive.read))
+                return NativeIndex(archive, read)
 
     @cached_property
     def _implementation_catalog(self):
-        catalog = self._native[5]
+        catalog = self._native.catalog
         if catalog is None:
             return None
         # Numerical lookup uses the TCM's source directory. Check the external
@@ -718,20 +714,6 @@ class IndexedLibrary:
         if "_symbols" in vars(self):
             catalog.check_definitions(self._symbols)
         return catalog
-
-    @cached_property
-    def _calls(self):
-        routes, overrides = self._native[1:3]
-        by_entry, by_helper = {}, {}
-        for helper, signatures in routes.items():
-            for signature, units in signatures.items():
-                for original, users in units.items():
-                    selected = overrides.get(helper, {}).get(signature, original)
-                    for symbol in users:
-                        by_helper.setdefault(helper, set()).add(symbol)
-                        by_entry.setdefault(symbol, []).append(dict(helper=helper, signature=signature,
-                                                                    original=original, selected=selected))
-        return by_entry, by_helper
 
     def input_bindings(self, owner):
         """Retrieve the concrete input choices recorded for a source owner."""
@@ -761,10 +743,7 @@ class IndexedLibrary:
             if symbol not in symbols:
                 raise KeyError((definition, symbol))
             symbols = {symbol}
-        entries = self._native[0]
-        calls, _ = self._calls
-        return {symbol: dict(unit=entries[symbol], calls=deepcopy(calls.get(symbol, [])))
-                for symbol in sorted(symbols)}
+        return {symbol: self._native.implementation(symbol) for symbol in sorted(symbols)}
 
     @cached_property
     def _dependencies(self):
@@ -798,8 +777,7 @@ class IndexedLibrary:
 
     def consumers(self, helper):
         """Reverse lookup for the typed routes present in this archive."""
-        _, by_helper = self._calls
-        return self._users(by_helper.get(helper, set()), native=True)
+        return self._users(self._native.callers.get(helper, ()), native=True)
 
     def _users(self, symbols, *, native=False):
         # Walk the selected callers, not the entire forward directory per revision.

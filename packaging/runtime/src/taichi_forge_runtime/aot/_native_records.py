@@ -40,6 +40,64 @@ def record_spans(archive):
     return records
 
 
+class NativeIndex:
+    """Resolve each typed import once for both directions of lookup."""
+
+    def __init__(self, archive, read):
+        from ._entry_catalog import load_catalog
+
+        index = read("unified_llvm.json")
+        self.entries = index["entries"]
+        self.catalog = load_catalog(index, archive.read)
+        self.imports = read_imports(archive, self.entries)
+        routes = read("value_routes.json")
+        replacements = read("value_implementations.json")
+        typed = index.get("version") == 5
+        if typed and (not routes or "value_implementations.json" not in archive.NameToInfo):
+            raise ValueError("Missing typed call table")
+        for helper, variants in replacements.items():
+            if (not isinstance(variants, dict) or not isinstance(routes.get(helper), dict)
+                    or not variants.keys() <= routes[helper].keys()
+                    or not all(isinstance(key, str) for key in variants.values())):
+                raise ValueError("Invalid typed implementation link")
+        self.units, self.records, self.contracts = unit_records(archive, index, replacements)
+        self.calls = {}
+        self.callers = {}
+        for helper, signatures in routes.items():
+            if not isinstance(signatures, dict) or not signatures:
+                raise ValueError("Invalid typed signatures")
+            callers = self.callers[helper] = set()
+            for signature, slots in signatures.items():
+                if not isinstance(slots, dict) or not slots:
+                    raise ValueError("Invalid typed slots")
+                for original, users in slots.items():
+                    if not isinstance(users, list) or not users:
+                        raise ValueError("Invalid typed callers")
+                    selected = replacements.get(helper, {}).get(signature, original)
+                    if typed and self.location(selected) not in self.records:
+                        raise ValueError("Missing typed implementation record")
+                    call = dict(helper=helper, signature=signature, original=original, selected=selected)
+                    for symbol in users:
+                        if not isinstance(symbol, str) or symbol not in self.entries:
+                            raise ValueError("Unknown typed caller")
+                        calls = self.calls.setdefault(symbol, {})
+                        if original in calls:
+                            raise ValueError("Conflicting typed call slot")
+                        calls[original] = call
+                        callers.add(symbol)
+        for symbol, slots in self.calls.items():
+            imports = self.imports.get(self.entries[symbol])
+            if imports is not None and not slots.keys() <= set(imports):
+                raise ValueError("Unrelated typed import")
+
+    def location(self, unit):
+        return self.units.get(unit, "code_units/" + unit + ".bc")
+
+    def implementation(self, symbol):
+        # The stored row is shared across callers. Only its scalar fields escape.
+        return dict(unit=self.entries[symbol], calls=[row.copy() for row in self.calls.get(symbol, {}).values()])
+
+
 def unit_records(archive, index, replacements):
     """Locate each unit as the native loader does, including packed root lanes."""
     spans = record_spans(archive)

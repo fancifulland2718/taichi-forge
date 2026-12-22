@@ -84,7 +84,7 @@ def test_reverse_lookup_visits_only_selected_symbols_after_catalog_validation(tm
     class Names(dict):
         pass
 
-    catalog = reader._native[5]
+    catalog = reader._native.catalog
     catalog.names = Names(catalog.names)
     assert set(reader.implementations("common")) == {"a", "b"}
     monkeypatch.setattr(Names, "items", lambda _: pytest.fail("scanned all names after validation"))
@@ -1073,6 +1073,9 @@ def test_indexed_storage_and_relink_share_record_ranges(tmp_path, monkeypatch):
     layout = reader.storage("common")
     chosen = reader.storage("common", symbol="b")
     assert chosen["unindexed"] == ["b"]
+    reader.implementations("a")["a"]["calls"][0]["selected"] = "modified"
+    assert reader.implementations("a")["a"]["calls"][0]["selected"] == body
+    assert reader.implementations("b")["b"]["calls"][0]["selected"] == body
     assert set(chosen["units"]) == {b, body}
     assert chosen["records"] == layout["records"]
     assert layout["units"][a] == layout["units"][b] == block_name(group)
@@ -1097,6 +1100,40 @@ def test_indexed_storage_and_relink_share_record_ranges(tmp_path, monkeypatch):
         assert positions == [0]
     assert (tmp_path / "new.tcm").read_bytes() == original
 
+
+
+@pytest.mark.parametrize("issue", ["unknown", "duplicate", "wrong_root", "conflict", "abi", "missing", "body"])
+def test_typed_routes_reject_inconsistent_links_even_with_updated_archive_digest(tmp_path, issue):
+    from taichi_forge_runtime.aot._native_records import pack_imports
+
+    source, doc = _library(tmp_path)
+    a, b, slot, body = (digit * 64 for digit in "abcd")
+    roots = {"a": a, "b": b}
+    users = {"unknown": ["a", "absent"], "duplicate": ["a", "a"], "wrong_root": ["b"]}.get(issue, ["a"])
+    routes = {"f": {"i32": {slot: users}}}
+    if issue == "conflict":
+        routes["other"] = {"f32": {slot: ["a"]}}
+    implementations = {"f": {"f32" if issue == "abi" else "i32": body}}
+    code = source / "code.tcm"
+    with zipfile.ZipFile(code, "w") as z:
+        z.writestr("unified_llvm.json", json.dumps(dict(version=5, entries=roots, unit_blocks=[])))
+        z.writestr("unit_imports.json", json.dumps(pack_imports(roots, {a: [slot], b: []})))
+        z.writestr("value_routes.json", json.dumps(routes))
+        if issue != "missing":
+            z.writestr("value_implementations.json", json.dumps(implementations))
+        if issue != "body":
+            z.writestr("value_functions/" + body + ".bc", b"selected")
+        for digest in (a, b, slot):
+            z.writestr("code_units/" + digest + ".bc", b"code")
+    doc["tcm_sha256"] = hashlib.sha256(code.read_bytes()).hexdigest()
+    (source / "package.json").write_text(json.dumps(doc))
+    target = tmp_path / "indexed"
+    publish_indexed_library(source, target)
+    reader = IndexedLibrary(target)
+    with pytest.raises(ValueError, match="typed|implementation"):
+        reader.consumers("f")
+    with pytest.raises(ValueError, match="typed|implementation"):
+        reader.implementations("a")
 
 
 def test_native_imports_include_untyped_units_and_distinguish_unknown_roots(tmp_path):
