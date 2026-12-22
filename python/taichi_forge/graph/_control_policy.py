@@ -1,4 +1,4 @@
-"""Keep the Graph import path for the shared CUDA schedule policy."""
+"""CUDA control schedule selection for JIT graphs."""
 
 from taichi_forge_runtime._control_policy import ControlPolicy
 
@@ -9,3 +9,76 @@ class _ObservedControlPolicy(ControlPolicy):
     """Compare only equal JIT consumer sequences at the same wait cadence."""
 
     _match_consumer_positions = True
+    _max_period = 4
+
+    def _reset(self):
+        self._recent = []
+        self._restart()
+
+    def _restart(self, pattern=()):
+        # Discard route evidence on a cadence change. Keep only the last
+        # few completed descriptions to recognize a new recurring sequence.
+        super()._reset()
+        self._consumers = bytearray()
+        self._pattern = pattern
+        self._position = self._cycle_ns = self._cycle_steps = 0
+
+    def _begin_step(self, mode, now):
+        # Store a byte per submission, not caller-provided mode objects.
+        owner = 0 if mode is False else 1 if mode is True else 2 if mode == "latest" else 3
+        if self._pattern:
+            expected = self._pattern[self._position][0]
+            if not self._length and owner != expected[0]:
+                self._restart()
+            elif self._length >= len(expected) or owner != expected[self._length]:
+                # The complete description may identify a new cadence, but
+                # this mixed-route window must never train either schedule.
+                self.masked = False
+        if self._length < 128:
+            self._consumers.append(owner)
+        super()._begin_step(mode, now)
+
+    def _window_cost(self, length, entered, finished):
+        if not 4 <= length <= 128 or entered - self._published > 1_000_000:
+            self._reset()
+            return None
+        # Count actual captures separately from requested ownership. A
+        # missed display and a successful one have different device work.
+        window = bytes(self._consumers), self._captures
+        self._consumers.clear()
+        recent = self._recent
+        recent.append(window)
+        if len(recent) > 2 * self._max_period:
+            recent.pop(0)
+        if len(self._pattern) <= 1 and recent.count(window) != len(recent):
+            # Two complete consecutive occurrences, shortest period first.
+            # Start measuring only at the next boundary, with fresh costs.
+            for period in range(2, len(recent) // 2 + 1):
+                if (recent[-period:] == recent[-2 * period:-period]
+                        and any(item != window for item in recent[-period:])):
+                    self._restart(tuple(recent[-period:]))
+                    return None
+        if not self._pattern:
+            self._pattern = (window,)
+        elif self._pattern[self._position] != window:
+            self._restart()
+            return None
+
+        self.masked_batches += int(self.masked)
+        self._cycle_ns += finished - self._start
+        self._cycle_steps += length
+        self._position += 1
+        if self._position < len(self._pattern):
+            return None
+        # Weight each submitted step equally and exclude application time
+        # between waits. One route covers every window in this measurement.
+        cost = self._cycle_ns / self._cycle_steps
+        self._position = self._cycle_ns = self._cycle_steps = 0
+        return cost
+
+    def _decide(self, conditional, masked, selected):
+        super()._decide(conditional, masked, selected)
+        self._remaining //= len(self._pattern)
+
+    def _expire(self):
+        self._restart(self._pattern)

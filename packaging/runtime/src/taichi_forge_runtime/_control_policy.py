@@ -32,8 +32,6 @@ class ControlPolicy:
     def _reset(self):
         self._length = 0
         self._shape = None
-        if self._match_consumer_positions:
-            self._consumers = []
         self._samples = []
         self._remaining = 0
         self._slow = 0
@@ -62,34 +60,29 @@ class ControlPolicy:
                     or (not self._match_consumer_positions and self._mode != mode)):
                 self._reset()
                 self._binding = weakref.ref(binding)
-                self._mode = mode
+                if not self._match_consumer_positions:
+                    self._mode = mode
             if self._length and now - self._published > 1_000_000:
                 self._reset()
-            # Observed JIT windows may alternate display, exact and idle
-            # submissions. Track ownership independently of successful
-            # capture bits. Never train on a suffix after a mid-batch change.
-            changed = False
-            if self._match_consumer_positions and self._length < 128:
-                if self._shape is not None and self._length < self._shape[0]:
-                    changed = self._consumers[self._length] != mode
-                    if changed and not self._length:
-                        self._reset()
-                        changed = False
-                if self._shape is None:
-                    self._consumers.append(mode)
-            if self._length == 0:
-                self._start = now
-                self._captures = 0
-                self.masked = self.selected if self._remaining else self._order[len(self._samples)]
-            self._length += 1
-            if changed or self._length > 128 or (self._shape and self._length > self._shape[0]):
-                # A changed wait cadence cannot extend a trial indefinitely.
-                self.masked = False
-                self._shape = None
-                self._samples.clear()
-                self._remaining = 0
-                self._length = 129
+                if self._match_consumer_positions:
+                    # Wait for a real boundary before matching a new cycle.
+                    self._length = 129
+            self._begin_step(mode, now)
             return self._serial
+
+    def _begin_step(self, mode, now):
+        if self._length == 0:
+            self._start = now
+            self._captures = 0
+            self.masked = self.selected if self._remaining else self._order[len(self._samples)]
+        self._length += 1
+        if self._length > 128 or (self._shape and self._length > self._shape[0]):
+            # A changed wait cadence cannot extend a trial indefinitely.
+            self.masked = False
+            self._shape = None
+            self._samples.clear()
+            self._remaining = 0
+            self._length = 129
 
     def published(self, serial, capture, now):
         with self._lock:
@@ -106,42 +99,9 @@ class ControlPolicy:
                 return
             length = self._length
             self._length = 0
-            short = self._dense_snapshots and length < 4 and (
-                self._mixed_snapshots or self._captures == (1 << length) - 1
-            )
-            if ((not short and not 4 <= length <= 128) or entered - self._published > 1_000_000
-                    or (self._shape is not None and self._shape[0] != length)):
-                self._reset()
+            cost = self._window_cost(length, entered, finished)
+            if cost is None:
                 return
-            elapsed = finished - self._start
-            if short:
-                # Keep one schedule for a complete sequence of short waits.
-                # Match capture positions, not just their number. Compare
-                # only submit-to-wait time, never gaps between consumers.
-                if self._shape is None:
-                    self._shape = length, None
-                expected = self._shape[1]
-                mask = (1 << length) - 1
-                if expected is not None and ((expected >> self._short_steps) & mask) != self._captures:
-                    self._reset()
-                    return
-                self._short_captures |= self._captures << self._short_steps
-                self._short_ns += elapsed
-                self._short_steps += length
-                self.masked_batches += int(self.masked)
-                if self._short_steps < 16:
-                    return
-                self._shape = length, self._short_captures
-                cost = self._short_ns / self._short_steps
-                self._short_ns = self._short_steps = self._short_captures = 0
-            else:
-                shape = length, self._captures
-                if self._shape is not None and self._shape != shape:
-                    self._reset()
-                    return
-                self._shape = shape
-                self.masked_batches += int(self.masked)
-                cost = elapsed / length
             if self._remaining:
                 self._remaining -= 1
                 self._slow = self._slow + 1 if cost > 1.35 * self.costs[int(self.selected)] else 0
@@ -158,6 +118,45 @@ class ControlPolicy:
             # four of five masked costs to beat the conditional median.
             a, b = self._ordered_costs()
             self._decide(a[2], b[2], b[-2] < 0.90 * a[2])
+
+    def _window_cost(self, length, entered, finished):
+        short = self._dense_snapshots and length < 4 and (
+            self._mixed_snapshots or self._captures == (1 << length) - 1
+        )
+        if ((not short and not 4 <= length <= 128) or entered - self._published > 1_000_000
+                or (self._shape is not None and self._shape[0] != length)):
+            self._reset()
+            return
+        elapsed = finished - self._start
+        if short:
+            # Keep one schedule for a complete sequence of short waits.
+            # Match capture positions, not just their number. Compare
+            # only submit-to-wait time, never gaps between consumers.
+            if self._shape is None:
+                self._shape = length, None
+            expected = self._shape[1]
+            mask = (1 << length) - 1
+            if expected is not None and ((expected >> self._short_steps) & mask) != self._captures:
+                self._reset()
+                return
+            self._short_captures |= self._captures << self._short_steps
+            self._short_ns += elapsed
+            self._short_steps += length
+            self.masked_batches += int(self.masked)
+            if self._short_steps < 16:
+                return
+            self._shape = length, self._short_captures
+            cost = self._short_ns / self._short_steps
+            self._short_ns = self._short_steps = self._short_captures = 0
+        else:
+            shape = length, self._captures
+            if self._shape is not None and self._shape != shape:
+                self._reset()
+                return
+            self._shape = shape
+            self.masked_batches += int(self.masked)
+            cost = elapsed / length
+        return cost
 
     def _ordered_costs(self, *, skip=1):
         return tuple(sorted([v for v, flag in zip(self._samples, self._order) if flag == choice][skip:])

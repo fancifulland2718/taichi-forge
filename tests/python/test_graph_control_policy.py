@@ -555,3 +555,84 @@ def test_control_windows_match_consumer_positions_and_actual_captures():
     assert len(p._consumers) <= 128
     p.waited(serial, 3000, 3200)
     assert not p._samples and not p._consumers
+
+
+@pytest.mark.parametrize("period", [2, 3, 4])
+def test_observed_control_matches_complete_cycles_without_timing_consumer_gaps(period):
+    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+
+    p, v = _ObservedControlPolicy(), Binding()
+    clock = 0
+
+    def submit(index, *, change=False, slow=False):
+        nonlocal clock
+        length = 5 + 2 * index
+        for i in range(length):
+            mode = "requested" if i == 0 else True
+            serial = p.begin(v, mode, clock + i * 10)
+            capture = i != 0 or index == 0
+            p.published(serial, not capture if change and i == 0 else capture, clock + i * 10 + 1)
+        masked = p.masked
+        cost = (50 if masked else 100) + index * 10
+        p.waited(serial - 1, clock + 100, clock + 9999999)
+        p.waited(serial, clock + (2000000 if slow else length * 10), clock + length * cost)
+        clock += 10000000
+        return masked
+
+    for _ in range(2):
+        for i in range(period):
+            assert not submit(i)
+    assert len(p._pattern) == period and not p._samples
+    for route in p._order:
+        assert [submit(i) for i in range(period)] == [route] * period
+    extra = sum(i * 10 * (5 + 2 * i) for i in range(period)) / sum(5 + 2 * i for i in range(period))
+    assert p.costs == pytest.approx((100 + extra, 50 + extra))
+    assert p.selected and p.decisions == 1
+    assert p._remaining * period == 48
+    assert submit(0)
+    assert submit(1, change=True)
+    assert not p._samples and not p.costs and not p._cycle_steps
+    submit(0, slow=True)
+    assert not p._recent and not p._pattern
+
+
+def test_observed_control_matches_capture_only_cycle_and_drops_interrupted_evidence():
+    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+
+    p, v = _ObservedControlPolicy(), Binding()
+    for _ in range(2):
+        for capture in (0, -1, -1):
+            window(p, v, capture=capture)
+    assert len(p._pattern) == 3
+    for capture in (0, -1):
+        window(p, v, capture=capture)
+    assert p._cycle_steps == 16
+    p.interrupt()
+    assert not p.active and not p._recent and not p._cycle_steps
+    # No eligible comparison across unrelated irregular windows.
+    for i in range(80):
+        window(p, v, count=4 + i, capture=i)
+    assert len(p._recent) <= 8 and not p.decisions
+    other = Binding()
+    window(p, other)
+    assert len(p._recent) == 1
+    ref = weakref.ref(v)
+    del v
+    gc.collect()
+    assert ref() is None
+
+
+def test_observed_control_discards_a_long_gap_instead_of_learning_the_suffix():
+    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+
+    p, v = _ObservedControlPolicy(), Binding()
+    for _ in range(4):
+        window(p, v)
+    for i in range(9):
+        clock = i * 10 + (2000000 if i >= 2 else 0)
+        serial = p.begin(v, "requested", clock)
+        p.published(serial, True, clock + 1)
+    p.waited(serial, clock + 2, clock + 100)
+    assert not p.masked and not p._samples and not p._recent
+    window(p, v)
+    assert len(p._samples) == 1
