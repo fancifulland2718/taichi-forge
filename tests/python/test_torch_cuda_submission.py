@@ -153,3 +153,27 @@ def test_submission_preserves_saved_values_through_reverse_consumption():
             assert grad.eq(n).all()
             with ti.interop.torch_cuda_access(writes=(value,)):
                 value.zero_()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_submission_tracks_declared_versions_across_dlpack_saves():
+    torch = _torch()
+    for stream in (torch.cuda.default_stream(), torch.cuda.Stream()):
+        with torch.cuda.stream(stream):
+            for snapshot in (False, True):
+                source = torch.full((64,), 3.0, device="cuda")
+                view = source[::2]
+                weight = torch.ones(32, device="cuda", requires_grad=True)
+                with ti.interop.torch_cuda_submission(inputs=(None, view)):
+                    with ti.interop.torch_cuda_saved_values(snapshot=(source,) if snapshot else ()) as saved:
+                        with ti.interop.torch_cuda_submission():
+                            loss = (torch.from_dlpack(view) * weight).sum()
+                    assert saved.snapshot_bytes == (view.nbytes if snapshot else 0)
+                source.fill_(9)
+                with ti.interop.torch_cuda_submission():
+                    if snapshot:
+                        (grad,) = torch.autograd.grad(loss, weight)
+                        assert grad.eq(3).all()
+                    else:
+                        with pytest.raises(RuntimeError, match="Declared CUDA input changed version"):
+                            torch.autograd.grad(loss, weight)

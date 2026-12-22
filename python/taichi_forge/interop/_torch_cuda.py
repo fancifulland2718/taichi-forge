@@ -187,7 +187,10 @@ def torch_cuda_submission(device=None, inputs=()):
         with _torch_saved.external_access(reads, ()) if reads else nullcontext(), _handoff(caller, default):
             for value in reads:
                 value.record_stream(default)
-            yield caller if switch else None
+            # A saved DLPack alias can have its own version counter.
+            # Let save hooks watch overlapping declared inputs as well.
+            with _torch_saved._ReadStage(reads) if reads else nullcontext():
+                yield caller if switch else None
 
 
 def _forge_destinations(out, scope):
