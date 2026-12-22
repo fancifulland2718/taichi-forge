@@ -43,6 +43,8 @@ With `source_root` and a directory cache, unified exports use the last successfu
 
 When switching configurations, retain a separate output directory for each one. The frozen index checks the latest build and up to three earlier receipts. It verifies the requested tree or copies a retained tree to a fresh destination while checking file digests. The index keeps build metadata and producer references. It cannot restore deleted outputs on its own. Eviction leaves application directories untouched. Local edits still use the latest published baseline.
 
+The producer keeps a complete current declaration file. When a new build is published, the index can store older declarations of at least 1 MiB as exact byte ranges from a retained file plus the remaining bytes, if this saves space. A whole-package hit does not expand them. The first edit after a switch can reconstruct a file and checks its digest against the receipt before reuse. A missing or damaged reference invalidates that shortcut. Before evicting a referenced file, the index restores any surviving records that depend directly on it. These files stay in the build cache.
+
 Direct reuse assumes deterministic inputs from the source tree and active Forge toolchain. Keep the cache and output outside that tree. Use the explicit recipe below for additional configuration files, external installations or generators.
 
 The frozen cache ignores the scratch directory variables `TEMP`, `TMP` and `TMPDIR`, and the stream encoding `PYTHONIOENCODING`. Workers still inherit these settings. If your generator uses any of them to select content, include the values in the recipe's `settings` and declare the files it reads in `inputs`.

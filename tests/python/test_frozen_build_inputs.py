@@ -287,8 +287,15 @@ def test_frozen_declaration_history_survives_reordering_and_eviction(tmp_path, m
         assert cache.restore_unified_export(tmp_path / target, roots, [label], {}, {}) == {"target": label}
         return attempt()
 
-    for label in "abcd":
-        build(label)
+    build("a")
+    build("b")
+    # A hot rollback followed by an edit leaves both the restored pin
+    # and its former base complete until the new result is published.
+    assert switch("a", "rollback")._producer_inputs()[1].read_bytes() == expected["a"]
+    build("c")
+    for slot in (0, 1):
+        assert (frozen / f"producer-{slot}-1").stat().st_size < len(expected["a"]) // 10
+    build("d")
     first = frozen / "producer-0-1"
     assert first.stat().st_size < len(expected["a"]) // 10
     with monkeypatch.context() as patch:

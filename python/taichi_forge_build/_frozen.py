@@ -953,8 +953,12 @@ class FrozenBuildCache:
         raw = _encoded(record)
         self._write_receipt("last-build", hashlib.sha256(raw).hexdigest().encode() + b"\n" + raw)
         # Do not retire any evidence until the new index is visible.
-        if old in keep and current in _SLOTS and current not in prior:
-            compact(self.directory, old, current, self._write_receipt)
+        if current in _SLOTS and current not in prior:
+            # Editing after a rollback can retire two full pins at once:
+            # the restored receipt and its former base. Never expand a
+            # packed pin just to rebase it, or repack on whole hits.
+            for slot in keep:
+                compact(self.directory, slot, current, self._write_receipt)
         for slot in _SLOTS:
             if slot not in keep:
                 (self.directory / f"history-{slot}").unlink(missing_ok=True)
