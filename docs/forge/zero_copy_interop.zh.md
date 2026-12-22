@@ -963,6 +963,49 @@ assert metric.item() == 96
   加上 `--trace-ready` 可额外运行一次，分别用 CUDA 事件测量到更新完成和两项任务都完成的时间。
   每步都计入更新与诊断，提前得到梯度不保证整步提速。
 
+### 在领取工作流结果之前复用输入
+
+生产者知道要覆盖哪一行，读取哪些行则由另一个模块决定。查询 `worker_join_reads`
+后，生产者可以按输入接回这些读取，省去从行到结果张量的映射表。
+
+```python
+first, second = torch.cuda.Stream(), torch.cuda.Stream()
+bank = torch.full((2, 32), 3.0, device="cuda")
+
+
+def schedule(group, slots):
+    left = group.apply(first, torch.square, slots[0, ::2])
+    right = group.apply(second, torch.neg, slots[0, 1::2])
+    metric = group.apply(first, torch.sum, slots[1])
+    return left, right, metric
+
+
+with ti.interop.torch_cuda_workers() as workers:
+    results = schedule(workers, bank)
+    matched = workers.join_reads(bank[0])
+    with ti.interop.torch_cuda_access(writes=(bank[0],)):
+        bank[0].zero_()
+    workers.join(results[0], results[1])
+    combined = results[0] + results[1]
+assert matched == 2
+torch.testing.assert_close(combined, torch.full_like(combined, 6))
+assert results[2].item() == 96
+```
+
+- 在进入组的线程和流上调用 `workers.join_reads(*buffers)`，传入准备覆盖的缓冲区。
+  按本组未交回的 `apply` 实际输入视图选择读者。跨步范围包含间隙。
+  重复或相交的目标命中同一次调用只计一次。
+- 返回值是命中的调用数，包含已被同一工作流上更晚的事件覆盖的调用。
+  进入组的流排入等待后，命中调用的所有输入读取都会交回，包括它的其他输入。
+  结果仍受保护，须用 `workers.join` 或退出组领取。读取无关输入的其他调用可继续执行。
+  接回不添加布局整理、克隆或主机等待。
+- 返回零也不能保证可写。交回后必须使用受检写入。其他组、待消费票据、工作区及反向保存值
+  仍有独立的保护。若命中提交失败的调用，须先退出组。应声明全部共享读取，
+  未声明的工作和 `on` 区段仍须通过外层交接。
+- 已掌握输入与结果对应关系时，直接 `join` 可能更便宜。使用共享流水线时可以直接按声明的写入排序。
+  运行 `python benchmarks/torch_cuda_worker_reads.py --rows 128` 比较这些选择。
+  再用 `--rows 512` 和 `--reverse` 观察队列规模和次序的影响。
+
 ### 从发布到外部读取之间也要保护原值
 
 生产者的票据完成时，排队等待的外部模块可能还没提交读取。若提交方无法保证这段时间内无人覆盖，可在发布后立即用 `defer_torch_cuda_read` 为每个未来读者登记一次读取。它保留原分配并阻止受检查的 Forge 写入。登记本身不提交流等待。下例等两帧到齐再共用一次交接。

@@ -543,3 +543,68 @@ def test_worker_join_reads_indexes_overlapping_ranges_and_later_submissions():
     assert enclosing.item() == 48 * 16 * 3
     torch.testing.assert_close(later, torch.full_like(later, -3))
     torch.testing.assert_close(torch.stack(rows), torch.full_like(bank, 9))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_join_reads_leaves_a_saved_subview_protected_until_backward():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    bank = torch.full((2, 32), 3.0, device="cuda")
+    weight = torch.ones_like(bank[0], requires_grad=True)
+    groups = []
+
+    def forward(values, scale):
+        with ti.interop.torch_cuda_saved_group(protect=True) as group:
+            groups.append(group)
+            return (scale * torch.from_dlpack(values[1])).sum()
+
+    @ti.kernel
+    def recycle(row: ti.types.ndarray(ti.f32, 1)):
+        for i in row:
+            row[i] = -5.0
+
+    with ti.interop.torch_cuda_workers() as workers:
+        loss = workers.apply(worker, forward, bank, weight)
+        assert workers.join_reads(bank[0]) == 1
+        assert workers.join_reads(bank[1]) == 0
+        ti.interop.launch_torch_batch([(recycle, (bank[0],))])
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            ti.interop.launch_torch_batch([(recycle, (bank[1],))])
+        workers.join(loss)
+    with torch.cuda.stream(worker), groups[0].consume():
+        (grad,) = torch.autograd.grad(loss, weight)
+        grad.record_stream(torch.cuda.default_stream())
+    ti.interop.launch_torch_batch([(recycle, (bank[1],))])
+    torch.testing.assert_close(grad, torch.full_like(grad, 3))
+    torch.testing.assert_close(bank, torch.full_like(bank, -5))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_join_reads_retry_preserves_all_reads_when_a_wait_fails(monkeypatch):
+    torch = _torch()
+    bank = torch.full((2, 32), 3.0, device="cuda")
+    owner = torch.cuda.current_stream()
+    wait = torch.cuda.Stream.wait_event
+    attempts = []
+
+    def fail_second(stream, event):
+        if stream == owner:
+            attempts.append(event)
+            if len(attempts) == 2:
+                raise LookupError("return edge")
+        wait(stream, event)
+
+    with ti.interop.torch_cuda_workers() as workers:
+        results = [workers.apply(torch.cuda.Stream(), torch.square, row) for row in bank]
+        monkeypatch.setattr(torch.cuda.Stream, "wait_event", fail_second)
+        with pytest.raises(LookupError, match="return edge"):
+            workers.join_reads(bank)
+        for row in bank:
+            with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(row,)):
+                pytest.fail("partial release")
+        assert workers.join_reads(bank) == 2
+        with ti.interop.torch_cuda_access(writes=(bank,)):
+            bank.zero_()
+        workers.join(*results)
+    assert len(attempts) == 4
+    torch.testing.assert_close(torch.stack(results), torch.full_like(bank, 9))

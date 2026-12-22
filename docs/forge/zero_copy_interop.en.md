@@ -630,6 +630,55 @@ assert metric.item() == 96
   and at completion of both tasks. Earlier availability need not reduce
   the time to finish both.
 
+### Reusing an input before collecting worker results
+
+A producer may know which row to overwrite while another module chooses
+its readers. With `worker_join_reads`, the producer can return those
+reads without keeping a map from rows to result tensors.
+
+```python
+first, second = torch.cuda.Stream(), torch.cuda.Stream()
+bank = torch.full((2, 32), 3.0, device="cuda")
+
+
+def schedule(group, slots):
+    left = group.apply(first, torch.square, slots[0, ::2])
+    right = group.apply(second, torch.neg, slots[0, 1::2])
+    metric = group.apply(first, torch.sum, slots[1])
+    return left, right, metric
+
+
+with ti.interop.torch_cuda_workers() as workers:
+    results = schedule(workers, bank)
+    matched = workers.join_reads(bank[0])
+    with ti.interop.torch_cuda_access(writes=(bank[0],)):
+        bank[0].zero_()
+    workers.join(results[0], results[1])
+    combined = results[0] + results[1]
+assert matched == 2
+torch.testing.assert_close(combined, torch.full_like(combined, 6))
+assert results[2].item() == 96
+```
+
+- Call `workers.join_reads(*buffers)` on the entering thread and stream.
+  Supply the buffers you intend to overwrite. Selection uses the actual
+  input views of this group's pending `apply` calls. Strided spans include
+  gaps. Repeated or overlapping targets count a matching call once.
+- The return value counts matched calls, including calls already ordered
+  by a later event. Waiting on the entering stream covers every input of
+  each matched call. Its other inputs are released as well. The results
+  stay reserved until `workers.join` or group exit. Calls still pending on
+  disjoint inputs can continue. No packing, cloning or host wait is added.
+- A count of zero does not authorize a write. Use a checked write after
+  the handoff. Independent groups, pending tickets, workspaces and tensors
+  saved for backward keep their own protection. A failed matching submission
+  requires group exit. Declare every shared read. Hidden work and `on`
+  blocks still need their enclosing handoff.
+- When the schedule already maps inputs to results, `join` may cost less.
+  A shared pipeline can order declared writes directly. Compare both with
+  `python benchmarks/torch_cuda_worker_reads.py --rows 128`. Repeat with
+  `--rows 512` and `--reverse` to see how queue size and order affect cost.
+
 ### Reserving data before a queued reader runs
 
 A producer ticket can complete before the external reader submits any work.
