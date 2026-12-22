@@ -171,6 +171,20 @@ host WHILE 使用执行计划版本 26，frontend/native 需匹配私有 ABI 144
   做决定时保存的值。每份间接参数占用 12 字节，每个分支节点另存 4 字节选择值。
   任一任务不合格时，`auto` 同步运行仍在主机选择整个分支，设备提交和
   `native_required` 拒绝不支持的路线。profiler 或 dispatch cache 开启时不使用间接执行。
+- 在 CUDA、Vulkan 上，若下游只用最终谓词或状态，合格的单层 `auto` 循环可以省略
+  `counter`，通过 `graph.submit()` 提交。使用普通直接调度和非负的有符号 32 位迭代上限。
+  进入循环时和每次实际执行循环体后都检查条件。上限为零也检查一次。达到上限时谓词
+  仍非零，表示算法还要求继续，消费解之前要先处理这种情况。复用状态前先捕获显示记录。
+  普通提交不逐轮更新计数。正上限的 Vulkan 路径预留 4 字节私有绑定。显式请求
+  `summary` 或 `timestamps` 遥测时，单独录制的路径在每次实际执行循环体时更新票据中的
+  计数。可用 `graph.prepare_telemetry()` 指定模式，将编译移出计时区间。
+  省略计数器的同步 `run()` 仍使用可移植路径读取控制值。显式要求 `native_required`、
+  原生嵌套循环和业务本身消费轮数时保留计数器。调试模式、间接任务、原生提供者和
+  临时存储操作不在这条路径范围内。
+  可用 `python benchmarks/graph_projected_terminal_bench.py --arch cuda --mode predicate`
+  对比完整交付。在独立进程中分别测量 `counted`、`guarded`、`portable` 和 CUDA 专用
+  `block`。加上 `--schedule mixed`，让七种载荷在每批八步中轮换。
+  同时比较冷启动和稳态成本，专用求解器可能更快。
 - Vulkan 原生 replay 支持有界 while。单 region 最多八个 chunk，
   每个最多 64 轮、合计 512 轮；profiler/dispatch-cache 配置可能阻止该路径。
 - GPU 可异步执行的二层形状是 outer while 内含一个或更多有序 inner while，间隔为合格 dispatch/action。

@@ -213,6 +213,27 @@ Important current boundaries:
   is ineligible, synchronous `auto` retains host selection for the entire branch.
   Device submission and `native_required` reject unsupported routes. Profiling
   and the dispatch cache disable indirect replay.
+- For eligible flat CUDA and Vulkan loops in `auto`, omit `counter` when
+  the next kernel only needs the terminal predicate or status. Use
+  `graph.submit()` with ordinary direct dispatches and a finite nonnegative
+  signed 32-bit bound. The condition runs initially and after every executed
+  body. A nonzero predicate at the bound means the loop still requested
+  work. Check it before consuming a solution. Capture a display record
+  before reusing the state. A zero bound still evaluates the condition.
+  Ordinary submission adds no iteration-count update. Vulkan reserves a
+  private four-byte binding for a positive bound. Explicit `summary` or
+  `timestamps` telemetry uses a separate replay with a gated increment
+  per executed body in ticket storage. Call `graph.prepare_telemetry()`
+  with the desired mode to move compilation outside a measured step.
+  Synchronous `run()` without a counter retains portable control reads.
+  Keep an explicit counter for `native_required`, nested native loops,
+  and any algorithm that consumes the count. Debug mode, indirect tasks,
+  native providers and temporary actions are outside this shortcut.
+  Compare complete deliveries with
+  `python benchmarks/graph_projected_terminal_bench.py --arch cuda --mode predicate`.
+  Run `counted`, `guarded`, `portable` and CUDA-only `block` in fresh processes.
+  Add `--schedule mixed` for a seven-load cycle across eight-step batches.
+  Recheck both cold and steady costs. A specialized solver may be faster.
 - Vulkan supports bounded native while replay. A region
   is limited to eight chunks of at most 64 iterations each (512 total).
   Profiler/dispatch-cache configurations can prevent this replay route.
