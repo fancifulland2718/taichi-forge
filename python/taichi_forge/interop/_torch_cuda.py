@@ -1746,20 +1746,32 @@ class _TorchCudaPipeline:
                 _check_forge_result(result, multiple, targets, destinations, "pipeline")
                 return result
 
-        with self._access(inputs, ()) as (device, ranges, resolved):
+        with self._access(inputs, (), disjoint="Pipeline apply") as (device, ranges, resolved):
             if resolved is not None:
                 inputs = resolved
+            sources = tuple(_storage_bounds(t) for t in inputs)
             result = operation(*inputs)
-            # Only a new allocation needs no dependency before the write.
-            # Reject views even if their logical extent differs from the input.
-            bounds = self._track(result, device, self._owner, True, ranges, torch, fresh=True)
-            # DLPack can give an offset alias a different storage base.
-            # Compare allocations, including bytes outside a sliced input.
-            if _torch_saved._overlaps(bounds, (_storage_bounds(t) for t in inputs)):
-                raise ValueError("Torch CUDA apply requires a fresh output, not an input alias")
-            if self._owner.cuda_stream != self._default.cuda_stream:
-                result.record_stream(self._default)
+            produced = []
+            self._track_fresh(result, device, sources, produced, torch, allow_saved=True)
+            ranges.extend(produced)
             return result
+
+    def _track_fresh(self, result, device, sources, produced, torch, *, allow_saved):
+        # Track whole allocations in a temporary list. A rejected alias
+        # must not turn a read into a writer in the shared history.
+        bounds = self._track(result, device, self._owner, True, produced, torch, fresh=True)
+        if _torch_saved._overlaps(bounds, sources):
+            raise ValueError("Expected fresh storage disjoint from the stage arguments")
+        # A DLPack wrapper can have a different storage base and its own
+        # deleter. record_stream cannot protect that allocation on return.
+        if not result.untyped_storage().resizable():
+            raise ValueError("Expected fresh Torch-owned storage")
+        if _torch_saved._live:
+            # A differentiable operation may save its own fresh output.
+            # Returning it does not write it again. Exclude active writers.
+            _torch_saved.check(bounds, reader=allow_saved)
+        if self._owner.cuda_stream != self._default.cuda_stream:
+            result.record_stream(self._default)
 
     def publish(self, *results):
         """Expose fresh Torch allocations to later stages without closing this pipeline.
@@ -1842,15 +1854,7 @@ class _TorchCudaPipeline:
                     # A borrowed view has no new producer. Preserve its
                     # original writer and this stage's independent read.
                     continue
-            bounds = self._track(result, device, self._owner, True, produced, torch, fresh=True)
-            if not defer and _torch_saved._overlaps(bounds, inputs):
-                raise ValueError("Publish requires fresh storage disjoint from the stage arguments")
-            if not result.untyped_storage().resizable():
-                raise ValueError("Publish requires fresh Torch-owned storage")
-            if _torch_saved._live:
-                _torch_saved.check(bounds)
-            if self._owner.cuda_stream != self._default.cuda_stream:
-                result.record_stream(self._default)
+            self._track_fresh(result, device, inputs, produced, torch, allow_saved=False)
         # All results share the existing stage event, also on body failure.
         # An invalid output leaves the entire publication unregistered.
         if not defer:

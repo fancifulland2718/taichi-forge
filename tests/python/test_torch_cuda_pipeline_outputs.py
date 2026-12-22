@@ -153,3 +153,60 @@ def test_dropped_arrays_and_external_last_use():
             scratch = ti.ndarray(ti.i32, 4096)
             pipe.apply(torch.square, values, out=scratch)
     assert result.equal(values)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_apply_rejects_foreign_results_and_keeps_rejected_alias_a_read(monkeypatch):
+    torch = _torch()
+    producer = torch.cuda.Stream()
+    src = torch.ones(32, device="cuda")
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(producer):
+            with pytest.raises(ValueError, match="Torch-owned"):
+                pipe.apply(lambda x: torch.from_dlpack(x.clone()), src)
+            with pytest.raises(ValueError, match="fresh"):
+                pipe.apply(lambda x: src[:4], src[8:])
+        # Reading the same allocation on the default stream does not
+        # conflict with either read. A write must still wait for them.
+        wait = torch.cuda.Stream.wait_event
+        edges = []
+
+        def trace(stream, event):
+            edges.append(stream)
+            wait(stream, event)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", trace)
+            value = pipe.apply(torch.neg, src)
+            assert not edges
+            with pipe.access(writes=(src,)):
+                src.zero_()
+            assert edges == [torch.cuda.default_stream()]
+    assert value.eq(-1).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_apply_protects_reads_and_accepts_a_fresh_saved_output():
+    torch = _torch()
+    src = torch.ones(64, device="cuda", requires_grad=True)
+    dst = torch.empty_like(src)
+
+    def forward(x):
+        with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(x.detach()[8:],)):
+            pytest.fail("reentrant write")
+        return torch.sigmoid(x)
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with ti.interop.torch_cuda_access(writes=(dst,)):
+            with pytest.raises(RuntimeError, match="active external write"):
+                pipe.apply(lambda _: dst, src)
+        with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+            out = pipe.apply(forward, src)
+        with pytest.raises(RuntimeError, match="saved"), pipe.access(writes=(out,)):
+            pytest.fail("saved output overwritten")
+        with saves.consume(pipeline=pipe):
+            (grad,) = torch.autograd.grad(out.sum(), src)
+            pipe.publish(grad)
+        with pipe.access(writes=(src.detach(),)):
+            src.detach().zero_()
+    torch.testing.assert_close(grad, out * (1 - out))
