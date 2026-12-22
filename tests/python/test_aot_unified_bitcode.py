@@ -1006,17 +1006,21 @@ def test_grouped_unified_roots_verify_the_requested_lane(tmp_path):
             module.kernel("second")
 
 
-def test_grouped_unified_units_relink_only_changed_blocks(tmp_path):
+@pytest.mark.parametrize("siblings", [False, True])
+def test_grouped_unified_units_relink_only_changed_blocks(tmp_path, siblings):
     from contextlib import nullcontext
     from random import Random
     from taichi_forge.aot._unified_package import _CompressedMembers, _write_member, _write_units
     from taichi_forge.aot._unified_unit_blocks import BLOCK_LIMIT, block_name, unpack_units
 
     # Several non-identical variants share incompressible bytes with their siblings.
-    common = Random(13).randbytes(8100)
+    common = Random(13).randbytes(3000 if siblings else 8100)
     bodies = {str(i): b"BC\xc0\xde" + common + bytes([i]) * (100 + i) for i in range(8)}
     bodies["large"] = b"BC\xc0\xde" + bytes(BLOCK_LIMIT)
     manifest = {"entries": {name: {"definition": "fixture.variant"} for name in bodies}}
+    if siblings:
+        for i in range(8):
+            manifest["entries"][str(i)]["definition"] = f"fixture.owner{i // 4}.step{i}"
 
     def link(name, baseline_path=None, changed=()):
         path = tmp_path / name
@@ -1053,6 +1057,41 @@ def test_grouped_unified_units_relink_only_changed_blocks(tmp_path):
     seed = link("initial.tcm")
     bodies["0"] = bodies["0"][:-1] + b"x"
     assert link("incremental.tcm", seed, {"0"}).read_bytes() == link("clean.tcm").read_bytes()
+
+
+def test_small_unit_blocks_keep_insertions_local_and_aliases_unique():
+    from taichi_forge.aot._unified_unit_blocks import SIBLING_LIMIT, block_candidates
+
+    entries, roots, sizes = {}, {}, {}
+
+    def add(name, unit, size=1700):
+        entries[name] = {"definition": name}
+        roots[name] = unit
+        sizes[unit] = size
+
+    def groups():
+        return set(block_candidates(entries, roots, sizes))
+
+    for i in range(64):
+        add(f"sim.solver.step{i}", str(i))
+    add("sim.solver.huge", "large", SIBLING_LIMIT + 1)
+    add("sim.other.alias", "0")
+    add("sim.other.only", "other")
+    before = groups()
+    lanes = [key for group in before for key, _ in group]
+    assert len(set(lanes)) == len(lanes)
+    assert "large" not in lanes
+    assert (("0", 1700), ("other", 1700)) in before
+    assert len(before) > 2 and all(2 <= len(group) <= 4 for group in before)
+    # A new early name must not shift all later groups. Neither symbol
+    # traversal order nor changes to a body determine the partition.
+    add("sim.solver.advance", "new")
+    after = groups()
+    assert len(before - after) <= 1
+    entries = dict(reversed(entries.items()))
+    assert groups() == after
+    add("sim.solver.step5", "revised", 1600)
+    assert len(after - groups()) <= 1
 
 
 def test_slice_cache_restores_packed_units_without_authorizing_archive_reuse(tmp_path):
