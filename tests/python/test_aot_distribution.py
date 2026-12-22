@@ -135,6 +135,54 @@ def test_only_publication_changes_skip_production(application, tmp_path, monkeyp
         assert package.module("engine.solve").step(4) == 21
 
 
+def test_publication_composes_with_proven_local_changes(application, tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package
+
+    cache = tmp_path / "cache"
+    routes = {"engine.solve": "dist_solver"}
+    application("initial", [0, 1], routes, cache=cache)
+    helper = tmp_path / "src/dist_math.py"
+    helper.write_text(helper.read_text().replace("x * 3", "x * 7"))
+    published = dict(routes, lookup="dist_query")
+    with monkeypatch.context() as guard:
+        guard.setattr(_unified_package, "_spawn_worker", lambda *_: pytest.fail("unexpected full production"))
+        edited = application("both", [0, 1], published, default="lookup", cache=cache)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["standalone_value_functions"] == ["dist_math.triple"]
+        assert stats["value_function_emissions"] == 1
+        assert not stats["rebuilt_kernels"] and not stats["unified_root_emissions"]
+        host = tmp_path / "src/dist_solver.py"
+        host.write_text("# revised source location\n" + host.read_text())
+        final = application("host", [0, 1], routes, cache=cache)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert not stats["unified_root_emissions"]
+        again = application("again", [0, 1], routes, cache=cache)
+    with Runtime("cpu") as rt, load_package(rt, edited) as pkg:
+        assert pkg.host.query(1) == 5
+        assert pkg.module("engine.solve").step(4) == 29
+    clean = application("clean", [0, 1], routes, cache=tmp_path / "clean-cache")
+    # A typed helper can be selected via an override in a retained caller.
+    # The clean caller embeds that same selected implementation directly.
+    def selected(library):
+        row, = library.implementations("dist_internal.compute").values()
+        call, = row["calls"]
+        assert call["helper"] == "dist_math.triple"
+        return call["signature"], call["selected"]
+
+    reference = open_indexed_library(clean)
+    assert (final / "code.tcm").read_bytes() == (edited / "code.tcm").read_bytes()
+    assert (final / "package.json").read_bytes() == (again / "package.json").read_bytes()
+    for path in (final, again, clean):
+        with Runtime("cpu") as rt, load_package(rt, path) as pkg:
+            assert pkg.host.step(4) == 29
+            with pytest.raises(ModuleNotFoundError):
+                pkg.module("lookup")
+        library = open_indexed_library(path)
+        assert library.distribution == reference.distribution
+        assert selected(library) == selected(reference)
+        assert library.build_metadata()["sources"] == reference.build_metadata()["sources"]
+
+
 @pytest.mark.parametrize("change", ["source", "package", "root", "missing"])
 def test_publication_needs_complete_input_and_output_proofs(application, tmp_path, monkeypatch, change):
     from taichi_forge.aot import _unified_package
@@ -143,8 +191,7 @@ def test_publication_needs_complete_input_and_output_proofs(application, tmp_pat
     public = {"engine.solve": "dist_solver"}
     first = application("initial", [0, 1], public, cache=cache)
     if change == "source":
-        source = tmp_path / "src/dist_query.py"
-        source.write_text(source.read_text().replace("x + 4", "x + 7"))
+        (tmp_path / "src/new_input.txt").write_text("untracked build input")
     elif change == "package":
         (first / "code.tcm").write_bytes(b"truncated")
 
