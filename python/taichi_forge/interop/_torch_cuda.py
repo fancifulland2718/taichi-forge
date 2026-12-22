@@ -65,6 +65,7 @@ def capabilities():
         "worker_handoff": True,
         "worker_apply": True,
         "worker_join": True,
+        "worker_join_reads": True,
         "input_packing": True,
         "string_templates": True,
         "strided_torch_stages": True,
@@ -122,17 +123,19 @@ def _handoff(source, target):
 class _WorkerCall:
     """An apply submission. Failed calls keep their loans until group exit."""
 
-    __slots__ = ("loans", "sources", "outputs", "results", "stream", "event", "index")
+    __slots__ = ("inputs", "reads", "sources", "writes", "outputs", "results", "stream", "event", "index")
 
     def __init__(self, sources):
-        self.loans = ExitStack()
+        self.inputs = ExitStack()
+        self.writes = ExitStack()
         self.sources = sources
         self.outputs = self.results = ()
 
     def close(self):
         # A retained join error can keep its last iterated call alive.
         self.results = ()
-        self.loans.close()
+        self.writes.close()
+        self.inputs.close()
 
 
 class _TorchCudaWorkers:
@@ -216,7 +219,7 @@ class _TorchCudaWorkers:
             if any(self._outputs.overlaps(*bounds) for bounds in sources):
                 raise ValueError("Consume worker results only after group exit or explicit join")
             call = _WorkerCall(sources)
-            call.loans.enter_context(_torch_saved.external_access(inputs, ()))
+            call.reads = call.inputs.enter_context(_torch_saved.external_access(inputs, ()))
             self._calls[call] = None
             for bounds in sources:
                 self._sources.acquire(*bounds)
@@ -233,7 +236,7 @@ class _TorchCudaWorkers:
                 # at most one pending call.
                 if id(tensor) in self._pending or self._sources.overlaps(*bounds) or self._outputs.overlaps(*bounds):
                     raise ValueError("Worker operations must return fresh storage")
-            call.loans.enter_context(_torch_saved.external_access((), outputs))
+            call.writes.enter_context(_torch_saved.external_access((), outputs))
             call.outputs = ranges
             for bounds in ranges:
                 self._outputs.acquire(*bounds)
@@ -263,6 +266,56 @@ class _TorchCudaWorkers:
         if None in selected:
             raise ValueError("Expected original pending results from this worker group")
 
+        self._wait_for_calls(selected)
+        for call in selected:
+            del self._calls[call]
+            for tensor in call.results:
+                self._pending.pop(id(tensor), None)
+            self._release_reads(call)
+            for bounds in call.outputs:
+                self._outputs.release(*bounds)
+            call.close()
+
+    def join_reads(self, *buffers):
+        """Order pending apply readers of these buffers on the entering stream.
+
+        Returns the number of matched calls. A match releases all reads of
+        the call, including its other inputs. Results still require join or
+        group exit. Gaps in strided spans count. This cannot order hidden
+        accesses or release other groups, saved values or pending tickets.
+        Use a checked write after the handoff.
+        """
+        import torch
+
+        self._check_owner()
+        if not buffers:
+            raise ValueError("Expected at least one CUDA buffer")
+        prog, device, _, _ = _streams()
+        targets = tuple(_buffer_span(buffer, prog, device, torch) for buffer in buffers)
+        targets = tuple((lo, hi) for lo, hi in targets if self._sources.overlaps(lo, hi))
+        if not targets:
+            return 0
+
+        selected = []
+        for call in self._calls:
+            # Match the actual view, not the allocation used to check
+            # freshness. Other rows of the allocation can stay in flight.
+            if any(_torch_saved._overlaps(bounds, targets) for bounds in call.reads):
+                if not call.results:
+                    raise RuntimeError("A failed worker call still reads this buffer. Exit the group first.")
+                selected.append(call)
+        self._wait_for_calls(selected)
+        for call in selected:
+            self._release_reads(call)
+        return len(selected)
+
+    def _release_reads(self, call):
+        for bounds in call.sources:
+            self._sources.release(*bounds)
+        call.sources = call.reads = ()
+        call.inputs.close()
+
+    def _wait_for_calls(self, selected):
         # Select by submission order, irrespective of result order. An earlier
         # call on a stream already joined still holds its own access guards.
         latest = {}
@@ -280,15 +333,6 @@ class _TorchCudaWorkers:
             self._joined[key] = call.index
             if self._events[key] is call.event:
                 del self._events[key]
-        for call in selected:
-            del self._calls[call]
-            for tensor in call.results:
-                self._pending.pop(id(tensor), None)
-            for bounds in call.sources:
-                self._sources.release(*bounds)
-            for bounds in call.outputs:
-                self._outputs.release(*bounds)
-            call.close()
 
     def _close(self):
         self._thread = None

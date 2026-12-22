@@ -70,7 +70,8 @@ def external_access(reads, writes):
     for bounds in targets:
         _external_writes.acquire(*bounds)
     try:
-        yield
+        # A worker can reuse the actual read spans for a later handoff.
+        yield sources
     finally:
         for bounds in targets:
             _external_writes.release(*bounds)
