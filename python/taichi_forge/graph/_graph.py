@@ -10969,22 +10969,22 @@ class _GraphBindingVersion:
     submission_guards: tuple = ()
 
 
-def _check_saved_graph_value(value):
+def _check_saved_graph_value(value, *, reader=False):
     from taichi_forge.lang.device_extent import DeviceExtent
 
     if isinstance(value, Ndarray):
-        _torch_saved.check_array(value)
+        _torch_saved.check_array(value, reader=reader)
     elif isinstance(value, DenseNdarrayView):
-        _torch_saved.check_view(value, value._runtime_prog)
+        _torch_saved.check_view(value, value._runtime_prog, reader=reader)
     elif isinstance(value, DeviceExtent):
-        _torch_saved.check_array(value.state)
+        _torch_saved.check_array(value.state, reader=reader)
     elif isinstance(value, ArgPack):
         for _, member in value.items:
-            _check_saved_graph_value(member)
+            _check_saved_graph_value(member, reader=reader)
     elif isinstance(value, ProviderOwnedNdarrayBinding):
         if value._runtime_prog.config().arch == _ti_core.Arch.cuda:
             start, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
-            _torch_saved.check((start, start + size))
+            _torch_saved.check((start, start + size), reader=reader)
 
 
 def _graph_submission_guards(arguments):
@@ -12680,6 +12680,8 @@ class _GraphSpec:
         for name, value in arguments.items():
             if name not in self._saved_read_only:
                 _check_saved_graph_value(value)
+            elif _torch_saved._external_writes:
+                _check_saved_graph_value(value, reader=True)
 
     def prepare_invocation(
         self,

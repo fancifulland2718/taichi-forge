@@ -54,6 +54,7 @@ def capabilities():
         "saved_values": True,
         "saved_group": True,
         "deferred_read": True,
+        "declared_access": True,
         "forge_ndarray_export": _can_export(),
         "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
@@ -257,8 +258,12 @@ def _check_dense(array):
 
 
 @contextmanager
-def torch_cuda_access(*tensors):
+def torch_cuda_access(*tensors, reads=(), writes=()):
     """Order a Torch operation between ordinary Forge CUDA submissions.
+
+    Use reads and writes instead of positional arguments to check writes
+    before entry and guard shared ranges against reentrant submissions.
+    Include in-place uses in writes. Resolved reads precede writes.
 
     With a Forge ndarray, Torch import or deferred read, yield all resolved
     tensors in order. Torch-only scopes yield None. Enqueue all external work
@@ -269,15 +274,36 @@ def torch_cuda_access(*tensors):
 
     prog, device, current, default = _streams()
     deferred = []
-    resolved = _resolve_arrays(tensors, prog, device, torch, deferred)
+    if not isinstance(reads, (tuple, list)) or not isinstance(writes, (tuple, list)):
+        raise TypeError("Pass reads and writes as tuples or lists")
+    declared = bool(reads or writes)
+    if declared:
+        if tensors:
+            raise TypeError("Use either positional tensors or declared reads and writes")
+        reads, writes = tuple(reads), tuple(writes)
+        sources = _resolve_arrays(reads, prog, device, torch, deferred)
+        targets = _resolve_arrays(writes, prog, device, torch)
+        resolved = sources + targets
+        converted = sources is not reads or targets is not writes
+    else:
+        resolved = _resolve_arrays(tensors, prog, device, torch, deferred)
+        converted = resolved is not tensors
     for tensor in resolved:
         if not isinstance(tensor, torch.Tensor) or tensor.device != device or tensor.layout != torch.strided:
             raise TypeError(f"Expected strided Torch tensors on {device}")
+        if not declared and _torch_saved._external_writes:
+            _torch_saved.check(_torch_saved.span(tensor), reader=True)
         tensor.record_stream(current)
         tensor.record_stream(default)
     order = _handoff(default, current)
-    with _consume_deferred(order, deferred) if deferred else order:
-        yield None if resolved is tensors else resolved
+    if deferred:
+        order = _consume_deferred(order, deferred)
+    if declared:
+        with _torch_saved.external_access(sources, targets), order:
+            yield resolved if converted else None
+    else:
+        with order:
+            yield resolved if converted else None
 
 
 @contextmanager
@@ -614,8 +640,8 @@ class _TorchCudaPipeline:
             for tensors, write in ((reads, False), (writes, True)):
                 for tensor in tensors:
                     self._track(tensor, device, stream, write, ranges, torch)
-                    if write and _torch_saved._live:
-                        _torch_saved.check(_torch_saved.span(tensor))
+                    if (write and _torch_saved._live) or _torch_saved._external_writes:
+                        _torch_saved.check(_torch_saved.span(tensor), reader=not write)
             order = self._stage(stream, ranges)
             with _consume_deferred(order, deferred) if deferred else order:
                 if stream.cuda_stream != self._default.cuda_stream:

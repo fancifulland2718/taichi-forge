@@ -44,6 +44,33 @@ class _Intervals:
 
 
 _live = _Intervals()
+# Every active write is also in _live so existing fast paths keep a
+# single admission test. Even a proven reader must avoid these bytes.
+_external_writes = _Intervals()
+
+
+@contextmanager
+def external_access(reads, writes):
+    """Reserve declared ranges through the return edge, including on error."""
+    sources = tuple(span(value) for value in reads)
+    targets = tuple(span(value) for value in writes)
+    if _live:
+        for bounds in sources:
+            check(bounds, reader=True)
+        for bounds in targets:
+            check(bounds)
+    # Validate the whole submission before exposing any reservation.
+    for bounds in sources + targets:
+        _live.acquire(*bounds)
+    for bounds in targets:
+        _external_writes.acquire(*bounds)
+    try:
+        yield
+    finally:
+        for bounds in targets:
+            _external_writes.release(*bounds)
+        for bounds in sources + targets:
+            _live.release(*bounds)
 
 
 def span(tensor):
@@ -93,24 +120,26 @@ def read_only(prog, kernel, slot):
     return slots is not None and slot not in slots
 
 
-def check(bounds, prog=None, kernel=None, slot=None):
+def check(bounds, prog=None, kernel=None, slot=None, *, reader=False):
     if _live.overlaps(*bounds):
-        if kernel is not None and read_only(prog, kernel, slot):
+        if _external_writes and _external_writes.overlaps(*bounds):
+            raise RuntimeError("CUDA access overlaps an active external write. Finish its handoff first.")
+        if reader or (kernel is not None and read_only(prog, kernel, slot)):
             return
         raise RuntimeError(
-            "Possible write to a CUDA value saved for backward or reserved for a deferred read. "
+            "Possible write to a CUDA value saved for backward or reserved for a deferred read or external access. "
             "Use a disjoint output, finish the read or backward first, or explicitly snapshot during forward."
         )
 
 
-def check_array(array, kernel=None, slot=None):
+def check_array(array, kernel=None, slot=None, *, reader=False):
     if _live:
         base = getattr(array, "_torch_cuda_export", None)
         if base is not None:
-            check(span(base), array._runtime_prog, kernel, slot)
+            check(span(base), array._runtime_prog, kernel, slot, reader=reader)
 
 
-def check_view(view, prog, kernel=None, slot=None):
+def check_view(view, prog, kernel=None, slot=None, *, reader=False):
     # A view can project another view. Reachability is relative to the
     # original allocation, including the producer offset exactly once.
     source = view._source
@@ -120,7 +149,9 @@ def check_view(view, prog, kernel=None, slot=None):
         if prog.config().arch != _ti_core.Arch.cuda:
             return
         if source.provider != "dlpack":
-            if kernel is None or not read_only(prog, kernel, slot):
+            if _external_writes:
+                raise RuntimeError("Cannot exclude aliasing with an active external write")
+            if not reader and (kernel is None or not read_only(prog, kernel, slot)):
                 raise RuntimeError("Cannot exclude aliasing with CUDA values saved for backward")
             return
         imported_base = getattr(source, "_cuda_dlpack_base", None)
@@ -133,7 +164,7 @@ def check_view(view, prog, kernel=None, slot=None):
             return
         base = tensor.data_ptr()
     props = view.descriptor.properties
-    check((base + props["reachable_begin"], base + props["reachable_end"]), prog, kernel, slot)
+    check((base + props["reachable_begin"], base + props["reachable_end"]), prog, kernel, slot, reader=reader)
 
 
 class _Packed:
