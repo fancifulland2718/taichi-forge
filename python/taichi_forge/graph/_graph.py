@@ -9433,6 +9433,48 @@ class _CompiledWhileGraphNode:
         }
 
 
+def _branch_submission_eligible(node):
+    if not node._native_upgrade_eligible:
+        return False
+    if node._vulkan_branch is not None or node.lowering_mode == "native_required":
+        return True
+    # CUDA auto can submit ordinary flat branches with the existing
+    # device route. Keep provider capture opt-in and preflight both
+    # regions before running even the condition. Never retry on host.
+    if not node._cuda_control_lowering or impl.current_cfg().debug:
+        return False
+    for region in (node._condition, node._native_branches):
+        if not isinstance(region, _CompiledCGraphNode) or region.source_native_count:
+            return False
+        dispatches = _recordable_backend_dispatches(region, "cuda")
+        if (not dispatches or len(dispatches) != region.physical_dispatch_count
+                or any(d.dispatch_packet is not None for d in dispatches)):
+            return False
+    branches = node._native_branches
+    eligible = getattr(branches.compiled_graph, "_cuda_conditional_body_eligible", None)
+    return (sum(node._native_branch_dispatch_counts) == branches.physical_dispatch_count
+            and eligible is not None and eligible())
+
+
+@kernel_impl.kernel
+def _save_cuda_branch_decision(
+    selector: ndarray_type.ndarray(dtype=i32),
+    decision: ndarray_type.ndarray(dtype=i32, ndim=1),
+):
+    decision[0] = selector[impl.static([0] * len(selector.shape))]
+
+
+def _branch_report_source(node, runtime_args, selector):
+    if node._vulkan_branch is not None:
+        return runtime_args[node._vulkan_decision]
+    # The branch itself or a later dispatch can overwrite the selector,
+    # even through another argument. Only run() offers deferred reports.
+    if node._cuda_decision is None:
+        node._cuda_decision = ScalarNdarray(i32, (1,))
+    _save_cuda_branch_decision(runtime_args[selector], node._cuda_decision)
+    return node._cuda_decision
+
+
 class _CompiledIfGraphNode:
     needs_runtime_args = True
     source_native_count = 0
@@ -9612,12 +9654,12 @@ class _CompiledIfGraphNode:
         )
         self._last_report = None
         self._pending_report = None
+        self._cuda_decision = None
+        self._supports_native_submission = _branch_submission_eligible(self)
 
     @property
     def supports_native_submission(self):
-        return self._native_upgrade_eligible and (
-            self._vulkan_branch is not None or self.lowering_mode == "native_required"
-        )
+        return self._supports_native_submission
 
     def _run_native_branch(self, context):
         if self._vulkan_branch is not None:
@@ -9684,6 +9726,7 @@ class _CompiledIfGraphNode:
         native_selected = False
         native_reason = self._native_upgrade_reason
         if self._native_upgrade_eligible:
+            decision = _branch_report_source(self, runtime_args, self.predicate)
             native_selected = self._run_native_branch(context)
             native_reason = (
                 "selected" if native_selected else "conditional_capture_fallback"
@@ -9695,7 +9738,7 @@ class _CompiledIfGraphNode:
         if native_selected:
             self._last_report = None
             self._pending_report = (
-                runtime_args[self._vulkan_decision if self._vulkan_branch is not None else self.predicate],
+                decision,
                 arch,
                 "vulkan_indirect" if self._vulkan_branch is not None else self._cuda_control_lowering,
             )
@@ -9790,6 +9833,7 @@ class _CompiledIfGraphNode:
 
     def invalidate_runtime(self, preserve_executables=False):
         self._pending_report = None
+        self._cuda_decision = None
         if self._vulkan_branch is not None:
             self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
         if preserve_executables:
@@ -10047,12 +10091,12 @@ class _CompiledSwitchGraphNode:
         )
         self._last_report = None
         self._pending_report = None
+        self._cuda_decision = None
+        self._supports_native_submission = _branch_submission_eligible(self)
 
     @property
     def supports_native_submission(self):
-        return self._native_upgrade_eligible and (
-            self._vulkan_branch is not None or self.lowering_mode == "native_required"
-        )
+        return self._supports_native_submission
 
     def _run_native_branch(self, context):
         if self._vulkan_branch is not None:
@@ -10119,6 +10163,7 @@ class _CompiledSwitchGraphNode:
         native_selected = False
         native_reason = self._native_upgrade_reason
         if self._native_upgrade_eligible:
+            decision = _branch_report_source(self, runtime_args, self.selector)
             native_selected = self._run_native_branch(context)
             native_reason = (
                 "selected" if native_selected else "conditional_capture_fallback"
@@ -10130,7 +10175,7 @@ class _CompiledSwitchGraphNode:
         if native_selected:
             self._last_report = None
             self._pending_report = (
-                runtime_args[self._vulkan_decision if self._vulkan_branch is not None else self.selector],
+                decision,
                 arch,
                 "vulkan_indirect" if self._vulkan_branch is not None else self._cuda_control_lowering,
             )
@@ -10225,6 +10270,7 @@ class _CompiledSwitchGraphNode:
 
     def invalidate_runtime(self, preserve_executables=False):
         self._pending_report = None
+        self._cuda_decision = None
         if self._vulkan_branch is not None:
             self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
         if preserve_executables:
@@ -15230,7 +15276,9 @@ class _GraphInstance:
     @property
     def internal_storage_stats(self):
         return {
-            "reserved_bytes": int(self.spec.internal_storage_bytes),
+            "reserved_bytes": int(self.spec.internal_storage_bytes) + 4 * sum(
+                getattr(node, "_cuda_decision", None) is not None for node in self.spec.structured_control_nodes
+            ),
             "exclusive": self._exclusive_internal_storage,
             "waits": self._exclusive_internal_waits,
             "reuses": self._exclusive_internal_reuses,
