@@ -372,6 +372,9 @@ class SelectedDirectory final : public VirtualDir {
 };
 
 using Facts = std::map<std::vector<int>, int>;
+// For each forwarded scalar, remember only proofs made with that scalar
+// unbound. The other facts must match exactly. specialized_ owns the kernels.
+using ForwardedScalars = std::map<std::vector<int>, std::map<Facts, aot::Kernel *>>;
 using LayoutWords = std::map<uint32_t, uint32_t>;
 enum class LayoutRole { pitch, addressing_mode };
 using LayoutReads = std::map<std::vector<int>, LayoutRole>;
@@ -379,7 +382,6 @@ using LayoutReads = std::map<std::vector<int>, LayoutRole>;
 // A control-flow specialization produces one shader interface. Only the
 // layout words that its tasks actually bind distinguish subsequent variants.
 struct LayoutVariants {
-  aot::Kernel *reused{};  // Owned by another entry in the same module's map.
   std::vector<std::pair<uint32_t, LayoutRole>> words;
   std::vector<std::pair<uint32_t, std::vector<int>>> descriptors;
   std::map<LayoutWords, std::unique_ptr<aot::Kernel>> kernels;
@@ -897,12 +899,24 @@ class UnifiedModule final : public aot::Module {
         value->second = upper == cuts.begin() ? 0 : *std::prev(upper);
       }
     }
+    auto forwarding = forwarded_.find(kernel.name);
+    if (forwarding != forwarded_.end() && facts.size() >= 2) {
+      for (const auto &[path, proofs] : forwarding->second) {
+        if (proofs.empty())
+          continue;
+        auto scalar = facts.extract(path);
+        if (scalar.empty())
+          continue;
+        auto hit = proofs.find(facts);
+        facts.insert(std::move(scalar));
+        if (hit != proofs.end())
+          return hit->second;
+      }
+    }
     auto current = specialized_.try_emplace(std::make_pair(kernel.name, facts)).first;
     auto &variants = current->second;
-    if (variants.reused)
-      return variants.reused;
     const bool first = variants.kernels.empty();
-    if (first && forwarded_.count(kernel.name)) {
+    if (first && forwarding != forwarded_.end()) {
       auto peer = current;
       if (current != specialized_.begin() && std::prev(current)->first.first == kernel.name)
         peer = std::prev(current);
@@ -910,9 +924,9 @@ class UnifiedModule final : public aot::Module {
         peer = std::next(current);
       if (peer != specialized_.end() && peer->first.first == kernel.name) {
         const auto &known = peer->second;
-        auto *candidate = known.kernels.empty() ? known.reused : known.kernels.begin()->second.get();
-        if (candidate && unused_forwarded_scalar(kernel.name, facts, peer->first.second)) {
-          variants.reused = candidate;
+        auto *candidate = known.kernels.empty() ? nullptr : known.kernels.begin()->second.get();
+        if (candidate && prove_unused_scalar(kernel.name, facts, peer->first.second, candidate)) {
+          specialized_.erase(current);
           return candidate;
         }
       }
@@ -996,9 +1010,9 @@ class UnifiedModule final : public aot::Module {
  private:
   // Probe one nearby successful specialization only on a CPU miss. Remove
   // the changed scalar from both bindings: if the other fixed facts remove
-  // every use, the existing implementation is valid for either value.
-  bool unused_forwarded_scalar(const std::string &name, const Facts &facts,
-                               const Facts &previous) {
+  // every use, the existing implementation is valid for any scalar value.
+  bool prove_unused_scalar(const std::string &name, const Facts &facts,
+                           const Facts &previous, aot::Kernel *candidate) {
     if (facts.size() < 2 || facts.size() != previous.size())
       return false;
     auto changed = facts.end();
@@ -1011,7 +1025,11 @@ class UnifiedModule final : public aot::Module {
         changed = it;
       }
     }
-    if (changed == facts.end() || !forwarded_.at(name).count(changed->first.front()))
+    if (changed == facts.end())
+      return false;
+    auto &scalars = forwarded_.at(name);
+    auto scalar = scalars.find(changed->first);
+    if (scalar == scalars.end())
       return false;
     TI_COMPILE_PROFILER("cpp.unified.prepare.check_forwarded_scalar");
     auto common = facts;
@@ -1028,10 +1046,14 @@ class UnifiedModule final : public aot::Module {
     // Dead frame stores can leave an unused argument declaration. Inspect
     // operands, including container operands, rather than counting loads.
     StmtUseIndex uses(entry->ir.get());
-    return !irpass::analysis::any_statement(entry->ir.get(), [&](Stmt *stmt) {
+    const bool used = irpass::analysis::any_statement(entry->ir.get(), [&](Stmt *stmt) {
       auto *arg = stmt->cast<ArgLoadStmt>();
       return arg && arg->arg_id == changed->first && !uses.users(arg).empty();
     });
+    if (used)
+      return false;
+    scalar->second.emplace(std::move(common), candidate);
+    return true;
   }
 
   // Materialize only the storage connected to this entry. Trees used by one
@@ -1415,12 +1437,12 @@ class UnifiedModule final : public aot::Module {
         if (arch_is_cpu(arch()))
           dispatch_extents.merge(cpu_dispatch_extents(kernel->ir->as<Block>()));
       }
-      std::set<int> forwarded;
+      ForwardedScalars forwarded;
       auto observe = [&](Stmt *stmt) {
         if (auto *store = stmt->cast<LocalStoreStmt>(); store && arch_is_cpu(arch())) {
           auto *arg = store->val->cast<ArgLoadStmt>();
           if (arg && !arg->is_ptr && arg->arg_id.size() == 1 && arg->ret_type == PrimitiveType::i32)
-            forwarded.insert(arg->arg_id.front());
+            forwarded.try_emplace(arg->arg_id);
         } else if (auto *arg = stmt->cast<ArgLoadStmt>()) {
           if (!arg->is_ptr && arg->ret_type == PrimitiveType::i32)
             reads.insert(arg->arg_id);
@@ -1532,7 +1554,7 @@ class UnifiedModule final : public aot::Module {
   std::vector<LLVM::SNodeTreeLayout> llvm_layouts_;
   std::atomic<bool> used_{false};
   std::map<std::string, std::set<std::vector<int>>> specialization_reads_;
-  std::map<std::string, std::set<int>> forwarded_;
+  std::map<std::string, ForwardedScalars> forwarded_;
   std::map<std::string, ExtentCuts> extent_cuts_;
   std::map<std::string, std::function<RuntimePaths()>> pending_grids_;
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;

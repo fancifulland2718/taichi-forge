@@ -10737,15 +10737,24 @@ def choose(out: ti.types.ndarray(ti.i32, 1), active: ti.i32, mode: ti.i32, live:
             kernel = module.kernel(symbol)
             # A replacement can read mode before the branch. The read is
             # dead only when the fixed guard removes its last actual user.
-            for active, mode, x, miss in ((0, 2, 7, True), (0, 3, -5, False), (1, 2, 8, True),
-                                          (1, 3, 6, True), (0, 3, 9, False)):
+            cases = (
+                # active, mode, live, fixed arguments, compiled, probed
+                (0, 2, 7, (1, 2), True, False),
+                (0, 3, -5, (1, 2), False, True),
+                (0, 4, 6, (1, 2), False, False),
+                (1, 6, 8, (1, 2), True, False),
+                (1, 7, 6, (1, 2), True, True),
+                (1, 4, 6, (2,), True, False),
+                (0, 9, 9, (1, 2), False, False),
+            )
+            for active, mode, x, fixed, miss, probe in cases:
                 bound = kernel.bind(data, Scalar("i32", active), Scalar("i32", mode), Scalar("i32", x))
-                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(1, 2)) as call:
+                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=fixed) as call:
                     call.submit().wait()
                 assert data.to_numpy().tolist() == [2 * x + gain * mode * active]
-                compiled = any(row["path"].endswith("cpp.unified.prepare.compile")
-                               for row in profile.records(include_python=False))
-                assert compiled == miss, (label, active, mode)
+                paths = [row["path"] for row in profile.records(include_python=False)]
+                assert any(path.endswith("cpp.unified.prepare.compile") for path in paths) == miss, (label, active, mode)
+                assert any(path.endswith("check_forwarded_scalar") for path in paths) == probe, (label, active, mode)
 
 
 @pytest.mark.parametrize("local", [False, True])
