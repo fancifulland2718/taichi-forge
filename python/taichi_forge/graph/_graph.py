@@ -4837,7 +4837,7 @@ def _execution_report(
         stats_cursor += 1
         known_dispatches = int(stats.get("known_compiled_dispatches", 0))
         expected_dispatches = stats.get(
-            "publication_physical_dispatches",
+            "variant_physical_dispatches",
             node.get("physical_dispatch_count", node["dispatch_count"]),
         )
         tasks = (
@@ -5251,11 +5251,15 @@ class _CGraphJITExecutable:
             variant = self.publication_variant
             result, other = reused, ordinary
             result["publication_prepare_skips"] = variant.skipped
-            result["publication_physical_dispatches"] = variant.compiled_graph._composer_stats[
+            result["variant_physical_dispatches"] = variant.compiled_graph._composer_stats[
                 "physical_dispatches"
             ]
         else:
             result, other = ordinary, reused
+        return self._include_other_cache(result, other)
+
+    @staticmethod
+    def _include_other_cache(result, other):
         # Task topology describes the last route. Both caches can retain
         # storage after rebinding. Per-route counters cannot then be complete.
         if other["known_compiled_dispatches"]:
@@ -6067,7 +6071,7 @@ def _plain_snapshot_segment(node):
 
 
 def _optional_control_segments(spec):
-    """Omit only whole, independently validated probe segments outside control."""
+    """Map each affected segment to its ordered payload, or None for pure probes."""
     if (
         not spec.supports_native_structured_submission
         or not spec.observation_count
@@ -6080,16 +6084,35 @@ def _optional_control_segments(spec):
         or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
         or any(not isinstance(v, GraphOwnedNdarray) for v in spec.fixed_runtime_args.values())
     ):
-        return ()
+        return {}
     segments = []
     for node in spec.nodes:
         if isinstance(node, _CompiledObservationGraphNode) or _is_structured_control_node(node):
             continue
-        if not _plain_snapshot_segment(node):
-            return ()
+        if not _plain_snapshot_segment(node) or node.publication_variant is not None:
+            return {}
         segments.append(node)
     skip = _snapshot_only_dispatches(spec)
-    return tuple(node for node in segments if all(id(d) in skip for d in node.recording_dispatches))
+    variants = {}
+    for node in segments:
+        effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+        kept = [(d, ir) for d, ir in zip(node.recording_dispatches, effects) if id(d) not in skip]
+        if len(kept) == node.dispatch_count:
+            continue
+        if not kept:
+            variants[node] = None
+            continue
+        builder = _new_runtime_graph_builder(())
+        names = {arg.name for d, _ in kept for arg in d.args}
+        for dispatch, ir in kept:
+            builder.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
+        variants[node] = _CompiledCGraphNode(
+            builder.compile(), len(kept), names,
+            SequentialRegion(tuple(ir for _, ir in kept), name="snapshot_payload"),
+            recording_dispatches=tuple(d for d, _ in kept),
+            fixed_runtime_args={key: value for key, value in node.fixed_runtime_args.items() if key in names},
+        )
+    return variants
 
 
 class _ObservationReplay:
@@ -12373,6 +12396,7 @@ class _GraphSpec:
         )
         self.temporary_actions = _merge_temporary_actions(self.nodes)
         self._temporary_binding_cache = {}
+        self._snapshot_payloads = None
         # Mutable compatibility dictionaries still need a fresh owner check on
         # every replay. The cache skips only the exhaustive layout/alias proof
         # after collision-free descriptor equality. Fast-qualified
@@ -13901,6 +13925,10 @@ class _GraphSpec:
     def invalidate_runtime(self, preserve_executables=False):
         self._temporary_binding_cache.clear()
         self._memory_recipe_binding_cache.clear()
+        if self._snapshot_payloads:
+            for payload in self._snapshot_payloads.values():
+                if payload is not None:
+                    payload.invalidate_runtime(preserve_executables=preserve_executables)
         for node in self.nodes:
             invalidate = getattr(node, "invalidate_runtime", None)
             if invalidate is not None:
@@ -14158,10 +14186,7 @@ def _control_policy_for_submission(spec, executable):
         # The snapshot copy is an ordering boundary only while active. Keep
         # every other dispatch in source order unless already proven optional
         # by the private-probe analysis (including extra readers and aliases).
-        retained = tuple(
-            n for n in spec.nodes
-            if n not in executable._optional_segments and not isinstance(n, _CompiledObservationGraphNode)
-        )
+        retained = executable._without_snapshots(spec.nodes)
         if retained != region.nodes:
             joined = _cuda_while_submission_regions(retained)
             if len(joined) == 1 and isinstance(joined[0], _CudaWhileSubmissionRegion):
@@ -14265,9 +14290,11 @@ class _GraphExecutable:
         for node in self.spec.nodes:
             flatten(node)
         # Keep the conditional region's cache and capture topology invariant.
-        # Only an optional external segment may be absent on a submission.
-        optional = _optional_control_segments(spec)
-        self._optional_segments = optional
+        # A segment with optional probes can change outside that region.
+        # As with the original nodes, the spec owns the alternate JIT caches.
+        if spec._snapshot_payloads is None:
+            spec._snapshot_payloads = _optional_control_segments(spec)
+        optional = self._optional_segments = spec._snapshot_payloads
         self.last_skipped = ()
         self.last_regions = ()
         self.last_snapshot_skipped = False
@@ -14277,20 +14304,21 @@ class _GraphExecutable:
         self._idle_steps = ()
         self.payload_without_workspace = False
         if optional:
-            retained = tuple(
-                node for node in flattened
-                if node not in optional and not isinstance(node, _CompiledObservationGraphNode)
-            )
+            retained = self._without_snapshots(flattened)
             self.payload_without_workspace = not any(
                 spec.fixed_runtime_args.keys() & node.recording_runtime_arg_names for node in retained
             )
             if self._cuda_submission_regions:
-                self._idle_regions = tuple(
-                    node for node in self._cuda_submission_regions
-                    if node not in optional and not isinstance(node, _CompiledObservationGraphNode)
-                )
+                self._idle_regions = self._without_snapshots(self._cuda_submission_regions)
             else:
                 self._idle_steps = self._build_submission_steps(retained)
+
+    def _without_snapshots(self, nodes):
+        return tuple(
+            payload for node in nodes
+            if not isinstance(node, _CompiledObservationGraphNode)
+            and (payload := self._optional_segments.get(node, node)) is not None
+        )
 
     def _build_submission_steps(self, nodes):
         steps = []
@@ -14796,6 +14824,20 @@ class _GraphInstance:
     def debug_info(self):
         return {"kind": self._kind}
 
+    def _segment_stats(self, node, diagnostic):
+        stats = node._selected_stats(diagnostic)
+        variants = self.spec._snapshot_payloads
+        if not variants or (payload := variants.get(node)) is None:
+            return stats
+        other = payload._selected_stats(diagnostic)
+        idle = self._executable is not None and node in self._executable.last_skipped
+        if idle:
+            stats, other = other, stats
+        stats["snapshot_producer_skips"] = node.dispatch_count - payload.dispatch_count if idle else 0
+        if idle:
+            stats["variant_physical_dispatches"] = payload.physical_dispatch_count
+        return node._include_other_cache(stats, other)
+
     @property
     def debug_graph_stats(self):
         backend_stats = getattr(self._backend_executable, "debug_graph_stats", None)
@@ -14804,7 +14846,7 @@ class _GraphInstance:
         result = []
         for node in self.spec.nodes:
             if isinstance(node, _CompiledCGraphNode):
-                result.append(node.debug_graph_stats)
+                result.append(self._segment_stats(node, True))
             elif isinstance(
                 node,
                 (
@@ -14836,13 +14878,14 @@ class _GraphInstance:
                     combined[child] = path
         for node in self.spec.nodes:
             if isinstance(node, _CompiledCGraphNode):
-                stats = node.snapshot_graph_stats
-                if node in skipped or node in combined:
+                stats = self._segment_stats(node, False)
+                active = skipped[node] if node in skipped else node
+                if active is None or active in combined:
                     # Keep resident bytes and historical counters. Do not
                     # attribute the region's entire task count to each child.
                     stats = dict(
                         stats,
-                        last_path="snapshot_skipped" if node in skipped else combined[node],
+                        last_path="snapshot_skipped" if active is None else combined[active],
                         last_fallback_reason="none",
                         known_compiled_dispatches=0,
                         known_compiled_tasks=0,

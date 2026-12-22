@@ -170,7 +170,7 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         builder.dispatch(finish, generation, depth, active, status, history)
     if mode == "retained":
         # Same control graph and exclusive storage, prior scheduling policy.
-        with patch.object(_graph, "_optional_control_segments", return_value=()):
+        with patch.object(_graph, "_optional_control_segments", return_value={}):
             graph = builder.compile()
     else:
         graph = builder.compile()
@@ -218,6 +218,8 @@ def batch(case, start, length, period, samples):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--early-history", action="store_true",
+                   help="Publish each traversal before computing the optional display total")
     p.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
@@ -240,7 +242,8 @@ def main():
     steps = 2 + a.samples * a.rounds
     for mode in modes:
         start = perf_counter_ns()
-        cases[mode] = build(mode, ops, a.side, a.budget, schedule, steps + len(schedule) + 1)
+        cases[mode] = build(mode, ops, a.side, a.budget, schedule, steps + len(schedule) + 1,
+                            early_history=a.early_history)
         rows[mode] = dict(build_ms=(perf_counter_ns() - start) / 1e6)
         times[mode] = []
         rows[mode]["cold_us"] = batch(cases[mode], 0, 1, -1, [])[1]

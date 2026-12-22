@@ -46,7 +46,7 @@ def main():
     p.add_argument("--device-range", action="store_true")
     p.add_argument("--counters", action="store_true",
                    help="Collect per-mode counter deltas in a separate run from timing comparisons")
-    p.add_argument("--only", choices=("conditional", "auto", "latched", "hand"),
+    p.add_argument("--only", choices=("conditional", "auto", "latched", "hand", "retained"),
                    help="Run one mode without sharing first-use costs with other modes")
     a = p.parse_args()
     if min(a.budget, a.rounds, a.samples) < 1 or a.side < 4 or a.period < 0:
@@ -69,9 +69,11 @@ def main():
     modes = ["conditional", "latched", "auto"]
     if not a.reader:
         modes.append("hand")
+        if a.only == "retained":
+            modes.append("retained")
     if a.only:
         if a.only not in modes:
-            p.error("the hand control has no mandatory reader")
+            p.error("hand and retained controls have no mandatory reader")
         modes = [a.only]
     steps = 2 + a.rounds * a.samples
     rows, cases, times = {}, {}, {}
@@ -79,6 +81,8 @@ def main():
         start = perf_counter_ns()
         with patch.dict(os.environ, TI_GRAPH_CUDA_FORCE_MASKED_CONTROL=str(int(mode == "latched"))):
             variant = "masked" if mode == "hand" else "reader" if a.reader else "probe"
+            if mode == "retained":
+                variant = "retained"
             case = build(variant, ops, a.side, a.budget, schedule, steps,
                          maskable=mode != "conditional", early_history=a.early_history)
         cases[mode] = case
