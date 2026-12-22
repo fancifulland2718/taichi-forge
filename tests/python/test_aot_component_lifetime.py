@@ -936,6 +936,66 @@ def test_dense_domain_replacement_retires_members_before_private_roots(tmp_path,
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_first_dense_zero_does_not_upload_over_a_live_domain(tmp_path, monkeypatch):
+    from contextlib import ExitStack, closing
+
+    from taichi_forge_runtime.aot._runtime import NdArray
+
+    path = _export(tmp_path)
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime("cuda"))
+        step = enter(rt.load_module(path)).component("step")
+        first, second = [enter(rt.execution_domain(capacity=4, instance_capacity=3)) for _ in range(2)]
+        old = enter(_instance(step, 7, 3))
+        writer = enter(old.prepare(values=dict(gravity=[2, 3, 4]), execution_domain=first))
+        writer.initialize()
+        before = enter(closing(writer.submit()))
+        fresh = enter(step.instantiate(dict(capacity=13, active=3)))
+        resources = tuple(step.contract["resources"])
+        with pytest.raises(ValueError, match="explicit consumer initialization"):
+            fresh.prepare(values=dict(gravity=[2, 3, 4]), execution_domain=second)
+        with pytest.raises(ValueError, match="aliased"):
+            fresh.initialize(zero=["x", "alias_x"])
+        assert not fresh._initialized
+        writes = []
+        upload = NdArray.write
+
+        def observe(array, data):
+            writes.append(array)
+            upload(array, data)
+
+        monkeypatch.setattr(NdArray, "write", observe)
+        fresh.initialize(zero=resources)
+        assert not writes and fresh._state_generation == 1
+        with fresh.prepare(values=dict(gravity=[5, 3, 4]), execution_domain=second) as call:
+            call.initialize()
+            with closing(call.submit()) as done:
+                done.wait()
+        assert _x(fresh) == (5,) * 3 + (0,) * 10
+        before.wait()
+        assert _x(old) == (2,) * 3 + (0,) * 4
+
+        fresh.initialize(zero=["alias_x"])
+        assert writes == [fresh.resource("x")] and _x(fresh) == (0,) * 13
+        exposed = enter(step.instantiate(dict(capacity=13, active=3)))
+        raw = exposed.resource("x")
+        raw.write(struct.pack("<13f", *([9] * 13)))
+        writes.clear()
+        exposed.initialize(zero=resources)
+        assert raw in writes and _x(exposed) == (0,) * 13
+
+        partial = enter(step.instantiate(dict(capacity=7, active=3)))
+        writes.clear()
+        partial.initialize(zero=["x"])
+        assert not writes
+        with pytest.raises(ValueError, match="explicit consumer initialization"):
+            partial.prepare(values=dict(gravity=[2, 3, 4]), execution_domain=second)
+        partial.initialize(dict(x=struct.pack("<7f", *([3] * 7))), zero=["y"])
+        assert len(writes) == 2 and _x(partial) == (3,) * 7
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_component_released_call_keeps_instance_until_domain_retirement(tmp_path):
     path = _export(tmp_path)
     with Runtime("cuda") as runtime:

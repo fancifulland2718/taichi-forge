@@ -1117,6 +1117,28 @@ class ComponentInstance:
         with self._component._module._runtime._lock:
             self._initialize(data, zero=zero)
 
+    def _fresh_dense_zero(self, selected):
+        """Credit a first explicit zero request only on untouched private roots."""
+        runtime = self._component._module._runtime
+        if (type(self) is not ComponentInstance or runtime.arch != "cuda"
+                or runtime._borrower is not None or runtime._debug or runtime._pending
+                or not runtime._domain_owners or self._storage_exposed or self._initialized
+                or self._state_generation or self._fixed_state is not None or not self._groups):
+            return False
+        # The allocation's zero fill has its own CUDA initialization event.
+        # Domain bindings acquire it before first use. Require the same flat
+        # packed layout proof as copies; never bypass strided IO validation.
+        resources = self._component._binding_contract["resources"]
+        for key in selected:
+            array = self._resources[key]
+            group = getattr(array, "_group_owner", None)
+            if group is None or group._flat_spans([(resources[key].get("paths"), array)]) is None:
+                return False
+        try:
+            return runtime.fault_snapshot().first_fault is None
+        except NotImplementedError:
+            return False
+
     def _initialize(self, data, *, zero):
         self._check()
         if self._transfer_active or self._has_live_bindings():
@@ -1131,6 +1153,7 @@ class ComponentInstance:
             if key in selected:
                 raise ValueError("Initialization repeats an aliased component resource")
             selected[key] = value
+        zero_only = not selected
         for name in zero:
             key = self._component._aliases[name]
             if key in self._borrowed:
@@ -1139,10 +1162,17 @@ class ComponentInstance:
                 raise ValueError("Sparse reset requires the original component reset entry or a new empty instance")
             if key in selected:
                 raise ValueError("Initialization repeats an aliased component resource")
-            selected[key] = bytes(self._resources[key].nbytes)
-        if selected:
-            self._state_generation += 1
-            self._component._module._runtime._binding_epoch += 1
+            selected[key] = None if zero_only else bytes(self._resources[key].nbytes)
+        if not selected:
+            return
+        pristine = zero_only and self._fresh_dense_zero(selected)
+        if zero_only and not pristine:
+            selected = {key: bytes(self._resources[key].nbytes) for key in selected}
+        self._state_generation += 1
+        self._component._module._runtime._binding_epoch += 1
+        if pristine:
+            self._initialized.update(selected)
+            return
         for name, value in selected.items():
             self._resources[name].write(value)
             self._initialized.add(name)

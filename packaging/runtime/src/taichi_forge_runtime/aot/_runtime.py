@@ -151,6 +151,7 @@ class Runtime:
             raise TypeError("debug must be a boolean")
         self._lock = threading.RLock()
         self._borrower = None
+        self._debug = debug
         self._ndarray_importer = None
         self._dense_view_importer = None
         self._texture_importer = None
