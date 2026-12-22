@@ -4,6 +4,9 @@ The solver records every terminal state. An optional display counts reached
 cells before the next traversal resets them. A second exact reader makes
 that reduction mandatory. The masked control unrolls the same level kernels.
 Shared retains probe elision but uses one exclusive scalar across captures.
+With --entry, also sample the incoming frontier before expansion overwrites
+it. Manual saves that scalar in a separate application buffer. Split reader
+keeps both snapshots and the live consumer on the original segmented path.
 Use --rounds 4 --period 1 to fill the default ring before every poll.
 Inclusive cost covers build, warm-up and all timed cycles. The first case
 also pays for common kernel compilation.
@@ -34,6 +37,11 @@ def reached(distance: V, total: S):
     for i in distance:
         if distance[i] < distance.shape[0]:
             total[None] += 1
+
+
+@ti.kernel
+def preserve(active: S, incoming: S):
+    incoming[None] = active[None]
 
 
 @ti.kernel
@@ -158,7 +166,7 @@ def kernels(side, dynamic_range=False):
     return init, test, expand, advance
 
 
-def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False):
+def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False, entry=False):
     init, test, expand, advance = ops
     builder = ti.graph.GraphBuilder()
     args = {}
@@ -176,6 +184,13 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
     args["generation"].fill(0)
     args["history"].fill(-1)
     builder.dispatch(init, plan, generation, distance, queue, counts, depth, active, limit, status)
+
+    manual = mode == "manual"
+    if manual:
+        incoming = port("incoming")
+        builder.dispatch(preserve, active, incoming)
+    elif entry and mode not in ("hand", "control"):
+        builder.observe(active, name="entry")
 
     def level(sequence):
         sequence.dispatch(expand, distance, queue, counts, depth, active, limit, status)
@@ -206,8 +221,9 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
     if mode not in ("hand", "control"):
         total = builder.private_ndarray("total", ti.i32, ())
         builder.dispatch(reached, distance, total)
-        builder.observe(generation, depth, active, status, total, name="display")
-        if mode == "reader":
+        extra = (incoming,) if manual else ()
+        builder.observe(generation, depth, active, status, total, *extra, name="display")
+        if mode in ("reader", "split_reader"):
             builder.dispatch(save, total, generation, history)
     if early_history:
         builder.dispatch(tick, generation)
@@ -217,7 +233,7 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         # Same control graph and exclusive storage, prior scheduling policy.
         with patch.object(_graph, "_optional_control_segments", return_value={}):
             graph = builder.compile()
-    elif mode == "shared":
+    elif mode in ("shared", "split_reader"):
         # Keep idle elision, but serialize every accepted display on one scalar.
         with patch.object(_graph._GraphExecutable, "prepare_probe_region"):
             graph = builder.compile()
@@ -225,6 +241,13 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
     else:
         graph = builder.compile()
     return graph, graph.bind(args), args
+
+def check_entry(values, mode, side, kind):
+    count = (side + 7) // 8
+    expected = [0, 1, side, side**2, 1, side * count, count**2][kind]
+    actual = values["display"]["incoming"] if mode == "manual" else values["entry"]["active"]
+    assert actual == expected, (mode, kind, actual, expected)
+
 
 def reference(side, budget, kind):
     x, y = np.indices((side, side))
@@ -270,6 +293,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--early-history", action="store_true",
                    help="Publish each traversal before computing the optional display total")
+    p.add_argument("--residency", action="store_true", help="Inspect owned storage after selected drained batches")
+    p.add_argument("--adaptive", action="store_true", help="Opt in to CUDA masked control trials")
+    p.add_argument("--entry", action="store_true", help="Observe the initial and terminal frontier in one step")
     p.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
@@ -287,13 +313,15 @@ def main():
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
     ops = kernels(a.side, a.device_range)
     modes = ["hand", "control", "masked", "probe", "shared", "retained", "reader"]
+    if a.entry:
+        modes.extend(("manual", "split_reader"))
     cases, times, rows = {}, {}, {}
     delivered = {mode: [] for mode in modes}
     steps = 2 + a.samples * a.rounds
     for mode in modes:
         start = perf_counter_ns()
         cases[mode] = build(mode, ops, a.side, a.budget, schedule, steps + len(schedule) + 1,
-                            early_history=a.early_history)
+                            early_history=a.early_history, entry=a.entry, maskable=a.adaptive)
         rows[mode] = dict(build_ms=(perf_counter_ns() - start) / 1e6)
         times[mode] = []
         warm_start = perf_counter_ns()
@@ -304,6 +332,8 @@ def main():
             rows[mode]["first_capture_us"] = duration
             first = cases[mode][0].poll_observations()
             assert first.values["display"]["generation"] == 1
+            if a.entry:
+                check_entry(first.values, mode, a.side, schedule[1])
         rows[mode]["warm_us"] = (perf_counter_ns() - warm_start) / 1000
     rng = random.Random(217)
     for n in range(a.samples):
@@ -316,12 +346,23 @@ def main():
             sample = cases[mode][0].poll_observations() if marked else None
             drained = (perf_counter_ns() - begin) / a.rounds / 1000
             times[mode].append((*timing, drained))
+            if a.residency and n + 1 in (1, 12, 60, a.samples // 2, a.samples):
+                graph = cases[mode][0]
+                memory = graph.execution_stats().memory
+                state = graph.latest_observation_stats()
+                rows[mode].setdefault("residency", []).append(dict(
+                    batch=n + 1, known=memory.persistent_bytes, arguments=memory.persistent_argument_bytes,
+                    observations=memory.persistent_observation_bytes, slots=memory.observation_arena_slots,
+                    pending=state["pending"], captured=state["delivered"] + state["superseded"] + state["pending"],
+                ))
             if marked:
                 # The comparison requires identical last samples. Fail the
                 # run if the observer fell behind on either implementation.
                 generation, sequence = marked[-1]
                 assert sample.sequence == sequence
                 display = sample.values["display"]
+                if a.entry:
+                    check_entry(sample.values, mode, a.side, schedule[generation % len(schedule)])
                 delivered[mode].append(generation)
                 assert display["generation"] == generation
                 assert tuple(display[key] for key in ("depth", "active", "status", "total")) == refs[generation % len(refs)][0]
@@ -334,6 +375,10 @@ def main():
         row["inclusive_us"] = float((row["build_ms"] * 1000 + row["warm_us"] + cycles.sum() * a.rounds) / steps)
         row["first_batch_ms"] = float(cycles[0] * a.rounds / 1000)
         stats = graph.execution_stats()
+        policy = graph._control_policy
+        if policy is not None:
+            row.update(decisions=policy.decisions, masked_batches=policy.masked_batches,
+                       selected=policy.selected, disabled=policy.disabled)
         m = stats.memory
         row.update(path=stats.execution_path, leases=m.workspace_lane_acquisitions, waits=m.internal_storage_waits,
                    slots=m.observation_arena_slots, host=m.observation_host_readback_bytes, known=m.persistent_bytes)
@@ -341,9 +386,12 @@ def main():
             row.update(graph.latest_observation_stats())
             assert delivered[mode] == delivered["masked"]
             row["displayed_kinds"] = sorted({schedule[i % len(schedule)] for i in delivered[mode]})
-            if mode in ("reader", "retained"):
+            assert row["host"] == (24 if a.entry else 20) * row["delivered"]
+            if a.entry:
+                assert not row["skipped"] and not row["pending"] and not row["request_pending"]
+            if mode in ("reader", "split_reader", "retained"):
                 assert m.workspace_lane_acquisitions == steps
-            elif mode in ("probe", "masked", "shared"):
+            elif mode in ("probe", "masked", "shared", "manual"):
                 assert row["pending"] == 0
                 slots = graph._instance._observation_arena._slots
                 row["local_bytes"] = sum(slot.get("probe_bytes", 0) for slot in slots)
@@ -390,14 +438,17 @@ def main():
                 if capture:
                     sample = graph.poll_observations()
                     assert sample.sequence == ticket.sequence
-                    display = sample.values["display"]
+                    values = sample.values
                 else:
-                    display = ticket.observations()["display"]
+                    values = ticket.observations()
+                if a.entry:
+                    check_entry(values, mode, a.side, schedule[generation % len(schedule)])
+                display = values["display"]
                 assert display["generation"] == generation
                 assert tuple(display[key] for key in ("depth", "active", "status", "total")) == ref
         records = args["history"].to_numpy().reshape(-1, 4)
         expected = np.array([refs[i % len(refs)][0] for i in range(len(records))])
-        if mode != "reader":
+        if mode not in ("reader", "split_reader"):
             expected[:, 3] = -1
         np.testing.assert_array_equal(records, expected)
     work = []

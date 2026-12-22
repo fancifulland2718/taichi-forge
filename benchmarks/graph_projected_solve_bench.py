@@ -5,11 +5,17 @@ off-diagonals -0.25. The condition has a visible check count, including the
 initial and terminal checks. Only the hand variant inlines this condition
 and tests the predicate in each sweep. Graph schedules the ordinary body
 as a unit. The parent records each solve before the next initialization.
+
+--snapshots consumes every exact result in reverse order within a batch.
+The same step scalar changes between the two snapshots. Complete times
+include decoding both snapshots. Segmented disables the inline recording
+only, keeping the adaptive policy and the numerical kernels unchanged.
 """
 import argparse
 import json
 import random
 from time import perf_counter_ns
+from unittest.mock import patch
 
 import numpy as np
 import taichi_forge as ti
@@ -124,7 +130,7 @@ def publish(step: S, predicate: S, checks: S, count: S, history: V, x: X, center
     step[None] += 1
 
 
-def build(mode, size, loads, steps, budget, *, observed=False):
+def build(mode, size, loads, steps, budget, *, observed=False, after_publish=False):
     args = {}
 
     def port(name, n=None, dtype=ti.i32):
@@ -162,6 +168,8 @@ def build(mode, size, loads, steps, budget, *, observed=False):
         parent.observe(step, count, checks, predicate, name="solve")
     parent.dispatch(publish, step, predicate, checks, count, port("history", steps * 3), x,
                     port("centers", steps, ti.f32))
+    if after_publish:
+        parent.observe(step, name="published")
     graph = parent.compile()
     return graph, graph.bind(args), args
 
@@ -187,7 +195,8 @@ def main():
     parser.add_argument("--budget", type=int, default=8)
     parser.add_argument("--samples", type=int, default=48)
     parser.add_argument("--rounds", type=int, default=16)
-    parser.add_argument("--only", choices=("conditional", "auto", "hand"),
+    parser.add_argument("--snapshots", action="store_true", help="Read every pre- and post-publication snapshot")
+    parser.add_argument("--only", choices=("conditional", "auto", "hand", "segmented"),
                         help="Run one route in isolation to include its own cold costs")
     parser.add_argument("--raw-first", action="store_true",
                         help="Submit the first solve with a dictionary before reusing the binding")
@@ -195,7 +204,7 @@ def main():
     if a.size < 2 or a.size % 2 or min(a.budget, a.samples, a.rounds) < 1:
         parser.error("use an even size and positive counts")
     ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
-    from taichi_forge.graph._graph import _cuda_structured_control_routes
+    from taichi_forge.graph._graph import _GraphExecutable, _cuda_structured_control_routes
 
     if len(_cuda_structured_control_routes()) != 2:
         raise RuntimeError("This comparison requires both CUDA control routes")
@@ -204,26 +213,53 @@ def main():
     steps = 1 + a.rounds * a.samples
     rows, cases, times = {}, {}, {}
     modes = [a.only] if a.only else ["conditional", "auto", "hand"]
+    if a.snapshots and not a.only:
+        modes.append("segmented")
+
+    def check(values, index):
+        result = values["solve"]
+        assert result["step"] == index and values["published"]["step"] == index + 1
+        assert tuple(result[k] for k in ("count", "checks", "predicate")) == refs[index % 4][0]
+
     for mode in modes:
         start = perf_counter_ns()
-        cases[mode] = build(mode, a.size, loads, steps + len(loads), a.budget)
+        options = dict(observed=a.snapshots, after_publish=a.snapshots)
+        if mode == "segmented":
+            with patch.object(_GraphExecutable, "prepare_probe_region"):
+                cases[mode] = build("auto", a.size, loads, steps + len(loads), a.budget, **options)
+        else:
+            cases[mode] = build(mode, a.size, loads, steps + len(loads), a.budget, **options)
         g, bound, _ = cases[mode]
         ready = perf_counter_ns()
-        g.submit(cases[mode][2] if a.raw_first else bound).wait()
+        first = g.submit(cases[mode][2] if a.raw_first else bound)
+        first.wait()
+        if a.snapshots:
+            check(first.observations(), 0)
         rows[mode] = dict(build_ms=(ready - start) / 1e6, first_us=(perf_counter_ns() - ready) / 1e3)
         times[mode] = []
     rng = random.Random(64)
-    for _ in range(a.samples):
+    for batch in range(a.samples):
         rng.shuffle(modes)
         for mode in modes:
             g, bound, _ = cases[mode]
             start = perf_counter_ns()
-            for _ in range(a.rounds):
-                last = g.submit(bound)
+            if a.snapshots:
+                tickets = [g.submit(bound) for _ in range(a.rounds)]
+                last = tickets[-1]
+            else:
+                for _ in range(a.rounds):
+                    last = g.submit(bound)
             returned = perf_counter_ns()
             last.wait()
-            end = perf_counter_ns()
-            times[mode].append(((returned - start) / a.rounds / 1e3, (end - start) / a.rounds / 1e3))
+            finished = perf_counter_ns()
+            if a.snapshots:
+                decoded = [ticket.observations() for ticket in reversed(tickets)]
+            end = perf_counter_ns() if a.snapshots else finished
+            times[mode].append(((returned - start) / a.rounds / 1e3, (end - start) / a.rounds / 1e3,
+                                (finished - returned) / 1e3, (end - finished) / a.rounds / 1e3))
+            if a.snapshots:
+                for position, values in enumerate(decoded):
+                    check(values, (batch + 1) * a.rounds - position)
             if g._control_policy is not None and g._control_policy.masked_batches:
                 rows[mode].setdefault("first_masked_batch", len(times[mode]))
                 rows[mode].setdefault("first_masked_batch_ms", (end - start) / 1e6)
@@ -234,7 +270,7 @@ def main():
         np.testing.assert_array_equal(args["centers"].to_numpy()[:steps],
                                       [refs[i % 4][1][a.size // 2] for i in range(steps)])
         np.testing.assert_array_equal(args["x"].to_numpy(), refs[(steps - 1) % 4][1])
-        submit, complete = np.array(times[mode]).T
+        submit, complete, tail, decode = np.array(times[mode]).T
         policy = g._control_policy
         stats = g.execution_stats()
         cold_us = 1000 * rows[mode]["build_ms"] + rows[mode]["first_us"]
@@ -245,6 +281,13 @@ def main():
                           p95_us=float(np.percentile(complete, 95)), last_half_us=float(np.median(complete[a.samples // 2:])),
                           masked_batches=policy.masked_batches if policy else None,
                           persistent_bytes=stats.memory.persistent_bytes, paths=[s.last_path for s in stats.segments])
+        if a.snapshots:
+            memory = stats.memory
+            assert memory.observation_host_readback_bytes == 20 * steps
+            assert memory.observation_arena_slots <= memory.observation_arena_capacity
+            rows[mode].update(p50_us=float(np.median(complete)), batch_tail_us=float(np.median(tail)),
+                              decode_us=float(np.median(decode)), slots=memory.observation_arena_slots,
+                              waits=memory.observation_arena_waits, host=memory.observation_host_readback_bytes)
         if policy is not None:
             control = g._spec.structured_while_roots[0]
             rows[mode]["direct_predicate"] = [
@@ -254,7 +297,10 @@ def main():
         # A multiple of four timed solves can finish on the all-zero case.
         # Independently compare every component for each load outside timing.
         for i in range(steps, steps + len(loads)):
-            g.submit(bound).wait()
+            ticket = g.submit(bound)
+            ticket.wait()
+            if a.snapshots:
+                check(ticket.observations(), i)
             np.testing.assert_array_equal(args["x"].to_numpy(), refs[i % 4][1])
     print(json.dumps(dict(config=vars(a), terminal=[ref[0] for ref in refs], rows=rows), indent=2))
 
