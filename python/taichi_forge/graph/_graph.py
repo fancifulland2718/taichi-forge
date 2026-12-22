@@ -746,6 +746,7 @@ class _GraphObservationState:
         self._tail_readback_attached = False
         self._result = None
         self.latest = self.newest = False
+        self._reading = False
         self._discarded = False
         self._released = False
         self._lock = threading.Lock()
@@ -810,13 +811,23 @@ class _GraphObservationState:
         return self._result
 
     def materialize(self):
-        with self._lock:
-            packet = self._read_locked()
-            # A failed poll must leave even a non-newest display eligible
-            # for retry. An exact ticket already owns its immutable bytes.
-            result = self._arena._decode(packet) if self.latest else None
-            release = not self._released
-            self._released = True
+        try:
+            with self._lock:
+                self._reading = True
+                try:
+                    packet = self._read_locked()
+                finally:
+                    self._reading = False
+                # A failed poll must leave even a non-newest display eligible
+                # for retry. An exact ticket already owns its immutable bytes.
+                result = self._arena._decode(packet) if self.latest else None
+                release = not self._released
+                self._released = True
+        except BaseException:
+            # No slot release follows a failed read. The submitter can
+            # retry preserving this packet after we drop the reader lock.
+            self._arena._read_failed()
+            raise
         if release:
             self._arena._release(self._slot, self)
         # No device storage or state lock is needed to build independent
@@ -964,6 +975,7 @@ class _GraphObservationArena:
     def __init__(self, nodes, capacity=None):
         self.nodes = tuple(nodes)
         self.readback_mode = _observation_readback_mode()
+        self._reader_progress = None
         if not self.nodes:
             self.capacity = 0
             self._slots = []
@@ -1105,7 +1117,27 @@ class _GraphObservationArena:
                     if state.make_reusable(preserve_display=True, wait_for_reader=False):
                         break
                 else:
-                    oldest.make_reusable(preserve_display=True)
+                    if not self._wait_for_any_reader():
+                        oldest.make_reusable(preserve_display=True)
+
+    def _wait_for_any_reader(self):
+        # Only host readers can release all these slots. Subscribe under
+        # the same lock as release and failure notification. Never wait on
+        # this condition for a device fence or an unread ticket.
+        with self._lock:
+            if any(slot["state"] is None or slot["state"]._released for slot in self._slots):
+                return True
+            if not all(slot["state"]._reading for slot in self._slots):
+                return False
+            if self._reader_progress is None:
+                self._reader_progress = threading.Condition(self._lock)
+            self._reader_progress.wait()
+            return True
+
+    def _read_failed(self):
+        with self._lock:
+            if self._reader_progress is not None:
+                self._reader_progress.notify()
 
     def available_probe(self):
         # A ticket owns the packed bytes, not the inputs to the pack.
@@ -1186,6 +1218,8 @@ class _GraphObservationArena:
         with self._lock:
             if slot["state"] is state:
                 slot["state"] = None
+                if self._reader_progress is not None:
+                    self._reader_progress.notify()
 
     @property
     def stats(self):

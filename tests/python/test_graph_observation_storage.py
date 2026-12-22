@@ -681,3 +681,72 @@ def test_concurrent_ticket_read_does_not_serialize_independent_slots(monkeypatch
     count = 2 if case == "replace" else 3
     assert arena.stats["materializations"] == count
     assert arena.stats["host_readback_bytes"] == count * 8
+
+
+@pytest.mark.parametrize("failure", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_exact_pressure_wakes_on_nonoldest_copy_or_failure(monkeypatch, failure):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+
+    @ti.kernel
+    def bump(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(bump, x)
+    builder.observe(x)
+    graph = builder.compile()
+    value = ti.ndarray(ti.i32, shape=())
+    value.fill(0)
+    bound = graph.bind({"x": value})
+    first, second = graph.submit(bound), graph.submit(bound)
+    first.wait()
+    second.wait()
+    arena = graph._instance._observation_arena
+    copy = arena._read_slot
+    entered = threading.Barrier(3, timeout=10)
+    subscribed, finish = threading.Event(), threading.Event()
+    progress = threading.Condition(arena._lock)
+    wait = progress.wait
+
+    def wait_for_copy():
+        subscribed.set()
+        assert wait(10), "missed slot release or retry notification"
+
+    def read(slot, **kwargs):
+        if not subscribed.is_set():
+            entered.wait()
+            if slot is first._observation._slot:
+                assert finish.wait(10), "waited for oldest instead of available reader"
+            else:
+                assert subscribed.wait(10)
+                if failure:
+                    raise MemoryError("copy failed")
+        return copy(slot, **kwargs)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(arena, "_reader_progress", progress)
+        patch.setattr(progress, "wait", wait_for_copy)
+        patch.setattr(arena, "_read_slot", read)
+        a, b = pool.submit(first.observations), pool.submit(second.observations)
+        try:
+            entered.wait()
+            third = graph.submit(bound)
+            assert third.observations()["observation"]["x"] == 3
+            assert not a.done()
+        finally:
+            finish.set()
+        if failure:
+            with pytest.raises(MemoryError, match="copy failed"):
+                b.result()
+        else:
+            assert b.result()["observation"]["x"] == 2
+        assert a.result()["observation"]["x"] == 1
+    graph.close()
+    assert second.observations()["observation"]["x"] == 2
+    assert arena.stats["materializations"] == 3
+    assert arena.stats["host_readback_bytes"] == 12

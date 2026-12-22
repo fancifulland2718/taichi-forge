@@ -402,6 +402,29 @@ python benchmarks/graph_frontier_exact_bench.py --only probe --adaptive --rounds
 占满槽后连续请求显示 32 步，释放一份再检查恢复代次和全部旧结果。
 两种诊断都不包含驱动内部总占用。
 
+### 精确票据和显示并发读取
+
+工作线程用 `ticket.observations()` 读取精确结果时，主线程可以继续提交。
+只要完整字节串已属于票据，设备槽即可回收，无需等待读取线程展开字典。
+展开失败可以重试，已复制的字节不会重复读回。若复制本身失败，仍保留源数据。
+轮询显示时，只有成功生成返回值才消费该样本。
+
+复制尚未结束时，显示只能复用空槽或已完成且允许替换的槽。新精确提交可以
+先保存另一个已完成的结果。若所有槽都在被读者复制，任一读者归还槽或复制失败
+都会让提交方重新检查。没有可安全复用的位置时，精确提交仍可能阻塞。
+`observation_arena_waits` 统计等待设备完成的次数，不能用它排除主机锁上的等待。
+
+```sh
+python benchmarks/graph_frontier_concurrent_bench.py --arch vulkan --pressure display
+python benchmarks/graph_frontier_concurrent_bench.py --arch cuda --pressure exact --inline
+python benchmarks/graph_frontier_concurrent_bench.py --pressure exact --boundary copy --pause-ms 4
+```
+
+基准使用至少两个槽。每批填满后，最早的精确票据交给工作线程，主线程继续
+提交并在批末收齐结果。显示组保留最新请求的代次，精确组逐份取回。
+`--inline` 在主线程先取回最早一份。`--pause-ms` 只用于模拟复制或解码期间的
+线程暂停，默认不注入。比较整步时须包含最后一次设备等待和工作线程结束前的等待。
+
 ### 同一绑定上交错显示和逐步记录
 
 例如，求解器在一个窗口开始时采一次显示，随后连续保存若干步精确结果。应用决定
