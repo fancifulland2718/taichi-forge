@@ -146,8 +146,7 @@ The historical external-array APIs remain source compatible. Their implementatio
 - `from_dlpack()` remains source compatible and now enters the same
   `from_external()` owner/view protocol. If a historical provider cannot
   satisfy that managed protocol, its established adapter behavior remains
-  available. Explicit interop entry points are strict and never fall back to a
-  copy.
+  available. Explicit imports never fall back to a copy.
 
 When eager CUDA kernels take temporary DLPack arguments, Forge records a
 stream completion for a batch of imports. Subsequent batches release owners
@@ -205,8 +204,8 @@ Use compact Torch-allocated CUDA tensors on the current device (matched by
 UUID), dense Forge ndarrays without gradients, numeric scalars and scalar
 templates. Pointers, logical extents and scalar values are rebound on every
 call. Specialization metadata can be reused after a storage replacement.
-Noncompact tensors raise. Pack inputs explicitly if appropriate and account
-for the copy. A packed output requires an explicit writeback. For externally
+Default calls reject noncompact tensors, borrow directly and return
+`None` on success. For externally
 owned memory use its managed interop protocol. Torch's allocator cannot
 protect an independent owner's lifetime.
 
@@ -217,6 +216,51 @@ Torch version counters. Use fresh outputs and avoid overwriting saved values.
 Forge AD, printing, returned scalars and CUDA Graph capture are excluded.
 Inspect `ti.interop.capabilities()["providers"]["torch_cuda"]` for the
 backend and native binding requirements. Runtime checks still apply.
+
+### Packing noncompact read-only inputs on request
+
+Calling `.contiguous()` before the batch can copy stale data if an earlier
+kernel in that batch updates the source. Using the example above, pass the
+strided view directly and let Forge copy it just before the second kernel.
+
+```python
+with torch.cuda.stream(stream):
+    selected = x[::2]
+    short = torch.empty_like(selected)
+    copied = ti.interop.launch_torch_batch(
+        [(add, (x, tmp, 1.0)), (add, (tmp[::2], short, 2.0))],
+        pack_inputs=True,
+    )
+    assert copied == selected.nbytes
+    torch.testing.assert_close(short, selected + 3)
+```
+
+- Pass `pack_inputs=True` to `launch_torch_batch` or `pipe.launch_batch`
+  only if the batch permits layout copies for all noncompact read-only
+  inputs. Check the `input_packing` capability. Compact inputs still bind
+  directly. There is no dtype conversion, device transfer or automatic detach.
+- Forge checks the whole batch before submission. Only proven reads may
+  be packed. Noncompact outputs, in-place operands and unknown effects
+  fail, as do packed inputs overlapping a possible write in the same
+  kernel. Spans include stride gaps. For noncompact outputs, provide a
+  compact destination and explicitly order and protect the writeback.
+- The pipeline tracks the original input spans. After prior writes and
+  waits, Forge copies on the default stream before launching the consumer.
+  Repeated uses of one tensor object in a command share a copy. Later
+  commands can reuse scratch storage and always refill it. Success returns
+  total logical bytes copied, including refills. Peak memory can differ.
+  Scratch data only serves the kernel. Protect backward saves separately.
+- For selective permission, keep strict mode and pack only the permitted
+  inputs once ready. Do not substitute a temporary for the original output.
+  Reserve delayed reads or otherwise protect the source until consumption.
+
+Run `python benchmarks/torch_cuda_input_packing.py` to compare publication,
+Torch pooling and Forge consumption. When layouts can change, try a
+`planar` consumer or an `aligned` RGB producer. The latter adds a batch
+axis to HWC data before moving the channel axis, then checks that the
+pooled result actually yields a compact vector view. Checking only the
+input channels-last flag is insufficient. With fixed layouts, compare
+explicit packing in Torch against batch packing.
 
 ### When can I write to a view again?
 
@@ -442,8 +486,9 @@ Submitted writes remain in effect.
   `saves.consume`. Modules must join any hidden queues themselves.
   Protect saved values separately and run backward on the corresponding
   forward stream. Use one device and stay outside CUDA Graph capture.
-- Pass compact arguments straight to `launch_torch_batch`. Explicitly
-  call `.contiguous()` only on read-only inputs that may be copied.
+- Pass compact arguments straight to `launch_torch_batch`. Opt into
+  `pack_inputs=True` if appropriate. Use `.contiguous()` manually only
+  on ready, read-only inputs that may be copied.
   If it returns a new tensor, count its `nbytes` as layout conversion
   traffic for the destination. Doing this to an output or in-place
   operand could leave writes in a temporary buffer.
@@ -884,7 +929,8 @@ for intermediate consumption since stages do not immediately return control
 of the data to the caller stream.
 
 Use ordinary CUDA submissions with compact Torch-owned tensors or eligible
-Forge arrays on one device and one host thread. Do not nest stages, reset
+Forge arrays on one device and one host thread. Only `pipe.launch_batch`
+can opt into packing noncompact read-only inputs. Do not nest stages, reset
 the runtime or capture a CUDA Graph. The rules for saved values still apply. Each stage records an event.
 Checking conflicts costs more as the number of tracked ranges grows. Long
 groups periodically query completion without blocking and retire finished

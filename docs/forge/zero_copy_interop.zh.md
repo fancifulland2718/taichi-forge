@@ -141,8 +141,7 @@ print(stats["last_render_zero_copy"])
 - 既有 noncompact 或其它不兼容 host array 保留原 copy fallback；
 - 合格的异步 device producer 可表示为受管 DLPack owner，使 launch 持有 allocation 并进入 runtime access epoch；
 - `from_dlpack()` 保持源码兼容，并进入与 `from_external()` 相同的 owner/view
-  协议。历史 provider 无法满足该协议时，继续使用已有 adapter 行为；显式 interop
-  入口都是严格 API，绝不会 fallback 到 copy。
+  协议。历史 provider 无法满足该协议时，继续使用已有 adapter 行为；显式导入入口不会自动复制。
 
 普通 CUDA Kernel 隐式借用临时 DLPack 参数时，Forge 为一批借用记录一个流完成事件，后续批次释放 GPU 已用完的所有者。显存占用取决于在途工作和当前批次。应用需要清空最后一批引用时可调用 `ti.sync()`。CUDA DLPack 提供方须在导出时接受消费者流。
 
@@ -183,9 +182,32 @@ with torch.cuda.stream(stream):
     result = out.sum()
 ```
 
-支持当前设备上由 Torch 分配的连续 CUDA 张量、无梯度的稠密 Forge ndarray、数值标量及标量模板。设备按 UUID 匹配。每次重新绑定地址、逻辑尺寸和标量值，替换存储后可复用特化信息。非连续张量会报错。需要打包时由调用方显式转换并计入复制成本，打包的输出还需显式写回。独立所有者管理的外部存储请使用对应的受管互操作协议，Torch 分配器无法控制其寿命。
+支持当前设备上由 Torch 分配的连续 CUDA 张量、无梯度的稠密 Forge ndarray、数值标量及标量模板。设备按 UUID 匹配。每次重新绑定地址、逻辑尺寸和标量值，替换存储后可复用特化信息。默认拒绝非连续张量，不复制并返回 `None`。独立所有者管理的外部存储请使用对应的受管互操作协议，Torch 分配器无法控制其寿命。
 
 微分由调用方负责。传入已分离的张量或使用 `torch.no_grad()`，用 `ctx.save_for_backward` 保存所需值，并提供反向计算。直接写指针不会更新 Torch 版本计数，请使用独立输出，避免覆盖已保存的数据。不支持 Forge 自动微分、打印、标量返回或 CUDA Graph 捕获。可从 `ti.interop.capabilities()["providers"]["torch_cuda"]` 查询后端和原生绑定条件，提交时仍需通过运行时检查。
+
+### 仅为允许复制的输入整理布局
+
+如果同一批次先写入一块存储再读取它的步幅切片，提前调用 `.contiguous()` 可能复制到旧值。沿用上例，把切片直接交给批次，在第二个内核使用前再复制。
+
+```python
+with torch.cuda.stream(stream):
+    selected = x[::2]
+    short = torch.empty_like(selected)
+    copied = ti.interop.launch_torch_batch(
+        [(add, (x, tmp, 1.0)), (add, (tmp[::2], short, 2.0))],
+        pack_inputs=True,
+    )
+    assert copied == selected.nbytes
+    torch.testing.assert_close(short, selected + 3)
+```
+
+- 仅当整批允许对非连续只读输入做布局复制时，给 `launch_torch_batch` 或 `pipe.launch_batch` 传 `pack_inputs=True`。可通过 `input_packing` 能力项查询支持。连续参数仍直接借用。不会转换类型、设备或自动分离梯度。
+- Forge 在提交前检查整个批次。只对能证明只读的参数进行复制。非连续的输出、原地参数、作用不明的参数，以及与同一内核可能写入的范围重叠的待复制输入都会被拒绝。范围包含步幅空隙。需要写回非连续输出时，由调用者提供连续目标并在正确排序和保护下显式写回。
+- 流水线按原输入的字节范围排序。在此前的写入和等待之后，Forge 在默认流上复制，再提交消费内核。相同张量对象在同一命令内只复制一次。后续命令可复用临时存储，每次重新填充。成功时返回本批复制的逻辑字节数，包含重复填充，不代表峰值显存。临时副本只供本次内核读取，反向保存值仍需单独保护。
+- 如果只有部分输入允许复制，保留严格模式，仅在这些输入就绪后自行整理。不要把临时连续副本当成原输出。原始数据需要在发布后等待外部读取时，仍要登记延迟读取或由调用方确保不会提前覆盖。
+
+运行 `python benchmarks/torch_cuda_input_packing.py` 比较 Forge 发布、Torch 池化和 Forge 消费。可改布局时，优先试用按通道读取的 `planar` 或发布相邻 RGB 的 `aligned`。后者先给 HWC 数据加批维再移动通道轴，实际检查池化结果能否直接作为连续向量输入。仅检查输入的 channels-last 标志并不足够。布局固定时可比较 Torch 端显式整理与批次内复制。
 
 ### 什么时候能再次写入视图？
 
@@ -467,7 +489,7 @@ torch.testing.assert_close(result[64:], torch.full_like(result[64:], 6))
 
 - 在进入组的线程和流上逐段提交。同一流上的多次使用按流顺序执行。不同流之间没有自动依赖，互相依赖的操作可以放在同一条流上。调用流在组退出后才能使用汇总结果。
 - 组只管理流顺序。先让输入和预分配输出就绪，在外层声明读写并保留存储。先退出组，再退出 `torch_cuda_access`、`pipe.access` 或 `saves.consume`。未声明的队列仍须由模块交回完成依赖。反向仍在对应前向流上进行，单独保护保存值。仅支持同设备，不能用于 CUDA Graph 捕获。
-- 对已满足布局要求的批次，可直接向 `launch_torch_batch` 传参。只有调用方确认允许复制的只读输入才显式调用 `.contiguous()`。若返回新张量，按新张量的 `nbytes` 计入数据整理开销。对输出或原地参数这样处理会把写入留在临时缓冲区。
+- 对已满足布局要求的批次，可直接向 `launch_torch_batch` 传参。允许批内整理时可用 `pack_inputs=True`。手动调用 `.contiguous()` 时须确认输入只读、已就绪且允许复制。若返回新张量，按新张量的 `nbytes` 计入数据整理开销。对输出或原地参数这样处理会把写入留在临时缓冲区。
 
 用上面的 `--reverse-pairs` 命令比较 `workers` 与 `manual_fan`。两者都用两条流独立计算、按最后使用事件交回并等待同一完成点。前者负责异常交回，后者用手写的 `finally` 交回。短任务可能受额外的流切换和检查开销影响。
 
@@ -565,7 +587,7 @@ with torch.cuda.stream(stream):
 
 退出时，Forge 默认流和进入作用域的流都会接收未完成阶段的依赖，包括异常前已提交的部分。退出不阻塞主机，也不撤销部分写入。其他流需要自行接入。阶段内无需立即回到调用流，需要在中途消费结果时也要通过上述接口提交。
 
-仅支持同一线程、同一设备上的普通 CUDA 提交、Torch 自有连续张量和上述合格的 Forge 数组。不可嵌套提交阶段、重置运行时或进行 CUDA Graph 捕获。仍须保护反向保存值。每个阶段记录事件，检查代价随跟踪的范围数增长。较长的作用域会定期非阻塞查询并清理完成记录。在途工作仍占用资源，建议按一组有依赖的工作划分作用域。若结果总是立即消费，直接使用 `launch_torch_batch` 或 `torch_cuda_access` 可以省去范围跟踪。
+仅支持同一线程、同一设备上的普通 CUDA 提交。使用 Torch 自有连续张量和上述合格的 Forge 数组，只有 `pipe.launch_batch` 可显式整理非连续只读输入。不可嵌套提交阶段、重置运行时或进行 CUDA Graph 捕获。仍须保护反向保存值。每个阶段记录事件，检查代价随跟踪的范围数增长。较长的作用域会定期非阻塞查询并清理完成记录。在途工作仍占用资源，建议按一组有依赖的工作划分作用域。若结果总是立即消费，直接使用 `launch_torch_batch` 或 `torch_cuda_access` 可以省去范围跟踪。
 
 运行 `python benchmarks/torch_cuda_pipeline.py --window 8` 可对照即时交接、手工双缓冲事件和按范围排序。脚本交替写入两张图，Torch 池化后记录每帧均值。独立诊断统计下一帧写入先于上一帧消费完成的次数。计时组在最后等待默认流，包含池化临时分配和组末等待。使用 `--owner forge` 可以把图像与输出均改为 Forge 分配，默认使用 Torch。把窗口改为 2 可以观察小算子下的调度开销。
 
