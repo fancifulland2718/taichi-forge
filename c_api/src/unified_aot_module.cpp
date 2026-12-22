@@ -373,11 +373,13 @@ class SelectedDirectory final : public VirtualDir {
 
 using Facts = std::map<std::vector<int>, int>;
 using LayoutWords = std::map<uint32_t, uint32_t>;
+enum class LayoutRole { pitch, addressing_mode };
+using LayoutReads = std::map<std::vector<int>, LayoutRole>;
 
 // A control-flow specialization produces one shader interface. Only the
 // layout words that its tasks actually bind distinguish subsequent variants.
 struct LayoutVariants {
-  std::vector<uint32_t> words;
+  std::vector<std::pair<uint32_t, LayoutRole>> words;
   std::vector<std::pair<uint32_t, std::vector<int>>> descriptors;
   std::map<LayoutWords, std::unique_ptr<aot::Kernel>> kernels;
 };
@@ -855,19 +857,19 @@ class UnifiedModule final : public aot::Module {
       // callable has been created. A failed preparation may be retried.
       variants.words.clear();
       variants.descriptors.clear();
-      for (const auto &path : paths) {
+      for (const auto &[path, role] : paths) {
         const auto offset = kernel.args_type->get_element_offset(path);
         TI_ERROR_IF(kernel.args_type->get_element_type(path) != PrimitiveType::i32 ||
                         offset < 0 || size_t(offset) + sizeof(uint32_t) > kernel.args_size,
                     "Invalid unified LLVM array layout member");
-        variants.words.push_back(offset);
+        variants.words.emplace_back(offset, role);
       }
       if (descriptors != descriptor_reads_.end())
         for (const auto &member : descriptors->second)
           variants.descriptors.emplace_back(kernel.args_type->get_element_offset(member), member);
     }
     const auto *buffer = static_cast<const char *>(context.get_context().arg_buffer);
-    for (uint32_t offset : variants.words) {
+    for (const auto &[offset, role] : variants.words) {
       uint32_t word;
       std::memcpy(&word, buffer + offset, sizeof(word));
       layout.emplace(offset, word);
@@ -882,6 +884,20 @@ class UnifiedModule final : public aot::Module {
     auto found = variants.kernels.find(layout);
     if (found != variants.kernels.end())
       return found->second.get();
+    // Preserve the first fixed layout. On a different layout let the
+    // existing JIT address calculation read pitches from the current
+    // argument buffer. Keep the addressing mode, descriptor displacement
+    // and all numerical facts independent of this choice.
+    if (!first && !variants.words.empty()) {
+      for (const auto &[offset, role] : variants.words)
+        if (role == LayoutRole::pitch)
+          layout.erase(offset);
+      if (layout.empty() && facts.empty())
+        return &kernel;
+      auto dynamic = variants.kernels.find(layout);
+      if (dynamic != variants.kernels.end())
+        return dynamic->second.get();
+    }
     std::set<uint32_t> used;
     auto result = compile(kernel.name, facts, layout, first ? &used : nullptr);
     if (first && !layout.empty()) {
@@ -889,7 +905,7 @@ class UnifiedModule final : public aot::Module {
       // Unfolded loads still read the invocation buffer at launch.
       auto &words = variants.words;
       words.erase(std::remove_if(words.begin(), words.end(),
-                                 [&](uint32_t off) { return !used.count(off); }), words.end());
+                                 [&](const auto &item) { return !used.count(item.first); }), words.end());
       auto &biases = variants.descriptors;
       biases.erase(std::remove_if(biases.begin(), biases.end(),
                                   [&](const auto &item) { return !used.count(item.first); }), biases.end());
@@ -1232,14 +1248,14 @@ class UnifiedModule final : public aot::Module {
         path.push_back(0);
         for (int axis = 1; axis < rank; ++axis) {
           path.back() = axis;
-          layout_reads.insert(path);
+          layout_reads.emplace(path, LayoutRole::pitch);
         }
         if (affine) {
           path.back() = TypeFactory::affine_mode_pos_in_ndarray(rank);
-          layout_reads.insert(path);
+          layout_reads.emplace(path, LayoutRole::addressing_mode);
           for (int axis = 0; axis < rank; ++axis) {
             path.back() = TypeFactory::stride_pos_in_ndarray(rank, axis);
-            layout_reads.insert(path);
+            layout_reads.emplace(path, LayoutRole::pitch);
           }
         }
       };
@@ -1402,7 +1418,7 @@ class UnifiedModule final : public aot::Module {
   std::map<std::string, ExtentCuts> extent_cuts_;
   std::map<std::string, std::function<RuntimePaths()>> pending_grids_;
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;
-  std::map<std::string, std::set<std::vector<int>>> layout_reads_;
+  std::map<std::string, LayoutReads> layout_reads_;
   std::map<std::string, std::set<std::vector<int>>> descriptor_reads_;
   std::map<std::pair<std::string, Facts>, LayoutVariants> specialized_;
 #ifdef TI_WITH_VULKAN

@@ -776,6 +776,62 @@ def test_unified_index_check_uses_current_extent_and_device_values(tmp_path):
                 assert compiled == (step < limit), (name, n)
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_unified_vulkan_rebinds_pitches_without_freezing_adjacent_storage(tmp_path):
+    from contextlib import ExitStack, closing
+    import numpy as np
+    from taichi_forge._lib import core
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def update(x: ti.types.ndarray(ti.i32, 1), y: ti.types.ndarray(ti.i32, 2)):
+        for i in range(17):
+            x[i] += y[i, 1]
+
+    ti.init(arch=ti.cpu, offline_cache=False)
+    source = ti.aot.Module(artifact_format="unified-bc-library")
+    prototype = ti.ndarray(ti.i32, 34)
+    source.add_kernel(update, template_args={
+        "x": ti.experimental.ndarray_view(prototype, slices=(slice(0, 34, 2),)),
+        "y": ti.ndarray(ti.i32, (17, 3)),
+    })
+    path = tmp_path / "pitches.tcm"
+    source.archive(str(path))
+    schemas = {}
+    for width in (2, 3, 5):
+        builder = ti.FieldsBuilder()
+        builder.dense(ti.i, 17).place(*(ti.field(ti.i32) for _ in range(width)))
+        schemas[width] = core.DenseSNodeSchema.capture(builder.ptr, []).to_json()
+        builder.finalize()
+    ti.reset()
+    with Runtime("vulkan") as runtime, runtime.load_module(path) as module, ExitStack() as stack:
+        kernel = module.kernel("update")
+        saved = []
+        for width, pitch, miss in ((2, 3, True), (3, 5, True), (5, 7, False), (2, 3, False)):
+            group = stack.enter_context(runtime.dense_snode_group(schemas[width], {}))
+            x = group.member([[0, 0]], "i32")
+            pad = group.member([[0, 1]], "i32")
+            pad.fill(77)
+            x.fill(0)
+            y = stack.enter_context(closing(runtime.ndarray("i32", (17, pitch))))
+            values = np.arange(17 * pitch, dtype=np.int32).reshape(17, pitch)
+            y.from_numpy(values)
+            with ti.compile_profile() as profile:
+                call = stack.enter_context(kernel.bind(x, y).prepare(specialize=True))
+                with closing(call.submit()) as ticket:
+                    ticket.wait()
+            emitted = any(r["path"].endswith("cpp.unified.prepare.specialize_shader_layout")
+                          for r in profile.records(include_python=False))
+            assert emitted == miss, (width, pitch)
+            np.testing.assert_array_equal(x.to_numpy(), values[:, 1])
+            saved.append((call, x, pad, values[:, 1]))
+        for call, x, pad, expected in reversed(saved):
+            with closing(call.submit()) as ticket:
+                ticket.wait()
+            np.testing.assert_array_equal(x.to_numpy(), 2 * expected)
+            np.testing.assert_array_equal(pad.to_numpy(), np.full(17, 77))
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_unified_cuda_reuses_reverse_grid_without_reusing_gradients(tmp_path):
     from contextlib import ExitStack, closing
