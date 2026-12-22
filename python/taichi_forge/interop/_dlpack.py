@@ -19,7 +19,11 @@ class _DLPackStreamError(BufferError):
 class ExternalDenseView(DenseNdarrayView):
     """Managed zero-copy dense storage imported from an external provider."""
 
-    __slots__ = ()
+    __slots__ = ("_cuda_dlpack",)
+
+    def __init__(self, source, description):
+        super().__init__(source, description)
+        self._cuda_dlpack = False
 
     @property
     def provider(self):
@@ -36,6 +40,18 @@ class ExternalDenseView(DenseNdarrayView):
     @property
     def closed(self):
         return self._source.closed
+
+    @property
+    def _graph_submission_guard(self):
+        # A raw invocation borrows the wrapper only for this call. A binding
+        # pins the wrapper but cannot extend an explicitly closed import.
+        if self._cuda_dlpack:
+            return self._check_graph_live
+        return None
+
+    def _check_graph_live(self):
+        if self._source.closed:
+            raise RuntimeError("External dense storage is stale or retired")
 
     def close(self):
         self._source.close()
@@ -134,7 +150,10 @@ def _from_dlpack(source, *, element_shape=(), layout="aos", access="readwrite"):
         raise BufferError(
             "DLPack kernel bindings currently require compact AOS storage"
         )
-    return ExternalDenseView(native, description)
+    view = ExternalDenseView(native, description)
+    # Only this factory pairs the imported handle with its own descriptor.
+    view._cuda_dlpack = native.device_type in (_DLCUDA, _DLCUDA_MANAGED)
+    return view
 
 
 def from_dlpack(

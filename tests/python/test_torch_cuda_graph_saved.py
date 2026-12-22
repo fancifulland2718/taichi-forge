@@ -175,6 +175,9 @@ def test_saved_graph_pair_preflight_rejects_before_first_frame():
     for frame in frames:
         frame["src"].fill(3)
         frame["dst"].fill(1)
+    with ti.interop.from_dlpack(torch.ones(64, device="cuda")) as imported:
+        with pytest.raises(RuntimeError, match="volatile_dense_storage"):
+            g.bind_batch((dict(frames[0], src=imported), frames[1]))
     batch = g.bind_batch(frames)
     first, second = (_view(frame["dst"]) for frame in frames)
     x = torch.ones_like(second, requires_grad=True)
@@ -282,3 +285,85 @@ def test_saved_graph_waits_for_consume_return_edge_after_last_unpack():
     torch.testing.assert_close(grad, torch.full_like(grad, 2))
     torch.testing.assert_close(target, torch.full_like(target, 7))
     assert error.value.args == ("after backward",)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_dlpack_replay_checks_close_rebind_and_saved_aliases():
+    torch = _torch()
+
+    @ti.kernel
+    def shift(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        for i in src:
+            dst[i] = src[i] + 3
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(shift, _arg("src"), _arg("dst"))
+    graph = builder.compile()
+    data = torch.arange(24, dtype=torch.float32, device="cuda")
+    original = data[:8].clone()
+    with (
+        ti.interop.from_dlpack(data[:8]) as src,
+        ti.interop.from_dlpack(data[8:16]) as dst,
+        ti.interop.from_dlpack(data[7:15]) as overlap,
+        ti.interop.from_dlpack(data[8:16]) as replacement,
+        ti.interop.from_dlpack(data[16:]) as independent,
+    ):
+        bound = graph.bind({"src": src, "dst": dst})
+        assert bound.fast_path_qualified
+        before = graph.binding_statistics()
+        graph.submit(bound).wait()
+        data[:8].add_(1)
+        graph.run(bound)
+        torch.testing.assert_close(data[8:16], original + 4)
+        after = graph.binding_statistics()
+        assert after["flattened_frame_builds"] == before["flattened_frame_builds"]
+        assert after["version_fast_replays"] == before["version_fast_replays"] + 2
+
+        x = torch.ones_like(original, requires_grad=True)
+        with ti.interop.torch_cuda_saved_values():
+            loss = (x * data[:8]).sum()
+        ticket = graph.submit(bound)  # Read a live save, write the adjacent range.
+        dst.close()
+        with pytest.raises(RuntimeError, match="stale or retired"):
+            graph.submit(bound)
+        # Same physical address, different import. The old ticket still owns
+        # its work and retiring one import cannot invalidate the other.
+        bound.update(dst=replacement)
+        assert bound.fast_path_qualified
+        graph.submit(bound).wait()
+        ticket.wait()
+        bound.update(src=independent, dst=overlap)
+        for keep in (True, False):
+            with pytest.raises(RuntimeError, match="saved for backward"):
+                graph.submit(bound)
+            (grad,) = torch.autograd.grad(loss, x, retain_graph=keep)
+            torch.testing.assert_close(grad, original + 1)
+        graph.submit(bound).wait()
+        torch.testing.assert_close(data[7:15], original + 19)
+    graph.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_raw_dlpack_graph_releases_last_import_without_another_submission():
+    import gc
+    import weakref
+
+    torch = _torch()
+
+    @ti.kernel
+    def increment(values: ti.types.ndarray(ti.f32, 1)):
+        for i in values:
+            values[i] += 1
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(increment, _arg("values"))
+    graph = builder.compile()
+    data = torch.zeros(64, device="cuda")
+    view = ti.interop.from_dlpack(data)
+    ref = weakref.ref(view)
+    graph.submit({"values": view}).wait()
+    del view
+    gc.collect()
+    assert ref() is None
+    torch.testing.assert_close(data, torch.ones_like(data))
+    graph.close()

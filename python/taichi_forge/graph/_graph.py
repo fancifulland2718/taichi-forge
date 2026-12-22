@@ -5325,6 +5325,13 @@ class _GraphRunContext:
                             "on CPU, CUDA, and Vulkan"
                         )
                     view = v if isinstance(v, DenseNdarrayView) else ndarray_view(v)
+                    # Managed CUDA imports are replay-only. Asking for capture
+                    # first would raise on every one-shot borrow.
+                    if getattr(view, "_cuda_dlpack", False):
+                        flattened[k] = (
+                            view, view._runtime_storage_argument("graph_replay", "replay")
+                        )
+                        continue
                     try:
                         runtime_argument = view._runtime_storage_argument(
                             ndarray_consumer, ndarray_mode
@@ -12365,7 +12372,7 @@ class _GraphSpec:
             return ()
         return tuple(observations)
 
-    def _binding_value_volatile_reason(self, name, value):
+    def _binding_value_volatile_reason(self, name, value, *, allow_dlpack=False):
         from taichi_forge.lang.device_extent import DeviceExtent
 
         if isinstance(value, ArgPack):
@@ -12405,21 +12412,31 @@ class _GraphSpec:
             # Compact program-owned storage has an immutable descriptor and
             # native owner-generation checks, just like GraphMemory bindings.
             # Freeze its flattened argument at publication instead of rebuilding
-            # Field layout metadata on every replay. Affine/external cases keep
-            # the existing conservative path.
+            # Field layout metadata on every replay.
             description = (
                 value.description
                 if isinstance(value, DenseNdarrayView)
                 else describe_storage(value)
             )
             descriptor = description.descriptor
+            props = description.properties
             if (
                 descriptor is not None
-                and descriptor.owner_kind in ("kProgramNdarray", "kSNodePayload")
-                and description.properties["compact_contiguous"]
-                and description.properties["ndarray_abi_compatible"]
+                and props["compact_contiguous"]
+                and props["ndarray_abi_compatible"]
             ):
-                return None
+                if descriptor.owner_kind in ("kProgramNdarray", "kSNodePayload"):
+                    return None
+                if allow_dlpack and descriptor.owner_kind == "kExternalManaged":
+                    from taichi_forge.interop._dlpack import ExternalDenseView
+
+                    # The import pins a generation and layout, not live access.
+                    # Keep both the close guard and per-launch native lease.
+                    if (
+                        type(value) is ExternalDenseView
+                        and value._graph_submission_guard is not None
+                    ):
+                        return None
             return f"volatile_dense_storage:{name}"
         if isinstance(value, Matrix) and value.is_host_access:
             return f"volatile_host_matrix:{name}"
@@ -12563,8 +12580,16 @@ class _GraphSpec:
                 reason = self._binding_value_volatile_reason(name, value)
                 if reason is not None:
                     blockers.append(reason)
+        # Only ordinary single invocations consume the checked replay
+        # argument. Retained capture executors require a stronger contract.
+        allow_dlpack = (
+            entrypoint in ("Graph.bind", "GraphBindingSet.update")
+            and getattr(self, "_binding_executor_factory", None) is None
+        )
         for name, value in zip(self.binding_plan.public_names, slot_values):
-            reason = self._binding_value_volatile_reason(name, value)
+            reason = self._binding_value_volatile_reason(
+                name, value, allow_dlpack=allow_dlpack
+            )
             if reason is not None:
                 blockers.append(reason)
 
