@@ -314,6 +314,18 @@ def test_frozen_declaration_history_survives_reordering_and_eviction(tmp_path, m
     assert len(list(frozen.glob("producer-*-1"))) <= _frozen._HISTORY_LIMIT + 1
 
 
+def test_declaration_history_copies_runs_of_short_records():
+    from taichi_forge_build import _declaration_history as pins
+
+    # No individual string is large enough for capture-level matching.
+    original = b"".join(b'{"slot":%06d},' % i for i in range(80000))
+    edited = original.replace(b"003456", b"1234567").replace(b"072345", b"42")
+    for raw, source in ((original, edited), (edited, original), (original, original)):
+        packed = pins._pack(raw, source, 1)
+        assert len(packed) < (256 if raw == source else len(raw) // 20)
+        assert pins._unpack(packed, source) == raw
+
+
 def test_declaration_pin_does_not_trust_damaged_or_recycled_slots(tmp_path):
     from hashlib import sha256
 

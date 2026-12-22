@@ -22,17 +22,47 @@ def _chunks(raw):
         yield start, data[start:end]
 
 
-def _pack(raw, source, slot):
+def _copies(raw, source):
+    # Local edits often shift a long run by just a few bytes. Match even
+    # small JSON records and punctuation without decoding either document.
+    size = 16384
+    runs = []
+    copied = pos = lower = 0
+    for start in range(0, len(raw), size):
+        block = raw[start:start + size]
+        if not source.startswith(block, pos):
+            # A short anchor only suggests a position. Verify the entire
+            # block and keep source ranges disjoint, as required by _unpack.
+            offset = source.find(block[:64], max(lower, pos - size), pos + size)
+            if offset < 0 or not source.startswith(block, offset):
+                pos += size
+                continue
+            pos = offset
+        if runs and runs[-1][0] + runs[-1][2] == start and runs[-1][1] + runs[-1][2] == pos:
+            runs[-1][2] += len(block)
+        else:
+            runs.append([start, pos, len(block)])
+        copied += len(block)
+        pos += len(block)
+        lower = pos
+    if copied * 10 >= len(raw) * 9:
+        yield from runs
+        return
+    # Reordered captures and large insertions need position-independent matches.
     available = {chunk: pos for pos, chunk in _chunks(source)}
-    result = bytearray(_HEADER.pack(_MAGIC, slot, sha256(source).digest(), sha256(raw).digest()))
-    cursor = 0
     for start, chunk in _chunks(raw):
         offset = available.pop(chunk, None)
-        if offset is None:
-            continue
-        result.extend(_COPY.pack(start - cursor, offset, len(chunk)))
+        if offset is not None:
+            yield start, offset, len(chunk)
+
+
+def _pack(raw, source, slot):
+    result = bytearray(_HEADER.pack(_MAGIC, slot, sha256(source).digest(), sha256(raw).digest()))
+    cursor = 0
+    for start, offset, length in _copies(raw, source):
+        result.extend(_COPY.pack(start - cursor, offset, length))
         result.extend(raw[cursor:start])
-        cursor = start + len(chunk)
+        cursor = start + length
     result.extend(_COPY.pack(len(raw) - cursor, 0, 0))
     result.extend(raw[cursor:])
     return result
