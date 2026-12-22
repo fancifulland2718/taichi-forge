@@ -125,8 +125,8 @@ def _handoff(source, target, *, drain_on_return_error=False):
         try:
             source.wait_stream(target)
         except BaseException:
-            # A native readback has no returned ticket on failure. Its
-            # allocation may retire as soon as we release the read guard.
+            # The caller may retry or retire native storage as soon as
+            # the enclosing access or pipeline releases its guards.
             if drain_on_return_error:
                 target.synchronize()
             raise
@@ -1507,8 +1507,18 @@ class _TorchCudaPipeline:
         finally:
             # A failed submission can have written part of its output.
             order.sequence += 1
-            stamp = (order.sequence, stream.record_event())
             key = stream.cuda_stream
+            try:
+                stamp = (order.sequence, stream.record_event())
+            except BaseException:
+                # There is no event for peers or a later retry to wait on.
+                # Complete this stream before dropping any native pins,
+                # including those not yet represented in the history.
+                stream.synchronize()
+                for loan in tuple(self._loans):
+                    if loan[0] == key:
+                        del self._loans[loan]
+                raise
             if key != self._default.cuda_stream:
                 self._tails[key] = stamp
             for lo, hi, write in ranges:
@@ -1892,8 +1902,20 @@ class _TorchCudaPipeline:
 
     def _close(self, *, normal=False):
         self._thread = None
-        if normal and self._return_ranges is not None and self._order.users > 1:
-            self._order.users -= 1
+        self._order.users -= 1
+        try:
+            self._return_work(normal)
+        except BaseException:
+            # A failed return must not make outstanding writes visible
+            # early. Only drain recorded prefixes, not live worker tails.
+            for _, event in self._tails.values():
+                event.synchronize()
+            self._loans.clear()
+            self._tails.clear()
+            raise
+
+    def _return_work(self, normal):
+        if normal and self._return_ranges is not None and self._order.users:
             if self._return_ranges:
                 self._wait_for_ranges(self._default, self._return_ranges)
             # Even an empty return can retire earlier loans. A checked
@@ -1910,7 +1932,6 @@ class _TorchCudaPipeline:
         # Other workers still need the history when the next stage enters.
         self._loans.clear()
         self._tails.clear()
-        self._order.users -= 1
         if not self._order.users:
             self._history.clear()
             self._seen.clear()
@@ -1944,7 +1965,7 @@ def torch_cuda_pipeline(*, allow_strided=False, share=None):
         if not isinstance(share, _TorchCudaPipeline):
             raise TypeError("Expected an open Torch CUDA pipeline to share ordering")
         share._check_submission()
-    with _handoff(owner, default):
+    with _handoff(owner, default, drain_on_return_error=True):
         pipeline = _TorchCudaPipeline(owner, default, allow_strided, share)
         try:
             yield pipeline
