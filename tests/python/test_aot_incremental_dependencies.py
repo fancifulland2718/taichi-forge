@@ -515,7 +515,9 @@ def test_helper_declaration_proof_rejects_other_changes(tmp_path):
 
 
 def test_method_bound_outline_keeps_structural_calls_and_shadowed_names():
-    from taichi_forge_build._kernel_edits import source_bodies
+    import ast
+    from taichi_forge.aot._package_declaration_replay import _bindings
+    from taichi_forge_build._kernel_edits import dsl_modules, source_bodies
 
     def summary(expr, extra=""):
         body = f"""import taichi_forge as tf
@@ -526,7 +528,10 @@ class Model:
         self.y[None] = {expr}
 """
         outline, entries = source_bodies(body.encode(), syntax=[])
-        return outline, entries["Model.update"]
+        tree = ast.parse(body)
+        _, stable = dsl_modules(tree.body)
+        binding = _bindings(tree.body[-1].body[0], stable)
+        return (outline, binding), entries["Model.update"]
 
     clamp = "tf.min(tf.max(self.x[None], 0.125), 1.0)"
     before, old = summary(clamp)
@@ -535,12 +540,16 @@ class Model:
         assert before == after and old[1] != new[1] and old[2:] == new[2:]
     for expr in (clamp.replace("0.125", "0"), clamp.replace("max", "min"), clamp.replace("self.x", "self.z"),
                  clamp.replace("0.125", "True")):
-        assert summary(expr)[0] != before
+        assert all(x != y for x, y in zip(summary(expr)[0], before))
     for wrapper in ("tf.static({})", "range({})", "load_asset({})", "tf.loop_config(block_dim={})"):
-        assert summary(wrapper.format(clamp))[0] != summary(wrapper.format(clamp.replace("1.0", "0.75")))[0]
+        old = summary(wrapper.format(clamp))[0]
+        new = summary(wrapper.format(clamp.replace("1.0", "0.75")))[0]
+        assert all(x != y for x, y in zip(old, new))
     for extra in ("tf = plugin", "tf.max = callback", "from plugin import taichi as tf", "from plugin import *",
                   "def f(tf): pass", "import plugin as tf"):
-        assert summary(clamp, extra)[0] != summary(clamp.replace("1.0", "0.75"), extra)[0]
+        old = summary(clamp, extra)[0]
+        new = summary(clamp.replace("1.0", "0.75"), extra)[0]
+        assert all(x != y for x, y in zip(old, new))
 
 
 @pytest.mark.parametrize("bound", [False, True])
@@ -621,6 +630,7 @@ class Model:
             stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
             if tag != "repaired":
                 assert stats["rebuilt_kernel"] == "filter_threshold.Model.read"
+                assert stats["reused_declaration_modules"] == [model.stem]
             else:
                 history = json.loads((cache / "portable/declarations/latest.json").read_bytes())
                 assert not any(history["rejections"].values())

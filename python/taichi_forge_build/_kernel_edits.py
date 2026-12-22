@@ -181,6 +181,14 @@ def _field_accesses(statements, owner):
                    and isinstance(part.value.value, ast.Name) and part.value.value.id == owner})
 
 
+def dsl_modules(functions):
+    """Share the same unambiguous import names with declaration replay."""
+    dsl_names = {alias.asname or alias.name for stmt in functions if isinstance(stmt, ast.Import)
+                 for alias in stmt.names if alias.name in ("taichi", "taichi_forge")}
+    stable = _stable_modules(functions, dsl_names)
+    return dsl_names, stable
+
+
 def _stable_modules(statements, imports):
     """Decline the literal projection on ambiguous DSL module names."""
     stable = set(imports)
@@ -416,9 +424,7 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
     # Leave both definitions in the enclosing source fingerprint; their
     # unambiguous neighbours can still be updated independently.
     counts = Counter(name for name, _ in _definitions(functions))
-    dsl_names = {alias.asname or alias.name for stmt in functions if isinstance(stmt, ast.Import)
-                 for alias in stmt.names if alias.name in ("taichi", "taichi_forge")}
-    stable = _stable_modules(functions, dsl_names)
+    dsl_names, stable = dsl_modules(functions)
     for name, fn in _definitions(functions):
         if counts[name] != 1 or len(fn.decorator_list) != 1:
             continue

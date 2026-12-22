@@ -26,13 +26,28 @@ def _decode(value):
     return value
 
 
-def _bindings(node):
+def _bindings(node, stable):
+    from taichi_forge_build._scalar_ops import bound_literals
+
+    decorator = node.decorator_list[0] if len(node.decorator_list) == 1 else None
+    module = (decorator.value.id if isinstance(decorator, ast.Attribute)
+              and isinstance(decorator.value, ast.Name) and decorator.value.id in stable else None)
     # Local arithmetic may change. Keep the resource reads, writes, callees,
     # static tests and type annotations visible to declaration resolution.
     args = ast.dump(node.args)
 
     def reads(n):
         if isinstance(n, (ast.Attribute, ast.Call, ast.Import, ast.ImportFrom)):
+            # Keep opaque calls whole. Only direct binary bounds can vary,
+            # and their literal kinds and exact resource operands must match.
+            if module and isinstance(n, ast.Call) and next(bound_literals(n, module), None) is not None:
+                try:
+                    n = copy.deepcopy(n)
+                except RecursionError:
+                    pass  # Keep the exact binding for deep operands.
+                else:
+                    for literal in bound_literals(n, module):
+                        literal.value = type(literal.value)(0)
             yield ast.dump(n)
         else:
             for child in ast.iter_child_nodes(n):
@@ -85,6 +100,8 @@ def _formula_binding(node, namespace=None):
 
 def record_sources(sources, hosts, function_inputs, factory_calls, imported, inventory):
     """Index resolved schemas before the numerical pass projects or consumes them."""
+    from taichi_forge_build._kernel_edits import dsl_modules
+
     records = {}
     origins = {id(d["node"]): (name, d["name"]) for name, *_, definitions in sources
                for d in definitions if not d.get("inherited")}
@@ -93,6 +110,7 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
             continue
         dependencies = set()
         inherited = []
+        stable = None
         bindings = {}
         formulas = {}
         for d in definitions:
@@ -103,7 +121,9 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                 dependencies.add(origin[0])
                 inherited.append((d["owner"], *origin))
             elif d["kind"] == "kernel" and not d.get("free_template") and not d.get("closure_definition"):
-                bindings[d["name"]] = _bindings(d["node"])
+                if d.get("owner") and stable is None:
+                    _, stable = dsl_modules(tree.body)
+                bindings[d["name"]] = _bindings(d["node"], stable if d.get("owner") else ())
             elif (inventory is not None and d["kind"] == "func" and not d.get("owner")
                   and not d.get("closure_definition") and not d.get("error_interface")):
                 namespace = vars(imported[name])
@@ -155,7 +175,7 @@ def owner_sources(records, modules):
 
 def select(records, modules, kernels, source_root, manifest, *, helper=None):
     """Follow only the owners needed to build the selected implementations."""
-    from taichi_forge_build._kernel_edits import _definitions
+    from taichi_forge_build._kernel_edits import _definitions, dsl_modules
     from taichi_forge_build._unified_relink import source_module
 
     if not records or any("host" not in records.get(m, {}) for m in modules):
@@ -172,9 +192,11 @@ def select(records, modules, kernels, source_root, manifest, *, helper=None):
         record = selected[name]
         if name not in parsed:
             tree = ast.parse((source_root / record["path"]).read_bytes())
-            parsed[name] = dict(_definitions(tree.body))
-        node = parsed[name].get(key)
-        if node is None or _bindings(node) != record["bindings"].get(key):
+            _, stable = dsl_modules(tree.body)
+            parsed[name] = dict(_definitions(tree.body)), stable
+        definitions, stable = parsed[name]
+        node = definitions.get(key)
+        if node is None or _bindings(node, stable if "." in key else ()) != record["bindings"].get(key):
             return None
     missing = manifest["dependencies"]["missing_modules"]
     replay = dict(sources=selected, missing={k: missing[k] for k in modules if k in missing})
