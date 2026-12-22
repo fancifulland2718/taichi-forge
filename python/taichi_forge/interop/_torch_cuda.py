@@ -63,6 +63,7 @@ def capabilities():
         "input_packing": True,
         "strided_torch_stages": True,
         "pipeline_publish": True,
+        "deferred_results": True,
         "backward_writes": True,
         "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
         "forge_ndarray_export": _can_export(),
@@ -283,6 +284,11 @@ def defer_torch_cuda_read(value, *, allow_strided=False):
     exported = isinstance(value, _ACCESS_ARRAYS)
     if exported:
         value = _export(value, prog, device, torch)
+    _check_deferred(value, device, torch, allow_strided)
+    return _DeferredRead(value if exported else value.detach())
+
+
+def _check_deferred(value, device, torch, allow_strided):
     if not isinstance(value, torch.Tensor) or value.device != device:
         raise TypeError(f"Expected a Torch tensor on {device} or an eligible Forge array")
     if (
@@ -296,7 +302,6 @@ def defer_torch_cuda_read(value, *, allow_strided=False):
         raise BufferError(f"Deferred reads require {layout}, untransformed Torch tensors")
     if value.requires_grad or value.is_inference():
         raise ValueError("Deferred reads require detached data with a Torch version counter")
-    return _DeferredRead(value if exported else value.detach())
 
 
 @contextmanager
@@ -776,6 +781,26 @@ def _storage_bounds(tensor):
     return start, start + storage.nbytes()
 
 
+def _covers_result(source, result):
+    # A pointer match cannot establish ownership, especially after a DLPack
+    # round trip. Require an actual view of the same typed Torch storage.
+    if source.dtype != result.dtype or source.untyped_storage() is not result.untyped_storage():
+        return False
+    if not result.numel():
+        return True
+    if source.is_contiguous():
+        begin, end = _torch_saved.span(source)
+        lo, hi = _torch_saved.span(result)
+        return begin <= lo and hi <= end
+
+    # A strided span can have holes. Permutation, singleton and broadcast
+    # axes preserve the set of addressed elements. Decline other layouts.
+    def axes(tensor):
+        return sorted((n, s) for n, s in zip(tensor.shape, tensor.stride()) if n > 1 and s)
+
+    return source.data_ptr() == result.data_ptr() and axes(source) == axes(result)
+
+
 class _TorchCudaPipeline:
     """Track stage events, byte ranges and outstanding foreign storage loans."""
 
@@ -899,6 +924,20 @@ class _TorchCudaPipeline:
         Declare existing destinations as writes before entry instead. Skip
         absent gradients and pass only fresh, Torch-owned CUDA tensors.
         """
+        self._publish(results, defer=False)
+
+    def defer_results(self, *results):
+        """Reserve one future read per result and publish only fresh storage.
+
+        Call on the producing stream inside access or a staged backward.
+        Each tensor must be fresh or a read-only view covered by a declared
+        input. Declare all shared inputs. Existing destinations are excluded.
+        Return a tuple of deferred reads in order, preserving None entries.
+        No layout conversion or implicit detach of differentiable tensors.
+        """
+        return self._publish(results, defer=True)
+
+    def _publish(self, results, *, defer):
         import torch
 
         if self._active_access is None or self._thread != get_ident() or self._generation != impl.runtime_generation():
@@ -909,14 +948,24 @@ class _TorchCudaPipeline:
         active, ranges, reads, writes = self._active_access
         if stream.cuda_stream != active.cuda_stream:
             raise RuntimeError("Publish on the active Torch CUDA stage stream")
-        # A gradient can be its cotangent, a view of a save, or a view of
-        # another fresh output. Only the last case is eligible. Compare
-        # storage, including bytes outside the actual argument slices.
         inputs = tuple(_storage_bounds(t) for t in reads + writes)
         produced = []
         for result in results:
+            if defer:
+                if result is None:
+                    continue
+                _check_deferred(result, device, torch, self._allow_strided)
+                storage = _storage_bounds(result)
+                if _torch_saved._overlaps(storage, inputs):
+                    if writes and _torch_saved._overlaps(storage, inputs[len(reads) :]):
+                        raise ValueError("Deferred results cannot borrow a stage destination")
+                    if not any(_covers_result(t, result) for t in reads):
+                        raise ValueError("Deferred alias must be covered by a declared read")
+                    # A borrowed view has no new producer. Preserve its
+                    # original writer and this stage's independent read.
+                    continue
             bounds = self._track(result, device, self._owner, True, produced, torch, fresh=True)
-            if _torch_saved._overlaps(bounds, inputs):
+            if not defer and _torch_saved._overlaps(bounds, inputs):
                 raise ValueError("Publish requires fresh storage disjoint from the stage arguments")
             if not result.untyped_storage().resizable():
                 raise ValueError("Publish requires fresh Torch-owned storage")
@@ -926,7 +975,23 @@ class _TorchCudaPipeline:
                 result.record_stream(self._default)
         # All results share the existing stage event, also on body failure.
         # An invalid output leaves the entire publication unregistered.
-        ranges.extend(produced)
+        if not defer:
+            ranges.extend(produced)
+            return None
+
+        # Reserve only after checking the entire tuple. Repeated outputs
+        # and aliases can have independent last readers.
+        pending = []
+        try:
+            for result in results:
+                pending.append(None if result is None else _DeferredRead(result.detach()))
+            ranges.extend(produced)
+            return tuple(pending)
+        except BaseException:
+            for item in pending:
+                if item is not None:
+                    item.close()
+            raise
 
     def _track(self, tensor, device, stream, write, ranges, torch, *, fresh=False):
         if not isinstance(tensor, torch.Tensor) or tensor.device != device:
