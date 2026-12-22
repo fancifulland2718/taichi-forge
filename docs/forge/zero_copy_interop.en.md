@@ -2404,6 +2404,56 @@ Run `python benchmarks/torch_cuda_pipeline_readback.py` with and without
 the host decision and the time to finish all work. The staged control also
 orders by range and packs the counters explicitly.
 
+### Retiring storage inside an open pipeline
+
+Check `pipeline_retire_completed` under
+`ti.interop.capabilities()["providers"]["torch_cuda"]`. In a long group,
+a temporary Forge array can lose its last application reference while a
+worker still needs it. Each declared worker use keeps its storage alive.
+The following producer, reduction and host copy run on different streams.
+
+```python
+def residual_norm():
+    x = torch.full((64,), 3.0, device="cuda")
+    y = torch.ones_like(x)
+    residual = ti.ndarray(ti.f32, 64)
+    writer, worker, reader = (torch.cuda.Stream() for _ in range(3))
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(writer):
+            pipe.apply(torch.sub, x, y, out=residual)
+        with torch.cuda.stream(worker):
+            score = pipe.apply(torch.linalg.vector_norm, residual)
+        with torch.cuda.stream(reader):
+            ticket = pipe.readback([score], as_values=True)
+        del residual
+        (value,) = ticket.wait()
+        return value
+
+
+assert residual_norm() == 16.0
+```
+
+- A successful `wait()` between stages on the submitting thread releases
+  pipeline loans covered by the copy, including earlier work ordered
+  through intermediate events. A later use of the same bytes and a reader
+  on an unrelated stream retain their own loans. This also works after a
+  linked producer exits with `return_only()`. Polling `done()` alone does
+  not release these references.
+- With no host decision, call `pipe.retire_completed()` between stages
+  when holding completed work is costly. It queries distinct recorded
+  events in the shared range history and removes completed records and
+  their loans. It adds no stream wait. Its return value counts dropped
+  loans. Several can refer to one allocation. Querying every stage adds
+  overhead, so prefer existing decision or batch boundaries.
+- Saved tensors, deferred reads, live aliases and allocator caches have
+  separate lifetimes. Neither count nor ticket completion measures
+  physical memory returned. Keep using checked stages for reuse. The
+  caller must still protect owners of independent foreign wrappers.
+
+Run `python benchmarks/torch_cuda_pipeline_retirement.py` and repeat with
+`--reverse`. It compares fixed events, grouped use of the same slots and
+changing native storage. The untimed sample tracks Python storage wrappers.
+
 ## Vulkan snapshots and PyTorch CUDA storage
 
 Use `ticket = ti.interop.readback_batch([counts, colors])` on the Vulkan compute queue. The ticket captures the arrays before later writes. Poll with `ticket.done()` and consume the NumPy results in input order with `counts_np, colors_np = ticket.wait()`. Each ticket owns one packed host-readable allocation. The native submission pins the resources, records the copies and a transfer-write to host-read barrier, then records a queue-prefix completion. The first wait maps, invalidates and copies once. Subsequent waits return the cached arrays. Consume tickets before resetting their Program. Materialized results survive reset. Bound the number of outstanding tickets to bound staging memory. [Khronos synchronization examples](https://docs.vulkan.org/guide/latest/synchronization_examples.html)

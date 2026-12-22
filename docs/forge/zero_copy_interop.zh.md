@@ -1460,6 +1460,37 @@ assert [t.item() for t in ticket.wait()] == [17, 17]
 
 运行 `python benchmarks/torch_cuda_pipeline_readback.py`，加上和去掉 `--tail-cycles 16000000` 各测一次，再加 `--reverse` 反向复测。分别比较主机决策和全部工作完成的耗时。对照组 `staged` 同样按范围排序，由应用显式打包计数。
 
+### 在流水线保持打开时解除存储借用
+
+查询 `ti.interop.capabilities()["providers"]["torch_cuda"]` 下的 `pipeline_retire_completed`。一组工作持续较久时，应用可能先释放临时 Forge 数组，工作流还需要它。流水线会为已声明的工作流访问保留存储。下例在三条流上分别生成残差、求范数和回读数值。
+
+```python
+def residual_norm():
+    x = torch.full((64,), 3.0, device="cuda")
+    y = torch.ones_like(x)
+    residual = ti.ndarray(ti.f32, 64)
+    writer, worker, reader = (torch.cuda.Stream() for _ in range(3))
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(writer):
+            pipe.apply(torch.sub, x, y, out=residual)
+        with torch.cuda.stream(worker):
+            score = pipe.apply(torch.linalg.vector_norm, residual)
+        with torch.cuda.stream(reader):
+            ticket = pipe.readback([score], as_values=True)
+        del residual
+        (value,) = ticket.wait()
+        return value
+
+
+assert residual_norm() == 16.0
+```
+
+- 在提交线程的阶段之间成功调用 `wait()`，会解除复制已覆盖的流水线借用，包括通过中间事件排在它之前的工作。同一字节范围的后续使用和无关流上的读取保留各自的借用。关联生产方用 `return_only()` 退出后也适用。仅轮询 `done()` 不会解除这些引用。
+- 没有主机决策且保留已完成工作代价较大时，可在阶段之间调用 `pipe.retire_completed()`。它对共享范围历史中的事件去重查询，移除已完成的记录和相应借用，不增加流等待。返回值是解除的借用数，多份借用可能指向同一分配。逐阶段查询有成本，优先用已有的决策或批次边界。
+- 反向保存值、延迟读取、仍存活的别名和分配器缓存各有自己的寿命。借用数和票据完成都无法衡量实际归还的物理内存。复用时仍要经过受检查的阶段，独立外部包装的原所有者仍需由调用者保护。
+
+运行 `python benchmarks/torch_cuda_pipeline_retirement.py`，再用 `--reverse` 反向复测。比较固定事件、流水线复用相同槽和每次新建原生数组。计时外另跟踪 Python 存储包装的存活情况。
+
 ## Vulkan 批量快照
 
 `ticket = ti.interop.readback_batch([counts, colors])` 在当前 Vulkan 计算队列上捕获两个数组在这一时点的值。提交返回后可以继续改写源数组，也可以先取后一批的结果。`ticket.done()` 查询这一批的队列完成状态。`counts_np, colors_np = ticket.wait()` 首次等待并取回 NumPy 数组，后续调用复用同一结果。
