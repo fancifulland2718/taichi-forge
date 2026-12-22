@@ -659,7 +659,8 @@ class Module:
         if observations.alternative is not None:
             from taichi_forge_runtime.aot._observations import _trial_name
 
-            trial = _trial_name(name, observations.payload, observations.alternative, joined=observations.joined)
+            trial = _trial_name(name, observations.payload, observations.alternative,
+                                joined=observations.joined, direct=observations.direct)
             self.add_execution_plan(trial, observations.alternative)
         return self.add_execution_plan(name, observations.payload), self.add_execution_plan(capture, plan)
 

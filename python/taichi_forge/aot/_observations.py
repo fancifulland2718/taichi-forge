@@ -10,6 +10,7 @@ class ObservedExport:
     def __init__(self, *, compare=False, tails=None):
         self._tails = tails
         self.joined = False
+        self.direct = False
         self.compare = compare
         self.masked_body = None
         self.alternative = None
@@ -102,7 +103,33 @@ class ObservedExport:
             self.compare = False
         self.skip = graph._snapshot_only_dispatches(spec)
 
-    def _tail(self, node):
+    def _guarded_iteration(self, chunk, sources, predicate):
+        from taichi_forge.lang import impl
+
+        compose = getattr(core, "_compose_cuda_guarded_iteration", None)
+        if (compose is None or not predicate or len(sources) < 3
+                or any(kind != "dispatch" or label or launch is not None
+                       or any(a.tag != graph.ArgKind.NDARRAY or a.name not in self.arrays or a.name == predicate
+                              for a in args)
+                       for kind, _, args, label, launch in sources[:-1])
+                or predicate not in {a.name for a in sources[-1][2]}):
+            return None
+        key = predicate, tuple((kernel, tuple(a.name for a in args)) for _, kernel, args, _, _ in sources)
+        if key not in self._tails:
+            tasks = [tuple(t.task_type for t in graph._kernel_task_manifests(k)) for k, _ in key[1]]
+            if (any(shape not in (("range_for",), ("serial", "range_for")) for shape in tasks[:-2])
+                    or tasks[-2] not in (("serial",), ("range_for", "serial")) or tasks[-1] != ("serial",)):
+                return None
+            result = compose(impl.get_runtime().prog, chunk.compiled_graph, predicate)
+            if result is None:
+                return None
+            kernel, args = result._owned_jit_dispatch_sources[0]
+            if tuple(t.task_type for t in graph._kernel_task_manifests(kernel)) != sum(tasks[:-1], ()):
+                return None
+            self._tails[key] = kernel, args
+        return self._tails[key]
+
+    def _tail(self, node, predicate):
         from taichi_forge.lang import impl
 
         compose = getattr(core, "_compose_cuda_while_tail", None)
@@ -125,6 +152,10 @@ class ObservedExport:
                 or condition[0][1] is not tail[1][1]
                 or [a.name for a in condition[0][2]] != [a.name for a in tail[1][2]]):
             return None
+        guarded = self._guarded_iteration(chunk, sources, predicate)
+        if guarded is not None:
+            self.direct = True
+            return (), guarded
         key = tuple((kernel, tuple(a.name for a in args)) for _, kernel, args, _, _ in tail)
         if key not in self._tails:
             shapes = [tuple(t.task_type for t in graph._kernel_task_manifests(kernel)) for kernel, _ in key]
@@ -140,7 +171,10 @@ class ObservedExport:
         return sources[:-2], self._tails[key]
 
     def _masked_chunk(self, context, node, lower):
-        tail = self._tail(node)
+        loop = context.operations[-1]
+        predicate = (loop["predicate"] if loop["kind"] == "while" and not loop["condition"]
+                     and loop.get("continue_while_nonzero", True) and 0 < loop["max_iterations"] <= 16 else None)
+        tail = self._tail(node, predicate)
         if tail is None:
             return context.region(lower, node._chunks[1], gated_body_begin=0)
         prefix, (kernel, args) = tail
@@ -151,7 +185,10 @@ class ObservedExport:
             for index, dispatch in enumerate(prefix):
                 target.kernel(*dispatch[1:], jit_source=(chunk.compiled_graph, index),
                               launch_abi="cuda_graph_gate_v1")
-            target.kernel(kernel, args, launch_abi="cuda_graph_gate_v1")
+            if self.direct:
+                target.guarded_iteration(kernel, args)
+            else:
+                target.kernel(kernel, args, launch_abi="cuda_graph_gate_v1")
 
         self.joined = True
         return context.region(emit, node._chunks[1])
@@ -200,10 +237,14 @@ class ObservedExport:
         if set(self.payload.argument_names) != set(public):
             raise TaichiRuntimeError("Observed payload must preserve every public argument")
         if self.masked_body is not None:
-            alternate = [
-                dict(op, body=self.masked_body, lowering=dict(kind="cuda_masked", version=1))
-                if op["kind"] == "while" else op for op in kept
-            ]
+            alternate = []
+            for op in kept:
+                if op["kind"] != "while":
+                    alternate.append(op)
+                elif self.direct:
+                    alternate.extend(self.masked_body * op["max_iterations"])
+                else:
+                    alternate.append(dict(op, body=self.masked_body, lowering=dict(kind="cuda_masked", version=1)))
             required = list(constraints)
             if self.joined:
                 from taichi_forge_runtime.aot._observations import _tail_separation

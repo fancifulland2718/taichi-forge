@@ -312,3 +312,156 @@ def test_ordered_tail_preserves_deployment_overrides_and_public_plans():
     actual = joined.add_observed_graph("step", graph)
     assert any(name.startswith("__forge_aot_tail_") for name in joined._execution_plans)
     assert [plan.to_json() for plan in actual] == [plan.to_json() for plan in expected]
+
+
+def _guarded_graph(*, overwrite=False):
+    from tests.python.test_graph_control_policy import S, finish, start
+
+    @ti.kernel
+    def signed(counter: S, limit: S, predicate: S, checks: S):
+        predicate[None] = -7 * int(counter[None] < limit[None])
+        checks[None] += 1
+
+    @ti.kernel
+    def scan(hits: S):
+        for i in range(16):
+            hits[None] += 1
+
+    @ti.kernel
+    def clear(value: S):
+        for i in range(16):
+            if i == 0:
+                value[None] = 0
+
+    @ti.kernel
+    def next_level(counter: S):
+        counter[None] += 1
+
+    builder = ti.graph.GraphBuilder()
+    names = ("counter", "starts", "limit", "predicate", "checks", "total", "hits")
+    counter, starts, limit, predicate, checks, total, hits = (
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0) for name in names
+    )
+    builder.dispatch(start, counter, starts)
+    builder.observe(starts, name="before")
+    cond = builder.create_sequential()
+    cond.dispatch(signed, counter, limit, predicate, checks)
+    body = builder.create_sequential()
+    if overwrite:
+        body.dispatch(clear, predicate)
+    else:
+        body.dispatch(scan, hits)
+    body.dispatch(next_level, counter)
+    builder.while_loop(cond, body, predicate=predicate, counter=counter,
+                       control_inputs=(counter, limit, checks), carried_state=(counter,),
+                       max_iterations=8, masked_execution=True)
+    builder.dispatch(finish, counter, total)
+    if overwrite:
+        builder.observe(counter, total)
+    else:
+        builder.observe(counter, total, hits)
+    return builder.compile(), names
+
+
+@pytest.mark.parametrize("archive", (False, True))
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_guarded_iteration_replays_signed_checks_and_separate_capture_offsets(tmp_path, monkeypatch, archive):
+    require_routes()
+    graph, args = _guarded_graph()
+    module = ti.aot.Module()
+    base, _ = module.add_observed_graph("step", graph)
+    candidate, = [plan for name, plan in module._execution_plans.items() if name.startswith("__forge_aot_guarded_")]
+    operations = json.loads(candidate.to_json())["operations"]
+    assert operations[2:10] == [operations[2]] * 8
+    assert operations[2]["arguments"] == ["hits", "counter", "limit", "predicate", "checks"]
+    path = tmp_path / "guarded.tcm" if archive else tmp_path
+    if archive:
+        module.archive(str(path), shared_execution_plans=True)
+    else:
+        module.save(str(path))
+
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(path)
+        arrays = _state(runtime, args)
+        with loaded.prepare_observed_graph("step", arrays, capacity=1) as run:
+            assert run._capture_trial
+            monkeypatch.setattr(run._policy, "_order", (True,) * 12)
+            total = 0
+            for step, limit in enumerate((0, 1, 7, 8, 12, 0), 1):
+                arrays["limit"].fill(limit)
+                depth = min(limit, 8)
+                total += depth
+                with run.submit(observations=True) as lease:
+                    assert run.read(lease) == {"before.starts": step, "observation.counter": depth,
+                                               "observation.total": total, "observation.hits": total * 16}
+                assert arrays["checks"].to_numpy().item() == total + step
+                assert arrays["predicate"].to_numpy().item() == (-7 if limit > 8 else 0)
+            assert run._pool._slots[0].alternate.info["launches"] == 6
+            held = run.submit(observations=True)
+            run.request_observation()
+            arrays["limit"].fill(2)
+            run.submit(observations="requested").wait()
+            assert run.read(held)["observation.total"] == total
+            assert arrays["total"].to_numpy().item() == total + 2
+            held.release()
+            with run.submit(observations="requested") as lease:
+                assert run.read(lease)["observation.total"] == total + 4
+
+            submit = run._alternate.submit
+
+            def late_failure():
+                submit().wait()
+                raise RuntimeError("guarded launch failed")
+
+            monkeypatch.setattr(run._alternate, "submit", late_failure)
+            with pytest.raises(RuntimeError, match="guarded launch"):
+                run.submit()
+            assert arrays["total"].to_numpy().item() == total + 6
+            assert not run._policy.active
+
+        aliases = dict(arrays, hits=arrays["predicate"])
+        with loaded.prepare_observed_graph("step", aliases, capacity=1) as run:
+            assert run._policy is None
+            run.submit().wait()
+            assert arrays["counter"].to_numpy().item() == 2
+            assert arrays["predicate"].to_numpy().item() == 0
+        with pytest.raises((AotError, ValueError, RuntimeError), match="overlap"):
+            loaded.prepare_execution(candidate, aliases)
+
+        for change in ("count", "binding", "separation"):
+            doc = json.loads(candidate.to_json())
+            if change == "count":
+                doc["operations"].pop(3)
+            elif change == "binding":
+                doc["operations"][4]["arguments"].reverse()
+            else:
+                doc["constraints"].pop()
+            plan = ExecutionPlan.from_json(json.dumps(doc))
+            monkeypatch.setattr(loaded, "execution_plan", lambda _: plan)
+            name = _observations._trial_name("step", base, plan, direct=True)
+            with pytest.raises(ValueError, match="guarded iteration"):
+                _observations._trial_plan(loaded, "step", base, ["execution:" + name], arrays)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_guarded_iteration_keeps_latch_for_body_predicate_access(tmp_path, monkeypatch):
+    require_routes()
+    graph, _ = _guarded_graph(overwrite=True)
+    module = ti.aot.Module()
+    module.add_observed_graph("step", graph)
+    assert any(key.startswith("__forge_aot_tail_") for key in module._execution_plans)
+    assert not any(key.startswith("__forge_aot_guarded_") for key in module._execution_plans)
+
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        arrays = _state(runtime, loaded.execution_plan("step").argument_names)
+        arrays["limit"].fill(3)
+        with loaded.prepare_observed_graph("step", arrays, capacity=1) as run:
+            monkeypatch.setattr(run._policy, "_order", (True,) * 12)
+            run.submit().wait()
+            # The first dispatch clears the predicate. The latched decision
+            # must still execute the increment and the entire next check.
+            assert run._alternate.info["launches"] == 1
+            assert arrays["counter"].to_numpy().item() == 3
+            assert arrays["checks"].to_numpy().item() == 4

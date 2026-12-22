@@ -193,6 +193,15 @@ class _ExportContext(GraphLoweringContext):
         for item, host in zip(pending, hosts, strict=True):
             self.data_resource(item.owner, host.tobytes(), **item.layout.resource_fields(), name=item.name)
 
+    def guarded_iteration(self, kernel, args):
+        # Keep private ordinary code out of public entry numbering.
+        key = id(kernel), "ordinary"
+        if key not in self._kernel_names:
+            name = self._name("guarded_iteration")
+            self._kernel_names[key] = name
+            self.kernels[name] = kernel
+        self.kernel(kernel, args)
+
     def _kernel_entry(self, kernel, launch_abi, jit_source):
         identity = (id(kernel), launch_abi)
         name = self._kernel_names.get(identity)

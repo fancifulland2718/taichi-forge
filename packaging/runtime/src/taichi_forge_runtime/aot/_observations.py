@@ -21,12 +21,21 @@ class _ObservationPool(WorkspacePool):
             return False
         full = json.loads(capture.to_json())
         candidate = json.loads(trial.to_json())
-        loop = next(op for op in candidate["operations"] if op["kind"] == "while")
+        loop = next((op for op in candidate["operations"] if op["kind"] == "while"), None)
         original = next(op for op in full["operations"] if op["kind"] == "while")
-        if len(loop["body"]) != len(original["body"]):
+        index = full["operations"].index(original)
+        if loop is None:
+            # The validated ordinary iteration has a private entry. Copy
+            # only its repetitions, never payload offsets into a capture.
+            entry = next(op for op in candidate["operations"]
+                         if op["entry"].startswith(_GUARDED_ENTRY))
+            full["operations"][index:index + 1] = [entry] * original["max_iterations"]
+        else:
+            full["operations"][index] = loop
+        if loop is None or len(loop["body"]) != len(original["body"]):
             full["constraints"].append(candidate["constraints"][-1])
         plan = ExecutionPlan(
-            [loop if op["kind"] == "while" else op for op in full["operations"]],
+            full["operations"],
             resources=full.get("resources"), constraints=full["constraints"],
         )
         for slot in self._slots:
@@ -156,7 +165,10 @@ def _tail_separation(names):
     return dict(kind="disjoint_writes", reads=[], writes=[dict(array=name) for name in names])
 
 
-def _trial_name(name, payload, alternate=None, *, joined=False):
+_GUARDED_ENTRY = "__forge_aot_guarded_iteration_"
+
+
+def _trial_name(name, payload, alternate=None, *, joined=False, direct=False):
     # Keep private plan names short and independent of JSON key order.
     # The inventory binds both plans, including the gated kernel entries.
     import hashlib
@@ -166,6 +178,8 @@ def _trial_name(name, payload, alternate=None, *, joined=False):
         return hashlib.sha256(data.encode()).hexdigest()[:32]
 
     prefix = "__forge_aot_tail_" if joined else "__forge_aot_masked_"
+    if direct:
+        prefix = "__forge_aot_guarded_"
     return prefix + key(payload) + "_" + (key(alternate) if alternate else "")
 
 
@@ -188,6 +202,31 @@ def _validate_tail(original, loop, alternate, replacement, public):
         raise ValueError("Invalid ordered control tail bindings")
     # Normalize only the verified pair before comparing the complete plans.
     replacement["body"][-1:] = body[-2:]
+    return names
+
+
+def _validate_guarded(original, loop, alternate, public):
+    index = original["operations"].index(loop)
+    body = loop["body"]
+    count = loop["max_iterations"]
+    if (len(body) < 3 or not 0 < count <= 16 or not loop.get("continue_while_nonzero", True)
+            or loop["condition"] or not index or original["operations"][index - 1] != body[-1]
+            or any(set(op) != {"kind", "entry", "arguments"} or op["kind"] != "kernel" for op in body)
+            or loop["predicate"] not in body[-1]["arguments"]
+            or any(loop["predicate"] in op["arguments"] for op in body[:-1])):
+        raise ValueError("Expected a stable guarded iteration")
+    bindings = [arg for op in body for arg in op["arguments"]]
+    if not all(isinstance(arg, str) and arg in public for arg in bindings):
+        raise ValueError("Expected public guarded iteration bindings")
+    names = list(dict.fromkeys(bindings))
+    ops = alternate["operations"]
+    if (len(ops) != len(original["operations"]) - 1 + count
+            or not ops[index].get("entry", "").startswith(_GUARDED_ENTRY)
+            or any(op.get("entry", "").startswith(_GUARDED_ENTRY) for op in original["operations"])
+            or ops[index:index + count] != [dict(kind="kernel", entry=ops[index]["entry"], arguments=names)] * count
+            or not alternate.get("constraints") or alternate["constraints"].pop() != _tail_separation(names)):
+        raise ValueError("Invalid guarded iteration bindings or repetitions")
+    ops[index:index + count] = [loop]
     return names
 
 
@@ -218,7 +257,8 @@ def _trial_plan(module, name, payload, inventory, arguments=None):
                 inventory = read("__content__").decode("utf8", errors="replace").splitlines()
             except (KeyError, FileNotFoundError):
                 return None
-    prefixes = tuple("execution:" + _trial_name(name, payload, joined=j) for j in (False, True))
+    prefixes = tuple("execution:" + _trial_name(name, payload, **mode)
+                     for mode in ({}, {"joined": True}, {"direct": True}))
     matches = [line[len("execution:"):] for line in inventory if line.startswith(prefixes)]
     if not matches:
         return None
@@ -226,21 +266,25 @@ def _trial_plan(module, name, payload, inventory, arguments=None):
         raise ValueError("Ambiguous observed control alternate")
     candidate = module.execution_plan(matches[0])
     joined = matches[0].startswith("__forge_aot_tail_")
-    if matches[0] != _trial_name(name, payload, candidate, joined=joined):
+    direct = matches[0].startswith("__forge_aot_guarded_")
+    if matches[0] != _trial_name(name, payload, candidate, joined=joined, direct=direct):
         raise ValueError("Changed observed control alternate")
     # Joined candidates also need exact ordered arguments and storage separation.
     alternate = json.loads(candidate.to_json())
-    replacements = [op for op in alternate["operations"] if op["kind"] == "while"]
-    if len(replacements) != 1 or replacements[0].pop("lowering", None) != dict(kind="cuda_masked", version=1):
-        raise ValueError("Expected a masked control alternate")
-    if joined:
-        names = _validate_tail(original, loops[0], alternate, replacements[0], payload.argument_names)
-    for before, after in zip(loops[0]["body"], replacements[0]["body"]):
-        after["entry"] = before["entry"]
+    if direct:
+        names = _validate_guarded(original, loops[0], alternate, payload.argument_names)
+    else:
+        replacements = [op for op in alternate["operations"] if op["kind"] == "while"]
+        if len(replacements) != 1 or replacements[0].pop("lowering", None) != dict(kind="cuda_masked", version=1):
+            raise ValueError("Expected a masked control alternate")
+        if joined:
+            names = _validate_tail(original, loops[0], alternate, replacements[0], payload.argument_names)
+        for before, after in zip(loops[0]["body"], replacements[0]["body"]):
+            after["entry"] = before["entry"]
     alternate["version"] = original["version"]
     if alternate != original:
         raise ValueError("Observed control alternate changed the payload")
-    if joined and not _distinct_arrays(names, arguments or {}):
+    if (joined or direct) and not _distinct_arrays(names, arguments or {}):
         return None
     return candidate
 
