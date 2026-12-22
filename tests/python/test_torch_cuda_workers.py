@@ -373,5 +373,28 @@ def test_worker_join_retries_wait_and_keeps_earlier_call_guarded(monkeypatch):
         with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(reads=(earlier,)):
             pytest.fail("unrequested earlier result")
         workers.join(earlier)
-    assert len(waits) == 4 and waits[:2] == waits[2:]
+    assert len(waits) == 4 and set(map(id, waits[:2])) == set(map(id, waits[2:]))
     torch.testing.assert_close(earlier + a + b, -x)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_join_tracks_shared_storage_across_many_results():
+    torch = _torch()
+    streams = [torch.cuda.Stream() for _ in range(4)]
+    bank = torch.arange(128, device="cuda", dtype=torch.float32).reshape(16, 8)
+    reference = bank.square()
+    with ti.interop.torch_cuda_workers() as workers:
+        outputs = [workers.apply(streams[i % 4], torch.square, bank[i % 16]) for i in range(128)]
+        for i in reversed(range(16, 128)):
+            workers.join(outputs[i])
+        # The oldest reader of each row still has an independent reservation.
+        with pytest.raises(ValueError, match="fresh"):
+            workers.apply(streams[0], lambda: bank[0])
+        workers.join(*outputs[:16])
+        with ti.interop.torch_cuda_access(writes=(bank,)):
+            bank.zero_()
+        empty = workers.apply(streams[0], lambda: torch.empty(0, device="cuda"))
+        with pytest.raises(ValueError, match="fresh"):
+            workers.apply(streams[1], lambda: empty)
+        workers.join(empty)
+    torch.testing.assert_close(torch.stack(outputs), reference.repeat(8, 1))
