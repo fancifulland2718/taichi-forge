@@ -306,9 +306,22 @@ must improve on the conditional median by more than 10%. The decision
 expires after 48 comparable batches or earlier after repeated slowdowns.
 Timing includes host submission and completion waits, so unrelated host
 delays may affect selection. Trials cost capture time and cache storage.
-The first trial may compile gated variants. This can dominate short runs
-even when subsequent replay wins. Keep a fixed route if an occasional
-long batch would be unacceptable.
+Keep a fixed route if an occasional long batch would be unacceptable.
+
+Start with the binding if you want the comparison. On an eligible first
+capture, both schedules share one gated kernel registration for each
+condition and body kernel. The conditional graph holds the gate open.
+The masked graph keeps it open for the initial check and uses the latched
+predicate for each iteration. The two schedules still have separate
+recordings. Preparation starts on the first submission, even for jobs
+that end before a comparison. Short jobs may finish sooner on a fixed
+route.
+
+If a dictionary submission records the ordinary region first, that Graph
+keeps the conditional route even after switching to bound arguments.
+This avoids compiling a second set of kernels during a later batch.
+A dictionary call after shared preparation interrupts the comparison.
+Subsequent bound submissions can start a new comparison.
 
 The adaptive masked route records the prefix and first condition once,
 then latches the device predicate before each body and its next condition.
@@ -344,7 +357,20 @@ terminal predicate and midpoint for each solve. The hand version folds
 the condition into initialization and the second sweep. Compare
 `mean_us` (includes trials after one solve), `inclusive_us` (also includes
 construction and the first solve) and `worst_batch_ms`. A percentile can
-miss the single most expensive capture.
+miss the single most expensive capture. In both benchmarks,
+`first_masked_batch_ms` measures the whole first masked batch when one
+occurs. Compare its one-based index with `worst_batch`. The frontier
+benchmark includes both warmup steps and the initial poll in
+`inclusive_us`. Add `--raw-first` to the solver with `--only auto` to
+check the dictionary-first case.
+
+To test recovery independently of throughput, run
+`python benchmarks/graph_frontier_recovery_bench.py` with and without
+`--reader`. The display stops polling while it continues requesting every
+step. Run with `TI_GRAPH_OBSERVATION_SLOTS=1` to expose capacity skips.
+A snapshot can predate the last step. Check its generation and compare
+the exact reader's coverage against the full history. Reported peaks
+sample Graph-owned storage at batch boundaries and exclude driver memory.
 
 ## Opt-in completion tickets
 
