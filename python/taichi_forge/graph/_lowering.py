@@ -930,7 +930,12 @@ def _branch(context, node):
         lowering = "cpu"
     else:
         raise TaichiRuntimeError("AOT Graph requires its selected backend branch recipe")
-    condition = context.region(_node, node._condition)
+    # CUDA branch plans require a flat classifier. Execute its ordered
+    # preparation once before the branch, including the final loop check.
+    if node._ordered_condition:
+        for part in node._ordered_condition[:-1]:
+            _node(context, part)
+    condition = context.region(_node, node._submission_condition)
     if lowering == "cuda_masked" and any(op["kind"] != "kernel" or "launch" in op for op in condition):
         raise TaichiRuntimeError("AOT masked branch requires a flat kernel condition without launch overrides")
     context.operations.append(

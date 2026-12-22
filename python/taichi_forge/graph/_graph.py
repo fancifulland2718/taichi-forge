@@ -1429,6 +1429,7 @@ def _structured_submission_metadata(node):
         "name": node.name,
         "path_id": node.region_path,
         "control_depth": node.control_depth,
+        "repeated_by_parent": node._repeated_by_parent,
         "backend": backend,
         "lowering": lowering,
         "max_iterations": node.max_iterations,
@@ -1983,7 +1984,7 @@ class _GraphStructuredTelemetryArena:
             gpu_region_available = bool(gpu_region["available"])
             control_depth = int(metadata["control_depth"])
             logical_invocations = 1
-            if control_depth > 1:
+            if metadata["repeated_by_parent"]:
                 parent_regions = tuple(
                     region
                     for region in regions
@@ -6517,12 +6518,20 @@ def _plain_snapshot_segment(node):
 
 def _generated_control_names(node):
     branch = getattr(node, "_vulkan_branch", None)
+    names = set()
     if branch is not None:
-        return (branch.fixed_runtime_args.keys() - node._native_branches.recording_runtime_arg_names
-                - node._condition.recording_runtime_arg_names)
+        names.update(branch.fixed_runtime_args.keys() - node._native_branches.recording_runtime_arg_names
+                     - node._condition.recording_runtime_arg_names)
     if isinstance(node, _CompiledWhileGraphNode) and node._predicate_submission and node._submission_counter:
-        return {node._submission_counter}
-    return set()
+        names.add(node._submission_counter)
+    # A semantic parent projects the same declaration through every
+    # containing sequence, including an enclosing branch condition.
+    for _, children in node._definition_children:
+        for child in children:
+            names.update(name for name in _generated_control_names(child)
+                         if name in node.fixed_runtime_args
+                         and node.fixed_runtime_args[name] is child.fixed_runtime_args[name])
+    return names
 
 
 def _control_probe_bindings(spec):
@@ -7246,13 +7255,35 @@ def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, c
     return _compile_plain_sequential_runtime_node((region,), name="vulkan_branch"), decision.name
 
 
+def _ordered_branch_condition(node, condition, selector):
+    """Recognize an unconditional prefix, never a loop inside a selected arm."""
+    if (not node._has_nested_control or node.lowering_mode != "auto"
+            or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
+            or impl.current_cfg().debug or condition._component_capture is not None
+            or any(children for role, children in node._definition_children if role != "condition")
+            or not isinstance(node._condition, _CompiledSequentialRegionNode)):
+        return ()
+    parts = node._condition.nodes
+    for part in parts:
+        if isinstance(part, _CompiledWhileGraphNode):
+            if (not part.supports_native_submission or part._has_nested_control
+                    or part.source_native_count or part.temporary_actions):
+                return ()
+        elif not _plain_snapshot_segment(part) or part.publication_variant is not None:
+            return ()
+    # The classifier must remain an ordinary condition after the prefix.
+    if not _plain_snapshot_segment(parts[-1]) or selector not in parts[-1].recording_runtime_arg_names:
+        return ()
+    return parts
+
+
 def _select_branch_lowering(node, condition, selector, kind, cases, mode, recipe):
     arch = impl.current_cfg().arch
     node._vulkan_branch = None
     if arch == _ti_core.Arch.vulkan and mode in ("auto", "native_required"):
-        if not node._has_nested_control:
+        if not node._has_nested_control or node._ordered_condition:
             recording = _vulkan_branch_sequence(
-                condition, node._condition, node._native_branches, selector, cases,
+                condition, node._submission_condition, node._native_branches, selector, cases,
                 node._native_branch_dispatch_counts,
             )
             if recording is not None:
@@ -9580,7 +9611,7 @@ def _branch_submission_eligible(node):
     # regions before running even the condition. Never retry on host.
     if not node._cuda_control_lowering or impl.current_cfg().debug:
         return False
-    for region in (node._condition, node._native_branches):
+    for region in (node._submission_condition, node._native_branches):
         if not isinstance(region, _CompiledCGraphNode) or region.source_native_count:
             return False
         dispatches = _recordable_backend_dispatches(region, "cuda")
@@ -9696,9 +9727,11 @@ class _CompiledIfGraphNode:
         branch_sequences = (
             (then_region,) if else_region is None else (then_region, else_region)
         )
+        self._ordered_condition = _ordered_branch_condition(self, condition, predicate)
+        self._submission_condition = self._ordered_condition[-1] if self._ordered_condition else self._condition
         self._native_branches = (
             None
-            if self._has_nested_control
+            if self._has_nested_control and not self._ordered_condition
             else _compile_sequential_runtime_node(
                 branch_sequences,
                 name=f"{name}_native_branches",
@@ -9720,7 +9753,12 @@ class _CompiledIfGraphNode:
             if arch == _ti_core.Arch.cuda
             else None
         )
+        self._supports_native_submission = (
+            (not self._has_nested_control or bool(self._ordered_condition))
+            and _branch_submission_eligible(self)
+        )
         if self._has_nested_control:
+            # Keep synchronous tracing and its original host decisions.
             self._native_upgrade_eligible = False
             self._native_upgrade_reason = "nested_structured_portable_exact"
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
@@ -9792,7 +9830,6 @@ class _CompiledIfGraphNode:
         self._last_report = None
         self._pending_report = None
         self._cuda_decision = None
-        self._supports_native_submission = _branch_submission_eligible(self)
 
     @property
     def supports_native_submission(self):
@@ -9836,9 +9873,15 @@ class _CompiledIfGraphNode:
             raise TaichiRuntimeError(
                 "Graph if submission requires a device-side branch lowering"
             )
+        if self._ordered_condition:
+            self._condition.run_for_submission(context, temporaries)
+        else:
+            self._condition.run(context)
+        self._submit_arms(context)
+
+    def _submit_arms(self, context):
         self._last_report = None
         self._pending_report = None
-        self._condition.run(context)
         if not self._run_native_branch(context):
             raise TaichiRuntimeError(
                 "Native CUDA Graph if submission became unavailable; "
@@ -9988,7 +10031,7 @@ class _CompiledIfGraphNode:
             node for node in (self._condition, self._then, self._else) if node
         )
         child_stats = tuple(node.debug_graph_stats for node in nodes)
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
         return (self._native_jit_cache._debug_graph_stats(), *child_stats)
 
@@ -9998,7 +10041,7 @@ class _CompiledIfGraphNode:
             node for node in (self._condition, self._then, self._else) if node
         )
         child_stats = tuple(node.snapshot_graph_stats for node in nodes)
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
         return (
             self._native_jit_cache._debug_graph_stats(False),
@@ -10129,9 +10172,11 @@ class _CompiledSwitchGraphNode:
         branch_sequences = branches
         if default_region is not None:
             branch_sequences = (*branch_sequences, default_region)
+        self._ordered_condition = _ordered_branch_condition(self, condition, selector)
+        self._submission_condition = self._ordered_condition[-1] if self._ordered_condition else self._condition
         self._native_branches = (
             None
-            if self._has_nested_control
+            if self._has_nested_control and not self._ordered_condition
             else _compile_sequential_runtime_node(
                 branch_sequences,
                 name=f"{name}_native_branches",
@@ -10154,7 +10199,12 @@ class _CompiledSwitchGraphNode:
             if arch == _ti_core.Arch.cuda
             else None
         )
+        self._supports_native_submission = (
+            (not self._has_nested_control or bool(self._ordered_condition))
+            and _branch_submission_eligible(self)
+        )
         if self._has_nested_control:
+            # Keep synchronous tracing and its original host decisions.
             self._native_upgrade_eligible = False
             self._native_upgrade_reason = "nested_structured_portable_exact"
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
@@ -10229,7 +10279,6 @@ class _CompiledSwitchGraphNode:
         self._last_report = None
         self._pending_report = None
         self._cuda_decision = None
-        self._supports_native_submission = _branch_submission_eligible(self)
 
     @property
     def supports_native_submission(self):
@@ -10273,9 +10322,15 @@ class _CompiledSwitchGraphNode:
             raise TaichiRuntimeError(
                 "Graph switch submission requires a device-side branch lowering"
             )
+        if self._ordered_condition:
+            self._condition.run_for_submission(context, temporaries)
+        else:
+            self._condition.run(context)
+        self._submit_arms(context)
+
+    def _submit_arms(self, context):
         self._last_report = None
         self._pending_report = None
-        self._condition.run(context)
         if not self._run_native_branch(context):
             raise TaichiRuntimeError(
                 "Native CUDA Graph switch submission became unavailable; "
@@ -10426,7 +10481,7 @@ class _CompiledSwitchGraphNode:
         if self._default is not None:
             nodes = (*nodes, self._default)
         child_stats = tuple(node.debug_graph_stats for node in nodes)
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
         return (self._native_jit_cache._debug_graph_stats(), *child_stats)
 
@@ -10436,7 +10491,7 @@ class _CompiledSwitchGraphNode:
         if self._default is not None:
             nodes = (*nodes, self._default)
         child_stats = tuple(node.snapshot_graph_stats for node in nodes)
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
         return (
             self._native_jit_cache._debug_graph_stats(False),
@@ -10543,6 +10598,12 @@ def _prepare_structured_definition_tree(nodes):
             visit(root, f"{root.name}{suffix}", 1)
 
     for node, path, depth in result:
+        if depth == 1:
+            root = node
+        if isinstance(node, _CompiledWhileGraphNode):
+            # Only a parent loop repeats a child. An ordered condition
+            # runs once and retains its actual depth in the user trace.
+            node._repeated_by_parent = depth > 1 and isinstance(root, _CompiledWhileGraphNode)
         node.region_path = path
         node.control_depth = depth
         if depth > 1:
@@ -12644,7 +12705,7 @@ def _clone_structured_recipe_node(node, control_recipe, *, assembly=None):
             nested_route,
             (
                 None
-                if node._has_nested_control
+                if node._has_nested_control and not getattr(node, "_ordered_condition", ())
                 else getattr(node, "_cuda_control_lowering", None)
             ),
         )
@@ -14973,6 +15034,28 @@ def _cuda_while_submission_regions(nodes, optional=(), *, without_snapshot=False
     )
 
 
+class _BranchArms:
+    """The ordered condition has run. Only the selected arm may execute."""
+
+    def __init__(self, branch):
+        self.branch = branch
+        self.recording_runtime_arg_names = branch.recording_runtime_arg_names
+
+    def run(self, context, temporaries=None):
+        self.branch._submit_arms(context)
+
+
+def _device_submission_nodes(nodes):
+    for node in _ordered_submission_nodes(nodes):
+        if getattr(node, "_ordered_condition", ()) and node.supports_native_submission:
+            # Expose each loop to normal telemetry, preparation and CUDA
+            # prefix/suffix joining. Never move a command across the choice.
+            yield from node._ordered_condition
+            yield _BranchArms(node)
+        else:
+            yield node
+
+
 class _GraphExecutable:
     def __init__(self, spec, fixed_runtime_args=None):
         self.spec = spec
@@ -14989,15 +15072,15 @@ class _GraphExecutable:
         # Portable control remains valid for run(), including inside a parent
         # sequence. Only build the native schedule after its admission succeeds;
         # submit() independently enforces the same immutable spec capability.
+        flattened = tuple(_device_submission_nodes(self.spec.nodes))
         self._submission_steps = (
-            self._build_submission_steps(self.spec.nodes)
+            self._build_submission_steps(flattened)
             if self.spec.supports_native_structured_submission
             else ()
         )
         # Flatten semantic containers before materialization, including a step
         # embedded in a parent Graph. The original nodes still own leases and
         # invalidation; each WHILE owns both standalone and region caches.
-        flattened = tuple(_ordered_submission_nodes(self.spec.nodes))
         # As with the original nodes, the spec owns the alternate JIT caches.
         if spec._snapshot_payloads is None:
             spec._snapshot_payloads = _optional_control_segments(spec)
@@ -21230,6 +21313,7 @@ class Graph:
         self._run_via_native_submission = (
             self._contains_structured_control_value
             and self._spec.max_structured_depth > 1
+            and not any(getattr(node, "_ordered_condition", ()) for node in self._spec.structured_control_roots)
             and self._spec.supports_native_structured_submission
             and self._execution_arch in ("cuda", "vulkan")
         )
