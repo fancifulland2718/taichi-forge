@@ -439,6 +439,36 @@ busy scalar. Reuse and close respect its separate completion. Compare
 with `late`, which disables this first allocation on unsampled steps.
 Check recording memory and tail waits alongside whole-step time.
 
+### Read joint outputs at different times
+
+An MPM grid holds momentum before the grid update and velocity afterwards.
+Sum mass and vertical momentum before the update. Afterwards sum mass and
+mass-weighted vertical velocity. Reuse the mass scalar while retaining the
+two momenta to compute their difference divided by total mass before grid
+cleanup. A device history of incoming momentum keeps the first scan live,
+even if recorded after the second scan. Recording the change every step
+requires both scans and the conversion.
+
+Ordinary CUDA and Vulkan JIT graphs check all outputs of each joint write.
+Some scalars can have a single writer while others are overwritten several
+times. Missing evidence for any output keeps that dispatch. A snapshot
+before the first write can expose the previous step and keeps its producer.
+
+Straight replay also supports observations before the first command.
+For example, sample the step number and prior cleanup markers at entry.
+Packing stays in place. An observation-only graph has no payload to replay.
+
+```sh
+python benchmarks/graph_mpm_impulse_bench.py --arch cuda --reader before
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --entry --joint --active-change --modes direct guarded_single guarded fused
+```
+
+In the MPM benchmark, `single` reuses mass, `split` allocates two mass
+scalars and `pair` selects between two graphs. Independent runs of the
+same public counters (`public`, `repeat`) expose floating atomic variation.
+The projected solve retains both active counts to compute their difference
+with `--active-change`. Add `--entry` to check cleanup markers.
+
 ### Bind thresholds to the graph
 
 Use `builder.private_scalar("high", ti.f32, 0.6)` to run one kernel with
