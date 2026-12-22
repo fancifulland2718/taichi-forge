@@ -269,6 +269,7 @@ def rebuild(work, request, recovery, *, isolated=False):
         rows = {}
         edited = set(kernels) if dispatch else set()
         formula_calls = set()
+        recorded = False
         if request.get("formula_calls") and not request.get("structural"):
             formula_calls = {names[kernels[0]] + "." + key for key in request["formula_calls"]}
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited,
@@ -419,19 +420,25 @@ def rebuild(work, request, recovery, *, isolated=False):
                 and set(actions).isdisjoint(old.manifest["closure_entries"])):
             from taichi_forge.aot._package_declaration_replay import select
 
-            replay = select(before.get("resolved_sources"), modules, kernels, source, old.manifest, helper=formula)
+            replay = select(before.get("resolved_sources"), modules, kernels, source, old.manifest,
+                            helper=formula, formula_calls=request.get("formula_calls"))
             if replay:
                 selection["replay"] = replay
         if not structural and request.get("formula_calls"):
             # A matching numerical implementation cannot certify Host discovery.
-            # Require both the old inventory exclusion and a new live binding.
+            # Check the recording body or an inventory exclusion, plus live bindings.
             replay = selection.get("replay")
             module = source_module(old.manifest, kernels[0])
             record = replay["sources"][module] if replay else {}
             targets = set(record.get("formulas", ())).union(record.get("observed_formulas", ()))
-            if (helpers or kernels[0][len(module) + 1:] not in record.get("unobserved_kernels", ())
-                    or not set(request["formula_calls"]) <= targets):
+            if helpers or not set(request["formula_calls"]) <= targets:
                 raise SliceUnavailable("Missing declaration evidence for changed calls")
+            recorded = "recorded_calls" in replay
+            # The selected sources share the baseline records. Publish the
+            # promotion only when the partial build and relink both succeed.
+            for key, digest in replay.get("recorded_calls", {}).items():
+                del record["formulas"][key]
+                record.setdefault("observed_formulas", {})[key] = digest
             replay["formula_calls"] = [(module, key) for key in request["formula_calls"]]
         if selected_templates is not None and functions:
             # A sibling kernel may get all its template arguments from a Host
@@ -557,7 +564,7 @@ def rebuild(work, request, recovery, *, isolated=False):
                 if not replace_family:
                     try:
                         mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers,
-                                                               formula_calls=formula_calls)
+                                                               formula_calls=formula_calls, recorded=recorded)
                     except SliceUnavailable:
                         replace_family = True
                 if replace_family:

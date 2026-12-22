@@ -62,6 +62,30 @@ def _bindings(node, stable, formulas=None):
     return hashlib.sha256(json.dumps([args, items]).encode()).hexdigest()
 
 
+def _recording_body(node, stable, candidates):
+    """Keep every statement, index and guard except unary arithmetic wrappers."""
+    from taichi_forge_build._kernel_edits import formula_calls
+
+    try:
+        method = copy.deepcopy(node)
+        decorator, = method.decorator_list
+        module = decorator.value.id if isinstance(decorator, ast.Attribute) and isinstance(
+            decorator.value, ast.Name) else None
+        if module not in stable:
+            return None
+        calls = formula_calls(method, candidates, module)
+
+        class Unwrap(ast.NodeTransformer):
+            def visit_Call(self, call):
+                # Preserve the actual operand, including the value of literals.
+                # Other calls (including scheduling and static tests) stay whole.
+                return call.args[0] if call in calls and len(call.args) == 1 else call
+
+        return hashlib.sha256(ast.dump(Unwrap().visit(method)).encode()).hexdigest()
+    except (ValueError, RecursionError):
+        return None
+
+
 def _formula_binding(node, namespace=None, *, exact=False):
     """Match coefficient edits syntactically, then resolve intrinsics in the producer."""
     args = node.args
@@ -140,6 +164,7 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
         inherited = []
         stable = candidates = None
         unobserved = []
+        recorded = {}
         bindings = {}
         formulas = {}
         observed = {}
@@ -159,9 +184,11 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                     cls = vars(imported[name]).get(source_class(tree, d["owner"]))
                     if inspect.isclass(cls):
                         kernel = inspect.getattr_static(cls, d["node"].name, None)
-                        if (inspect.isfunction(kernel) and vars(kernel).get("_is_wrapped_kernel") is True
-                                and id(kernel) not in inventory):
-                            unobserved.append(d["name"])
+                        if inspect.isfunction(kernel) and vars(kernel).get("_is_wrapped_kernel") is True:
+                            if id(kernel) not in inventory:
+                                unobserved.append(d["name"])
+                            elif digest := _recording_body(d["node"], stable, candidates):
+                                recorded[d["name"]] = digest
             elif (inventory is not None and d["kind"] == "func" and not d.get("owner")
                   and not d.get("closure_definition") and not d.get("error_interface")):
                 namespace = vars(imported[name])
@@ -194,6 +221,8 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                 record["observed_formulas"] = observed
             if formulas or observed:
                 record["unobserved_kernels"] = sorted(unobserved)
+                if recorded:
+                    record["recorded_kernels"] = recorded
             if getattr(tree, "_package_owner_contexts", None):
                 record["contexts"] = tree._package_owner_contexts
             if name in hosts and not any(factory_calls.get(name + "." + k) for k in schemas):
@@ -208,11 +237,11 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
 
 
 def register_formulas(cache, records):
-    """Restrict optional branch proofs to owners outside the resource inventory."""
+    """Only a verified caller can consume these optional branch proofs."""
     for module, record in records.items():
         # Partial rediscovery can retire the exclusion without retiring the module.
         names = frozenset(record.get("formulas", ())).union(record.get("observed_formulas", ()))
-        for method in record.get("unobserved_kernels", ()):
+        for method in (*record.get("unobserved_kernels", ()), *record.get("recorded_kernels", ())):
             cache.capture_syntax["formulas", module, method] = names
 
 
@@ -230,7 +259,7 @@ def owner_sources(records, modules):
     return dict(sorted(selected.items(), key=lambda row: row[1]["order"]))
 
 
-def select(records, modules, kernels, source_root, manifest, *, helper=None):
+def select(records, modules, kernels, source_root, manifest, *, helper=None, formula_calls=()):
     """Follow only the owners needed to build the selected implementations."""
     from taichi_forge_build._kernel_edits import _definitions, dsl_modules, local_formulas
     from taichi_forge_build._unified_relink import source_module
@@ -256,6 +285,7 @@ def select(records, modules, kernels, source_root, manifest, *, helper=None):
                 or published != expected):
             return None
     parsed = {}
+    promotions = None
     for kernel in kernels:
         name = source_module(manifest, kernel)
         if name not in selected:
@@ -270,8 +300,23 @@ def select(records, modules, kernels, source_root, manifest, *, helper=None):
         node = definitions.get(key)
         if node is None or _bindings(node, stable if "." in key else (), candidates) != record["bindings"].get(key):
             return None
+        if formula_calls and key not in record.get("unobserved_kernels", ()):
+            prior = record.get("recorded_kernels", {}).get(key)
+            if (len(kernels) != 1 or helper or not prior
+                    or _recording_body(node, stable, candidates) != prior):
+                return None
+            # A new graph edge invalidates the helper's previous exclusion.
+            # Keep its exact expression for subsequent edits, even on removal.
+            promotions = {}
+            for callee in set(formula_calls).intersection(record.get("formulas", ())):
+                fn = definitions.get(callee)
+                if not fn or _formula_binding(fn) != record["formulas"][callee]:
+                    return None
+                promotions[callee] = _formula_binding(fn, exact=True)
     missing = manifest["dependencies"]["missing_modules"]
     replay = dict(sources=selected, missing={k: missing[k] for k in modules if k in missing})
+    if promotions is not None:
+        replay["recorded_calls"] = promotions
     if peers:
         replay["peers"] = [(name, method) for name, method, _ in peers]
     if helper:

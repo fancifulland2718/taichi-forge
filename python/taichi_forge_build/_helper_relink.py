@@ -288,7 +288,8 @@ def _same_field_slots(before, after, schema):
         for a, b in zip(before, after))
 
 
-def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers, *, formula_calls=()):
+def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers, *, formula_calls=(),
+                        recorded=False):
     for name in kernels.union(helpers):
         if deps["rejected"].get(name, []) != current_deps["rejected"].get(name, []):
             raise SliceUnavailable("Changed rejected configurations for " + name)
@@ -313,7 +314,7 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
         replaced = {"symbol", "dependencies"}
-        if formula_calls:
+        if formula_calls and not recorded:
             # Outlining can change compiler-proven reads to opaque accesses.
             # Publish the fresh effects with the entry. The caller has ruled
             # out inventory observers and checks all other symbol bindings.

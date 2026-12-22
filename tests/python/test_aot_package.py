@@ -10581,6 +10581,68 @@ def cap(x):
         check(package.host.Model(5))
 
 
+@pytest.mark.parametrize("control", ["write", "record"])
+def test_recorded_formula_preserves_writes_and_rechecks_routing(tmp_path, monkeypatch, capfd, control):
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "observed_arithmetic"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, 1.0)
+""").replace("ti.i32", "ti.f32").replace("self.update(i)", "self.values[i] += TERM")
+    cache = tmp_path / "cache"
+
+    def build(label, enabled, fresh=False, changed=False):
+        text = source.replace("TERM", "cap(3.0)" if enabled else "3.0")
+        if changed:
+            if control == "write":
+                text = text.replace("self.values[i] += cap(3.0)", "self.unused[i] += cap(3.0)")
+            else:
+                text = text.replace("builder.dispatch(solver.step)", "builder.dispatch(solver.unrelated)")
+        (src / (name + ".py")).write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=tmp_path / "fresh" if fresh else cache)
+        finally:
+            sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        if not fresh and label != "seed":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert "continuing with the package producer" not in log
+            if changed:
+                assert stats.get("rebuilt_public_root") == name, log
+            else:
+                assert stats.get("rebuilt_kernel") == name + ".Model.step", log
+                assert stats["reused_declaration_modules"] == [name]
+                assert stats["unified_root_emissions"] == int(enabled)
+                assert stats["unified_root_reuses"] == int(not enabled)
+                record = json.loads((cache / "portable/declarations/latest.json").read_bytes())["resolved_sources"][name]
+                assert "cap" in record["observed_formulas"] and "cap" not in record["formulas"]
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model(5)
+            backup, = model.checkpoint.copies
+            assert backup.source is (model.unused if changed else model.values)
+            backup.save()
+            if changed and control == "record":
+                model.unrelated()
+            else:
+                model.step()
+            assert backup.source[0] == (3.0 if not enabled or changed and control == "record" else 1.0)
+            backup.restore()
+            assert backup.source[0] == 0
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    seed = build("seed", False)
+    assert build("added", True) == build("cold", True, fresh=True)
+    assert build("removed", False) == seed
+    build("changed", True, changed=True)
+
+
 def test_unrecorded_caller_can_use_unchanged_recorded_formula(tmp_path, monkeypatch, capfd):
     src = tmp_path / "src"
     src.mkdir()
