@@ -13,7 +13,10 @@ from time import perf_counter_ns
 import numpy as np
 import taichi_forge as ti
 
-from graph_frontier_bench import build, check_entry, kernels, reference
+from graph_frontier_bench import build, check_entry, kernels, local_probe_count, reference
+
+
+MANUAL_DISPLAY = ("ticket", "unrolled", "reader_ticket", "reader_unrolled")
 
 
 def windows(cadence, count):
@@ -35,7 +38,7 @@ def windows(cadence, count):
 
 def execute(case, mode, demand, exact):
     graph, bound, _ = case
-    manual = mode in ("ticket", "unrolled", "reader_ticket")
+    manual = mode in MANUAL_DISPLAY
     start = perf_counter_ns()
     if manual:
         display = graph.submit(bound, observations=demand)
@@ -75,10 +78,15 @@ def main():
     schedules = dict(mixed=[0, 1, 2, 3, 4, 5, 6], short=[0, 3, 4], long=[1, 2, 1])
     p.add_argument("--schedule", choices=schedules, default="mixed")
     modes = ["conditional", "auto", "ticket", "unrolled", "reader", "reader_ticket"]
-    p.add_argument("--only", choices=modes)
+    p.add_argument("--readers", action="store_true",
+                   help="Compare identical per-step history with private, public and hand-unrolled reductions")
+    readers = ["reader", "reader_ticket", "reader_public", "reader_unrolled"]
+    p.add_argument("--only", choices=sorted(set(modes + readers)))
     a = p.parse_args()
     if a.samples < 1:
         p.error("use positive samples")
+    if a.readers:
+        modes = readers
     if a.only:
         modes = [a.only]
     side, budget = 128, 16
@@ -102,7 +110,9 @@ def main():
 
     for mode in modes:
         start = perf_counter_ns()
-        path = "reader" if mode.startswith("reader") else "unrolled" if mode == "unrolled" else "probe"
+        path = mode if mode in ("reader_public", "reader_unrolled", "unrolled") else (
+            "reader" if mode.startswith("reader") else "probe"
+        )
         cases[mode] = build(path, ops, side, budget, schedule, steps + len(schedule),
                             maskable=mode != "conditional", early_history=not a.late_history, entry=True)
         graph, bound, _ = cases[mode]
@@ -140,14 +150,19 @@ def main():
         m = graph.execution_stats().memory
         stats = graph.latest_observation_stats()
         assert not (stats["pending"] or stats["request_pending"] or stats["skipped"])
-        if mode not in ("ticket", "unrolled", "reader_ticket"):
+        if mode not in MANUAL_DISPLAY:
             assert stats["delivered"] == displays and stats["idle"] == a.samples - displays
         assert m.observation_host_readback_bytes == 24 * (records + displays)
         assert m.observation_materializations == records + displays
         assert m.observation_arena_slots <= m.observation_arena_capacity
-        if mode.startswith("reader"):
-            assert m.workspace_lane_acquisitions == steps
+        local = local_probe_count(graph)
+        if mode in ("reader", "reader_ticket"):
+            assert m.workspace_lane_acquisitions + local == steps
+        if mode in ("reader_public", "reader_unrolled"):
+            assert not local
         row = rows[mode]
+        row.update(local=local, leases=m.workspace_lane_acquisitions,
+                   application_scalar_bytes=4 if "total" in args else 0)
         submit, tail, read, complete = np.asarray(times[mode]).T / 1000
         cold = row["build_ms"] * 1000 + row["first_us"]
         row.update(submit_us=float(np.median(submit / lengths)), tail_us=float(np.median(tail)),

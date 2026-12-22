@@ -166,6 +166,11 @@ def kernels(side, dynamic_range=False):
     return init, test, expand, advance
 
 
+def local_probe_count(graph):
+    slots = graph._instance._observation_arena._slots
+    return sum(slot.get("probe_captures", 0) for slot in slots)
+
+
 def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False, entry=False):
     init, test, expand, advance = ops
     builder = ti.graph.GraphBuilder()
@@ -201,7 +206,7 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
             raise ValueError("The hand frontier block requires CUDA and 257 to 16384 cells")
         builder.dispatch(hand_block, distance, queue, counts, depth, active, limit, status,
                          template_args={"side": side, "budget": budget, "width": 512 if size > 4096 else 256})
-    elif mode in ("hand", "masked", "unrolled"):
+    elif mode in ("hand", "masked", "unrolled", "reader_unrolled"):
         for _ in range(budget):
             level(builder)
     else:
@@ -219,11 +224,11 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         # A mandatory writer shares the segment with a sampled reduction.
         builder.dispatch(publish, generation, depth, active, status, history)
     if mode not in ("hand", "control"):
-        total = port("total") if mode in ("public", "unrolled") else builder.private_ndarray("total", ti.i32, ())
+        total = port("total") if mode in ("public", "unrolled", "reader_public", "reader_unrolled") else builder.private_ndarray("total", ti.i32, ())
         builder.dispatch(reached, distance, total)
         extra = (incoming,) if manual else ()
         builder.observe(generation, depth, active, status, total, *extra, name="display")
-        if mode in ("reader", "split_reader"):
+        if mode in ("reader", "split_reader", "reader_public", "reader_unrolled"):
             builder.dispatch(save, total, generation, history)
     if early_history:
         builder.dispatch(tick, generation)
