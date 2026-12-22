@@ -116,13 +116,35 @@ def mixed(x):
         cache._module_calls(CallableDefinition(device.mixed, is_class=False), "ops", memo)
 
 
-def test_qualified_device_helper_edit_selects_only_its_caller(tmp_path, monkeypatch):
+def test_selected_producer_requires_known_origins_and_unloaded_application(tmp_path, monkeypatch):
+    from taichi_forge_build._kernel_update import _producer_roots
+
+    root = tmp_path / "app"
+    root.mkdir()
+    path = root / "mathlib.py"
+    path.write_text("raise RuntimeError('unexpected import')")
+    origins = {"mathlib": {"path": "mathlib.py"}}
+    names = ["mathlib"]
+    local = ["mathlib", "caller"]
+    for name in local:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    assert _producer_roots(root, names, origins, local) == [("mathlib", str(path))]
+    assert _producer_roots(root, names, {}, local) is None
+    outside = tmp_path / "other.py"
+    outside.touch()
+    assert _producer_roots(root, names, {"mathlib": {"path": "../other.py"}}, local) is None
+    monkeypatch.setitem(sys.modules, "caller", ModuleType("caller"))
+    assert _producer_roots(root, names, origins, local) is None
+
+
+def test_qualified_device_helper_edit_selects_only_its_caller(tmp_path, monkeypatch, capfd):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import Runtime, load_package
 
     src = tmp_path / "src"
     src.mkdir()
     monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     device = src / "device_math.py"
     caller = src / "device_caller.py"
     caller.write_text("""import taichi_forge as ti
@@ -170,6 +192,7 @@ def translate(x):
             assert model.read() == 14 + bias
         if label == "edited":
             stats = json.loads((index / "unified/latest.json").read_bytes())["produce"]
+            assert "discover selected declarations in isolated linker" in capfd.readouterr().err
             assert stats["rebuilt_helpers"] == ["device_math.translate"]
             assert stats["rebuilt_kernels"] == ["device_caller.Model.read"]
         return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}

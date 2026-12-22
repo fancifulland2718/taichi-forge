@@ -174,7 +174,22 @@ def _publish_bound(work, request, state, plan, routes, log):
                               routes=routes, modules=[plan["ident"][0]])
 
 
-def _replay_worker(request, previous):
+def _producer_roots(source, roots, origins, local_roots):
+    """Resolve the selected files without importing any application code."""
+    if any(name in sys.modules for name in local_roots):
+        return None
+    files = []
+    for name in roots:
+        if name not in origins or name.partition(".")[0] in sys.modules:
+            return None
+        path = (source / origins[name]["path"]).resolve()
+        if not path.is_relative_to(source) or not path.is_file():
+            return None
+        files.append((name, str(path)))
+    return files
+
+
+def _selected_worker(request, previous):
     """Run one compiler in the disposable linker, with normal producer GC."""
     import gc
     from taichi_forge.aot._unified_package import _worker
@@ -442,29 +457,34 @@ def rebuild(work, request, recovery):
         state["output"] = str(baseline)
         (catalog / "latest.json").write_bytes(encoded(state))
 
+        # Only a disposable linker can own a producer Program. Keep a
+        # separate worker for mixed compilation, sealed caller completion
+        # and retries after a compiler or application has already run.
+        fresh = (__name__ == "__main__" and not (attempted or standalone or sealed or (kernels and helpers)))
+
         def build_selected():
-            nonlocal declarations
+            nonlocal declarations, fresh
             numerical_slice = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
-            # Only a fresh, one-shot linker can own the producer Program. A
-            # replay already knows the source origins, so defer application
-            # imports until after init, just like a separate producer. Retry
-            # without replay always starts a fresh interpreter.
-            replay = selection.get("replay")
-            if (__name__ == "__main__" and replay and not request.get("helpers")
-                    and not any(m.partition(".")[0] in sys.modules for m in replay["sources"])):
+            if fresh:
                 from taichi_forge.aot._unified_package import _produce
                 from taichi_forge.lang import impl
 
-                if impl.get_runtime().prog is None:
+                # The import audit supplies origins even when the edit
+                # invalidates owner replay. The producer still imports the
+                # current code after init, checks samefile and runs discovery.
+                audit = report if structural else old.manifest["dependencies"]
+                replay = selection.get("replay")
+                origins = replay["sources"] if replay else audit["missing_modules"]
+                files = _producer_roots(source, roots, origins, audit["local_roots"])
+                if files and impl.get_runtime().prog is None:
+                    fresh = False
                     if log:
-                        log.write("replay declarations in isolated linker")
-                    # The decoded baseline is already pinned by its digest.
-                    # Only a separate interpreter needs a serialized copy.
+                        log.write("replay declarations in isolated linker" if replay else
+                                  "discover selected declarations in isolated linker")
                     declarations = None
-                    files = [(m, str(source / replay["sources"][m]["path"])) for m in roots]
                     _produce(compiled, files, old.document["targets"], old.document["target_capabilities"],
                              request.get("options") or {}, source, local, numerical_slice,
-                             run_worker=lambda req: _replay_worker(req, before))
+                             run_worker=lambda req: _selected_worker(req, before))
                     return
             if not records.exists():
                 records.parent.mkdir(parents=True, exist_ok=True)
@@ -707,7 +727,7 @@ if __name__ == "__main__":
 
     # This one-shot linker builds large acyclic JSON trees. Scanning their
     # live containers for cycles repeatedly costs more than decoding them.
-    # Declaration replay temporarily restores the producer's normal GC.
+    # Selected production temporarily restores the producer's normal GC.
     gc.disable()
     work = Path(sys.argv[1])
     try:
