@@ -195,12 +195,19 @@ Important current boundaries:
 - Eligible flat CUDA control uses conditional Graphs on supported Driver API
   12.8+ runtimes; older capture-capable runtimes can use bounded masked control.
   Masking preserves logical results but may still issue inactive tasks.
+  In JIT, `auto` can submit flat CUDA branches when the condition and arms
+  consist of eligible ordinary kernels. Provider capture retains its explicit
+  route. A late capture failure raises even if the condition has already run.
+  Submission never repeats the condition on the host. Synchronous CUDA
+  `run()` saves the decision before executing the branch for deferred
+  statistics, using an extra device command and four bytes per node.
 - Vulkan can select flat `if` and `switch` branches on device in JIT and AOT.
   Use an i32 singleton selector. Arms can have different lengths. Each kernel
-  must have array-only runtime arguments and a single range task over a
-  one-dimensional scalar array. All launch packets use the same decision before
-  any arm runs, with each task's own domain and block size. Inactive tasks launch
-  zero groups. Deferred JIT statistics for synchronous runs read the original
+  must have array-only runtime arguments and exactly one task, either serial
+  or a range over a one-dimensional scalar array. Launch packets use the same
+  decision before any arm runs. A selected serial task launches one group.
+  Commands in an arm share a packet for the same array and block size, and
+  serial commands in that arm share one packet. Inactive tasks launch zero groups. Deferred JIT statistics for synchronous runs read the original
   decision even if an arm or later cleanup changes the selector. Allow 12 bytes
   per indirect packet and 4 bytes per branch node for the decision. If any task
   is ineligible, synchronous `auto` retains host selection for the entire branch.
@@ -287,6 +294,24 @@ display requests. `hand` and `control` supply no display results.
 three entries give submission and completion time per traversal and the
 final wait per batch. Check `displayed_kinds`, `superseded` and `host`
 to confirm comparable delivery.
+
+### Publishing only completed traversals
+
+`python benchmarks/graph_frontier_commit_bench.py --arch vulkan` uses a
+switch after traversal. Publish the new field and its step number only after
+convergence. Report budget exhaustion or overflow without touching the last
+valid field. The next device reader checks the version before reading. Both
+the exact ticket and the requested display sample precede cleanup. Compare
+`--mode shared` (single workspace), `public` (caller-owned selector), `hand`
+(guarded publication) and `unrolled` (also expand the traversal). Compare
+`--mode portable` to `--sync` for synchronous host and device selection.
+Use `--arch cuda` for the CUDA controls.
+
+Under the existing Vulkan slot limits, a private scalar selector may rotate
+when one condition kernel always defines it before use. No arm or other
+command may use that storage. Later observations may sample the decision.
+A conditional store, previous-value read or earlier observation keeps the
+original workspace. Rotating slots can still cost extra recordings.
 
 ### Comparing CUDA schedules with one loop definition
 
