@@ -532,3 +532,45 @@ def test_guarded_conditionals_share_code_and_roll_back_before_initialization(tmp
                 assert arrays["predicate"].to_numpy().item() == (-7 if limit > 8 else 0)
             assert run._payload.info["launches"] == 3
             assert sum(s.call.info["launches"] for s in run._pool._slots) == 3
+
+
+@pytest.mark.parametrize("period", (0, 8))
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_guarded_short_waits_never_add_samples_or_replay(tmp_path, monkeypatch, period):
+    require_routes()
+    graph, args = _guarded_graph()
+    module = ti.aot.Module()
+    module.add_observed_graph("step", graph)
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        arrays = _state(runtime, args)
+        with loaded.prepare_observed_graph("step", arrays, capacity=1) as run:
+            policy = run._policy
+            now = total = 0
+            monkeypatch.setattr(_observations, "perf_counter_ns", lambda: now)
+            monkeypatch.setattr(_completion, "perf_counter_ns", lambda: now)
+            for step in range(144):
+                limit = (0, 1, 7, 12)[step % 4]
+                arrays["limit"].fill(limit)
+                total += min(limit, 8)
+                capture = bool(period and step % period == 0)
+                with run.submit(observations=capture) as ticket:
+                    now += 100 if policy.masked else 200
+                    if capture:
+                        result = run.read(ticket)
+                        assert result["before.starts"] == step + 1
+                        assert result["observation.total"] == total
+                    else:
+                        ticket.wait()
+                now += 3_000_000
+            assert policy.costs == (200, 100) and policy.selected
+            slot, = run._pool._slots
+            captures = slot.call.info["launches"] + slot.alternate.info["launches"]
+            assert captures == (18 if period else 0)
+            assert run._payload.info["launches"] + run._alternate.info["launches"] == 144 - captures
+            assert run._alternate.info["launches"] + slot.alternate.info["launches"] == 80
+            assert arrays["starts"].to_numpy().item() == 144
+            assert arrays["checks"].to_numpy().item() == total + 144
+            assert arrays["hits"].to_numpy().item() == total * 16
+            assert arrays["predicate"].to_numpy().item() == -7

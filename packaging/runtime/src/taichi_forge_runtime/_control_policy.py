@@ -14,6 +14,7 @@ class ControlPolicy:
     """
 
     # False uses the combined conditional region, True the native masked WHILE.
+    _mixed_snapshots = False
     _order = (False,) * 4 + (True,) * 4 + (False,) * 2 + (True,) * 2
 
     def __init__(self, *, dense_snapshots=False):
@@ -33,7 +34,7 @@ class ControlPolicy:
         self._samples = []
         self._remaining = 0
         self._slow = 0
-        self._short_ns = self._short_steps = 0
+        self._short_ns = self._short_steps = self._short_captures = 0
         self.selected = False
         self.masked = False
         self.costs = ()
@@ -88,26 +89,43 @@ class ControlPolicy:
             if serial != self._serial or not self._length:
                 return
             length = self._length
-            shape = length, self._captures
             self._length = 0
-            dense = self._dense_snapshots and length < 4 and self._captures == (1 << length) - 1
-            if ((not dense and not 4 <= length <= 128) or entered - self._published > 1_000_000
-                    or (self._shape is not None and self._shape != shape)):
+            short = self._dense_snapshots and length < 4 and (
+                self._mixed_snapshots or self._captures == (1 << length) - 1
+            )
+            if ((not short and not 4 <= length <= 128) or entered - self._published > 1_000_000
+                    or (self._shape is not None and self._shape[0] != length)):
                 self._reset()
                 return
-            self._shape = shape
-            cost = (finished - self._start) / length
-            self.masked_batches += int(self.masked)
-            if dense:
-                # Include only real submission-to-wait intervals. Exclude the
-                # consumer's work between them and amortize short trip counts
-                # over at least as many steps as a typical full batch.
-                self._short_ns += finished - self._start
+            elapsed = finished - self._start
+            if short:
+                # Keep one schedule for a complete sequence of short waits.
+                # Match capture positions, not just their number. Compare
+                # only submit-to-wait time, never gaps between consumers.
+                if self._shape is None:
+                    self._shape = length, None
+                expected = self._shape[1]
+                mask = (1 << length) - 1
+                if expected is not None and ((expected >> self._short_steps) & mask) != self._captures:
+                    self._reset()
+                    return
+                self._short_captures |= self._captures << self._short_steps
+                self._short_ns += elapsed
                 self._short_steps += length
+                self.masked_batches += int(self.masked)
                 if self._short_steps < 16:
                     return
+                self._shape = length, self._short_captures
                 cost = self._short_ns / self._short_steps
-                self._short_ns = self._short_steps = 0
+                self._short_ns = self._short_steps = self._short_captures = 0
+            else:
+                shape = length, self._captures
+                if self._shape is not None and self._shape != shape:
+                    self._reset()
+                    return
+                self._shape = shape
+                self.masked_batches += int(self.masked)
+                cost = elapsed / length
             if self._remaining:
                 self._remaining -= 1
                 self._slow = self._slow + 1 if cost > 1.35 * self.costs[int(self.selected)] else 0
@@ -146,6 +164,7 @@ class _GuardedControlPolicy(ControlPolicy):
     """Compare two prepared schedules sharing the same iteration entry."""
 
     # Balance the first four measurements in both cold and warm windows.
+    _mixed_snapshots = True
     _order = (False, True, True, False, True, False, False, True, False, True, True, False)
 
     def _reset(self):

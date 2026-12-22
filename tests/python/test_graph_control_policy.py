@@ -486,3 +486,34 @@ def test_guarded_noisy_costs_keep_full_window_and_cadence_change_resets():
     assert p.decisions == 1
     p.interrupt()
     assert not p.active and not p.costs
+
+
+@pytest.mark.parametrize("count,period", [(1, 0), (1, 8), (2, 2), (3, 6)])
+def test_short_guarded_waits_match_the_whole_sampling_pattern(count, period):
+    from taichi_forge_runtime._control_policy import _GuardedControlPolicy
+
+    p, v = _GuardedControlPolicy(dense_snapshots=True), Binding()
+    clock = 0
+
+    def batch(start, shift=0):
+        nonlocal clock
+        # The oldest completion is stale even within one measurement.
+        for j in range(count):
+            serial = p.begin(v, "requested", clock)
+            capture = bool(period and (start + j + shift) % period == 0)
+            p.published(serial, capture, clock + 1)
+        p.waited(serial - 1, clock + 1, clock + 9999)
+        p.waited(serial, clock + 1, clock + count * (50 if p.masked else 100))
+        clock += 10_000_000
+        return p.masked
+
+    steps = ((16 + count - 1) // count) * count
+    for i in range(8):
+        assert [batch(j) for j in range(0, steps, count)] == [p._order[i]] * (steps // count)
+    assert p.selected and p.costs == (100, 50)
+    if period:
+        batch(0, shift=1)
+    else:
+        window(p, v, count=2, capture=0)
+    assert not p.selected and not p.costs and not p._short_steps
+    assert not p._short_captures
