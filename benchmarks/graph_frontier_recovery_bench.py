@@ -88,7 +88,7 @@ def main():
         delta = {k: end[k] - start[k] for k in ("delivered", "superseded", "skipped")}
         used = memory.workspace_lane_acquisitions - acquisitions
         rotated = local_captures() - local
-        assert not args.reader or rotated == 0
+        assert rotated <= delta["delivered"] + delta["superseded"]
         assert used + rotated == (length * args.samples if args.reader else delta["delivered"] + delta["superseded"])
         memory = graph.execution_stats().memory
         assert memory.observation_host_readback_bytes == end["delivered"] * (24 if args.entry else 20)

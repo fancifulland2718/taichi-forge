@@ -6053,7 +6053,11 @@ def _ordered_submission_nodes(nodes):
 
 
 def _snapshot_only_dispatches(spec, *, fresh=None):
-    """Find private scalar producers whose only consumers are later snapshots."""
+    """Return elidable producers and separately mark fresh snapshot storage.
+
+    A current reader always keeps its producer. It can share the capture's
+    private frame only when all uses follow an unconditional definition.
+    """
     prove = getattr(_ti_core, "_graph_overwrites_snapshot_scalars", None)
     if prove is None or not spec.fixed_runtime_args:
         return set()
@@ -6069,6 +6073,10 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # Count every occurrence, including opaque readers and repeated bindings.
     # Any observation before a write can expose the previous invocation.
     first_snapshot = {}
+    # A mandatory reader rules out elision, but need not keep the previous
+    # invocation's allocation live. Track first use separately from liveness.
+    first_use = {}
+    non_readers = set()
     uses = {}
     records = []
     for position, node in enumerate(_ordered_submission_nodes(spec.nodes)):
@@ -6080,6 +6088,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             # Never reason about iteration counts here. The complete region,
             # including its condition and every arm, is a potential reader.
             for name in node.recording_runtime_arg_names:
+                non_readers.add(name)
                 uses[name] = uses.get(name, 0) + 1
             continue
         effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
@@ -6097,7 +6106,16 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
         for dispatch, ir in zip(node.recording_dispatches, effects):
             records.append((position, dispatch, ir))
             for arg in dispatch.args:
-                uses[arg.name] = uses.get(arg.name, 0) + 1
+                name = arg.name
+                if name in private:
+                    if name not in first_use:
+                        first_use[name] = dispatch
+                    else:
+                        accesses = [e for e in ir.effects if e.resource == name]
+                        if (ir.opaque or not accesses or first_use[name] is dispatch
+                                or any(not e.runtime_bound or e.access != GraphAccess.READ for e in accesses)):
+                            non_readers.add(name)
+                uses[name] = uses.get(name, 0) + 1
 
     # A producer must be the sole remaining use of each destination. Only
     # a proven snapshot-only reader can release its inputs. A second writer,
@@ -6112,13 +6130,20 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             and not ir.opaque
             and all(effect.runtime_bound for effect in ir.effects)
             and all(effect == "atomic" for effect in ir.side_effects)
-            and all(
-                uses.get(name) == 1 and (name not in first_snapshot or first_snapshot[name] > position)
-                for name in outputs
-            )
+            and all(first_snapshot.get(name, position + 1) > position for name in outputs)
         ):
+            optional = all(uses.get(name) == 1 for name in outputs)
+            # Only ordinary downstream reads may share a slot-local frame.
+            # The whole set of private scalars must qualify at admission.
+            rotate = (
+                not optional and fresh is not None and spec.structured_control_count == 1
+                and not outputs & non_readers and all(first_use.get(name) is dispatch for name in outputs)
+            )
             indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
-            if prove(dispatch.kernel, indices):
+            overwritten = (rotate or optional) and prove(dispatch.kernel, indices)
+            if overwritten and rotate:
+                fresh.update(outputs)
+            if overwritten and optional:
                 candidates[id(dispatch)] = outputs
                 for arg in dispatch.args:
                     if arg.name in private and arg.name not in outputs:
@@ -14449,7 +14474,7 @@ class _GraphExecutable:
 
     def prepare_probe_region(self):
         # Joining commands does not authorize elision or rotating storage.
-        # Live readers keep their original arguments and reservations.
+        # A separate first-use proof covers the whole private frame.
         spec = self.spec
         if (
             not self._cuda_submission_regions
@@ -20674,7 +20699,7 @@ class Graph:
         # private value. Rotation requires a fresh definition for every one.
         eligible_probes = (
             bounded_snapshots
-            and self._optional_snapshot_workspace
+            and (self._optional_snapshot_workspace or self._contains_structured_control_value)
             and self._instance._exclusive_internal_storage
             and self._spec._fresh_snapshot_outputs == self._spec.fixed_runtime_args.keys()
         )
@@ -21577,23 +21602,21 @@ class Graph:
                 # the workspace. A payload with no references to that storage
                 # must leave an earlier capture's lease and fence untouched.
                 idle = observations == "requested" and not self._latest_samples.request_pending
-                optional_workspace = (
-                    self._optional_snapshot_workspace
-                    and workspace_lane is None
-                    and not telemetry_enabled
-                )
+                automatic_lane = workspace_lane is None and not telemetry_enabled
+                optional_workspace = automatic_lane and self._optional_snapshot_workspace
                 # Lossless rotation is qualified for structured control.
                 # Straight replay keeps its canonical exact lease. Acquire
                 # the slot first: if the ring is full, preserve the oldest
                 # result before reusing any address. Only displays may skip.
-                exact_probe = (
-                    observations is True
-                    and self._slot_local_probes
-                    and self._contains_structured_control_value
-                    and admission is None
-                    and wait_mode == "default"
+                rotate_capture = (
+                    automatic_lane and self._slot_local_probes
+                    and admission is None and wait_mode == "default"
                 )
-                early_slot = optional_workspace and not idle and (latest or exact_probe)
+                exact_probe = observations is True and rotate_capture and self._contains_structured_control_value
+                # A captured frame can own fresh scratch through the last
+                # current-step read. Without a slot, mandatory producers
+                # still execute with the ordinary exclusive reservation.
+                early_slot = exact_probe or (latest and not idle and (optional_workspace or rotate_capture))
                 if early_slot:
                     observation_lease = self._instance.acquire_observation_lease(latest=latest)
                 skip_workspace = optional_workspace and (

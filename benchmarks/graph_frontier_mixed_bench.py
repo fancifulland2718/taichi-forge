@@ -16,7 +16,7 @@ from time import perf_counter_ns
 import numpy as np
 import taichi_forge as ti
 
-from graph_frontier_bench import build, check_entry, kernels, reference
+from graph_frontier_bench import build, check_entry, kernels, local_probe_count, reference
 
 
 def window(case, mode, length):
@@ -172,7 +172,8 @@ def main():
         assert m.observation_materializations == steps
         assert m.observation_arena_slots <= m.observation_arena_capacity
         if mode.startswith("reader"):
-            assert m.workspace_lane_acquisitions == steps
+            row["local"] = local_probe_count(graph)
+            assert m.workspace_lane_acquisitions + row["local"] == steps
         row.update(submit_us=float(np.median(samples[:, 0])), tail_us=float(np.median(samples[:, 1])),
                    read_us=float(np.median(samples[:, 2])), p50_us=float(np.median(samples[:, 3])),
                    p95_us=float(np.percentile(samples[:, 3], 95)), mean_us=float(samples[:, 3].mean()),

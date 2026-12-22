@@ -367,12 +367,18 @@ def test_control_probe_rotates_only_complete_private_chains(monkeypatch):
             assert graph.poll_observations().values["sample"] == dict(score=total**2, counter=depth)
             assert args["result"][None] == 11 * depth + (total if reader else 0)
             assert args["saved"][None] == depth + 1
-            assert fence.waits == int(reader)
-            if not reader:
-                assert instance._exclusive_internal_completion is fence
-                assert sorted(value[None] for value in instance._fixed_runtime_args.values()) == [5, 25]
+            # The current reader consumes the new frame, without touching
+            # the canonical one. It still makes measure mandatory on idle.
+            assert fence.waits == 0
+            assert instance._exclusive_internal_completion is fence
+            assert sorted(value[None] for value in instance._fixed_runtime_args.values()) == [5, 25]
         assert held.observations()["sample"] == dict(score=25, counter=2)
-        assert graph.execution_stats().memory.workspace_lane_acquisitions == (5 if reader else 1)
+        assert graph.execution_stats().memory.workspace_lane_acquisitions == 1
+        args["limit"].fill(1)
+        graph.submit(bound, observations=False).wait()
+        assert fence.waits == int(reader)
+        assert args["result"][None] == 11 + (3 if reader else 0)
+        assert graph.execution_stats().memory.workspace_lane_acquisitions == 1 + int(reader)
         graph.close()
 
 
@@ -641,4 +647,113 @@ def test_exact_probe_uses_free_slots_before_waiting_for_a_private_chain(monkeypa
     assert third.observations()["sample"] == dict(score=1, counter=0)
     assert first.observations()["sample"] == dict(score=9, counter=1)
     assert graph.execution_stats().memory.observation_arena_slots == 3
+    graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_current_reader_keeps_its_producer_after_slot_pressure(monkeypatch):
+    class Busy:
+        waits = 0
+
+        def done(self):
+            return bool(self.waits)
+
+        def wait(self):
+            self.waits += 1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    graph, args = build(mixed=True, current_reader=True)
+    assert graph._slot_local_probes and not graph._optional_snapshot_workspace
+    bound = graph.bind(args)
+    args["limit"].fill(1)
+    first = graph.submit(bound)
+    first.wait()
+    instance = graph._instance
+    busy = instance._exclusive_internal_completion = Busy()
+    # A failed scratch allocation must not consume demand, leak the
+    # reserved slot, or publish this step's mandatory side effect.
+    from taichi_forge.graph import _graph
+
+    def fail(*args):
+        raise MemoryError("slot allocation failed")
+
+    args["limit"].fill(7)
+    graph.request_observation()
+    with monkeypatch.context() as patch:
+        patch.setattr(_graph, "_materialize_graph_internal_bindings", fail)
+        with pytest.raises(MemoryError, match="slot allocation failed"):
+            graph.submit(bound, observations="requested")
+    assert graph.latest_observation_stats()["request_pending"]
+    assert args["result"][None] == 14
+    assert instance._exclusive_internal_completion is busy and not busy.waits
+    second = graph.submit(bound)
+    second.wait()
+    assert second._observation._slot["probe_bytes"] == 4
+    assert not busy.waits and instance._exclusive_internal_completion is busy
+    assert args["result"][None] == 53
+    # No free slot. Skip the display only, wait for canonical storage
+    # and save the new reduction even on a zero-trip loop.
+    args["limit"].fill(0)
+    graph.submit(bound, observations="requested").wait()
+    assert busy.waits == 1 and args["result"][None] == 1
+    stats = graph.latest_observation_stats()
+    assert stats["request_pending"] and stats["skipped"] == 1
+    assert second.observations()["sample"] == dict(total=9, counter=4)
+    args["limit"].fill(3)
+    graph.submit(bound, observations="requested").wait()
+    assert args["result"][None] == 40
+    assert graph.poll_observations().values["sample"] == dict(total=7, counter=3)
+    assert first.observations()["sample"] == dict(total=3, counter=1)
+    assert graph.execution_stats().memory.observation_arena_slots == 2
+    graph.close()
+
+
+@pytest.mark.parametrize("case", ["accumulate", "previous", "write", "alias"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_current_reader_requires_one_fresh_definition(monkeypatch, case):
+    @ti.kernel
+    def add(x: V, total: S):
+        total[None] += x[0]
+
+    @ti.kernel
+    def copy(source: S, dest: S):
+        dest[None] = source[None]
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    builder = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    counter, limit, predicate, result = (
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("counter", "limit", "predicate", "result")
+    )
+    total = builder.private_ndarray("total", ti.i32, ())
+    builder.dispatch(initialize, x, counter)
+    condition, body = builder.create_sequential(), builder.create_sequential()
+    condition.dispatch(evaluate, counter, limit, predicate)
+    body.dispatch(advance, x, counter)
+    builder.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=4,
+                       control_inputs=(counter, limit), carried_state=(x, counter), name="produce")
+    if case == "previous":
+        builder.observe(total, name="before")
+    builder.dispatch(add if case == "accumulate" else measure, x, total)
+    builder.observe(total, name="after")
+    if case == "write":
+        builder.dispatch(add, x, total)
+    if case == "alias":
+        builder.dispatch(copy, total, total)
+    builder.dispatch(copy, total, result)
+    graph = builder.compile()
+    assert not graph._slot_local_probes and not graph._optional_snapshot_workspace
+    data = {k: ti.ndarray(ti.i32, shape=()) for k in ("counter", "limit", "predicate", "result")}
+    data["x"] = ti.ndarray(ti.i32, shape=2)
+    data["limit"].fill(2)
+    graph._instance._fixed_runtime_args["total"].fill(10)
+    bound = graph.bind(data)
+    tickets = [graph.submit(bound) for _ in range(3)]
+    for i, ticket in reversed(list(enumerate(tickets))):
+        values = ticket.observations()
+        assert values["after"]["total"] == (12 + 2 * i if case == "accumulate" else 3)
+        if case == "previous":
+            assert values["before"]["total"] == (10 if i == 0 else 3)
+    assert data["result"][None] == {"accumulate": 16, "write": 5}.get(case, 3)
     graph.close()
