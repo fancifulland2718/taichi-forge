@@ -7020,7 +7020,8 @@ def second() -> ti.i32:
         assert code.host.second() == 11
 
 
-def test_package_host_allocation_family_does_not_nest_source_choices(monkeypatch):
+@pytest.mark.parametrize("expressions", [600, 7, 1])
+def test_package_host_allocation_family_does_not_nest_source_choices(monkeypatch, expressions):
     from types import SimpleNamespace
     from taichi_forge.aot._package import _host_projection
     from taichi_forge_runtime.aot import _package as runtime_package
@@ -7032,9 +7033,10 @@ def test_package_host_allocation_family_does_not_nest_source_choices(monkeypatch
     tree._package_input_families = {"Model": families}
     tree._package_factory_declarations = []
     schemas = {f"Source{i}": {"values": dict(kind="dense_field", allocation=[site.lineno, site.col_offset],
-                                             dimension_sources={"n": f"self.n{i}"})} for i in range(600)}
-    source, _, _ = _host_projection(module, tree, lambda node: None, schemas, [], {},
-                                    module, set(), False, {}, None)
+                                             dimension_sources={"n": f"self.n{i % expressions}"})} for i in range(600)}
+    source, _, _, _ = _host_projection(module, tree, lambda node: None, schemas, [], {},
+                                       module, set(), False, {}, None)
+    assert source.count("_forge_package_runtime.field(") == expressions
     calls = []
     runtime = SimpleNamespace(
         managed_class=lambda cls: cls,
@@ -7047,7 +7049,7 @@ def test_package_host_allocation_family_does_not_nest_source_choices(monkeypatch
     for index in (0, 299, 599):
         owner = namespace["Model"]()
         owner.selected = families[index]["owner"]
-        setattr(owner, f"n{index}", index + 3)
+        setattr(owner, f"n{index % expressions}", index + 3)
         owner.allocate()
         assert owner.values == index + 3
         assert calls[-1] == (owner.selected, "values", {"n": index + 3})

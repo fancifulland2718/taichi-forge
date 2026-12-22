@@ -736,6 +736,32 @@ def field_allocation(owner_key, name, schema, dimensions):
     )
 
 
+def field_allocation_cases(node, name, dimensions, choices):
+    """Share identical Host expressions while passing the exact selected owner."""
+    selected = "_forge_package_allocation_owner"
+    groups = {}
+    for owner, schema in choices:
+        allocation = field_allocation(owner, name, schema, dimensions)
+        # Compare the entire call, including checks and keyword expressions.
+        # The first argument alone comes from the validated match subject.
+        allocation.args[0] = ast.Name(selected, ast.Load())
+        owners, _ = groups.setdefault(ast.dump(allocation), ([], allocation))
+        owners.append(owner)
+
+    cases = []
+    for owners, allocation in groups.values():
+        patterns = [ast.MatchValue(ast.Constant(owner)) for owner in owners]
+        if len(owners) == 1:
+            pattern = patterns[0]
+            allocation.args[0] = ast.Constant(owners[0])
+        else:
+            pattern = ast.MatchAs(ast.MatchOr(patterns), selected)
+        assignment = copy.copy(node)
+        assignment.value = allocation
+        cases.append(ast.match_case(pattern, None, [assignment]))
+    return cases
+
+
 def _field_group_dimensions(fields, schema):
     sources = {key: expression for item in fields for key, expression in item["dimension_sources"].items()}
     dimensions = sorted(sources)

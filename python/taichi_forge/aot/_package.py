@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 from taichi_forge.tools._compiled_host import decorator_resolver
 from ._package_types import qualified_kind, resolve_type, type_expression, type_spec
-from ._package_fields import HostFieldDimensions, field_declarations, field_allocation
+from ._package_fields import HostFieldDimensions, field_declarations, field_allocation, field_allocation_cases
 from ._package_factories import reuse_factory_sources
 from ._package_function_inputs import reuse_declaration_syntax
 from ._package_host_source import ProjectedHost, entry_slot, host_source_index
@@ -956,18 +956,11 @@ def _host_projection(
                     if not variants:
                         _fail(module, node, "Cooperative allocation has no concrete resource contract")
                 if variants:
-                    cases = []
-                    for variant in variants:
-                        identity = variant["owner"]
-                        allocation = field_allocation(
-                            identity,
-                            target.attr,
-                            variant["schema"] if "schema" in variant else context_schemas[identity.rpartition(".")[2]],
-                            self.field_dimensions,
-                        )
-                        assignment = copy.copy(node)
-                        assignment.value = allocation
-                        cases.append(ast.match_case(ast.MatchValue(ast.Constant(identity)), None, [assignment]))
+                    choices = (
+                        (v["owner"], v["schema"] if "schema" in v else context_schemas[v["owner"].rpartition(".")[2]])
+                        for v in variants
+                    )
+                    cases = field_allocation_cases(node, target.attr, self.field_dimensions, choices)
                     cases.append(ast.match_case(ast.MatchAs(), None, [ast.Raise(
                         ast.Call(ast.Name("ValueError", ast.Load()),
                                  [ast.Constant("Selected owner contract has no allocation for " + target.attr)], []), None
