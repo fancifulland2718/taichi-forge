@@ -734,3 +734,103 @@ def test_saved_hook_cannot_redirect_a_custom_workspace_alias():
                 torch.testing.assert_close(grad, torch.full_like(x, expected))
             ti.interop.launch_torch_batch(write)
             torch.testing.assert_close(x, torch.full_like(x, 9))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_deferred_owner_version_survives_foreign_save_and_repeated_backward():
+    torch = _torch()
+    bank = torch.arange(96, device="cuda", dtype=torch.float32).reshape(6, 16)
+    w = torch.ones(3, 3, device="cuda", requires_grad=True)
+    worker = torch.cuda.Stream()
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe, torch.cuda.stream(worker):
+        (pending,) = pipe.defer_call(lambda x: torch.from_dlpack(x[1:, 2::2]), bank, rebind_aliases=True)
+        with pipe.access(reads=(pending, w)) as (source, weight):
+            with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+                foreign = torch.from_dlpack(source[1:4, 1::2])
+                loss = (weight * foreign).sum()
+        assert pending.closed and saves.snapshot_bytes == 0
+        with saves.consume(pipeline=pipe):
+            (actual,) = torch.autograd.grad(loss, w, retain_graph=True)
+        torch.testing.assert_close(actual, bank[2:5, 4::4])
+        version = foreign._version
+        bank.add_(7)
+        assert version == foreign._version
+        with pytest.raises(RuntimeError, match="version"), saves.consume(pipeline=pipe):
+            torch.autograd.grad(loss, w)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_foreign_save_releases_unused_rows_and_snapshot_severs_both_versions():
+    torch = _torch()
+
+    @ti.kernel
+    def fill(x: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            x[i] = 13.0
+
+    for copy in (False, True):
+        src = torch.full((64,), 3.0, device="cuda")
+        w = torch.ones(32, device="cuda", requires_grad=True)
+        read = ti.interop.defer_torch_cuda_read(src)
+        with ti.interop.torch_cuda_saved_values(snapshot=(src,) if copy else ()) as saves:
+            with ti.interop.torch_cuda_access(reads=(read,)) as (x,):
+                alias = torch.from_dlpack(x[32:])
+                loss = (w * alias).sum()
+        assert read.closed and saves.snapshot_bytes == (128 if copy else 0)
+        ti.interop.launch_torch_batch([(fill, (src[:32],))])
+        if copy:
+            src.fill_(5)
+            alias.fill_(9)
+        else:
+            with pytest.raises(RuntimeError, match="saved for backward"):
+                ti.interop.launch_torch_batch([(fill, (src[32:],))])
+        with saves.consume():
+            (grad,) = torch.autograd.grad(loss, w)
+        torch.testing.assert_close(grad, torch.full_like(grad, 3))
+        ti.interop.launch_torch_batch([(fill, (src,))])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_nested_foreign_saves_watch_each_owner_and_unwind_after_failure():
+    torch = _torch()
+    for which in range(3):
+        src = torch.full((64,), 2.0, device="cuda")
+        inner = torch.from_dlpack(src[16:])
+        final = torch.from_dlpack(inner[16:])
+        w = torch.ones_like(final, requires_grad=True)
+        with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+            with pytest.raises(LookupError), ti.interop.torch_cuda_access(reads=(src,)):
+                with ti.interop.torch_cuda_access(reads=(inner,)):
+                    loss = (w * final).sum()
+                    raise LookupError("after save")
+        (src, inner, final)[which].add_(1)
+        with pytest.raises(RuntimeError, match="version"), saves.consume():
+            torch.autograd.grad(loss, w)
+        # A subsequent unrelated scope must not inherit either input.
+        with ti.interop.torch_cuda_saved_values() as fresh:
+            ok = (w * final).sum()
+        src.add_(1)
+        with fresh.consume():
+            (grad,) = torch.autograd.grad(ok, w)
+        torch.testing.assert_close(grad, final)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_read_owner_is_watched_only_by_its_own_saves():
+    torch = _torch()
+    stream = torch.cuda.Stream()
+    src = torch.full((64,), 2.0, device="cuda")
+    w = torch.ones_like(src, requires_grad=True)
+    groups = []
+
+    def module(x, scale):
+        with ti.interop.torch_cuda_saved_group(protect=True) as group:
+            groups.append(group)
+            return (torch.from_dlpack(x) * scale).sum()
+
+    with ti.interop.torch_cuda_workers() as workers:
+        loss = workers.apply(stream, module, src, w)
+    src.add_(1)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), pytest.raises(RuntimeError, match="version"), groups[0].consume():
+        torch.autograd.grad(loss, w)

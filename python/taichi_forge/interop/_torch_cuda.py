@@ -196,7 +196,8 @@ class _TorchCudaWorkers:
             self._sources.extend(sources)
             for tensor in inputs:
                 tensor.record_stream(stream)
-            result = operation(*inputs)
+            with _torch_saved._ReadStage(inputs):
+                result = operation(*inputs)
             outputs = result if isinstance(result, tuple) else (result,)
             if not outputs:
                 raise ValueError("Return at least one fresh worker tensor")
@@ -531,8 +532,11 @@ def _torch_access(tensors, reads, writes, *, backward=False):
     if deferred:
         order = _consume_deferred(order, deferred)
     if declared and not backward:
-        with _torch_saved.external_access(sources, targets), order:
+        with _torch_saved.external_access(sources, targets), order, _torch_saved._ReadStage(sources):
             yield resolved if converted else None
+    elif deferred:
+        with order, _torch_saved._ReadStage(tuple(item.tensor for item in deferred)):
+            yield resolved
     else:
         with order:
             yield resolved if converted else None
@@ -1351,7 +1355,8 @@ class _TorchCudaPipeline:
                                 self._loans[stream.cuda_stream, lo, hi, write] = storage
                 self._active_access = stream, ranges, reads, writes, origins
                 try:
-                    yield device, ranges, reads + writes if converted else None
+                    with _torch_saved._ReadStage(reads):
+                        yield device, ranges, reads + writes if converted else None
                 finally:
                     self._active_access = None
 

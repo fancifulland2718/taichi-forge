@@ -199,6 +199,7 @@ def _workspace_error(workspaces):
 
 class _Packed:
     workspaces = ()
+    read_versions = ()
 
     def __init__(self, tensor, bounds):
         self.tensor = tensor
@@ -214,6 +215,9 @@ class _Packed:
             if error:
                 del self
                 raise RuntimeError(error)
+        if self.read_versions and any(t._version != version for t, version in self.read_versions):
+            del self
+            raise RuntimeError("Declared CUDA input changed version after the forward pass")
         if self.tensor._version != self.version:
             del self
             raise RuntimeError("Torch tensor saved for backward changed version after the forward pass")
@@ -223,6 +227,41 @@ class _Packed:
 # Mirror the thread-local lifetime of Torch save hooks. Collect actual
 # packs rather than child scopes, which may start earlier or end later.
 _collectors = local()
+
+
+class _ReadStage:
+    """One nestable set of declared inputs, indexed only if a save needs it."""
+
+    def __init__(self, tensors):
+        self.tensors = tensors
+        self.ranges = None
+
+    def __enter__(self):
+        self.previous = getattr(_collectors, "reads", ())
+        _collectors.reads = (*self.previous, self)
+
+    def __exit__(self, *exc):
+        _collectors.reads = self.previous
+        del self.previous, self.tensors, self.ranges
+
+
+def _read_versions(value, bounds):
+    # A DLPack round trip can give an actual save an independent version
+    # counter. Watch the declared inputs as well as the saved wrapper. This
+    # is a conservative conflict check, never a proof of view ownership.
+    lo, hi = bounds
+    owners = {}
+    for stage in _collectors.reads:
+        if stage.ranges is None:
+            stage.ranges = tuple((source, *span(source)) for source in stage.tensors)
+        for source, start, end in stage.ranges:
+            if source is value or lo >= end or start >= hi or source.device != value.device:
+                continue
+            if source.is_inference():
+                raise ValueError("An input overlapping a CUDA save needs a version counter or an explicit snapshot")
+            if id(source) not in owners:
+                owners[id(source)] = (source.detach(), source._version)
+    return tuple(owners.values())
 
 
 @contextmanager
@@ -438,7 +477,12 @@ class SavedValues:
         if copied:
             tensor = tensor.clone()
             bounds = span(tensor)
+        versions = ()
+        if not copied and bounds[0] < bounds[1] and getattr(_collectors, "reads", ()):
+            versions = _read_versions(value, bounds)
         packed = _Packed(tensor, bounds)
+        if versions:
+            packed.read_versions = versions
         if groups and bounds[0] < bounds[1]:
             packed.workspaces = getattr(_collectors, "workspaces", ())
             for workspace in packed.workspaces:
