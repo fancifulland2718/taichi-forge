@@ -240,6 +240,8 @@ def main():
     parser.add_argument("--snapshots", action="store_true", help="Read every pre- and post-publication snapshot")
     parser.add_argument("--mixed", action="store_true",
                         help="Poll the first solve after consuming the other exact records in each batch")
+    parser.add_argument("--dual", action="store_true",
+                        help="Keep every exact solve and independently request a display from each batch")
     parser.add_argument("--rotate-display", action="store_true",
                         help="Move the displayed solve among the first three positions, retaining all other results")
     parser.add_argument("--coverage", action="store_true", help="Save a reduction in both the snapshot and device history")
@@ -253,6 +255,8 @@ def main():
     parser.add_argument("--raw-first", action="store_true",
                         help="Submit the first solve with a dictionary before reusing the binding")
     a = parser.parse_args()
+    if a.dual:
+        a.mixed = True
     if a.rotate_display:
         if a.rounds < 4:
             parser.error("--rotate-display requires at least four solves")
@@ -267,7 +271,7 @@ def main():
         a.snapshots = True
     if a.size < 2 or a.size % 2 or min(a.budget, a.samples, a.rounds) < 1:
         parser.error("use an even size and positive counts")
-    if a.rotate_display:
+    if a.rotate_display and not a.dual:
         import os
 
         if int(os.environ.get("TI_GRAPH_OBSERVATION_SLOTS", "4")) < 3:
@@ -344,7 +348,13 @@ def main():
             g, bound, _ = cases[mode]
             start = perf_counter_ns()
             if a.snapshots:
-                if a.mixed:
+                if a.dual:
+                    tickets = []
+                    for i in range(a.rounds):
+                        if i == before_display:
+                            g.request_observation()
+                        tickets.append(g.submit(bound, observations="exact_and_requested"))
+                elif a.mixed:
                     tickets = [g.submit(bound) for _ in range(before_display)]
                     g.request_observation()
                     display = g.submit(bound, observations="requested")
@@ -364,8 +374,13 @@ def main():
                 decoded = [ticket.observations() for ticket in reversed(tickets)]
                 if a.mixed:
                     sample = g.poll_observations()
-                    assert sample is not None and sample.sequence == display.sequence and sample.index == batch + 1
-                    decoded.insert(a.rounds - before_display - 1, sample.values)
+                    if a.dual:
+                        assert sample is not None and sample.sequence == tickets[before_display].sequence
+                        assert sample.index == batch * a.rounds + before_display + 1
+                        assert sample.values == decoded[a.rounds - before_display - 1]
+                    else:
+                        assert sample is not None and sample.sequence == display.sequence and sample.index == batch + 1
+                        decoded.insert(a.rounds - before_display - 1, sample.values)
             end = perf_counter_ns() if a.snapshots else finished
             times[mode].append(((returned - start) / width / 1e3, (end - start) / width / 1e3,
                                 (finished - returned) / 1e3, (end - finished) / width / 1e3))
@@ -399,6 +414,7 @@ def main():
                 latest = g.latest_observation_stats()
                 assert latest["delivered"] == a.samples and not latest["pending"] and not latest["skipped"]
                 rows[mode]["display"] = latest["delivered"]
+                rows[mode]["exact"] = sampled if a.dual else sampled - a.samples
             if a.coverage:
                 np.testing.assert_array_equal(args["coverage"].to_numpy()[:steps],
                                               [coverage[i % 4] for i in range(steps)])

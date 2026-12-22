@@ -7,6 +7,11 @@ code. Unrolled combines ticket retention with a fixed hand schedule. Auto
 uses the normal requested / exact API and polls only at the end. Reader
 adds a current device consumer to that graph. Run with --only to charge
 each route separately for common kernel compilation.
+
+With --dual, the device writes its own history, every step has an exact
+reader, and the display requests a rotating step from each window. Compare
+the graph mailbox with routing one ticket by hand, including a hand-unrolled
+control graph. Alternate the order of the two host reads.
 """
 import argparse
 import json
@@ -50,28 +55,65 @@ def window(case, mode, length):
                               (end - finished) / steps, (end - start) / steps))
 
 
-def stopped_display(case, start, length, windows, check):
+def dual_window(case, mode, length, batch):
+    graph, bound, _ = case
+    position = batch % length
+    manual = mode != "reader"
+    tickets = []
+    start = perf_counter_ns()
+    for i in range(length):
+        if manual:
+            ticket = graph.submit(bound)
+            if i == position:
+                display = ticket
+        else:
+            if i == position:
+                graph.request_observation()
+            ticket = graph.submit(bound, observations="exact_and_requested")
+        tickets.append(ticket)
+    returned = perf_counter_ns()
+    tickets[-1].wait()
+    finished = perf_counter_ns()
+    if batch % 2:
+        records = [ticket.observations() for ticket in reversed(tickets)]
+    if manual:
+        values = display.observations()
+    else:
+        sample = graph.poll_observations()
+        assert sample is not None and sample.sequence == tickets[position].sequence
+        assert sample.index == batch * length + position + 1
+        values = sample.values
+    if not batch % 2:
+        records = [ticket.observations() for ticket in reversed(tickets)]
+    end = perf_counter_ns()
+    return (values, records, ((returned - start) / length, finished - returned,
+                              (end - finished) / length, (end - start) / length))
+
+
+def stopped_display(case, start, length, windows, check, *, dual=False):
     """Outside timing, change display demand while retaining every exact record."""
     graph, bound, _ = case
     before = graph.execution_stats().memory
-    if length < before.observation_arena_capacity:
+    if not dual and length < before.observation_arena_capacity:
         raise ValueError("--stall needs at least one ring of exact records per window")
     initial = graph.latest_observation_stats()
     observed = None
     captures = 0
     storage = []
     for i in range(windows):
-        step = start + i * (length + 1)
+        step = start + i * (length if dual else length + 1)
         if i % 3 == 0:
             graph.request_observation()
-        display = graph.submit(bound, observations="latest" if i % 3 == 1 else "requested")
+        policy = "latest" if i % 3 == 1 else "requested"
+        display = graph.submit(bound, observations="exact_and_" + policy if dual else policy)
         if i % 3 != 2:
             observed = (step, display.sequence, initial["submitted"] + i + 1)
             captures += 1
-        records = [graph.submit(bound) for _ in range(length)]
+        records = [display] if dual else []
+        records.extend(graph.submit(bound) for _ in range(length - len(records)))
         records[-1].wait()
         for j in reversed(range(length)):
-            check(records[j].observations(), step + j + 1)
+            check(records[j].observations(), step + j + (0 if dual else 1))
         stats = graph.latest_observation_stats()
         assert stats["pending"] == 1 and not stats["request_pending"] and not stats["skipped"]
         assert stats["superseded"] - initial["superseded"] == captures - 1
@@ -86,7 +128,7 @@ def stopped_display(case, start, length, windows, check):
     assert graph.poll_observations() is None
     after = graph.execution_stats().memory
     host = after.observation_host_readback_bytes - before.observation_host_readback_bytes
-    assert host == 24 * (windows * length + captures)
+    assert host == 24 * (windows * length + (0 if dual else captures))
     assert storage[-1][2] == after.persistent_observation_bytes + 24
     return dict(captured=captures, exact=length * windows, last=observed[0], host=host,
                 poll_us=poll_us, residency=storage, remaining=graph.latest_observation_stats()["pending"])
@@ -95,7 +137,7 @@ def stopped_display(case, start, length, windows, check):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
-    parser.add_argument("--rounds", type=int, default=8, help="Exact records after each display")
+    parser.add_argument("--rounds", type=int, default=8, help="Exact records per window, excluding the display step unless --dual")
     parser.add_argument("--samples", type=int, default=96)
     parser.add_argument("--side", type=int, default=128)
     parser.add_argument("--budget", type=int, default=16)
@@ -106,10 +148,16 @@ def main():
     schedules = dict(mixed=[0, 1, 2, 3, 4, 5, 6], short=[0, 3, 4], long=[1, 2, 1])
     parser.add_argument("--schedule", choices=schedules, default="mixed")
     modes = ["eager", "ticket", "auto", "unrolled", "reader", "reader_ticket"]
-    parser.add_argument("--only", choices=modes)
+    parser.add_argument("--dual", action="store_true", help="Also require exact records on display steps")
+    dual_modes = ["reader", "reader_ticket", "reader_unrolled"]
+    parser.add_argument("--only", choices=sorted(set(modes + dual_modes)))
     parser.add_argument("--stall", type=int, default=0,
                         help="Stop polling for N extra windows on --only auto or reader after timing")
     a = parser.parse_args()
+    if a.dual:
+        modes = dual_modes
+    if a.only and a.only not in modes:
+        parser.error(f"--only must be one of {modes} in this configuration")
     if a.stall < 0 or (a.stall and a.only not in ("auto", "reader")):
         parser.error("--stall requires --only auto or reader and a nonnegative count")
     if min(a.rounds, a.samples, a.budget) < 1 or a.side < 4:
@@ -121,7 +169,7 @@ def main():
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
     ops = kernels(a.side, a.device_range)
     cases, times, rows = {}, {}, {}
-    width = a.rounds + 1
+    width = a.rounds if a.dual else a.rounds + 1
     steps = 1 + a.samples * width
     total = steps + len(schedule) + a.stall * width
 
@@ -134,7 +182,7 @@ def main():
 
     for mode in modes:
         start = perf_counter_ns()
-        path = "reader" if mode.startswith("reader") else "unrolled" if mode == "unrolled" else "probe"
+        path = mode if mode in ("unrolled", "reader_unrolled") else "reader" if mode.startswith("reader") else "probe"
         cases[mode] = build(path, ops, a.side, a.budget, schedule, total,
                             maskable=a.adaptive, early_history=not a.late_history, entry=True)
         graph, bound, _ = cases[mode]
@@ -149,9 +197,12 @@ def main():
     for batch in range(a.samples):
         rng.shuffle(modes)
         for mode in modes:
-            display, exact, timing = window(cases[mode], mode, a.rounds)
+            if a.dual:
+                display, exact, timing = dual_window(cases[mode], mode, width, batch)
+            else:
+                display, exact, timing = window(cases[mode], mode, a.rounds)
             times[mode].append(timing)
-            check(display, batch * width + 1)
+            check(display, batch * width + 1 + (batch % width if a.dual else 0))
             for i, values in enumerate(exact):
                 check(values, (batch + 1) * width - i)
             if a.residency and batch + 1 in (1, 12, 60, a.samples // 2, a.samples):
@@ -166,7 +217,7 @@ def main():
         samples = np.asarray(times[mode]) / 1e3
         cold = row["build_ms"] * 1000 + row["first_us"]
         latest = graph.latest_observation_stats()
-        assert latest["delivered"] == (0 if mode in ("ticket", "unrolled", "reader_ticket") else a.samples)
+        assert latest["delivered"] == (0 if mode in ("ticket", "unrolled", "reader_ticket", "reader_unrolled") else a.samples)
         assert not (latest["pending"] or latest["request_pending"] or latest["skipped"])
         assert m.observation_host_readback_bytes == 24 * steps
         assert m.observation_materializations == steps
@@ -179,13 +230,13 @@ def main():
                    p95_us=float(np.percentile(samples[:, 3], 95)), mean_us=float(samples[:, 3].mean()),
                    inclusive_us=float((cold + samples[:, 3].sum() * width) / steps),
                    slots=m.observation_arena_slots, waits=m.internal_storage_waits, slot_waits=m.observation_arena_waits,
-                   known=m.persistent_bytes, display=a.samples, exact=steps - a.samples, host=m.observation_host_readback_bytes,
+                   known=m.persistent_bytes, display=a.samples, exact=steps if a.dual else steps - a.samples, host=m.observation_host_readback_bytes,
                    masked=graph._control_policy.masked_batches if graph._control_policy else None)
         for step in range(steps, steps + len(schedule)):
             check(graph.submit(bound).observations(), step)
             np.testing.assert_array_equal(args["distance"].to_numpy(), refs[step % len(schedule)][1])
         if a.stall:
-            row["stalled"] = stopped_display(cases[mode], steps + len(schedule), a.rounds, a.stall, check)
+            row["stalled"] = stopped_display(cases[mode], steps + len(schedule), a.rounds, a.stall, check, dual=a.dual)
         expected = np.array([refs[i % len(schedule)][0] for i in range(total)])
         if not mode.startswith("reader"):
             expected[:, 3] = -1
