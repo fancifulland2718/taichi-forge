@@ -15,7 +15,9 @@ import numpy as np
 import taichi_forge as ti
 
 from graph_frontier_boundary_bench import measure_batches
-from graph_projected_solve_bench import (DISPLAY_THRESHOLD, S, V, X, measure_coverage, record_coverage, reference)
+from graph_projected_solve_bench import (
+    DISPLAY_THRESHOLD, THRESHOLD, S, V, X, measure_coverage, record_coverage, reference,
+)
 from graph_projected_terminal_bench import record_solve
 from taichi_forge.graph import _graph
 
@@ -94,8 +96,25 @@ def finish(step: S, version: S, sample: ti.types.ndarray(ti.f32, 0), history: V,
     step[None] += 1
 
 
+@ti.kernel
+def fraction(above: S, active: S, share: S):
+    share[None] = (10000 * above[None]) // ti.max(1, active[None])
+
+
+@ti.kernel
+def fused_fraction(field: X, above: S, active: S, share: S):
+    above[None] = 0
+    active[None] = 0
+    for i in field:
+        if field[i] > DISPLAY_THRESHOLD:
+            above[None] += 1
+        if field[i] > THRESHOLD:
+            active[None] += 1
+    share[None] = (10000 * above[None]) // ti.max(1, active[None])
+
+
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
-          shared=None, public_count=False):
+          shared=None, public_count=False, ratio=False, fused=False):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -114,15 +133,25 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         args["events"].fill(0)
 
     def sample_field(stage):
-        if coverage or reader == stage:
+        if not coverage and reader != stage:
+            return
+        if coverage and fused:
+            b.dispatch(fused_fraction, field, above, active, share)
+        else:
             b.dispatch(measure_coverage, field, above, template_args={"threshold": DISPLAY_THRESHOLD})
-            if coverage:
-                b.observe(step, above, name=stage)
-            if reader == stage:
-                b.dispatch(record_coverage, step, above, port("counts", steps))
+            if coverage and ratio:
+                b.dispatch(measure_coverage, field, active, template_args={"threshold": THRESHOLD})
+                b.dispatch(fraction, above, active, share)
+        if coverage:
+            b.observe(step, share if ratio else above, name=stage)
+        if reader == stage:
+            b.dispatch(record_coverage, step, above, port("counts", steps))
 
     if coverage or reader:
         above = port("above") if public_count else b.private_ndarray("above", ti.i32, ())
+    if coverage and ratio:
+        active = b.private_ndarray("active", ti.i32, ())
+        share = b.private_ndarray("share", ti.i32, ())
     sample_field("before")
 
     checked = mode in ("direct", "ordered", "split", "portable")

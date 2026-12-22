@@ -3,6 +3,9 @@
 Observe the same threshold on the persistent field before and after a
 conditional commit. Reuse a single count scalar. --reader requires one
 of these counts in device history even when no display was requested.
+With --ratio display the high count as a fraction of the active count in
+basis points (zero for an empty field). The device reader still needs the
+raw high count. Fused is a guarded pair with a single traversal per count pair.
 Pass multiple modes for randomly interleaved steady-state measurements.
 The _single modes keep the same hand kernels in one graph with private scratch.
 Use one mode per fresh process when comparing setup and first use.
@@ -16,7 +19,7 @@ from unittest.mock import patch
 import numpy as np
 import taichi_forge as ti
 from graph_projected_commit_bench import build
-from graph_projected_solve_bench import DISPLAY_THRESHOLD, reference
+from graph_projected_solve_bench import DISPLAY_THRESHOLD, THRESHOLD, reference
 from taichi_forge.graph import _graph
 
 
@@ -24,12 +27,13 @@ class Case:
     def __init__(self, a, label, loads, steps):
         self.label = label
         self.idle = None
-        manual = label in ("pair", "hand", "guarded", "block")
-        mode = label.removesuffix("_single")
+        manual = label in ("pair", "hand", "guarded", "block", "fused")
+        mode = "guarded" if label == "fused" else label.removesuffix("_single")
         if mode not in ("hand", "guarded", "block"):
             mode = "direct"
         params = (mode, a.size, loads, steps, a.budget)
-        options = dict(reader=a.reader, public_count=manual and bool(a.reader))
+        options = dict(reader=a.reader, public_count=manual and bool(a.reader),
+                       ratio=a.ratio, fused=label == "fused")
         start = perf_counter_ns()
         if label == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
@@ -65,7 +69,7 @@ class Case:
         self.costs.append(((sent - start) / rounds, done - sent, end - done, (end - start) / rounds))
         return snap
 
-    def verify(self, a, timed, refs, fields, expected, events):
+    def verify(self, a, timed, refs, fields, expected, events, counts):
         graphs = [self.g] if self.idle is None else [self.g, self.idle]
         memory = [g.execution_stats().memory for g in graphs]
         stats = self.g.latest_observation_stats()
@@ -96,7 +100,9 @@ class Case:
         np.testing.assert_array_equal(self.data["history"].to_numpy(), [v["read"]["version"] for v in expected])
         np.testing.assert_array_equal(self.data["readings"].to_numpy(), [v["read"]["sample"] for v in expected])
         if a.reader:
-            np.testing.assert_array_equal(self.data["counts"].to_numpy(), [v[a.reader]["above"] for v in expected])
+            np.testing.assert_array_equal(self.data["counts"].to_numpy(), counts)
+        probe = self.g if self.idle is None else self.idle
+        omitted = sum(s.get("snapshot_producer_skips", 0) for s in probe._graph_stats if isinstance(s, dict))
         first = self.costs[0][-1] / 1000
         submit, tail, poll, whole = np.asarray(self.costs[1:]).T / 1000
         print(json.dumps(dict(config=vars(a), label=self.label, build_ms=self.build_ms, first_us=first,
@@ -105,7 +111,7 @@ class Case:
                               p95_us=float(np.percentile(whole, 95)), host=host, counters=counters,
                               inclusive_us=(self.build_ms * 1000 + first + whole.sum() * a.rounds) / timed,
                               storage_waits=sum(m.internal_storage_waits for m in memory),
-                              known=sum(m.persistent_bytes for m in memory), events=events)))
+                              known=sum(m.persistent_bytes for m in memory), omitted=omitted, events=events)))
         for graph in graphs:
             graph.close()
 
@@ -115,7 +121,8 @@ def main():
     p.add_argument("--arch", choices=("vulkan", "cuda"), default="vulkan")
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "retained", "late", "pair", "hand", "guarded", "block",
-                            "hand_single", "guarded_single", "block_single"))
+                            "hand_single", "guarded_single", "block_single", "fused"))
+    p.add_argument("--ratio", action="store_true", help="Display the high fraction of active components")
     p.add_argument("--reader", choices=("before", "after"))
     p.add_argument("--size", type=int, default=4096)
     p.add_argument("--budget", type=int, default=6)
@@ -129,13 +136,19 @@ def main():
         p.error("use an even size and positive counts")
     if {"block", "block_single"}.intersection(a.modes) and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
         p.error("block requires a single full CUDA block")
+    if "fused" in a.modes and not a.ratio:
+        p.error("fused requires --ratio")
+    if a.ratio and a.size > np.iinfo(np.int32).max // 10000:
+        p.error("basis-point conversion must fit in int32")
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
     loads = np.array([-1, 1, 4096, 2.0 ** -10, 0, 2048, 0.5], np.float32)
     refs = [reference(load, a.size, a.budget) for load in loads]
     totals = [int(np.count_nonzero(x > np.float32(DISPLAY_THRESHOLD))) for _, x in refs]
     timed = 1 + a.samples * a.rounds
     steps = timed + len(refs)
-    previous, total = np.full(a.size, -9, np.float32), 0
+    active = [int(np.count_nonzero(x > np.float32(THRESHOLD))) for _, x in refs]
+    previous, total, share = np.full(a.size, -9, np.float32), 0, 0
+    counts = []
     events = [0, 0, 0]
     fields, expected = [], []
     for i in range(steps):
@@ -143,13 +156,16 @@ def main():
         row, x = refs[j]
         code = 2 if loads[j] < 0 else row[2]
         events[code] += 1
-        old = total
+        old, old_share = total, share
         if not code:
             previous, total = x, totals[j]
+            share = (10000 * total) // max(1, active[j])
+        counts.append(old if a.reader == "before" else total)
         fields.append(previous)
         read = dict(step=i, version=-code if code else i, sample=-1.0 if code else float(x[i % a.size]))
-        expected.append(dict(before=dict(step=i, above=old), after=dict(step=i, above=total),
-                             read=read, done=dict(step=i + 1)))
+        before = dict(step=i, share=old_share) if a.ratio else dict(step=i, above=old)
+        after = dict(step=i, share=share) if a.ratio else dict(step=i, above=total)
+        expected.append(dict(before=before, after=after, read=read, done=dict(step=i + 1)))
 
     cases = []
     for mode in a.modes:
@@ -166,7 +182,7 @@ def main():
             if not a.off:
                 assert snap.values == expected[1 + batch * a.rounds + pos]
     for case in cases:
-        case.verify(a, timed, refs, fields, expected, events)
+        case.verify(a, timed, refs, fields, expected, events, counts)
 
 
 if __name__ == "__main__":
