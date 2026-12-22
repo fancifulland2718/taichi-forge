@@ -110,6 +110,43 @@ def make_case(mode, side, budget, schedule, steps):
                  side, budget, schedule, steps, early_history=True, entry=True, after_reached=append)
 
 
+def measure_batches(a, graph, bound, once, check):
+    """Time exact history and one rotating requested display per batch."""
+    costs = []
+    for batch in range(a.samples):
+        position = batch % a.rounds
+        tickets, records = [], []
+        begin = perf_counter_ns()
+        if a.sync:
+            for _ in range(a.rounds):
+                records.append(once())
+            returned = finished = perf_counter_ns()
+            sample = {k: dict(v) for k, v in records[position].items()}
+        else:
+            for i in range(a.rounds):
+                if i == position:
+                    graph.request_observation()
+                tickets.append(graph.submit(bound, observations="exact_and_requested"))
+            returned = perf_counter_ns()
+            tickets[-1].wait()
+            finished = perf_counter_ns()
+            records = [ticket.observations() for ticket in tickets]
+            snapshot = graph.poll_observations()
+            assert snapshot is not None and snapshot.sequence == tickets[position].sequence
+            sample = snapshot.values
+        end = perf_counter_ns()
+        costs.append(((returned - begin) / a.rounds, finished - returned,
+                      (end - finished) / a.rounds, (end - begin) / a.rounds))
+        assert sample == records[position]
+        for i, record in enumerate(records):
+            check(record, 1 + batch * a.rounds + i)
+
+    stats = graph.latest_observation_stats()
+    assert not (stats["skipped"] or stats["pending"] or stats["request_pending"])
+    assert stats["delivered"] == (0 if a.sync else a.samples)
+    return np.asarray(costs).T / 1000
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("auto", "shared", "hand", "unrolled", "portable"), default="auto")
@@ -158,38 +195,7 @@ def main():
     first = once()
     warm = perf_counter_ns()
     check(first, 0)
-    costs = []
-    for batch in range(a.samples):
-        position = batch % a.rounds
-        tickets, records = [], []
-        begin = perf_counter_ns()
-        if a.sync:
-            for _ in range(a.rounds):
-                records.append(once())
-            returned = finished = perf_counter_ns()
-            sample = {k: dict(v) for k, v in records[position].items()}
-        else:
-            for i in range(a.rounds):
-                if i == position:
-                    graph.request_observation()
-                tickets.append(graph.submit(bound, observations="exact_and_requested"))
-            returned = perf_counter_ns()
-            tickets[-1].wait()
-            finished = perf_counter_ns()
-            records = [ticket.observations() for ticket in tickets]
-            snapshot = graph.poll_observations()
-            assert snapshot is not None and snapshot.sequence == tickets[position].sequence
-            sample = snapshot.values
-        end = perf_counter_ns()
-        costs.append(((returned - begin) / a.rounds, finished - returned,
-                      (end - finished) / a.rounds, (end - begin) / a.rounds))
-        assert sample == records[position]
-        for i, record in enumerate(records):
-            check(record, 1 + batch * a.rounds + i)
-
-    stats = graph.latest_observation_stats()
-    assert not (stats["skipped"] or stats["pending"] or stats["request_pending"])
-    assert stats["delivered"] == (0 if a.sync else a.samples)
+    submit, tail, read, whole = measure_batches(a, graph, bound, once, check)
     m = graph.execution_stats().memory
     assert m.observation_host_readback_bytes == 32 * (timed + 1)
     # Isolate accounting from timings. Host selection reads are distinct
@@ -205,7 +211,6 @@ def main():
     assert args["generation"][None] == steps and args["length"][None] == -1
     np.testing.assert_array_equal(args["lengths"].to_numpy(), [lengths[i % n] for i in range(steps)])
     np.testing.assert_array_equal(args["history"].to_numpy().reshape(-1, 4), [refs[i % n][0] for i in range(steps)])
-    submit, tail, read, whole = np.asarray(costs).T / 1000
     print(json.dumps(dict(config=vars(a), build_ms=(ready - start) / 1e6, first_us=(warm - ready) / 1e3,
                           submit_us=None if a.sync else float(np.median(submit)),
                           tail_us=None if a.sync else float(np.median(tail)),
