@@ -67,6 +67,7 @@ def capabilities():
         "pipeline_publish": True,
         "deferred_results": True,
         "pipeline_write_status": True,
+        "shared_pipeline_order": True,
         "deferred_read_overlap": True,
         "backward_writes": True,
         "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
@@ -860,38 +861,59 @@ def _covers_result(source, result):
     return source.data_ptr() == result.data_ptr() and axes(source) == axes(result)
 
 
+class _PipelineOrder:
+    """Ordering shared only by explicitly cooperating pipeline scopes."""
+
+    def __init__(self):
+        self.users = 0
+        self.busy = False
+        self.sequence = -1
+        self.next_sweep = 32
+        self.seen = {}
+        self.history = {}
+        self.loans = {}
+        self.tails = {}
+
+    def enter(self, default):
+        # The new owner's preceding work joins the default stream before
+        # this call. Even a worker used by an older scope needs this fence.
+        event = default.record_event()
+        self.sequence += 1
+        self.start = (self.sequence, event)
+        self.users += 1
+
+
 class _TorchCudaPipeline:
     """Track stage events, byte ranges and outstanding foreign storage loans."""
 
-    def __init__(self, owner, default, allow_strided):
+    def __init__(self, owner, default, allow_strided, share=None):
         self._allow_strided = allow_strided
         self._owner = owner
         self._thread = get_ident()
         self._generation = impl.runtime_generation()
         self._default = default
-        self._start = (0, default.record_event())
-        self._sequence = 0
-        self._seen = {}
-        self._history = {}
-        self._loans = {}
-        self._tails = {}
-        self._busy = False
+        self._order = order = _PipelineOrder() if share is None else share._order
+        order.enter(default)
+        self._seen = order.seen
+        self._history = order.history
+        self._loans = order.loans
+        self._tails = order.tails
         self._active_access = None
 
     def _check_submission(self):
         if self._thread != get_ident() or self._generation != impl.runtime_generation():
             raise RuntimeError("Torch CUDA pipeline is closed, on another thread or from a previous runtime")
-        if self._busy:
+        if self._order.busy:
             raise RuntimeError("Cannot submit nested stages to a Torch CUDA pipeline")
 
     @contextmanager
     def _submission(self):
         self._check_submission()
-        self._busy = True
+        self._order.busy = True
         try:
             yield
         finally:
-            self._busy = False
+            self._order.busy = False
 
     def _wait(self, stream, dependencies):
         seen = self._seen.setdefault(stream.cuda_stream, {})
@@ -906,18 +928,23 @@ class _TorchCudaPipeline:
         events = dict(self._history.values())
         done = {seq for seq, event in events.items() if event.query()}
         if done:
-            self._history = {span: stamp for span, stamp in self._history.items() if stamp[0] not in done}
-            self._loans = {span: loan for span, loan in self._loans.items() if span in self._history}
+            # Sibling scopes keep references to both dictionaries.
+            for span in [key for key, stamp in self._history.items() if stamp[0] in done]:
+                del self._history[span]
+                self._loans.pop(span, None)
 
     @contextmanager
     def _stage(self, stream, ranges):
-        if self._sequence % 32 == 0 and len(self._history) >= 64:
-            self._retire_completed()
+        order = self._order
+        if order.sequence >= order.next_sweep:
+            order.next_sweep = order.sequence + 32
+            if len(self._history) >= 64:
+                self._retire_completed()
         key = stream.cuda_stream
         default = self._default.cuda_stream
         # A later conflict on a source stream covers earlier ones and the
         # entry fence. Never sample the live stream tail at consumption time.
-        waits = {} if key == default else {default: self._start}
+        waits = {} if key == default else {default: order.start}
         for (src, start, end, written), stamp in self._history.items():
             if src == key or (src in waits and waits[src][0] >= stamp[0]):
                 continue
@@ -930,8 +957,8 @@ class _TorchCudaPipeline:
             yield
         finally:
             # A failed submission can have written part of its output.
-            self._sequence += 1
-            stamp = (self._sequence, stream.record_event())
+            order.sequence += 1
+            stamp = (order.sequence, stream.record_event())
             if key != default:
                 self._tails[key] = stamp
             for lo, hi, write in ranges:
@@ -1151,19 +1178,30 @@ class _TorchCudaPipeline:
     def _close(self):
         self._thread = None
         self._wait(self._default, self._tails)
-        self._history.clear()
+        # This exit returns all work so far, including work from peers.
+        # Other workers still need the history when the next stage enters.
         self._loans.clear()
         self._tails.clear()
+        self._order.users -= 1
+        if not self._order.users:
+            self._history.clear()
+            self._seen.clear()
 
 
 @contextmanager
-def torch_cuda_pipeline(*, allow_strided=False):
+def torch_cuda_pipeline(*, allow_strided=False, share=None):
     """Order a step of strict Forge batches and declared Torch operations.
 
     Bring storage ready on the entering stream. Within the scope use only
     launch_batch, apply and access stages for shared data. Publish fresh
     outputs inside their producing stage for use by later stages. On exit both Forge and
     the entering stream can reuse all results without a host wait.
+
+    Pass share=another_open_pipeline on this thread before exchanging data
+    with it. Both scopes order their declared accesses together. Each entry
+    imports its caller's ready work and each exit joins all stages so far.
+    Keep using checked stages while sharing. Stages cannot nest across these
+    scopes. Use a single pipeline when independent scopes are unnecessary.
 
     Set allow_strided=True for Torch stages that support strided views.
     Track enclosing byte ranges, including gaps. Writes must be provably
@@ -1172,8 +1210,12 @@ def torch_cuda_pipeline(*, allow_strided=False):
     if type(allow_strided) is not bool:
         raise TypeError("allow_strided must be a bool")
     _, _, owner, default = _streams()
+    if share is not None:
+        if not isinstance(share, _TorchCudaPipeline):
+            raise TypeError("Expected an open Torch CUDA pipeline to share ordering")
+        share._check_submission()
     with _handoff(owner, default):
-        pipeline = _TorchCudaPipeline(owner, default, allow_strided)
+        pipeline = _TorchCudaPipeline(owner, default, allow_strided, share)
         try:
             yield pipeline
         finally:
