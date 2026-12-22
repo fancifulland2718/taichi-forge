@@ -11,6 +11,40 @@ from tests import test_utils
 from tests.python.test_aot_component_configuration import _ConfiguredModel, _configured
 
 
+@pytest.mark.parametrize("sort_keys", [False, True])
+def test_repeated_large_section_reads_keep_json_copy_semantics(sort_keys, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import deepcopy
+    from taichi_forge_runtime.aot._component_info import _ContractSections, _SectionSnapshot
+
+    row = {"z": [1, "路径", -0.0], "b": (False, None, 2**70), "a": {"nested": []}}
+    source = {"resources": [row] * 256, "compilation": {"entries": [row] * 256}}
+    sections = _ContractSections(source, sort_keys=sort_keys)
+    expected = json.dumps(source, sort_keys=sort_keys)
+    row["z"].clear()
+    view = sections.view()
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        copies = list(workers.map(lambda _: sections.read(["resources"]), range(8)))
+    copies[0]["resources"][0]["a"]["nested"].append(4)
+    assert not copies[0]["resources"][1]["a"]["nested"]
+    assert not copies[1]["resources"][0]["a"]["nested"]
+    assert type(copies[1]["resources"][0]["b"]) is list
+    assert isinstance(sections._parts["compilation"]._parts["entries"]._data, str)
+    snapshot = sections._parts["resources"]
+    assert isinstance(snapshot._data, bytes)
+    assert len(snapshot._data) < len(json.dumps(copies[1]["resources"]))
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "loads", lambda *_: pytest.fail("reparsed a packed section"))
+        view["resources"][0]["z"].clear()
+        assert sections.read(["resources"]) == copies[1]
+    assert json.dumps(sections.read()) == expected
+    assert json.dumps(deepcopy(sections).read()) == expected
+    assert view["resources"][0]["z"] == [] and view["resources"][1]["z"]
+    assert view["compilation"]["entries"][0]["z"]
+    with pytest.raises(TypeError):
+        _SectionSnapshot(snapshot._data)
+
+
 def test_contract_view_decodes_only_selected_sections(monkeypatch):
     from taichi_forge_runtime.aot._component_info import _ContractSections
 

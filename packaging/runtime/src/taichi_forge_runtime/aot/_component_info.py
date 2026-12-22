@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
+import marshal
 from pathlib import Path
 from urllib.parse import quote
 from zipfile import ZipFile
@@ -223,6 +224,39 @@ def _check_configuration(expected, configuration):
             raise ValueError(f"Component configuration {name!r} requires a different compiled variant")
 
 
+class _SectionSnapshot:
+    """One private snapshot, with a fresh mutable result for each reader."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, value, *, sort_keys=False):
+        self._data = json.dumps(value, sort_keys=sort_keys)
+
+    def read(self):
+        data = self._data
+        if isinstance(data, bytes):
+            # Only bytes created below in this interpreter. Artifact records
+            # always go through JSON, including normalization of repeated
+            # mutable subtrees into independent containers.
+            return marshal.loads(data)
+        result = json.loads(data)
+        if len(data) >= 4096:
+            # Avoid a second retained copy and do no work for unread entries.
+            # Concurrent first readers may independently encode the same
+            # section. Publish one complete immutable value before returning.
+            try:
+                packed = marshal.dumps(result)
+            except (ValueError, OverflowError):
+                return result  # Exceeds the interpreter's encoding limits.
+            if len(packed) < len(data):
+                self._data = packed
+        return result
+
+    def __reduce__(self):
+        # Do not carry interpreter-specific bytes across processes.
+        return type(self), (self.read(),)
+
+
 class _ContractView(Mapping):
     """One reader's section copies, independent of module and device lifetime."""
 
@@ -243,7 +277,7 @@ class _ContractView(Mapping):
         if key in self._copies:
             return self._copies[key]
         part = self._parts[key]
-        value = part.view() if isinstance(part, _ContractSections) else json.loads(part)
+        value = part.view() if isinstance(part, _ContractSections) else part.read()
         return self._copies.setdefault(key, value)
 
 
@@ -259,7 +293,7 @@ class _ContractSections:
             if split_compilation and name == "compilation" and isinstance(value, dict):
                 part = _ContractSections(value, sort_keys=sort_keys, split_compilation=False)
             else:
-                part = json.dumps(value, sort_keys=sort_keys)
+                part = _SectionSnapshot(value, sort_keys=sort_keys)
             self._parts[name] = part
 
     def view(self):
@@ -270,8 +304,7 @@ class _ContractSections:
         result = {}
         for key in selected:
             if key in self._parts:
-                part = self._parts[key]
-                result[key] = part.read() if isinstance(part, _ContractSections) else json.loads(part)
+                result[key] = self._parts[key].read()
         return result
 
 
@@ -287,8 +320,10 @@ class ComponentInfo:
         contract = _read_contract(path, name)
         self._configuration = _configuration(contract)
         self._sections = _ContractSections(contract, sort_keys=True)
-        self._input_sources_json = json.dumps(contract.get("compilation", {}).get("input_sources"))
-        self._sources_json = json.dumps(contract.get("compilation", {}).get("configuration_sources"))
+        # Source queries preserve artifact order, unlike the sorted public contract.
+        compilation = contract.get("compilation", {})
+        self._input_sources = _SectionSnapshot(compilation.get("input_sources"))
+        self._sources = _SectionSnapshot(compilation.get("configuration_sources"))
         self._target = contract["target"]
         self._semantic_key = contract["semantic_key"]
         self._device_requirements = _read_device_requirements(path) if self._target == "vulkan" else None
@@ -319,13 +354,13 @@ class ComponentInfo:
 
     def input_sources(self):
         """Copy input provenance without decoding the compilation entries."""
-        sources = json.loads(self._input_sources_json)
+        sources = self._input_sources.read()
         if sources is None:
             raise ValueError("Artifact has no input source paths; rebuild it to query model provenance")
         return sources
 
     def configuration_sources(self):
-        sources = json.loads(self._sources_json)
+        sources = self._sources.read()
         if sources is None:
             raise ValueError("Artifact has no configuration source paths; rebuild it to query model provenance")
         return sources
