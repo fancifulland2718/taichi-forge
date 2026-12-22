@@ -162,9 +162,10 @@ def test_policy_exclusions_and_explicit_wait(monkeypatch):
     graph.close()
 
 
-@pytest.mark.parametrize("decline", [False, True])
+@pytest.mark.parametrize("route", ["adaptive", "fixed", "decline"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_switch_and_decline_never_repeat_prefix_or_condition(monkeypatch, decline):
+def test_switch_and_decline_never_repeat_prefix_or_condition(monkeypatch, route):
+    decline = route == "decline"
     require_routes()
     graph, args = build()
     policy = graph._control_policy
@@ -178,15 +179,22 @@ def test_switch_and_decline_never_repeat_prefix_or_condition(monkeypatch, declin
 
     monkeypatch.setattr(policy, "begin", trial)
     control = graph._spec.structured_while_roots[0]
-    if decline:
+    if route != "adaptive":
         region = graph._instance._executable._cuda_submission_regions[0]
         original = region.compiled_graph
 
-        class Declined:
+        class RegionalEntry:
             def jit_submit_adaptive_cuda_region_cached(self, config, args, cache, pred, limit, prefix, suffix,
                                                        checks, masked):
-                # An empty repeated span must decline before running the prefix.
                 assert masked
+                if route == "fixed":
+                    # Exercise the original keyword contract independently
+                    # of the adaptive entry and its shared condition handles.
+                    return original.jit_submit_masked_cuda_region_cached(
+                        compile_config=config, args=args, cache=cache, predicate=pred, max_iterations=limit,
+                        prefix_dispatch_count=prefix, suffix_dispatch_count=suffix,
+                    )
+                # An empty repeated span must decline before running the prefix.
                 return original.jit_submit_adaptive_cuda_region_cached(
                     config, args, cache, pred, limit, prefix + control._chunks[1].dispatch_count, suffix,
                     checks, masked,
@@ -195,7 +203,7 @@ def test_switch_and_decline_never_repeat_prefix_or_condition(monkeypatch, declin
             def __getattr__(self, name):
                 return getattr(original, name)
 
-        monkeypatch.setattr(region, "compiled_graph", Declined())
+        monkeypatch.setattr(region, "compiled_graph", RegionalEntry())
     total = 0
     for i, limit in enumerate((0, 2, 8, 12, 1), 1):
         args["limit"].fill(limit)
