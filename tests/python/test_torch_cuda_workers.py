@@ -608,3 +608,114 @@ def test_worker_join_reads_retry_preserves_all_reads_when_a_wait_fails(monkeypat
         workers.join(*results)
     assert len(attempts) == 4
     torch.testing.assert_close(torch.stack(results), torch.full_like(bank, 9))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_forge_input_returns_to_default_independently_of_caller(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["worker_forge_inputs"]
+    default = torch.cuda.default_stream()
+    owner, worker = torch.cuda.Stream(), torch.cuda.Stream()
+    bank = ti.ndarray(ti.f32, 128)
+    alias = ti.interop.torch_cuda_view(bank)
+    alias.fill_(3)
+    recorded, waits = [], []
+    record, wait = torch.cuda.Stream.record_event, torch.cuda.Stream.wait_event
+
+    def trace_record(stream, *args, **kwargs):
+        event = record(stream, *args, **kwargs)
+        if stream == worker:
+            recorded.append(event)
+        return event
+
+    def trace_wait(stream, event):
+        if stream in (owner, default):
+            waits.append((stream, event))
+        wait(stream, event)
+
+    def delayed(x, scale):
+        assert x.data_ptr() == alias.data_ptr()
+        torch.cuda._sleep(2000000)
+        return x * scale
+
+    monkeypatch.setattr(torch.cuda.Stream, "record_event", trace_record)
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", trace_wait)
+    with torch.cuda.stream(owner):
+        scale = torch.full((128,), 2.0, device="cuda")
+        with ti.interop.torch_cuda_workers() as workers:
+            result = workers.apply(worker, delayed, bank, scale)
+            later = workers.apply(worker, torch.neg, scale)
+            with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(bank,)):
+                pytest.fail("native write while worker reads")
+            workers.join(later)
+            assert waits == [(owner, recorded[1])]
+            assert workers.join_reads(alias[32:]) == 1
+            assert waits == [(owner, recorded[1]), (default, recorded[0])]
+            workers.join(result)
+            assert len(waits) == 2
+        with torch.cuda.stream(default):
+            alias.fill_(8)
+        torch.testing.assert_close(result, torch.full_like(result, 6))
+        torch.testing.assert_close(later, -scale)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_native_last_reference_waits_for_join_even_on_error():
+    import gc
+
+    from taichi_forge._lib.utils import ti_python_core as core
+
+    torch = _torch()
+    default = torch.cuda.default_stream()
+    owner, side = torch.cuda.Stream(), torch.cuda.Stream()
+
+    def late(x):
+        torch.cuda._sleep(2000000)
+        return x.square()
+
+    def failed(x):
+        late(x)
+        raise LookupError("partial")
+
+    for caller, worker in ((default, side), (owner, owner), (owner, default), (owner, side)):
+        for error in (True, False):
+            x = ti.ndarray(ti.f32, 8192)
+            ti.interop.torch_cuda_view(x).fill_(5)
+            gc.collect()
+            before = core.query_int64("cuda_async_free_calls")
+            with torch.cuda.stream(caller):
+                with ti.interop.torch_cuda_workers() as workers:
+                    if error:
+                        with pytest.raises(LookupError, match="partial"):
+                            workers.apply(worker, failed, x)
+                    else:
+                        out = workers.apply(worker, late, x)
+                    del x
+                    gc.collect()
+                    assert core.query_int64("cuda_async_free_calls") == before
+                    if not error:
+                        workers.join(out)
+                        assert core.query_int64("cuda_async_free_calls") == before + 1
+                assert core.query_int64("cuda_async_free_calls") == before + 1
+                if not error:
+                    torch.testing.assert_close(out, torch.full_like(out, 25))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_accepts_only_proven_native_inputs_and_fresh_torch_outputs():
+    torch = _torch()
+    stream = torch.cuda.Stream()
+    bank = ti.ndarray(ti.f32, 32)
+    alias = ti.interop.torch_cuda_view(bank)
+    alias.fill_(2)
+    with ti.interop.torch_cuda_workers() as workers:
+        with pytest.raises(TypeError, match="gradients"):
+            workers.apply(stream, torch.neg, ti.ndarray(ti.f32, 32, needs_grad=True))
+        with pytest.raises(ValueError, match="Torch-owned"):
+            workers.apply(stream, torch.add, bank, alias)
+        with pytest.raises(ValueError, match="Torch-owned"):
+            workers.apply(stream, lambda x: x[::2], bank)
+        out = workers.apply(stream, torch.square, bank)
+        with pytest.raises(RuntimeError, match="failed worker"):
+            workers.join_reads(bank)
+    torch.testing.assert_close(out, torch.full_like(out, 4))

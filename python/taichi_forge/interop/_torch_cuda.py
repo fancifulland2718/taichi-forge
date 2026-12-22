@@ -1,6 +1,6 @@
 """Strict borrowing for ordinary CUDA kernels and Torch operations."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache
 from threading import get_ident
 from uuid import UUID
@@ -66,6 +66,7 @@ def capabilities():
         "worker_apply": True,
         "worker_join": True,
         "worker_join_reads": True,
+        "worker_forge_inputs": _can_export(),
         "input_packing": True,
         "string_templates": True,
         "strided_torch_stages": True,
@@ -123,9 +124,10 @@ def _handoff(source, target):
 class _WorkerCall:
     """An apply submission. Failed calls keep their loans until group exit."""
 
-    __slots__ = ("inputs", "reads", "sources", "writes", "outputs", "results", "stream", "event", "index")
+    __slots__ = ("inputs", "reads", "sources", "writes", "outputs", "results", "stream", "event", "index", "native")
 
-    def __init__(self, sources):
+    def __init__(self, sources, native):
+        self.native = native
         self.inputs = ExitStack()
         self.writes = ExitStack()
         self.sources = sources
@@ -137,13 +139,17 @@ class _WorkerCall:
         self.event = None
         self.writes.close()
         self.inputs.close()
+        self.native = ()
 
 
 class _TorchCudaWorkers:
     """Join independent workers at their last declared uses on the caller stream."""
 
-    def __init__(self, owner):
+    def __init__(self, owner, default):
         self._owner = owner
+        self._default = default
+        self._native_events = {}
+        self._native_joined = {}
         self._thread = get_ident()
         self._generation = impl.runtime_generation()
         self._busy = False
@@ -168,9 +174,12 @@ class _TorchCudaWorkers:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("CUDA workers do not support CUDA Graph capture")
 
-    @contextmanager
     def on(self, stream):
         """Submit on this worker. Exit marks the end of its shared accesses."""
+        return self._on(stream, False)
+
+    @contextmanager
+    def _on(self, stream, native):
         import torch
 
         self._check_owner()
@@ -179,27 +188,45 @@ class _TorchCudaWorkers:
             raise TypeError("Expected a Torch CUDA stream on the group's device")
         self._busy = True
         try:
-            if stream == owner:
+            caller_edge = stream != owner
+            # Native allocation, Forge production and retirement are ordered
+            # on the default stream. The caller may be a third stream.
+            native_edge = native and owner != self._default and stream != self._default
+            if not caller_edge and not native_edge:
                 yield
                 return
-            with torch.cuda.stream(stream):
+            with torch.cuda.stream(stream) if caller_edge else nullcontext():
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("CUDA workers do not support CUDA Graph capture")
-                stream.wait_stream(owner)
+                if caller_edge:
+                    stream.wait_stream(owner)
+                if native_edge:
+                    stream.wait_stream(self._default)
                 try:
                     yield
                 finally:
-                    # Snapshot now, not when the group closes. A later use
-                    # of this same stream subsumes its previous completion.
-                    self._events[stream.cuda_stream] = stream.record_event()
+                    # Use the same prefix for both recipients, including on
+                    # partial failure. Later Torch-only work must not extend it.
+                    try:
+                        event = stream.record_event()
+                    except BaseException:
+                        if native:
+                            stream.synchronize()
+                        raise
+                    if caller_edge:
+                        self._events[stream.cuda_stream] = event
+                    if native_edge:
+                        self._native_events[stream.cuda_stream] = event
         finally:
             self._busy = False
 
     def apply(self, stream, operation, *inputs):
         """Submit an independent Torch operation and transfer allocator use.
 
-        Provide ready read-only Torch CUDA tensors. Return one tensor or a
-        nonempty tuple of tensors in fresh Torch storage. Consume results on
+        Provide ready read-only Torch CUDA tensors or exportable Forge
+        ndarrays. The operation receives Torch tensors. Native inputs also
+        return to the Forge default stream. Return one tensor or a nonempty
+        tuple of tensors in fresh Torch storage. Consume results on
         the entering stream after join or group exit. This does not order hidden
         work, preserve values for backward or replace an enclosing pipeline.
         """
@@ -214,20 +241,36 @@ class _TorchCudaWorkers:
                 raise ValueError("Worker operations require Torch-owned storage")
             return _storage_bounds(tensor)
 
-        with self.on(stream):
-            # The access scopes retain tensors and reject checked conflicts
-            # through the join, even if a later submission fails.
-            sources = tuple(storage(tensor) for tensor in inputs)
+        native = any(isinstance(t, _DENSE_ARRAYS) for t in inputs)
+        with self._on(stream, native):
+            # Only an explicit current Forge ndarray proves the allocation's
+            # lifetime and release stream. Never infer it from an address.
+            pins = ()
+            if native:
+                prog, device, _, _ = _streams()
+                resolved, sources, pins = [], [], []
+                for value in inputs:
+                    if isinstance(value, _DENSE_ARRAYS):
+                        value = _export(value, prog, device, torch)
+                        pins.append(value.untyped_storage())
+                        sources.append(_storage_bounds(value))
+                    else:
+                        sources.append(storage(value))
+                    resolved.append(value)
+                inputs = tuple(resolved)
+            else:
+                sources = tuple(storage(tensor) for tensor in inputs)
             if any(self._outputs.overlaps(*bounds) for bounds in sources):
                 raise ValueError("Consume worker results only after group exit or explicit join")
-            call = _WorkerCall(sources)
+            call = _WorkerCall(sources, pins)
             call.reads = call.inputs.enter_context(_torch_saved.external_access(inputs, ()))
             self._read_index = None
             self._calls[call] = None
             for bounds in sources:
                 self._sources.acquire(*bounds)
             for tensor in inputs:
-                tensor.record_stream(stream)
+                if not native or tensor.untyped_storage().resizable():
+                    tensor.record_stream(stream)
             with _torch_saved._ReadStage(inputs):
                 result = operation(*inputs)
             outputs = result if isinstance(result, tuple) else (result,)
@@ -246,7 +289,9 @@ class _TorchCudaWorkers:
             for tensor in outputs:
                 tensor.record_stream(self._owner)
         call.stream = stream.cuda_stream
-        call.event = self._events.get(call.stream)
+        call.event = (
+            self._native_events.get(call.stream) if stream == self._owner and native else self._events.get(call.stream)
+        )
         self._submitted += 1
         call.index = self._submitted
         call.results = outputs
@@ -330,32 +375,58 @@ class _TorchCudaWorkers:
             self._sources.release(*bounds)
         call.sources = call.reads = ()
         call.inputs.close()
+        call.native = ()
 
     def _wait_for_calls(self, selected):
         # Select by submission order, irrespective of result order. An earlier
         # call on a stream already joined still holds its own access guards.
         latest = {}
+        native = {}
         for call in selected:
-            if call.event is None or call.index <= self._joined.get(call.stream, 0):
+            key = call.stream
+            if call.event is None:
                 continue
-            prior = latest.get(call.stream)
-            if prior is None or prior.index < call.index:
-                latest[call.stream] = call
+            if key in self._events and call.index > self._joined.get(key, 0):
+                prior = latest.get(key)
+                if prior is None or prior.index < call.index:
+                    latest[key] = call
+            if call.native and key in self._native_events and call.index > self._native_joined.get(key, 0):
+                prior = native.get(key)
+                if prior is None or prior.index < call.index:
+                    native[key] = call
 
-        # Keep all guards and return edges intact if a wait fails.
+        # Keep all guards and return edges intact if either wait fails.
         for call in latest.values():
             self._owner.wait_event(call.event)
+        for call in native.values():
+            self._default.wait_event(call.event)
         for key, call in latest.items():
             self._joined[key] = call.index
             if self._events[key] is call.event:
                 del self._events[key]
+        for key, call in native.items():
+            self._native_joined[key] = call.index
+            if self._native_events[key] is call.event:
+                del self._native_events[key]
 
     def _close(self):
         self._thread = None
         try:
+            for event in self._native_events.values():
+                self._default.wait_event(event)
             for event in self._events.values():
                 self._owner.wait_event(event)
+        except BaseException:
+            # A failed final return cannot be retried once the group closes.
+            # Drain outstanding native reads before dropping the last lease.
+            if any(call.native for call in self._calls):
+                pending = self._events if self._owner == self._default else self._native_events
+                for event in pending.values():
+                    event.synchronize()
+            raise
         finally:
+            self._native_events.clear()
+            self._native_joined.clear()
             self._events.clear()
             self._pending.clear()
             self._joined.clear()
@@ -378,8 +449,8 @@ def torch_cuda_workers():
     independent read-only Torch calls with fresh results, apply() also
     records allocator use. Neither can discover undeclared work.
     """
-    _, _, owner, _ = _streams()
-    workers = _TorchCudaWorkers(owner)
+    _, _, owner, default = _streams()
+    workers = _TorchCudaWorkers(owner, default)
     try:
         yield workers
     finally:
