@@ -172,13 +172,14 @@ def local_probe_count(graph):
 
 
 def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False, entry=False,
-          after_reached=None, sample_frontier=True, wrap_traversal=None):
+          after_reached=None, sample_frontier=True, wrap_traversal=None, storage=None):
     init, test, expand, advance = ops
     builder = ti.graph.GraphBuilder()
     args = {}
 
     def port(name, length=None):
-        args[name] = ti.ndarray(ti.i32, shape=() if length is None else length)
+        args[name] = (ti.ndarray(ti.i32, shape=() if length is None else length)
+                      if storage is None else storage[name])
         return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=int(length is not None))
 
     plan = port("schedule", len(schedule))
@@ -186,9 +187,10 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
     size = side * side
     distance, queue, counts = port("distance", size), port("queue", size * 2), port("counts", 2)
     history = port("history", steps * 4)
-    args["schedule"].from_numpy(np.array(schedule, np.int32))
-    args["generation"].fill(0)
-    args["history"].fill(-1)
+    if storage is None:
+        args["schedule"].from_numpy(np.array(schedule, np.int32))
+        args["generation"].fill(0)
+        args["history"].fill(-1)
     builder.dispatch(init, plan, generation, distance, queue, counts, depth, active, limit, status)
 
     manual = mode == "manual"
@@ -227,6 +229,7 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
     if early_history:
         # A mandatory writer shares the segment with a sampled reduction.
         builder.dispatch(publish, generation, depth, active, status, history)
+    total = None
     if mode not in ("hand", "control"):
         total = port("total") if mode in ("public", "unrolled", "reader_public", "reader_unrolled") else builder.private_ndarray("total", ti.i32, ())
         builder.dispatch(reached, distance, total)
@@ -235,8 +238,9 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
             builder.observe(generation, depth, active, status, total, *extra, name="display")
         if mode in ("reader", "split_reader", "reader_public", "reader_unrolled"):
             builder.dispatch(save, total, generation, history)
-        if after_reached is not None:
-            after_reached(builder, port, generation, distance, depth, total)
+    # A manually split nonsampling graph still needs its field consumer.
+    if after_reached is not None:
+        after_reached(builder, port, generation, distance, depth, total)
     if early_history:
         builder.dispatch(tick, generation)
     else:

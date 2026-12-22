@@ -77,7 +77,7 @@ def consume(generation: S, version: S, sample: S, log: V):
     sample[None] = -3
 
 
-def make_case(mode, side, budget, schedule, steps):
+def make_case(mode, side, budget, schedule, steps, *, count_consumer="history", storage=None):
     direct = mode in ("direct", "direct_bound")
     field = version = None
 
@@ -114,14 +114,22 @@ def make_case(mode, side, budget, schedule, steps):
             classify_and_commit(builder, port, generation, distance)
         sample = port("sample")
         builder.dispatch(read_current, generation, field, version, sample)
-        builder.observe(generation, version, sample, name="consumer")
+        if count_consumer != "none":
+            builder.observe(generation, version, sample, name="consumer")
         builder.dispatch(consume, generation, version, sample, port("log", 2 * steps))
 
     route = "reader_unrolled" if mode == "unrolled" else "reader"
     if mode == "direct_bound":
         route = "reader_public"
+    if count_consumer == "display":
+        route = {"reader": "probe", "reader_public": "public", "reader_unrolled": "unrolled"}[route]
+    elif count_consumer == "none":
+        route = "hand" if mode == "unrolled" else "control"
+    elif count_consumer != "history":
+        raise ValueError("unknown reached-count consumer")
     return build(route, kernels(side, True), side, budget, schedule, steps,
-                 early_history=True, entry=True, after_reached=append, wrap_traversal=wrap if direct else None)
+                 early_history=True, entry=True, after_reached=append, wrap_traversal=wrap if direct else None,
+                 storage=storage)
 
 
 def main():
