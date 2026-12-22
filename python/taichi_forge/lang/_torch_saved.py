@@ -107,18 +107,27 @@ def check_array(array, kernel=None, slot=None):
             check(span(base), array._runtime_prog, kernel, slot)
 
 
-def check_view(view, prog, kernel, slot):
-    # Managed DLPack views need not expose a user pointer. An opaque
-    # external writable binding cannot prove disjointness. Plain ndarray
-    # projections can conservatively check their whole native owner.
+def check_view(view, prog, kernel=None, slot=None):
+    # A view can project another view. Reachability is relative to the
+    # original allocation, including the producer offset exactly once.
     source = view._source
     while getattr(source, "_is_dense_ndarray_view", False):
         source = source._source
     if isinstance(source, _ti_core._ExternalDenseStorage):
-        if prog.config().arch == _ti_core.Arch.cuda and not read_only(prog, kernel, slot):
-            raise RuntimeError("Cannot exclude aliasing with CUDA values saved for backward")
+        if prog.config().arch != _ti_core.Arch.cuda:
+            return
+        if source.provider != "dlpack":
+            if kernel is None or not read_only(prog, kernel, slot):
+                raise RuntimeError("Cannot exclude aliasing with CUDA values saved for backward")
+            return
+        base = source._cuda_dlpack_base()
     else:
-        check_array(source, kernel, slot)
+        tensor = getattr(source, "_torch_cuda_export", None)
+        if tensor is None:
+            return
+        base = tensor.data_ptr()
+    props = view.descriptor.properties
+    check((base + props["reachable_begin"], base + props["reachable_end"]), prog, kernel, slot)
 
 
 class _Packed:

@@ -179,6 +179,18 @@ class PythonExternalDenseStorage final {
         device_id_(device_id),
         allocation_bytes_(allocation_bytes),
         dlpack_producer_(std::move(dlpack_producer)) {
+    // Snapshot the imported base, not mutable Python tensor metadata. The
+    // descriptor already includes the DLPack offset and any further slicing.
+    if (auto producer = dlpack_producer_.lock())
+      dlpack_base_ = reinterpret_cast<std::uintptr_t>(producer->tensor().data);
+  }
+
+  std::uintptr_t cuda_dlpack_base() const {
+    if (closed_ || program_lifetime_.expired() || dlpack_producer_.expired() ||
+        (device_type_ != python::dlpack_abi::DeviceType::kCuda &&
+         device_type_ != python::dlpack_abi::DeviceType::kCudaManaged))
+      throw py::value_error("Expected a live CUDA DLPack import");
+    return dlpack_base_;
   }
 
   PythonExternalDenseStorage(const PythonExternalDenseStorage &) = delete;
@@ -244,6 +256,7 @@ class PythonExternalDenseStorage final {
   std::int32_t device_id_{0};
   std::uint64_t allocation_bytes_{0};
   std::weak_ptr<DLPackOwner> dlpack_producer_;
+  std::uintptr_t dlpack_base_{0};
   std::atomic<bool> closed_{false};
 };
 
@@ -986,6 +999,7 @@ void export_external_storage_bindings(py::module &m) {
                              &PythonExternalDenseStorage::allocation_bytes)
       .def_property_readonly("closed",
                              &PythonExternalDenseStorage::closed)
+      .def("_cuda_dlpack_base", &PythonExternalDenseStorage::cuda_dlpack_base)
       .def("close", &PythonExternalDenseStorage::close,
            py::call_guard<py::gil_scoped_release>())
       .def("_describe_typed_view", &PythonExternalDenseStorage::describe_typed_view,
