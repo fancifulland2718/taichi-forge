@@ -596,6 +596,92 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
     assert selected["edited"] == selected["clean"] == {digest}
 
 
+def test_rebuild_array_method_after_standalone_edit_once(tmp_path, monkeypatch, capfd):
+    import numpy as np
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
+
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    (src / "fixed.py").write_text("import taichi_forge as ti\n@ti.kernel\ndef fixed(x: ti.f32) -> ti.f32:\n    return x\n")
+    modules = ["forecast", "fixed"]
+
+    def build(label, delta, extra="", directory=cache):
+        (src / "forecast.py").write_text(f"""import taichi_forge as ti
+@ti.func
+def gain(x):
+    return x + {delta}.0
+
+@ti.data_oriented
+class Batch:
+    def __init__(self, n=5):
+        scope = ti.experimental.ResourceScope(self)
+        self.n = n
+        scope.dim("n")
+        scope.values = scope.field(ti.f32, shape=self.n)
+
+    @ti.kernel
+    def step(self, x: ti.types.ndarray(dtype=ti.f32, ndim=1)):
+        for i in self.values:
+            self.values[i] += gain(x[i]){extra}
+
+@ti.kernel
+def peer(x: ti.f32) -> ti.f32:
+    return gain(x)
+""")
+        out = tmp_path / label
+        export_indexed_library(modules, out, source_root=src, arch=["x64"], build_cache=directory,
+                               distribution=dict(name="prediction.engine", default=modules[0], exports=modules))
+        return open_indexed_library(out)
+
+    build("initial", 1)
+    prior = build("relinked", 3)
+    assert json.loads((cache / "unified/latest.json").read_bytes())["produce"]["value_function_emissions"] == 1
+    capfd.readouterr()
+    updated = build("edited", 3, " + 2.0")
+    # The final cache statistics omit failed attempts in a narrower scope.
+    log = capfd.readouterr().err
+    assert log.count("emitted=1") == 1 and "entry scope insufficient" not in log
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["rebuilt_kernel"] == "forecast.Batch.step"
+    assert prior.implementations("forecast.peer") == updated.implementations("forecast.peer")
+    cold = build("clean", 3, " + 2.0", tmp_path / "fresh")
+    assert updated.implementations("forecast.Batch.step") == cold.implementations("forecast.Batch.step")
+    for name in ("edited", "clean"):
+        with Runtime("cpu") as rt, load_package(rt, tmp_path / name) as pkg:
+            engine = pkg.module("forecast")
+            first, second = engine.Batch(), engine.Batch(2)
+            first.step(np.full(5, 7, np.float32))
+            second.step(np.full(2, 4, np.float32))
+            rt.wait()
+            assert (first.values[4], second.values[1], engine.peer(2.0)) == (12, 9, 5)
+
+
+def test_relinked_dependency_proof_requires_the_same_typed_calls():
+    from types import SimpleNamespace
+    from taichi_forge_build._helper_relink import _same_call_dependencies
+
+    def view(**kwargs):
+        row = dict(helper="ops.gain", signature="f32", original="new", selected="new")
+        row.update(kwargs)
+        library = SimpleNamespace(implementations=lambda name, symbol: {symbol: {"calls": [row]}})
+        return SimpleNamespace(library=library, index={"version": 5})
+
+    def entry(version, alias="gain", methods=()):
+        return dict(definition="m.run", symbol="key", dependencies=dict(
+            functions=[[alias, ["ops", "gain", version]]], methods=methods))
+
+    old = view(original="old")
+    left, right = entry("before"), entry("after")
+    assert _same_call_dependencies(old, view(), left, right, set())
+    assert not _same_call_dependencies(view(), view(), left, right, set())
+    for other in (view(signature="i32"), view(helper="other.gain"), view(selected="changed", original="changed")):
+        assert not _same_call_dependencies(old, other, left, right, set())
+    for other in (entry("after", "different"), entry("after", methods=[["f", ["ops", "gain", "after"]]])):
+        assert not _same_call_dependencies(old, view(), left, other, set())
+
+
 def test_rejoining_callers_store_only_the_selected_body(tmp_path):
     import zipfile
 
