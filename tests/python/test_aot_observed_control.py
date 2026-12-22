@@ -738,6 +738,28 @@ def test_prefix_reloads_the_current_bound_and_masks_only_inactive_lanes(tmp_path
                 assert state["starts"].to_numpy().item() == step
                 assert state["checks"].to_numpy().item() == step + total
                 assert state["predicate"].to_numpy().item() == int(limit > 4)
+
+            # Each step consumes the previous publication, even while
+            # a slow display owns the sole snapshot for several steps.
+            state["live"].fill(width)
+            state["limit"].fill(1)
+            held = run.submit(observations=True)
+            for _ in range(6):
+                run.request_observation()
+                ticket = run.submit(observations="requested")
+            ticket.wait()
+            assert run.info["requested"] and run.info["snapshots"]["available"] == 0
+            assert state["live"].to_numpy().item() == width - 7 * 257
+            assert run.read(held) == {"before.live": width, "observation.live": width - 257,
+                                      "observation.counter": 1, "observation.total": total + 1}
+            held.release()
+            with run.submit(observations="requested") as lease:
+                assert run.read(lease) == {"before.live": width - 7 * 257, "observation.live": width - 8 * 257,
+                                           "observation.counter": 1, "observation.total": total + 8}
+            assert not run.info["requested"] and run.info["snapshots"]["available"] == 1
+            for turn in range(8):
+                expected[:max(0, width - turn * 257)] += 1
+            np.testing.assert_array_equal(state["updates"].to_numpy(), expected)
         alias = dict(state, live=state["limit"])
         assert _observations._trial_plan(loaded, "step", base, None, alias) is None
 
