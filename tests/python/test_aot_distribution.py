@@ -478,6 +478,39 @@ def test_publication_needs_complete_input_and_output_proofs(application, tmp_pat
     assert not (tmp_path / "next").exists()
 
 
+def test_child_import_uses_the_export_under_its_public_parent(tmp_path):
+    from taichi_forge_build import export_indexed_library
+
+    src, out = tmp_path / "src", tmp_path / "release"
+    pkg = src / "dist_family"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("from . import work\nfrom .work import apply\n")
+    (pkg / "work.py").write_text("""import taichi_forge as ti
+@ti.kernel
+def apply(x: ti.i32) -> ti.i32:
+    return x + 1
+""")
+    routes = {"dist_family": "dist_family", "dist_family.work": "dist_family.work",
+              "engine.family": "dist_family", "engine.family.work": "dist_family.work"}
+    export_indexed_library(["dist_family"], out, source_root=src, arch=["x64"],
+                           distribution=dict(name="sample", default="engine.family", exports=routes))
+    for direct_first in (False, True):
+        with ExecutionSession(mode="aot", arch="cpu", package_paths=[out]) as session:
+            import dist_family.work as original
+            import engine.family as family
+
+            if direct_first:
+                importlib.import_module("engine.family.work")
+            from engine.family import work
+            direct = importlib.import_module("engine.family.work")
+            assert work is direct is family.work and work is not original
+            assert work.__name__ == work.__spec__.name == "engine.family.work"
+            assert work.apply is original.apply is family.apply
+            assert work.apply(4) == 5
+            assert session.module("engine.family.work") is session.module("dist_family.work")
+        assert routes.keys().isdisjoint(sys.modules)
+
+
 def test_distribution_revocation_and_ownership(application, tmp_path):
     aliases = {"engine.solve": "dist_solver", "engine.core": "dist_internal"}
     cache = tmp_path / "cache"

@@ -161,7 +161,7 @@ class _PackageImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
                 value = getattr(projected, key)
             finally:
                 _hybrid_public_import.reset(token)
-            public = self.session._public_module_name(value)
+            public = self.session._public_module_name(value, parent=module.__name__, attribute=key)
             return importlib.import_module(public) if public else value
 
         module.__doc__ = projected.__doc__
@@ -468,7 +468,7 @@ class ExecutionSession:
                 return package._manifest.get("distribution", {}).get("visibility") == "explicit"
         return False
 
-    def _public_module_name(self, value):
+    def _public_module_name(self, value, *, parent=None, attribute=None):
         if isinstance(value, ModuleType):
             for package in self._packages.values():
                 prefix = package._name + "."
@@ -481,6 +481,13 @@ class ExecutionSession:
                     contract = package._manifest.get("distribution")
                     if contract is not None:
                         routes = contract["exports"]
+                        # An earlier private import can already have attached
+                        # the child to its parent. A from-import must select the
+                        # same public module as importing this exact path first.
+                        if parent is not None:
+                            child = parent + "." + attribute
+                            if routes.get(child) == source:
+                                return child
                         if routes.get(source) != source:
                             return next((k for k, v in routes.items() if v == source), None)
                     return source
