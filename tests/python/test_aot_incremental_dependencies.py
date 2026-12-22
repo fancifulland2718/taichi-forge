@@ -289,9 +289,12 @@ def test_declaration_formula_keeps_operand_kinds_and_requires_real_intrinsics():
     import ast
     from taichi_forge.aot._package_declaration_replay import _formula_binding
 
-    def key(expression, module=ti):
-        node = ast.parse("def bound(x): return " + expression).body[0]
+    def body_key(body, module=ti):
+        node = ast.parse("def bound(x): " + body).body[0]
         return _formula_binding(node, {"ti": module})
+
+    def key(expression, module=ti):
+        return body_key("return " + expression, module)
 
     assert key("x * x") and key("x * x") != key("x + x")
     initial = key("ti.min(x, 1.0)")
@@ -301,6 +304,15 @@ def test_declaration_formula_keeps_operand_kinds_and_requires_real_intrinsics():
     fake = ModuleType("fake")
     fake.min = min
     assert key("ti.min(x, 1.0)", fake) is None
+    local = "t = 0.5 * x; return ti.max(t, 0.0)"
+    assert body_key(local) and body_key(local) == body_key(local.replace("0.5", "0.25"))
+    assert body_key(local) != body_key(local.replace("0.5", "1"))
+    assert body_key(local) != body_key(local.replace("max", "min"))
+    fake.max = max
+    assert body_key(local, fake) is None
+    assert body_key("t = x; t = 2.0; return t") is None
+    assert body_key("t = x * gain; return t") is None
+    assert body_key("t = x[0]; return t") is None
     for other in ("x[0] * 2.0", "ti.static(x + 1.0)", "x * 2.0 + bias", "ti.cast(x + 1, ti.i32)"):
         assert key(other) is None
 

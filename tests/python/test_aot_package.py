@@ -10688,7 +10688,8 @@ def cap(x):
     build("changed", True, changed=True)
 
 
-def test_recorded_caller_removal_uses_published_coefficient(tmp_path, monkeypatch):
+@pytest.mark.parametrize("local", [False, True])
+def test_recorded_caller_removal_uses_published_coefficient(tmp_path, monkeypatch, local):
     src = tmp_path / "src"
     src.mkdir()
     name = "observed_coefficients"
@@ -10700,6 +10701,8 @@ def cap(x):
     return ti.min(x, LIMIT)
 """).replace("ti.i32", "ti.f32").replace("self.update(i)", "self.values[i] += TERM").replace(
         "self.unused[i] += 3", "self.unused[i] += cap(3.0)")
+    if local:
+        source = source.replace("return ti.min(x, LIMIT)", "scaled = x * LIMIT\n    return ti.min(scaled, LIMIT)")
     cache = tmp_path / "cache"
     for label, use, limit in (("seed", False, 1.0), ("add", True, 1.0), ("edit", True, 0.25),
                               ("remove", False, 0.25)):

@@ -90,37 +90,48 @@ def _formula_binding(node, namespace=None, *, exact=False):
     """Match coefficient edits syntactically, then resolve intrinsics in the producer."""
     args = node.args
     if (not args.args or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg or args.defaults
-            or len(node.body) != 1 or not isinstance(node.body[0], ast.Return)):
+            or not node.body or not isinstance(node.body[-1], ast.Return)):
         return None
-    value = node.body[0].value
-    if not isinstance(value, (ast.Call, ast.BinOp, ast.UnaryOp)):
-        return None
-    # Only a single arithmetic expression. Never mask an index, static
-    # condition, type argument, global coefficient or resource access.
-    for term in ast.walk(value):
-        if isinstance(term, ast.Constant) and type(term.value) in (int, float):
-            continue
-        if not isinstance(term, (ast.Name, ast.Load, ast.Attribute, ast.BinOp, ast.UnaryOp,
-                                   ast.operator, ast.unaryop, ast.Call)):
+    value = node.body[-1].value
+    if len(node.body) > 1:
+        from taichi_forge_build._scalar_ops import parameter_expression
+
+        # At selection we have syntax only. The live namespace check below
+        # resolves every call before a declaration can actually be reused.
+        if not parameter_expression(value, {arg.arg for arg in args.args}, node.body[:-1],
+                                    lambda func: isinstance(func, (ast.Name, ast.Attribute))):
             return None
-        elif isinstance(term, ast.Call) and (len(term.args) != 2 or term.keywords):
+    else:
+        if not isinstance(value, (ast.Call, ast.BinOp, ast.UnaryOp)):
             return None
+        # Only a single arithmetic expression. Never mask an index, static
+        # condition, type argument, global coefficient or resource access.
+        for term in ast.walk(value):
+            if isinstance(term, ast.Constant) and type(term.value) in (int, float):
+                continue
+            if not isinstance(term, (ast.Name, ast.Load, ast.Attribute, ast.BinOp, ast.UnaryOp,
+                                       ast.operator, ast.unaryop, ast.Call)):
+                return None
+            elif isinstance(term, ast.Call) and (len(term.args) != 2 or term.keywords):
+                return None
     if namespace is not None:
         from taichi_forge.lang.ast._inline_ir import BOUND_FUNCTIONS, IndependentValueSyntax
 
         proof = IndependentValueSyntax(ast.Module(body=[node], type_ignores=[]), None)
         dependencies = proof.dependency_key(namespace)
         bounds = {id(op) for op in BOUND_FUNCTIONS}
-        if (dependencies is None or any(kind != "call" or key[1] not in bounds for _, kind, key in dependencies)
-                or not proof.locals.issubset(n.id for n in ast.walk(value) if isinstance(n, ast.Name))):
+        if dependencies is None or any(kind != "call" or key[1] not in bounds for _, kind, key in dependencies):
+            return None
+        if len(node.body) == 1 and not proof.locals.issubset(n.id for n in ast.walk(value) if isinstance(n, ast.Name)):
             return None
     try:
         if exact:
             return hashlib.sha256(ast.dump(node).encode()).hexdigest()
         shape = copy.deepcopy(node)
-        for part in ast.walk(shape.body[0].value):
-            if isinstance(part, ast.Constant):
-                part.value = type(part.value)(0)
+        for stmt in shape.body:
+            for part in ast.walk(stmt.value):
+                if isinstance(part, ast.Constant) and type(part.value) in (int, float):
+                    part.value = type(part.value)(0)
         return hashlib.sha256(ast.dump(shape).encode()).hexdigest()
     except RecursionError:
         return None  # Optional proof, never impose a new expression depth limit.
