@@ -19,14 +19,30 @@ class _DenseLayout:
 
     @cached_property
     def flat_children(self):
+        # Only retain the facts needed to copy a whole packed cell, and
+        # only for layouts that need this proof. Preserve child ordinals
+        # when nesting, padding or reordered lanes disqualify a cell.
         layout = json.loads(self.document)
         if layout.get("version") != 1:
             return None
-        nodes = layout["nodes"]
-        children = {}
-        for node in nodes:
-            children.setdefault(node["parent"], []).append(node)
-        return tuple((node, children.get(i, ())) for i, node in enumerate(nodes) if node["parent"] == 0)
+        cells = {}
+        for index, node in enumerate(layout["nodes"]):
+            parent = node["parent"]
+            if parent == 0:
+                cells[index] = (node, [])
+            elif parent in cells:
+                cells[parent][1].append(node)
+
+        def project(cell, leaves):
+            if cell["type"] != 1 or len(cell["shape"]) > 1 or not leaves:
+                return None
+            width, padding = divmod(cell["cell_size"], len(leaves))
+            if padding or any(leaf["type"] != 6 or leaf["offset"] != lane * width
+                              for lane, leaf in enumerate(leaves)):
+                return None
+            return tuple(cell["shape"]), len(leaves), width, cell["offset"]
+
+        return tuple(project(cell, leaves) for cell, leaves in cells.values())
 
 
 class _GroupMemory(_Memory):
@@ -110,14 +126,11 @@ class DenseSNodeGroup:
             child = paths[0][0]
             if paths != [[child, lane] for lane in range(len(paths))]:
                 return None
-            cell, leaves = roots[child]
-            width = _dtype(array.dtype)[2]
-            if (cell["type"] != 1 or tuple(cell["shape"]) != array.shape
-                    or len(leaves) != len(paths) or cell["cell_size"] != len(paths) * width
-                    or any(leaf["type"] != 6 or leaf["offset"] != lane * width
-                           for lane, leaf in enumerate(leaves))):
+            if child < 0 or child >= len(roots) or roots[child] is None:
                 return None
-            offset = cell["offset"]
+            shape, lanes, width, offset = roots[child]
+            if shape != array.shape or lanes != len(paths) or width != _dtype(array.dtype)[2]:
+                return None
             if offset < 0 or not array.nbytes or offset + array.nbytes > self.nbytes:
                 return None
             spans.append((offset, array.nbytes))

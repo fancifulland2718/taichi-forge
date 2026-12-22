@@ -222,6 +222,25 @@ def test_layout_only_dense_groups_match_nested_compiled_trees():
         producer.destroy()
 
 
+def test_flat_dense_projection_preserves_ineligible_child_ordinals():
+    from taichi_forge_runtime.aot._dense_group import _DenseLayout
+
+    nodes = [dict(parent=-1)]
+    for size, offsets in ((12, (0, 4)), (8, (4, 0)), (9, (0, 4)), (8, (0, 4))):
+        parent = len(nodes)
+        nodes.append(dict(type=1, parent=0, shape=[3], cell_size=size, offset=parent * 16))
+        nodes.extend(dict(parent=parent, type=6, offset=offset) for offset in offsets)
+    document = dict(version=1, root_size=192, nodes=nodes)
+    layout = _DenseLayout(json.dumps(document).encode())
+    assert "flat_children" not in vars(layout)
+    cells = layout.flat_children
+    assert cells == (None, None, None, ((3,), 2, 4, 160))
+    assert layout.flat_children is cells
+    assert json.loads(layout.document) == document
+    document["version"] = 2
+    assert _DenseLayout(json.dumps(document).encode()).flat_children is None
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_indexed_host_transfers_preserve_dense_neighbors_and_bounds():
     builder = ti.FieldsBuilder()
