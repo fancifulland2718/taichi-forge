@@ -67,6 +67,7 @@ def capabilities():
         "worker_join": True,
         "worker_join_reads": True,
         "worker_forge_inputs": _can_export(),
+        "worker_forge_out": _can_export(),
         "worker_deferred_reads": True,
         "input_packing": True,
         "string_templates": True,
@@ -221,18 +222,23 @@ class _TorchCudaWorkers:
         finally:
             self._busy = False
 
-    def apply(self, stream, operation, *inputs):
+    def apply(self, stream, operation, *inputs, out=None):
         """Submit an independent Torch operation and transfer allocator use.
 
         Provide ready read-only Torch CUDA tensors or exportable Forge
         ndarrays, directly or via pending reads. The operation receives
         Torch tensors. A pending read is consumed on operation entry. Its
         guard transfers to the group through join, even on partial failure.
-        Native inputs also return to the Forge default stream.
-        Return one tensor or a nonempty
-        tuple of tensors in fresh Torch storage. Consume results on
-        the entering stream after join or group exit. This does not order hidden
-        work, preserve values for backward or replace an enclosing pipeline.
+        Return a tensor or nonempty tuple in fresh Torch storage. To
+        write an existing disjoint Forge array, pass out=array. The
+        operation must write and return its out= tensor unchanged in
+        layout and binding. Join that exact tensor before using the
+        destination. join_reads alone does not publish the write.
+        A failed operation may have modified the destination.
+
+        Native accesses also return to the Forge default stream. Consume
+        results on the entering stream after join or group exit. This does
+        not order hidden work or preserve values for backward.
         """
         import torch
 
@@ -245,8 +251,10 @@ class _TorchCudaWorkers:
                 raise ValueError("Worker operations require Torch-owned storage")
             return _storage_bounds(tensor)
 
-        resolve = any(isinstance(t, _WORKER_INPUTS) for t in inputs)
-        native = resolve and any(_native_source(t) for t in inputs)
+        if out is not None and not isinstance(out, _DENSE_ARRAYS):
+            raise TypeError("Worker out requires a dense Forge ndarray")
+        resolve = out is not None or any(isinstance(t, _WORKER_INPUTS) for t in inputs)
+        native = out is not None or (resolve and any(_native_source(t) for t in inputs))
         with self._on(stream, native):
             pins = deferred = ()
             if resolve:
@@ -266,6 +274,9 @@ class _TorchCudaWorkers:
                         sources.append(storage(value))
                     resolved.append(value)
                 inputs = tuple(resolved)
+                if out is not None:
+                    target = _export(out, prog, device, torch)
+                    pins.append(target.untyped_storage())
             else:
                 sources = tuple(storage(tensor) for tensor in inputs)
             if any(self._outputs.overlaps(*bounds) for bounds in sources):
@@ -273,6 +284,11 @@ class _TorchCudaWorkers:
             call = _WorkerCall(sources, pins)
             call.reads = call.inputs.enter_context(_torch_saved.external_access(inputs, ()))
             try:
+                if out is not None:
+                    # Reserve before dispatch, after acquiring this call's
+                    # reads. Overlapping inputs and independent saves must
+                    # fail before the operation or any ticket consumption.
+                    call.writes.enter_context(_torch_saved.external_access((), (target,)))
                 for tensor in inputs:
                     if not native or tensor.untyped_storage().resizable():
                         tensor.record_stream(stream)
@@ -287,26 +303,44 @@ class _TorchCudaWorkers:
                     self._calls[call] = None
                     for bounds in sources:
                         self._sources.acquire(*bounds)
-                    result = operation(*inputs)
+                    if out is None:
+                        result = operation(*inputs)
+                    else:
+                        result = operation(*inputs, out=target)
             except BaseException:
                 if call not in self._calls:
                     call.close()
                 raise
-            outputs = result if isinstance(result, tuple) else (result,)
-            if not outputs:
-                raise ValueError("Return at least one fresh worker tensor")
-            ranges = tuple(storage(tensor) for tensor in outputs)
-            for tensor, bounds in zip(outputs, ranges):
-                # Even an empty tensor with no overlapping bytes must identify
-                # at most one pending call.
-                if id(tensor) in self._pending or self._sources.overlaps(*bounds) or self._outputs.overlaps(*bounds):
-                    raise ValueError("Worker operations must return fresh storage")
-            call.writes.enter_context(_torch_saved.external_access((), outputs))
+            if out is not None:
+                # _export detaches a distinct handle for each call. An old
+                # result cannot select a new write to the same allocation.
+                base = out._torch_cuda_export
+                if (
+                    result is not target
+                    or target.requires_grad
+                    or target.dtype != base.dtype
+                    or not target.is_set_to(base)
+                    or target.is_conj()
+                    or target.is_neg()
+                ):
+                    raise ValueError("Return the original worker out tensor with unchanged layout and binding")
+                outputs = (target,)
+                ranges = (_storage_bounds(target),)
+            else:
+                outputs = result if isinstance(result, tuple) else (result,)
+                if not outputs:
+                    raise ValueError("Return at least one fresh worker tensor")
+                ranges = tuple(storage(tensor) for tensor in outputs)
+                for tensor, bounds in zip(outputs, ranges):
+                    # Empty tensors still need an unambiguous pending call.
+                    if id(tensor) in self._pending or self._sources.overlaps(*bounds) or self._outputs.overlaps(*bounds):
+                        raise ValueError("Worker operations must return fresh storage")
+                call.writes.enter_context(_torch_saved.external_access((), outputs))
+                for tensor in outputs:
+                    tensor.record_stream(self._owner)
             call.outputs = ranges
             for bounds in ranges:
                 self._outputs.acquire(*bounds)
-            for tensor in outputs:
-                tensor.record_stream(self._owner)
         call.stream = stream.cuda_stream
         call.event = (
             self._native_events.get(call.stream) if stream == self._owner and native else self._events.get(call.stream)
@@ -324,7 +358,8 @@ class _TorchCudaWorkers:
 
         Pass original pending output tensors. Any member selects the whole
         call. Unselected calls retain their guards, even on the same stream.
-        Use the results on the entering stream or pass them to another apply.
+        For out=, join the returned tensor, then pass the original Forge
+        array to a subsequent apply. Use fresh results on the entering stream.
         """
         self._check_owner()
         if not results:

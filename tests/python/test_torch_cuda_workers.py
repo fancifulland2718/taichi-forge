@@ -1151,3 +1151,127 @@ def test_worker_consumes_borrowed_and_fresh_gradients_after_pipeline_exit():
                 upstream.zero_()
             group.join(feedback)
         torch.testing.assert_close(feedback, torch.full_like(feedback, 6))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_writes_forge_slot_without_publishing_at_input_join():
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["worker_forge_out"]
+    owner, side = torch.cuda.Stream(), torch.cuda.Stream()
+    slot = ti.ndarray(ti.f32, 256)
+    alias = ti.interop.torch_cuda_view(slot)
+
+    @ti.kernel
+    def consume(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1)):
+        for i in y:
+            y[i] = x[i] + 1
+
+    def write(x, *, out):
+        assert out.data_ptr() == alias.data_ptr()
+        with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(reads=(slot,)):
+            pytest.fail("unprotected reentrant access")
+        torch.cuda._sleep(2000000)
+        return torch.square(x, out=out)
+
+    with torch.cuda.stream(owner):
+        x = torch.full_like(alias, 3)
+        result = torch.empty_like(x)
+        ticket = ti.interop.defer_torch_cuda_read(x)
+        with ti.interop.torch_cuda_workers() as group:
+            first = group.apply(side, write, ticket, out=slot)
+            assert ticket.closed and first.data_ptr() == alias.data_ptr()
+            assert group.join_reads(slot) == 0
+            assert group.join_reads(x) == 1
+            x.fill_(5)
+            with pytest.raises(RuntimeError, match="active external write"):
+                ti.interop.launch_torch_batch([(consume, (slot, result))])
+            with pytest.raises(RuntimeError, match="active external write"):
+                group.apply(side, torch.square, x, out=slot)
+            with pytest.raises(ValueError, match="original pending"):
+                group.join(alias)
+            group.join(first)
+            ti.interop.launch_torch_batch([(consume, (slot, result))])
+            second = group.apply(side, write, x, out=slot)
+            assert first is not second
+            with pytest.raises(ValueError, match="original pending"):
+                group.join(first)
+            group.join(second)
+            last = group.apply(side, torch.neg, slot)
+        torch.testing.assert_close(result, torch.full_like(result, 10))
+        torch.testing.assert_close(last, torch.full_like(last, -25))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_out_rejects_readers_and_backward_before_dispatch():
+    torch = _torch()
+    side = torch.cuda.Stream()
+    slot = ti.ndarray(ti.f32, 128)
+    alias = ti.interop.torch_cuda_view(slot)
+    alias.fill_(3)
+    w = torch.ones_like(alias, requires_grad=True)
+    ticket = ti.interop.defer_torch_cuda_read(torch.full_like(alias, 5))
+    with ti.interop.torch_cuda_saved_group(protect=True) as saved:
+        loss = (alias * w).sum()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("write should be rejected before dispatch")
+
+    with ti.interop.torch_cuda_workers() as group:
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            group.apply(side, unexpected, ticket, out=slot)
+        assert not ticket.closed
+        with saved.consume():
+            (grad,) = torch.autograd.grad(loss, w)
+        with pytest.raises(RuntimeError, match="reserved"):
+            group.apply(side, unexpected, slot, out=slot)
+        with pytest.raises(TypeError, match="Forge ndarray"):
+            group.apply(side, unexpected, ticket, out=alias)
+        with pytest.raises(TypeError, match="gradients"):
+            group.apply(side, unexpected, ticket, out=ti.ndarray(ti.f32, 128, needs_grad=True))
+        later = ti.interop.defer_torch_cuda_read(slot)
+        with pytest.raises(RuntimeError, match="deferred"):
+            group.apply(side, unexpected, ticket, out=slot)
+        assert not ticket.closed
+        later.close()
+        result = group.apply(side, torch.neg, ticket, out=slot)
+    assert ticket.closed
+    torch.testing.assert_close(grad, torch.full_like(grad, 3))
+    torch.testing.assert_close(result, torch.full_like(result, -5))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_out_failure_keeps_partial_write_until_exit():
+    torch = _torch()
+    side = torch.cuda.Stream()
+    slot = ti.ndarray(ti.f32, (2, 128))
+    alias = ti.interop.torch_cuda_view(slot)
+
+    def partial(t, *, out):
+        torch.cuda._sleep(2000000)
+        out[0].copy_(t[0])
+        raise LookupError("partial write")
+
+    def wrong(t, *, out):
+        out.copy_(t)
+        return out.detach()
+
+    def reshape(t, *, out):
+        return out.transpose_(0, 1)
+
+    for operation, error in ((partial, LookupError), (wrong, ValueError), (reshape, ValueError)):
+        alias.zero_()
+        x = torch.full_like(alias, 7)
+        ticket = ti.interop.defer_torch_cuda_read(x)
+        with ti.interop.torch_cuda_workers() as group:
+            with pytest.raises(error, match="partial write|original worker out"):
+                group.apply(side, operation, ticket, out=slot)
+            assert ticket.closed
+            with pytest.raises(RuntimeError, match="failed worker"):
+                group.join_reads(x)
+            with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(reads=(slot,)):
+                pytest.fail("failed write returned too early")
+        if operation is partial:
+            assert alias[0].eq(7).all() and alias[1].eq(0).all()
+        with ti.interop.torch_cuda_workers() as group:
+            result = group.apply(side, torch.neg, x, out=slot)
+        torch.testing.assert_close(result, -x)
