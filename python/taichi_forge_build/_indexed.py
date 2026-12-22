@@ -54,9 +54,7 @@ def export_result(directory, descriptor, *, files_only):
     else:
         result = reader.unified_document()
     files = dict(result["base"]["files"])
-    for key in descriptor["sections"].values():
-        files["objects/" + key + ".json.z"] = key
-    files["catalog.json"] = descriptor["catalog_sha256"]
+    files.update(reader.index_files())
     result["base"]["files"] = files
     return result
 

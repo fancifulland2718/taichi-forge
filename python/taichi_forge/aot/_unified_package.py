@@ -415,13 +415,10 @@ class _CompressedMembers:
     """Transfer local ZIP records from a verified Forge archive, in new link order."""
 
     def __init__(self, baseline):
+        from taichi_forge_runtime.aot._native_records import record_spans
+
         self.source = baseline
-        self.spans = {}
-        if baseline is not None:
-            end = baseline.start_dir
-            for info in sorted(baseline.infolist(), key=lambda item: item.header_offset, reverse=True):
-                self.spans[info.filename] = (info, end - info.header_offset)
-                end = info.header_offset
+        self.spans = record_spans(baseline) if baseline is not None else {}
 
     @cached_property
     def packed_units(self):

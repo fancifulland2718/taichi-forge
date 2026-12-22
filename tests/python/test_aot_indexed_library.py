@@ -574,3 +574,90 @@ with ExecutionSession(mode="aot", arch="cpu", package_paths=[directory]) as sess
 assert not {"indexed_math", "taichi_forge", "taichi_forge_build"} & sys.modules.keys()
 """
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c", discover, str(path), str(direct)], check=True)
+
+
+def _tree(path):
+    return {p.relative_to(path): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+
+def test_indexed_update_moves_records_and_installs_an_independent_tree(tmp_path, monkeypatch):
+    source, doc = _library(tmp_path)
+    old, new = tmp_path / "old", tmp_path / "new"
+    data = bytes(range(256)) * 2048
+
+    def publish(path, names, host):
+        src = source / "host/__init__.py"
+        src.write_bytes(host)
+        doc["base"]["files"]["host/__init__.py"] = hashlib.sha256(host).hexdigest()
+        archive = source / "code.tcm"
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("unified_llvm.json", json.dumps(dict(entries={"a": "one", "b": "two"})))
+            for key in names:
+                z.writestr(key, data if key in ("left", "right") else key.encode())
+        doc["tcm_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (source / "package.json").write_text(json.dumps(doc))
+        publish_indexed_library(source, path)
+
+    publish(old, ("left", "remove", "right"), b"answer = 1")
+    publish(new, ("right", "a-longer-name", "left"), b"answer = 2")
+    expected = _tree(new)
+    installed = tmp_path / "installed"
+    packet = tmp_path / "update"
+    monkeypatch.setattr(IndexedLibrary, "_entries", lambda *a, **kw: pytest.fail("decoded unrelated definitions"))
+    stats = IndexedLibrary(new).write_update(old, packet)
+    assert stats["native_bytes"] < 4096 and stats["size"] < 8192
+    assert "host/__init__.py" in stats["changed"]
+    assert stats["removed"]
+    with pytest.raises(FileExistsError):
+        IndexedLibrary(new).write_update(old, packet)
+    with pytest.raises(ValueError, match="base"):
+        IndexedLibrary(new).apply_update(packet, installed)
+    assert not installed.exists()
+    with pytest.raises(ValueError, match="outside"):
+        IndexedLibrary(old).apply_update(packet, old / "nested")
+    # No reference to the producer output survives publication.
+    new.rename(tmp_path / "offline")
+    assert IndexedLibrary(old).apply_update(packet, installed) == json.loads(expected[Path("package.json")])
+    assert _tree(installed) == expected
+    with pytest.raises(FileExistsError):
+        IndexedLibrary(old).apply_update(packet, installed)
+    (old / "catalog.json").write_bytes(b"damaged")
+    assert _tree(installed) == expected
+    with pytest.raises(ValueError, match="catalog.json"):
+        IndexedLibrary(old).apply_update(packet, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+
+
+def test_indexed_update_rejects_damage_and_unsafe_inventories(tmp_path):
+    source, doc = _library(tmp_path)
+    old, new = tmp_path / "old", tmp_path / "new"
+    publish_indexed_library(source, old)
+    with zipfile.ZipFile(source / "code.tcm", "a") as z:
+        z.writestr("value_functions/body.bc", b"body")
+    doc["tcm_sha256"] = hashlib.sha256((source / "code.tcm").read_bytes()).hexdigest()
+    (source / "package.json").write_text(json.dumps(doc))
+    publish_indexed_library(source, new)
+    packet = tmp_path / "update"
+    IndexedLibrary(new).write_update(old, packet)
+    with zipfile.ZipFile(packet) as z:
+        contents = {key: z.read(key) for key in z.namelist()}
+    meta = json.loads(contents["update.json"])
+
+    def reject(**changes):
+        altered = tmp_path / "altered"
+        with zipfile.ZipFile(altered, "w") as z:
+            for name, raw in {**contents, **changes}.items():
+                z.writestr(name, raw)
+        with pytest.raises(ValueError):
+            IndexedLibrary(old).apply_update(altered, tmp_path / "out")
+        assert not (tmp_path / "out").exists()
+
+    reject(native=contents["native"][:-1])
+    reject(**{"update.json": json.dumps(dict(meta, code=[[-1, 1]]))})
+    reject(**{"package.json": b"{}"})
+    reject(**{"../outside": b"ignored"})
+    assert not (tmp_path / "outside").exists()
+    (new / "code.tcm").write_bytes(b"incomplete")
+    with pytest.raises(ValueError, match="code.tcm"):
+        IndexedLibrary(new).write_update(old, tmp_path / "partial")
+    assert not (tmp_path / "partial").exists()

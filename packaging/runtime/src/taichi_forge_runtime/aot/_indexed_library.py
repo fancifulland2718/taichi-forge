@@ -263,6 +263,24 @@ class IndexedLibrary:
             raise ValueError("Changed library catalog")
         return inspect_catalog(_object(data))
 
+    def index_files(self):
+        """Physical inventory shared by ordinary export and independent delivery."""
+        files = {"objects/" + key + ".json.z": key for key in self.document["sections"].values()}
+        files["catalog.json"] = self.document["catalog_sha256"]
+        return files
+
+    def write_update(self, previous, destination):
+        """Publish changes from a retained indexed directory to this release."""
+        from ._library_delivery import write_update
+
+        return write_update(previous, self.directory, destination)
+
+    def apply_update(self, update, destination):
+        """Install a trusted update based on this library at a fresh path."""
+        from ._library_delivery import apply_update
+
+        return apply_update(self.directory, update, destination)
+
     def browse(self, path=""):
         """List direct children and variant counts without opening code or contracts."""
         _, scopes, _ = self._catalog
