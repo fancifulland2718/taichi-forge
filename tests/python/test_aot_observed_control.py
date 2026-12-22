@@ -152,3 +152,80 @@ def test_masked_payload_preserves_held_result_and_resumes_pending_request(tmp_pa
                 assert run.read(resumed) == {"sample.score": 9, "sample.counter": 1}
                 assert not run.info["requested"]
         assert not runtime._observation_pins
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_dense_snapshot_trials_keep_one_lease_and_one_effect(tmp_path, monkeypatch):
+    require_routes()
+    graph, args = build(audit_condition=True)
+    module = ti.aot.Module()
+    module.add_observed_graph("step", graph)
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        arrays = _state(runtime, args)
+        arrays["limit"].fill(2)
+        with loaded.prepare_observed_graph("step", arrays, capacity=2) as run:
+            now = 0
+            monkeypatch.setattr(_observations, "perf_counter_ns", lambda: now)
+            monkeypatch.setattr(_completion, "perf_counter_ns", lambda: now)
+            for i in range(192):
+                with run.submit(observations=True) as lease:
+                    now += 100 if run._policy.masked else 200
+                    assert run.read(lease) == {"observation.counter": 2, "observation.total": 2 * (i + 1)}
+                    now += 9999999  # Host work between snapshots is not a device cost.
+            assert run._policy.costs == (200, 100) and run._policy.selected
+            assert run.info["snapshots"]["array_bytes"] == 16
+            for slot in run._pool._slots:
+                assert slot.call.info["launches"] == slot.alternate.info["launches"] == 48
+            assert arrays["checks"].to_numpy().item() == 192 * 9
+            call = run._pool._slots[0].alternate
+            submit = call.submit
+
+            def fail():
+                submit().wait()
+                raise RuntimeError("late capture failure")
+
+            monkeypatch.setattr(call, "submit", fail)
+            with pytest.raises(RuntimeError, match="late capture"):
+                run.submit(observations=True)
+            with pytest.raises(RuntimeError, match="pool failed"):
+                run.submit()
+            assert arrays["starts"].to_numpy().item() == 193
+        assert not runtime._observation_pins
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_capture_recording_budget_and_partial_failure(tmp_path, monkeypatch):
+    require_routes()
+    graph, args = build()
+    module = ti.aot.Module()
+    module.add_observed_graph("step", graph)
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        arrays = _state(runtime, args)
+        arrays["limit"].fill(1)
+        prepare = loaded.prepare_execution
+        recordings = []
+
+        def limited(plan, bindings, **kwargs):
+            if '"cuda_masked"' in plan.to_json() and len(bindings) > len(arrays):
+                if recordings:
+                    raise AotError("prepare", -11, "out of memory")
+                recordings.append(prepare(plan, bindings, **kwargs))
+                return recordings[0]
+            return prepare(plan, bindings, **kwargs)
+
+        monkeypatch.setattr(loaded, "prepare_execution", limited)
+        for capacity in (5, 2):
+            with loaded.prepare_observed_graph("step", arrays, capacity=capacity) as run:
+                assert not run._capture_trial and run._alternate is not None
+                assert all(slot.alternate is None for slot in run._pool._slots)
+                assert len(recordings) == int(capacity == 2)
+                if recordings:
+                    assert recordings[0]._handle is None
+                monkeypatch.setattr(run._policy, "_order", (True,) + run._policy._order[1:])
+                with run.submit(observations=True) as lease:
+                    assert run.read(lease)["observation.counter"] == 1
+            assert not runtime._observation_pins

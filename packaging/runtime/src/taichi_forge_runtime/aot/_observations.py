@@ -10,6 +10,37 @@ from ._workspace import WorkspaceBusyError, WorkspacePool
 
 
 class _ObservationPool(WorkspacePool):
+    def prepare_alternates(self, capture, trial, shared):
+        from ._c_api import AotError
+        from ._plan import ExecutionPlan
+
+        # Limit speculative recordings even for large user-selected pools.
+        # _outputs matched both loop documents and _trial_plan checked the
+        # sole replacement. Preserve every capture-only kernel and view.
+        if len(self._slots) > 4:
+            return False
+        full = json.loads(capture.to_json())
+        loop = next(op for op in json.loads(trial.to_json())["operations"] if op["kind"] == "while")
+        plan = ExecutionPlan(
+            [loop if op["kind"] == "while" else op for op in full["operations"]],
+            resources=full.get("resources"), constraints=full["constraints"],
+        )
+        for slot in self._slots:
+            try:
+                slot.alternate = self._module.prepare_execution(plan, dict(shared, **slot.arrays))
+            except AotError as error:
+                if error.code not in (-1, -11):
+                    raise
+                # No step has run. Drop partial recordings as a unit and
+                # retain the ordinary capture schedule for every slot.
+                for prepared in self._slots:
+                    if prepared.alternate is not None:
+                        prepared.alternate.close()
+                        prepared.alternate = None
+                return False
+            slot.alternate.initialize()
+        return True
+
     def _allocate_array(self, runtime, spec):
         from ._c_api import AotError
         from ._runtime import NdArray, _Memory, _dtype
@@ -206,7 +237,7 @@ class ObservedGraph:
                 self._payload.initialize()
                 self._pool.initialize()
                 if trial is not None:
-                    self._prepare_trial(module, trial, shared)
+                    self._prepare_trial(module, trial, capture, shared)
             except BaseException:
                 self._pool.close()
                 raise
@@ -214,12 +245,10 @@ class ObservedGraph:
             self._payload.close()
             raise
 
-    def _prepare_trial(self, module, trial, shared):
+    def _prepare_trial(self, module, trial, capture, shared):
         from .._control_policy import ControlPolicy
         from ._c_api import AotError
 
-        # One additional payload frame. Capture always uses its original
-        # exact plan, regardless of the currently measured schedule.
         try:
             alternate = module.prepare_execution(trial, shared)
         except AotError as error:
@@ -228,7 +257,8 @@ class ObservedGraph:
             return
         try:
             alternate.initialize()
-            self._policy = ControlPolicy()
+            self._capture_trial = self._pool.prepare_alternates(capture, trial, shared)
+            self._policy = ControlPolicy(dense_snapshots=self._capture_trial)
             self._alternate = alternate
         except BaseException:
             alternate.close()
@@ -258,15 +288,15 @@ class ObservedGraph:
             self._requested = True
 
     def _submit_trial(self, lease):
-        # Only non-capture steps vary. Include real captures in the window
-        # shape so a change in display cadence cannot bias the comparison.
+        # The measured schedule covers the entire batch when both capture
+        # routes were admitted. The same lease protects either writer.
         policy = self._policy
         serial = policy.begin(self, None, perf_counter_ns())
         try:
             if lease is None:
                 ticket = (self._alternate if policy.masked else self._payload).submit()
             else:
-                lease.submit()
+                lease._submit(self._capture_trial and policy.masked)
                 ticket = lease._completion()
         except BaseException:
             policy.interrupt()

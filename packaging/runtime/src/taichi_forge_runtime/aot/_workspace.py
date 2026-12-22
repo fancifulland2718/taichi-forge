@@ -19,6 +19,11 @@ class _Slot:
     state: str = "free"
     ticket: object = None
     exposed: bool = False
+    alternate: object = None
+
+    @property
+    def calls(self):
+        return (self.call,) if self.alternate is None else (self.call, self.alternate)
 
 
 class WorkspacePool:
@@ -202,7 +207,7 @@ class WorkspacePool:
         """Cold diagnostics; no native counters are queried on warm acquisition."""
         with self._lock:
             self._admit()
-            calls = tuple(slot.call.info for slot in self._slots)
+            calls = tuple(call.info for slot in self._slots for call in slot.calls)
             return dict(
                 capacity=len(self._slots),
                 available=len(self._free),
@@ -245,7 +250,7 @@ class WorkspacePool:
                     if failure is None:
                         failure = error
             actions = (
-                slot.call.close,
+                *(call.close for call in slot.calls),
                 *(array.close for array in slot.arrays.values()),
             )
             for action in actions:
@@ -314,13 +319,16 @@ class WorkspaceLease:
             return self._index
 
     def submit(self):
+        return self._submit(False)
+
+    def _submit(self, alternate):
         with self._lock, self._pool._lock:
             self._pool._admit()
             slot = self._slot()
             if slot.state != "leased":
                 raise RuntimeError("A workspace lease can submit only once")
             try:
-                slot.ticket = slot.call.submit()
+                slot.ticket = (slot.alternate if alternate else slot.call).submit()
                 slot.state = "submitted"
             except BaseException as error:
                 slot.state = "failed"

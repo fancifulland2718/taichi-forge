@@ -17,7 +17,8 @@ class ControlPolicy:
     # False uses the combined conditional region, True the native masked WHILE.
     _order = (False,) * 4 + (True,) * 4 + (False,) * 2 + (True,) * 2
 
-    def __init__(self):
+    def __init__(self, *, dense_snapshots=False):
+        self._dense_snapshots = dense_snapshots
         self._lock = threading.Lock()
         self._serial = 0
         self._binding = None
@@ -33,6 +34,7 @@ class ControlPolicy:
         self._samples = []
         self._remaining = 0
         self._slow = 0
+        self._short_ns = self._short_steps = 0
         self.selected = False
         self.masked = False
         self.costs = ()
@@ -89,13 +91,24 @@ class ControlPolicy:
             length = self._length
             shape = length, self._captures
             self._length = 0
-            if (not 4 <= length <= 128 or entered - self._published > 1_000_000
+            dense = self._dense_snapshots and length < 4 and self._captures == (1 << length) - 1
+            if ((not dense and not 4 <= length <= 128) or entered - self._published > 1_000_000
                     or (self._shape is not None and self._shape != shape)):
                 self._reset()
                 return
             self._shape = shape
             cost = (finished - self._start) / length
             self.masked_batches += int(self.masked)
+            if dense:
+                # Include only real submission-to-wait intervals. Exclude the
+                # consumer's work between them and amortize short trip counts
+                # over at least as many steps as a typical full batch.
+                self._short_ns += finished - self._start
+                self._short_steps += length
+                if self._short_steps < 16:
+                    return
+                cost = self._short_ns / self._short_steps
+                self._short_ns = self._short_steps = 0
             if self._remaining:
                 self._remaining -= 1
                 self._slow = self._slow + 1 if cost > 1.35 * self.costs[int(self.selected)] else 0

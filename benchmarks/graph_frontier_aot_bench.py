@@ -130,6 +130,11 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, b
                 payloads = run.info["payload"]["launches"]
                 if policy is not None:
                     payloads += report["control"]["alternate"]["launches"]
+                slots = run._pool._slots
+                original = sum(slot.call.info["launches"] for slot in slots)
+                report["masked_captures"] = sum(slot.alternate.info["launches"] for slot in slots
+                                                if getattr(slot, "alternate", None) is not None)
+                assert original + report["masked_captures"] == captures
                 assert payloads + captures == batches * batch_size
                 assert run.info["snapshots"]["available"] == 3
             for j in range(len(kinds) - 7, len(kinds)):
