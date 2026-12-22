@@ -56,6 +56,7 @@ def capabilities():
         "deferred_read": True,
         "declared_access": True,
         "worker_handoff": True,
+        "input_packing": True,
         "forge_ndarray_export": _can_export(),
         "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
@@ -416,6 +417,45 @@ def torch_cuda_saved_group():
         yield group
 
 
+def _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges):
+    """Validate original byte ranges before substituting private compact buffers."""
+    prog = impl.get_runtime().prog
+    writes = []
+    sources = {}
+    for slot, value, shape in bindings:
+        reader = _torch_saved.read_only(prog, compiled, slot)
+        if slot in noncompact:
+            if not reader:
+                raise BufferError(f"Cannot pack CUDA argument {slot} without proof that it is read-only")
+            sources[id(value)] = value
+        elif not reader:
+            if shape is None:
+                ptr, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
+                if size:
+                    writes.append((ptr, ptr + size))
+            elif value.nbytes:
+                writes.append(_torch_saved.span(value))
+
+    for source in sources.values():
+        bounds = _torch_saved.span(source)
+        if _torch_saved._overlaps(bounds, writes):
+            raise BufferError("Packed CUDA input overlaps a possible write in the same kernel")
+        if _torch_saved._external_writes:
+            _torch_saved.check(bounds, reader=True)
+        if ranges is not None:
+            ranges.append((*bounds, False))
+
+    # Allocate on the consuming stream. Populate only after the stage waits
+    # and any earlier commands in this batch have executed. Never cache data
+    # across commands, even when the source wrapper and address are unchanged.
+    with torch.cuda.stream(default):
+        copies = {key: (src, torch.empty(src.shape, dtype=src.dtype, device=src.device)) for key, src in sources.items()}
+    for i, (slot, value, shape) in enumerate(bindings):
+        if slot in noncompact:
+            bindings[i] = (slot, copies[id(value)][1], shape)
+    return tuple(copies.values())
+
+
 class _Layout:
     """Per-Kernel, cleared on reset. Never cache pointers or launch contexts."""
 
@@ -441,7 +481,7 @@ class _Layout:
             else:
                 raise TypeError(f"Unsupported Torch batch parameter {param.name}")
 
-    def prepare(self, kernel, args, device, default, torch, ranges):
+    def prepare(self, kernel, args, device, default, torch, ranges, pack_inputs):
         if len(args) != len(kernel.arguments):
             raise TypeError(f"Expected {len(kernel.arguments)} arguments, got {len(args)}")
         signature = []
@@ -451,18 +491,20 @@ class _Layout:
                 raise TypeError("Torch batches support only scalar template values")
             signature.append(kernel.mapper._make_cache_key(value))
         bindings = []
+        noncompact = None
         for index, slot, dims in self.arrays:
             value = args[index]
             if isinstance(value, torch.Tensor):
                 if value.device != device:
                     raise ValueError(f"Argument {index} must be on {device}")
-                if (
-                    value.layout != torch.strided
-                    or not value.is_contiguous()
-                    or value.is_conj()
-                    or value.is_neg()
-                ):
+                if value.layout != torch.strided or value.is_conj() or value.is_neg():
                     raise BufferError(f"Argument {index} must be a compact, untransformed Torch tensor")
+                if not value.is_contiguous():
+                    if not pack_inputs:
+                        raise BufferError(f"Argument {index} must be a compact, untransformed Torch tensor")
+                    if noncompact is None:
+                        noncompact = set()
+                    noncompact.add(slot)
                 if value.requires_grad and torch.is_grad_enabled():
                     raise ValueError("Use detached tensors or torch.no_grad() for manual Torch kernels")
                 shape = value.shape
@@ -494,6 +536,9 @@ class _Layout:
             self.keys[signature] = key
         if kernel.has_print:
             raise TypeError("Torch batches require kernels without print")
+        copies = ()
+        if noncompact:
+            copies = _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges)
         context = compiled.make_launch_context()
         for slot, value, shape in bindings:
             if shape is None:
@@ -507,7 +552,7 @@ class _Layout:
                 if _torch_saved._live:
                     _torch_saved.check((ptr, ptr + size), impl.get_runtime().prog, compiled, slot)
                 context._set_arg_cuda_array(slot, ptr, size, shape)
-            if ranges is not None and size:
+            if ranges is not None and size and not (noncompact and slot in noncompact):
                 # A pending backward and a proven reader may run together.
                 # Opaque arguments still conflict with every prior use.
                 write = not _torch_saved.read_only(impl.get_runtime().prog, compiled, slot)
@@ -522,33 +567,42 @@ class _Layout:
                 context.set_arg_uint(slot, value)
             else:
                 raise TypeError(f"Invalid {kind} scalar at argument {index}")
-        return compiled, context
+        return compiled, context, copies
 
 
-def launch_torch_batch(commands):
-    """Submit (kernel, positional_args) pairs as one strict CUDA borrow.
+def launch_torch_batch(commands, *, pack_inputs=False):
+    """Submit (kernel, positional_args) pairs as one CUDA borrow.
 
-    Only ordinary void kernels with compact, Torch-allocated CUDA tensors,
-    dense Forge ndarrays and scalar parameters are supported. No conversion,
-    implicit differentiation or CUDA Graph capture. Torch callers provide
-    ready inputs on their current stream and may consume results there.
+    Only ordinary void kernels with Torch-allocated CUDA tensors, dense
+    Forge ndarrays and scalar parameters are supported. No implicit
+    differentiation or CUDA Graph capture. Torch callers provide ready
+    inputs on their current stream and may consume results there.
+
+    By default require compact tensors, never copy and return None.
+    With pack_inputs=True, copy noncompact, proven read-only tensors
+    immediately before their kernel and return the total bytes packed.
+    Reject possible writes and same-kernel output overlap. Compact
+    tensors still bind directly. No dtype or device conversion.
 
     Pointer writes bypass Torch version counters. Wrap Torch forward in
     torch_cuda_saved_values to guard actual saves, or keep all bytes needed by
     backward read-only through the last use, including through detached
     aliases and inputs without gradients. Use a separate output if unsure.
     """
-    _launch_batch(commands, None)
+    return _launch_batch(commands, None, pack_inputs)
 
 
-def _launch_batch(commands, pipeline):
+def _launch_batch(commands, pipeline, pack_inputs):
     import torch
+
+    if type(pack_inputs) is not bool:
+        raise TypeError("pack_inputs must be a bool")
 
     # Materialize lazy producers before taking the input event. Keep every
     # argument alive through submission, even for one-shot iterators.
     commands = [(kernel, tuple(args)) for kernel, args in commands]
     if not commands:
-        return
+        return 0 if pack_inputs else None
     prog, device, caller, default = _streams()
     pending = []
     ranges = [] if pipeline is not None else None
@@ -561,12 +615,19 @@ def _launch_batch(commands, pipeline):
         layout = kernel._torch_batch_layout
         if layout is None:
             layout = kernel._torch_batch_layout = _Layout(kernel)
-        pending.append(layout.prepare(kernel, args, device, default, torch, ranges))
+        pending.append(layout.prepare(kernel, args, device, default, torch, ranges, pack_inputs))
     config, caps = prog.config(), prog.get_device_caps()
     order = _handoff(caller, default) if pipeline is None else pipeline._stage(default, ranges)
+    packed_bytes = 0
     with order:
-        for compiled, context in pending:
+        for compiled, context, copies in pending:
+            if copies:
+                with torch.cuda.stream(default):
+                    for source, destination in copies:
+                        destination.copy_(source)
+                        packed_bytes += destination.nbytes
             prog.compile_and_launch_kernel(config, caps, compiled, context)
+    return packed_bytes if pack_inputs else None
 
 
 class _TorchCudaPipeline:
@@ -643,10 +704,13 @@ class _TorchCudaPipeline:
                 # replace a writer that other readers still need to await.
                 self._history[key, lo, hi, write] = stamp
 
-    def launch_batch(self, commands):
-        """Order a strict batch by its actual tensor arguments. No immediate return edge."""
+    def launch_batch(self, commands, *, pack_inputs=False):
+        """Order a batch by its original ranges, with no immediate return edge.
+
+        As in launch_torch_batch, explicit input packing returns bytes copied.
+        """
         with self._submission():
-            _launch_batch(commands, self)
+            return _launch_batch(commands, self, pack_inputs)
 
     @contextmanager
     def access(self, *, reads=(), writes=()):
