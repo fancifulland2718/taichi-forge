@@ -19933,6 +19933,14 @@ class Model:
             self.out[0] = 1
         else:
             self.out[0] = 0
+    @ti.kernel
+    def reset_input(self):
+        if ti.static(self.a is not None):
+            self.a[0] = 1
+    def reset_graph(self):
+        builder = ti.graph.GraphBuilder()
+        builder.dispatch(self.reset_input)
+        return builder.compile()
     def graph(self):
         builder = ti.graph.GraphBuilder()
         builder.dispatch(self.step)
@@ -19965,6 +19973,11 @@ class Model:
                 a.write(av.tobytes()); b.write(bv.tobytes())
                 for pa,pb in ((False,False),(True,False),(False,True),(True,True)):
                     model.prepare(a if pa else None, b if pb else None)
+                    reset = model.reset_graph()
+                    before = len(code._empty_inputs)
+                    assert reset.written_resources() == ((a,) if pa else ())
+                    assert len(code._empty_inputs) == before
+                    reset.close()
                     model.step()
                     np.testing.assert_array_equal(model.out.to_numpy(), (av if pa else 0) + (2*bv if pb else 0))
                     model.both()
