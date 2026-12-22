@@ -356,7 +356,8 @@ with torch.cuda.stream(stream):
   `torch.autograd.grad` when the combined set of saves and additional inputs
   is nonempty, satisfies the pipeline layout rules and covers all shared
   reads. This registers one read
-  stage. Existing gradient buffers and hidden writes need separate declarations.
+  stage. Declare existing gradient destinations in `writes`. Other hidden
+  writes still require explicit ordering.
 - Checks cover direct array arguments of ordinary CUDA kernels, strict
   batches, common mutations of exported arrays and declared
   `pipe.access(writes=...)` stages. Overlapping arguments require a read-only
@@ -622,6 +623,69 @@ These reads add no snapshots or forward saves and must be declared again
 for another backward. Independent saves of the same bytes remain protected.
 Run `python benchmarks/torch_cuda_graph_training.py` to compare separate
 and combined handoffs with early reuse when Graph produces labels.
+
+### Consuming gradients before the pipeline exits
+
+A read stage alone does not track new outputs. If the next reader runs
+after pipeline exit on the entering or default stream, no extra publication
+is needed. Inside a pipeline, publish fresh Torch tensors on the producing
+stream before leaving `pipe.access` or `saves.consume(pipeline=pipe)`.
+The following examples reuse `add` and `stream` from above.
+
+```python
+w = torch.ones(32, device="cuda", requires_grad=True)
+scale = torch.full_like(w, 3)
+out = torch.empty_like(w)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(stream):
+        with pipe.access(reads=(w, scale)), ti.interop.torch_cuda_saved_values() as saves:
+            loss = (w * scale).sum()
+        with saves.consume(pipeline=pipe):
+            (dw,) = torch.autograd.grad(loss, w)
+            pipe.publish(dw)
+    pipe.launch_batch([(add, (dw, out, 1.0))])
+torch.testing.assert_close(out, torch.full_like(w, 4))
+```
+
+For an existing destination, declare the write **before** backward. The
+example accumulates into an existing leaf gradient. The caller provides
+the buffer and must ensure that Torch uses it in place.
+
+```python
+w.grad = torch.full_like(w, 2)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(stream):
+        with pipe.access(reads=(w, scale)), ti.interop.torch_cuda_saved_values() as saves:
+            loss = (w * scale).sum()
+        with saves.consume(pipeline=pipe, writes=(w.grad,)) as (dest,):
+            loss.backward()
+            assert w.grad is dest
+    pipe.launch_batch([(add, (dest, out, 1.0))])
+torch.testing.assert_close(out, torch.full_like(w, 6))
+```
+
+- `pipe.publish(dx, dy)` adds the whole fresh allocations to this stage's
+  event. It adds no copy or host wait. Later stages wait for conflicts.
+  Pass only actual tensors allocated by Torch in the stage. Omit absent
+  gradients. Some derivatives return the incoming cotangent itself.
+  Overlap with a declared input or destination, foreign non-resizable
+  storage and unsupported layouts are rejected. Forge cannot prove freshness
+  for undeclared storage. After rejection, finish the pipeline before using
+  the results on the entering stream. Never try to publish an existing
+  destination after writing it.
+- `consume(writes=(buf,))` works with or without a pipeline and yields
+  resolved destinations in order. Declare every updated buffer, including
+  accumulated gradients. They must be disjoint from each other, saves and
+  late reads. With no writes the context still yields `None`. The caller
+  owns initialization, layout, autograd behavior and storage stability.
+- Publication and declared writes survive exceptional exit through the
+  stage event. A partial value may be invalid. Discard it or recompute.
+  Join other queues before leaving the producing stage. For a delayed
+  reader reserve the result before reuse, then pass that reservation to
+  its actual consumer. A ready gradient can still have outstanding readers.
+- Check `pipeline_publish` and `backward_writes` in Torch CUDA capabilities.
+  Run `python benchmarks/torch_cuda_backward_outputs.py --delay 2000000`
+  to compare handoffs in a periodic spring chain with a delayed diagnostic.
 
 ### Combining losses from separate forwards
 
@@ -999,8 +1063,8 @@ torch.testing.assert_close(bank[:, ::2], torch.full_like(dst, -1))
   gaps. Interleaved views may therefore serialize or conflict conservatively.
   Declare the views used, keep bindings and sizes stable and join all workers.
 - `saves.consume(pipeline=pipe)` accepts strided saved values and late
-  gradient inputs in this mode. Use the forward stream, read shared inputs
-  only and produce fresh results. Check the operator's own layout rules and
+  gradient inputs in this mode. Use the forward stream and declare any
+  existing destinations in `writes`. Check the operator's own layout rules and
   internal copies. This option does not pack Forge arguments or write back
   temporary outputs. Kernel input packing still requires `pack_inputs=True`.
 

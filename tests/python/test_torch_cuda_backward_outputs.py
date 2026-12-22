@@ -90,9 +90,9 @@ def test_publish_sibling_on_new_storage_and_delayed_external_reader():
         with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
             with torch.cuda.stream(first), pipe.access(reads=(x,)):
                 torch.cuda._sleep(2000000)
-                pair = torch.stack((x, x + 2), dim=1)
-                pipe.publish(pair[:, 0])
-            other = pair[:, 1]
+                pair = torch.stack((x, x + 2))
+                pipe.publish(pair[0, ::2])
+            other = pair[1]
             future = ti.interop.defer_torch_cuda_read(other, allow_strided=True)
             with pytest.raises(RuntimeError, match="deferred"):
                 pipe.launch_batch([(_fill, (pair.flatten(), -1.0))])

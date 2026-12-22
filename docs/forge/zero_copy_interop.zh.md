@@ -260,7 +260,7 @@ with torch.cuda.stream(stream):
 ```
 
 - `snapshot=(buffer,)` 选择当前设备上的连续张量或合格的 Forge 原生数组。每次保存的范围与它相交时复制**整个被保存的张量**。未命中的保存值仍按借用处理。步幅视图按含空隙的外包字节区间保守判定。不要在作用域中调整大小或重绑存储。`saved_count`、`snapshot_count`、`snapshot_bytes` 分别统计累计 CUDA 保存次数、快照次数和快照逻辑字节，不含算子工作区。
-- 保存作用域不排序。让前向在数据就绪的流上运行。在相同流上用 `with saves.consume():` 包住反向，自动保活仍需读取的存储，退出时向 Forge 默认流排入返回依赖，包括异常前提交的工作。已发生的写入不会撤销。每次反向都要交接。若只产生新结果，且保存值与额外输入合起来非空、满足流水线的布局要求并覆盖所有共享读取，可以用 `with saves.consume(pipeline=pipe, reads=(late,)):` 包住 `torch.autograd.grad`。这只登记一个读阶段。已有梯度缓冲区和隐式写入需要单独声明。
+- 保存作用域不排序。让前向在数据就绪的流上运行。在相同流上用 `with saves.consume():` 包住反向，自动保活仍需读取的存储，退出时向 Forge 默认流排入返回依赖，包括异常前提交的工作。已发生的写入不会撤销。每次反向都要交接。若只产生新结果，且保存值与额外输入合起来非空、满足流水线的布局要求并覆盖所有共享读取，可以用 `with saves.consume(pipeline=pipe, reads=(late,)):` 包住 `torch.autograd.grad`。这只登记一个读阶段。已有梯度缓冲区可在 `writes` 中声明，其他隐式写入仍须显式排序。
 - 保护覆盖普通 CUDA 内核的直接数组参数、严格批次、导出数组的常用写入方法及 `pipe.access(writes=...)`。无法证明只读的重叠参数会被拒绝。无法确认地址的受管外部视图也可能被保守拒绝。Torch 原位修改仍检查版本，独立指针别名和第三方写入可能绕过保护。请在提交前声明所有可能写入的缓冲区，或显式快照。声明本身不能证明其他执行队列已经完成。
 - 限单设备、单提交线程的普通 CUDA 操作。此功能占用 Torch 的 `saved_tensors_hooks`，只支持稠密 strided 张量。不要与其他保存钩子、重算、图捕获或运行时重置混用。仅包住会保存共享数据的部分可降低开销。用 `python benchmarks/torch_cuda_saved.py` 对照手写事件、两种交接与提前覆盖的复制成本。
 
@@ -285,6 +285,45 @@ torch.testing.assert_close(du, torch.full_like(u, 8.0))
 ```
 
 `reads` 接受由同设备稠密 Torch CUDA 张量或合格的 Forge 原生数组组成的元组或列表。进入时按当前存储借用，作用域内只读，退出时交回依赖，异常时也一样。额外读取不会自动快照、计入前向保存次数或延续到下一次反向。若同一区间另有前向保存值，它仍按原有寿命保护。可运行 `python benchmarks/torch_cuda_graph_training.py`，对照延后生成标签时的分开交接、合并交接和提前覆盖。
+
+### 在流水线退出前消费梯度
+
+仅登记读取不会跟踪新结果。若只在流水线退出后由进入流或默认流使用结果，可省去发布。在流水线内要把新分配的 Torch 张量交给后续阶段，请在生产流上、离开 `pipe.access` 或 `saves.consume(pipeline=pipe)` 之前发布。下例复用前面的 `add` 和 `stream`。
+
+```python
+w = torch.ones(32, device="cuda", requires_grad=True)
+scale = torch.full_like(w, 3)
+out = torch.empty_like(w)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(stream):
+        with pipe.access(reads=(w, scale)), ti.interop.torch_cuda_saved_values() as saves:
+            loss = (w * scale).sum()
+        with saves.consume(pipeline=pipe):
+            (dw,) = torch.autograd.grad(loss, w)
+            pipe.publish(dw)
+    pipe.launch_batch([(add, (dw, out, 1.0))])
+torch.testing.assert_close(out, torch.full_like(w, 4))
+```
+
+已有目标必须在反向前声明写入。下面向已有的叶节点梯度累积。缓冲区由调用方提供，调用方还须保证 Torch 确实在原位更新。
+
+```python
+w.grad = torch.full_like(w, 2)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(stream):
+        with pipe.access(reads=(w, scale)), ti.interop.torch_cuda_saved_values() as saves:
+            loss = (w * scale).sum()
+        with saves.consume(pipeline=pipe, writes=(w.grad,)) as (dest,):
+            loss.backward()
+            assert w.grad is dest
+    pipe.launch_batch([(add, (dest, out, 1.0))])
+torch.testing.assert_close(out, torch.full_like(w, 6))
+```
+
+- `pipe.publish(dx, dy)` 把新分配的整个存储加入本阶段事件，无需复制或主机等待。后续阶段按冲突等待。只传本阶段由 Torch 新分配的张量，跳过缺失梯度。有些导数会直接返回传入的上游梯度。与已声明输入或目标共用存储、不可调整大小的外部分配及不支持的布局会被拒绝。Forge 无法证明未声明存储的来源。发布失败后可先退出流水线，再在进入流上使用结果。已有目标不能写完再补报。
+- `consume(writes=(buf,))` 在流水线内外均可用，按声明顺序返回解析后的目标。列出全部更新的缓冲区，包括累积梯度。它们之间、与保存值和晚到读取之间都不能重叠。不指定写入时仍返回 `None`。调用方负责初始化、布局、自动微分行为和存储稳定性。
+- 已发布结果和已声明写入在异常退出时仍会交回依赖。部分写入的结果可能无效，应丢弃或重算。离开生产阶段前须交回其他队列。若还有延迟读者，在复用前登记读取，再交给实际消费者。梯度就绪时仍可能有未完成的读取。
+- Torch CUDA 能力字段为 `pipeline_publish` 和 `backward_writes`。运行 `python benchmarks/torch_cuda_backward_outputs.py --delay 2000000`，可比较周期弹簧链上带延迟诊断的交接方式。
 
 ### 合并多次前向的损失
 
@@ -624,7 +663,7 @@ torch.testing.assert_close(bank[:, ::2], torch.full_like(dst, -1))
 
 - `pipe.apply` 仍要求算子返回新存储上的张量，可以是新分配上的视图。流水线检查返回存储与已声明输入存储的字节重叠，包括起始地址不同的 DLPack 别名，并为整个新存储登记写入。算子负责保证存储确实是新分配的。已有输出请用 `pipe.access(writes=...)`。
 - 读取允许广播。写入时按步幅从小到大检查各轴，无法证明元素互不重叠就拒绝，包括广播目的地。跨流依赖和保存值保护覆盖含空隙的外包区间，因此不相交的交错视图也可能相互等待或被保守拒绝。只声明实际使用的视图，不要调整大小、换绑或在未交回的队列使用它们。
-- `saves.consume(pipeline=pipe)` 可在此模式下登记步幅保存值和晚到的梯度输入。仍在原前向流反向，只读共享输入并生成新结果。Torch 算子本身的布局限制和内部复制仍由调用方核实。此选项不会替 Forge 内核整理数据或写回临时输出。内核输入需要整理时仍须显式选择 `pack_inputs=True`。
+- `saves.consume(pipeline=pipe)` 可在此模式下登记步幅保存值和晚到的梯度输入。仍在原前向流反向，用 `writes` 声明已有目标。Torch 算子本身的布局限制和内部复制仍由调用方核实。此选项不会替 Forge 内核整理数据或写回临时输出。内核输入需要整理时仍须显式选择 `pack_inputs=True`。
 
 运行 `python benchmarks/torch_cuda_input_packing.py --rgba`，比较声明整个父缓冲区、显式整理池化结果和直接传递 RGB 步幅视图。三条路径均在第二条流上更新已有 RGBA 存储的 RGB 分量，随后 Forge 读取并验证结果。
 
