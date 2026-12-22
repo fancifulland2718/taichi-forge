@@ -867,9 +867,10 @@ def test_downstream_loop_reads_the_current_frame_under_backpressure(monkeypatch,
     assert first.observations()["sample"] == {"counter": 2, key: 25 if derived else 5}
 
 
+@pytest.mark.parametrize("terminal_only", [False, True])
 @pytest.mark.parametrize("case", ["body_write", "previous", "opaque", "readonly"])
 @test_utils.test(arch=[ti.vulkan], offline_cache=False, debug=False)
-def test_loop_input_requires_proved_reads_after_a_fresh_definition(monkeypatch, case):
+def test_loop_input_requires_proved_reads_after_a_fresh_definition(monkeypatch, case, terminal_only):
     from taichi_forge.graph import _graph
 
     @ti.kernel
@@ -886,7 +887,8 @@ def test_loop_input_requires_proved_reads_after_a_fresh_definition(monkeypatch, 
     builder.dispatch(initialize, x, counter)
     if case != "previous":
         builder.dispatch(measure, x, total)
-        builder.observe(total, name="sample")
+        if not terminal_only:
+            builder.observe(total, name="sample")
     condition, body = builder.create_sequential(), builder.create_sequential()
     condition.dispatch(evaluate, counter, total, predicate)
     if case == "body_write":
@@ -897,7 +899,10 @@ def test_loop_input_requires_proved_reads_after_a_fresh_definition(monkeypatch, 
                        control_inputs=(counter, total), carried_state=(counter,), name="downstream")
     if case == "previous":
         builder.dispatch(measure, x, total)
-        builder.observe(total, name="sample")
+        if not terminal_only:
+            builder.observe(total, name="sample")
+    if terminal_only:
+        builder.observe(counter, name="sample")
     with monkeypatch.context() as patch:
         if case == "opaque":
             original = _graph._snapshot_dispatch_effects
@@ -914,8 +919,82 @@ def test_loop_input_requires_proved_reads_after_a_fresh_definition(monkeypatch, 
     args = dict(counter=ti.ndarray(ti.i32, shape=()), predicate=ti.ndarray(ti.i32, shape=()),
                 x=ti.ndarray(ti.i32, shape=3))
     tickets = [graph.submit(args) for _ in range(3)]
-    assert [t.observations()["sample"]["total"] for t in reversed(tickets)] == (
-        [7, 7, 5] if case == "previous" else [3, 3, 3]
-    )
+    if terminal_only:
+        expected = {"body_write": [2, 2, 2], "previous": [4, 4, 2]}.get(case, [3, 3, 3])
+        assert [t.observations()["sample"] for t in reversed(tickets)] == [{"counter": n} for n in expected]
+    else:
+        assert [t.observations()["sample"]["total"] for t in reversed(tickets)] == (
+            [7, 7, 5] if case == "previous" else [3, 3, 3]
+        )
     assert args["counter"][None] == {"body_write": 2, "previous": 4}.get(case, 3)
+    graph.close()
+
+
+@pytest.mark.parametrize("accumulate", [False, True])
+@test_utils.test(arch=[ti.vulkan], offline_cache=False, debug=False)
+def test_unexported_reduction_chain_stays_live_with_optional_sibling(monkeypatch, accumulate):
+    class Pending:
+        def done(self):
+            return False
+
+        def wait(self):
+            pytest.fail("the complete chain can run on the second frame")
+
+    @ti.kernel
+    def add(total: S, score: S):
+        score[None] += total[None]
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    builder = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    counter, limit, predicate, result = (
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("counter", "limit", "predicate", "result")
+    )
+    total, score, display = (builder.private_ndarray(k, ti.i32, ()) for k in ("total", "score", "display"))
+    builder.dispatch(initialize, x, counter)
+    condition, body = builder.create_sequential(), builder.create_sequential()
+    condition.dispatch(evaluate, counter, limit, predicate)
+    body.dispatch(advance, x, counter)
+    builder.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=4,
+                       control_inputs=(counter, limit), carried_state=(x, counter), name="produce")
+    builder.dispatch(measure, x, total)
+    builder.dispatch(add if accumulate else squared, total, score)
+    builder.dispatch(measure, x, display)
+    builder.dispatch(consume_both, counter, x, score, result)
+    builder.observe(display, result, name="summary")
+    graph = builder.compile()
+    assert graph._slot_local_probes == (not accumulate)
+    assert not graph._optional_snapshot_workspace
+    args = {k: ti.ndarray(ti.i32, shape=()) for k in ("counter", "limit", "predicate", "result")}
+    args["x"] = ti.ndarray(ti.i32, shape=2)
+    bound = graph.bind(args)
+    instance = graph._instance
+    if accumulate:
+        instance._fixed_runtime_args["score"].fill(0)
+    held = []
+    running = 0
+    for i, limit_value in enumerate((1, 4, 0, 7, 2)):
+        args["limit"].fill(limit_value)
+        depth = min(limit_value, 4)
+        total_value = depth + 1
+        running += total_value
+        want = 11 * depth + (running if accumulate else total_value ** 2)
+        if i == 1 and not accumulate:
+            original = instance._exclusive_internal_completion
+            instance._exclusive_internal_completion = Pending()
+        ticket = graph.submit(bound if i % 2 else args, observations=i < 2)
+        ticket.wait()
+        assert args["result"][None] == want and args["x"][0] == -1
+        if i < 2:
+            held.append((ticket, dict(display=total_value, result=want)))
+        else:
+            assert sum(s.get("snapshot_producer_skips", 0) for s in graph._graph_stats) == 1
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == {"summary": expected}
+    memory = graph.execution_stats().memory
+    assert memory.workspace_lane_acquisitions == (5 if accumulate else 1)
+    assert memory.observation_host_readback_bytes == 16
+    if not accumulate:
+        instance._exclusive_internal_completion = original
     graph.close()

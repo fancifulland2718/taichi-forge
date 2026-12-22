@@ -6142,10 +6142,10 @@ def _snapshot_reads_only(ir, name):
 
 
 def _snapshot_only_dispatches(spec, *, fresh=None):
-    """Return elidable producers and separately mark fresh snapshot storage.
+    """Return elidable producers and separately mark fresh private storage.
 
-    A current reader always keeps its producer. It can share the capture's
-    private frame only when all uses follow an unconditional definition.
+    Only snapshot dependencies are candidates for elision. A mandatory
+    intermediate may use the capture's frame without being read back.
     """
     prove = getattr(_ti_core, "_graph_overwrites_snapshot_scalars", None)
     if prove is None or not spec.fixed_runtime_args:
@@ -6205,17 +6205,21 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     for position, dispatch, ir in reversed(records):
         outputs = {e.resource for e in ir.effects if _effect_publishes_resource(e)}
         if (
-            outputs and outputs <= private and outputs <= needed_by_snapshot
+            outputs and outputs <= private
             and not ir.opaque
             and all(effect.runtime_bound for effect in ir.effects)
             and all(effect == "atomic" for effect in ir.side_effects)
             and all(first_snapshot.get(name, position + 1) > position for name in outputs)
         ):
-            optional = all(uses.get(name) == 1 for name in outputs)
-            # The whole set of private scalars must qualify at admission.
+            sampled = outputs <= needed_by_snapshot
+            sole_use = all(uses.get(name) == 1 for name in outputs)
+            optional = sampled and sole_use
+            # Vulkan binds the actual arguments on each submission. A
+            # current reader need not export its input just to use fresh
+            # storage. Keep CUDA's existing inline recording qualification.
             rotate = (
-                not optional and fresh is not None
-                and (spec.structured_control_count == 1 or vulkan_control)
+                not sole_use and fresh is not None
+                and (vulkan_control or (sampled and spec.structured_control_count == 1))
                 and not outputs & non_readers and all(first_use.get(name) is dispatch for name in outputs)
             )
             indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
