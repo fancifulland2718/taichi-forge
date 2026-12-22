@@ -164,7 +164,9 @@ def test_mixed_segment_retains_both_writes_and_any_required_measurement(monkeypa
     held.wait()
     fence = graph._instance._exclusive_internal_completion
     graph.request_observation()
+    joined = bool(graph._instance._executable._cuda_submission_regions) and reader == "none"
     for limit in (4, 0, 7, 1):
+        before = ti.runtime.stats().submission.graph_backend_submissions
         args["limit"].fill(limit)
         graph.submit(bound, observations="requested").wait()
         depth = min(limit, 4)
@@ -177,14 +179,25 @@ def test_mixed_segment_retains_both_writes_and_any_required_measurement(monkeypa
             assert graph._instance._exclusive_internal_completion is fence
             segment = graph.execution_stats().segments[2]
             assert segment.last_path != "snapshot_skipped"
-            assert segment.compiled_task_count == 2
+            if joined:
+                assert ti.runtime.stats().submission.graph_backend_submissions == before + 1
+                assert segment.last_path == graph.execution_stats().segments[1].last_path
+                assert segment.compiled_task_count is None
+            else:
+                assert segment.compiled_task_count == 2
             assert graph._graph_stats[-2]["snapshot_producer_skips"] == 1
     assert graph.execution_stats().memory.workspace_lane_acquisitions == (1 if reader == "none" else 5)
     assert held.observations()["sample"] == dict(total=5, counter=2)
+    before = ti.runtime.stats().submission.graph_backend_submissions
     graph.submit(bound, observations="requested").wait()
     assert graph.poll_observations().values["sample"] == dict(total=3, counter=1)
     if reader == "none":
-        assert graph.execution_stats().segments[2].compiled_task_count == 4
+        if joined:
+            assert ti.runtime.stats().submission.graph_backend_submissions == before + 3
+            caches = graph._spec.structured_while_roots[0]._native_region_caches
+            assert caches[True] is not caches[False]
+        else:
+            assert graph.execution_stats().segments[2].compiled_task_count == 4
         graph.prepare_telemetry("summary")
         report = graph.submit(bound, observations=False, telemetry="summary").telemetry()
         assert report.regions[0].logical_iterations == 1

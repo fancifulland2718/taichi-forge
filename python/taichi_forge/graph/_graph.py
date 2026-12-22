@@ -7739,7 +7739,7 @@ class _CompiledWhileGraphNode:
         )
         self._last_report = None
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
-        self._native_region_jit_cache = None
+        self._native_region_caches = {}
         self._trial_masked_caches = {}
         self._vulkan_chunk_limits = {}
         self._native_upgrade_eligible, self._native_upgrade_reason = (
@@ -8826,7 +8826,7 @@ class _CompiledWhileGraphNode:
             self._native_jit_cache.retire_snode_tree_runtime_state()
         else:
             self._native_jit_cache.clear_runtime_state()
-        for cache in (self._native_region_jit_cache, *self._trial_masked_caches.values()):
+        for cache in (*self._native_region_caches.values(), *self._trial_masked_caches.values()):
             if cache is not None:
                 if preserve_executables:
                     cache.retire_snode_tree_runtime_state()
@@ -8852,7 +8852,7 @@ class _CompiledWhileGraphNode:
     def debug_graph_stats(self):
         chunk_stats = tuple(node.debug_graph_stats for node in self._chunks.values())
         condition_stats = (self._condition.debug_graph_stats,)
-        if self._native_region_jit_cache is not None:
+        if self._native_region_caches:
             # Preserve the standalone loop's diagnostic positions. The fused
             # submission cache can be unused by run() or telemetry replay.
             return (
@@ -8860,7 +8860,7 @@ class _CompiledWhileGraphNode:
                 *condition_stats,
                 *chunk_stats,
                 *(cache._debug_graph_stats() for cache in self._trial_masked_caches.values()),
-                self._native_region_jit_cache._debug_graph_stats(),
+                *(cache._debug_graph_stats() for cache in self._native_region_caches.values()),
             )
         if self._vulkan_nested is not None or self._cuda_nested is not None:
             return (
@@ -8886,13 +8886,13 @@ class _CompiledWhileGraphNode:
     def snapshot_graph_stats(self):
         chunk_stats = tuple(node.snapshot_graph_stats for node in self._chunks.values())
         condition_stats = (self._condition.snapshot_graph_stats,)
-        if self._native_region_jit_cache is not None:
+        if self._native_region_caches:
             return (
                 self._native_jit_cache._debug_graph_stats(False),
                 *condition_stats,
                 *chunk_stats,
                 *(cache._debug_graph_stats(False) for cache in self._trial_masked_caches.values()),
-                self._native_region_jit_cache._debug_graph_stats(False),
+                *(cache._debug_graph_stats(False) for cache in self._native_region_caches.values()),
             )
         if self._vulkan_nested is not None or self._cuda_nested is not None:
             return (
@@ -14057,17 +14057,19 @@ class _GraphSpec:
 class _CudaWhileSubmissionRegion:
     """Materialized straight-line prefix, one WHILE, and suffix in one root."""
 
-    def __init__(self, before, control, after):
+    def __init__(self, before, control, after, *, without_snapshot=False):
         self.nodes = (*before, control, *after)
         self.control = control
         self.last_combined = False
         self.last_masked = False
-        self.without_snapshot = False
+        self.without_snapshot = without_snapshot
         self.policy = None
         # Keep retry/capture state separate from the standalone loop: failed
         # preparation of a prefix must not poison a valid fallback body.
-        if control._native_region_jit_cache is None:
-            control._native_region_jit_cache = _ti_core.CompiledGraphJITCache()
+        caches = control._native_region_caches
+        if without_snapshot not in caches:
+            caches[without_snapshot] = _ti_core.CompiledGraphJITCache()
+        self._conditional_cache = caches[without_snapshot]
         body = (control._chunks[1],) if control.max_iterations else ()
         prefix = (*before, control._condition)
         parts = (*prefix, *body, *after)
@@ -14116,12 +14118,12 @@ class _CudaWhileSubmissionRegion:
             adaptive = self.policy is not None and self.policy.active
             if adaptive:
                 submitted = self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
-                    config, args, control._native_region_jit_cache, *bounds,
+                    config, args, self._conditional_cache, *bounds,
                     control.condition_dispatch_count, False,
                 )
             else:
                 submitted = self.compiled_graph.jit_submit_bounded_cuda_region_cached(
-                    config, args, control._native_region_jit_cache, *bounds
+                    config, args, self._conditional_cache, *bounds
                 )
             if submitted:
                 if adaptive:
@@ -14146,7 +14148,7 @@ class _CudaWhileSubmissionRegion:
         if self.last_masked:
             cache = self.control._trial_masked_caches[self.without_snapshot]
         elif self.last_combined:
-            cache = self.control._native_region_jit_cache
+            cache = self._conditional_cache
         else:
             cache = self.control._native_jit_cache
         return cache._debug_graph_stats(False)["last_path"]
@@ -14187,7 +14189,13 @@ def _control_policy_for_submission(spec, executable):
         # every other dispatch in source order unless already proven optional
         # by the private-probe analysis (including extra readers and aliases).
         retained = executable._without_snapshots(spec.nodes)
-        if retained != region.nodes:
+        if (len(executable._idle_regions) == 1
+                and isinstance(executable._idle_regions[0], _CudaWhileSubmissionRegion)
+                and executable._idle_regions[0].without_snapshot):
+            # Mixed segments already have an ordered conditional replay.
+            # Share its recording for masked trials, never its native cache.
+            executable._idle_regions[0].policy = region.policy
+        elif retained != region.nodes:
             joined = _cuda_while_submission_regions(retained)
             if len(joined) == 1 and isinstance(joined[0], _CudaWhileSubmissionRegion):
                 idle = joined[0]
@@ -14197,7 +14205,7 @@ def _control_policy_for_submission(spec, executable):
     return region.policy
 
 
-def _cuda_while_submission_regions(nodes, optional=()):
+def _cuda_while_submission_regions(nodes, optional=(), *, without_snapshot=False):
     if impl.current_cfg().arch != _ti_core.Arch.cuda:
         return ()
 
@@ -14242,7 +14250,8 @@ def _cuda_while_submission_regions(nodes, optional=()):
             end += 1
         regions.append(
             _CudaWhileSubmissionRegion(
-                nodes[cursor:control_index], nodes[control_index], nodes[control_index + 1 : end]
+                nodes[cursor:control_index], nodes[control_index], nodes[control_index + 1 : end],
+                without_snapshot=without_snapshot,
             )
         )
         cursor = end
@@ -14289,8 +14298,6 @@ class _GraphExecutable:
 
         for node in self.spec.nodes:
             flatten(node)
-        # Keep the conditional region's cache and capture topology invariant.
-        # A segment with optional probes can change outside that region.
         # As with the original nodes, the spec owns the alternate JIT caches.
         if spec._snapshot_payloads is None:
             spec._snapshot_payloads = _optional_control_segments(spec)
@@ -14298,7 +14305,10 @@ class _GraphExecutable:
         self.last_skipped = ()
         self.last_regions = ()
         self.last_snapshot_skipped = False
-        self._cuda_submission_regions = _cuda_while_submission_regions(flattened, optional)
+        # Pure probes can stand alone. Splitting a mixed segment would
+        # penalize every capture, even when the consumer requests every step.
+        pure = tuple(node for node, payload in optional.items() if payload is None)
+        self._cuda_submission_regions = _cuda_while_submission_regions(flattened, pure)
         self._idle_regions = ()
         self._masked_idle_region = None
         self._idle_steps = ()
@@ -14308,7 +14318,11 @@ class _GraphExecutable:
             self.payload_without_workspace = not any(
                 spec.fixed_runtime_args.keys() & node.recording_runtime_arg_names for node in retained
             )
-            if self._cuda_submission_regions:
+            if self._cuda_submission_regions and len(pure) != len(optional):
+                # The filtered prefix/suffix changes the native topology.
+                # Record it separately and only populate its cache on use.
+                self._idle_regions = _cuda_while_submission_regions(retained, without_snapshot=True)
+            elif self._cuda_submission_regions:
                 self._idle_regions = self._without_snapshots(self._cuda_submission_regions)
             else:
                 self._idle_steps = self._build_submission_steps(retained)
