@@ -48,6 +48,13 @@ def _declared_element_types(cls, name, classes, imported, module_trees):
     return ()
 
 
+def sequence_domain(item):
+    """Cover supplied elements as well as locally constructed owner variants."""
+    if item.get("kind") != "host_owner_sequence":
+        return set()
+    return set(item.get("owner_types", ())).union(child.get("owner_type") for child in item.get("constructors", ()))
+
+
 def constructor_items(schema):
     for item in schema.values():
         if item["kind"] == "host_owner_sequence":

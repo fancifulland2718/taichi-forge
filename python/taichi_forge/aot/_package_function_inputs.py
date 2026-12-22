@@ -23,6 +23,7 @@ from weakref import WeakKeyDictionary
 from taichi_forge_runtime._static_values import static_key
 from ._package_factories import _source_value
 from ._package_input_families import source_class
+from ._package_owner_sequences import sequence_domain
 
 
 class _InventoryLocalAliases(ast.NodeTransformer):
@@ -2059,7 +2060,22 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                 if resource_inventory is not None:
                     # This is a conservative source/type domain, not a second effects
                     # analysis. The existing compiler still selects actual writes.
+                    loops = syntax[functions[function][1]].owner_iterations
+                    iteration_sources = {source for group in loops.values() for source, _, _ in group}
                     for part in nodes:
+                        if part in iteration_sources:
+                            # A direct iteration reads the sequence, not every
+                            # sibling on its parent. Keep the full domain of every
+                            # element, even if a loop binding later escapes.
+                            receiver = value(part.value)
+                            if isinstance(receiver, _Owner):
+                                item = owners[receiver.identity].get(part.attr, {})
+                                kinds = sequence_domain(item)
+                                if (kinds and all(kind in owners for kind in kinds)
+                                        and not isinstance(static_member(classes[receiver.identity], part.attr, None),
+                                                           property)):
+                                    inventory.update((kind, ()) for kind in kinds)
+                                    continue
                         if isinstance(part, (ast.Name, ast.Attribute)):
                             fact = value(part)
                             if isinstance(fact, _Resource):

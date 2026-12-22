@@ -11977,6 +11977,55 @@ class State:
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+@pytest.mark.parametrize("escape", [False, True])
+def test_package_write_inventory_direct_sequence_preserves_children(tmp_path, monkeypatch, escape):
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace(
+        """@ti.data_oriented
+class Model:
+    def __init__(self, n):""", """@ti.data_oriented
+class Step:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.state = scope.field(ti.i32, shape=())
+    @ti.kernel
+    def advance(self):
+        self.state[None] += 2
+
+@ti.data_oriented
+class Model:
+    steps: tuple[Step, ...]
+    def __init__(self, n, steps):"""
+    ).replace("        scope.checkpoint = Checkpoint(self)", """        self.steps = tuple(steps)
+        scope.owner_sequence("steps", self.steps)
+        scope.checkpoint = Checkpoint(self)""").replace("        append_step(self, builder)", """        append_step(self, builder)
+        for step in self.steps:
+            builder.dispatch(step.advance)""")
+    if escape:
+        source = source.replace("        append_step(self, builder)", "        vars(self)\n        append_step(self, builder)")
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Step\n")
+    if escape:
+        with pytest.raises(ValueError, match="proven source"):
+            ti.aot.check_package(package)
+        return
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    assert package.model.constructors == 0
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        for count in (0, 2):
+            steps = [code.host.Step() for _ in range(count)]
+            model = code.host.Model(5, steps)
+            copies = model.checkpoint.copies
+            assert {id(c.source) for c in copies} == {id(model.values), *(id(s.state) for s in steps)}
+            for c in copies:
+                c.save()
+            for s in steps:
+                s.advance()
+                assert s.state[None] == 2
+            for c in copies:
+                c.restore()
+            assert all(s.state[None] == 0 for s in steps)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 @pytest.mark.parametrize('body', ['vars(self)\n        append_step(self, builder)',
                                   'builder.dispatch(self.checkpoint.copies[0].save)'])
 def test_package_write_inventory_does_not_drop_opaque_or_recursive_sources(tmp_path, monkeypatch, body):

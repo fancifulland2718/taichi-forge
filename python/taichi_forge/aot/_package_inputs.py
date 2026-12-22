@@ -197,7 +197,7 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
     from ._package_input_families import (
         owner_annotation_types, source_class, split_constructor_inputs, split_declared_owner_inputs,
     )
-    from ._package_owner_sequences import constructor_items
+    from ._package_owner_sequences import constructor_items, sequence_domain
 
     owners = {
         name + "." + owner: (schema, getattr(imported[name], source_class(tree, owner)))
@@ -394,13 +394,13 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
                     return None
                 result.add(value)
             elif kind in ("owner", "owner_input", "host_owner_sequence"):
-                children = item.get("owner_alternatives") or (
-                    item.get("constructors", ()) if kind == "host_owner_sequence" else (item,)
-                )
-                for child in children:
-                    if "owner_type" not in child:
+                types = sequence_domain(item) if kind == "host_owner_sequence" else {
+                    child.get("owner_type") for child in item.get("owner_alternatives") or (item,)
+                }
+                for child in types:
+                    if child not in owners:
                         return None
-                    fields = declared_fields(child["owner_type"], (*visited, owner))
+                    fields = declared_fields(child, (*visited, owner))
                     if fields is None:
                         return None
                     result.update(fields)
