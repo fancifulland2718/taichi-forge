@@ -164,6 +164,25 @@ either owner retires the transfer. Existing prepared calls on the other
 instance remain bound. With an independent execution domain, pass the same
 `execution_domain` to both instances’ calls and the transfer.
 
+For a large state set, the application can check its publication once per
+loaded component and use the published names directly. Suppose the set
+contains the state to preserve and one demand counter that must keep its
+fresh value. Resolve only that counter by its declared attribute path
+(a sequence of path segments).
+
+```python
+def state_names(component, set_name, demand_path):
+    names = list(component.contract_view()["host_resource_sets"][set_name])
+    names.remove(component.resource_name(demand_path))
+    return tuple(names)
+```
+
+Pass the result as the second argument to `candidate.prepare_copy_from`.
+A missing counter must fail selection before submission. Reuse the selection
+only for the same loaded component, source path and migration policy. Check
+the publication again when any of them changes. Matching names alone cannot
+establish compatibility across variants.
+
 Select each initialized, owned, packed array only once, including aliases.
 The dtype, element shape, rank and trailing extents must match. Only the first
 extent can grow. The initialized tail and unselected arrays remain unchanged.

@@ -132,6 +132,21 @@ with candidate.prepare_copy_from(current, ["position", "velocity"]) as transfer:
 独立调用仍可使用。若使用独立执行域，两个实例的调用和复制须传入同一个
 `execution_domain`。
 
+状态较多时，应用可以对已加载组件核验一次发布集合，直接使用集合里的资源名。
+假设集合中除要保留的状态外，只有一个需求计数器需要保留新实例的初值。
+只需按声明的属性路径（路径分段序列）解析该计数器。
+
+```python
+def state_names(component, set_name, demand_path):
+    names = list(component.contract_view()["host_resource_sets"][set_name])
+    names.remove(component.resource_name(demand_path))
+    return tuple(names)
+```
+
+把返回值作为 `candidate.prepare_copy_from` 的第二个参数。计数器缺失时应在提交前
+终止选择。仅在已加载组件、来源路径和迁移策略都相同时复用选择结果。
+任一条件变化后重新核对发布集合。仅凭同名无法确认不同变体兼容。
+
 仅能选择已初始化、归实例所有且紧密排列的数组，同一数组的多个别名只能选一次。
 数据类型、元素形状、维数和后续各维长度必须相同。只有第一维可增长。新增尾部保留
 初始化值，未选中的数组保持原值。交错排列的成员需要能处理步长的操作。
