@@ -817,9 +817,12 @@ class Api:
     def call(self, function, *arguments):
         self.ti_set_last_error(0, None)
         result = function(*arguments)
-        length = C.c_uint64()
-        code = self.ti_get_last_error(C.byref(length), None)
+        # Query the thread-local status on every call. Only failures need
+        # a message length and a buffer. Reading the status does not clear it.
+        code = self.ti_get_last_error(None, None)
         if code:
+            length = C.c_uint64()
+            self.ti_get_last_error(C.byref(length), None)
             message = C.create_string_buffer(length.value or 1)
             self.ti_get_last_error(C.byref(length), message)
             raise AotError(function.__name__, code, message.value.decode("utf-8", errors="replace"))

@@ -166,6 +166,39 @@ def test_lightweight_runtime_debug_assertion_polling(tmp_path):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_resource_calls_only_query_message_size_on_failure(monkeypatch):
+    from taichi_forge_runtime.aot import Runtime
+    from taichi_forge_runtime.aot._c_api import AotError
+
+    with Runtime(ti.cfg.arch.name) as runtime:
+        api = runtime._api
+        status = api.ti_get_last_error
+        queries = []
+
+        def trace(length, buffer):
+            queries.append((length is not None, buffer is not None))
+            return status(length, buffer)
+
+        monkeypatch.setattr(api, "ti_get_last_error", trace)
+        message = "invalid member " + "λ" * 256
+
+        def fail():
+            api.ti_set_last_error(-4, message.encode("utf-8"))
+
+        with pytest.raises(AotError) as exc:
+            api.call(fail)
+        assert exc.value.operation == "fail" and exc.value.code == -4
+        assert message in str(exc.value)
+        assert queries == [(False, False), (True, False), (True, True)]
+
+        # A new allocation clears the stale error and checks its own status.
+        queries.clear()
+        array = runtime.ndarray("i32", 4)
+        array.close()
+        assert queries and all(query == (False, False) for query in queries)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_lightweight_array_allocation_usages():
     from tests.python.aot_optix_probe import read, write
 
