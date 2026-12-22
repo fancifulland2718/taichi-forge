@@ -8,6 +8,9 @@ basis points (zero for an empty field). The device reader still needs the
 raw high count. Fused is a guarded pair with a single traversal per count pair.
 With --fixed-thresholds bind cutoffs as immutable Graph scalars instead
 of compiling a kernel per threshold. The fused control keeps its literals.
+With --active-change retain distinct denominators to compare activity
+across publication while reusing the high count. --entry also checks
+the prior cleanup before any command of the next step.
 Pass multiple modes for randomly interleaved steady-state measurements.
 The _single modes keep the same hand kernels in one graph with private scratch.
 The _wait controls keep identical kernels and require the canonical
@@ -37,7 +40,8 @@ class Case:
         params = (mode, a.size, loads, steps, a.budget)
         options = dict(reader=a.reader, public_count=manual and bool(a.reader),
                        ratio=a.ratio, joint=a.joint, fused=label == "fused",
-                       fixed_thresholds=a.fixed_thresholds and label != "fused")
+                       fixed_thresholds=a.fixed_thresholds and label != "fused",
+                       active_change=a.active_change, entry=a.entry)
         start = perf_counter_ns()
         if label == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
@@ -82,7 +86,7 @@ class Case:
         assert not (stats["pending"] or stats["request_pending"] or stats["skipped"])
         assert stats["delivered"] == (0 if a.off else a.samples + 1)
         host = sum(m.observation_host_readback_bytes for m in memory)
-        assert host == 32 * stats["delivered"]
+        assert host == (32 + 4 * a.active_change + 12 * a.entry) * stats["delivered"]
         np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[timed - 1])
         counters = []
         with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
@@ -132,6 +136,8 @@ def main():
                             "hand_single", "guarded_single", "block_single", "fused",
                             "guarded_wait", "block_wait"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
+    p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")
+    p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")
     p.add_argument("--ratio", action="store_true", help="Display the high fraction of active components")
     p.add_argument("--joint", action="store_true", help="Compute both ratio inputs in one range loop")
     p.add_argument("--reader", choices=("before", "after"))
@@ -143,7 +149,7 @@ def main():
     cadence.add_argument("--fixed", action="store_true", help="Request on the first step of every batch")
     cadence.add_argument("--off", action="store_true")
     a = p.parse_args()
-    a.ratio = a.ratio or a.joint
+    a.ratio = a.ratio or a.joint or a.active_change
     if min(a.size, a.budget, a.samples, a.rounds) <= 0 or a.size % 2:
         p.error("use an even size and positive counts")
     if {"block", "block_single", "block_wait"}.intersection(a.modes) and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
@@ -160,6 +166,7 @@ def main():
     steps = timed + len(refs)
     active = [int(np.count_nonzero(x > np.float32(THRESHOLD))) for _, x in refs]
     previous, total, share = np.full(a.size, -9, np.float32), 0, 0
+    active_count = 0
     counts = []
     events = [0, 0, 0]
     fields, expected = [], []
@@ -168,16 +175,21 @@ def main():
         row, x = refs[j]
         code = 2 if loads[j] < 0 else row[2]
         events[code] += 1
-        old, old_share = total, share
+        old, old_share, old_active = total, share, active_count
         if not code:
             previous, total = x, totals[j]
-            share = (10000 * total) // max(1, active[j])
+            active_count = active[j]
+            share = (10000 * total) // max(1, active_count)
         counts.append(old if a.reader == "before" else total)
         fields.append(previous)
         read = dict(step=i, version=-code if code else i, sample=-1.0 if code else float(x[i % a.size]))
         before = dict(step=i, share=old_share) if a.ratio else dict(step=i, above=old)
         after = dict(step=i, share=share) if a.ratio else dict(step=i, above=total)
+        if a.active_change:
+            after["delta"] = active_count - old_active
         expected.append(dict(before=before, after=after, read=read, done=dict(step=i + 1)))
+        if a.entry:
+            expected[-1]["entry"] = dict(step=i, version=-3, sample=-2.0)
 
     cases = []
     for mode in a.modes:

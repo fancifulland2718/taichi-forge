@@ -142,8 +142,14 @@ def count_pair(field: X, above: S, active: S, high: ti.f32, low: ti.f32):
             active[None] += 1
 
 
+@ti.kernel
+def active_difference(initial: S, final: S, delta: S):
+    delta[None] = final[None] - initial[None]
+
+
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
-          shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False):
+          shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False,
+          active_change=False, entry=False):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -161,6 +167,13 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         args["step"].fill(0)
         args["events"].fill(0)
 
+    sample = port("sample", dtype=ti.f32)
+    if entry and coverage:
+        # Before any work the previous step must already be retired.
+        args["version"].fill(-3)
+        args["sample"].fill(-2.0)
+        b.observe(step, version, sample, name="entry")
+
     if fixed_thresholds and (coverage or reader):
         high = b.private_scalar("high", ti.f32, DISPLAY_THRESHOLD)
         if coverage and ratio:
@@ -169,6 +182,8 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
     def sample_field(stage):
         if not coverage and reader != stage:
             return
+        if coverage and ratio:
+            active = initial if active_change and stage == "before" else final
         if coverage and fused:
             b.dispatch(fused_fraction, field, above, active, share)
         elif fixed_thresholds:
@@ -186,7 +201,11 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
                 b.dispatch(measure_coverage, field, active, template_args={"threshold": THRESHOLD})
         if coverage and ratio and not fused:
             b.dispatch(fraction, above, active, share)
-        if coverage:
+        if coverage and active_change and stage == "after":
+            delta = b.private_ndarray("delta", ti.i32, ())
+            b.dispatch(active_difference, initial, final, delta)
+            b.observe(step, share, delta, name=stage)
+        elif coverage:
             b.observe(step, share if ratio else above, name=stage)
         if reader == stage:
             b.dispatch(record_coverage, step, above, port("counts", steps))
@@ -194,7 +213,9 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
     if coverage or reader:
         above = port("above") if public_count else b.private_ndarray("above", ti.i32, ())
     if coverage and ratio:
-        active = b.private_ndarray("active", ti.i32, ())
+        if active_change:
+            initial = b.private_ndarray("initial", ti.i32, ())
+        final = b.private_ndarray("active", ti.i32, ())
         share = b.private_ndarray("share", ti.i32, ())
     sample_field("before")
 
@@ -222,7 +243,6 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         b.switch(solve, arms[:2], selector=selector, default_region=arms[2],
                  lowering_mode="portable" if mode == "portable" else "auto")
     sample_field("after")
-    sample = port("sample", dtype=ti.f32)
     b.dispatch(consume, step, version, field, sample)
     b.observe(step, version, sample, name="read")
     b.dispatch(finish, step, version, sample, port("history", steps), port("readings", steps, ti.f32))
