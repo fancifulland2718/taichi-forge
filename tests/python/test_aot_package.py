@@ -21556,6 +21556,16 @@ def step(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, p: ti.types.vector(2, t
         zeros = np.zeros(5, np.int32)
         a.from_numpy(zeros)
         b.from_numpy(zeros)
+        from taichi_forge_runtime.aot._value import ArgumentLayout
+
+        encoded = []
+        encode = ArgumentLayout.encode
+
+        def observe_encoding(layout, index, value, buffers):
+            encoded.append(index)
+            return encode(layout, index, value, buffers)
+
+        monkeypatch.setattr(ArgumentLayout, "encode", observe_encoding)
         p = np.zeros(2, np.int32)
         expected = zeros.copy()
         for mode in (0, 1, 0, 1, 1, 0):
@@ -21563,6 +21573,7 @@ def step(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, p: ti.types.vector(2, t
             code.host.step(a, mode, p)
             expected = expected * p[0] + p[1] + mode
         np.testing.assert_array_equal(a.to_numpy(), expected)
+        assert encoded == [2] * 6
         assert len(prepared) == 2
         with pytest.raises(ValueError, match="shape"):
             code.host.step(a, 1, np.ones(3, np.int32))

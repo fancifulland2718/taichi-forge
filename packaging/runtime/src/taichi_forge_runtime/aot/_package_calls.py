@@ -10,6 +10,8 @@ import operator
 import struct
 
 from ._package_values import HostTensor
+from ._runtime import NdArray, Scalar
+from ._value import _BoundValue
 
 _MISSING = object()
 _PATH_KEYS = frozenset(
@@ -125,6 +127,8 @@ def _token(value):
     # Exact types distinguish bool/int and +0/-0. Keep the observed objects
     # alive in the guard/call so an identity cannot be recycled underneath it.
     kind = type(value)
+    if kind is NdArray:
+        return kind, id(value)
     if kind in (type(None), bool, int, str, bytes):
         return kind, value
     if kind is float:
@@ -457,13 +461,13 @@ class OwnerGuard:
 
 class CachedCall:
     def __init__(self, guard, values, call, workspaces, *, arguments, argument_specs,
-                 specialize=False, constant_args=(), specialized_launch=False, value_template=None):
+                 specialize=False, constant_args=(), specialized_launch=False, value_template=None, tokens=None):
         self.guard, self.values, self.call = guard, values, call
         self._value_template = call if value_template is None else value_template
         self.value_layout = call._entry._argument_layout
         # Compare by-value tensors/records through their compiler-owned ABI,
         # never Python identity. The tokens describe the actual bound snapshot.
-        self.tokens = tuple(
+        self.tokens = tokens if tokens is not None else tuple(
             self._encoded_token(call._arguments[index])
             if index in self.value_layout.encoders else _token(value)
             for index, value in enumerate(values)
@@ -482,39 +486,40 @@ class CachedCall:
         value = argument.value.value
         return C.string_at(value.data, value.size)
 
-    def match_values(self, values):
-        buffers = []
-        tokens = tuple(
-            self._encoded_token(self.value_layout.encode(index, value, buffers))
-            if index in self.value_layout.encoders else _token(value)
-            for index, value in enumerate(values)
-        )
+    def resolve_values(self, values):
+        """Match or refresh one snapshot after validating the owner binding."""
+        # Encode mutable arguments exactly once. The same bytes used for
+        # comparison must back a direct launch when neither frame matches.
+        encoded = {}
+        tokens = []
+        for index, value in enumerate(values):
+            if index in self.value_layout.encoders:
+                encoded[index] = _BoundValue(self.value_layout, index, value)
+                tokens.append(self._encoded_token(encoded[index]._argument()))
+            else:
+                tokens.append(_token(value))
+        tokens = tuple(tokens)
         if tokens == self.tokens:
-            return self
+            return self, True
         other = self._alternate
         if other is not None and tokens == other.tokens:
             self._alternate = None
             other._alternate = self
-            return other
-        return None
-
-    def bind_values(self, values):
-        """Refresh explicit values after the caller checked the owner binding."""
+            return other, True
         if not self.specialized_launch:
-            return None
-        from ._runtime import Scalar
+            return None, False
 
         arguments = list(self.arguments)
         updates = []
         for index, (spec, value) in enumerate(zip(self.argument_specs, values)):
             if spec["kind"] == "value":
                 if not reusable_scalar(value):
-                    return None
+                    return None, False
                 arguments[index] = Scalar(spec["dtype"], value)
             elif spec["kind"] == "compound":
-                arguments[index] = value
-            elif _token(value) != self.tokens[index]:
-                return None
+                arguments[index] = encoded[index]
+            elif tokens[index] != self.tokens[index]:
+                return None, False
             else:
                 continue
             updates.append((index, arguments[index]))
@@ -524,7 +529,7 @@ class CachedCall:
         updated = CachedCall(self.guard, values, call, self.workspaces,
                              specialize=self.specialize, constant_args=self.constant_args,
                              specialized_launch=True, arguments=arguments,
-                             argument_specs=self.argument_specs, value_template=self._value_template)
+                             argument_specs=self.argument_specs, value_template=self._value_template, tokens=tokens)
         # Encode and validate the replacement before retiring anything.
         # A stream of new values still uses direct launches without preparing
         # each frame. Only recurrence promotes a frame to fixed replay.
@@ -532,7 +537,7 @@ class CachedCall:
             self._alternate.close()
             self._alternate = None
         updated._alternate = self
-        return updated
+        return updated, False
 
     def run(self, *, reuse=False):
         # The caller has already selected the entry's backend and task contract.

@@ -2039,15 +2039,13 @@ class entry:
                 construction[3].callback(_discard_construction_calls, package, cache_owner, cache)
         previous = cache.get(self)
         if previous is not None and (previous.guard is None or previous.guard.matches(owner)):
-            matched = previous.match_values(values) if values else previous
-            if matched is not None:
-                if matched is not previous:
-                    cache[self] = matched
-                return matched.run(reuse=True)
-            updated = previous.bind_values(values)
-            if updated is not None:
-                cache[self] = updated
-                return updated.run()
+            if not values:
+                return previous.run(reuse=True)
+            resolved, reuse = previous.resolve_values(values)
+            if resolved is not None:
+                if resolved is not previous:
+                    cache[self] = resolved
+                return resolved.run(reuse=reuse)
         selected = self._select(owner)
         contract = selected.contract
         from ._package_calls import CachedCall, OwnerGuard, reusable_scalar, reusable_value, specialization_constant_args
