@@ -12,7 +12,7 @@ import zipfile
 import zlib
 
 from taichi_forge.aot import _unified_package as linker
-from taichi_forge_runtime.aot._entry_blocks import ENTRY_PREFIX, pack_entry_blocks, read_entry
+from taichi_forge_runtime.aot._entry_blocks import BLOCK_LIMIT, ENTRY_PREFIX, entry_location, pack_entry_blocks, read_entry
 from taichi_forge_runtime.aot._package_manifest import (
     entry_headers, materialize_manifest, with_entry_headers,
 )
@@ -305,6 +305,28 @@ def _entry_records(raw):
     return {"component_contracts/" + digest + ".json" for _, digest in json.loads(raw).get("references", ())}
 
 
+def entry_imports(view):
+    """Recover missing evidence from the pinned archive, never from a new symbol."""
+    from taichi_forge_runtime.aot._native_records import read_entry_imports
+
+    imports = read_entry_imports(view.archive.source, view.index)
+    for symbol in view.library._symbols:
+        name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
+        if name not in imports:
+            imports[name] = _entry_records(view.entry_document(name))
+    return imports
+
+
+def _entry_span(view, name, indexes):
+    members = view.index["members"]
+    logical, offset, size = entry_location(name, view.read, members.__contains__, indexes)
+    physical = members[logical]
+    total = view.archive.spans[physical][0].file_size
+    if size is not None and (offset + size > total or total > BLOCK_LIMIT):
+        raise ValueError("Invalid packed component entry block")
+    return physical.removeprefix("records/"), offset, total if size is None else size, total
+
+
 def _linked_signatures(rows, current, mapping, *, changed_arguments):
     linked = []
     for row in rows:
@@ -358,19 +380,33 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
     required_records = {"signatures/" + row["value"] + ".json" for row in signatures}
     previous_records = {"signatures/" + r["value"] + ".json" for r in json.loads(old.read("unified_abi.json"))
                         if r["key"] in removed}
+    prior = entry_imports(old)
+    contract_imports = {}
     for symbol in removed:
         name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
-        previous_records.update(_entry_records(old.entry_document(name)))
+        previous_records.update(prior[name])
 
     def records():
+        retained, indexes = {}, {}
+
         def read_entry_document(name):
-            symbol = unquote(name[len(ENTRY_PREFIX):-5])
-            raw = part.entry_document(name) if symbol in new_symbols else old.entry_document(name)
-            required_records.update(_entry_records(raw))
+            if name in retained:
+                return old.entry_document(name)
+            raw = part.entry_document(name)
+            contract_imports[name] = _entry_records(raw)
+            required_records.update(contract_imports[name])
             return raw
 
-        ordered = [ENTRY_PREFIX + quote(s, safe="-_.") + ".json" for s in linker._ordered_entries(manifest)]
-        yield from pack_entry_blocks(ordered, read_entry_document, level=linker._COMPRESSION_LEVEL)
+        ordered = []
+        for symbol in linker._ordered_entries(manifest):
+            name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
+            ordered.append(name)
+            if symbol not in new_symbols:
+                retained[name] = _entry_span(old, name, indexes)
+                contract_imports[name] = prior[name]
+                required_records.update(contract_imports[name])
+        yield from pack_entry_blocks(ordered, read_entry_document, level=linker._COMPRESSION_LEVEL,
+                                     retained=retained)
         names = (index["members"].keys() - (previous_records - required_records)) | required_records | set(extra_tables)
         for name in sorted(names):
             if not name.startswith(("component_entry_blocks/", ENTRY_PREFIX)):
@@ -419,7 +455,7 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             if symbol in source["imports"]:
                 imports[unit] = source["imports"][symbol]
         linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings,
-                              value_routes=routes, implementations=implementations, root_imports=imports)
+                              value_routes=routes, implementations=implementations, root_imports=imports, entry_imports=contract_imports)
 
 
 def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=(), additions=()):

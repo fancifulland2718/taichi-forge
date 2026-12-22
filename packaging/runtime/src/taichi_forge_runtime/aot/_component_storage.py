@@ -82,7 +82,7 @@ def _entry_records(entry):
             yield ("contract", name), value
 
 
-def encode_entry_documents(entries):
+def encode_entry_documents(entries, *, imports=None):
     """Encode each entry identically when built alone or as part of a library."""
     documents = {}
     for name, entry in entries.items():
@@ -107,6 +107,8 @@ def encode_entry_documents(entries):
                 groups[path[2]] = None
             else:
                 contract[path[1]] = None
+        if imports is not None:
+            imports[name] = {_record_file(key) for _, key in references}
         documents[name] = _json_bytes({
             "storage_format": _ENTRY_SECTIONS_FORMAT,
             "sha256": sha256(original).hexdigest(),

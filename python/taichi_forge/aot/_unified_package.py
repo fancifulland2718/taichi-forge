@@ -72,6 +72,7 @@ class _Projection:
         self.cache_links = cache_links
         self.previous = previous
         self.link_inputs = None
+        self.entry_imports = {}
         self.reused = False
 
     def finish(self, module, manifest, payloads):
@@ -101,7 +102,8 @@ class _Projection:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             manifest["files"][relative] = hashlib.sha256(data).hexdigest()
-        documents = module._encode_component_entries(shared=True) if defer_entries and not self.reused else {}
+        documents = (module._encode_component_entries(shared=True, imports=self.entry_imports)
+                     if defer_entries and not self.reused else {})
         return manifest, documents
 
 
@@ -321,6 +323,9 @@ def _worker(request):
             index = json.loads(archive.read("unified_llvm.json"))
             entries = index["entries"]
             published = read_imports(archive, entries)
+            from taichi_forge_runtime.aot._native_records import read_entry_imports
+
+            projection.entry_imports = read_entry_imports(archive, index)
             requested = {key: tuple(sorted(set(root_imports[key]))) for key in set(entries.values()) if key in root_imports}
         if stored != value_routes or selected or published != requested:
             # The link receipt already proved identical contract inputs, so
@@ -343,7 +348,8 @@ def _worker(request):
                 raise ValueError("Invalid unified LLVM entry table")
             records = retained if retained is not None else _module_members(module, manifest, documents)
             _write_library(archive, baseline, roots, records,
-                           directory.parent / "bodies", manifest, value_routes=value_routes, root_imports=root_imports)
+                           directory.parent / "bodies", manifest, value_routes=value_routes, root_imports=root_imports,
+                           entry_imports=projection.entry_imports)
     elif log:
         log.write("reused complete code.tcm")
     if log:
@@ -501,7 +507,7 @@ class _CompressedMembers:
 
 
 def _write_library(archive, baseline, roots, records, directory, manifest, *, value_bindings=(),
-                   value_routes=None, implementations=None, root_imports=None):
+                   value_routes=None, implementations=None, root_imports=None, entry_imports=None):
     """Link logical records and numerical units in the same order for full and partial builds."""
     members = {}
     written = set()
@@ -539,6 +545,14 @@ def _write_library(archive, baseline, roots, records, directory, manifest, *, va
     if value_routes:
         from taichi_forge_build._value_functions import write_implementations
         write_implementations(archive, baseline, implementations or {}, {})
+    if entry_imports:
+        _write_entry_imports(archive, roots, members, entry_imports)
+
+
+def _write_entry_imports(archive, roots, members, imports):
+    from taichi_forge_runtime.aot._native_records import pack_entry_imports
+
+    _write_member(archive, "entry_imports.json", _bytes(pack_entry_imports(roots, members, imports)))
 
 
 def _write_units(archive, directory, baseline, roots, manifest):

@@ -548,6 +548,7 @@ def test_direct_indexed_updates_do_not_rebuild_untouched_definitions(tmp_path, m
         call, = impl["calls"]
         locations = reader.storage("direct_indexed.first")
         assert not locations["unindexed"]
+        assert locations["contract_imports"].keys() == reader.implementations("direct_indexed.first").keys()
         assert set(locations["units"]) == {impl["unit"], call["selected"]}
         return call["selected"]
 
@@ -807,6 +808,67 @@ def test_indexed_update_rejects_damage_and_unsafe_inventories(tmp_path):
     with pytest.raises(ValueError, match="code.tcm"):
         IndexedLibrary(new).write_update(old, tmp_path / "partial")
     assert not (tmp_path / "partial").exists()
+
+
+def test_relink_reuses_only_whole_entry_blocks_in_original_order():
+    from taichi_forge_runtime.aot._entry_blocks import BLOCK_LIMIT, entry_location, pack_entry_blocks
+
+    docs = {f"component_entries/{n}.json": bytes([n]) * (BLOCK_LIMIT // 2) for n in range(6)}
+    original = dict(pack_entry_blocks(docs, docs.__getitem__, level=6))
+    spans = {}
+    objects = {}
+    for name in docs:
+        key, start, size = entry_location(name, original.__getitem__, original.__contains__)
+        raw = original[key]
+        fingerprint = hashlib.sha256(raw).hexdigest()
+        objects[fingerprint] = raw
+        spans[name] = fingerprint, start, size, len(raw)
+
+    def relink(names, keep):
+        reads = []
+        packed = dict(pack_entry_blocks(names, lambda n: reads.append(n) or docs[n], level=6, retained=keep))
+        actual = {k: objects[v] if isinstance(v, str) else v for k, v in packed.items()}
+        assert actual == dict(pack_entry_blocks(names, docs.__getitem__, level=6))
+        return reads
+
+    a, b, c, d, e, f = docs
+    assert relink(list(docs), spans) == []
+    assert relink([e, f, c, d], spans) == []
+    assert relink([b, a, c, d], spans) == [b, a]
+    assert relink([a, b, c], spans) == [c]
+    docs[b] = b"new"
+    del spans[b]
+    assert sorted(relink(list(docs), spans)) == [a, b]
+
+
+def test_entry_imports_track_shared_contracts_and_missing_evidence(tmp_path):
+    from taichi_forge_runtime.aot._component_storage import encode_entry_documents
+    from taichi_forge_runtime.aot._native_records import pack_entry_imports, read_entry_imports
+
+    names = ["component_entries/" + s + ".json" for s in "abc"]
+    shared = {"dimensions": {"size": "x" * 2048}}
+    imports = {}
+    docs = encode_entry_documents({n: {"contract": shared if i < 2 else {}} for i, n in enumerate(names)},
+                                  imports=imports)
+    roots = dict.fromkeys("dcba")
+    index = dict(entries=roots, members=dict.fromkeys(docs))
+    rows = pack_entry_imports(roots, docs, imports)
+    assert rows == [[0], [0], [], None]
+
+    def read(value):
+        with zipfile.ZipFile(tmp_path / "archive", "w") as z:
+            if value is not None:
+                z.writestr("entry_imports.json", json.dumps(value))
+        with zipfile.ZipFile(tmp_path / "archive") as z:
+            return read_entry_imports(z, index)
+
+    assert read(None) == {}
+    assert read(rows) == imports
+    for bad in ([False], [0, 0], [-1], [1], 0):
+        with pytest.raises(ValueError, match="entry import"):
+            read([bad, *rows[1:]])
+    with pytest.raises(ValueError, match="entry import"):
+        read(rows[1:])
 
 
 def test_indexed_storage_and_relink_share_record_ranges(tmp_path, monkeypatch):

@@ -491,7 +491,7 @@ class IndexedLibrary:
         central directory. These are code locations, not a runnable slice.
         """
         variants = self.implementations(definition, owner=owner, symbol=symbol)
-        (units, records), imports = self._native[3:]
+        (units, records, contracts), imports = self._native[3:]
         needed = {row["unit"] for row in variants.values()}
         dependencies, unindexed = {}, []
         for name, row in variants.items():
@@ -511,7 +511,17 @@ class IndexedLibrary:
                 raise ValueError("Missing implementation record: " + name)
             offset, size = records[name]
             selected[name] = dict(offset=offset, size=size)
-        return dict(units=locations, records=selected, imports=dependencies, unindexed=unindexed)
+        # Keep shared contract bytes separate from the code accounting.
+        # An absent symbol means unknown, an empty list is a known leaf.
+        edges = {name: list(contracts[name]) for name in variants if name in contracts}
+        shared = {}
+        for name in sorted({key for row in edges.values() for key in row}):
+            if name not in records:
+                raise ValueError("Missing shared contract record: " + name)
+            offset, size = records[name]
+            shared[name] = dict(offset=offset, size=size)
+        return dict(units=locations, records=selected, imports=dependencies, unindexed=unindexed,
+                    contract_imports=edges, contract_records=shared)
 
     def trace(self, definition, target, *, owner=None, symbol=None):
         """Trace entry choices without importing Host modules or preparing code."""

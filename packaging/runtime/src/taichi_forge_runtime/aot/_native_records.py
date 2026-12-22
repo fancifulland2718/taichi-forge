@@ -44,13 +44,20 @@ def unit_records(archive, index, replacements):
     """Locate each unit as the native loader does, including packed root lanes."""
     spans = record_spans(archive)
     records = {name: (info.header_offset, length) for name, (info, length) in spans.items()
-               if name.startswith(("code_units/", "unit_blocks/", "value_functions/"))}
+               if name.startswith(("code_units/", "unit_blocks/", "value_functions/", "records/"))}
     packed = index_blocks(archive, index) if "unit_blocks" in index else {}
     units = {key: block_name(group) for key, (group, _) in packed.items()}
     for variants in replacements.values():
         for key in variants.values():
             units[key] = "value_functions/" + key + ".bc"
-    return units, records
+    members = index.get("members", {})
+    imports = read_entry_imports(archive, index)
+    contracts = {}
+    if imports:
+        for symbol, name in zip(sorted(index["entries"]), _entry_names(index["entries"])):
+            if name in imports:
+                contracts[symbol] = tuple(sorted({members[key] for key in imports[name]}))
+    return units, records, contracts
 
 
 def pack_imports(roots, imports):
@@ -86,3 +93,44 @@ def read_imports(archive, roots):
             raise ValueError("Invalid native import references")
         result[unit] = tuple(units[i] for i in row)
     return result
+
+
+def _entry_names(roots):
+    from urllib.parse import quote
+    from ._entry_blocks import ENTRY_PREFIX
+
+    for symbol in sorted(roots):
+        yield ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
+
+
+def _contracts(members):
+    return sorted(name for name in members if name.startswith("component_contracts/"))
+
+
+def pack_entry_imports(roots, members, imports):
+    """Project exact contract edges onto existing symbol and member tables."""
+    ids = {name: i for i, name in enumerate(_contracts(members))}
+    return [sorted({ids[key] for key in imports[name]}) if name in imports else None
+            for name in _entry_names(roots)]
+
+
+def read_entry_imports(archive, index):
+    """A missing row requires reading the entry. An empty row proves no edges."""
+    import json
+
+    if "entry_imports.json" not in archive.NameToInfo:
+        return {}
+    rows = json.loads(archive.read("entry_imports.json"))
+    roots = index["entries"]
+    if not isinstance(rows, list) or len(rows) != len(roots):
+        raise ValueError("Invalid entry import inventory")
+    keys = _contracts(index["members"])
+    imports = {}
+    for name, row in zip(_entry_names(roots), rows):
+        if row is None:
+            continue
+        if (not isinstance(row, list) or any(type(i) is not int or not 0 <= i < len(keys) for i in row)
+                or row != sorted(set(row))):
+            raise ValueError("Invalid entry import references")
+        imports[name] = {keys[i] for i in row}
+    return imports
