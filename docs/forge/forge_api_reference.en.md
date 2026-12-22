@@ -3374,15 +3374,22 @@ orders captures, the lane can instead rebind one capture cache to successive
 slots. The slots still own separate results. Structured control, native
 providers and specialized recipes retain segmented execution.
 
-On this combined replay path, a skipped capture may also omit a reduction
-that writes only Graph-private scalars created with `private_ndarray`.
-Each destination must be initialized unconditionally before any read or
-control flow, and only later snapshots may use it. The runtime also checks
-for visible effects and requires the same input symbols on retained commands.
-A public output, an accumulator, an earlier observation or a current-step
-reader keeps the producer live. For example, a grid probe may disappear
-while the grid clear after it still runs. Adding a solver read of the probe
-restores the reduction even when display requests stop.
+On this combined replay path, a skipped capture can omit a chain of
+computations on Graph-private scalars created with `private_ndarray`.
+For example, a grid reduction produces mass and vertical momentum,
+then a separate kernel calculates mean vertical velocity. When only a
+later snapshot needs those values, a step without capture can omit both
+kernels. Grid clearing still runs. Reading the current mass in the solver
+keeps the reduction. Reading the mean keeps both kernels.
+
+The runtime checks consumers in reverse order. It can remove a producer
+only after accounting for every use of every output. Each output needs
+an unconditional initialization before it is read or control flow begins.
+A derived value can read other scalar inputs before that store. A prior
+observation of the output, an accumulator, a second writer, a public
+output or an unknown effect prevents removal. Public inputs must still
+be validated on a retained command. If this keeps a computation live,
+its private inputs must also be produced.
 
 Ordinary `submit()` on flat native CUDA and Vulkan control graphs applies
 the same checks to individual dispatches outside control. A required
