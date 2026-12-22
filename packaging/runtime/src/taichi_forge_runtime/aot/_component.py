@@ -1123,6 +1123,35 @@ class ComponentInstance:
         with self._component._module._runtime._lock:
             self._initialize(data, zero=zero)
 
+    def read_resources(self, names):
+        """Synchronously download selected initialized owned arrays as bytes.
+
+        Keys use the supplied names. Select each resource once, including
+        aliases. Like resource(name).read(), this waits for preceding work
+        and does not prevent later submissions from modifying the device.
+        """
+        from ._runtime import NdArray
+
+        if isinstance(names, str):
+            raise TypeError("Supply a sequence of component resource names")
+        names = tuple(names)
+        runtime = self._component._module._runtime
+        with runtime._lock:
+            self._check_local()
+            if self._transfer_active:
+                raise RuntimeError("Component Field transfer is in progress")
+            keys = [self._component._aliases[name] for name in names]
+            if len(set(keys)) != len(keys):
+                raise ValueError("Download repeats an aliased component resource")
+            if any(key not in self._initialized or key not in self._component._dense_upload_resources for key in keys):
+                raise ValueError("Download requires initialized owned dense component resources")
+            arrays = [self._resources[key] for key in keys]
+            buffers = [bytearray(array.nbytes) for array in arrays]
+            if not NdArray._try_transfer_batch(runtime, arrays, buffers, to_device=False):
+                for array, buffer in zip(arrays, buffers):
+                    array.read_into(buffer)
+            return {name: bytes(buffer) for name, buffer in zip(names, buffers)}
+
     def _fresh_dense_zero(self, selected):
         """Credit a first explicit zero request only on untouched private roots."""
         runtime = self._component._module._runtime
@@ -1177,6 +1206,13 @@ class ComponentInstance:
         self._state_generation += 1
         self._component._module._runtime._binding_epoch += 1
         if pristine:
+            self._initialized.update(selected)
+            return
+        from ._runtime import NdArray
+
+        runtime = self._component._module._runtime
+        if NdArray._try_transfer_batch(runtime, [self._resources[key] for key in selected],
+                                       selected.values(), to_device=True):
             self._initialized.update(selected)
             return
         for name, value in selected.items():

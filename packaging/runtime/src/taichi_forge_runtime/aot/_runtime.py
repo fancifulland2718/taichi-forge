@@ -996,6 +996,44 @@ class NdArray:
         result.elem_type = self._code
         return result
 
+    @staticmethod
+    def _try_transfer_batch(runtime, arrays, buffers, *, to_device):
+        """Synchronous component IO under the runtime lock. False means no IO."""
+        count = len(arrays)
+        if count < 2 or count != len(buffers) or runtime.arch != "cuda" or runtime._borrower is not None:
+            return False
+        function = runtime._api.ndarray_batch_transfer(to_device)
+        if function is None:
+            return False
+        descriptors = (abi.NdArray * count)()
+        pointers = (C.c_void_p * count)()
+        sizes = (C.c_uint64 * count)()
+        # Keep buffer exports pinned through the native wait and transfer.
+        views = []
+        for i, (array, buffer) in enumerate(zip(arrays, buffers)):
+            if (type(array) is not NdArray or not isinstance(array.dtype, str)
+                    or not array.nbytes or array._memory._handle is None):
+                return False
+            if to_device and type(buffer) is bytes:
+                if len(buffer) != array.nbytes:
+                    return False
+                pointers[i] = C.cast(buffer, C.c_void_p)
+            else:
+                try:
+                    view = memoryview(buffer)
+                except (ValueError, TypeError, BufferError):
+                    return False
+                if view.readonly or not view.c_contiguous or view.nbytes != array.nbytes:
+                    return False
+                views.append(view)
+                pointers[i] = C.addressof(C.c_char.from_buffer(view))
+            descriptors[i] = array._descriptor(runtime)
+            sizes[i] = array.nbytes
+        if not runtime._api.call(function, runtime._handle, count, descriptors, pointers, sizes):
+            return False
+        runtime._pending.clear()
+        return True
+
     def _transfer(self, buffer, *, to_device):
         view = memoryview(buffer)
         if not view.c_contiguous or view.nbytes != self.nbytes:

@@ -768,6 +768,16 @@ class Api:
         self._ndarray_transfers_available = True
         return True
 
+    def ndarray_batch_transfer(self, to_device):
+        name = "ti_try_copy_ndarrays_from_host_ext" if to_device else "ti_try_copy_ndarrays_to_host_ext"
+        if not hasattr(self, name):
+            function = getattr(self.library, name, None)
+            if function is not None:
+                function.argtypes = [Handle, UInt, C.POINTER(NdArray), C.POINTER(C.c_void_p), C.POINTER(C.c_uint64)]
+                function.restype = UInt
+            setattr(self, name, function)
+        return getattr(self, name)
+
     def load_ndarray_element_transfers(self):
         if getattr(self, "_ndarray_element_transfers_loaded", False):
             return

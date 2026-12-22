@@ -975,6 +975,50 @@ taichi::lang::DevicePtr resolve_memory_slice(Runtime &runtime,
   return allocation.allocation.get_ptr(allocation.byte_offset + slice.offset);
 }
 
+TiBool try_transfer_ndarrays(TiRuntime handle,
+                             uint32_t count,
+                             const TiNdArray *arrays,
+                             const void **sources,
+                             void **targets,
+                             const uint64_t *sizes) {
+  using namespace taichi::lang;
+  TI_CAPI_TRY_CATCH_BEGIN();
+  if (!handle || !arrays || (!sources && !targets) || !sizes || !count ||
+      count > std::numeric_limits<int>::max())
+    throw MemoryBindingError("Invalid Host ndarray transfer batch");
+  auto &runtime = *reinterpret_cast<Runtime *>(handle);
+  if (runtime.arch != taichi::Arch::cuda)
+    return TI_FALSE;
+  std::lock_guard<std::recursive_mutex> lock(runtime.submission_mutex());
+  std::vector<DevicePtr> pointers;
+  std::vector<size_t> bytes;
+  pointers.reserve(count);
+  bytes.reserve(count);
+  // Validate all descriptors against their current owners before any IO.
+  // Resolve each member offset, never widen a transfer to its parent root.
+  for (uint32_t i = 0; i < count; ++i) {
+    if (capi::validated_ndarray_bytes(runtime, arrays[i]) != sizes[i] ||
+        sizes[i] > std::numeric_limits<size_t>::max())
+      throw MemoryBindingError("Host ndarray transfer size differs from its logical shape");
+    const auto memory = runtime.get_memory(arrays[i].memory);
+    if (!sizes[i] || memory.dense_layout)
+      return TI_FALSE;
+    if (!(sources ? sources[i] : targets[i]))
+      throw MemoryBindingError("Host ndarray transfer requires a buffer");
+    pointers.push_back(memory.allocation.get_ptr(memory.byte_offset));
+    bytes.push_back(static_cast<size_t>(sizes[i]));
+  }
+  runtime.wait();
+  const auto status = check_transfer_result(
+      sources ? upload_data(runtime.get(), pointers.data(), sources, bytes.data(),
+                            static_cast<int>(count))
+              : readback_data(runtime.get(), pointers.data(), targets,
+                              bytes.data(), static_cast<int>(count)));
+  return status == RhiResult::success ? TI_TRUE : TI_FALSE;
+  TI_CAPI_TRY_CATCH_END();
+  return TI_FALSE;
+}
+
 void transfer_ndarray(Runtime &runtime, const TiNdArray &array, void *host,
                       uint64_t size, bool upload) {
   using namespace taichi::lang;
@@ -1228,6 +1272,22 @@ void ti_copy_ndarray_element_to_host_ext(TiRuntime runtime, void *target,
   transfer_ndarray_element(*reinterpret_cast<Runtime *>(runtime), *array, *index,
                            target, size, false);
   TI_CAPI_TRY_CATCH_END();
+}
+
+TiBool ti_try_copy_ndarrays_from_host_ext(TiRuntime runtime,
+                                          uint32_t count,
+                                          const TiNdArray *arrays,
+                                          const void **sources,
+                                          const uint64_t *sizes) {
+  return try_transfer_ndarrays(runtime, count, arrays, sources, nullptr, sizes);
+}
+
+TiBool ti_try_copy_ndarrays_to_host_ext(TiRuntime runtime,
+                                        uint32_t count,
+                                        const TiNdArray *arrays,
+                                        void **targets,
+                                        const uint64_t *sizes) {
+  return try_transfer_ndarrays(runtime, count, arrays, nullptr, targets, sizes);
 }
 
 void ti_copy_ndarray_from_host_ext(TiRuntime runtime, const TiNdArray *array,

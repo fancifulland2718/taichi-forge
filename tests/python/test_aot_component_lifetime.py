@@ -602,6 +602,66 @@ def _x(instance):
     return struct.unpack(f"<{instance.dimensions['capacity']}f", instance.resource("x").read())
 
 
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_component_host_batches_validate_before_transfer_and_keep_owners(tmp_path, monkeypatch):
+    import ctypes as C
+
+    from taichi_forge_runtime.aot import _c_api as abi
+
+    path = _export(tmp_path)
+    with Runtime("cuda") as rt, rt.load_module(path) as module:
+        code = module.component("step")
+        with code.instantiate(dict(capacity=7, active=3)) as a, _instance(code, 13, 3) as peer:
+            source = bytearray(b"y" * 28)
+            data = dict(y=source, alias_x=b"x" * 28, m=b"m" * 112, v=b"v" * 84)
+            with pytest.raises(ValueError, match="initialized"):
+                a.read_resources(data)
+            with pytest.raises(ValueError, match="aliased"):
+                a.read_resources(["x", "alias_x"])
+            api = rt._api
+            upload = api.ndarray_batch_transfer(True)
+            download = api.ndarray_batch_transfer(False)
+            assert upload and download
+            calls = []
+            invoke = api.call
+
+            def record(function, *args):
+                value = invoke(function, *args)
+                if function is upload or function is download:
+                    calls.append((function, args[1], value))
+                return value
+
+            monkeypatch.setattr(api, "call", record)
+            a.initialize(data)
+            snapshot = a.read_resources(iter(data))
+            assert list(snapshot) == list(data) and snapshot == data
+            assert calls == [(upload, 4, 1), (download, 4, 1)]
+            source[:] = bytes(28)
+            assert snapshot["y"] == a.resource("y").read() == b"y" * 28
+            assert peer.read_resources(["x", "y"]) == dict(x=bytes(52), y=bytes(52))
+
+            # The last invalid descriptor must not commit the valid prefix.
+            arrays = (abi.NdArray * 2)(*(a.resource(k)._descriptor(rt) for k in ("x", "y")))
+            sizes = (C.c_uint64 * 2)(28, 27)
+            blob = C.create_string_buffer(28)
+            pointers = (C.c_void_p * 2)(C.addressof(blob), C.addressof(blob))
+            with pytest.raises(abi.AotError, match="logical shape"):
+                api.call(upload, rt._handle, 2, arrays, pointers, sizes)
+            assert a.read_resources(data) == snapshot
+            with a.prepare(values=dict(gravity=[1, 2, 3])) as call:
+                with pytest.raises(RuntimeError, match="closing prepared"):
+                    a.initialize(data)
+            # An older runtime lacks both optional symbols.
+            monkeypatch.setattr(api, "ndarray_batch_transfer", lambda direction: None)
+            a.initialize(dict(x=b"a" * 28, y=b"b" * 28))
+            assert a.read_resources(["x", "y"]) == dict(x=b"a" * 28, y=b"b" * 28)
+            with pytest.raises(ValueError, match="contiguous"):
+                a.initialize(dict(x=b"c" * 28, y=b""))
+            assert a.resource("x").read() == b"c" * 28
+        with pytest.raises(RuntimeError, match="closed"):
+            a.read_resources(["x"])
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_component_copy_coalesces_only_contiguous_selected_spans(tmp_path, monkeypatch):
     import json
@@ -699,6 +759,11 @@ def test_component_copy_preserves_unselected_gap_and_rejects_interleaving(tmp_pa
         with source.instantiate(dict(n=7, padding=3)) as a, source.instantiate(dict(n=7, padding=3)) as b:
             for item in (a, b):
                 item.initialize(zero=("neighbor", "payload", "padding_state"))
+            values = dict(neighbor=b"n" * 28, payload=b"p" * 28)
+            a.initialize(values)
+            assert a.read_resources(values) == values
+            assert a.resource("neighbor").read() == b"n" * 28
+            assert a.resource("payload").read() == b"p" * 28
             with pytest.raises(RuntimeError, match="packed storage"):
                 b.prepare_copy_from(a, ["payload", "neighbor"])
 
@@ -1009,6 +1074,15 @@ def test_first_dense_zero_does_not_upload_over_a_live_domain(tmp_path, monkeypat
             writes.append(array)
             upload(array, data)
 
+        transfer = NdArray._try_transfer_batch
+
+        def observe_batch(runtime, arrays, buffers, *, to_device):
+            done = transfer(runtime, arrays, buffers, to_device=to_device)
+            if done and to_device:
+                writes.extend(arrays)
+            return done
+
+        monkeypatch.setattr(NdArray, "_try_transfer_batch", staticmethod(observe_batch))
         monkeypatch.setattr(NdArray, "write", observe)
         fresh.initialize(zero=resources)
         assert not writes and fresh._state_generation == 1
