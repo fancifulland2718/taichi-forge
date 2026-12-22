@@ -169,6 +169,113 @@ def test_raw_buffer_commands_reject_interleaved_members_before_replay(tmp_path):
             assert sibling.read() == original[1]
 
 
+@ti.data_oriented
+class _FieldStage:
+    def __init__(self, source):
+        self.n = source.n
+        scope = ti.experimental.ResourceScope(self)
+        scope.borrow("upstream", source.payload, dimensions={"n": scope.dim("n")}, external=True)
+        scope.payload = scope.field(ti.f32, shape=scope.dim("n"), initialization="zero")
+
+    @ti.kernel
+    def update(self):
+        for i in self.payload:
+            self.payload[i] = self.upstream[i] + 3
+
+    @ti.kernel
+    def advance(self):
+        for i in self.payload:
+            self.payload[i] += 1
+
+    def record(self, builder):
+        builder.dispatch(self.update)
+
+    def local(self, builder):
+        builder.dispatch(self.advance)
+
+
+def _export_stages(tmp_path):
+    from tests.python.test_aot_component_borrowed import _InputSource
+
+    source = _InputSource(7, 3)
+    stage = _FieldStage(source)
+    artifact = ti.aot.Module()
+    ti.aot.Component.from_owner(source).compile_graph(
+        source.record, host_resources=(source.neighbor, source.padding_state)
+    ).export(artifact, "source")
+    ti.aot.Component.from_owner(stage).compile_graph(
+        stage.record, initializer=stage.record, operations=dict(local=stage.local)
+    ).export(artifact, "stage")
+    path = tmp_path / "stages.tcm"
+    artifact.archive(str(path))
+    return path
+
+
+@pytest.mark.parametrize("retire", ["reset", "close"])
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_owned_field_reader_survives_retirement_of_producers_input(tmp_path, retire):
+    from contextlib import ExitStack, closing
+
+    path = _export_stages(tmp_path)
+    cuda = ti.cfg.arch == ti.cuda
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime("cuda" if cuda else "cpu"))
+        module = enter(rt.load_module(path))
+        lane = enter(rt.execution_domain(capacity=8, instance_capacity=8)) if cuda else None
+        code = module.component("stage")
+
+        def link(parent):
+            inputs = {"upstream": parent.borrow("payload")}
+            stage = enter(code.instantiate(dict(n=7), inputs=inputs))
+            stage.initialize_state()
+            return stage
+
+        def prepare(item, operation=None):
+            call = enter(item.prepare(execution_domain=lane, operation=operation))
+            call.initialize()
+            return call
+
+        def expect(item, bias):
+            data = item.resource("payload").read()
+            assert struct.unpack("<7f", data) == tuple(i + bias for i in range(7))
+
+        src = enter(_external_source(module, 7))
+        middle = link(src)
+        last = link(middle)
+        with pytest.raises(ValueError, match="owned"):
+            middle.borrow("upstream")
+        update, local, draw = prepare(middle), prepare(middle, "local"), prepare(last)
+        with closing(draw.submit()) as pending:
+            if retire == "close":
+                src.close()
+            else:
+                src.retire_bindings(invalidate_borrows=True)
+                src.initialize(zero=("payload",))
+            assert update._handle is None
+            pending.wait()
+        expect(last, 6)
+        with pytest.raises(RuntimeError, match="closed|stale"):
+            middle.prepare(execution_domain=lane)
+        with pytest.raises(RuntimeError, match="closed|stale"):
+            middle.resource("upstream")
+
+        # This update and both readers only need the middle stage's own
+        # storage. No copy, input refresh or fresh recording for draw.
+        with closing(local.submit()) as changed, closing(draw.submit()) as read:
+            read.wait()
+            changed.wait()
+        expect(last, 7)
+        with closing(prepare(last).submit()) as again:
+            again.wait()
+        expect(link(middle), 7)
+        middle.retire_bindings(invalidate_borrows=True)
+        assert draw._handle is local._handle is None
+        with pytest.raises(RuntimeError, match="stale"):
+            last.prepare(execution_domain=lane)
+        expect(last, 7)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_shared_reader_replacement_keeps_peer_and_old_input_live(tmp_path):
     from contextlib import ExitStack, closing

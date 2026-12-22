@@ -841,7 +841,10 @@ class _FieldInputBinding:
         self._check()
 
     def _check(self):
-        self.owner._check()
+        # This binding names storage owned by the direct producer. Its
+        # upstream inputs are dependencies of the phases reading them,
+        # not of an already materialized, separately allocated result.
+        self.owner._check_local()
         if self.generation != self.owner._state_generation:
             raise RuntimeError("External Field input belongs to a stale component generation")
         if self.owner._transfer_active or not self.owner._model_initialized or self.name not in self.owner._initialized:
@@ -1177,8 +1180,11 @@ class ComponentInstance:
         live reader. Raw array aliases remain the application's responsibility.
         """
         with self._component._module._runtime._lock:
-            self._check()
+            self._check_local()
             key = self._component._aliases[name]
+            if key in self._borrowed:
+                self._borrowed[key]._check()
+                raise ValueError("External Field inputs require an owned Dense SNode member")
             if self._component._binding_contract["resources"][key].get("kind") is not None:
                 raise ValueError("External Field inputs require an owned Dense SNode member")
             binding = _FieldInputBinding(self, key)
@@ -1310,7 +1316,7 @@ class ComponentInstance:
             binding._check()
         owners = tuple(dict.fromkeys(binding.owner for binding in inputs))
         for owner in owners:
-            owner._check()
+            owner._check_local()
             if not owner._allows(execution_domain, read_only=read_only):
                 raise ValueError("External Field input state requires the same ordered execution domain")
         return owners
