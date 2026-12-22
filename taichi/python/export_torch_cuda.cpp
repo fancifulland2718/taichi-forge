@@ -1,6 +1,7 @@
 #include "taichi/python/export_torch_cuda.h"
 
 #ifdef TI_WITH_CUDA
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -89,7 +90,9 @@ py::object collective_write_slots(Program &program, Kernel &kernel) {
   return writes;
 }
 
-// Keep two canonical, address-free layouts for alternating frame sizes.
+// Keep address-free layouts for alternating frame sizes. A single kernel
+// can also cycle through different compiled specializations as Forge and
+// Torch exchange input and output roles.
 // Always create a fresh context with its own definition lease. The ordinary
 // setter generates the template with null pointers, before scalar binding.
 // This object never retains a Tensor, device address, context or Kernel.
@@ -107,6 +110,37 @@ class TorchCudaArrayLayout {
 
   LaunchContextBuilder bind(py::object compiled,
                             const std::vector<Binding> &arrays) {
+    return bind_arrays(compiled, arrays, {});
+  }
+
+  LaunchContextBuilder bind_mixed(py::object compiled, py::list inputs) {
+    std::vector<Binding> arrays;
+    std::vector<const Ndarray *> native;
+    arrays.reserve(inputs.size());
+    native.reserve(inputs.size());
+    for (auto item : inputs) {
+      if (py::isinstance<py::tuple>(item)) {
+        arrays.push_back(item.cast<Binding>());
+        native.push_back(nullptr);
+      } else {
+        auto &array = item.cast<const Ndarray &>();
+        arrays.emplace_back(
+            array.get_device_allocation_ptr_as_int(), array.get_nelement(),
+            std::vector<int64>(array.shape.begin(), array.shape.end()));
+        native.push_back(&array);
+      }
+    }
+    return bind_arrays(compiled, arrays, native);
+  }
+
+  uint64 hits() const {
+    return hits_;
+  }
+
+ private:
+  LaunchContextBuilder bind_arrays(const py::object &compiled,
+                                   const std::vector<Binding> &arrays,
+                                   const std::vector<const Ndarray *> &native) {
     if (arrays.size() != slots_.size() || arrays.empty())
       throw py::value_error("Unexpected number of CUDA array arguments");
     auto &kernel = compiled.cast<Kernel &>();
@@ -122,52 +156,73 @@ class TorchCudaArrayLayout {
       }
       return true;
     };
-    bool hit = matches(recent_);
-    if (!hit && matches(other_)) {
-      std::swap(recent_, other_);
-      hit = true;
-    }
-    if (hit) {
-      std::memcpy(buffer, recent_.bytes.data(), recent_.bytes.size());
+    // Keep the original two Torch layouts independent. For mixed calls
+    // bound the working set by the Python signature cache size.
+    auto &entries = native.empty() ? torch_ : mixed_;
+    const size_t limit = native.empty() ? 2 : 8;
+    auto found = std::find_if(entries.begin(), entries.end(), matches);
+    if (found != entries.end()) {
+      if (found != entries.begin())
+        std::rotate(entries.begin(), found, found + 1);
+      const auto &bytes = entries.front().bytes;
+      std::memcpy(buffer, bytes.data(), bytes.size());
       ++hits_;
     } else {
       std::vector<std::vector<int64>> shapes;
+      std::vector<int> offsets;
       for (size_t i = 0; i < arrays.size(); ++i) {
         const auto &shape = std::get<2>(arrays[i]);
         ctx.set_arg_external_array_with_shape(slots_[i], 0,
                                               std::get<1>(arrays[i]), shape);
         shapes.push_back(shape);
+        offsets.push_back(ctx.args_type->get_element_offset(slots_[i]));
       }
       // Publish only after all ranks and indexing limits were checked.
-      Entry next{py::weakref(compiled), std::move(shapes),
+      Entry next{py::weakref(compiled), std::move(shapes), std::move(offsets),
                  std::vector<char>(buffer, buffer + ctx.arg_buffer_size)};
-      other_ = std::move(recent_);
-      recent_ = std::move(next);
+      if (entries.size() == limit)
+        entries.pop_back();
+      entries.insert(entries.begin(), std::move(next));
     }
     for (size_t i = 0; i < arrays.size(); ++i) {
       const auto ptr = std::get<0>(arrays[i]);
       ctx.array_ptrs[data_[i]] = reinterpret_cast<void *>(ptr);
       ctx.array_ptrs[grad_[i]] = nullptr;
       ctx.set_array_runtime_size(slots_[i], std::get<1>(arrays[i]));
-      ctx.set_array_device_allocation_type(
-          slots_[i], LaunchContextBuilder::DevAllocType::kCudaDevicePointer);
+      // Both kinds use the same compact shape ABI. Rebind the storage
+      // kind, size and generation even when the shape bytes were reused.
+      // A Forge slot carries an opaque DeviceAllocation address and an
+      // element count, never the Torch device pointer and byte count.
+      const auto *array = native.empty() ? nullptr : native[i];
+      using Allocation = LaunchContextBuilder::DevAllocType;
+      const auto kind = array ? Allocation::kNdarray
+                              : Allocation::kCudaDevicePointer;
+      ctx.set_array_device_allocation_type(slots_[i], kind);
+      if (array && array->owning_program()) {
+        LaunchContextBuilder::NdarrayResourceRef ref;
+        ref.arg_offset = entries.front().offsets[i];
+        ref.owner = array->owning_program();
+        ref.data = array;
+        ref.data_handle = array->runtime_resource_handle();
+        if (ref.owner != kernel.program || !ref.data_handle)
+          throw py::value_error("Expected a live ndarray of this CUDA Program");
+        // Each slot occurs once. Program validates these references at
+        // submission just as it does for set_arg_ndarray().
+        ctx.ndarray_ptrs.push_back(std::move(ref));
+      }
     }
     return ctx;
   }
 
-  uint64 hits() const {
-    return hits_;
-  }
-
- private:
   uint64 hits_{0};
   std::vector<std::vector<int>> slots_, data_, grad_;
   struct Entry {
     py::object kernel;  // Weak reference to the exact compiled specialization.
     std::vector<std::vector<int64>> shapes;
+    std::vector<int> offsets;
     std::vector<char> bytes;
   };
-  Entry recent_, other_;
+  std::vector<Entry> torch_, mixed_;
 };
 
 void check_torch_context(int ordinal) {
@@ -241,6 +296,7 @@ void export_torch_cuda(py::module &m) {
   py::class_<TorchCudaArrayLayout>(m, "_TorchCudaArrayLayout")
       .def(py::init<std::vector<int>>())
       .def("bind", &TorchCudaArrayLayout::bind)
+      .def("bind_mixed", &TorchCudaArrayLayout::bind_mixed)
       .def_property_readonly("hits", &TorchCudaArrayLayout::hits);
   m.def("_torch_cuda_collective_write_slots", &collective_write_slots);
   m.def("_check_torch_cuda_context", &check_torch_context);

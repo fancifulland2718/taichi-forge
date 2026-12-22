@@ -76,6 +76,7 @@ def capabilities():
         "deferred_read_overlap": True,
         "backward_writes": True,
         "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
+        "cached_mixed_shapes": hasattr(getattr(_ti_core, "_TorchCudaArrayLayout", None), "bind_mixed"),
         "forge_ndarray_export": _can_export(),
         "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
@@ -651,6 +652,8 @@ class _Layout:
 
         factory = getattr(_ti_core, "_TorchCudaArrayLayout", None)
         self.borrowed = factory([slot[0] for _, slot, _ in self.arrays]) if factory and self.arrays else None
+        self.bind = getattr(self.borrowed, "bind", None)
+        self.bind_mixed = getattr(self.borrowed, "bind_mixed", None)
 
     def prepare(self, kernel, args, device, default, torch, ranges, scratch, deferred):
         if len(args) != len(kernel.arguments):
@@ -666,7 +669,7 @@ class _Layout:
         bindings = []
         noncompact = None
         reserved = None
-        borrowed = self.borrowed if ranges is None else None
+        bind = self.bind
         for index, slot, dims in self.arrays:
             value = args[index]
             if isinstance(value, _DeferredRead):
@@ -694,7 +697,7 @@ class _Layout:
                 bindings.append((slot, value, shape[:rank]))
                 value.record_stream(default)
             elif isinstance(value, _DENSE_ARRAYS):
-                borrowed = None
+                bind = self.bind_mixed
                 _check_dense(value)
                 signature.append((kernel.mapper._make_cache_key(value.element_type), len(value.shape)))
                 bindings.append((slot, value, None))
@@ -727,19 +730,7 @@ class _Layout:
         copies = ()
         if noncompact:
             copies = _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges, scratch)
-        # The cached layout is only for direct compact Torch bindings.
-        # Recheck live protections before every bind, including cache hits.
-        if borrowed is not None and not copies:
-            arrays = []
-            prog = impl.get_runtime().prog
-            for slot, value, shape in bindings:
-                ptr, size = value.data_ptr(), value.nbytes
-                if _torch_saved._live:
-                    _torch_saved.check((ptr, ptr + size), prog, compiled, slot)
-                arrays.append((ptr, size, shape))
-            context = borrowed.bind(compiled, arrays)
-        else:
-            context = self._bind(compiled, bindings, ranges, noncompact)
+        context = self._bind(compiled, bindings, ranges, noncompact, bind)
         for index, slot, kind in self.scalars:
             value = args[index]
             if kind == "real" and isinstance(value, (int, float)):
@@ -753,26 +744,38 @@ class _Layout:
         return compiled, context, copies
 
     @staticmethod
-    def _bind(compiled, bindings, ranges, noncompact):
-        context = compiled.make_launch_context()
+    def _bind(compiled, bindings, ranges, noncompact, bind):
+        # Cache only the final compact layout, never addresses or access
+        # decisions. Pipeline ranges still describe the original operands.
+        prog = impl.get_runtime().prog
+        if bind is None:
+            context = compiled.make_launch_context()
+        else:
+            arrays = []
         for slot, value, shape in bindings:
             if shape is None:
                 _torch_saved.check_array(value, compiled, slot)
-                context.set_arg_ndarray(slot, value.arr)
+                if bind is None:
+                    context.set_arg_ndarray(slot, value.arr)
+                else:
+                    arrays.append(value.arr)
                 if ranges is None:
                     continue
                 ptr, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
             else:
                 ptr, size = value.data_ptr(), value.nbytes
                 if _torch_saved._live:
-                    _torch_saved.check((ptr, ptr + size), impl.get_runtime().prog, compiled, slot)
-                context._set_arg_cuda_array(slot, ptr, size, shape)
+                    _torch_saved.check((ptr, ptr + size), prog, compiled, slot)
+                if bind is None:
+                    context._set_arg_cuda_array(slot, ptr, size, shape)
+                else:
+                    arrays.append((ptr, size, shape))
             if ranges is not None and size and not (noncompact and slot in noncompact):
                 # A pending backward and a proven reader may run together.
                 # Opaque arguments still conflict with every prior use.
-                write = not _torch_saved.read_only(impl.get_runtime().prog, compiled, slot)
+                write = not _torch_saved.read_only(prog, compiled, slot)
                 ranges.append((ptr, ptr + size, write))
-        return context
+        return context if bind is None else bind(compiled, arrays)
 
 
 def launch_torch_batch(commands, *, pack_inputs=False):

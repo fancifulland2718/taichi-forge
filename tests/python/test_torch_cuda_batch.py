@@ -499,3 +499,127 @@ def test_string_template_dispatch_rebinds_and_keeps_strict_checks():
     ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
     launch([(project, (compact, "linear", out, 5.0))])
     torch.testing.assert_close(out, compact + 5)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_mixed_shapes_follow_current_storage_and_protections(monkeypatch):
+    torch = _torch()
+    if not ti.interop.capabilities()["providers"]["torch_cuda"]["cached_mixed_shapes"]:
+        pytest.skip("requires mixed CUDA layout support")
+
+    @ti.kernel
+    def project(
+        src: ti.types.ndarray(ti.math.vec2, 1), axis: ti.template(), dst: ti.types.ndarray(ti.f32, 1), bias: ti.f32
+    ):
+        for i in dst:
+            dst[i] = src[i][axis] + bias + src.shape[0]
+
+    launch = ti.interop.launch_torch_batch
+    with torch.cuda.stream(torch.cuda.Stream()):
+        def invoke(n, axis, bias):
+            x = torch.arange(2 * n + 2, device="cuda", dtype=torch.float32)[2:].view(n, 2)
+            out = ti.ndarray(ti.f32, n)
+            launch([(project, (x, axis, out, bias))])
+            view = ti.interop.torch_cuda_view(out)
+            torch.testing.assert_close(view, x[:, axis] + bias + n)
+            return x, out, view
+
+        old_x, old_out, old_view = invoke(32, 0, 2.0)
+        old = old_view.clone()
+        layout = project._primal._torch_batch_layout
+        assert layout.borrowed.hits == 0
+        invoke(64, 1, 3.0)
+        x, out, view = invoke(32, 0, 4.0)
+        assert layout.borrowed.hits == 1
+        torch.testing.assert_close(old_view, old)
+        w = torch.ones_like(view, requires_grad=True)
+        with ti.interop.torch_cuda_saved_group(protect=True) as group:
+            with group.workspace(view):
+                loss = w.square().sum()
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            launch([(project, (x, 0, old_out, -1.0)), (project, (x, 0, out, -2.0))])
+        torch.testing.assert_close(old_view, old)
+        with group.consume():
+            torch.autograd.grad(loss, w)
+        launch([(project, (old_x, 0, out, 7.0))])
+        torch.testing.assert_close(view, old + 5)
+        # Compatibility with an extension that only batches Torch slots.
+        monkeypatch.setattr(layout, "bind_mixed", None)
+        launch([(project, (old_x, 0, out, 8.0))])
+        torch.testing.assert_close(view, old + 6)
+        ref = weakref.ref(x)
+        del x
+        gc.collect()
+        assert ref() is None
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    with pytest.raises(RuntimeError, match="reset"):
+        launch([(project, (old_x, 0, out, 9.0))])
+    invoke(32, 0, 9.0)
+    assert project._primal._torch_batch_layout is not layout
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_mixed_shape_hit_still_requires_native_generation():
+    torch = _torch()
+    if not ti.interop.capabilities()["providers"]["torch_cuda"]["cached_mixed_shapes"]:
+        pytest.skip("requires mixed CUDA layout support")
+
+    @ti.kernel
+    def add(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] += src[i]
+
+    src = torch.ones(16, device="cuda")
+    dst = ti.ndarray(ti.f32, 16)
+    dst.fill(3)
+    launch = ti.interop.launch_torch_batch
+    launch([(add, (src, dst))])
+    primal = add._primal
+    compiled = primal.compiled_kernels[primal.ensure_compiled(src, dst)]
+    prog = impl.get_runtime().prog
+    layout = primal._torch_batch_layout.borrowed
+    context = layout.bind_mixed(compiled, [(src.data_ptr(), src.nbytes, src.shape), dst.arr])
+    assert layout.hits == 1
+    identity = prog._debug_ndarray_resource_identity(dst.arr)
+    context._debug_set_ndarray_resource_handle(
+        [1], identity["domain"], identity["kind"], identity["index"], identity["generation"] + 1
+    )
+    with pytest.raises(RuntimeError, match="stale or retired Ndarray"):
+        prog.compile_and_launch_kernel(prog.config(), prog.get_device_caps(), compiled, context)
+    launch([(add, (src, dst))])
+    torch.testing.assert_close(ti.interop.torch_cuda_view(dst), torch.full_like(src, 5))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_mixed_shape_cache_preserves_pipeline_ranges_and_pack_policy():
+    torch = _torch()
+    if not ti.interop.capabilities()["providers"]["torch_cuda"]["cached_mixed_shapes"]:
+        pytest.skip("requires mixed CUDA layout support")
+
+    @ti.kernel
+    def copy(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] = src[i]
+
+    slot = ti.ndarray(ti.f32, 128)
+    other = ti.ndarray(ti.f32, 128)
+    x = torch.zeros(256, device="cuda")
+    y = torch.empty(128, device="cuda")
+    worker = torch.cuda.Stream()
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        for value in (2.0, 7.0, -3.0):
+            with torch.cuda.stream(worker), pipe.access(writes=(x,)):
+                torch.cuda._sleep(200000)
+                x.fill_(value)
+            src = x[1::2]
+            read = ti.interop.defer_torch_cuda_read(src, allow_strided=True)
+            with pytest.raises(BufferError, match="compact"):
+                pipe.launch_batch([(copy, (read, slot))])
+            assert not read.closed
+            assert pipe.launch_batch([(copy, (read, slot))], pack_inputs=True) == src.nbytes
+            assert read.closed
+            pipe.launch_batch([(copy, (slot, other)), (copy, (other, y))])
+            with torch.cuda.stream(worker), pipe.access(reads=(y,)):
+                torch.testing.assert_close(y, torch.full_like(y, value))
+        assert copy._primal._torch_batch_layout.borrowed.hits >= 6
