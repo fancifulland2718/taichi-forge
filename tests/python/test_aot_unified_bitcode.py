@@ -1868,12 +1868,25 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
             else:
                 assert stats["helper_caller_relinks"] == 1
     stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
-    if tuple_result:
-        # This changes the result structure and entry bindings. The recorded
-        # isolated public root owns both callers.
-        assert stats["rebuilt_public_root"] == path.stem
-    elif frozen:
+    if frozen:
         assert stats["rebuilt_helpers"] == [path.stem + ".scale"] and "sealed_caller_relinks" not in stats
+    if tuple_result:
+        # Both consumers need the new result structure. No other public
+        # declaration changed, so check the linked package against a cold one.
+        assert set(stats["rebuilt_kernels"]) == {path.stem + ".first", path.stem + ".second"}
+        cold = tmp_path / "cold"
+        fresh = FrozenBuildCache(tmp_path / "fresh-receipt", inputs=[src], toolchain=[], settings="inferred",
+                                 unified_library=(src, tmp_path / "fresh-cache"))
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), cold, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=fresh)
+        finally:
+            sys.modules.pop(path.stem, None)
+
+        def contents(root):
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        assert contents(tmp_path / "hot") == contents(cold)
     assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
     ti.init(arch=ti.cpu, enable_fallback=False)
     try:
