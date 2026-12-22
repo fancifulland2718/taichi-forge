@@ -295,6 +295,13 @@ class IndexedLibrary:
             base["module_roots"] = list(routes)
         else:
             base["distribution"] = deepcopy(contract)
+            # The Host section records eligibility, independent of aliases.
+            # Never redirect a published module to an unpackaged JIT helper.
+            if "jit_dependency_modules" in base:
+                public = set(routes.values())
+                private = [name for name in base.pop("jit_dependency_modules") if name not in public]
+                if private:
+                    base["jit_dependency_modules"] = private
         return base
 
     def _read(self, name):

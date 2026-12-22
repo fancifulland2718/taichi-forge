@@ -15,13 +15,19 @@ def application(tmp_path, monkeypatch):
     src = tmp_path / "src"
     src.mkdir()
     monkeypatch.syspath_prepend(str(src))
-    names = ("dist_solver", "dist_query", "dist_internal")
+    names = ("dist_solver", "dist_query", "dist_internal", "dist_math")
     for name in names:
         monkeypatch.delitem(sys.modules, name, raising=False)
+    (src / "dist_math.py").write_text("""import taichi_forge as ti
+@ti.func
+def triple(x):
+    return x * 3
+""")
     (src / "dist_internal.py").write_text("""import taichi_forge as ti
+from dist_math import triple
 @ti.kernel
 def compute(x: ti.i32) -> ti.i32:
-    return x * 3
+    return triple(x)
 """)
     (src / "dist_solver.py").write_text("""from dist_internal import compute
 def step(x):
@@ -80,6 +86,79 @@ def test_distribution_keeps_private_host_and_public_aliases_separate(application
             with pytest.raises(ModuleNotFoundError):
                 session.module("dist_internal")
     assert (first / "code.tcm").read_bytes() == (second / "code.tcm").read_bytes()
+
+
+def test_only_publication_changes_skip_production(application, tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package
+
+    def inventory(root):
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    cache = tmp_path / "cache"
+    private = {"engine.solve": "dist_solver"}
+    public = dict(private, math_alias="dist_math")
+    first = application("initial", [0, 1], public, cache=cache)
+    clean = application("cold", [0, 1], private, cache=tmp_path / "clean")
+    native = cache / "unified/latest.json"
+    original = native.read_bytes()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected full producer")
+
+    monkeypatch.setattr(_unified_package, "_spawn_worker", unexpected)
+    old = open_indexed_library(first)
+    assert "dist_math" not in old.discovery_manifest("x64").get("jit_dependency_modules", [])
+    assert "dist_math" in old.section("host")["jit_dependency_modules"]
+    second = application("second", [1, 0], private, cache=cache)
+    new = open_indexed_library(second)
+    assert "dist_math" in new.discovery_manifest("x64")["jit_dependency_modules"]
+    assert inventory(second) == inventory(clean)
+    for i in range(6):
+        application(f"edition{i}", [0, 1], dict(private, extra="dist_query"), default="extra",
+                    name=f"edition{i}", cache=cache)
+    pins = list(cache.rglob("producer-*-1"))
+    assert len(pins) == 1
+    with monkeypatch.context() as guard:
+        from taichi_forge_build import FrozenBuildCache
+
+        guard.setattr(FrozenBuildCache, "_republish", unexpected)
+        restored = application("rollback", [0, 1], dict(private, extra="dist_query"), default="extra",
+                               name="edition3", cache=cache)
+        assert inventory(restored) == inventory(tmp_path / "edition3")
+    assert native.read_bytes() == original
+    source = tmp_path / "src/dist_math.py"
+    source.write_text(source.read_text().replace("x * 3", "x * 5"))
+    edited = application("edited", [0, 1], dict(private, extra="dist_query"), default="extra",
+                         name="edition3", cache=cache)
+    with Runtime("cpu") as rt, load_package(rt, edited) as package:
+        assert package.host.query(1) == 5
+        assert package.module("engine.solve").step(4) == 21
+
+
+@pytest.mark.parametrize("change", ["source", "package", "root", "missing"])
+def test_publication_needs_complete_input_and_output_proofs(application, tmp_path, monkeypatch, change):
+    from taichi_forge.aot import _unified_package
+
+    cache = tmp_path / "cache"
+    public = {"engine.solve": "dist_solver"}
+    first = application("initial", [0, 1], public, cache=cache)
+    if change == "source":
+        source = tmp_path / "src/dist_query.py"
+        source.write_text(source.read_text().replace("x + 4", "x + 7"))
+    elif change == "package":
+        (first / "code.tcm").write_bytes(b"truncated")
+
+    class NeedsProducer(Exception):
+        pass
+
+    def worker(*args, **kwargs):
+        raise NeedsProducer
+
+    monkeypatch.setattr(_unified_package, "_spawn_worker", worker)
+    with pytest.raises(NeedsProducer):
+        application("next", [0] if change == "root" else [0, 1],
+                    dict(public, extra="missing" if change == "missing" else "dist_internal"), cache=cache)
+    assert not (tmp_path / "next").exists()
 
 
 def test_distribution_revocation_and_ownership(application, tmp_path):

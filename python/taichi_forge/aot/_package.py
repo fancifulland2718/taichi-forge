@@ -2288,7 +2288,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
 
 
 def _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,
-                    *, projection=None, numerical_slice=None, log=None, public_modules=None):
+                    *, projection=None, numerical_slice=None, log=None, explicit_publication=False):
     import taichi_forge as ti
     from taichi_forge.aot._component import Component
     from taichi_forge_runtime._static_values import static_key, read_static_key
@@ -3629,9 +3629,11 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             free_helpers = all(d["kind"] in ("func", "real_func") and not d.get("owner")
                                and not d.get("error_interface") for d in definitions)
             helper_module = bool(definitions) and not any(isinstance(node, ast.ClassDef) for node in tree.body)
-            published = (name in public_modules if public_modules is not None else
-                         any(name == root or name.startswith(root + ".") for root in export_roots))
-            if free_helpers and (helper_module or name in factory_modules) and not published:
+            # Explicit publication filters candidates at the import boundary.
+            # A new public name must never require rediscovering helpers.
+            implicit_root = not explicit_publication and any(
+                name == root or name.startswith(root + ".") for root in export_roots)
+            if free_helpers and (helper_module or name in factory_modules) and not implicit_root:
                 manifest.setdefault("jit_dependency_modules", []).append(name)
         host_source = (projected.bind(entries) if numerical_slice is None
                        else numerical_slice.bind_host(projected, entries, relative))

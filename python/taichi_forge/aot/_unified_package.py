@@ -179,9 +179,8 @@ def _worker(request, *, previous_declarations=None):
                 inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         files, _, discovery, _, modules, _, packages, syntax = inputs
         contract = request.get("distribution")
-        public = selection.public_modules if selection is not None else None
+        explicit = bool(contract) or (selection is not None and selection.explicit_publication)
         if contract:
-            public = set(contract["exports"].values())
             for alias, module in contract["exports"].items():
                 if module not in modules:
                     raise PackageExportError(f"Unresolved public Host module {alias!r} -> {module!r}")
@@ -251,7 +250,7 @@ def _worker(request, *, previous_declarations=None):
         try:
             manifest, documents = _export_package(
                 directory, declarations, source_root, (), "unified-bc-library", compilation,
-                cache, assets, projection=projection, numerical_slice=selection, log=log, public_modules=public)
+                cache, assets, projection=projection, numerical_slice=selection, log=log, explicit_publication=explicit)
         except PackageExportError:
             if retry_directory is not None and cache.captures:
                 try:

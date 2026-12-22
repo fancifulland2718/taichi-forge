@@ -74,7 +74,7 @@ class HostDeclarationQueries:
 class NumericalSlice:
     def __init__(self, baseline, modules, definitions, template_calls=None, retained_functions=None,
                  receiver_families=(), external_calls=False, package_roots=(), source_root=None,
-                 host_query_builds=None, edited_helper=None, added_entries=False, replay=None, public_modules=None):
+                 host_query_builds=None, edited_helper=None, added_entries=False, replay=None, explicit_publication=False):
         self.host = Path(baseline) / "host"
         self.modules = frozenset(modules)
         self.definitions = None if definitions is None else frozenset(definitions)
@@ -83,7 +83,7 @@ class NumericalSlice:
         self.receiver_families = receiver_families
         self.external_calls = external_calls
         self.package_roots = package_roots
-        self.public_modules = frozenset(public_modules) if public_modules is not None else None
+        self.explicit_publication = explicit_publication
         self.source_root = source_root
         self.host_query_builds = host_query_builds
         self.edited_helper = edited_helper

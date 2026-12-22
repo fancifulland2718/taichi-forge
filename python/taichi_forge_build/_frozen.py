@@ -20,6 +20,12 @@ _SLOTS = range(_HISTORY_LIMIT + 2)
 _PRODUCER_RECORDS = ("unified/latest.json", "portable/declarations/latest.json")
 
 
+def _producer_slots(history):
+    # A publication can change its receipt while retaining the same
+    # producer evidence. Older receipts used one slot for both.
+    return {row.get("producer_slot", row["slot"]) for row in history} - {None}
+
+
 def _encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
@@ -218,6 +224,8 @@ class FrozenBuildCache:
         self._history = self.last.get("history", [])
         if not isinstance(self._history, list) or not all(
                 isinstance(row, dict) and type(row.get("slot")) is int and row["slot"] in _SLOTS
+                and (row.get("producer_slot") is None or
+                     type(row["producer_slot"]) is int and row["producer_slot"] in _SLOTS)
                 and isinstance(row.get("key"), str) and isinstance(row.get("output"), str)
                 for row in self._history):
             self._history = []
@@ -246,15 +254,27 @@ class FrozenBuildCache:
         if self.context == self.recipe_context:
             self._declared_key = self.key
         worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
-        self.context = self._unified_recipe_context() + _encoded(
-            ["indexed-v5" if indexed else "unified-bc-library", roots, targets, capabilities, options, distribution,
-             worker_path, build_environment()])
+        recipe = self._unified_recipe_context()
+        environment = build_environment()
+        # Explicit builds retain all eligible JIT helpers in Host. Earlier
+        # receipts could have omitted a helper hidden by a public alias.
+        kind = "indexed-v5-explicit" if distribution else "indexed-v5" if indexed else "unified-bc-library"
+
+        def request_context(contract):
+            return recipe + _encoded([kind, roots, targets, capabilities, options, contract, worker_path, environment])
+
+        self.context = request_context(distribution)
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
         rebuilt = None
         receipt = {}
         if self.reuse(output):
             self._record_copy(output)
+        elif indexed and distribution and (files := self._republish(output, distribution, request_context)):
+            self._record_copy(output, files)
+            log = build_log("recipe")
+            if log:
+                log.write("republished explicit distribution without a producer")
         else:
             rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only,
                                           _host_receipt=receipt)
@@ -265,6 +285,37 @@ class FrozenBuildCache:
             self._record(output, inputs_verified=True, tcm_digest=document["tcm_sha256"],
                          verified_files=receipt or None)
         return manifest_for_files(document) if files_only else document
+
+    def _republish(self, output, distribution, request_context):
+        """Prove the old request in full, substituting only its public contract."""
+        if not self.key or not self.last or output.exists():
+            return None
+        from taichi_forge_runtime.aot._indexed_library import IndexedLibrary, _object
+        from ._indexed import publication_updates
+
+        try:
+            previous = Path(self.last["output"])
+            expected = self.last["files"]
+            if output.resolve().is_relative_to(previous.resolve()):
+                return None
+            raw = (previous / "package.json").read_bytes()
+            if hashlib.sha256(raw).hexdigest() != expected["package.json"]:
+                return None
+            library = IndexedLibrary(previous, _object(raw))
+            prior = library.distribution
+            if (not prior or prior["visibility"] != "explicit" or prior == distribution
+                    or self._key(self.snapshot_files, request_context(prior)) != self.last["key"]):
+                return None
+            updates = publication_updates(library, distribution)
+            with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+                stage = Path(tmp) / "result"
+                files = _copy_verified(previous, stage, expected, updates=updates)
+                if not files or self._snapshot() != self.key or output.exists():
+                    return None
+                stage.rename(output)
+                return files
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
 
     def _snapshot(self):
         files = {}
@@ -550,6 +601,7 @@ class FrozenBuildCache:
                 return None
             record = json.loads(raw)
             if (isinstance(record, dict) and record.get("version") == _RECORD_VERSION
+                    and ("producer_slot" not in row or row["producer_slot"] == record.get("producer_slot"))
                     and all(record.get(k) == row.get(k) for k in ("key", "declared_recipe", "wheel_only", "output"))):
                 return record
         except (OSError, KeyError, TypeError, ValueError):
@@ -829,7 +881,7 @@ class FrozenBuildCache:
         return live
 
     def _free_slot(self):
-        occupied = {self._published.get("producer_slot"), *(row["slot"] for row in self._history)}
+        occupied = {self._published.get("producer_slot"), *_producer_slots(self._history)}
         return next(slot for slot in _SLOTS if slot not in occupied)
 
     def _pin_producer_records(self, record):
@@ -855,12 +907,14 @@ class FrozenBuildCache:
         """Publish only a complete result built against the original inputs."""
         self._record(output, inputs_verified=False)
 
-    def _record_copy(self, output):
+    def _record_copy(self, output, files=None):
         # reuse() just verified the input snapshot and every byte it copied.
         # The native catalog still names the original producer destination.
         try:
             record = dict(self.last, output=str(output.resolve()), toolchain=self.memo,
                           producer_output=self.last.get("producer_output", self.last["output"]))
+            if files is not None:
+                record.update(key=self.key, files=files)
             if self._declared_key is not None:
                 record["declared_recipe"] = self._declared_key
             self._save_record(record)
@@ -971,24 +1025,23 @@ class FrozenBuildCache:
         history = [row for row in self._history
                    if row["key"] != record["key"] and row["output"] != record["output"]]
         if previous and previous["key"] != record["key"] and previous["output"] != record["output"]:
-            slot = previous.get("producer_slot")
-            if slot is None:
-                slot = next(i for i in _SLOTS if i != record.get("producer_slot")
-                            and all(i != row["slot"] for row in self._history))
+            slot = next(i for i in _SLOTS if all(i != row["slot"] for row in self._history))
             raw = _encoded({k: v for k, v in previous.items() if k not in ("toolchain", "history")})
             self._write_receipt(f"history-{slot}", raw)
             row = {k: previous[k] for k in ("key", "declared_recipe", "wheel_only", "output") if k in previous}
-            history.insert(0, dict(row, slot=slot, digest=hashlib.sha256(raw).hexdigest()))
+            history.insert(0, dict(row, slot=slot, producer_slot=previous.get("producer_slot"),
+                                   digest=hashlib.sha256(raw).hexdigest()))
         history = history[:_HISTORY_LIMIT]
         record.pop("history", None)
         if history:
             record["history"] = history
         from ._declaration_history import compact, detach
 
-        keep = {row["slot"] for row in history}
+        receipts = {row["slot"] for row in history}
+        keep = _producer_slots(history)
         current = record.get("producer_slot")
         old = previous.get("producer_slot")
-        prior = {row["slot"] for row in self._history}
+        prior = _producer_slots(self._history)
         if old in _SLOTS:
             prior.add(old)
         retained = keep | ({current} if current is not None else set())
@@ -1004,11 +1057,11 @@ class FrozenBuildCache:
             for slot in keep:
                 compact(self.directory, slot, current, self._write_receipt)
         for slot in _SLOTS:
-            if slot not in keep:
+            if slot not in receipts:
                 (self.directory / f"history-{slot}").unlink(missing_ok=True)
-                if slot != record.get("producer_slot"):
-                    for i in range(len(_PRODUCER_RECORDS)):
-                        (self.directory / f"producer-{slot}-{i}").unlink(missing_ok=True)
+            if slot not in retained:
+                for i in range(len(_PRODUCER_RECORDS)):
+                    (self.directory / f"producer-{slot}-{i}").unlink(missing_ok=True)
 
     def _write_receipt(self, name, data):
         self.directory.mkdir(parents=True, exist_ok=True)

@@ -100,15 +100,31 @@ def _provenance(base, starts=None):
 
 def metadata_updates(document, base, *, host=False):
     """Prepare only revised evidence and Host inventory for a verified copy."""
-    updates = {}
-    sections = document["sections"]
-    before = set(sections.values())
     starts = base["module_roots"] if document["version"] >= 5 else None
     parts = {"provenance": _provenance(base, starts)}
     if host:
         parts["host"] = {key: base[key] for key in PARTS["host"] if key in base}
         if document["version"] >= 5:
             parts["host"].pop("entry_module", None)
+    return _section_updates(document, parts)
+
+
+def publication_updates(library, distribution):
+    """Change only public routes and the context that authenticates them."""
+    from taichi_forge_runtime.aot._distribution import fingerprint, validate
+
+    document = library.document
+    base = library.discovery_manifest(document["targets"][0])
+    contract = validate(distribution, base)
+    context = dict(library.section("context"), distribution_sha256=fingerprint(contract))
+    updated = dict(document, distribution=contract, sections=document["sections"].copy())
+    return _section_updates(updated, {"context": context})
+
+
+def _section_updates(document, parts):
+    updates = {}
+    sections = document["sections"]
+    before = set(sections.values())
     for name, part in parts.items():
         data = _section_bytes(name, encode(part))
         key = sections[name] = digest(data)
