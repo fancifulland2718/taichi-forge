@@ -512,6 +512,7 @@ class CachedCall:
 
         arguments = list(self.arguments)
         updates = []
+        rebind = False
         for index, (spec, value) in enumerate(zip(self.argument_specs, values)):
             if spec["kind"] == "value":
                 if not reusable_scalar(value):
@@ -520,10 +521,33 @@ class CachedCall:
             elif spec["kind"] == "compound":
                 arguments[index] = encoded[index]
             elif tokens[index] != self.tokens[index]:
-                return None, False
+                if spec["kind"] != "ndarray" or type(value) is not NdArray:
+                    return None, False
+                arguments[index] = value
+                rebind = True
+                continue
             else:
                 continue
             updates.append((index, arguments[index]))
+
+        if rebind:
+            # An explicit device array changes the binding, not the selected
+            # free kernel or the value ABI. Host transfers, adapters and owner
+            # captures must still go through ordinary admission.
+            kernel = self.call._entry
+            if (self.guard is not None or len(self.arguments) != len(values)
+                    or getattr(kernel._module._runtime, "_package_array_adapter", None) is not None
+                    or any(spec["kind"] not in ("value", "compound")
+                           and (spec["kind"] != "ndarray" or type(value) is not NdArray)
+                           for spec, value in zip(self.argument_specs, values))):
+                return None, False
+            call = kernel._bind(arguments, snapshots=encoded)
+            updated = CachedCall(None, values, call, (), specialize=self.specialize,
+                                 constant_args=self.constant_args, specialized_launch=True,
+                                 arguments=arguments, argument_specs=self.argument_specs, tokens=tokens)
+            # No template, owner or prepared handle crosses resource bindings.
+            self.close()
+            return updated, False
         # Only explicit by-value slots can change here. Resource identity,
         # owner captures and admission already matched this binding.
         call = self.call._with_value_arguments(self._value_template, updates)

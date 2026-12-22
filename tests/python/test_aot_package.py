@@ -21532,6 +21532,8 @@ def test_package_uses_native_struct_layout_and_compound_values(tmp_path, monkeyp
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_alternating_value_frames_share_only_the_resource_binding(tmp_path, monkeypatch):
+    from contextlib import closing
+
     from taichi_forge_runtime.aot import _runtime
 
     package = _source_package(tmp_path, monkeypatch, """
@@ -21592,8 +21594,10 @@ def step(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, p: ti.types.vector(2, t
 
         # A different resource must revoke both prepared calls. Streaming
         # values never create a history of fixed frames.
+        encoded.clear()
         for mode in range(16):
             code.host.step(b, mode, [1, 1])
+        assert encoded == [2] * 16
         assert len(prepared) == 2
         assert all(call._handle is None for call in prepared)
         np.testing.assert_array_equal(b.to_numpy(), zeros + 136)
@@ -21607,6 +21611,26 @@ def step(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, p: ti.types.vector(2, t
         for mode in (15, 14, 14):
             with pytest.raises(RuntimeError, match="AOT resource is closed"):
                 code.host.step(b, mode, [1, 1])
+        # A closed previous array may be replaced. Validate the new array
+        # independently, including changed extents and Host transfers.
+        encoded.clear()
+        p[:] = (1, 2)
+        code.host.step(a, 0, p)
+        with closing(runtime.ndarray("i32", (9,))) as c:
+            c.write(np.arange(9, dtype=np.int32).tobytes())
+            p[:] = (3, 4)
+            code.host.step(c, 2, p)
+            np.testing.assert_array_equal(np.frombuffer(c.read(), np.int32), np.arange(9) * 3 + 6)
+            with pytest.raises(RuntimeError, match="AOT resource is closed"):
+                code.host.step(b, 2, p)
+            p[:] = (2, 1)
+            code.host.step(c, 3, p)
+            np.testing.assert_array_equal(np.frombuffer(c.read(), np.int32), np.arange(9) * 6 + 16)
+        assert encoded == [2] * 4
+        np.testing.assert_array_equal(a.to_numpy(), zeros + 20)
+        host = np.arange(7, dtype=np.int32)
+        code.host.step(host, 3, p)
+        np.testing.assert_array_equal(host, np.arange(7) * 2 + 4)
         scope.close()
         assert all(call._handle is None for call in prepared)
         assert not code._call_caches

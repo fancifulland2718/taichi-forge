@@ -1958,6 +1958,10 @@ class Kernel:
             return self._layouts[key]
 
     def bind(self, *arguments, gradients=None):
+        return self._bind(arguments, gradients)
+
+    def _bind(self, arguments, gradients=None, *, snapshots=None):
+        """Bind resources afresh, optionally keeping this call's encoded values."""
         runtime = self._module._runtime
         with runtime._lock:
             epoch = runtime._binding_epoch
@@ -1970,11 +1974,16 @@ class Kernel:
                 )
             owners = []
             buffers = []
-            native = (abi.Argument * len(arguments))(*[
-                self._argument_layout.encode(index, value, buffers)
-                if index in self._argument_layout.encoders else _argument(runtime, value, owners)
-                for index, value in enumerate(arguments)
-            ])
+            native = (abi.Argument * len(arguments))()
+            for index, value in enumerate(arguments):
+                if index not in self._argument_layout.encoders:
+                    native[index] = _argument(runtime, value, owners)
+                elif snapshots is not None and index in snapshots:
+                    snapshot = snapshots[index]
+                    buffers.append(snapshot)
+                    native[index] = snapshot._argument()
+                else:
+                    native[index] = self._argument_layout.encode(index, value, buffers)
             bindings = [
                 binding for index, value in enumerate(arguments)
                 if (binding := _layout_binding(index, value)) is not None
