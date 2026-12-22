@@ -233,6 +233,25 @@ def local_formulas(functions, stable):
     return {key: len(definitions[key].args.args) for key in names}
 
 
+def scalar_kernel_module(fn, stable):
+    """Only standalone kernels with a closed scalar interface can use this projection."""
+    if not stable or len(fn.decorator_list) != 1:
+        return None
+    decorator, = fn.decorator_list
+    if not (isinstance(decorator, ast.Attribute) and decorator.attr == "kernel"
+            and isinstance(decorator.value, ast.Name) and decorator.value.id in stable):
+        return None
+    module = decorator.value.id
+    args = fn.args
+    if args.defaults or args.kwonlyargs or args.vararg or args.kwarg or not fn.returns:
+        return None
+    types = [p.annotation for p in (*args.posonlyargs, *args.args)] + [fn.returns]
+    if all(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
+           and t.value.id == module and t.attr in _SCALAR_DTYPES for t in types):
+        return module
+    return None
+
+
 def formula_calls(fn, formulas, module):
     """Identify direct value arguments. The producer still verifies the callee and inventory."""
     if not formulas:
@@ -546,7 +565,8 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         bound_module = static_owner[0] if static_owner and static_owner[0] in stable else None
         guards = []
         contract = []
-        candidates = formula_calls(fn, formulas, bound_module) if bound_module and kind == "kernel" else {}
+        call_module = bound_module if method else scalar_kernel_module(fn, stable)
+        candidates = formula_calls(fn, formulas, call_module) if call_module and kind == "kernel" else {}
         omitted = set()
         for stmt in fn.body:
             for node in ast.walk(stmt):

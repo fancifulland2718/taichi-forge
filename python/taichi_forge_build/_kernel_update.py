@@ -82,6 +82,26 @@ def _restore_scalar_imports(view, deps, objects, selected):
                 deps["imports"][symbol] = native["imports"]
 
 
+def _scalar_formula_entry(view, deps, symbol, formulas):
+    """Remove only verified direct arithmetic edges from a standalone ABI comparison."""
+    from ._helper_relink import _entry_dependencies
+
+    entry = view.manifest["entries"][symbol]
+    if any(arg["kind"] != "value" for arg in entry["arguments"]):
+        raise SliceUnavailable("Expected scalar arguments for a formula edit")
+    remaining = _entry_dependencies(entry, (), formula_calls=formulas)
+    if any(remaining.values()):
+        raise SliceUnavailable("Additional dependencies in a standalone formula caller")
+    # A leaf without calls can be an object rather than a capture. In
+    # either representation account for every import by its actual slot.
+    routes = json.loads(view.archive.source.read("value_routes.json")) if view.index["version"] == 5 else {}
+    slots = {unit for name in formulas for variants in routes.get(name, {}).values()
+             for unit, users in variants.items() if symbol in users}
+    if slots != set(deps["imports"][symbol]):
+        raise SliceUnavailable("Unverified numerical import in a standalone formula caller")
+    return dict(entry, dependencies=remaining)
+
+
 def _independent(view, deps, kernels, objects):
     if not kernels:
         return {}
@@ -659,6 +679,12 @@ def rebuild(work, request, recovery, *, isolated=False):
                 for symbol, new in mapping.items():
                     row = old.manifest["entries"][symbol]
                     replacement = part.manifest["entries"][new]
+                    if formula_calls:
+                        row = _scalar_formula_entry(old, deps, symbol, formula_calls)
+                        replacement = _scalar_formula_entry(part, current_deps, new, formula_calls)
+                        if dict(row, symbol=new) != replacement or (symbol != new and new in old.manifest["entries"]):
+                            raise SliceUnavailable("Changed scalar caller contract")
+                        continue
                     if (not _same_array_slots(row["arguments"], replacement["arguments"])
                             or dict(row, symbol=new, arguments=replacement["arguments"]) != replacement
                             or (symbol != new and new in old.manifest["entries"])

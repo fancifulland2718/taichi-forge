@@ -10688,6 +10688,69 @@ def cap(x):
     build("changed", True, changed=True)
 
 
+def test_standalone_formula_edges_keep_other_callers(tmp_path, monkeypatch, capfd):
+    src = tmp_path / "src"
+    src.mkdir()
+    modules = ("flux_inputs", "flux_outputs")
+    for name in modules:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    (src / "flux_outputs.py").write_text("""import taichi_forge as ti
+from flux_inputs import clamp
+
+@ti.kernel
+def scaled(x: ti.f64) -> ti.f64:
+    return clamp(x) * 2
+
+@ti.kernel
+def unrelated(x: ti.i32) -> ti.i32:
+    return x + 1
+""")
+    source = """import taichi_forge as ti
+@ti.func
+def clamp(x):
+    return ti.min(x, LIMIT)
+
+@ti.kernel
+def sample(x: ti.f64) -> ti.f64:
+    return TERM
+"""
+    # Removing the last call can turn a capture into a standalone object.
+    # Reconnecting must restore the dependency before the next formula edit.
+    stages = (("seed", True, 1.0), ("edit", True, 0.75), ("detach", False, 0.75),
+              ("attach", True, 0.75), ("post", True, 0.5))
+    cache = tmp_path / "cache"
+    for label, connected, limit in stages:
+        text = source.replace("LIMIT", str(limit)).replace("TERM", "clamp(x)" if connected else "x")
+        (src / "flux_inputs.py").write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package([importlib.import_module(name) for name in modules], dest, arch=[ti.cpu],
+                                  source_root=src, artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            for name in modules:
+                sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        assert "continuing with the package producer" not in log
+        state = json.loads((cache / "unified/latest.json").read_bytes())
+        assert Path(state["output"]).samefile(dest)
+        stats = state["produce"]
+        if label in ("detach", "attach"):
+            assert stats["rebuilt_kernel"] == "flux_inputs.sample"
+            assert stats["reused_declaration_modules"] == ["flux_inputs"]
+            assert stats["unified_root_emissions"] == 1 and not stats["helper_caller_relinks"]
+            assert log.count("emitted=") == 1
+        elif label != "seed":
+            assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
+        with Runtime("x64") as runtime, load_package(runtime, dest) as package:
+            a, b = (package.module(name) for name in modules)
+            assert a.sample(2.0) == (limit if connected else 2.0)
+            assert b.scaled(2.0) == limit * 2 and b.unrelated(3) == 4
+            x = 0.125 + 2**-40
+            assert a.sample(x) == x and b.scaled(x) == 2 * x
+
+
 def test_relinked_leaf_preserves_cpu_forwarding_specialization(tmp_path, monkeypatch, capfd):
     from contextlib import closing
     from taichi_forge_runtime.aot import Scalar

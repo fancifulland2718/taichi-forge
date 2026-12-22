@@ -27,7 +27,7 @@ def _decode(value):
     return value
 
 
-def _bindings(node, stable, formulas=None):
+def _bindings(node, stable, formulas=None, *, scalar_module=None):
     from taichi_forge_build._kernel_edits import formula_calls
     from taichi_forge_build._scalar_ops import bound_literals
 
@@ -37,7 +37,8 @@ def _bindings(node, stable, formulas=None):
     # Local arithmetic may change. Keep the resource reads, writes, callees,
     # static tests and type annotations visible to declaration resolution.
     args = ast.dump(node.args)
-    local = formula_calls(node, formulas, module) if module else {}
+    call_module = scalar_module or module
+    local = formula_calls(node, formulas, call_module) if call_module else {}
 
     def reads(n):
         if n in local:
@@ -162,7 +163,7 @@ def _peer_methods(module, schemas, definitions, function_inputs):
 
 def record_sources(sources, hosts, function_inputs, factory_calls, imported, inventory):
     """Index resolved schemas before the numerical pass projects or consumes them."""
-    from taichi_forge_build._kernel_edits import dsl_modules, local_formulas
+    from taichi_forge_build._kernel_edits import dsl_modules, local_formulas, scalar_kernel_module
     from ._package_input_families import source_class
 
     records = {}
@@ -187,11 +188,18 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                 dependencies.add(origin[0])
                 inherited.append((d["owner"], *origin))
             elif d["kind"] == "kernel" and not d.get("free_template") and not d.get("closure_definition"):
-                if d.get("owner") and stable is None:
+                if stable is None:
                     _, stable = dsl_modules(tree.body)
                     candidates = local_formulas(tree.body, stable)
-                bindings[d["name"]] = _bindings(d["node"], stable if d.get("owner") else (), candidates)
-                if inventory is not None and candidates and d.get("owner"):
+                scalar = None if d.get("owner") else scalar_kernel_module(d["node"], stable)
+                bindings[d["name"]] = _bindings(d["node"], stable if d.get("owner") else (), candidates,
+                                                scalar_module=scalar)
+                if inventory is not None and candidates and scalar:
+                    kernel = vars(imported[name]).get(d["name"])
+                    if (inspect.isfunction(kernel) and vars(kernel).get("_is_wrapped_kernel") is True
+                            and id(kernel) not in inventory):
+                        unobserved.append(d["name"])
+                elif inventory is not None and candidates and d.get("owner"):
                     cls = vars(imported[name]).get(source_class(tree, d["owner"]))
                     if inspect.isclass(cls):
                         kernel = inspect.getattr_static(cls, d["node"].name, None)
@@ -276,7 +284,7 @@ def owner_sources(records, modules):
 
 def select(records, modules, kernels, source_root, manifest, *, helper=None, formula_calls=()):
     """Follow only the owners needed to build the selected implementations."""
-    from taichi_forge_build._kernel_edits import _definitions, dsl_modules, local_formulas
+    from taichi_forge_build._kernel_edits import _definitions, dsl_modules, local_formulas, scalar_kernel_module
     from taichi_forge_build._unified_relink import source_module
 
     if not records or any("host" not in records.get(m, {}) for m in modules):
@@ -329,7 +337,10 @@ def select(records, modules, kernels, source_root, manifest, *, helper=None, for
             parsed[name] = dict(_definitions(tree.body)), stable, local_formulas(tree.body, stable)
         definitions, stable, candidates = parsed[name]
         node = definitions.get(key)
-        if node is None or _bindings(node, stable if "." in key else (), candidates) != record["bindings"].get(key):
+        if node is None:
+            return None
+        scalar = None if "." in key else scalar_kernel_module(node, stable)
+        if _bindings(node, stable if "." in key else (), candidates, scalar_module=scalar) != record["bindings"].get(key):
             return None
         if formula_calls and key not in record.get("unobserved_kernels", ()):
             prior = record.get("recorded_kernels", {}).get(key)
