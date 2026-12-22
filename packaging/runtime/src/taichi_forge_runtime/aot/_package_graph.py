@@ -14,7 +14,7 @@ import weakref
 
 from ._plan import ExecutionPlan
 from ._runtime import NdArray, PreparedCall, Scalar
-from ._package_values import capture_value, check_admission, owner_type
+from ._package_values import capture_is_absent, capture_value, check_admission, owner_type
 from .._dimensions import extent_dependencies, local_workspace_shape, check_model_static_ranges
 from .._static_values import static_key
 
@@ -762,10 +762,16 @@ class Graph:
             owner, spec = self.captures[name]
             if spec["kind"] == "local_tensor_workspace":
                 continue
+            # Match capture_value without allocating an empty ABI descriptor.
+            # Admission above has already checked the operation's requirements.
+            if "optional_array" in spec and capture_is_absent(owner, spec):
+                continue
             # Return the original model tensor, not its scalar-axis ABI view.
             value = owner
             for part in spec.get("path", (spec["name"],)):
                 value = getattr(value, part)
+            if value is None and "optional_array" in spec:
+                continue
             result[id(value)] = value
         return tuple(result.values())
 
