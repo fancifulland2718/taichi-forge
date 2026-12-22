@@ -1,0 +1,169 @@
+"""Compare a single sampled solve with manually selected graph pairs.
+
+Observe the same threshold on the persistent field before and after a
+conditional commit. Reuse a single count scalar. --reader requires one
+of these counts in device history even when no display was requested.
+Pass multiple modes for randomly interleaved steady-state measurements.
+Use one mode per fresh process when comparing setup and first use.
+"""
+import argparse
+import json
+import random
+from time import perf_counter_ns
+from unittest.mock import patch
+
+import numpy as np
+import taichi_forge as ti
+from graph_projected_commit_bench import build
+from graph_projected_solve_bench import DISPLAY_THRESHOLD, reference
+from taichi_forge.graph import _graph
+
+
+class Case:
+    def __init__(self, a, label, loads, steps):
+        self.label = label
+        self.idle = None
+        manual = label in ("pair", "hand", "guarded", "block")
+        mode = label if manual and label != "pair" else "direct"
+        params = (mode, a.size, loads, steps, a.budget)
+        options = dict(reader=a.reader, public_count=manual and bool(a.reader))
+        start = perf_counter_ns()
+        if label == "retained":
+            with patch.object(_graph, "_optional_control_segments", return_value={}):
+                self.g, self.bound, self.data = build(*params, coverage=True, **options)
+        else:
+            self.g, self.bound, self.data = build(*params, coverage=True, **options)
+        if label == "late":
+            self.g._start_idle_probe = False
+        if manual:
+            # Share the application state, including caller-owned counter
+            # storage if the unsampled graph also computes a count.
+            self.idle, self.plain, _ = build(*params, shared=self.data, **options)
+        self.build_ms = (perf_counter_ns() - start) / 1e6
+        self.costs = []
+
+    def submit(self, sample):
+        if sample:
+            if not self.g.request_observation():
+                raise AssertionError("unconsumed display request")
+        elif self.idle is not None:
+            return self.idle.submit(self.plain, observations=False)
+        return self.g.submit(self.bound, observations="requested")
+
+    def batch(self, rounds, position):
+        start = perf_counter_ns()
+        for i in range(rounds):
+            ticket = self.submit(i == position)
+        sent = perf_counter_ns()
+        ticket.wait()
+        done = perf_counter_ns()
+        snap = self.g.poll_observations() if position >= 0 else None
+        end = perf_counter_ns()
+        self.costs.append(((sent - start) / rounds, done - sent, end - done, (end - start) / rounds))
+        return snap
+
+    def verify(self, a, timed, refs, fields, expected, events):
+        graphs = [self.g] if self.idle is None else [self.g, self.idle]
+        memory = [g.execution_stats().memory for g in graphs]
+        stats = self.g.latest_observation_stats()
+        assert not (stats["pending"] or stats["request_pending"] or stats["skipped"])
+        assert stats["delivered"] == (0 if a.off else a.samples + 1)
+        host = sum(m.observation_host_readback_bytes for m in memory)
+        assert host == 32 * stats["delivered"]
+        np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[timed - 1])
+        counters = []
+        with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
+            for i in range(timed, len(fields)):
+                before = ti.runtime.stats()
+                q = _graph._queue_submission_snapshot()
+                ticket = self.submit(False)
+                after = ti.runtime.stats()
+                r = _graph._queue_submission_snapshot()
+                ticket.wait()
+                counters.append((after.submission.graph_backend_submissions - before.submission.graph_backend_submissions,
+                                 after.synchronization.backend_waits - before.synchronization.backend_waits,
+                                 None if not q else r["queue_submit_calls"] - q["queue_submit_calls"],
+                                 None if not q else r["submitted_command_buffers"] - q["submitted_command_buffers"]))
+                np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[i])
+                np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
+            assert not reads.call_count
+        assert self.data["step"][None] == len(fields)
+        assert self.data["version"][None] == -3 and self.data["sample"][None] == -2.0
+        np.testing.assert_array_equal(self.data["events"].to_numpy(), events)
+        np.testing.assert_array_equal(self.data["history"].to_numpy(), [v["read"]["version"] for v in expected])
+        np.testing.assert_array_equal(self.data["readings"].to_numpy(), [v["read"]["sample"] for v in expected])
+        if a.reader:
+            np.testing.assert_array_equal(self.data["counts"].to_numpy(), [v[a.reader]["above"] for v in expected])
+        first = self.costs[0][-1] / 1000
+        submit, tail, poll, whole = np.asarray(self.costs[1:]).T / 1000
+        print(json.dumps(dict(config=vars(a), label=self.label, build_ms=self.build_ms, first_us=first,
+                              submit_us=float(np.median(submit)), tail_us=float(np.median(tail)),
+                              poll_us=float(np.median(poll)), p50_us=float(np.median(whole)),
+                              p95_us=float(np.percentile(whole, 95)), host=host, counters=counters,
+                              inclusive_us=(self.build_ms * 1000 + first + whole.sum() * a.rounds) / timed,
+                              storage_waits=sum(m.internal_storage_waits for m in memory),
+                              known=sum(m.persistent_bytes for m in memory), events=events)))
+        for graph in graphs:
+            graph.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--arch", choices=("vulkan", "cuda"), default="vulkan")
+    p.add_argument("--modes", nargs="+", default=["direct"],
+                   choices=("direct", "retained", "late", "pair", "hand", "guarded", "block"))
+    p.add_argument("--reader", choices=("before", "after"))
+    p.add_argument("--size", type=int, default=4096)
+    p.add_argument("--budget", type=int, default=6)
+    p.add_argument("--rounds", type=int, default=8)
+    p.add_argument("--samples", type=int, default=96)
+    cadence = p.add_mutually_exclusive_group()
+    cadence.add_argument("--fixed", action="store_true", help="Request on the first step of every batch")
+    cadence.add_argument("--off", action="store_true")
+    a = p.parse_args()
+    if min(a.size, a.budget, a.samples, a.rounds) <= 0 or a.size % 2:
+        p.error("use an even size and positive counts")
+    if "block" in a.modes and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
+        p.error("block requires a single full CUDA block")
+    ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
+    loads = np.array([-1, 1, 4096, 2.0 ** -10, 0, 2048, 0.5], np.float32)
+    refs = [reference(load, a.size, a.budget) for load in loads]
+    totals = [int(np.count_nonzero(x > np.float32(DISPLAY_THRESHOLD))) for _, x in refs]
+    timed = 1 + a.samples * a.rounds
+    steps = timed + len(refs)
+    previous, total = np.full(a.size, -9, np.float32), 0
+    events = [0, 0, 0]
+    fields, expected = [], []
+    for i in range(steps):
+        j = i % len(refs)
+        row, x = refs[j]
+        code = 2 if loads[j] < 0 else row[2]
+        events[code] += 1
+        old = total
+        if not code:
+            previous, total = x, totals[j]
+        fields.append(previous)
+        read = dict(step=i, version=-code if code else i, sample=-1.0 if code else float(x[i % a.size]))
+        expected.append(dict(before=dict(step=i, above=old), after=dict(step=i, above=total),
+                             read=read, done=dict(step=i + 1)))
+
+    cases = []
+    for mode in a.modes:
+        case = Case(a, mode, loads, steps)
+        snap = case.batch(1, -1 if a.off else 0)
+        if not a.off:
+            assert snap.values == expected[0]
+        cases.append(case)
+    rng = random.Random(390)
+    for batch in range(a.samples):
+        pos = -1 if a.off else 0 if a.fixed else batch % a.rounds
+        for case in rng.sample(cases, len(cases)):
+            snap = case.batch(a.rounds, pos)
+            if not a.off:
+                assert snap.values == expected[1 + batch * a.rounds + pos]
+    for case in cases:
+        case.verify(a, timed, refs, fields, expected, events)
+
+
+if __name__ == "__main__":
+    main()

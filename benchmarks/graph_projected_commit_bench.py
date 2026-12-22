@@ -15,7 +15,7 @@ import numpy as np
 import taichi_forge as ti
 
 from graph_frontier_boundary_bench import measure_batches
-from graph_projected_solve_bench import S, V, X, reference
+from graph_projected_solve_bench import (DISPLAY_THRESHOLD, S, V, X, measure_coverage, record_coverage, reference)
 from graph_projected_terminal_bench import record_solve
 from taichi_forge.graph import _graph
 
@@ -94,21 +94,37 @@ def finish(step: S, version: S, sample: ti.types.ndarray(ti.f32, 0), history: V,
     step[None] += 1
 
 
-def build(mode, size, loads, steps, budget, storage="private"):
-    args = {}
+def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
+          shared=None, public_count=False):
+    args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
-        args[name] = ti.ndarray(dtype, shape=() if length is None else length)
+        if shared is None:
+            args[name] = ti.ndarray(dtype, shape=() if length is None else length)
         return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, dtype, ndim=int(length is not None))
 
     b = ti.graph.GraphBuilder()
     step, changed, predicate, version = (port(n) for n in ("step", "changed", "predicate", "version"))
     x, field, rhs = port("x", size, ti.f32), port("field", size, ti.f32), port("loads", len(loads), ti.f32)
     events = port("events", 3)
-    args["loads"].from_numpy(loads)
-    args["field"].fill(-9.0)
-    args["step"].fill(0)
-    args["events"].fill(0)
+    if shared is None:
+        args["loads"].from_numpy(loads)
+        args["field"].fill(-9.0)
+        args["step"].fill(0)
+        args["events"].fill(0)
+
+    def sample_field(stage):
+        if coverage or reader == stage:
+            b.dispatch(measure_coverage, field, above, template_args={"threshold": DISPLAY_THRESHOLD})
+            if coverage:
+                b.observe(step, above, name=stage)
+            if reader == stage:
+                b.dispatch(record_coverage, step, above, port("counts", steps))
+
+    if coverage or reader:
+        above = port("above") if public_count else b.private_ndarray("above", ti.i32, ())
+    sample_field("before")
+
     checked = mode in ("direct", "ordered", "split", "portable")
     options = dict(entry=start_checked, check=pending) if checked else {}
     solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, **options)
@@ -132,6 +148,7 @@ def build(mode, size, loads, steps, budget, storage="private"):
             arm.dispatch(stamp, step, version, events, template_args=dict(code=code))
         b.switch(solve, arms[:2], selector=selector, default_region=arms[2],
                  lowering_mode="portable" if mode == "portable" else "auto")
+    sample_field("after")
     sample = port("sample", dtype=ti.f32)
     b.dispatch(consume, step, version, field, sample)
     b.observe(step, version, sample, name="read")
