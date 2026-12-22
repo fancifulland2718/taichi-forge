@@ -53,6 +53,7 @@ struct Layout {
 struct capi::DenseSNodeLayout {
   std::pair<std::string, std::string> key;
   std::size_t root_size{0};
+  std::shared_ptr<const taichi::lang::DenseSNodeSchema> schema;
   std::unique_ptr<taichi::lang::SNode> root;
   std::vector<std::vector<taichi::lang::SNode *>> recipe_nodes;
   std::string layout;
@@ -122,9 +123,22 @@ TiMemory Runtime::create_dense_snode_group(const std::string &schema_json,
     group->compiled = found->second.lock();
   const bool create_layout = !group->compiled;
   if (create_layout) {
-    auto schema = DenseSNodeSchema::from_json(schema_json);
-    if (schema.version == 4)
-      throw std::invalid_argument("Sparse activation storage requires a native SNode tree");
+    // A resize changes the projected tree, not its construction recipe.
+    // All sizes of the exact same schema are adjacent in the live index.
+    // Borrow only the immutable recipe, never the peer's nodes or offsets.
+    std::shared_ptr<const DenseSNodeSchema> schema;
+    auto first = dense_layouts_.lower_bound({schema_json, {}});
+    if (first != dense_layouts_.end() && first->first.first == schema_json) {
+      if (auto sibling = first->second.lock())
+        schema = sibling->schema;
+    }
+    if (!schema) {
+      schema = std::make_shared<const DenseSNodeSchema>(
+          DenseSNodeSchema::from_json(schema_json));
+      if (schema->version == 4)
+        throw std::invalid_argument(
+            "Sparse activation storage requires a native SNode tree");
+    }
     const auto bindings = liong::json::parse_complete(dimensions);
     if (!bindings.is_obj())
       throw std::invalid_argument(
@@ -139,7 +153,10 @@ TiMemory Runtime::create_dense_snode_group(const std::string &schema_json,
     }
     auto compiled = std::make_shared<capi::DenseSNodeLayout>();
     compiled->key = std::move(key);
-    compiled->root = schema.instantiate_projected(extents, compiled->recipe_nodes);
+    compiled->root =
+        schema->instantiate_projected(extents, compiled->recipe_nodes);
+    if (!extents.empty())
+      compiled->schema = std::move(schema);
     Layout layout;
     layout.root_size = compile_dense_snode_layout(*compiled->root);
     std::vector<SNode *> nodes;

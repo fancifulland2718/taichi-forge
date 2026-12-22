@@ -173,6 +173,35 @@ def _compiled_nodes(root):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_live_dense_recipe_rechecks_new_dimensions_and_tensor_lanes():
+    schema, producer, _, _, _ = _tensor_group(3, 7)
+    frozen = schema.to_json()
+    try:
+        with Runtime(ti.cfg.arch.name) as runtime:
+            with runtime.dense_snode_group(frozen, {"N": 5, "D": 3}) as anchor:
+                before = anchor.layout
+                for dims in ({"N": 3}, {"N": 3, "D": 0}, {"N": 5, "D": 2**31 - 1},
+                             {"N": 5, "D": 3, "extra": 1}):
+                    with pytest.raises(AotError):
+                        runtime.dense_snode_group(frozen, dims)
+                with runtime.dense_snode_group(frozen, {"N": 2, "D": 11}) as resized:
+                    assert resized.layout != before
+                    anchor.close()
+                    # A surviving sibling keeps the recipe, not the previous
+                    # projection. Recreate the first extent in reversed order.
+                    with runtime.dense_snode_group(frozen, {"D": 3, "N": 5}) as fresh:
+                        assert fresh.layout == before
+                        with pytest.raises(AotError):
+                            fresh.member([[0, 11]], "f32")
+                        last = resized.member([[0, 11]], "f32")
+                        assert last.shape == (2,)
+                        last.close()
+            assert not runtime._dense_layouts and not runtime._resources
+    finally:
+        producer.destroy()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_layout_only_dense_groups_match_nested_compiled_trees():
     from tests.python.test_dense_snode_schema import _soa_tensor_group
 
