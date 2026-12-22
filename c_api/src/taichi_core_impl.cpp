@@ -328,11 +328,17 @@ void Runtime::free_memory(TiMemory devmem) {
     if (found->second.owns_allocation)
       this->get().dealloc_memory(found->second.allocation);
     const auto borrowed = found->second.borrowed;
+    if (borrowed) {
+      const auto &entry = found->second;
+      if (entry.previous)
+        memories_.at(entry.previous).next = entry.next;
+      else
+        borrowed->first = entry.next;
+      if (entry.next)
+        memories_.at(entry.next).previous = entry.previous;
+    }
     memories_.erase(found);
-    if (borrowed && std::none_of(memories_.begin(), memories_.end(),
-                                 [&](const auto &entry) {
-                                   return entry.second.borrowed == borrowed;
-                                 })) {
+    if (borrowed && !borrowed->first) {
       borrowed->live = false;
       released_access = std::move(borrowed->external_access);
       released = std::move(borrowed->owner);
@@ -358,11 +364,21 @@ TiMemory Runtime::register_memory(taichi::lang::DeviceAllocation allocation,
     // machine's exhausted handle space instead of wrapping into a live token.
     const auto handle = reinterpret_cast<TiMemory>(new_handle_token());
     std::lock_guard<std::mutex> lock(memory_mutex_);
+    // Publish links only after insertion succeeds. References to unordered
+    // map elements remain stable across a rehash, unlike iterators.
+    auto *first = borrowed && borrowed->first ? &memories_.at(borrowed->first)
+                                              : nullptr;
     memories_.emplace(
-        handle, MemoryAllocation{
-                    allocation, size, base_offset, storage_owner, byte_offset,
-                    owns_allocation && !storage_owner && !borrowed, false, borrowed,
-                    std::move(dense_layout)});
+        handle, RegisteredMemory{
+                    {allocation, size, base_offset, storage_owner, byte_offset,
+                     owns_allocation && !storage_owner && !borrowed, false,
+                     borrowed, std::move(dense_layout)},
+                    TI_NULL_HANDLE, borrowed ? borrowed->first : TI_NULL_HANDLE});
+    if (borrowed) {
+      if (first)
+        first->previous = handle;
+      borrowed->first = handle;
+    }
     return handle;
   } catch (...) {
     // RHI import paths allocate their own wrapper too. Retire that wrapper;
@@ -405,9 +421,11 @@ void Runtime::retire_borrowed_memory(
   std::vector<TiMemory> handles;
   {
     std::lock_guard<std::mutex> lock(memory_mutex_);
-    for (const auto &[handle, memory] : memories_)
-      if (memory.borrowed == borrowed)
-        handles.push_back(handle);
+    // Snapshot before callbacks: retiring a dependent can itself close
+    // handles. Failed drains leave the remaining list available for retry.
+    for (auto handle = borrowed->first; handle;
+         handle = memories_.at(handle).next)
+      handles.push_back(handle);
   }
   // Do not revoke the generation or release backing ownership on a failed
   // drain. Retrying the original Program retirement remains safe.

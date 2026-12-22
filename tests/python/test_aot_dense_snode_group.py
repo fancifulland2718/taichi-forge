@@ -684,3 +684,38 @@ def test_plan_reuses_offset_views_without_merging_shapes_or_instances(tmp_path):
             np.testing.assert_array_equal(np.frombuffer(y.read(), np.int32), [10] * 3 + [6] * 8)
         b.close()
     tree.destroy()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_retire_dense_aliases_after_out_of_order_member_closes():
+    schema, producer, _ = _group(7)
+    with Runtime(ti.cfg.arch.name) as runtime:
+        groups = [runtime.dense_snode_group(schema.to_json(), {"N": 7}) for _ in range(2)]
+        # Interleave registrations across owners and grow the memory registry.
+        pairs = [[g.member([[0, 0]], "f32") for g in groups] for _ in range(97)]
+        for i in (48, 96, 0, 21, 95):
+            for member in pairs[i]:
+                member.close()
+        last = groups[0].member([[0, 0]], "f32")
+        last.write(np.full(7, 3, np.float32))
+        np.testing.assert_array_equal(pairs[1][0].to_numpy(), np.full(7, 3))
+        groups[0].close()
+        for stale in (last, pairs[94][0], pairs[1][0]):
+            with pytest.raises(AotError, match="retired"):
+                stale.read()
+        # Release invalidated shells around the still-live sibling's updates.
+        for a, b in reversed(pairs):
+            a.close()
+            if b is not pairs[1][1]:
+                b.close()
+        last.close()
+        survivor = pairs[1][1]
+        assert not any(survivor.read())
+        survivor.write(np.full(7, 5, np.float32))
+        survivor.close()
+        fresh = groups[1].member([[0, 0]], "f32")
+        np.testing.assert_array_equal(fresh.to_numpy(), np.full(7, 5))
+        fresh.close()
+        groups[1].close()
+        assert not runtime._resources
+    producer.destroy()

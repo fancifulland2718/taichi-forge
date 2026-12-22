@@ -209,6 +209,9 @@ class Runtime {
     std::shared_ptr<taichi::lang::ExternalSynchronizationDomain>
         external_access;
     bool live{true};
+    // Non-owning list of this loan's registered handles under memory_mutex_.
+    // Invalidated shells stay linked until their individual late closes.
+    TiMemory first{TI_NULL_HANDLE};
   };
   struct MemoryAllocation {
     taichi::lang::DeviceAllocation allocation;
@@ -234,7 +237,12 @@ class Runtime {
 
  private:
   mutable std::mutex memory_mutex_;
-  std::unordered_map<TiMemory, MemoryAllocation> memories_;
+  // Links belong to the registry, never to snapshots returned by get_memory.
+  struct RegisteredMemory : MemoryAllocation {
+    TiMemory previous{TI_NULL_HANDLE};
+    TiMemory next{TI_NULL_HANDLE};
+  };
+  std::unordered_map<TiMemory, RegisteredMemory> memories_;
   std::unordered_map<TiKernel, KernelBinding> kernels_;
   std::unordered_map<TiComputeGraph, GraphBinding> graphs_;
   std::unordered_map<TiNdArrayLayout, LayoutBinding> layouts_;
