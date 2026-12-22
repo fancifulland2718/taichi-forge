@@ -21628,6 +21628,22 @@ def step(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, p: ti.types.vector(2, t
             np.testing.assert_array_equal(np.frombuffer(c.read(), np.int32), np.arange(9) * 6 + 16)
         assert encoded == [2] * 4
         np.testing.assert_array_equal(a.to_numpy(), zeros + 20)
+        # Two observations of each replacement should not create a handle
+        # that must be retired on the very next switch. Stable calls still
+        # prepare once, and a closed resource invalidates future submissions.
+        with closing(runtime.ndarray("i32", (5,))) as d:
+            d.write(zeros.tobytes())
+            for out in (a, d, a, d):
+                for _ in range(2):
+                    code.host.step(out, 0, [1, 1])
+            assert len(prepared) == 4
+            for _ in range(3):
+                code.host.step(d, 0, [1, 1])
+            assert len(prepared) == 5
+            np.testing.assert_array_equal(np.frombuffer(d.read(), np.int32), zeros + 7)
+            np.testing.assert_array_equal(a.to_numpy(), zeros + 24)
+        with pytest.raises(RuntimeError):
+            code.host.step(d, 0, [1, 1])
         host = np.arange(7, dtype=np.int32)
         code.host.step(host, 3, p)
         np.testing.assert_array_equal(host, np.arange(7) * 2 + 4)

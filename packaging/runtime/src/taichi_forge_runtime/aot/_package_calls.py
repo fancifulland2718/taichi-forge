@@ -475,6 +475,7 @@ class CachedCall:
         self.workspaces = tuple(workspaces)
         self.prepared = None
         self._resumed = False
+        self._new_binding = False
         # One other immutable value frame for the same resource binding.
         # Only the current frame owns a peer, never a chain or a cycle.
         self._alternate = None
@@ -545,7 +546,10 @@ class CachedCall:
             updated = CachedCall(None, values, call, (), specialize=self.specialize,
                                  constant_args=self.constant_args, specialized_launch=True,
                                  arguments=arguments, argument_specs=self.argument_specs, tokens=tokens)
-            # No template, owner or prepared handle crosses resource bindings.
+            # A pair of calls per resource would immediately retire a newly
+            # prepared handle and drain the queue at every switch. Require
+            # one more use before promoting a replacement to fixed replay.
+            updated._new_binding = True
             self.close()
             return updated, False
         # Only explicit by-value slots can change here. Resource identity,
@@ -568,7 +572,10 @@ class CachedCall:
         # The caller has already selected the entry's backend and task contract.
         # Prepare an eligible stable binding before the first device launch.
         if reuse and self.prepared is None:
-            self.prepared = self.call.prepare(specialize=self.specialize, constant_args=self.constant_args)
+            if self._new_binding:
+                self._new_binding = False
+            else:
+                self.prepared = self.call.prepare(specialize=self.specialize, constant_args=self.constant_args)
         if self.prepared is None:
             if self.specialized_launch:
                 return self.call._run_specialized(self.constant_args)
