@@ -237,8 +237,42 @@ with torch.cuda.stream(stream):
 
 - `snapshot=(buffer,)` 选择当前设备上的连续张量或合格的 Forge 原生数组。每次保存的范围与它相交时复制**整个被保存的张量**。未命中的保存值仍按借用处理。步幅视图按含空隙的外包字节区间保守判定。不要在作用域中调整大小或重绑存储。`saved_count`、`snapshot_count`、`snapshot_bytes` 分别统计累计 CUDA 保存次数、快照次数和快照逻辑字节，不含算子工作区。
 - 保存作用域不排序。让前向在数据就绪的流上运行。在相同流上用 `with saves.consume():` 包住反向，自动保活仍需读取的存储，退出时向 Forge 默认流排入返回依赖，包括异常前提交的工作。已发生的写入不会撤销。每次反向都要交接。若所有共享读取均来自这组非空、连续的保存值，且只产生新结果，可在流水线中使用 `with saves.consume(pipeline=pipe):` 包住 `torch.autograd.grad`。它登记一个读阶段。其他共享输入、已有梯度缓冲区或隐式写入需要单独声明，不能靠这个读阶段覆盖。
-- 保护覆盖普通 CUDA 内核的直接数组参数、严格批次、导出数组的常用写入方法及 `pipe.access(writes=...)`。无法证明只读的重叠参数会被拒绝。无法确认地址的受管外部视图也可能被保守拒绝。Torch 原位修改仍检查版本，独立指针别名、直接 Graph 提交和第三方写入不会自动被拦截。请在提交前声明所有可能写入的缓冲区，或显式快照。声明本身不能证明其他执行队列已经完成。
+- 保护覆盖普通 CUDA 内核的直接数组参数、严格批次、导出数组的常用写入方法及 `pipe.access(writes=...)`。无法证明只读的重叠参数会被拒绝。无法确认地址的受管外部视图也可能被保守拒绝。Torch 原位修改仍检查版本，独立指针别名和第三方写入可能绕过保护。请在提交前声明所有可能写入的缓冲区，或显式快照。声明本身不能证明其他执行队列已经完成。
 - 限单设备、单提交线程的普通 CUDA 操作。此功能占用 Torch 的 `saved_tensors_hooks`，只支持稠密 strided 张量。不要与其他保存钩子、重算、图捕获或运行时重置混用。仅包住会保存共享数据的部分可降低开销。用 `python benchmarks/torch_cuda_saved.py` 对照手写事件、两种交接与提前覆盖的复制成本。
+
+### 何时可以让 Graph 再次写入
+
+沿用上面的 `add` 和 `stream`。第一张票据完成后，Torch 可以读输出。前向保存了该输出，改参数或等待票据都不能让下一次写入变得安全。若把第二次提交移到 `consume()` 前，Forge 会在执行前报错。退出 `consume()` 时，Forge 默认流已排入对消费流的等待。如果还有其他计算图或保留的反向需要该值，写入仍会被拒绝。
+
+```python
+builder = ti.graph.GraphBuilder()
+builder.dispatch(
+    add,
+    ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "src", ti.f32, ndim=1),
+    ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "dst", ti.f32, ndim=1),
+    ti.graph.Arg(ti.graph.ArgKind.SCALAR, "bias", ti.f32),
+)
+graph = builder.compile()
+src, dst = ti.ndarray(ti.f32, 8), ti.ndarray(ti.f32, 8)
+src.fill(1)
+bound = graph.bind({"src": src, "dst": dst, "bias": 1.0})
+graph.submit(bound).wait()
+with torch.cuda.stream(stream):
+    with ti.interop.torch_cuda_access(dst) as (target,):
+        u = torch.ones_like(target, requires_grad=True)
+        with ti.interop.torch_cuda_saved_values() as saves:
+            loss = (u * target).sum()
+    bound.update(bias=6.0)
+    with saves.consume():
+        (du,) = torch.autograd.grad(loss, u)
+graph.submit(bound).wait()
+torch.testing.assert_close(du, torch.full_like(du, 2.0))
+torch.testing.assert_close(target, torch.full_like(target, 7.0))
+```
+
+Python JIT Graph 在每次 `run`（包括跟踪）、`submit` 和 `submit_batch` 时按当前数组绑定检查写入。双帧批次先检查两帧。可证明只读的参数和地址区间不相交的输出可继续使用。DLPack 导入及原生切片按实际可达字节区间检查，未知效果或同一参数包中的读写可能保守拒绝。检查不会增加快照或主动等待。示例中的 `wait()` 显式等待当次执行，不包含未来的反向读取。
+
+流水线内请只用声明过的阶段，退出流水线后再直接提交 Graph。此保护不涵盖加载的 AOT 图、独立的原始指针写入或 CUDA Graph 捕获。
 
 ### 让 Torch 消费 Forge 的结果
 

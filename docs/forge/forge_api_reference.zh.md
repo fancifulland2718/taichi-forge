@@ -1032,7 +1032,7 @@ Forge 指针写入不会更新 Torch 版本计数。反向所需的字节在最�
 
 ### `ti.interop.torch_cuda_saved_values(*, snapshot=())`
 
-用在 Torch 前向操作周围，保护反向所需的 CUDA 存储。默认借用，只有命中显式指定缓冲区的保存值才会复制。用返回对象的 `consume()` 或 `consume(pipeline=pipe)` 交接反向读取。见[保存值和流依赖](zero_copy_interop.zh.md#自动保护反向所需的值)。
+用在 Torch 前向操作周围，保护反向所需的 CUDA 存储。默认借用，只有命中显式指定缓冲区的保存值才会复制。用返回对象的 `consume()` 或 `consume(pipeline=pipe)` 交接反向读取。Python JIT Graph 提交会检查当前绑定中的潜在写入。等待执行票据不会解除保存值保护。见[保存值和流依赖](zero_copy_interop.zh.md#自动保护反向所需的值)。
 
 ### `ti.interop.torch_cuda_view(array)`
 

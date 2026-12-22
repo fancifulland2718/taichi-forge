@@ -309,7 +309,7 @@ with torch.cuda.stream(stream):
   `pipe.access(writes=...)` stages. Overlapping arguments require a read-only
   proof. Managed external writes with unknown addresses may also be refused.
   Torch version checks remain active for in-place mutations. Independent
-  pointer aliases, direct Graph submissions and third-party writers can
+  pointer aliases and third-party writers can
   bypass protection. Declare possible writes before submission or explicitly
   snapshot. A declaration alone cannot establish completion on another queue.
 - Use one device and submission thread. This feature occupies Torch
@@ -347,6 +347,53 @@ consumers explicitly. The scope orders the whole stream, including any
 unrelated commands submitted inside it. Close managed views after last use.
 Run `benchmarks/torch_cuda_batch.py` to compare eager, managed and borrowed
 submission at a common completion point.
+
+### When a Graph can write again
+
+Reuse `add` and `stream` above. After the first ticket completes, Torch can
+read the output. Once forward saves that output, changing the binding or
+waiting on the ticket cannot make another write safe. Moving the second
+submission before `consume()` raises before execution. On exit, the Forge
+default stream has a dependency on the consumer stream. Writes still fail
+if another graph or a retained backward needs the value.
+
+```python
+builder = ti.graph.GraphBuilder()
+builder.dispatch(
+    add,
+    ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "src", ti.f32, ndim=1),
+    ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "dst", ti.f32, ndim=1),
+    ti.graph.Arg(ti.graph.ArgKind.SCALAR, "bias", ti.f32),
+)
+graph = builder.compile()
+src, dst = ti.ndarray(ti.f32, 8), ti.ndarray(ti.f32, 8)
+src.fill(1)
+bound = graph.bind({"src": src, "dst": dst, "bias": 1.0})
+graph.submit(bound).wait()
+with torch.cuda.stream(stream):
+    with ti.interop.torch_cuda_access(dst) as (target,):
+        u = torch.ones_like(target, requires_grad=True)
+        with ti.interop.torch_cuda_saved_values() as saves:
+            loss = (u * target).sum()
+    bound.update(bias=6.0)
+    with saves.consume():
+        (du,) = torch.autograd.grad(loss, u)
+graph.submit(bound).wait()
+torch.testing.assert_close(du, torch.full_like(du, 2.0))
+torch.testing.assert_close(target, torch.full_like(target, 7.0))
+```
+
+Python JIT Graph checks current array bindings on every `run` (including
+tracing), `submit` and `submit_batch`. Both frames of a pair are checked
+before either runs. Proven reads and disjoint outputs remain usable. DLPack
+imports and native slices use their reachable byte ranges. Unknown effects
+or mixed access in an argument pack may cause conservative rejection. The
+check adds no wait or snapshot. The explicit `wait()` calls above cover
+individual executions and cannot account for future backward reads.
+
+Use only declared stages inside a pipeline and submit Graph work directly
+after pipeline exit. This protection does not cover loaded AOT graphs,
+independent raw pointer writes or CUDA Graph capture.
 
 ### Using Torch on Forge-owned arrays
 
