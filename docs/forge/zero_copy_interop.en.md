@@ -561,11 +561,12 @@ with torch.cuda.stream(torch.cuda.default_stream()):
 ```
 
 - Use Torch-owned strided CUDA tensors on the same device or pass
-  Forge arrays as described below. Read only the supplied inputs. Return one fresh tensor or a
-  nonempty tuple of fresh tensors from this worker. No packing or cloning
+  Forge arrays as described below. Read only the supplied inputs. By
+  default return one fresh tensor or a nonempty tuple of fresh tensors
+  from this worker. No packing or cloning
   is added. Nonresizable Torch tensors and known input aliases are rejected.
   Resizability alone cannot prove ownership or freshness. For foreign
-  storage, preallocated outputs or aliases use `on` with a declared
+  storage, other preallocated outputs or aliases use `on` with a declared
   enclosing access and retain the owner.
 - A wait orders execution. It cannot tell the allocator about the last
   read on a different stream. `apply` also calls `record_stream` for
@@ -631,6 +632,66 @@ change to one can invalidate a later backward through the other.
 Run `python benchmarks/torch_cuda_worker_results.py --native` to compare
 against cached aliases and an explicit clone per step. Repeat with
 `--reverse`. The reported peak covers the Torch allocator only.
+
+### Writing a preallocated Forge array from a worker
+
+With `worker_forge_out`, pass a single exportable dense Forge CUDA array
+without Forge gradients as `out=`. Use a disjoint destination with the
+exact dtype and shape required by the operation. The worker receives a
+Torch view as the keyword argument `out` and must fill and return that
+same tensor. The handoff adds no packing, staging buffer or copy.
+
+```python
+@ti.kernel
+def integrate_force(force: ti.types.ndarray(ti.f32, 1), speed: ti.types.ndarray(ti.f32, 1)):
+    for i in speed:
+        speed[i] += 0.5 * force[i]
+
+
+force = ti.ndarray(ti.f32, 128)
+owner, worker = torch.cuda.Stream(), torch.cuda.Stream()
+with torch.cuda.stream(owner):
+    a = torch.full((128,), 2.0, device="cuda")
+    b = torch.full_like(a, 4)
+    speed = torch.zeros_like(a)
+    with ti.interop.torch_cuda_workers() as group:
+        written = group.apply(worker, torch.add, a, b, out=force)
+        count = group.join_reads(a)
+        assert count == 1
+        a.zero_()
+        group.join(written)
+        ti.interop.launch_torch_batch([(integrate_force, (force, speed))])
+    torch.testing.assert_close(speed, torch.full_like(speed, 3))
+```
+
+- The group checks and reserves the whole destination before dispatch.
+  An overlapping input, outstanding read or protected save blocks the
+  write. A rejected submission leaves valid queued inputs available.
+  The worker waits for the entering and Forge default streams. Both
+  receive the completion dependency when the call is joined.
+- `join_reads` only releases input reads. To publish the write, join the
+  **exact returned tensor** or exit the group successfully. A cached view
+  or an earlier result from the same array cannot select a later call.
+  Pass the original array to a subsequent worker. The returned view
+  shares the allocation and will observe later writes. A subsequent
+  Torch read on a non-default stream needs its own return dependency.
+  Use `torch_cuda_access(reads=(written,))` or a pipeline around that read
+  before dropping the last reference. Torch allocator tracking cannot
+  retire a native allocation.
+- Use an operation that supports `out=` without autograd. Keep bindings
+  and layout stable. If the operation raises or returns an invalid
+  tensor, exit the group before reinitializing the destination. A partial
+  write is not rolled back. Direct Torch writes and hidden work on other
+  streams remain the caller's responsibility.
+- Keep the fresh result path if the next kernel can borrow Torch storage.
+  For in-place operations, multiple destinations or writable Torch views,
+  use a pipeline access with explicit writes.
+
+Run `python benchmarks/torch_cuda_worker_results.py --out` and repeat
+with `--reverse`. Each path computes the same analytical gradients.
+The copy control transfers both gradients into native slots. Torch
+allocator peaks exclude those slots. Add `--native` for Forge input
+or `--tail-cycles 16000000 --trace-ready` to measure a delayed diagnostic.
 
 ### Using a gradient before the worker finishes a diagnostic
 

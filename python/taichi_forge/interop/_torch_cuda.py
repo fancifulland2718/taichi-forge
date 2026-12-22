@@ -237,8 +237,10 @@ class _TorchCudaWorkers:
         A failed operation may have modified the destination.
 
         Native accesses also return to the Forge default stream. Consume
-        results on the entering stream after join or group exit. This does
-        not order hidden work or preserve values for backward.
+        fresh results on the entering stream after join or group exit.
+        The returned out view shares native storage. Order later uses
+        on non-default streams with torch_cuda_access or a pipeline.
+        This does not order hidden work or preserve values for backward.
         """
         import torch
 

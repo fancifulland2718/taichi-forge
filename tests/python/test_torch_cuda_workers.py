@@ -1275,3 +1275,113 @@ def test_worker_out_failure_keeps_partial_write_until_exit():
         with ti.interop.torch_cuda_workers() as group:
             result = group.apply(side, torch.neg, x, out=slot)
         torch.testing.assert_close(result, -x)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_out_retries_write_after_failed_return(monkeypatch):
+    torch = _torch()
+    default = torch.cuda.default_stream()
+    owner, worker = torch.cuda.Stream(), torch.cuda.Stream()
+    slot = ti.ndarray(ti.f32, 128)
+    wait = torch.cuda.Stream.wait_event
+    calls = []
+
+    def fail(stream, event):
+        calls.append(stream)
+        if stream == default and len(calls) == 2:
+            raise LookupError("output return")
+        wait(stream, event)
+
+    with torch.cuda.stream(owner), ti.interop.torch_cuda_workers() as group:
+        x = torch.full((128,), 2.0, device="cuda")
+        token = group.apply(worker, torch.square, x, out=slot)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", fail)
+            with pytest.raises(LookupError, match="output return"):
+                group.join(token)
+            with pytest.raises(RuntimeError, match="active external write"):
+                with ti.interop.torch_cuda_access(reads=(slot,)):
+                    pytest.fail("destination published after one wait")
+            group.join(token)
+        assert calls == [owner, default, owner, default]
+        torch.testing.assert_close(token, torch.full_like(x, 4))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_out_releases_last_reference_only_after_return():
+    import gc
+
+    from taichi_forge._lib.utils import ti_python_core as core
+
+    torch = _torch()
+    default = torch.cuda.default_stream()
+    owner, worker = torch.cuda.Stream(), torch.cuda.Stream()
+
+    def delayed(x, *, out):
+        torch.cuda._sleep(2000000)
+        return torch.neg(x, out=out)
+
+    for caller, side in ((owner, worker), (owner, owner), (owner, default), (default, worker)):
+        with torch.cuda.stream(caller):
+            x = torch.full((8192,), 2.0, device="cuda")
+            slot = ti.ndarray(ti.f32, 8192)
+            gc.collect()
+            before = core.query_int64("cuda_async_free_calls")
+            with ti.interop.torch_cuda_workers() as group:
+                result = group.apply(side, delayed, x, out=slot)
+                del slot
+                assert group.join_reads(x) == 1
+                gc.collect()
+                assert core.query_int64("cuda_async_free_calls") == before
+                group.join(result)
+                torch.testing.assert_close(result, -x)
+                del result
+                gc.collect()
+                assert core.query_int64("cuda_async_free_calls") == before + 1
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_out_rejects_rebinding_and_protects_original_bytes():
+    torch = _torch()
+    side = torch.cuda.Stream()
+    slot = ti.ndarray(ti.f32, 64)
+    alias = ti.interop.torch_cuda_view(slot)
+    x = torch.full_like(alias, 2)
+
+    def replace_storage(t, *, out):
+        out.copy_(t)
+        return out.set_(t)
+
+    with ti.interop.torch_cuda_workers() as group:
+        with pytest.raises(ValueError, match="original worker out"):
+            group.apply(side, replace_storage, x, out=slot)
+        with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(writes=(alias,)):
+            pytest.fail("original slot no longer protected")
+    assert ti.interop.torch_cuda_view(slot).is_set_to(alias)
+    torch.testing.assert_close(alias, x)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_out_parallel_targets_and_independent_late_consumer():
+    torch = _torch()
+    a, b = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.full((256,), 3.0, device="cuda")
+    first = ti.ndarray(ti.f32, 256)
+    second = ti.ndarray(ti.f32, 256)
+    with ti.interop.torch_cuda_workers() as producers:
+        y = producers.apply(a, torch.square, x, out=first)
+        z = producers.apply(b, torch.neg, x, out=second)
+        producers.join(z)
+        with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(reads=(first,)):
+            pytest.fail("independent write published early")
+        late = ti.interop.defer_torch_cuda_read(second)
+        with pytest.raises(RuntimeError, match="deferred"):
+            producers.apply(a, torch.square, x, out=second)
+        producers.join(y)
+    with ti.interop.torch_cuda_workers() as consumers:
+        combined = consumers.apply(b, torch.add, first, late)
+        assert late.closed and consumers.join_reads(second) == 1
+        replaced = consumers.apply(a, torch.square, first, out=second)
+        consumers.join(replaced, combined)
+    torch.testing.assert_close(combined, torch.full_like(x, 6))
+    torch.testing.assert_close(replaced, torch.full_like(x, 81))

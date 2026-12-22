@@ -7,6 +7,11 @@ With --tail-cycles, also queue a diagnostic behind one gradient. Each step
 finishes both the update and the diagnostic before reusing the slot.
 Use --native for a Forge prediction slot. Manual paths hold the exported
 view for the entire run. The copy control clones once per step.
+
+With --out, compute the same gradients analytically in every mode and
+write two reusable Forge slots. Here the copy control copies both fresh
+outputs into those slots. The fresh control lends Torch results directly.
+Reported peaks exclude the two persistent Forge allocations.
 """
 
 import argparse
@@ -37,12 +42,17 @@ def gradient(prediction, target):
     return grad
 
 
+def analytic_gradient(prediction, target, *, out=None):
+    return torch.sub(prediction, target, out=out).mul_(2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size", type=int, default=65536)
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--rounds", type=int, default=30)
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--out", action="store_true", help="write gradients into preallocated Forge arrays")
     parser.add_argument("--native", action="store_true", help="predict into a Forge-owned CUDA array")
     parser.add_argument("--tail-cycles", type=int, help="add a diagnostic with this many CUDA sleep cycles")
     parser.add_argument("--trace-ready", action="store_true", help="also sample update and group completion separately")
@@ -62,17 +72,23 @@ def main():
     modes = ["direct", "events", "on", "apply"]
     if args.tail_cycles is not None:
         modes = ["events", "whole", "split", "join"]
+    elif args.out:
+        modes.extend(("fresh", "copy"))
     elif args.native:
         modes.append("copy")
     if args.reverse:
         modes.reverse()
 
+    operation = analytic_gradient if args.out else gradient
+
     def submit(mode, group, index, step, target, source):
         if mode == "direct":
-            return gradient(slot, target)
+            return operation(slot, target, out=views[index]) if args.out else operation(slot, target)
         stream = pool[(index + step) % 2]
-        if mode in ("apply", "whole", "split", "join", "copy"):
-            return group.apply(stream, gradient, source, target)
+        if mode in ("apply", "whole", "split", "join", "copy", "fresh"):
+            if args.out and mode not in ("fresh", "copy"):
+                return group.apply(stream, operation, source, target, out=buffers[index])
+            return group.apply(stream, operation, source, target)
         if mode == "events":
             stream.wait_event(ready)
         with group.on(stream) if group else torch.cuda.stream(stream):
@@ -80,7 +96,9 @@ def main():
                 if not args.native:
                     slot.record_stream(stream)
                 target.record_stream(stream)
-                result = gradient(slot, target)
+                if args.out:
+                    return operation(slot, target, out=views[index])
+                result = operation(slot, target)
                 result.record_stream(owner)
                 return result
             finally:
@@ -92,8 +110,9 @@ def main():
         ti.interop.launch_torch_batch([(predict, (state, prediction, offset))])
         if mode == "events":
             owner.record_event(ready)
-        source = slot.clone() if mode == "copy" else prediction
-        with ti.interop.torch_cuda_workers() if mode in ("apply", "on", "copy") else nullcontext() as group:
+        source = slot.clone() if mode == "copy" and not args.out else prediction
+        workers = ti.interop.torch_cuda_workers() if mode in ("apply", "on", "copy", "fresh") else nullcontext()
+        with workers as group:
             a, b = (submit(mode, group, i, step, t, source) for i, t in enumerate(targets))
         if mode == "events":
             for event in done:
@@ -101,7 +120,11 @@ def main():
         if check:
             torch.testing.assert_close(a, 2 * (current + offset - targets[0]))
             torch.testing.assert_close(b, 2 * (current + offset - targets[1]))
-        ti.interop.launch_torch_batch([(update, (state, a, b))])
+        if args.out and mode == "copy":
+            views[0].copy_(a)
+            views[1].copy_(b)
+        values = buffers if args.out and mode != "fresh" else (a, b)
+        ti.interop.launch_torch_batch([(update, (state, *values))])
 
     def diagnostic(x):
         if args.tail_cycles:
@@ -141,7 +164,8 @@ def main():
             if check:
                 torch.testing.assert_close(a, 2 * (current + offset - targets[0]))
                 torch.testing.assert_close(b, 2 * (current + offset - targets[1]))
-            ti.interop.launch_torch_batch([(update, (state, a, b))])
+            values = buffers if args.out else (a, b)
+            ti.interop.launch_torch_batch([(update, (state, *values))])
             if stamps is not None:
                 stamps[1].record(owner)
             if mode == "events":
@@ -173,6 +197,9 @@ def main():
         initial = torch.linspace(-1, 1, args.size, device="cuda")
         prediction = ti.ndarray(ti.f32, args.size) if args.native else torch.empty_like(initial)
         slot = ti.interop.torch_cuda_view(prediction) if args.native else prediction
+        if args.out:
+            buffers = tuple(ti.ndarray(ti.f32, args.size) for _ in range(2))
+            views = tuple(ti.interop.torch_cuda_view(dst) for dst in buffers)
         targets = torch.linspace(0, 1, 2 * args.size, device="cuda").view(-1, 2).unbind(1)
         expected = initial
         for step in range(args.steps):
@@ -188,8 +215,10 @@ def main():
             delta = median(a[0] - b[0] for a, b in zip(rows, samples["events"]))
             print(mode, "ms/step", median(t for t, _ in rows), "vs events", delta, "peak B", median(p for _, p in rows))
 
-        if args.native and args.tail_cycles is None:
-            print("copy control B/step", slot.nbytes)
+        if args.out:
+            print("Forge output slots B", sum(view.nbytes for view in views))
+        if "copy" in modes:
+            print("copy control B/step", 2 * slot.nbytes if args.out else slot.nbytes)
 
         if args.trace_ready:
             # A separate pass keeps event recording out of the step timing.
