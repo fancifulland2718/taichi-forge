@@ -160,6 +160,8 @@ publish_indexed_library("dist/small-engine", "dist/indexed")
 
 打开 `catalog.json` 即可按模块、类、方法或函数浏览。方法与函数的 `variants` 是关联的物理入口数，多个类可以共享同一入口。`id` 仅用于本包内的引用。跨版本检索请使用限定名。`browse` 只需描述文件和目录。调用 `trace` 时才读取实现和准入信息。
 
+目录按声明的输入族归并具体所有者。类上的 `inputs` 表示具体所有者数量。用 `library.input_bindings(class_name)` 取得输入记录，再把所选记录的 `owner` 传给 `trace` 查看对应布局。同一方法在多个输入下共享的物理符号只计一次。
+
 ```python
 from taichi_forge_runtime.aot import open_indexed_library
 

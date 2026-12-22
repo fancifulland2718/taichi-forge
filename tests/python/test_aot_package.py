@@ -9206,6 +9206,35 @@ def test_package_write_inspection_returns_model_members_not_abi_views(tmp_path, 
             assert rows.rows.J._forge_package_model_scalar_view not in fields
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_catalog_resolves_each_typed_owner_input(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    package = _source_package(tmp_path, monkeypatch, TYPED_OWNER_INPUT_SOURCE)
+    out = tmp_path / "sdk"
+    ti.aot.export_package(package, out, artifact_format="unified-bitcode-library", arch=["x64"], files_only=True)
+    library = open_indexed_library(out)
+    owner = "definition_fixture.model.Reader"
+    assert library.browse(owner) == {"inputs": 2, "methods": {"common": 1, "step": 2}}
+    assert not library._sections
+    choices = library.input_bindings(owner)
+    assert len(choices) == 2
+    for method in ("common", "step"):
+        implementations = library.implementations(owner + "." + method)
+        selected = set()
+        for choice in choices:
+            concrete = choice["owner"]
+            trace = library.trace(owner + "." + method, "x64", owner=concrete)
+            assert trace == library.trace(concrete + "." + method, "x64", owner=concrete)
+            selected.update(trace["implementations"])
+        assert set(implementations) == selected
+    ti.reset()
+    with Runtime("cpu") as runtime, load_package(runtime, out) as code:
+        model = code.host.Model(13, 11)
+        model.first.step(-2.0)
+        np.testing.assert_array_equal(model.first.output.to_numpy(), -6.0)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_typed_owner_inputs_share_host_and_keep_method_dependencies(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, TYPED_OWNER_INPUT_SOURCE)

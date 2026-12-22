@@ -271,6 +271,8 @@ class IndexedLibrary:
             node = scopes.get((path, owner))
             if node is None:
                 continue
+            if owner and "inputs" in node:
+                result["inputs"] = node["inputs"]
             for role in (("methods",) if owner else ("modules", "classes", "functions")):
                 children = node.get(role, {})
                 result[role] = (sorted(children) if role in ("modules", "classes")
@@ -291,7 +293,7 @@ class IndexedLibrary:
                 if name == "definitions" and self.document["version"] >= 4:
                     from ._library_catalog import unpack
 
-                    section = unpack(self._catalog, section)
+                    section = unpack(self._catalog, section, lambda: self.section("selection"))
                 self._sections[name] = section
             except zlib.error as error:
                 raise ValueError("Invalid compressed library section: " + name) from error
@@ -460,7 +462,7 @@ class IndexedLibrary:
         target = "x64" if target == "cpu" else target
         if target not in self.document["targets"]:
             raise ValueError("Unavailable library target")
-        variants = self.implementations(definition)
+        variants = self.implementations(definition, owner=owner)
         selection = self.section("selection")
         bindings = {key: row for symbol in variants for key, row in self._bindings.get(symbol, {}).items()}
         entries = self._entries(variants)
@@ -520,12 +522,32 @@ class IndexedLibrary:
                                                                     original=original, selected=selected))
         return by_entry, by_helper
 
-    def implementations(self, definition):
-        """Resolve actual entry units and typed function overrides by symbol."""
+    def input_bindings(self, owner):
+        """Retrieve the concrete input choices recorded for a source owner."""
+        return deepcopy(self.section("selection").get("input_families", {}).get(owner, []))
+
+    def implementations(self, definition, *, owner=None):
+        """Resolve concrete symbols, including input-bound source methods."""
+        symbols = self._names.get(definition)
+        if symbols is None:
+            parent, _, leaf = definition.rpartition(".")
+            families = self.section("selection").get("input_families", {})
+            while parent and parent not in families:
+                parent, _, tail = parent.rpartition(".")
+                leaf = tail + "." + leaf
+            symbols = set()
+            for binding in families.get(parent, ()):
+                concrete = binding["owner"]
+                if owner is None or concrete == owner:
+                    symbols.update(self._names.get(concrete + "." + leaf, ()))
+            if not symbols:
+                if parent in families and owner is not None:
+                    raise ValueError(f"Select a concrete owner for {definition} from input_bindings({parent!r})")
+                raise KeyError(definition)
         entries, _, _ = self._native
         calls, _ = self._calls
         return {symbol: dict(unit=entries[symbol], calls=deepcopy(calls.get(symbol, [])))
-                for symbol in sorted(self._names[definition])}
+                for symbol in sorted(symbols)}
 
     @cached_property
     def _dependencies(self):

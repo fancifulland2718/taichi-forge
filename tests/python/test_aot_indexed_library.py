@@ -101,6 +101,34 @@ def test_catalog_shared_methods_have_distinct_paths_and_verified_coverage(tmp_pa
         IndexedLibrary(out, descriptor).browse()
 
 
+def test_catalog_input_family_groups_owners_without_losing_concrete_aliases(tmp_path):
+    source, doc = _library(tmp_path)
+    base = doc["base"]
+    parent = "app.Writer"
+    # Neither input uses the spelling of its source owner. Keep a similarly
+    # named independent declaration outside this family.
+    left, right, other = "app.First", "app.Last", "app.Writer__input_x"
+    base["owners"] = {left: {}, right: {}, other: {}}
+    base["input_families"] = {parent: [{"owner": right}, {"owner": left}]}
+    base["entries"]["a"].update(definition=left + ".set", definitions=[right + ".set", left + ".set"])
+    base["entries"]["b"].update(definition=other + ".write.0", definitions=[other + ".write.0"])
+    (source / "package.json").write_text(json.dumps(doc))
+    out = tmp_path / "indexed"
+    publish_indexed_library(source, out)
+    lib = IndexedLibrary(out)
+    assert lib.browse("app")["classes"] == ["Writer", "Writer__input_x"]
+    assert lib.browse(parent) == {"inputs": 2, "methods": {"set": 1}}
+    assert lib.browse(other)["methods"] == {"write.0": 1}
+    assert not lib._sections
+    assert lib.unified_document() == doc
+    assert lib.implementations(parent + ".set") == lib.implementations(right + ".set")
+    with pytest.raises(ValueError, match="concrete owner"):
+        lib.trace(parent + ".set", "x64", owner=parent)
+    assert lib.input_bindings(parent) == base["input_families"][parent]
+    lib.input_bindings(parent).clear()
+    assert len(lib.input_bindings(parent)) == 2
+
+
 def test_indexed_trace_uses_target_and_logical_layout_overrides(tmp_path):
     source, doc = _library(tmp_path)
     base = doc["base"]
