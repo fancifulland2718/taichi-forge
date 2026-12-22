@@ -646,6 +646,10 @@ class FrozenBuildCache:
                 baseline = work / "host-update"
                 if not self._stage_host_arguments(previous, baseline, host):
                     return False
+            try:
+                record_files = self._producer_inputs()
+            except (OSError, ValueError):
+                return False
             request = dict(previous=str(baseline), producer_output=self.last.get("producer_output", str(previous)),
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
@@ -658,7 +662,7 @@ class FrozenBuildCache:
                                                     and len(helpers) == 1 and not kernels and not host),
                            added_kernels=getattr(self, "_added_kernels", []),
                            host_query_builds=builds, files_only=files_only,
-                           record_files=[str(p) for p in self._producer_inputs()])
+                           record_files=[str(p) for p in record_files])
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
             prefix = self._tool_bytecode(work)
@@ -716,7 +720,7 @@ class FrozenBuildCache:
                     _install_cache_file(src, dst)
                 declarations = work / "cache/portable/declarations/latest.json"
                 if not declarations.is_file():
-                    declarations = self._producer_inputs()[1]
+                    declarations = record_files[1]
                 live = self.producer_cache / "portable/declarations/latest.json"
                 if not live.exists() or not live.samefile(declarations):
                     _install_cache_file(declarations, live)
@@ -746,8 +750,8 @@ class FrozenBuildCache:
 
     def _update_host_arguments(self, previous, output, work, changes):
         latest = self.producer_cache / "unified/latest.json"
-        native_record, declarations = self._producer_inputs()
         try:
+            native_record, declarations = self._producer_inputs()
             raw = native_record.read_bytes()
             state = json.loads(raw)
             state_digest, declarations_digest = self.last["producer_records"]
@@ -787,6 +791,10 @@ class FrozenBuildCache:
             for i in range(len(live)):
                 pinned = self.directory / f"producer-{slot}-{i}"
                 if pinned.is_file():
+                    if i == 1:
+                        from ._declaration_history import restore
+
+                        restore(self.directory, slot, _SLOTS, self.last["producer_records"][i], self._write_receipt)
                     live[i] = pinned
         return live
 
@@ -931,10 +939,22 @@ class FrozenBuildCache:
         record.pop("history", None)
         if history:
             record["history"] = history
+        from ._declaration_history import compact, detach
+
+        keep = {row["slot"] for row in history}
+        current = record.get("producer_slot")
+        old = previous.get("producer_slot")
+        prior = {row["slot"] for row in self._history}
+        if old in _SLOTS:
+            prior.add(old)
+        retained = keep | ({current} if current is not None else set())
+        if prior - retained:
+            detach(self.directory, retained, _SLOTS, self._write_receipt)
         raw = _encoded(record)
         self._write_receipt("last-build", hashlib.sha256(raw).hexdigest().encode() + b"\n" + raw)
         # Do not retire any evidence until the new index is visible.
-        keep = {row["slot"] for row in history}
+        if old in keep and current in _SLOTS and current not in prior:
+            compact(self.directory, old, current, self._write_receipt)
         for slot in _SLOTS:
             if slot not in keep:
                 (self.directory / f"history-{slot}").unlink(missing_ok=True)

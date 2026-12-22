@@ -245,3 +245,99 @@ def test_unified_switch_restores_matching_pins_and_survives_interrupted_publish(
     assert all(path.read_text() == "x64" for path in attempt()._producer_inputs())
     assert attempt().restore_unified_export(tmp_path / "other", roots, ["cuda"], {}, {}) == {"target": "cuda"}
     assert all(path.read_text() == "cuda" for path in attempt()._producer_inputs())
+
+
+def test_frozen_declaration_history_survives_reordering_and_eviction(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    from taichi_forge_build import FrozenBuildCache, _declaration_history as pins, _frozen
+
+    src, index = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    module = src / "model.py"
+    module.write_text("value = 1")
+    roots = [("model", str(module))]
+    frozen = index / "frozen"
+    expected = {}
+
+    def attempt():
+        return FrozenBuildCache(frozen, inputs=[src], toolchain=[], settings="model", unified_library=(src, index))
+
+    def build(label):
+        cache = attempt()
+        out = tmp_path / label
+        assert cache.restore_unified_export(out, roots, [label], {}, {}) is None
+        out.mkdir()
+        (out / "package.json").write_text(json.dumps({"target": label}))
+        captures = {str(i): {"object": str(i).zfill(4) * 4096} for i in range(80)}
+        if label in ("b", "d"):
+            captures = dict(reversed(list(captures.items())))
+        raw = json.dumps(dict(captures=captures, changed=label), separators=(",", ":")).encode()
+        expected[label] = raw
+        for rel, data in zip(_frozen._PRODUCER_RECORDS, [label.encode(), raw]):
+            live = index / rel
+            live.parent.mkdir(parents=True, exist_ok=True)
+            live.unlink(missing_ok=True)
+            live.write_bytes(data)
+        cache.record(out)
+
+    def switch(label, target):
+        cache = attempt()
+        assert cache.restore_unified_export(tmp_path / target, roots, [label], {}, {}) == {"target": label}
+        return attempt()
+
+    for label in "abcd":
+        build(label)
+    first = frozen / "producer-0-1"
+    assert first.stat().st_size < len(expected["a"]) // 10
+    with monkeypatch.context() as patch:
+        patch.setattr(pins, "_read", lambda *_: pytest.fail("whole hit expanded archived declarations"))
+        switch("a", "a-return")
+    # Promote the oldest pin, then evict its parent. The surviving chain
+    # must be independent of that slot before the next publication.
+    for label in "ef":
+        build(label)
+    restored = switch("a", "a-again")
+    native, declarations = restored._producer_inputs()
+    assert native.read_bytes() == b"a"
+    assert declarations.read_bytes() == expected["a"]
+    assert hashlib.sha256(expected["a"]).hexdigest() == restored.last["producer_records"][1]
+    assert (index / _frozen._PRODUCER_RECORDS[1]).read_bytes() == expected["f"]
+    assert len(list(frozen.glob("producer-*-1"))) <= _frozen._HISTORY_LIMIT + 1
+
+
+def test_declaration_pin_does_not_trust_damaged_or_recycled_slots(tmp_path):
+    from hashlib import sha256
+
+    import pytest
+    from taichi_forge_build import _declaration_history as pins
+
+    def put(name, value):
+        (tmp_path / name).write_bytes(value)
+
+    common = b'{"object":"' + b'x' * 2048 + b'","digest":"'
+    before, after = common + b'old"}', common + b'new"}'
+    packed = pins._pack(before, after, 1)
+    target, source = 'producer-0-1', 'producer-1-1'
+
+    def restore():
+        pins.restore(tmp_path, 0, range(5), sha256(before).hexdigest(), put)
+
+    put(target, packed)
+    put(source, before)
+    with pytest.raises(ValueError, match="Changed declaration history base"):
+        restore()
+    put(source, pins._pack(after, before, 0))
+    with pytest.raises(ValueError, match="cyclic"):
+        restore()
+    put(source, after)
+    for damaged in (packed[:8], packed[:-1], packed + b"extra"):
+        put(target, damaged)
+        with pytest.raises(ValueError):
+            restore()
+    put(target, packed)
+    with pytest.raises(ValueError, match="Wrong"):
+        pins.restore(tmp_path, 0, range(5), sha256(after).hexdigest(), put)
+    restore()
+    assert (tmp_path / target).read_bytes() == before
