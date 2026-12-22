@@ -264,3 +264,104 @@ def test_subview_reader_cannot_cross_reset():
             (current,) = fresh.defer_results(bank[1, :32])
         result = fresh.apply(torch.neg, current)
     assert current.closed and result.eq(-1).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_foreign_return_uses_the_declared_storage_and_version():
+    import weakref
+
+    torch = _torch()
+    caps = ti.interop.capabilities()["providers"]["torch_cuda"]
+    assert caps["rebind_result_aliases"] and caps["deferred_call"]
+    worker = torch.cuda.Stream()
+    bank = torch.arange(96, device="cuda", dtype=torch.float32).view(6, 16)
+    source = bank[1:, 2::2]
+    returned = []
+
+    def module(x):
+        assert x is not source and torch.cuda.current_stream() == worker
+        crop = torch.from_dlpack(x[1:4, 1::2].T)
+        returned.append(weakref.ref(crop))
+        return crop, x.square(), None, crop
+
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        with torch.cuda.stream(worker):
+            with pytest.raises(ValueError, match="covered"):
+                pipe.defer_call(module, source)
+            a, fresh, missing, b = pipe.defer_call(module, source, rebind_aliases=True)
+        assert returned[-1]() is None and missing is None
+        assert a.snapshot_bytes == b.snapshot_bytes == 0
+        assert a.overlaps(bank[2]) and not a.overlaps(bank[1])
+        with pipe.access(reads=(b, fresh)) as (view, squared):
+            expected = source[1:4, 1::2].T
+            assert view.untyped_storage() is bank.untyped_storage()
+            assert view.stride() == expected.stride() and view.data_ptr() == expected.data_ptr()
+            torch.testing.assert_close(view, expected)
+            torch.testing.assert_close(squared, source.square())
+        assert b.closed and fresh.closed
+        with pytest.raises(RuntimeError, match="deferred"):
+            pipe.launch_batch([(_fill, (bank[2], -1.0))])
+        bank.add_(1)  # Direct Torch writes bypass Forge.
+        with pytest.raises(RuntimeError, match="version"):
+            pipe.apply(torch.square, a)
+        a.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_foreign_return_rejects_holes_dtype_destinations_and_ambiguous_owners():
+    torch = _torch()
+    x = torch.arange(128, device="cuda", dtype=torch.float32)
+    out = torch.zeros_like(x)
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        with pipe.access(reads=(x[2:66:2],), writes=(out,)):
+            valid = torch.from_dlpack(x[4:20:4])
+            fresh = x.square()
+            for bad in (x[3:11:2], x[:2], x[62:68:2], x[4:8].view(torch.int32)):
+                with pytest.raises(ValueError, match="covered"):
+                    pipe.defer_results(fresh, valid, torch.from_dlpack(bad), rebind_aliases=True)
+            with pytest.raises(ValueError, match="destination"):
+                pipe.defer_results(torch.from_dlpack(out[2:]), rebind_aliases=True)
+            with pytest.raises(ValueError, match="Torch-owned"):
+                pipe.defer_results(torch.from_dlpack(fresh), rebind_aliases=True)
+        with pipe.access(reads=(x, torch.from_dlpack(x[2:]))):
+            with pytest.raises(ValueError, match="Ambiguous"):
+                pipe.defer_results(valid, rebind_aliases=True)
+        pipe.launch_batch([(_fill, (x, -1.0)), (_fill, (fresh, -2.0))])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_defer_call_transfers_native_loan_and_handles_partial_failure():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    src = ti.ndarray(ti.f32, 128)
+    dst = torch.zeros(64, device="cuda")
+
+    def project(x):
+        with pytest.raises(RuntimeError, match="external access"):
+            ti.interop.launch_torch_batch([(_fill, (src, -5.0))])
+        return torch.from_dlpack(x[::2])
+
+    def fail(x):
+        torch.cuda._sleep(1000000)
+        x.square()
+        raise LookupError("partial")
+
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        pipe.launch_batch([(_fill, (src, 4.0))])
+        with torch.cuda.stream(worker):
+            (pending,) = pipe.defer_call(project, src, rebind_aliases=True)
+            with pytest.raises(TypeError, match="bool"):
+                pipe.defer_call(fail, pending, rebind_aliases=1)
+            assert not pending.closed
+            with pytest.raises(LookupError, match="partial"):
+                pipe.defer_call(fail, pending)
+            assert pending.closed
+            a, b = pipe.defer_call(lambda x: (torch.from_dlpack(x[::2]), x[1::2]), src, rebind_aliases=True)
+        with pytest.raises(BufferError, match="compact"):
+            pipe.launch_batch([(_add, (a, b, dst))])
+        assert not a.closed and not b.closed
+        assert pipe.launch_batch([(_add, (a, b, dst))], pack_inputs=True) == 2 * dst.nbytes
+        pipe.launch_batch([(_fill, (src, 0.0))])
+        with pytest.raises(RuntimeError, match="modified"):
+            pipe.defer_call(lambda value: value.transpose_(0, 0), dst)
+    torch.testing.assert_close(dst, torch.full_like(dst, 8))

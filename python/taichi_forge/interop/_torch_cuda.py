@@ -69,6 +69,8 @@ def capabilities():
         "strided_torch_stages": True,
         "pipeline_publish": True,
         "deferred_results": True,
+        "deferred_call": True,
+        "rebind_result_aliases": True,
         "strided_result_subviews": True,
         "pipeline_write_status": True,
         "shared_pipeline_order": True,
@@ -961,6 +963,38 @@ def _covers_result(source, result):
     return True
 
 
+def _rebind_result(reads, result):
+    """Use a foreign view only as geometry on a declared read.
+
+    Independent DLPack storage has its own lifetime and version counter.
+    Never keep it in the read ticket or infer a new owner from its address.
+    """
+    if not result.numel() or result.untyped_storage().resizable():
+        raise ValueError("Expected a nonempty fixed-storage alias covered by a declared read")
+    start, end = _torch_saved.span(result)
+    match = None
+    for source in reads:
+        if source.dtype != result.dtype or source.is_conj() or source.is_neg() or source.is_inference():
+            continue
+        lo, hi = _torch_saved.span(source)
+        if start < lo or end > hi:
+            continue
+        offset, remainder = divmod(start - lo, source.element_size())
+        if remainder:
+            continue
+        view = source.detach().as_strided(result.shape, result.stride(), source.storage_offset() + offset)
+        # Bounding bytes can include gaps. Prove element coverage using
+        # the existing strided subview rules on the canonical allocation.
+        if not _covers_result(source, view):
+            continue
+        if match is not None and match.untyped_storage() is not view.untyped_storage():
+            raise ValueError("Ambiguous storage for a returned alias")
+        match = view
+    if match is None:
+        raise ValueError("Deferred alias must be covered by a declared read")
+    return match
+
+
 class _PipelineOrder:
     """Ordering shared only by explicitly cooperating pipeline scopes."""
 
@@ -1151,7 +1185,31 @@ class _TorchCudaPipeline:
         """
         self._publish(results, defer=False)
 
-    def defer_results(self, *results):
+    def defer_call(self, operation, *inputs, rebind_aliases=False):
+        """Call a read-only module and return a tuple of future reads.
+
+        The module sees only resolved inputs. Return a tensor or a tuple
+        following defer_results, on the current stream. No retained uses,
+        input mutations or undeclared storage are permitted.
+        """
+        if type(rebind_aliases) is not bool:
+            raise TypeError("rebind_aliases must be a bool")
+        with ExitStack() as guards, self.access(reads=inputs) as resolved:
+            sources = inputs if resolved is None else resolved
+            guards.enter_context(_torch_saved.external_access(sources, ()))
+            if any(t.is_inference() for t in sources):
+                raise ValueError("Read-only inputs need Torch version counters")
+            versions = tuple(t._version for t in sources)
+            # Separate metadata from the caller's objects. Preserve grad
+            # connectivity for a module that differentiates its inputs.
+            args = tuple(t.view_as(t) if t.requires_grad else t.detach() for t in sources)
+            result = operation(*args)
+            if versions != tuple(t._version for t in sources):
+                raise RuntimeError("A read-only operation modified its input")
+            results = result if isinstance(result, tuple) else (result,)
+            return self.defer_results(*results, rebind_aliases=rebind_aliases)
+
+    def defer_results(self, *results, rebind_aliases=False):
         """Reserve one future read per result and publish only fresh storage.
 
         Call on the producing stream inside access or a staged backward.
@@ -1159,10 +1217,15 @@ class _TorchCudaPipeline:
         input. Declare all shared inputs. Existing destinations are excluded.
         Return a tuple of deferred reads in order, preserving None entries.
         No layout conversion or implicit detach of differentiable tensors.
+        With rebind_aliases=True a detached foreign view may describe a
+        subview of a declared read. Retire the foreign wrapper after return.
+        The ticket uses the declared storage and its version counter.
         """
-        return self._publish(results, defer=True)
+        if type(rebind_aliases) is not bool:
+            raise TypeError("rebind_aliases must be a bool")
+        return self._publish(results, defer=True, rebind_aliases=rebind_aliases)
 
-    def _publish(self, results, *, defer):
+    def _publish(self, results, *, defer, rebind_aliases=False):
         import torch
 
         if self._active_access is None or self._thread != get_ident() or self._generation != impl.runtime_generation():
@@ -1175,7 +1238,9 @@ class _TorchCudaPipeline:
             raise RuntimeError("Publish on the active Torch CUDA stage stream")
         inputs = tuple(_storage_bounds(t) for t in reads + writes)
         produced = []
-        for result in results:
+        if rebind_aliases:
+            results = list(results)
+        for index, result in enumerate(results):
             if defer:
                 if result is None:
                     continue
@@ -1185,7 +1250,9 @@ class _TorchCudaPipeline:
                     if writes and _torch_saved._overlaps(storage, inputs[len(reads) :]):
                         raise ValueError("Deferred results cannot borrow a stage destination")
                     if not any(_covers_result(t, result) for t in reads):
-                        raise ValueError("Deferred alias must be covered by a declared read")
+                        if not rebind_aliases:
+                            raise ValueError("Deferred alias must be covered by a declared read")
+                        results[index] = _rebind_result(reads, result)
                     # A borrowed view has no new producer. Preserve its
                     # original writer and this stage's independent read.
                     continue
