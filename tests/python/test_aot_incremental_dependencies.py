@@ -326,6 +326,61 @@ class Meter:
         assert (first.read(), second.read()) == (7 + step, 11 + step)
 
 
+def test_partial_module_roots_keep_the_original_helper_role(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    source = tmp_path / "src"
+    source.mkdir()
+    monkeypatch.syspath_prepend(str(source))
+    helper = source / "shared_math.py"
+    roots = ("client_a", "client_b")
+    for name in (*roots, helper.stem):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    def build(label, step, cache):
+        helper.write_text(f"""import taichi_forge as ti
+@ti.func
+def adjust(x):
+    return x + {step}, x
+""")
+        for root in roots:
+            (source / (root + ".py")).write_text(f"""import taichi_forge as ti
+from shared_math import adjust
+
+@ti.data_oriented
+class Counter:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.bias = scope.field(ti.i32, shape=())
+
+    @ti.kernel
+    def value(self) -> ti.i32:
+        x, _ = adjust(7)
+        return x{" + self.bias[None]" if step else ""}
+""")
+        path = tmp_path / label
+        try:
+            modules = [importlib.import_module(name) for name in roots]
+            ti.aot.export_package(modules, path, arch=["x64"], source_root=source,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            for name in (*roots, helper.stem):
+                sys.modules.pop(name, None)
+        return {p.relative_to(path): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+    cache = tmp_path / "cache"
+    build("base", 0, cache)
+    updated = build("updated", 1, cache)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert set(stats["rebuilt_modules"]) == {*roots, helper.stem}
+    assert updated == build("clean", 1, tmp_path / "independent")
+    with Runtime("cpu") as rt, load_package(rt, tmp_path / "updated") as package:
+        for index, name in enumerate(roots):
+            counter = package.module(name).Counter()
+            counter.bias[None] = index
+            assert counter.value() == 8 + index
+
+
 def test_device_helper_extraction_and_rename_update_only_bound_callers(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot import Runtime, load_package
 

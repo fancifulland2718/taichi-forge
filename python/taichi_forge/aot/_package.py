@@ -2442,7 +2442,11 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     # compilation. Only final entry symbols depend on compiled identities.
     # Projection reads declaration schemas; it must not create layout witnesses
     # or retain all numerical owners merely to prepare the Host half of a package.
+    export_roots = manifest["module_roots"]
     if numerical_slice is not None:
+        # A module selected for recompilation can be a private dependency.
+        # Only the original public roots determine its hybrid import role.
+        export_roots = numerical_slice.package_roots or export_roots
         # Resolve guards, inherited owners and function input declarations
         # against the full package before selecting numerical work.
         sources = numerical_slice.select_sources(sources, function_inputs, factory_calls, owner_graph)
@@ -3619,7 +3623,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                                and not d.get("error_interface") for d in definitions)
             helper_module = bool(definitions) and not any(isinstance(node, ast.ClassDef) for node in tree.body)
             if (free_helpers and (helper_module or name in factory_modules)
-                    and not any(name == root or name.startswith(root + ".") for root in manifest["module_roots"])):
+                    and not any(name == root or name.startswith(root + ".") for root in export_roots)):
                 manifest.setdefault("jit_dependency_modules", []).append(name)
         host_source = (projected.bind(entries) if numerical_slice is None
                        else numerical_slice.bind_host(projected, entries, relative))
