@@ -1118,3 +1118,95 @@ def test_repeated_private_reductions_preserve_each_reader(monkeypatch, case):
     graph.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("kind", ["if", "switch"])
+@pytest.mark.parametrize("use", ["read", "condition_write", "arm_write", "opaque", "previous"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, debug=False)
+def test_branch_condition_keeps_only_fresh_readonly_scalars_on_observation_slots(monkeypatch, kind, use):
+    from taichi_forge.graph import _graph
+
+    @ti.kernel
+    def decide(total: S, flag: S, change: ti.template()):
+        if ti.static(change):
+            total[None] += 1
+        flag[None] = total[None] % 2
+
+    @ti.kernel
+    def adjust(x: V, delta: ti.template()):
+        for i in x:
+            x[i] += delta
+
+    @ti.kernel
+    def write(x: V, total: S):
+        for i in x:
+            x[i] += 1
+            if i == 0:
+                total[None] += 1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    b = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    flag = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "flag", ti.i32, ndim=0)
+    total = b.private_ndarray("total", ti.i32, ())
+    if use != "previous":
+        b.dispatch(measure, x, total)
+    b.observe(total, name="before")
+    cond, yes, no = [b.create_sequential() for _ in range(3)]
+    cond.dispatch(decide, total, flag, template_args={"change": use == "condition_write"})
+    if use == "arm_write":
+        yes.dispatch(write, x, total)
+    else:
+        yes.dispatch(adjust, x, template_args={"delta": 1})
+    yes.dispatch(adjust, x, template_args={"delta": 2})
+    no.dispatch(adjust, x, template_args={"delta": -1})
+    if kind == "if":
+        b.if_then_else(cond, yes, predicate=flag, control_inputs=(total,), else_region=no)
+    else:
+        b.switch(cond, (no, yes), selector=flag, control_inputs=(total,))
+    if use == "previous":
+        b.dispatch(measure, x, total)
+    b.observe(total, flag, name="after")
+    with monkeypatch.context() as patch:
+        if use == "opaque":
+            original = _graph._snapshot_dispatch_effects
+
+            def missing(node):
+                if "flag" in node.recording_runtime_arg_names:
+                    return _graph._recording_dispatch_ir_nodes(node, node.dispatch_count)
+                return original(node)
+
+            patch.setattr(_graph, "_snapshot_dispatch_effects", missing)
+        graph = b.compile()
+    assert graph._slot_local_probes == (use == "read")
+    assert not graph._optional_snapshot_workspace
+    if use == "read":
+        assert set(graph._spec._probe_bindings) == {"total"}
+    args = dict(x=ti.ndarray(ti.i32, shape=5), flag=ti.ndarray(ti.i32, shape=()))
+    bound = graph.bind(args)
+    graph._instance._fixed_runtime_args["total"].fill(2)
+    args["x"].fill(7)
+    value, previous = 7, 2
+    tickets = []
+    for step in range(13):
+        before = previous if use == "previous" else 5 * value
+        after = before + int(use == "condition_write")
+        flag_value = after % 2
+        value += 3 if flag_value else -1
+        after += int(use == "arm_write" and flag_value)
+        previous = 5 * value if use == "previous" else after
+        mode = "exact_and_latest" if step < 9 else False
+        ticket = graph.submit(bound if step % 2 else args, observations=mode)
+        if mode:
+            tickets.append((ticket, dict(before=dict(total=before), after=dict(total=previous, flag=flag_value))))
+    ticket.wait()
+    assert args["x"].to_numpy().tolist() == [value] * 5
+    sample = graph.poll_observations()
+    assert sample.sequence == tickets[-1][0].sequence and sample.values == tickets[-1][1]
+    for exact, expected in reversed(tickets):
+        assert exact.observations() == expected
+    assert graph.execution_stats().memory.observation_host_readback_bytes == 9 * 12
+    for slot in graph._instance._observation_arena._slots:
+        if "probe" in slot:
+            assert slot["probe_bytes"] == 4 and set(slot["probe"]) == {"total"}
+    graph.close()

@@ -995,9 +995,10 @@ class _GraphObservationArenaLease:
         # discarded samples. Keep scratch out of the packed readback sources.
         slot = self._state._slot
         if "probe" not in slot:
-            bindings, _ = _materialize_graph_internal_bindings(spec.fixed_runtime_args)
+            bindings, _ = _materialize_graph_internal_bindings(spec._probe_bindings)
             flattened = _GraphRunContext()._flatten_runtime_args(bindings)
-            slot.update(probe=bindings, probe_frame=flattened, probe_bytes=spec.internal_storage_bytes, probe_captures=0)
+            slot.update(probe=bindings, probe_frame=flattened,
+                        probe_bytes=_graph_internal_storage_bytes(spec._probe_bindings), probe_captures=0)
         self._using_probe = True
         return _with_probe_frame(prepared, slot, capture=True)
 
@@ -6225,15 +6226,23 @@ def _snapshot_dispatch_effects(node):
     return effects
 
 
-def _snapshot_loop_reads(node, names):
-    """Prove reads in the actual Vulkan condition/body/condition packet."""
-    if not names or not isinstance(node, _CompiledWhileGraphNode) or node._has_nested_control:
+def _snapshot_control_reads(node, names):
+    """Prove Vulkan reads of an earlier scalar definition at a control boundary."""
+    if not names or node._has_nested_control:
         return set()
-    packet = node._vulkan_structured if node.max_iterations else node._condition
-    if packet is None or not _plain_snapshot_segment(packet) or packet.publication_variant is not None:
+    if isinstance(node, _CompiledWhileGraphNode):
+        packet = node._vulkan_structured if node.max_iterations else node._condition
+        # These have additional backend uses outside the dispatch effects.
+        candidates = names.difference((node.predicate, node.counter, node.status, *node.carried_state))
+    elif getattr(node, "_vulkan_branch", None) is not None:
+        # Only accept inputs confined to the condition. The indirect
+        # sequence includes the selector, packet writers and every arm.
+        packet = node._condition
+        candidates = names.difference(node._vulkan_branch.recording_runtime_arg_names)
+    else:
         return set()
-    # These have additional backend uses outside the dispatch effects.
-    candidates = names.difference((node.predicate, node.counter, node.status, *node.carried_state))
+    if not candidates or not _plain_snapshot_segment(packet) or packet.publication_variant is not None:
+        return set()
     seen = set()
     effects = _snapshot_dispatch_effects(packet)
     if len(effects) != packet.dispatch_count:
@@ -6299,7 +6308,9 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
 
     # Materialization shares allocations by declaration identity. An alias
     # under another internal name invalidates a symbol-only use count.
-    if len({id(v) for v in spec.fixed_runtime_args.values()}) != len(spec.fixed_runtime_args):
+    # Equal immutable launch constants do not alias scalar storage.
+    arrays = [v for v in spec.fixed_runtime_args.values() if isinstance(v, _GraphInternalNdarraySpec)]
+    if len({id(v) for v in arrays}) != len(arrays):
         return set()
     private = {
         name for name, storage in spec.fixed_runtime_args.items()
@@ -6327,7 +6338,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             # Every possible use keeps the producer live. Only a proved
             # read after a definition can share that invocation's frame.
             names = node.recording_runtime_arg_names
-            reads = _snapshot_loop_reads(node, names & first_use.keys()) if vulkan_control else ()
+            reads = _snapshot_control_reads(node, names & first_use.keys()) if vulkan_control else ()
             for name in names:
                 if name not in reads:
                     non_readers.add(name)
@@ -6442,6 +6453,32 @@ def _plain_snapshot_segment(node):
     )
 
 
+def _control_probe_bindings(spec):
+    """Keep branch-local packets on the canonical ordered device stream."""
+    fixed = spec.fixed_runtime_args
+    if all(isinstance(v, GraphOwnedNdarray) for v in fixed.values()):
+        return fixed
+    if impl.current_cfg().arch != _ti_core.Arch.vulkan:
+        return None
+    # Exclude only the lowering's own constants and fully published,
+    # nonexclusive packets, never a user input or branch scratch array.
+    generated = set()
+    for node in spec.structured_control_roots:
+        branch = getattr(node, "_vulkan_branch", None)
+        if branch is not None:
+            generated.update(branch.fixed_runtime_args.keys() - node._native_branches.recording_runtime_arg_names
+                             - node._condition.recording_runtime_arg_names)
+    frame = {}
+    for name, value in fixed.items():
+        if isinstance(value, GraphOwnedNdarray):
+            frame[name] = value
+        elif name not in generated or not (
+            type(value) is int or (type(value) is _GraphInternalNdarraySpec and not value.exclusive_submission)
+        ):
+            return None
+    return frame
+
+
 def _optional_control_segments(spec):
     """Map each affected segment to its ordered payload, or None for pure probes."""
     if (
@@ -6454,8 +6491,10 @@ def _optional_control_segments(spec):
         or spec.max_structured_depth != 1
         or getattr(spec, "_complete_recipe_id", None) is not None
         or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
-        or any(not isinstance(v, GraphOwnedNdarray) for v in spec.fixed_runtime_args.values())
     ):
+        return {}
+    frame = _control_probe_bindings(spec)
+    if not frame:
         return {}
     segments = []
     for node in _ordered_submission_nodes(spec.nodes):
@@ -6464,6 +6503,7 @@ def _optional_control_segments(spec):
         if not _plain_snapshot_segment(node) or node.publication_variant is not None:
             return {}
         segments.append(node)
+    spec._probe_bindings = frame
     skip = _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs)
     variants = {}
     for node in segments:
@@ -12837,6 +12877,7 @@ class _GraphSpec:
             *(frozenset(action.temporary_bindings) for action in self.temporary_actions)
         )
         self.fixed_runtime_args = _merge_fixed_runtime_args(self.nodes)
+        self._probe_bindings = self.fixed_runtime_args
         # These values are immutable scalars or retained ndarray allocations
         # whose identity cannot change before runtime teardown, just like a
         # public ndarray binding. Internal requirements resolve per instance.
@@ -21015,7 +21056,7 @@ class Graph:
             bounded_snapshots
             and (self._optional_snapshot_workspace or self._contains_structured_control_value)
             and self._instance._exclusive_internal_storage
-            and self._spec._fresh_snapshot_outputs == self._spec.fixed_runtime_args.keys()
+            and self._spec._fresh_snapshot_outputs == self._spec._probe_bindings.keys()
         )
         if bounded_snapshots and isinstance(executable, _GraphExecutable):
             executable.prepare_probe_region()
