@@ -23,7 +23,7 @@ def main():
     if args.rounds < 1 or args.tail_cycles < 0:
         parser.error("expected positive rounds and nonnegative tail cycles")
     ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
-    modes = ["coarse", "staged", "pipeline", "linked"]
+    modes = ["coarse", "staged", "pipeline", "linked", "direct", "values"]
     if args.reverse:
         modes.reverse()
 
@@ -48,8 +48,8 @@ def main():
                     with ti.interop.torch_cuda_pipeline(share=pipe) as peer:
                         ticket = peer.readback(counters)
                         peer.return_only()
-                elif mode == "pipeline":
-                    ticket = pipe.readback(counters)
+                elif mode in ("pipeline", "direct", "values"):
+                    ticket = pipe.readback(counters, pack=mode == "pipeline", as_values=mode == "values")
                 else:
                     if mode == "coarse":
                         reader.wait_stream(producer)
@@ -58,12 +58,13 @@ def main():
                     ticket = ti.interop.torch_cuda_readback([packed])
             parts = ticket.wait()
             a, b = parts[0] if len(parts) == 1 else parts
-            decision = int(a.item()), int(b.item())
+            decision = (a, b) if mode == "values" else (int(a.item()), int(b.item()))
             ready = perf_counter_ns()
         owner.synchronize()
         finish = perf_counter_ns()
         assert decision == (i + 7, i + 17)
         assert ticket.host_bytes == 16
+        assert ticket.copy_count == (2 if mode in ("direct", "values") else 1)
         assert ticket.packed_bytes == (16 if mode in ("pipeline", "linked") else 0)
         return (ready - start) / 1e6, (finish - start) / 1e6
 
@@ -76,10 +77,14 @@ def main():
         for mode in modes[index:] + modes[:index]:
             samples[mode].append(step(mode, r))
 
-    print(f"rounds={args.rounds} tail cycles={args.tail_cycles} packed=16 B host=16 B")
+    print(f"rounds={args.rounds} tail cycles={args.tail_cycles} host=16 B")
     for mode in modes:
         decision, whole = map(median, zip(*samples[mode]))
-        print(f"{mode:9} decision={decision:.4f} ms complete={whole:.4f} ms")
+        direct = mode in ("direct", "values")
+        print(
+            f"{mode:9} decision={decision:.4f} ms complete={whole:.4f} ms "
+            f"packed={0 if direct else 16} B copies={2 if direct else 1}"
+        )
 
 
 if __name__ == "__main__":

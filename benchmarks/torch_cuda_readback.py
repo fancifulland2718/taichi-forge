@@ -30,7 +30,7 @@ def main():
     if args.rounds < 1 or args.tail_cycles < 0:
         parser.error("expected positive rounds and nonnegative tail cycles")
     ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
-    modes = ["blocking", "fixed", "ticket", "drain"]
+    modes = ["blocking", "fixed", "ticket", "drain", "direct", "values"]
     if args.reverse:
         modes.reverse()
 
@@ -53,7 +53,9 @@ def main():
                 host.copy_(torch.cat(views), non_blocking=True)
                 event.record(owner)
             else:
-                request = ti.interop.torch_cuda_readback(inputs)
+                request = ti.interop.torch_cuda_readback(
+                    inputs, pack=mode in ("ticket", "drain"), as_values=mode == "values"
+                )
             if args.tail_cycles:
                 torch.cuda._sleep(args.tail_cycles)
             if mode == "fixed":
@@ -64,13 +66,15 @@ def main():
                     owner.synchronize()
                 values = request.wait()
             a, b = values
-            decision = int(a.item()), int(b.item())
+            decision = (a, b) if mode == "values" else (int(a.item()), int(b.item()))
             ready = perf_counter_ns()
             owner.synchronize()
             finish = perf_counter_ns()
             assert decision == (i + 7, i + 17)
             if mode in ("ticket", "drain"):
-                assert request.packed_bytes == request.host_bytes == 16
+                assert request.packed_bytes == request.host_bytes == 16 and request.copy_count == 1
+            elif mode in ("direct", "values"):
+                assert request.packed_bytes == 0 and request.host_bytes == 16 and request.copy_count == 2
             return (ready - start) / 1e6, (finish - start) / 1e6
 
         for mode in modes:
@@ -82,10 +86,14 @@ def main():
             for mode in modes[index:] + modes[:index]:
                 samples[mode].append(step(mode, r))
 
-    print(f"native={args.native} rounds={args.rounds} tail cycles={args.tail_cycles} packed=16 B host=16 B")
+    print(f"native={args.native} rounds={args.rounds} tail cycles={args.tail_cycles} host=16 B")
     for mode in modes:
         decision, whole = map(median, zip(*samples[mode]))
-        print(f"{mode:9} decision={decision:.4f} ms complete={whole:.4f} ms")
+        direct = mode in ("direct", "values")
+        print(
+            f"{mode:9} decision={decision:.4f} ms complete={whole:.4f} ms "
+            f"packed={0 if direct else 16} B copies={2 if direct else 1}"
+        )
 
 
 if __name__ == "__main__":

@@ -2301,25 +2301,56 @@ with torch.cuda.stream(torch.cuda.Stream()):
   starts, a failed pack or copy consumes those reads. If the return
   dependency for a native read fails, Forge waits on the reader stream
   before releasing reservations and propagating the error.
-- One source copies directly to pinned CPU storage. Multiple sources
-  first use a contiguous CUDA buffer. `packed_bytes` counts bytes written
+- One source copies directly to pinned CPU storage. By default, multiple
+  sources first use a contiguous CUDA buffer. `packed_bytes` counts bytes written
   into that buffer and `host_bytes` counts bytes transferred to the host.
   Count earlier application packing separately. No change to strict
   borrowing or Vulkan `readback_batch`.
 - Reuse inputs on the submitting stream after enqueue. The Forge default
-  stream receives the last native read, after packing or after the single
-  copy. A pending read protects bytes until submission, not an immutable
+  stream receives the last native read, after packing or after the last
+  direct copy. A pending read protects bytes until submission, not an immutable
   historical value. Order other writers yourself.
 - `done()` polls the copy event. `wait()` waits through that copy and returns
-  the same tuple of CPU tensors in input order and shapes on repeated calls.
+  by default the same tuple of CPU tensors in input order and shapes on repeated calls.
   Later stream work falls outside the wait. Each ticket has independent
   storage. Bound outstanding requests and retained results to limit pinned
   memory. The Torch allocator can cache released blocks. Allocation and
   first use can incur costs even when no explicit host wait is requested.
 
+For small capacity decisions, check `direct_readback` and `readback_values`
+in the same provider. Both options also work with `pipe.readback`.
+
+```python
+def capacity_ticket():
+    counts = torch.arange(4, device="cuda", dtype=torch.int64)
+    ticket = ti.interop.torch_cuda_readback(
+        (counts[1:2], counts[2:]), pack=False, as_values=True
+    )
+    counts.zero_()
+    return ticket
+
+
+ticket = capacity_ticket()
+assert ticket.copy_count == 1 and ticket.packed_bytes == 0
+assert ticket.host_bytes == 24 and ticket.wait() == (1, 2, 3)
+```
+
+- `pack=False` skips CUDA packing. Consecutive slices adjacent in one
+  storage share a copy. Separate allocations, gaps and repeated ranges
+  can increase `copy_count`. Each ticket still uses one pinned buffer.
+  Keep packing when fewer transfers or earlier reuse matters more.
+- `as_values=True` flattens all sources in order into one tuple of Python
+  numbers at `wait()`. A successful wait caches that tuple and drops the
+  ticket's pinned storage and event references. A failed wait retains them
+  for retry. This conversion costs CPU time and space per element. Keep
+  the tensor default for large results or when shapes matter.
+
 Run `python benchmarks/torch_cuda_readback.py` with and without `--native`.
 Add `--tail-cycles 16000000` to compare host decision latency with the
 time to finish later work. Repeat with `--reverse` for the other order.
+Both benchmarks use separate counters. `direct` skips packing and
+`values` also requests Python numbers. Reported packing includes the
+application's own staging.
 
 ### Reading counters written by a pipeline stage
 
@@ -2355,7 +2386,8 @@ before use. A linked reader can call `peer.return_only()` after submitting
 the request if another scope stays open and no data needs to return early.
 
 - The read waits for overlapping writes, including peer writes. With one
-  source, the copy event also orders later writes. With several sources,
+  source or with `pack=False`, the final copy event orders later writes
+  to all inputs. With several packed sources,
   later writes can reuse the originals once packing finishes. A later
   stage on the copy stream still follows the transfer in stream order.
 - Wait on the ticket to consume the host values, even after pipeline exit.
