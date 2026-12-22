@@ -1062,6 +1062,39 @@ torch.testing.assert_close(diff, torch.ones_like(diff))
 - 进入阶段前校验失败会保留登记，可重试或调用 `read.close()` 取消。成功进入后，正常退出或抛错都会交回已提交的依赖并关闭登记。`closed` 表示这次登记结束，设备可能仍在执行。若 Torch 会保存原值供反向读取，仍须在前向使用 `torch_cuda_saved_values()` 并分别交接反向。
 - 从登记到交回都应只读。Torch 直接写、独立指针和其他队列可能绕过检查。消费前发现版本变化会拒绝，包括共享版本计数的别名改动。可确定最后使用时刻时可直接借用。必须早写时请先显式复制到独立缓冲。
 
+#### 将排队读取直接交给工作流
+
+有 `worker_deferred_reads` 能力时，可把尚未消费的读取登记直接传给 `group.apply`，算子收到解析后的 Torch 张量。下面的生产模块通过 DLPack 返回隔列切片，流水线验证视图范围后将登记绑定到原 Forge 存储。示例在默认流上运行。
+
+```python
+def selected_pixels(image):
+    return torch.from_dlpack(image[1, ::2])
+
+
+image = ti.ndarray(ti.f32, (2, 32))
+view = ti.interop.torch_cuda_view(image)
+view.fill_(3)
+worker = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline(allow_strided=True) as producer:
+    (queued,) = producer.defer_call(selected_pixels, image, rebind_aliases=True)
+
+with ti.interop.torch_cuda_workers() as group:
+    energy = group.apply(worker, torch.square, queued)
+    assert queued.closed and queued.snapshot_bytes == 0
+    assert group.join_reads(view[0]) == 0
+    assert group.join_reads(view[1]) == 1
+    with ti.interop.torch_cuda_access(writes=(image,)):
+        view.fill_(7)
+    group.join(energy)
+torch.testing.assert_close(energy, torch.full_like(energy, 9))
+```
+
+- 登记保护排队期的原值，不携带生产者事件。先完成生产流水线的交接。其他 Torch 输入须在进入组的流上就绪。原生输入另承接 Forge 默认流的依赖。仍在同一流水线内共享数据时继续使用其阶段。
+- 使用 Torch 自有存储，或直接登记 Forge 数组。经验证的子视图及新增读者会沿用原生交接。为来源不明的固定存储再加一层登记无法证明所有权。登记步幅视图时启用 `allow_strided=True`，保护范围包含间隙。不会自动整理或快照。显式 `snapshot_reads` 可把选中的值复制到 Torch 存储并返回字节数。原范围可能还有其他读者。
+- 一次调用可重复传入同一登记，分开调用则要分别登记。提交前校验失败时，有效登记仍可用。算子一旦开始，即使抛错也会消费登记。`closed` 不表示设备已读完。工作组保持读取保护直到接回，失败调用则保持到退出组。另做反向所需的保存值仍须独立保护。
+
+运行 `python benchmarks/torch_cuda_worker_reads.py --queued --rows 128`，再加 `--reverse` 重跑，计入发布和输入复用。对照中的 `bridge` 用一个外层访问作用域统一接回全部读取。
+
 #### 最后由 Forge 批次读取
 
 在 `launch_torch_batch` 或 `pipe.launch_batch` 中，可将登记直接传给能证明只读的数组参数。同一批内可用于多个参数和多条命令。原字节在整批交回前都受保护，后续命令抛错也会交回已提交的工作。要改写原值，请在消费结束后另起一批。未使用的登记应显式取消。

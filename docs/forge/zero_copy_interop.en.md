@@ -774,6 +774,60 @@ torch.testing.assert_close(diff, torch.ones_like(diff))
   borrowing when the last use is known. Make an explicit copy into separate
   storage if the source must be overwritten early.
 
+#### Dispatching a queued read to a worker
+
+With `worker_deferred_reads`, pass a pending read to `group.apply` where
+you would have passed a ready input. The operation receives the resolved
+Torch tensor. Here the producing module returns a strided DLPack alias.
+The pipeline checks its geometry and binds the read to the original Forge
+allocation. Run this example on the default stream.
+
+```python
+def selected_pixels(image):
+    return torch.from_dlpack(image[1, ::2])
+
+
+image = ti.ndarray(ti.f32, (2, 32))
+view = ti.interop.torch_cuda_view(image)
+view.fill_(3)
+worker = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline(allow_strided=True) as producer:
+    (queued,) = producer.defer_call(selected_pixels, image, rebind_aliases=True)
+
+with ti.interop.torch_cuda_workers() as group:
+    energy = group.apply(worker, torch.square, queued)
+    assert queued.closed and queued.snapshot_bytes == 0
+    assert group.join_reads(view[0]) == 0
+    assert group.join_reads(view[1]) == 1
+    with ti.interop.torch_cuda_access(writes=(image,)):
+        view.fill_(7)
+    group.join(energy)
+torch.testing.assert_close(energy, torch.full_like(energy, 9))
+```
+
+- A reservation prevents checked overwrites while the work is queued.
+  It supplies no producer event. Finish the producing pipeline's handoff
+  first. Otherwise make Torch data ready on the entering stream. Native
+  inputs also take the Forge default stream dependency. Inside an open
+  pipeline keep using its stages for shared data.
+- Use Torch-owned storage or reserve the Forge array directly. Checked
+  subviews and additional readers retain its return ordering. Wrapping a
+  foreign allocation in a reservation does not prove ownership. Pass
+  `allow_strided=True` when reserving a strided view. Gaps count toward
+  the protected range. No automatic packing or snapshot occurs. Explicit
+  `snapshot_reads` copies selected values into Torch storage and reports
+  bytes. The original ranges can still have other readers.
+- One operation may use the same reservation twice. Reserve independently
+  for separate calls. Validation before dispatch leaves a valid read
+  pending. Once the operation starts, even an exception consumes the
+  reservation. Its `closed` flag says nothing about device completion.
+  The group guards the inputs until joined or, on failure, until group
+  exit. Protect values saved for separate backward independently.
+
+Run `python benchmarks/torch_cuda_worker_reads.py --queued --rows 128`
+and repeat with `--reverse` to include publication and input reuse in
+the comparison. The bridge keeps all reads in a single enclosing access.
+
 #### When the last reader is a Forge batch
 
 Pass the reservation directly to a proven read-only array argument of

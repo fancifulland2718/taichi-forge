@@ -1083,3 +1083,71 @@ def test_queued_worker_saved_operand_survives_consumer_failure_and_retry():
     with ti.interop.torch_cuda_access(writes=(x,)):
         alias.zero_()
     torch.testing.assert_close(grad, torch.full_like(grad, 3))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_recycles_a_plane_before_dispatching_another_queued_plane():
+    torch = _torch()
+    owner, worker = torch.cuda.Stream(), torch.cuda.Stream()
+    images = ti.ndarray(ti.f32, (2, 256))
+    view = ti.interop.torch_cuda_view(images)
+    view[0].fill_(3)
+    view[1].fill_(5)
+
+    @ti.kernel
+    def clear(row: ti.types.ndarray(ti.f32, 1)):
+        for i in row:
+            row[i] = 0
+
+    def select(x):
+        return torch.from_dlpack(x[0, ::2]), torch.from_dlpack(x[1, 1::2])
+
+    with torch.cuda.stream(owner):
+        with ti.interop.torch_cuda_pipeline(allow_strided=True) as producer:
+            first, later = producer.defer_call(select, images, rebind_aliases=True)
+        with ti.interop.torch_cuda_workers() as workers:
+            a = workers.apply(worker, torch.square, first)
+            assert workers.join_reads(view[0]) == 1
+            ti.interop.launch_torch_batch([(clear, (view[0],))])
+            # No submitted worker reads the second plane yet. A queued
+            # reservation is a separate reason to refuse an overwrite.
+            assert workers.join_reads(view[1]) == 0
+            with pytest.raises(RuntimeError, match="deferred"):
+                ti.interop.launch_torch_batch([(clear, (view[1],))])
+            assert not later.closed
+            b = workers.apply(worker, torch.square, later)
+            workers.join(b, a)
+            ti.interop.launch_torch_batch([(clear, (view[1],))])
+        torch.testing.assert_close(a, torch.full_like(a, 9))
+        torch.testing.assert_close(b, torch.full_like(b, 25))
+        assert not view.any().item()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_consumes_borrowed_and_fresh_gradients_after_pipeline_exit():
+    torch = _torch()
+    default = torch.cuda.default_stream()
+    owner, forward, worker = torch.cuda.Stream(), torch.cuda.Stream(), torch.cuda.Stream()
+    cotangent = ti.ndarray(ti.f32, 1024)
+    upstream = ti.interop.torch_cuda_view(cotangent)
+    with torch.cuda.stream(owner):
+        x, y = [torch.ones_like(upstream, requires_grad=True) for _ in range(2)]
+        with ti.interop.torch_cuda_pipeline() as pipe:
+            with torch.cuda.stream(forward), ti.interop.torch_cuda_saved_group(protect=True) as saved:
+                result = pipe.apply(lambda a, b: a - b.square(), x, y)
+            with pipe.access(writes=(cotangent,)) as (value,):
+                value.fill_(2)
+            with torch.cuda.stream(forward), saved.consume(pipeline=pipe, reads=(cotangent,)):
+                dx, dy = torch.autograd.grad(result, (x, y), grad_outputs=upstream)
+                assert dx.data_ptr() == upstream.data_ptr()
+                borrowed, fresh = pipe.defer_results(dx, dy)
+            del dx, dy, value, result
+        assert borrowed.overlaps(cotangent) and not fresh.overlaps(cotangent)
+        with ti.interop.torch_cuda_workers() as group:
+            feedback = group.apply(worker, torch.sub, borrowed, fresh)
+            assert borrowed.closed and fresh.closed
+            assert group.join_reads(cotangent) == 1
+            with torch.cuda.stream(default), ti.interop.torch_cuda_access(writes=(cotangent,)):
+                upstream.zero_()
+            group.join(feedback)
+        torch.testing.assert_close(feedback, torch.full_like(feedback, 6))

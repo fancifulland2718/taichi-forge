@@ -3,6 +3,12 @@
 Run with --rows 16, 128 and 512. Each submitted operation reads one row.
 Only the mapped path needs the association between row and result at
 recycle time. Worker results are consumed after all writes have returned.
+
+With --queued, the producer returns one deferred read per row of a
+padded Forge array. Include publication, dispatch and retirement in
+the timing. The bridge consumes the entire queue in an outer access
+and uses on() plus explicit allocator records. The copy control clones
+each selected row before dispatch. Peaks cover the Torch allocator.
 """
 
 import argparse
@@ -21,6 +27,7 @@ def main():
     parser.add_argument("--width", type=int, default=256)
     parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--queued", action="store_true", help="dispatch deferred strided rows of a Forge array")
     args = parser.parse_args()
     if min(args.rows, args.width, args.rounds) < 1:
         parser.error("positive rows, width and rounds required")
@@ -32,21 +39,44 @@ def main():
     initial = torch.rand((args.rows, args.width), device="cuda")
     expected = initial.square().sum(0)
 
+    if args.queued:
+        native = ti.ndarray(ti.f32, (args.rows, 2 * args.width))
+        view = ti.interop.torch_cuda_view(native)[:, ::2]
+
+    def publish(source):
+        return tuple(torch.from_dlpack(row) for row in source[:, ::2].unbind())
+
+    def copy_rows(source):
+        return tuple(row.clone() for row in source[:, ::2].unbind())
+
     def run(mode):
-        bank = initial.clone()
+        bank = view.copy_(initial) if args.queued else initial.clone()
         slots = bank.unbind()
         total = torch.zeros_like(expected)
         owner.synchronize()
         baseline = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
         start = perf_counter_ns()
-        with ti.interop.torch_cuda_pipeline() if mode == "pipeline" else nullcontext() as pipe:
+        sources = slots
+        if args.queued:
+            with ti.interop.torch_cuda_pipeline(allow_strided=True) as producer:
+                operation = copy_rows if mode == "copy" else publish
+                sources = producer.defer_call(operation, native, rebind_aliases=True)
+        pipeline = ti.interop.torch_cuda_pipeline(allow_strided=args.queued) if mode == "pipeline" else nullcontext()
+        with pipeline as pipe:
             with ti.interop.torch_cuda_workers() if mode in ("mapped", "reads") else nullcontext() as active:
-                with ti.interop.torch_cuda_workers() if mode == "whole" else nullcontext(active) as group:
-                    results = []
-                    for i, row in enumerate(slots):
+                results = []
+                access = ti.interop.torch_cuda_access(reads=sources) if mode == "bridge" else nullcontext(sources)
+                workers = ti.interop.torch_cuda_workers() if mode in ("whole", "bridge", "copy") else nullcontext(active)
+                with access as inputs, workers as group:
+                    for i, row in enumerate(inputs):
                         stream = pool[i % len(pool)]
-                        if pipe is None:
+                        if mode == "bridge":
+                            with group.on(stream):
+                                result = torch.square(row)
+                                result.record_stream(owner)
+                                results.append(result)
+                        elif pipe is None:
                             results.append(group.apply(stream, torch.square, row))
                         else:
                             with torch.cuda.stream(stream):
@@ -65,11 +95,16 @@ def main():
         owner.synchronize()
         duration = (perf_counter_ns() - start) * 1e-6
         peak = torch.cuda.max_memory_allocated() - baseline
+        if args.queued:
+            assert all(reader.closed for reader in sources)
         torch.testing.assert_close(total, expected)
         assert not bank.any().item()
         return duration, peak
 
     modes = ["whole", "mapped", "reads", "pipeline"]
+    if args.queued:
+        modes.extend(("bridge", "copy"))
+        print("copy control B/batch", initial.nbytes)
     if args.reverse:
         modes.reverse()
     for mode in modes:
