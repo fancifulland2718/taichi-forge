@@ -872,7 +872,7 @@ torch.testing.assert_close(slot, torch.full_like(slot, 9))
   the pipeline orders it after the actual read. Submit backward on the
   collecting stream. Keep existing snapshot, publication and cancellation
   rules. Layout and packing options remain local.
-- An entry brings in the entering stream's preceding work. Each exit,
+- An entry brings in the entering stream's preceding work. By default each exit,
   including an exception, joins **all** linked stages submitted so far on
   the default stream and returns the dependency to that scope's entering
   stream. It does not wait on the host. Continue using declared stages
@@ -890,6 +890,51 @@ torch.testing.assert_close(slot, torch.full_like(slot, 9))
   cooperating modules. The fixed schedule can omit reservations because
   it knows the exact alias and the last use of each ring slot. Keep the
   checks when those assumptions can change.
+
+### Returning the current result while other work continues
+
+A module that exits every step can accidentally wait for an unrelated
+diagnostic. If another linked scope stays open, call `return_only` once
+between stages to select the ranges that the default and entering streams
+need at normal exit. This example uses the earlier `stream` and keeps the
+diagnostic with the engine. Reusing `other` through the engine still waits
+for the diagnostic's read.
+
+```python
+src = torch.full((32,), 2.0, device="cuda")
+other = torch.full_like(src, 3)
+diagnostic_stream = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline() as engine:
+    with ti.interop.torch_cuda_pipeline(share=engine) as model:
+        with torch.cuda.stream(stream):
+            updated = model.apply(torch.square, src)
+        with torch.cuda.stream(diagnostic_stream):
+            diagnostic = engine.apply(torch.square, other)
+        model.return_only(updated)
+    delivered = updated + 1
+    with engine.access(writes=(other,)):
+        other.fill_(9)
+torch.testing.assert_close(delivered, torch.full_like(src, 5))
+torch.testing.assert_close(diagnostic, torch.full_like(src, 9))
+```
+
+- Selection uses the current storage and includes gaps in strided views.
+  At exit, the group returns dependencies on all submitted reads and writes
+  overlapping those ranges, including peer accesses after selection. Work
+  earlier on the same stream and the normal entry and default-stream
+  dependencies still apply. No host wait or data copy is added.
+- `model.return_only()` leaves all stages with the group. Use this when
+  every subsequent use goes through a remaining pipeline. Unselected
+  storage stays subject to the group's ordering and lifetime rules. Keep
+  bindings fixed. External accesses are never inferred. Returning a range
+  does not consume a pending reader or release a saved tensor.
+- A scope exiting with an exception and the final linked scope always
+  return the whole group. Without another open scope selection is rejected.
+  A single long-lived pipeline avoids repeated scope entry and selection.
+- Check `pipeline_return_only` in Torch CUDA capabilities. Compare the
+  policies with `python benchmarks/torch_cuda_shared_pipeline.py --per-step --delay 2000000`.
+  Use `--delay 8000000 --delay-every 4` to concentrate the same extra
+  cycles into one of every four samples.
 
 ### Combining losses from separate forwards
 

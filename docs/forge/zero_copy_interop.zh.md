@@ -439,9 +439,36 @@ torch.testing.assert_close(slot, torch.full_like(slot, 9))
 ```
 
 - 关联作用域共享已声明的访问范围、阶段事件、等待记录和存储保活。计算图仍保存该值时，受检查写入会被拒绝。最后一次反向后可提交写入，流水线将它排在实际读取之后。反向仍须在收集流上提交。快照、发布和取消约定不变。步幅和整理选项各自独立。
-- 入口接收进入流之前的工作。每个作用域退出时，包括异常退出，默认流都会收齐截至此时**全部关联作用域**提交的阶段，再把依赖交回该作用域的进入流，无需宿主等待。共享期间继续通过声明过的阶段访问。各模块可交替提交，不能互相嵌套阶段。尽量按一组操作打开作用域，减少反复汇合。
+- 入口接收进入流之前的工作。默认情况下，每个作用域退出时，包括异常退出，默认流都会收齐截至此时**全部关联作用域**提交的阶段，再把依赖交回该作用域的进入流，无需宿主等待。共享期间继续通过声明过的阶段访问。各模块可交替提交，不能互相嵌套阶段。尽量按一组操作打开作用域，减少反复汇合。
 - 未关联的流水线各自维护事件历史。读取登记在提交前保护字节，仅传递句柄无法为独立流排序。登记关闭或查询返回 `ordered` 都不能证明组外工作已完成。分开的组需显式交接双向依赖，或先结束一个作用域，在收到返回依赖的流上把结果交给下一个作用域。
 - 可查询 Torch CUDA 能力 `shared_pipeline_order`。运行 `python benchmarks/torch_cuda_shared_pipeline.py --delay 2000000`，比较即时消费、单流水线、显式事件与三个协作模块。固定调度已知别名关系和每槽的最后使用时机，可以省去登记。这些条件会改变时应保留检查。
+
+### 交回当步结果，让其他工作继续执行
+
+每步退出一次的模块可能被无关诊断拖慢。如果另一个关联作用域仍会保持打开，可在阶段之间调用一次 `return_only`，选出正常退出时默认流和进入流需要的范围。下例沿用前面的 `stream`，将诊断留给计算模块。通过计算模块复用 `other` 时，仍会等诊断读完。
+
+```python
+src = torch.full((32,), 2.0, device="cuda")
+other = torch.full_like(src, 3)
+diagnostic_stream = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline() as engine:
+    with ti.interop.torch_cuda_pipeline(share=engine) as model:
+        with torch.cuda.stream(stream):
+            updated = model.apply(torch.square, src)
+        with torch.cuda.stream(diagnostic_stream):
+            diagnostic = engine.apply(torch.square, other)
+        model.return_only(updated)
+    delivered = updated + 1
+    with engine.access(writes=(other,)):
+        other.fill_(9)
+torch.testing.assert_close(delivered, torch.full_like(src, 5))
+torch.testing.assert_close(diagnostic, torch.full_like(src, 9))
+```
+
+- 选择时按当前存储确定范围，包含步幅空隙。退出时收齐所有与这些范围重叠的已提交读写，包括选择后由其他关联方提交的访问。相同流上的前序工作、入口和默认流的正常依赖仍然生效。查询和交接不增加宿主等待或数据复制。
+- 如果后续使用全部通过仍打开的流水线提交，可调用 `model.return_only()`，将所有阶段留给关联组。未选存储仍受组内排序和寿命约束。保持绑定稳定，组外访问不会自动被识别。交回范围不会消耗待提交的读取登记，也不会释放反向保存值。
+- 带异常退出及最后一个作用域退出时始终收齐整组工作。没有其他打开的关联作用域时会拒绝选择。可共用一条长寿命流水线时，能省去重复进入和选择的开销。
+- 可查询 Torch CUDA 能力 `pipeline_return_only`。运行 `python benchmarks/torch_cuda_shared_pipeline.py --per-step --delay 2000000` 比较不同交接策略。改用 `--delay 8000000 --delay-every 4` 可将相同的额外周期集中到每四个样本中的一个。
 
 ### 合并多次前向的损失
 
