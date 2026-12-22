@@ -442,6 +442,50 @@ python benchmarks/graph_frontier_concurrent_bench.py --pressure exact --boundary
 `--inline` 在主线程先取回最早一份。`--pause-ms` 只用于模拟复制或解码期间的
 线程暂停，默认不注入。比较整步时须包含最后一次设备等待和工作线程结束前的等待。
 
+### 同一步交给精确记录和显示
+
+JIT 图每步都要记账、偶尔需要显示时，显示方可以独立调用
+`graph.request_observation()`。例如，前沿搜索先记录入口工作量，循环结束后
+再记录访问数，设备端同时把访问数写进本步历史。生产方照常提交整张图。
+
+```python
+# The display can arm this request independently of the producer.
+graph.request_observation()
+tickets = [graph.submit(binding, observations="exact_and_requested") for _ in range(8)]
+
+# The two consumers may run in either order.
+sample = graph.poll_observations()
+records = [ticket.observations() for ticket in tickets]
+if sample is None:
+    sample = graph.poll_observations()
+```
+
+- `"exact_and_requested"` 每步保留精确票据，仅在请求待满足时向显示方提供同一份
+  快照。无请求时显示计作 `idle`，仍须执行全部精确观测。`"exact_and_latest"`
+  每步也向显示方提供快照。普通 `True` 仍只交给精确票据，不响应显示请求。
+- 两种共享模式都按精确提交申请槽，可能因槽满等待。显示共用同一完成标记、
+  槽和不可变字节串，双方分别解码，各自可修改返回的字典。每份快照只需一次
+  主机读回。票据丢弃后显示仍可读取，显示被替换或图关闭也不撤销已交付的
+  精确票据。长期保留票据会增加主机占用。
+- `sample.index` 按参与显示的成功提交计数，包含空闲与跳过。若还混用纯精确或
+  关闭观测的提交，应以 `sample.sequence`、`sample.workspace_lane` 或快照中的业务代次
+  确认来源。显示取最新可读结果，不保证逐份交付。若精确读者正在复制，轮询可
+  先取另一份可读快照或返回 `None`。同一张图的提交和轮询仍受生命周期锁保护。
+- 共享模式要求后端支持随完成标记就绪的读回。不满足时在执行前拒绝。可用原有
+  精确提交并由应用转交票据。只需显示时使用 `"latest"` 或 `"requested"`。
+  这里不改变 AOT 接口。
+
+```sh
+python benchmarks/graph_frontier_mixed_bench.py --dual --arch vulkan --device-range --only reader --stall 180
+python benchmarks/graph_frontier_mixed_bench.py --dual --arch cuda --adaptive --device-range
+python benchmarks/graph_projected_solve_bench.py --dual --rotate-display --reuse-coverage --rounds 5 --unobserved-tail 4
+```
+
+前沿基准轮换每批的显示位置，交替两种读取顺序。`reader_ticket` 由应用保留
+指定票据，`reader_unrolled` 还手写展开循环。`--stall` 在计时后停止轮询，
+保留精确消费并检查恢复代次。求解基准保留整批精确结果并在未采样尾段之后
+校验显示记录、当步覆盖数和求解结果。各路径可用 `--only` 分进程计入准备成本。
+
 ### 同一绑定上交错显示和逐步记录
 
 例如，求解器在一个窗口开始时采一次显示，随后连续保存若干步精确结果。应用决定

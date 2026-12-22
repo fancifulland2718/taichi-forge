@@ -718,7 +718,7 @@ class _LatestObservations:
         self._prune()
         for position in reversed(range(len(self.pending))):
             index, sequence, lane, state = self.pending[position]
-            values = state.materialize(poll=True)
+            values = state.try_poll()
             if values is not None:
                 for older in self.pending[:position]:
                     older[-1].drop_display()
@@ -817,27 +817,39 @@ class _GraphObservationState:
             )
         return self._result
 
-    def materialize(self, *, poll=False):
-        # A concurrent exact reader may already be copying this slot.
-        # Leave the display pending instead of waiting for its host copy.
-        if not self._lock.acquire(blocking=not poll):
+    def try_poll(self):
+        # A concurrent ticket reader may be copying this slot. Never join
+        # that copy or hold the packet lock while decoding a display.
+        if not self._lock.acquire(blocking=False):
             return None
         try:
-            try:
-                if poll and not self._ready_locked():
-                    return None
+            if not self._ready_locked():
+                return None
+            packet = self._read_locked()
+        finally:
+            self._lock.release()
+
+        # The lifecycle lock excludes another display or submission. Leave
+        # the display eligible on decode failure. A ticket can independently
+        # take the same immutable bytes and return the slot in the meantime.
+        result = self._arena._decode(packet)
+        with self._lock:
+            if self._released:
+                return result
+            self._released = True
+        self._arena._release(self._slot, self)
+        return result
+
+    def materialize(self):
+        try:
+            with self._lock:
                 self._reading = True
                 try:
                     packet = self._read_locked()
                 finally:
                     self._reading = False
-                # A failed poll must leave even a non-newest display eligible
-                # for retry. An exact ticket already owns its immutable bytes.
-                result = self._arena._decode(packet) if poll else None
                 release = not self._released
                 self._released = True
-            finally:
-                self._lock.release()
         except BaseException:
             # No slot release follows a failed read. The submitter can
             # retry preserving this packet after we drop the reader lock.
@@ -845,9 +857,7 @@ class _GraphObservationState:
             raise
         if release:
             self._arena._release(self._slot, self)
-        # No device storage or state lock is needed to build independent
-        # dictionaries. Other submissions can proceed during host decode.
-        return result if result is not None else self._arena._decode(packet)
+        return self._arena._decode(packet)
 
     def share_with_display(self):
         # Publish before the ticket escapes. Only the two owner drops

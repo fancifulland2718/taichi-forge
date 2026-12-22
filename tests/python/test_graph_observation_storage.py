@@ -919,3 +919,39 @@ def test_shared_requires_attached_readback_before_launch(monkeypatch):
     assert value[None] == 0
     assert graph.submit(bound).observations() == shared_values(1)
     graph.close()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_exact_read_can_finish_during_failed_display_decode(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    graph, bound, _ = shared_counter(monkeypatch, 1)
+    ticket = graph.submit(bound, observations="exact_and_latest")
+    ticket.wait()
+    arena = graph._instance._observation_arena
+    entered, resume = threading.Event(), threading.Event()
+    original = arena._decode
+
+    def interrupt_display(packet):
+        if not entered.is_set():
+            entered.set()
+            assert resume.wait(10), "ticket joined display decoding"
+            raise MemoryError("display interrupted")
+        return original(packet)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(arena, "_decode", interrupt_display)
+        display = pool.submit(graph.poll_observations)
+        try:
+            assert entered.wait(10)
+            assert ticket.observations() == shared_values(1)
+            assert arena._slots[0]["state"] is None
+        finally:
+            resume.set()
+        with pytest.raises(MemoryError, match="display interrupted"):
+            display.result()
+    assert graph.poll_observations().values == shared_values(1)
+    assert graph.poll_observations() is None
+    assert arena.stats["materializations"] == 1
+    graph.close()

@@ -156,6 +156,22 @@ def test_requested_snapshots_follow_the_acquired_workspace(monkeypatch):
     assert held.observations() == {"mid": {"x": 11}}
     assert a[None] == 43 and b[None] == 161
     assert graph.execution_stats().memory.observation_arena_waits == 0
+
+    # Two independent one-slot arenas feed one display. Resolving the
+    # newer lane must not invalidate the other lane's exact record.
+    assert graph.request_observation()
+    left = graph.submit({"x": a}, workspace_lane=0, observations="exact_and_requested")
+    right = graph.submit({"x": b}, workspace_lane=1, observations="exact_and_latest")
+    right.wait()
+    sample = graph.poll_observations()
+    assert (sample.workspace_lane, sample.sequence, sample.index) == (1, right.sequence, 4)
+    assert sample.values == {"mid": {"x": 162}}
+    assert right.observations() == sample.values
+    assert graph.poll_observations() is None
+    assert graph.latest_observation_stats()["superseded"] == 1
+    assert left.observations() == {"mid": {"x": 44}}
+    assert a[None] == 87 and b[None] == 323
+    assert graph.execution_stats().memory.observation_materializations == 4
     if ti.lang.impl.current_cfg().arch in (ti.cuda, ti.vulkan):
         assert graph._instance_debug_info["kind"] == "observation_replay"
     graph.close()
