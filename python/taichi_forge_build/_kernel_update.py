@@ -224,9 +224,15 @@ def rebuild(work, request, recovery, *, isolated=False):
             return True
     standalone = {}
     if (not changes and table.keys() & set(helpers) and not request.get("structural") and request.get("body_only", True)):
+        from taichi_forge.lang.exception import TaichiCompilationError
         from ._value_functions import compile_values, publish_values
         sys.path.insert(0, str(source))
-        standalone = compile_values(request, table)
+        try:
+            standalone = compile_values(request, table)
+        except TaichiCompilationError as error:
+            # A speculative lowering lacks the caller's context. Diagnose
+            # the edit in fresh affected callers before widening the build.
+            raise _NeedsCallerBuild(str(error)) from error
         helpers = sorted(set(helpers) - standalone.keys())
         if not helpers and not kernels:
             return _publish_functions(work, request, state, table, standalone, log)

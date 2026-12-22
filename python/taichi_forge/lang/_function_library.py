@@ -316,10 +316,17 @@ class FunctionLibrary:
             return None
         # A pure value helper has no loop or task-local resources. A serial
         # device call may use the same outlined ABI as a parallel caller.
-        # Leave all-Python operands available to compile-time evaluation.
         if infer_value and all(type(arg) in (int, float, bool) for arg in args):
-            return None
-        if not self.thread_local_call and not any(isinstance(arg, Expr) for arg in args):
+            # Inline lowering copies every unannotated float into a DSL
+            # local at default_fp. A bound on those locals therefore has
+            # the same typed operands even if all arguments are literals.
+            # Preserve static results, annotated conversions and integer extents.
+            if not args or len(signature) != len(args) or not all(type(arg) is float for arg in args):
+                return None
+            value = self._bodies.get(source).returns[0].value
+            if not _parameter_bound(source, value, {arg.name for arg in arguments}):
+                return None
+        elif not self.thread_local_call and not any(isinstance(arg, Expr) for arg in args):
             return None
         returns = source.return_type
         if projection:

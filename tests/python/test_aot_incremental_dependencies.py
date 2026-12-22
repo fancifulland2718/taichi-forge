@@ -304,7 +304,8 @@ def test_declaration_formula_keeps_operand_kinds_and_requires_real_intrinsics():
         assert key(other) is None
 
 
-def test_mixed_inline_caller_supplies_only_its_observed_value_abi(tmp_path, monkeypatch, capfd):
+@pytest.mark.parametrize("literal", [0.5, 1])
+def test_mixed_inline_caller_supplies_only_its_observed_value_abi(tmp_path, monkeypatch, capfd, literal):
     from taichi_forge_runtime.aot import Runtime, load_package
 
     src = tmp_path / "src"
@@ -321,7 +322,7 @@ def bound(x):
 
 @ti.kernel
 def mixed(x: ti.f32) -> ti.f32:
-    return bound(x) + bound(0.5)
+    return bound(x) + bound(LITERAL)
 
 @ti.kernel
 def other(x: ti.f32) -> ti.f32:
@@ -333,7 +334,7 @@ def wide(x: ti.f64) -> ti.f64:
 """
     cache = tmp_path / "cache"
     for label, limit in (("seed", 1.0), ("lower", 0.25), ("back", 1.0)):
-        model.write_text(source.replace("LIMIT", str(limit)))
+        model.write_text(source.replace("LIMIT", str(limit)).replace("LITERAL", str(literal)))
         dest = tmp_path / label
         try:
             ti.aot.export_package(importlib.import_module(model.stem), dest, arch=[ti.cpu], source_root=src,
@@ -343,30 +344,40 @@ def wide(x: ti.f64) -> ti.f64:
         log = capfd.readouterr().err
         if label == "seed":
             assert "run producer worker" in log
+            initial = {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
         else:
-            assert "produce selected definitions in incremental worker" in log
             assert "run producer worker" not in log
+            if type(literal) is int:
+                assert "produce selected definitions in incremental worker" in log
+            else:
+                assert "reused all caller entries" in log
+                if label == "back":
+                    assert initial == {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
         with Runtime("cpu") as rt, load_package(rt, dest) as package:
             host = package.module(model.stem)
-            assert host.mixed(2.0) == limit + min(0.5, limit)
+            assert host.mixed(2.0) == limit + min(literal, limit)
             assert host.other(2.0) == host.wide(2.0) == limit
             exact = 0.125 + 2.0 ** -40
             assert host.wide(exact) == exact
         if label != "seed":
             stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
-            # Only the f32 device call has a replacement in the mixed entry.
-            # Its constant use and the distinct f64 signature still need code.
-            assert stats["compiled_definitions"] == ["mixed_calls.mixed", "mixed_calls.wide"]
-            assert stats["sealed_caller_relinks"] == 1
-            assert stats["reused_declaration_modules"] == ["mixed_calls"]
-            assert stats["unified_root_emissions"] == 2
+            if type(literal) is float:
+                # Both the literal and dynamic f32 calls see the new implementation.
+                assert stats["value_function_emissions"] == 2  # f32 and f64
+                assert stats["unified_root_emissions"] == stats["helper_caller_relinks"] == 0
+            else:
+                # The integer stays inline. Its caller only supplies an f32 device call.
+                assert stats["compiled_definitions"] == ["mixed_calls.mixed", "mixed_calls.wide"]
+                assert stats["sealed_caller_relinks"] == 1
+                assert stats["reused_declaration_modules"] == ["mixed_calls"]
+                assert stats["unified_root_emissions"] == 2
         if label == "lower":
             # A failed lowering can retain the builder through its traceback.
             # Keep the diagnostic and the last usable build for the next edit.
             from taichi_forge.aot._package import PackageExportError
 
             bad = source.replace("ti.min(ti.max(x, 0.0), LIMIT)", "ti.cast(x, ti.i32, ti.i32)")
-            model.write_text(bad)
+            model.write_text(bad.replace("LITERAL", str(literal)))
             failed = tmp_path / "invalid"
             try:
                 with pytest.raises(PackageExportError, match="cast"):
@@ -378,6 +389,7 @@ def wide(x: ti.f64) -> ti.f64:
             log = capfd.readouterr().err
             assert "produce selected definitions in incremental worker" in log
             assert "run producer worker" not in log
+            assert "full declaration scope" not in log
 
 
 def test_shared_formula_does_not_rebuild_peer_template_contexts(tmp_path, monkeypatch):
@@ -407,7 +419,7 @@ class State:
 
     @ti.kernel
     def mixed(self) -> ti.f32:
-        return cap(self.x[None]) + cap(0.5)
+        return cap(self.x[None]) + cap(0.5) + cap(1)
 
     @ti.kernel
     def add(self, peer: ti.template()):
@@ -439,7 +451,7 @@ class Derived(State):
                 a, b = cls(), host.State()
                 a.x[None], b.x[None] = 2.0, 0.5
                 assert a.predict() == limit
-                assert a.mixed() == limit + min(0.5, limit)
+                assert a.mixed() == limit + min(0.5, limit) + limit
                 a.update(b)
                 assert a.x[None] == (1.5 if change_peer else 2.5)
                 assert b.x[None] == 0.5
