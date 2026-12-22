@@ -131,6 +131,7 @@ def test_predicate_only_aot_preserves_tail_once(tmp_path):
         assert args["x"][None] == 3 and args["checks"][None] == 7
     module = ti.aot.Module(arch)
     module.add_execution_plan("solve", graph)
+    module.add_observed_graph("sample", make_graph(6).compile())
     module.save(str(tmp_path))
     ti.reset()
     with Runtime(backend) as runtime, runtime.load_module(tmp_path) as archive:
@@ -145,3 +146,17 @@ def test_predicate_only_aot_preserves_tail_once(tmp_path):
                 left = max(0, value - 6)
                 actual = [np.frombuffer(bindings[k].read(), np.int32)[0] for k in bindings]
                 assert actual == [left, min(6, value) + 1, 10 + left, -7 if left else 0]
+
+        with archive.prepare_observed_graph("sample", bindings, capacity=1) as run:
+            for value in (9, 0, 1, 6):
+                bindings["x"].fill(value)
+                bindings["checks"].fill(0)
+                ticket = run.submit(observations=True)
+                ticket.wait()
+                left = max(0, value - 6)
+                assert run.read(ticket) == {
+                    "observation.x": left,
+                    "observation.checks": min(6, value) + 1,
+                    "observation.status": 10 + left,
+                }
+                ticket.release()

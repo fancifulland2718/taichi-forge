@@ -20,12 +20,17 @@ class ObservedExport:
         self.views = []
 
     def preflight(self, spec):
-        private = spec.fixed_runtime_args
+        # The Vulkan loop packet has a private ABI binding even when
+        # the algorithm consumes only the predicate. Keep generated names
+        # reserved, but apply scratch freshness to the application frame.
+        fixed = spec.fixed_runtime_args
+        private = graph._control_probe_bindings(spec)
         if (
-            not spec.observation_count or spec.native_count or spec.temporary_actions or spec.lifetime_leases
+            private is None
+            or not spec.observation_count or spec.native_count or spec.temporary_actions or spec.lifetime_leases
             or getattr(spec, "_complete_recipe_id", None) is not None
             or getattr(spec, "_binding_executor_factory", None) is not None
-            or len({id(value) for value in private.values()}) != len(private)
+            or len({id(value) for value in fixed.values()}) != len(fixed)
             or any(type(value) is not graph.GraphOwnedNdarray or value.shape for value in private.values())
         ):
             raise TaichiRuntimeError("Observed export requires a Graph with independent private scalars")
@@ -35,7 +40,7 @@ class ObservedExport:
         pending = set(private)
         trial_kernels = set()
         self.arrays = set()
-        reserved = set(private).union(spec.runtime_arg_names)
+        reserved = set(fixed).union(spec.runtime_arg_names)
         for node in graph._ordered_submission_nodes(spec.nodes):
             if isinstance(node, graph._CompiledObservationGraphNode):
                 if pending.intersection(node.runtime_arg_names):
