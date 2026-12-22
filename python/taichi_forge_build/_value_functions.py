@@ -180,7 +180,8 @@ def compile_values(request, table):
     return result
 
 
-def publish_values(baseline, stage, table, compiled, source_root, *, install_routes=None, modules=None):
+def publish_values(baseline, stage, table, compiled, source_root, *, install_routes=None, modules=None,
+                   formula_updates=None):
     from taichi_forge.aot._unified_package import _CompressedMembers, _bytes, _write_member
     from ._frozen import manifest_for_files
     from ._host_arguments import _source_digest
@@ -236,6 +237,23 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
         dependency = base["dependencies"]["missing_modules"].get(module)
         relative = dependency["path"] if dependency else Path(*module.split(".")).with_suffix(".py")
         raw = (source_root / relative).read_bytes()
+        if formula_updates is not None:
+            # Record only expressions covered by this typed publication.
+            # Replay still checks the live binding and the entire caller.
+            import ast
+            from taichi_forge.aot._package_declaration_replay import _formula_binding
+
+            updates = {name for name in compiled if name.rpartition(".")[0] == module}
+            for name in updates:
+                formula_updates.pop(name, None)
+            try:
+                body = ast.parse(raw).body
+            except (SyntaxError, RecursionError):
+                body = ()  # Leave this optional proof unavailable.
+            for node in body:
+                if isinstance(node, ast.FunctionDef) and (name := module + "." + node.name) in updates:
+                    if digest := _formula_binding(node, exact=True):
+                        formula_updates[name] = digest
         if module in base["sources"]:
             base["sources"][module] = _source_digest(raw)
         if dependency is not None:

@@ -10660,6 +10660,44 @@ def cap(x):
     build("changed", True, changed=True)
 
 
+def test_recorded_caller_removal_uses_published_coefficient(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "observed_coefficients"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, LIMIT)
+""").replace("ti.i32", "ti.f32").replace("self.update(i)", "self.values[i] += TERM").replace(
+        "self.unused[i] += 3", "self.unused[i] += cap(3.0)")
+    cache = tmp_path / "cache"
+    for label, use, limit in (("seed", False, 1.0), ("add", True, 1.0), ("edit", True, 0.25),
+                              ("remove", False, 0.25)):
+        text = source.replace("LIMIT", str(limit)).replace("TERM", "cap(3.0)" if use else "3.0")
+        (src / (name + ".py")).write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(name, None)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        if label == "edit":
+            assert stats["value_function_emissions"] == 1 and stats["unified_root_emissions"] == 0
+        elif label != "seed":
+            assert stats["rebuilt_kernel"] == name + ".Model.step"
+            assert stats["reused_declaration_modules"] == [name]
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model(4)
+            copy, = model.checkpoint.copies
+            assert copy.source is model.values
+            model.step()
+            model.unrelated()
+            assert model.values[0] == (limit if use else 3.0) and model.unused[0] == limit
+
+
 def test_unrecorded_caller_can_use_unchanged_recorded_formula(tmp_path, monkeypatch, capfd):
     src = tmp_path / "src"
     src.mkdir()

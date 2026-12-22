@@ -143,7 +143,8 @@ def _publish_functions(work, request, state, table, compiled, log, *, routes=Non
     if log:
         log.stage("publish function implementations")
     result = publish_values(Path(request["previous"]), work / "complete", table, compiled,
-                            Path(request["source"]), install_routes=routes, modules=modules)
+                            Path(request["source"]), install_routes=routes, modules=modules,
+                            formula_updates=state.setdefault("value_formulas", {}) if modules is None else None)
     names = sorted(compiled)
     emissions = sum(len(variants) for variants in compiled.values())
     state.update(tcm_sha256=result["tcm_sha256"],
@@ -246,6 +247,13 @@ def rebuild(work, request, recovery, *, isolated=False):
     catalog = local / "unified"
     records = local / "portable/declarations/latest.json"
     before = json.loads(declarations)
+    # Standalone builds do not rewrite the (potentially large) declaration
+    # file. Fold their exact definitions into existing observations only.
+    for name, digest in state.pop("value_formulas", {}).items():
+        module, _, key = name.rpartition(".")
+        observed = (before.get("resolved_sources") or {}).get(module, {}).get("observed_formulas", {})
+        if name in table and key in observed:
+            observed[key] = digest
     sys.path.insert(0, str(source))
     compiled = work / "partial"
     with ZipFile(baseline / "code.tcm") as archive:
