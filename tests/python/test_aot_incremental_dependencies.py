@@ -399,6 +399,35 @@ def test_helper_declaration_proof_rejects_other_changes(tmp_path):
     assert classify(update) is None
 
 
+def test_method_bound_outline_keeps_structural_calls_and_shadowed_names():
+    from taichi_forge_build._kernel_edits import source_bodies
+
+    def summary(expr, extra=""):
+        body = f"""import taichi_forge as tf
+{extra}
+class Model:
+    @tf.kernel
+    def update(self):
+        self.y[None] = {expr}
+"""
+        outline, entries = source_bodies(body.encode(), syntax=[])
+        return outline, entries["Model.update"]
+
+    clamp = "tf.min(tf.max(self.x[None], 0.125), 1.0)"
+    before, old = summary(clamp)
+    for expr in (clamp.replace("0.125", "0.25"), clamp.replace("1.0", "0.75")):
+        after, new = summary(expr)
+        assert before == after and old[1] != new[1] and old[2:] == new[2:]
+    for expr in (clamp.replace("0.125", "0"), clamp.replace("max", "min"), clamp.replace("self.x", "self.z"),
+                 clamp.replace("0.125", "True")):
+        assert summary(expr)[0] != before
+    for wrapper in ("tf.static({})", "range({})", "load_asset({})", "tf.loop_config(block_dim={})"):
+        assert summary(wrapper.format(clamp))[0] != summary(wrapper.format(clamp.replace("1.0", "0.75")))[0]
+    for extra in ("tf = plugin", "tf.max = callback", "from plugin import taichi as tf", "from plugin import *",
+                  "def f(tf): pass", "import plugin as tf"):
+        assert summary(clamp, extra)[0] != summary(clamp.replace("1.0", "0.75"), extra)[0]
+
+
 @pytest.mark.parametrize("loop", [False, True])
 def test_static_arm_edits_recheck_only_reachable_thresholds(tmp_path, monkeypatch, loop):
     from taichi_forge_runtime.aot import Runtime, load_package

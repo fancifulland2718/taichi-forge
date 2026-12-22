@@ -23,6 +23,7 @@ from taichi_forge.lang._local_tensor import LocalTensor, field_iteration_scope, 
 from taichi_forge.lang.argpack import ArgPackType
 from taichi_forge.lang.ast.ast_transformer_utils import Builder, LoopStatus, ReturnStatus
 from taichi_forge.lang.ast.symbol_resolver import ASTResolver
+from taichi_forge_build._scalar_ops import SCALAR_OPS
 from taichi_forge.lang.ast._uniform_schedule import (
     _bound, scalar_statement, snapshot_schedule_arguments, terminal_value_branch, uniform_range_schedule,
 )
@@ -1978,9 +1979,9 @@ class ASTTransformer(Builder):
 
         if ASTTransformer.resolves(ctx, expression, loop_config):
             return "loop_config"
-        for operation in (ti_ops.min, ti_ops.max, ti_ops.cast, ti_ops.abs):
-            if ASTTransformer.resolves(ctx, expression, operation):
-                return operation.__name__
+        for name in SCALAR_OPS:
+            if ASTTransformer.resolves(ctx, expression, getattr(ti_ops, name)):
+                return name
         return ASTTransformer.get_decorator(ctx, ast.Call(func=expression))
 
     @staticmethod

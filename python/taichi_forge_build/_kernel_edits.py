@@ -6,6 +6,8 @@ import io
 import tokenize
 from collections import Counter
 
+from ._scalar_ops import BOUND_OPS
+
 
 _SCALAR_DTYPES = frozenset("i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64".split())
 
@@ -179,7 +181,47 @@ def _field_accesses(statements, owner):
                    and isinstance(part.value.value, ast.Name) and part.value.value.id == owner})
 
 
-def _kernel_source_inputs(node, static_owner, guards):
+def _stable_modules(statements, imports):
+    """Decline the literal projection on ambiguous DSL module names."""
+    stable = set(imports)
+    if not stable:
+        return stable
+    for node in ast.walk(ast.Module(body=statements, type_ignores=[])):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            stable.discard(node.id)
+        elif isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name):
+            stable.discard(node.value.id)
+        elif isinstance(node, ast.arg):
+            stable.discard(node.arg)
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.ExceptHandler)):
+            stable.discard(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    return set()
+                if isinstance(node, ast.ImportFrom) or alias.name not in ("taichi", "taichi_forge"):
+                    stable.discard(alias.asname or alias.name.split(".")[0])
+    return stable
+
+
+def _bound_outline(call, dsl):
+    """Abstract only numeric operands of a direct bound, preserving their types."""
+    if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == dsl and call.func.attr in BOUND_OPS
+            and not call.keywords and len(call.args) == 2):
+        return call
+    result = copy.copy(call)
+    result.args = []
+    for arg in call.args:
+        if isinstance(arg, ast.Constant) and type(arg.value) in (int, float):
+            arg = ast.Constant(value=type(arg.value)(0))
+        elif isinstance(arg, ast.Call):
+            arg = _bound_outline(arg, dsl)
+        result.args.append(arg)
+    return result
+
+
+def _kernel_source_inputs(node, static_owner, guards, bound_module):
     # Keep definitions, imports and calls visible to package discovery
     # (including calls that name assets). Recompile local control flow and
     # addressing in the edited root, then compare its actual binding at link.
@@ -197,13 +239,18 @@ def _kernel_source_inputs(node, static_owner, guards):
                            _field_accesses(node.orelse, owner)])
             yield ast.dump(test.func).encode()
             for stmt in (*node.body, *node.orelse):
-                yield from _kernel_source_inputs(stmt, static_owner, guards)
+                yield from _kernel_source_inputs(stmt, static_owner, guards, bound_module)
             return
     if isinstance(node, (ast.Call, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        # Preserve opaque calls as a whole, including any nested bounds in
+        # type, scheduling or asset expressions. The method digest retains
+        # every literal even when it leaves the enclosing source unchanged.
+        if bound_module and isinstance(node, ast.Call):
+            node = _bound_outline(node, bound_module)
         yield ast.dump(node).encode()
     else:
         for child in ast.iter_child_nodes(node):
-            yield from _kernel_source_inputs(child, static_owner, guards)
+            yield from _kernel_source_inputs(child, static_owner, guards, bound_module)
 
 
 def _call_parameters(args):
@@ -387,6 +434,7 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
     counts = Counter(name for name, _ in _definitions(functions))
     dsl_names = {alias.asname or alias.name for stmt in functions if isinstance(stmt, ast.Import)
                  for alias in stmt.names if alias.name in ("taichi", "taichi_forge")}
+    stable = _stable_modules(functions, dsl_names)
     for name, fn in _definitions(functions):
         if counts[name] != 1 or len(fn.decorator_list) != 1:
             continue
@@ -430,6 +478,7 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
                         if method and positional and isinstance(decorator.value, ast.Name)
                         and decorator.value.id in dsl_names else None)
         scalar_types = _method_scalar_types(header, static_owner[0]) if static_owner and kind == "kernel" else None
+        bound_module = static_owner[0] if static_owner and static_owner[0] in stable else None
         guards = []
         contract = []
         for stmt in fn.body:
@@ -442,7 +491,7 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
                 elif not method and isinstance(node, ast.Constant) and type(node.value) in (int, float):
                     node.value = type(node.value)(0)
             if decorator.attr == "kernel":
-                for item in _kernel_source_inputs(stmt, static_owner, guards):
+                for item in _kernel_source_inputs(stmt, static_owner, guards, bound_module):
                     contract.append(ast.Constant(value=item))
             else:
                 contract.append(stmt)
