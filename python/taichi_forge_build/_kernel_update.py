@@ -11,7 +11,9 @@ from zipfile import BadZipFile, ZipFile
 from taichi_forge_runtime.aot._package_manifest import entry_dependencies, entry_headers
 
 from . import _root_update
-from ._helper_relink import affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper
+from ._helper_relink import (
+    _entry_dependencies, affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper,
+)
 from ._numerical_slice import NeedsCallerBuild, SliceUnavailable
 from ._sealed_callers import SealedCallers
 from ._unified_relink import (
@@ -97,6 +99,24 @@ def _independent(view, deps, kernels, objects):
             raise ValueError("Kernel participates in a dispatch family")
     _check_other_bindings(view, symbols, {"entries", "entry_bindings", "entry_families"})
     return entries
+
+
+def _check_independent_callers(old, part, deps, current_deps, callers, helpers):
+    """Only the shared helper's implementation may change at these other callers."""
+    if not callers:
+        return
+    for view in (old, part):
+        if callers.intersection(view.manifest.get("function_entries", {})) or callers.intersection(
+                view.manifest.get("closure_entries", {})):
+            raise ValueError("External dispatch for a shared helper caller")
+    before = _independent(old, deps, callers, {})
+    after = _independent(part, current_deps, callers, {})
+    for name, symbol in before.items():
+        left = old.manifest["entries"][symbol]
+        right = part.manifest["entries"][after[name]]
+        if (dict(left, symbol=after[name], dependencies=right["dependencies"]) != right
+                or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)):
+            raise ValueError("Changed independent caller binding: " + name)
 
 
 def _check_other_bindings(view, symbols, handled_tables):
@@ -457,10 +477,14 @@ def rebuild(work, request, recovery):
         state["output"] = str(baseline)
         (catalog / "latest.json").write_bytes(encoded(state))
 
-        # Only a disposable linker can own a producer Program. Keep a
-        # separate worker for mixed compilation, sealed caller completion
-        # and retries after a compiler or application has already run.
-        fresh = (__name__ == "__main__" and not (attempted or standalone or sealed or (kernels and helpers)))
+        # Editing a method and its inlined helper together still needs
+        # just one compiler. A typed helper attempt, even one that emitted
+        # nothing, may already have initialized an application or Program.
+        mixed = kernels and helpers
+        single_pass = (not structural and request.get("body_only") and not changes
+                       and not selected_templates and not table.keys() & set(helpers))
+        fresh = (__name__ == "__main__" and not (attempted or standalone or sealed)
+                 and (not mixed or single_pass))
 
         def build_selected():
             nonlocal declarations, fresh
@@ -566,7 +590,8 @@ def rebuild(work, request, recovery):
                     # A new capture can change the ABI of an ordinary method.
                     # Replace its complete registration instead of pairing
                     # different captures or compiling the enclosing module.
-                    direct = (not request.get("helpers") and len(kernels) == 1 and set(actions) == edited
+                    direct = (len(kernels) == 1 and not changes and not standalone
+                              and (edited <= set(actions) if helpers else edited == set(actions))
                               and not revisit and not rejected_origins and not current_deps["missing"]
                               and not selection.get("replay"))
                     if (sealed or not (direct or helpers and not kernels) or selected_templates
@@ -582,12 +607,15 @@ def rebuild(work, request, recovery):
                     receivers = {n for row in part.manifest["entries"].values() for n in row["definitions"]}
                     public = [r for r in old.manifest["module_roots"]
                               if all(_root_update.belongs(n, r) for n in receivers)]
+                    methods = actions
                     if direct:
-                        # The declaring module may be imported by several
-                        # public roots. Require exactly the edited receiver.
-                        if receivers != edited:
-                            raise SliceUnavailable("Changed concrete receivers for the edited method")
-                        public = changed_modules
+                        # The receiver may be imported by several public roots.
+                        # Prove extra callers of a co-edited helper separately,
+                        # without treating them as methods of this receiver.
+                        if receivers != set(actions):
+                            raise SliceUnavailable("Changed registrations for the edited method")
+                        public = [names[kernels[0]]]
+                        methods = edited
                     elif changes:
                         if any(not current_deps["users"].get(n) for n in changes["added"]):
                             raise SliceUnavailable("New helper without a captured caller")
@@ -599,13 +627,15 @@ def rebuild(work, request, recovery):
                         raise SliceUnavailable("No unique owner for the selected methods")
                     family_root = sorted(set(modules) | set(public))
                     try:
-                        if not _root_update.complete_method_slice(old, part, actions, deps, current_deps):
+                        if direct:
+                            _check_independent_callers(old, part, deps, current_deps, receivers - edited, helpers)
+                        if not _root_update.complete_method_slice(old, part, methods, deps, current_deps):
                             raise SliceUnavailable("Incomplete ordinary method families in the selected build")
                         ownership = _root_update.plan(old, family_root, deps, family_definitions)
                     except ValueError as error:
                         raise SliceUnavailable(str(error)) from error
                     if log:
-                        log.write(f"relinking {len(actions)} affected method families from the selected build")
+                        log.write(f"relinking {len(methods)} affected method families from the selected build")
             if structural or family_root:
                 if calls:
                     updated = _independent(part, current_deps, kernels, current["objects"])

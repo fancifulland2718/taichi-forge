@@ -201,7 +201,34 @@ def translate(x):
     assert build("edited", 15) == build("fresh", 15)
 
 
-def test_imported_method_adds_a_field_without_recompiling_its_module(tmp_path, monkeypatch, capfd):
+def test_caller_proof_rejects_changes_outside_the_edited_helper():
+    from types import SimpleNamespace
+    from taichi_forge_build._kernel_update import _check_independent_callers
+
+    name = "peer.apply"
+    deps = dict(users={}, missing={}, imports={"before": [], "after": []})
+
+    def view(symbol, *, offset="unchanged", captures=()):
+        uses = [["scale", ["mathlib", "scale", symbol]], ["offset", ["mathlib", "offset", offset]]]
+        entry = dict(symbol=symbol, definition=name, definitions=[name],
+                     captures=captures, dependencies=dict(functions=uses))
+        return SimpleNamespace(manifest=dict(entries={symbol: entry}, entry_families={}), index=dict(members={}))
+
+    def check(current):
+        _check_independent_callers(view("before"), current, deps, deps, {name}, ["mathlib.scale"])
+
+    check(view("after"))
+    with pytest.raises(ValueError, match="Changed independent caller binding"):
+        check(view("after", offset="changed"))
+    with pytest.raises(ValueError, match="captured resources"):
+        check(view("after", captures=["bias"]))
+    with pytest.raises(ValueError, match="rejected configurations"):
+        deps["missing"]["proof"] = name
+        check(view("after"))
+
+
+@pytest.mark.parametrize("edit_helper", [False, True])
+def test_imported_method_adds_a_field_without_recompiling_its_module(tmp_path, monkeypatch, capfd, edit_helper):
     from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
 
     source = tmp_path / "src"
@@ -210,13 +237,29 @@ def test_imported_method_adds_a_field_without_recompiling_its_module(tmp_path, m
     monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     device = source / "shared_meter.py"
     roots = ("meter_left", "meter_right")
-    for root in roots:
-        (source / (root + ".py")).write_text("from shared_meter import Meter\n")
-    for name in (*roots, device.stem):
+    (source / "meter_left.py").write_text("from shared_meter import Meter\n")
+    for name in (*roots, device.stem, "meter_math"):
         monkeypatch.delitem(sys.modules, name, raising=False)
 
+    step = int(edit_helper)
+
     def build(label, read_bias, cache):
+        (source / "meter_math.py").write_text(f"""import taichi_forge as ti
+@ti.func
+def adjust(x):
+    return x + {step if read_bias else 0}, x
+""")
+        (source / "meter_right.py").write_text("""import taichi_forge as ti
+from shared_meter import Meter
+from meter_math import adjust
+
+@ti.kernel
+def scaled(x: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    x[0], x[1] = adjust(x[0])
+""")
         device.write_text(f"""import taichi_forge as ti
+from meter_math import adjust
+
 @ti.data_oriented
 class Meter:
     def __init__(self):
@@ -226,7 +269,8 @@ class Meter:
 
     @ti.kernel
     def apply(self):
-        self.out[None] = 3{" + self.bias[None]" if read_bias else ""}
+        x, _ = adjust(3)
+        self.out[None] = x{" + self.bias[None]" if read_bias else ""}
 
     @ti.kernel
     def read(self) -> ti.i32:
@@ -238,7 +282,7 @@ class Meter:
             ti.aot.export_package(modules, out, arch=["x64"], source_root=source,
                                   artifact_format="unified-bc-library", build_cache=cache)
         finally:
-            for name in (*roots, device.stem):
+            for name in (*roots, device.stem, "meter_math"):
                 sys.modules.pop(name, None)
         return {f.relative_to(out): f.read_bytes() for f in out.rglob("*") if f.is_file()}
 
@@ -250,25 +294,36 @@ class Meter:
     assert log.count("[AOT incremental] build selected definitions") == 1
     assert "entry scope insufficient" not in log
     stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
-    assert stats["rebuilt_kernel"] == "shared_meter.Meter.apply"
-    assert stats["unified_root_emissions"] == stats["entry_projection_records"] == 1
+    if edit_helper:
+        assert "discover selected declarations in isolated linker" in log
+        assert stats["rebuilt_helpers"] == ["meter_math.adjust"]
+        assert set(stats["rebuilt_kernels"]) == {"shared_meter.Meter.apply", "meter_right.scaled"}
+    else:
+        assert stats["rebuilt_kernel"] == "shared_meter.Meter.apply"
+    assert stats["unified_root_emissions"] == stats["entry_projection_records"] == 1 + step
     assert edited == build("clean", True, tmp_path / "independent")
     after = open_indexed_library(tmp_path / "edited")
     before = open_indexed_library(tmp_path / "base")
     assert before.implementations("shared_meter.Meter.read") == after.implementations("shared_meter.Meter.read")
     with Runtime("cpu") as rt, load_package(rt, tmp_path / "edited") as package:
+        import numpy as np
+
+        data = np.array([6, 0], np.int32)
+        package.module("meter_right").scaled(data)
+        rt.wait()
+        assert data.tolist() == [6 + step, 6]
         first, second = (package.module(name).Meter() for name in roots)
         first.bias[None], second.bias[None] = 4, 8
         first.apply()
         second.apply()
-        assert (first.read(), second.read()) == (7, 11)
+        assert (first.read(), second.read()) == (7 + step, 11 + step)
         bias = first.bias
         del first.bias
         with pytest.raises(AttributeError, match="bias"):
             first.apply()
         first.bias = bias
         first.apply()
-        assert (first.read(), second.read()) == (7, 11)
+        assert (first.read(), second.read()) == (7 + step, 11 + step)
 
 
 def test_device_helper_extraction_and_rename_update_only_bound_callers(tmp_path, monkeypatch):
