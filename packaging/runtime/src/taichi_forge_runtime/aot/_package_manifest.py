@@ -151,16 +151,21 @@ class _EntryRecords(Mapping):
             return {**row, "admission": None}
         return row
 
+    def _field(self, field, value):
+        expected = list if field == "captures" else dict
+        if type(value) is int:
+            return self.section(value, expected)
+        if value is not None and not isinstance(value, expected):
+            raise ValueError("Invalid package entry contract reference")
+        return value
+
     def __getitem__(self, symbol):
         if symbol in self._cache:
             return self._cache[symbol]
         entry = self.headers[symbol].copy()
         for field in self._sections:
-            index = entry.get(field)
-            if type(index) is int:
-                entry[field] = self.section(index, list if field == "captures" else dict)
-            elif index is not None and not isinstance(index, list if field == "captures" else dict):
-                raise ValueError("Invalid package entry contract reference")
+            if field in entry:
+                entry[field] = self._field(field, entry[field])
         return self._cache.setdefault(symbol, entry)
 
 
@@ -206,6 +211,29 @@ def with_entry_headers(entries, headers):
     result.headers = headers
     result._cache = {s: row for s, row in entries._cache.items() if headers.get(s) is entries.headers[s]}
     return result
+
+
+def validation_admissions(records):
+    """Check all referenced sections, without retaining unrelated mutable rows."""
+    if not isinstance(records, _EntryRecords):
+        for row in records.values():
+            yield row.get("admission") or {}
+        return
+    seen = set()
+    for symbol, header in records.headers.items():
+        row = records._cache.get(symbol, header)
+        for field in records._sections:
+            value = row.get(field)
+            if type(value) is int:
+                # The same recipe can appear in different roles. A validated
+                # dependency cannot stand in for an admission or capture check.
+                key = (field, value)
+                if key in seen:
+                    continue
+                seen.add(key)
+            section = records._field(field, value)
+            if field == "admission":
+                yield section or {}
 
 
 def entry_dependencies(manifest, exclude=()):

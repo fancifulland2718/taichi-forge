@@ -23,7 +23,9 @@ import threading
 import weakref
 from types import SimpleNamespace
 
-from ._package_manifest import _EntryRecords, decode_manifest, entry_headers, materialize_manifest
+from ._package_manifest import (
+    _EntryRecords, decode_manifest, entry_headers, materialize_manifest, validation_admissions,
+)
 from ._runtime import NdArray, Scalar
 from ._package_values import StructField, capture_value, path_value, dimension_value, check_admission
 from .._dimensions import Extent, evaluate_extent, local_workspace_shape, check_model_static_ranges
@@ -2410,28 +2412,38 @@ class LoadedPackage:
             raise ValueError("Logical entry binding collides with another package entry")
         for symbol in bindings:
             _entry_contract(manifest, symbol, header_only=True)
-        if manifest['version'] < 95 and any(
-                'required_when' in resource
-                for entry in (*manifest['entries'].values(), *manifest.get('entry_bindings', {}).values())
-                for resource in (entry.get('admission') or {}).get('conditional_resources', {}).values()):
-            raise ValueError('Conditional member read admission requires definition package version 95')
-        if manifest['version'] < 94 and (any(
-                (entry.get('admission') or {}).get('constraint_conditions') or any(
-                    set(binding) & {'nullable_record', 'nullable_boolean', 'nullable_booleans'}
-                    for binding in (entry.get('admission') or {}).get('input_guard_values', {}).values())
-                for entry in manifest['entries'].values()) or any(
-                binding.get('presence_conditions')
-                for entry in manifest['entries'].values()
-                for group in (entry.get('admission') or {}).values()
-                if isinstance(group, dict)
-                for binding in group.values() if isinstance(binding, dict))):
-            raise ValueError('Nested query inputs require definition package version 94')
-        if manifest["version"] < 93 and (any(
+        version = manifest["version"]
+        # A format check only needs facts about the rules, not a separate
+        # live copy for every possible call. Preserve eager validation of
+        # binding records even when this version admits all current features.
+        for table in ("entries", "entry_bindings"):
+            physical = table == "entries"
+            if physical and version >= 106:
+                continue
+            for admission in validation_admissions(manifest.get(table, {})):
+                if version < 95 and any("required_when" in resource
+                                        for resource in admission.get("conditional_resources", {}).values()):
+                    raise ValueError("Conditional member read admission requires definition package version 95")
+                if physical and version < 94 and (
+                    admission.get("constraint_conditions") or any(
+                        set(binding) & {"nullable_record", "nullable_boolean", "nullable_booleans"}
+                        for binding in admission.get("input_guard_values", {}).values())
+                    or any(binding.get("presence_conditions") for group in admission.values()
+                           if isinstance(group, dict) for binding in group.values() if isinstance(binding, dict))
+                ):
+                    raise ValueError("Nested query inputs require definition package version 94")
+                if physical and version < 93 and any(
+                    binding.get("optional") for binding in admission.get("owner_bindings", {}).values()
+                ):
+                    raise ValueError("Optional typed owner records require definition package version 93")
+                if version < 106 and admission.get("static_assertions"):
+                    raise ValueError("Prepared static assertions require definition package format 106")
+                if version < 80 and admission.get("input_guard_values"):
+                    raise ValueError("Prepared input guards require definition package format 80")
+        if version < 93 and any(
             item["kind"] in ("owner", "owner_input") and item.get("dynamic_input_record")
             for schema in manifest.get("owners", {}).values() for item in schema.values()
-        ) or any(binding.get("optional")
-                 for entry in manifest["entries"].values()
-                 for binding in entry.get("admission", {}).get("owner_bindings", {}).values())):
+        ):
             raise ValueError("Optional typed owner records require definition package version 93")
         if manifest["version"] < 88 and any(
             member.get("external") and member.get("shape_policy")
@@ -2570,16 +2582,6 @@ class LoadedPackage:
             contract.get("shapes") for contract in manifest.get("field_groups", {}).values()
         ):
             raise ValueError("Field shape selection requires definition package format 70")
-        if manifest["version"] < 106 and any(
-            (contract.get("admission") or {}).get("static_assertions")
-            for contract in (*manifest["entries"].values(), *bindings.values())
-        ):
-            raise ValueError("Prepared static assertions require definition package format 106")
-        if manifest["version"] < 80 and any(
-            (contract.get("admission") or {}).get("input_guard_values")
-            for contract in (*manifest["entries"].values(), *bindings.values())
-        ):
-            raise ValueError("Prepared input guards require definition package format 80")
         functions = manifest.get("function_entries", {})
         if not isinstance(functions, dict) or functions and manifest["version"] < 50:
             raise ValueError("Free Kernel input bindings require definition package format 50")
@@ -2603,9 +2605,12 @@ class LoadedPackage:
         self._specialization_entries = specialization_entries(
             self.directory / "code.tcm", runtime.arch, headers, unified=unified
         )
+        binding_headers = (bindings.binding_header(name) for name in bindings) if isinstance(
+            bindings, _EntryRecords
+        ) else bindings.values()
         if any(
             name not in self._specialization_entries and any("prepare_static" in c for c in entry.get("captures", ()))
-            for name, entry in itertools.chain(headers.items(), ((b["code"], b) for b in bindings.values()))
+            for name, entry in itertools.chain(headers.items(), ((b["code"], b) for b in binding_headers))
         ):
             raise ValueError("Prepared static inputs require a specialization-capable numerical entry")
         self._module = runtime.load_module(self.directory / "code.tcm")

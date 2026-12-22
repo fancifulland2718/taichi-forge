@@ -89,3 +89,76 @@ def test_binding_recipes_share_rules_without_sharing_mutable_state():
     row["captures"][0]["dtype"] = "i32"
     with pytest.raises(ValueError, match="numerical parameter contract"):
         _entry_contract(manifest, "0")
+
+
+def test_package_version_checks_do_not_populate_unused_entry_caches(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+
+    import pytest
+    from taichi_forge_runtime.aot._package import LoadedPackage, _entry_contract
+
+    files = {}
+    for name in ("host/__init__.py", "code.tcm"):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"")
+        files[name] = hashlib.sha256(b"").hexdigest()
+    runtime = SimpleNamespace(arch="x64", load_module=lambda path: SimpleNamespace(close=lambda: None))
+
+    def records(version=97):
+        return decode_manifest(dict(
+            version=99, kind="forge_definition_package_prototype", target="x64", owners={}, files=files,
+            entry_contract_records=dict(version=version, recipes=[[i] for i in range(5)], fragments=[
+                '{"inputs":{}}', '{"static_assertions":{"bad":[]}}', '[]', '{"calls":[]}', '{"broken":',
+            ]),
+            entries={name: dict(arguments=[], captures=[], admission=0, dependencies=3) for name in ("a", "b")},
+            entry_bindings={"alias": dict(code="a", admission=0, captures=2)},
+        ))
+
+    def load(manifest):
+        return LoadedPackage(runtime, tmp_path, _projection=manifest)
+
+    for version in (94, 97, 105, 106):
+        manifest = records(version)
+        package = load(manifest)
+        assert not manifest["entries"]._cache and not manifest["entry_bindings"]._cache
+        _entry_contract(manifest, "alias")["admission"]["inputs"]["edited"] = True
+        assert set(manifest["entries"]._cache) == {"a"}
+        assert package.manifest["entries"]["b"]["admission"] == {"inputs": {}}
+        assert package.manifest["entries"]["a"]["admission"] == {"inputs": {}}
+        package.close()
+
+    for table, symbol in (("entries", "b"), ("entry_bindings", "alias")):
+        manifest = records()
+        manifest[table].headers[symbol]["admission"] = 1
+        with pytest.raises(ValueError, match="static assertions"):
+            load(manifest)
+    manifest = records()
+    manifest["entries"]["b"]["admission"] = 2
+    with pytest.raises(ValueError, match="contract object"):
+        load(manifest)
+    manifest = records()
+    manifest["entries"]["b"]["dependencies"] = 4
+    with pytest.raises(ValueError):
+        load(manifest)
+    manifest = records()
+    manifest["entries"]["a"]["admission"]["static_assertions"] = {"bad": []}
+    with pytest.raises(ValueError, match="static assertions"):
+        load(manifest)
+    # A dependency check on a shared recipe does not establish
+    # whether an admission in another row is supported.
+    manifest = records()
+    manifest["entries"].headers["a"]["dependencies"] = 1
+    manifest["entries"].headers["b"]["admission"] = 1
+    with pytest.raises(ValueError, match="static assertions"):
+        load(manifest)
+    manifest = records(106)
+    manifest["entry_bindings"].headers["alias"]["admission"] = 4
+    with pytest.raises(ValueError):
+        load(manifest)
+    manifest = records(106)
+    manifest["entry_bindings"].headers["alias"]["admission"] = 1
+    package = load(manifest)
+    assert _entry_contract(manifest, "alias")["admission"]["static_assertions"]
+    package.close()
