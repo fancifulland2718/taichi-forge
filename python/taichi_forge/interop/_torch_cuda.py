@@ -251,12 +251,12 @@ class _TorchCudaWorkers:
             pins = deferred = ()
             if resolve:
                 prog, device, _, _ = _streams()
-                resolved, sources, pins, deferred = [], [], [], []
+                resolved, sources, pins, deferred = [], [], [], {}
                 for source in inputs:
                     value = source
                     if isinstance(source, _DeferredRead):
                         value = source._resolve()
-                        deferred.append(source)
+                        deferred.setdefault(source, value)
                     elif isinstance(source, _DENSE_ARRAYS):
                         value = _export(source, prog, device, torch)
                     if _native_source(source):
@@ -272,22 +272,26 @@ class _TorchCudaWorkers:
                 raise ValueError("Consume worker results only after group exit or explicit join")
             call = _WorkerCall(sources, pins)
             call.reads = call.inputs.enter_context(_torch_saved.external_access(inputs, ()))
-            self._read_index = None
-            self._calls[call] = None
-            for bounds in sources:
-                self._sources.acquire(*bounds)
-            for tensor in inputs:
-                if not native or tensor.untyped_storage().resizable():
-                    tensor.record_stream(stream)
-            # The call already owns the read reservations and allocation
-            # leases. Closing a submitted ticket must never open a write
-            # window, including when the operation raises after enqueueing.
-            with _torch_saved._ReadStage(inputs):
+            try:
+                for tensor in inputs:
+                    if not native or tensor.untyped_storage().resizable():
+                        tensor.record_stream(stream)
+                stage = _torch_saved._ReadStage(inputs)
                 if deferred:
-                    with _consume_deferred(nullcontext(), deferred):
-                        result = operation(*inputs)
-                else:
+                    stage = _consume_deferred(stage, deferred, bindings=deferred)
+                with stage:
+                    # Register only once dispatch can start. The original
+                    # tickets close on exit, but the group retains the read
+                    # reservations even when the operation partially fails.
+                    self._read_index = None
+                    self._calls[call] = None
+                    for bounds in sources:
+                        self._sources.acquire(*bounds)
                     result = operation(*inputs)
+            except BaseException:
+                if call not in self._calls:
+                    call.close()
+                raise
             outputs = result if isinstance(result, tuple) else (result,)
             if not outputs:
                 raise ValueError("Return at least one fresh worker tensor")
@@ -678,7 +682,7 @@ def _check_deferred(value, device, torch, allow_strided):
 
 
 @contextmanager
-def _consume_deferred(order, deferred):
+def _consume_deferred(order, deferred, *, bindings=None):
     # Keep the write exclusion through the return event. Validation or
     # ordering failures before entry leave every reservation available.
     entered = False
@@ -687,7 +691,9 @@ def _consume_deferred(order, deferred):
             # Compilation and ordering may run Python after initial validation.
             # Recheck the whole set before activating even one reservation.
             for item in deferred:
-                item._resolve()
+                value = item._resolve()
+                if bindings is not None and value is not bindings[item]:
+                    raise RuntimeError("Deferred read changed during worker submission")
             for item in deferred:
                 item._active = True
             entered = True

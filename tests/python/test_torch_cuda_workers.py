@@ -988,3 +988,98 @@ def test_worker_deferred_snapshot_drops_native_return(monkeypatch):
             workers.join(y)
         assert waited == [owner] and default not in waited
         torch.testing.assert_close(y, torch.full_like(y, 10))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_deferred_allocator_failure_keeps_reader_retryable(monkeypatch):
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    x = ti.ndarray(ti.f32, 128)
+    ti.interop.torch_cuda_view(x).fill_(2)
+    ticket = ti.interop.defer_torch_cuda_read(x)
+    other = torch.arange(128, device="cuda", dtype=torch.float)
+    record = torch.Tensor.record_stream
+
+    def fail(tensor, stream):
+        if tensor is other:
+            raise LookupError("allocator")
+        record(tensor, stream)
+
+    with ti.interop.torch_cuda_workers() as group:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "record_stream", fail)
+            with pytest.raises(LookupError, match="allocator"):
+                group.apply(worker, torch.add, ticket, other)
+        assert not ticket.closed
+        assert group.join_reads(x, other) == 0
+        with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(x,)):
+            pytest.fail("the original reservation should survive")
+        out = group.apply(worker, torch.add, ticket, other)
+        assert ticket.closed and group.join_reads(x) == 1
+        group.join(out)
+    torch.testing.assert_close(out, other + 2)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_rechecks_deferred_binding_after_allocator_callback(monkeypatch):
+    torch = _torch()
+    side = torch.cuda.Stream()
+    x = ti.ndarray(ti.f32, 128)
+    alias = ti.interop.torch_cuda_view(x)
+    alias.fill_(3)
+    ticket = ti.interop.defer_torch_cuda_read(x)
+    other = torch.ones_like(alias)
+    record = torch.Tensor.record_stream
+
+    def redirect(tensor, stream):
+        record(tensor, stream)
+        if tensor is other:
+            with ti.interop.torch_cuda_pipeline() as pipe:
+                assert pipe.snapshot_reads([ticket], before_writing=(x,)) == alias.nbytes
+
+    with ti.interop.torch_cuda_workers() as group:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "record_stream", redirect)
+            with pytest.raises(RuntimeError, match="changed during"):
+                group.apply(side, torch.add, ticket, other)
+        assert not ticket.closed and ticket.snapshot_bytes == alias.nbytes
+        assert group.join_reads(x, other) == 0
+        # The snapshot was produced on side. Retry on that same stream.
+        out = group.apply(side, torch.add, ticket, other)
+        assert ticket.closed
+        group.join(out)
+    torch.testing.assert_close(out, torch.full_like(out, 4))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_queued_worker_saved_operand_survives_consumer_failure_and_retry():
+    torch = _torch()
+    side = torch.cuda.Stream()
+    x = ti.ndarray(ti.f32, 64)
+    alias = ti.interop.torch_cuda_view(x)
+    alias.fill_(3)
+    weight = torch.ones_like(alias, requires_grad=True)
+    ticket = ti.interop.defer_torch_cuda_read(x)
+    scopes = []
+
+    def objective(t, w):
+        with ti.interop.torch_cuda_saved_group(protect=True) as saved:
+            scopes.append(saved)
+            return (torch.from_dlpack(t) * w).sum()
+
+    with ti.interop.torch_cuda_workers() as group:
+        loss = group.apply(side, objective, ticket, weight)
+        assert ticket.closed
+        assert group.join_reads(x) == 1
+        with pytest.raises(RuntimeError, match="saved for backward"), ti.interop.torch_cuda_access(writes=(x,)):
+            pytest.fail("lost the saved operand")
+        group.join(loss)
+    with torch.cuda.stream(side):
+        with pytest.raises(LookupError, match="interrupted"), scopes[0].consume():
+            raise LookupError("interrupted")
+        with scopes[0].consume():
+            (grad,) = torch.autograd.grad(loss, weight)
+            grad.record_stream(torch.cuda.default_stream())
+    with ti.interop.torch_cuda_access(writes=(x,)):
+        alias.zero_()
+    torch.testing.assert_close(grad, torch.full_like(grad, 3))
