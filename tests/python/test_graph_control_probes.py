@@ -1571,3 +1571,101 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("loop", [False, True])
+@pytest.mark.parametrize("use", ["ordered", "exclusive", "late", "explicit", "raise", "many"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_mixed_snapshot_workspace_keeps_the_last_exclusive_fence(monkeypatch, loop, use):
+    @ti.kernel
+    def integrate(x: V, step: S, history: V):
+        if step[None] == 0:
+            history[0] = 0
+        history[0] += x[0] + 1
+        history[1] = step[None]
+        step[None] += 1
+
+    class Pending:
+        waits = 0
+
+        def done(self):
+            return bool(self.waits)
+
+        def wait(self):
+            self.waits += 1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "1")
+    b = ti.graph.GraphBuilder()
+    args = {}
+
+    def port(name, shape=()):
+        args[name] = ti.ndarray(ti.i32, shape=shape)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=len(shape))
+
+    x, counter, step, result = port("x", (2,)), port("counter"), port("step"), port("result")
+    history = b.private_ndarray("history", ti.i32, 2, exclusive_submission=use == "exclusive")
+    total = b.private_ndarray("total", ti.i32, ())
+    score = b.private_ndarray("score", ti.i32, ())
+    b.dispatch(initialize, x, counter)
+    if loop:
+        limit, pred = port("limit"), port("predicate")
+        cond, body = b.create_sequential(), b.create_sequential()
+        cond.dispatch(evaluate, counter, limit, pred)
+        body.dispatch(advance, x, counter)
+        b.while_loop(cond, body, predicate=pred, counter=counter, max_iterations=3,
+                     control_inputs=(counter, limit), carried_state=(x, counter))
+    b.dispatch(integrate, x, step, history)
+    b.dispatch(measure, history, total)
+    b.dispatch(squared, total, score)
+    b.observe(score, step, name="display")
+    if use == "late":
+        b.dispatch(consume_both, counter, x, total, result)
+    else:
+        b.dispatch(consume, counter, x, result)
+    # Keep a mandatory update of the ordered history after the display.
+    b.dispatch(stage, counter, history)
+    g = b.compile(workspace_lanes=2 if use == "many" else 1,
+                  workspace_saturation="raise" if use == "raise" else "wait")
+    assert g._optional_snapshot_workspace == (use in ("ordered", "explicit"))
+    assert not g._reuse_idle_probes and not g._slot_local_probes
+    bound = g.bind(args)
+    args["step"].fill(0)
+    if loop:
+        args["limit"].fill(0)
+    held = g.submit(bound)
+    held.wait()
+    instance = g._instance
+    fence = instance._exclusive_internal_completion = Pending()
+    assert g.request_observation()
+    if use == "raise":
+        with pytest.raises(RuntimeError, match="lanes are occupied"):
+            g.submit(bound, observations=False)
+        assert args["step"][None] == 1 and not fence.waits
+    if use == "ordered":
+        with pytest.raises(RuntimeError, match="Missing graph runtime arguments"):
+            g.submit({}, observations="requested")
+        assert args["step"][None] == 1 and instance._exclusive_internal_completion is fence
+    if use == "raise":
+        instance._exclusive_internal_completion = None
+    accumulated = 1
+    for i, limit_value in enumerate((4, 0, 2, 1), 1):
+        if loop:
+            args["limit"].fill(limit_value)
+        depth = min(3, limit_value) if loop else 0
+        accumulated += 1 + depth
+        t = g.submit(bound if i % 2 else args, observations="requested",
+                     workspace_lane=0 if use in ("explicit", "many") else None)
+        t.wait()
+        assert args["result"][None] == depth * 11 + (accumulated + i if use == "late" else 0)
+        assert g.latest_observation_stats()["request_pending"]
+        if use == "ordered":
+            assert instance._exclusive_internal_completion is fence and not fence.waits
+    assert g.execution_stats().memory.workspace_lane_acquisitions == (1 if use == "ordered" else 5)
+    assert fence.waits == int(use not in ("ordered", "raise"))
+    assert held.observations()["display"] == dict(score=1, step=1)
+    # Private history is per instance. Keep the final reader on the
+    # same lane as all prior steps when multiple lanes were configured.
+    g.submit(bound, observations="requested", workspace_lane=0 if use == "many" else None).wait()
+    assert g.poll_observations().values["display"] == dict(score=(accumulated + depth + 6) ** 2, step=6)
+    assert fence.waits == int(use != "raise")
+    g.close()

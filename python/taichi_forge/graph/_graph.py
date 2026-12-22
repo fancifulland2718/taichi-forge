@@ -6912,12 +6912,14 @@ class _ObservationReplay:
         self.snapshots = []
         self.shared_capture = shared_capture
         self.skipped_producers = len(skip)
-        self.payload_without_workspace = bool(skip) and not any(
-            arg.name in spec._probe_bindings
-            for node in spec.nodes if isinstance(node, _CompiledCGraphNode)
-            for dispatch in node.recording_dispatches if id(dispatch) not in skip
-            for arg in dispatch.args
-        )
+        self.payload_private_names = None
+        if skip:
+            self.payload_private_names = set(spec._probe_bindings).intersection(
+                arg.name
+                for node in spec.nodes if isinstance(node, _CompiledCGraphNode)
+                for dispatch in node.recording_dispatches if id(dispatch) not in skip
+                for arg in dispatch.args
+            )
         for node in spec.nodes:
             if isinstance(node, _CompiledCGraphNode):
                 effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
@@ -15320,14 +15322,14 @@ class _GraphExecutable:
         self._masked_idle_region = None
         self._probe_region = None
         self._idle_steps = ()
-        self.payload_without_workspace = False
+        self.payload_private_names = None
         if optional:
             retained = self._without_snapshots(flattened)
             # The probe frame excludes only generated nonexclusive control
             # packets and constants. Those remain on the ordered stream and
             # cannot require the lease of a removed private reduction.
-            self.payload_without_workspace = not any(
-                spec._probe_bindings.keys() & node.recording_runtime_arg_names for node in retained
+            self.payload_private_names = set(spec._probe_bindings).intersection(
+                name for node in retained for name in node.recording_runtime_arg_names
             )
             if self._cuda_submission_regions and len(pure) != len(optional):
                 # The filtered prefix/suffix changes the native topology.
@@ -21596,9 +21598,18 @@ class Graph:
             and not self._spec.lifetime_leases
         )
         executable = self._instance._executable
-        self._optional_snapshot_workspace = automatic_snapshots and (
-            (isinstance(replay, _ObservationReplay) and replay.payload_without_workspace)
-            or (isinstance(executable, _GraphExecutable) and executable.payload_without_workspace)
+        # None means no proven payload. An empty set also qualifies for
+        # the existing capture rotation policy. A nonempty set can waive
+        # the exclusive lease only for explicitly nonexclusive storage.
+        payload = replay if isinstance(replay, _ObservationReplay) else executable
+        names = payload.payload_private_names if isinstance(payload, (_ObservationReplay, _GraphExecutable)) else None
+        empty_payload_frame = names is not None and not names
+        self._optional_snapshot_workspace = automatic_snapshots and names is not None and (
+            empty_payload_frame or (
+                self._instance._exclusive_internal_storage
+                and not getattr(self._spec, "_storage_plans", ())
+                and all(not self._spec._probe_bindings[name].exclusive_submission for name in names)
+            )
         )
         bounded_snapshots = (
             automatic_snapshots
@@ -21610,7 +21621,7 @@ class Graph:
         repeated_replay = isinstance(replay, _ObservationReplay) and self._spec._has_optional_phase
         eligible_probes = (
             bounded_snapshots
-            and (self._optional_snapshot_workspace or self._contains_structured_control_value or repeated_replay)
+            and (empty_payload_frame or self._contains_structured_control_value or repeated_replay)
             and self._instance._exclusive_internal_storage
             and self._spec._fresh_snapshot_outputs == self._spec._probe_bindings.keys()
         )
