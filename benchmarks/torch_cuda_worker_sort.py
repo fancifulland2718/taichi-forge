@@ -1,8 +1,8 @@
 """Compare stable CUDA sort handoffs from Forge and back.
 
 Each timed group alternates two workers and includes caller completion.
-The input and two output slots are persistent Forge allocations. Direct
-and fresh do not need the output slots. Torch peaks exclude Forge storage.
+The input and two output slots are persistent Forge allocations. Paths
+returning fresh results skip those slots. Torch peaks exclude Forge storage.
 """
 
 import argparse
@@ -49,7 +49,7 @@ def main():
     owner = torch.cuda.default_stream()
     ready, done = torch.cuda.Event(), torch.cuda.Event()
     result = torch.empty(n, device="cuda")
-    modes = ["direct", "manual", "pipeline", "pipeline_out", "fresh", "copy", "tuple"]
+    modes = ["direct", "manual", "pipeline", "pipeline_out", "publish", "apply", "fresh", "copy", "tuple"]
     if args.reverse:
         modes.reverse()
 
@@ -70,6 +70,14 @@ def main():
                 finally:
                     worker.record_event(done)
             owner.wait_event(done)
+        elif mode in ("publish", "apply"):
+            with ti.interop.torch_cuda_pipeline() as pipe, torch.cuda.stream(worker):
+                if mode == "apply":
+                    inputs = pipe.apply(stable, x, allow_tuple=True)
+                else:
+                    with pipe.access(reads=(x,)) as (src,):
+                        inputs = stable(src)
+                        pipe.publish(inputs.values, inputs.indices)
         elif mode in ("pipeline", "pipeline_out"):
             with ti.interop.torch_cuda_pipeline() as pipe, torch.cuda.stream(worker):
                 if mode == "pipeline_out":

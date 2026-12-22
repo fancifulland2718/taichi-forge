@@ -1297,7 +1297,7 @@ with torch.cuda.stream(stream):
 进入时，请保证已有存储（包括输出缓冲区）在调用流就绪。作用域内，所有共享数据的访问都要通过下列三种方式提交。不要在生成参数时另行提交写入，也不要在阶段内更换存储、改变大小或切换流。
 
 - `pipe.launch_batch(commands)` 复用严格的批量绑定。Forge 根据实参地址和长度找出张量范围。只有证明只读的参数可以与其他读操作并行，其余数组按可能写入处理。所有 Forge 批次在同一默认流执行。
-- `pipe.apply(operation, *inputs)` 在当前 Torch 流上执行只读算子。显式传入所有共享输入。算子须在该流新分配存储并返回一个张量，默认要求连续。Forge 登记这个结果，交接无需额外复制。算子本身仍有分配和计算成本。返回输入的存储别名会报错。Forge 无法检查闭包中隐藏的读写或证明输出来自新分配。
+- `pipe.apply(operation, *inputs)` 在当前 Torch 流上执行只读算子。显式传入所有共享输入。默认返回一个连续张量，须在该流使用新分配的 Torch 自有存储。Forge 登记这个结果，交接无需额外复制。算子本身仍有分配和计算成本。返回输入的存储别名会报错。Forge 无法检查闭包中隐藏的读写或证明输出来自新分配。
 - `with pipe.access(reads=(x,), writes=(y,)):` 在当前 Torch 流上使用已有缓冲区。事先列出全部共享读写范围，原地更新只列在 `writes` 中。多流读取可以并行。写入会等待之前所有重叠的读写。不同视图按实际字节区间判断。
 
 退出时，Forge 默认流和进入作用域的流都会接收未完成阶段的依赖，包括异常前已提交的部分。退出不阻塞主机，也不撤销部分写入。其他流需要自行接入。阶段内无需立即回到调用流，需要在中途消费结果时也要通过上述接口提交。
@@ -1305,6 +1305,34 @@ with torch.cuda.stream(stream):
 仅支持同一线程、同一设备上的普通 CUDA 提交。默认使用 Torch 自有连续张量和上述合格的 Forge 数组。只有 `pipe.launch_batch` 可显式整理非连续只读输入。不可嵌套提交阶段、重置运行时或进行 CUDA Graph 捕获。仍须保护反向保存值。每个阶段记录事件，检查代价随跟踪的范围数增长。较长的作用域会定期非阻塞查询并清理完成记录。在途工作仍占用资源，建议按一组有依赖的工作划分作用域。若结果总是立即消费，直接使用 `launch_torch_batch` 或 `torch_cuda_access` 可以省去范围跟踪。
 
 运行 `python benchmarks/torch_cuda_pipeline.py --window 8` 可对照即时交接、手工双缓冲事件和按范围排序。脚本交替写入两张图，Torch 池化后记录每帧均值。独立诊断统计下一帧写入先于上一帧消费完成的次数。计时组在最后等待默认流，包含池化临时分配和组末等待。使用 `--owner forge` 可以把图像与输出均改为 Forge 分配，默认使用 Torch。把窗口改为 2 可以观察小算子下的调度开销。
+
+### 将新结果交给不同流消费
+
+给 `pipe.apply` 传 `allow_tuple=True` 可接收单个张量或扁平张量元组，包括具名结果。对应能力位是 `ti.interop.capabilities()["providers"]["torch_cuda"]` 中的 `pipeline_fresh_tuple`。未使用的梯度可在原位置填 `None`，至少要有一个张量。Forge 将解析好的输入传给函数，保留原返回对象。整组只记录一个完成事件，后续消费者可在不同流上分别使用结果。
+
+```python
+def fresh_order(x):
+    return torch.sort(x, stable=True)
+
+
+device = ti.interop.torch_cuda_device()
+producer, consumer = (torch.cuda.Stream(device=device) for _ in range(2))
+keys = torch.tensor([2.0, 1.0, 1.0, -1.0], device=device)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(producer):
+        pair = pipe.apply(fresh_order, keys, allow_tuple=True)
+    with torch.cuda.stream(consumer):
+        rank = pipe.apply(torch.clone, pair.indices)
+    squares = pipe.apply(torch.square, pair.values)
+
+assert rank.tolist() == [3, 1, 2, 0]
+assert squares.tolist() == [1, 1, 1, 4]
+```
+
+- 结果须使用新分配的 Torch 自有存储。多个视图可共用一块新分配。即使只交回切片，依赖也覆盖整块分配。需要支持非连续结果时给流水线传 `allow_strided=True`，不会自动整理布局。
+- 返回输入别名或不可调整大小的外部存储会报错。经过 DLPack 的包装可能让 `record_stream` 无法保护原分配，应保留原 Torch 结果。要把输入的视图留给未来读者，按别名约定使用 `pipe.defer_call`。写已有 Forge 槽时单独使用 `out=`，无需传 `allow_tuple`。
+- 一个成员无效会阻止整组发布。放弃失败的结果，已提交的工作及输入读取仍参与排序。阶段开始后已登记的待消费输入会被消费。保持输入只读。执行期间会拦截受检查的写入，Forge 无法拦截直接修改内存的操作。
+- 多语句阶段仍可用 `pipe.access` 和 `pipe.publish`。运行 `python benchmarks/torch_cuda_worker_sort.py` 并加 `--reverse` 反向复测。比较 `publish` 和 `apply`，两者都使用新结果并计入调用流完成。
 
 ## 测量互通成本
 

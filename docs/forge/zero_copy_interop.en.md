@@ -2117,8 +2117,8 @@ storage or switch streams within a stage.
   alongside other readers. Treat all others as possible writes. Forge
   batches run on the same default stream.
 - `pipe.apply(operation, *inputs)` invokes a read-only Torch operation on the
-  current stream. Pass all shared inputs explicitly. Return one tensor backed by fresh storage
-  allocated on that stream. By default the result must be compact. Forge registers the result without a staging
+  current stream. Pass all shared inputs explicitly. By default return one compact tensor
+  backed by fresh Torch storage allocated on that stream. Forge registers the result without a staging
   copy. The operation still pays for its computation and allocation. Returning
   an input storage alias raises. Forge cannot detect hidden accesses in closures
   or prove that an allocation is fresh.
@@ -2150,6 +2150,54 @@ diagnostic counts how often the next write finishes before the previous
 consumer. Timed groups include temporary pooling allocations and a final wait
 on the default stream. Add `--owner forge` to use Forge allocations for both
 images and results. Torch is the default. Use a window of 2 for small operations.
+
+### Use fresh results on different streams
+
+Set `allow_tuple=True` on `pipe.apply` to accept a tensor or a flat tuple
+of tensors, including named results. Check `pipeline_fresh_tuple` under
+`ti.interop.capabilities()["providers"]["torch_cuda"]`. For a missing
+gradient, leave `None` in its position. At least one tensor is required.
+Forge passes resolved inputs to the callable and returns the original
+result object. The entire stage records one completion event. Later
+consumers of either result can run on different streams.
+
+```python
+def fresh_order(x):
+    return torch.sort(x, stable=True)
+
+
+device = ti.interop.torch_cuda_device()
+producer, consumer = (torch.cuda.Stream(device=device) for _ in range(2))
+keys = torch.tensor([2.0, 1.0, 1.0, -1.0], device=device)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(producer):
+        pair = pipe.apply(fresh_order, keys, allow_tuple=True)
+    with torch.cuda.stream(consumer):
+        rank = pipe.apply(torch.clone, pair.indices)
+    squares = pipe.apply(torch.square, pair.values)
+
+assert rank.tolist() == [3, 1, 2, 0]
+assert squares.tolist() == [1, 1, 1, 4]
+```
+
+- Each result must use fresh Torch-owned storage. Multiple views can
+  share a new allocation. Dependencies cover the whole allocation even
+  for a slice. Use `allow_strided=True` on the pipeline for supported
+  noncompact results. No implicit packing occurs.
+- Returning an input alias or a non-resizable foreign allocation raises.
+  A DLPack round trip can hide the allocator from `record_stream`.
+  Keep the original Torch result. For input views with a future reader,
+  use `pipe.defer_call` under its alias rules. For existing Forge slots,
+  use `out=` separately without `allow_tuple`.
+- An invalid member prevents publication of the whole tuple. Discard
+  failed results. Work already submitted is still ordered, including
+  input reads. A queued input is consumed once the stage starts.
+  Keep inputs read-only. Checked writes during the operation are blocked,
+  but Forge cannot intercept raw mutations.
+- For a multi-statement stage, `pipe.access` with `pipe.publish` remains
+  available. Compare `publish` and `apply` in
+  `python benchmarks/torch_cuda_worker_sort.py` and repeat with `--reverse`.
+  Both use fresh outputs and include caller completion.
 
 ## Measuring interoperability cost
 
