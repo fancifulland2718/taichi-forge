@@ -259,3 +259,94 @@ def test_staged_backward_waits_only_for_overwrite_even_on_late_error(monkeypatch
     torch.testing.assert_close(grad, torch.full_like(t, 2))
     torch.testing.assert_close(out, torch.full_like(t, 3))
     torch.testing.assert_close(t, torch.full_like(t, 4))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_delayed_backward_outlives_all_python_owners():
+    from taichi_forge._lib import core
+
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    a = ti.ndarray(ti.f32, 8192)
+    t = _view(a)
+    t.fill_(3)
+    with torch.cuda.stream(worker), ti.interop.torch_cuda_access(a):
+        x = torch.ones_like(t, requires_grad=True)
+        with ti.interop.torch_cuda_saved_values() as saves:
+            loss = (x * t).sum()
+    del a, t
+    gc.collect()
+    before = core.query_int64("cuda_async_free_calls")
+    with torch.cuda.stream(worker), saves.consume():
+        torch.cuda._sleep(2000000)
+        (grad,) = torch.autograd.grad(loss, x)
+        assert core.query_int64("cuda_async_free_calls") == before
+    assert core.query_int64("cuda_async_free_calls") == before + 1
+    replacement = ti.ndarray(ti.f32, 8192)
+    replacement.fill(-1)
+    torch.testing.assert_close(grad, torch.full_like(grad, 3))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_unknown_effects_and_template_slots():
+    torch = _torch()
+
+    @ti.kernel
+    def update(enabled: ti.template(), a: ti.types.ndarray(ti.f32, 1), b: ti.types.ndarray(ti.f32, 1)):
+        for i in a:
+            if ti.static(enabled):
+                b[i] = a[i]
+
+    @ti.kernel
+    def opaque(a: ti.types.ndarray(ti.f32, 1), b: ti.types.ndarray(ti.f32, 1)):
+        for i in a:
+            ti.simt.block.sync()
+            b[i] = a[i] + ti.random()
+
+    t = torch.ones(256, device="cuda")
+    x = torch.ones_like(t, requires_grad=True)
+    out = torch.empty_like(t)
+    with ti.interop.torch_cuda_saved_values():
+        loss = (x * t).sum()
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        pipe.launch_batch([(update, (True, t, out))])
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            pipe.launch_batch([(update, (True, out, t))])
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            pipe.launch_batch([(opaque, (t, out))])
+    torch.testing.assert_close(out, t)
+    torch.testing.assert_close(torch.autograd.grad(loss, x)[0], t)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_declared_graph_write_or_snapshot():
+    torch = _torch()
+
+    @ti.kernel
+    def overwrite(a: ti.types.ndarray(ti.f32, 1)):
+        for i in a:
+            a[i] = 7
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(overwrite, ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "a", ti.f32, ndim=1))
+    graph = builder.compile()
+    a = ti.ndarray(ti.f32, 64)
+    t = _view(a)
+    x = torch.ones_like(t, requires_grad=True)
+    # A declared write guards entry. This does not intercept graph.run or
+    # assume the graph exposes its stream or actual effects to Torch.
+    for copy in (False, True):
+        t.fill_(2)
+        with ti.interop.torch_cuda_saved_values(snapshot=(a,) if copy else ()) as saves:
+            loss = (x * t).sum()
+        with ti.interop.torch_cuda_pipeline() as pipe:
+            if copy:
+                with pipe.access(writes=(a,)):
+                    graph.run({"a": a})
+            else:
+                with pytest.raises(RuntimeError, match="saved for backward"):
+                    with pipe.access(writes=(a,)):
+                        pytest.fail("conflicting graph write admitted")
+        torch.testing.assert_close(t, torch.full_like(t, 7 if copy else 2))
+        assert saves.snapshot_bytes == (t.nbytes if copy else 0)
+        torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.full_like(x, 2))
