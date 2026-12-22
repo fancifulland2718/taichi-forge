@@ -6201,6 +6201,39 @@ def _snapshot_reads_only(ir, name):
     )
 
 
+def _snapshot_scalar_phases(name, events, prove):
+    """Split an ordered Vulkan scalar only at proven complete definitions.
+
+    A snapshot sees the preceding definition. A current reader (including a
+    possible loop read) keeps that definition live even across a snapshot.
+    A missing proof invalidates the entire split, including earlier phases.
+    """
+    definitions = set()
+    sampled = set()
+    live = set()
+    current = None
+    for kind, dispatch, ir in events:
+        if kind == "define":
+            indices = [i for i, arg in enumerate(dispatch.args) if arg.name == name]
+            if (
+                len(indices) != 1 or id(dispatch) in definitions
+                or ir.opaque or any(not e.runtime_bound for e in ir.effects)
+                or any(effect != "atomic" for effect in ir.side_effects)
+                or {e.resource for e in ir.effects if _effect_publishes_resource(e)} != {name}
+                or not prove(dispatch.kernel, indices)
+            ):
+                return None
+            current = id(dispatch)
+            definitions.add(current)
+        elif current is None:
+            return None
+        elif kind == "observe":
+            sampled.add(current)
+        else:
+            live.add(current)
+    return sampled - live if len(definitions) > 1 else None
+
+
 def _snapshot_only_dispatches(spec, *, fresh=None):
     """Return elidable producers and separately mark fresh private storage.
 
@@ -6227,12 +6260,15 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # invocation's allocation live. Track first use separately from liveness.
     first_use = {}
     non_readers = set()
+    phases = {name: [] for name in private} if vulkan_control and fresh is not None else {}
     uses = {}
     records = []
     for position, node in enumerate(_ordered_submission_nodes(spec.nodes)):
         if isinstance(node, _CompiledObservationGraphNode):
             for name in node.runtime_arg_names:
                 first_snapshot.setdefault(name, position)
+                if name in phases:
+                    phases[name].append(("observe", None, None))
             continue
         if _is_structured_control_node(node):
             # Every possible use keeps the producer live. Only a proved
@@ -6242,6 +6278,9 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             for name in names:
                 if name not in reads:
                     non_readers.add(name)
+                    phases.pop(name, None)
+                elif name in phases:
+                    phases[name].append(("read", None, None))
                 uses[name] = uses.get(name, 0) + 1
             continue
         effects = _snapshot_dispatch_effects(node)
@@ -6250,10 +6289,13 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             for arg in dispatch.args:
                 name = arg.name
                 if name in private:
+                    read = _snapshot_reads_only(ir, name)
                     if name not in first_use:
                         first_use[name] = dispatch
-                    elif first_use[name] is dispatch or not _snapshot_reads_only(ir, name):
+                    elif first_use[name] is dispatch or not read:
                         non_readers.add(name)
+                    if name in phases:
+                        phases[name].append(("read" if read else "define", dispatch, ir))
                 uses[name] = uses.get(name, 0) + 1
 
     # A producer must be the sole remaining use of each destination. Only
@@ -6261,8 +6303,18 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # a control input or a current reader stops propagation.
     needed_by_snapshot = set(first_snapshot)
     candidates = {}
+    # Leave the shared use counts intact. A phase may be omitted, but
+    # cannot vouch for dropping its inputs or validating public bindings.
+    for name in non_readers & phases.keys():
+        optional_phases = _snapshot_scalar_phases(name, phases[name], prove)
+        if optional_phases is not None:
+            fresh.add(name)
+            for key in optional_phases:
+                candidates[key] = {name}
     retained = set()
     for position, dispatch, ir in reversed(records):
+        if id(dispatch) in candidates:
+            continue
         outputs = {e.resource for e in ir.effects if _effect_publishes_resource(e)}
         if (
             outputs and outputs <= private

@@ -998,3 +998,113 @@ def test_unexported_reduction_chain_stays_live_with_optional_sibling(monkeypatch
     if not accumulate:
         instance._exclusive_internal_completion = original
     graph.close()
+
+
+@pytest.mark.parametrize("case", ["middle", "ends", "all", "previous", "alias", "increment", "partial", "effect", "opaque"])
+@test_utils.test(arch=[ti.vulkan], offline_cache=False, debug=False)
+def test_repeated_private_reductions_preserve_each_reader(monkeypatch, case):
+    from dataclasses import replace
+    from taichi_forge.graph import _graph
+
+    @ti.kernel
+    def maybe(value: S, total: S):
+        if value[None] > 0:
+            total[None] = value[None] ** 2
+
+    @ti.kernel
+    def increment(value: S, total: S):
+        total[None] += value[None]
+
+    @ti.kernel
+    def external(value: S, total: S, saved: S):
+        total[None] = value[None] ** 2
+        saved[None] += 1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    builder = ti.graph.GraphBuilder()
+    args = {}
+
+    def port(name, shape=()):
+        args[name] = ti.ndarray(ti.i32, shape=shape)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=len(shape))
+
+    x, counter, limit, predicate = port("x", (2,)), port("counter"), port("limit"), port("predicate")
+    total = builder.private_ndarray("total", ti.i32, ())
+    builder.dispatch(initialize, x, counter)
+    condition, body = builder.create_sequential(), builder.create_sequential()
+    condition.dispatch(evaluate, counter, limit, predicate)
+    body.dispatch(advance, x, counter)
+    builder.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=4,
+                       control_inputs=(counter, limit), carried_state=(x, counter), name="produce")
+    if case == "previous":
+        builder.observe(total, name="previous")
+    builder.dispatch(measure, x, total)
+    builder.observe(total, name="first")
+    if case != "ends":
+        builder.dispatch(squared, total, port("first_square"))
+    if case == "effect":
+        builder.dispatch(external, counter, total, port("effects"))
+        args["effects"].fill(0)
+    elif case == "alias":
+        builder.dispatch(squared, total, total)
+    else:
+        op = {"partial": maybe, "increment": increment}.get(case, squared)
+        builder.dispatch(op, counter, total)
+    builder.observe(total, name="middle")
+    if case in ("ends", "all"):
+        builder.dispatch(squared, total, port("middle_square"))
+    builder.dispatch(stage, counter, x)
+    builder.dispatch(measure, x, total)
+    builder.observe(total, name="last")
+    if case != "ends":
+        builder.dispatch(consume_both, counter, x, total, port("result"))
+    with monkeypatch.context() as patch:
+        if case == "opaque":
+            effects = _graph._snapshot_dispatch_effects
+
+            def unknown(node):
+                return tuple(replace(ir, opaque=True) if any(e.resource == "total" for e in ir.effects) else ir
+                             for ir in effects(node))
+
+            patch.setattr(_graph, "_snapshot_dispatch_effects", unknown)
+        graph = builder.compile()
+    assert graph._slot_local_probes == (case in ("ends", "middle", "all"))
+    assert not graph._optional_snapshot_workspace
+    graph._instance._fixed_runtime_args["total"].fill(9)
+    bound = graph.bind(args)
+    previous = 9
+    held = []
+    for i, n in enumerate((2, 0, 7, 1, 3, 0)):
+        args["limit"].fill(n)
+        depth = min(n, 4)
+        first, last = depth + 1, 2 * depth + 1
+        middle = {"partial": depth ** 2 if depth else first, "increment": first + depth,
+                  "alias": first ** 2}.get(case, depth ** 2)
+        capture = i in (0, 1, 4)
+        ticket = graph.submit(bound if i % 2 else args, observations=capture)
+        ticket.wait()
+        if case != "ends":
+            assert args["first_square"][None] == first ** 2
+            assert args["result"][None] == 11 * depth + last and args["x"][0] == -1
+        if case in ("ends", "all"):
+            assert args["middle_square"][None] == middle ** 2
+        if case == "effect":
+            assert args["effects"][None] == i + 1
+        # A pure segment disappears as a whole, while a mixed segment
+        # keeps its mandatory commands in a shorter payload.
+        skipped = graph._instance._executable.last_skipped
+        skips = sum(node.dispatch_count - (payload.dispatch_count if payload else 0)
+                    for node, payload in dict(skipped).items())
+        assert skips == (0 if capture else {"middle": 1, "ends": 2}.get(case, 0))
+        if not capture and case == "ends":
+            assert any(payload is None for payload in skipped.values())
+            assert any(payload is not None for payload in skipped.values())
+        if capture:
+            expected = dict(first=dict(total=first), middle=dict(total=middle), last=dict(total=last))
+            if case == "previous":
+                expected["previous"] = dict(total=previous)
+            held.append((ticket, expected))
+        previous = last
+    graph.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
