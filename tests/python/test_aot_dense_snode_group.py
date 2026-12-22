@@ -214,7 +214,11 @@ def test_layout_only_dense_groups_match_nested_compiled_trees():
                 _, _, reference, root, _, _ = _soa_tensor_group(n, width)
                 try:
                     with runtime.dense_snode_group(schema.to_json(), {"N": n, "D": width}) as group:
-                        assert group.layout["nodes"] == _compiled_nodes(root)
+                        expected = {"version": 1, "root_size": root.cell_size_bytes, "nodes": _compiled_nodes(root)}
+                        assert group.layout == expected
+                        assert group._memory.layout.document == json.dumps(
+                            expected, sort_keys=True, separators=(",", ":")
+                        ).encode()
                         assert group.nbytes == root.cell_size_bytes
                 finally:
                     reference.destroy()

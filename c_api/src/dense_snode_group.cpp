@@ -32,21 +32,35 @@ struct GroupAllocation {
 
 #endif
 
-struct LayoutNode {
-  int parent{-1};
-  int type{0};
-  std::string dtype;
-  std::vector<int> shape;
-  std::size_t cell_size{0};
-  std::size_t offset{0};
-  TI_IO_DEF(parent, type, dtype, shape, cell_size, offset);
-};
-struct Layout {
-  int version{1};
-  std::size_t root_size{0};
-  std::vector<LayoutNode> nodes;
-  TI_IO_DEF(version, root_size, nodes);
-};
+// Emit layout v1 in preorder, keeping the canonical key order without
+// materializing a second tree of nodes and JSON objects on every resize.
+void append_layout_node(std::string &out,
+                        const SNode &node,
+                        int parent,
+                        int &next_index) {
+  const int index = next_index++;
+  if (index)
+    out += ',';
+  out += R"({"cell_size":)";
+  out += std::to_string(node.cell_size_bytes);
+  out += R"(,"dtype":)";
+  out += liong::json::print(liong::json::serialize(node.dt->to_string()));
+  out += R"(,"offset":)";
+  out += std::to_string(node.offset_bytes_in_parent_cell);
+  out += R"(,"parent":)";
+  out += std::to_string(parent);
+  out += R"(,"shape":[)";
+  for (int axis = 0; axis < node.num_active_indices; ++axis) {
+    if (axis)
+      out += ',';
+    out += std::to_string(node.shape_along_axis(axis));
+  }
+  out += R"(],"type":)";
+  out += std::to_string(static_cast<int>(node.type));
+  out += '}';
+  for (const auto &child : node.ch)
+    append_layout_node(out, *child, index, next_index);
+}
 
 }  // namespace
 
@@ -157,34 +171,16 @@ TiMemory Runtime::create_dense_snode_group(const std::string &schema_json,
         schema->instantiate_projected(extents, compiled->recipe_nodes);
     if (!extents.empty())
       compiled->schema = std::move(schema);
-    Layout layout;
-    layout.root_size = compile_dense_snode_layout(*compiled->root);
-    std::vector<SNode *> nodes;
-    std::vector<int> parents;
-    std::function<void(SNode &, int)> collect = [&](SNode &node, int parent) {
-      const auto index = static_cast<int>(nodes.size());
-      nodes.push_back(&node);
-      parents.push_back(parent);
-      for (auto &child : node.ch)
-        collect(*child, index);
-    };
-    collect(*compiled->root, -1);
-    if (!layout.root_size)
+    compiled->root_size = compile_dense_snode_layout(*compiled->root);
+    if (!compiled->root_size)
       throw std::invalid_argument("Dense group requires nonempty storage");
-    for (std::size_t i = 0; i < nodes.size(); ++i) {
-      const auto &node = *nodes[i];
-      LayoutNode entry;
-      entry.parent = parents[i];
-      entry.type = static_cast<int>(node.type);
-      entry.dtype = node.dt->to_string();
-      for (int axis = 0; axis < node.num_active_indices; ++axis)
-        entry.shape.push_back(node.shape_along_axis(axis));
-      entry.cell_size = node.cell_size_bytes;
-      entry.offset = node.offset_bytes_in_parent_cell;
-      layout.nodes.push_back(std::move(entry));
-    }
-    compiled->layout = liong::json::print(liong::json::serialize(layout));
-    compiled->root_size = layout.root_size;
+    auto &layout = compiled->layout;
+    layout = R"({"nodes":[)";
+    int next_index = 0;
+    append_layout_node(layout, *compiled->root, -1, next_index);
+    layout += R"(],"root_size":)";
+    layout += std::to_string(compiled->root_size);
+    layout += R"(,"version":1})";
     group->compiled = std::move(compiled);
   }
   const auto size = group->compiled->root_size;
