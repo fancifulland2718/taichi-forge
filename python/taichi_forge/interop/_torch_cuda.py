@@ -115,7 +115,7 @@ def _streams():
 
 
 @contextmanager
-def _handoff(source, target, *, drain_on_return_error=False):
+def _handoff(source, target):
     # Queue the return edge even if a later command fails after submission.
     if source.cuda_stream == target.cuda_stream:
         yield
@@ -129,8 +129,7 @@ def _handoff(source, target, *, drain_on_return_error=False):
         except BaseException:
             # The caller may retry or retire native storage as soon as
             # the enclosing access or pipeline releases its guards.
-            if drain_on_return_error:
-                target.synchronize()
+            target.synchronize()
             raise
 
 
@@ -252,8 +251,9 @@ class _TorchCudaWorkers:
                     try:
                         event = stream.record_event()
                     except BaseException:
-                        if native:
-                            stream.synchronize()
+                        # The caller can reuse Torch storage on exit too.
+                        # No event covers this last submission.
+                        stream.synchronize()
                         raise
                     if caller_edge:
                         self._events[stream.cuda_stream] = event
@@ -506,11 +506,13 @@ class _TorchCudaWorkers:
                 self._owner.wait_event(event)
         except BaseException:
             # A failed final return cannot be retried once the group closes.
-            # Drain outstanding native reads before dropping the last lease.
-            if any(call.native for call in self._calls):
-                pending = self._events if self._owner == self._default else self._native_events
-                for event in pending.values():
-                    event.synchronize()
+            # Cover both recipients before dropping reservations. On a
+            # shared worker the latest caller event also covers the last
+            # native access. Never sample an unrelated live stream tail.
+            pending = self._native_events.copy()
+            pending.update(self._events)
+            for event in pending.values():
+                event.synchronize()
             raise
         finally:
             self._native_events.clear()
@@ -885,7 +887,7 @@ def _readback(sources, pipeline):
         host = torch.empty(sum(sizes), device="cpu", dtype=dtype, pin_memory=True)
         event = None
         if pipeline is None:
-            order = _handoff(default, current, drain_on_return_error=True) if native else nullcontext()
+            order = _handoff(default, current) if native else nullcontext()
         else:
             # The single-source transfer is also the pipeline's last read.
             # A packed transfer has a separate, earlier last use.
@@ -2028,7 +2030,7 @@ def torch_cuda_pipeline(*, allow_strided=False, share=None):
         if not isinstance(share, _TorchCudaPipeline):
             raise TypeError("Expected an open Torch CUDA pipeline to share ordering")
         share._check_submission()
-    with _handoff(owner, default, drain_on_return_error=True):
+    with _handoff(owner, default):
         pipeline = _TorchCudaPipeline(owner, default, allow_strided, share)
         try:
             yield pipeline
