@@ -434,3 +434,59 @@ def test_latest_packet_retries_decode_without_copying_or_losing_wide_values(monk
     assert graph.poll_observations() is None
     assert arena.stats["materializations"] == 1 and arena.stats["host_readback_bytes"] == 28
     graph.close()
+
+
+@pytest.mark.parametrize("policy", ["requested", "latest"])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_exact_pressure_preserves_one_complete_display_across_slot_reuse(monkeypatch, policy):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+
+    @ti.kernel
+    def advance(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=0)
+    y = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "y", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(advance, x)
+    builder.observe(x, name="before")
+    builder.dispatch(advance, y)
+    builder.observe(x, y, name="after")
+    graph = builder.compile()
+    value = ti.ndarray(ti.i32, shape=())
+    value.fill(0)
+    bound = graph.bind({"x": value, "y": value})
+
+    def snapshot(step):
+        return {"before": {"x": 2 * step - 1}, "after": {"x": 2 * step, "y": 2 * step}}
+
+    for _ in range(2):
+        if policy == "requested":
+            assert graph.request_observation()
+        display = graph.submit(bound, observations=policy)
+    first = graph.submit(bound)
+    first.wait()
+    baseline = graph.execution_stats().memory
+    assert baseline.observation_materializations == 0
+    second = graph.submit(bound)
+    second.wait()
+    full = graph.execution_stats().memory
+    assert full.observation_materializations == 1
+    assert full.persistent_observation_bytes == baseline.persistent_observation_bytes + 12
+    assert graph.request_observation()
+    graph.submit(bound, observations="requested").wait()
+    assert graph.latest_observation_stats() == dict(
+        submitted=3, idle=0, pending=1, skipped=1, delivered=0, superseded=1, request_pending=True,
+    )
+    sample = graph.poll_observations()
+    assert sample.sequence == display.sequence and sample.index == 2
+    assert sample.workspace_lane == display.workspace_lane and sample.values == snapshot(2)
+    assert graph.poll_observations() is None
+    assert graph.execution_stats().memory.persistent_observation_bytes == baseline.persistent_observation_bytes
+    assert second.observations() == snapshot(4)
+    resumed = graph.submit(bound, observations="requested")
+    resumed.wait()
+    assert graph.poll_observations().values == snapshot(6)
+    assert first.observations() == snapshot(3)
+    assert graph.execution_stats().memory.observation_host_readback_bytes == 48
+    graph.close()

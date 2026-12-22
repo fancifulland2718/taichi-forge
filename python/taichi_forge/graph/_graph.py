@@ -685,17 +685,28 @@ class _LatestObservations:
         self.request_pending = False
 
     def _prune(self):
-        self.pending = [item for item in self.pending if not item[-1]._released]
+        # An exact writer can free the device slot without superseding
+        # the last display. Only a successful newer capture replaces it.
+        self.pending = [
+            item for item in self.pending
+            if not item[-1]._released or item[-1].retained_display
+        ]
+
+    @property
+    def packet_bytes(self):
+        return sum(len(state._result) for *_, state in self.pending if state._result is not None)
 
     def publish(self, state, completion, lane, *, idle):
         self.submitted += 1
         if idle:
             self.idle += 1
             return
+        if state is not None and self.pending:
+            self.pending[-1][-1].newest = False
         self._prune()
         if state is not None:
             self.request_pending = False
-            state.latest = True
+            state.latest = state.newest = True
             self.captured += 1
             self.pending.append((self.submitted, completion.sequence, lane, state))
 
@@ -734,7 +745,7 @@ class _GraphObservationState:
         self._attached = False
         self._tail_readback_attached = False
         self._result = None
-        self.latest = False
+        self.latest = self.newest = False
         self._discarded = False
         self._released = False
         self._lock = threading.Lock()
@@ -823,10 +834,14 @@ class _GraphObservationState:
         if release:
             self._arena._release(self._slot, self)
 
+    @property
+    def retained_display(self):
+        return self.newest and self._result is not None
+
     def ready(self):
         with self._lock:
             return self._attached and (
-                self._completion is None or self._completion.done()
+                self._result is not None or self._completion is None or self._completion.done()
             )
 
     def try_reclaim(self):
@@ -842,11 +857,13 @@ class _GraphObservationState:
         self._arena._release(self._slot, self)
         return True
 
-    def make_reusable(self):
+    def make_reusable(self, *, preserve_display=False):
         with self._lock:
             if self._released:
                 return
-            if self._discarded or self.latest:
+            # Ring pressure already requires this completion. Keep at most
+            # one Graph-owned packet, never copy an obsolete or closing one.
+            if self._discarded or (self.latest and not (preserve_display and self.newest)):
                 self._wait_locked()
             else:
                 self._read_locked()
@@ -1037,7 +1054,8 @@ class _GraphObservationArena:
                 if not any(state.try_reclaim() for state in sorted(states, key=lambda item: item.sequence)):
                     return None
             else:
-                min(states, key=lambda item: item.sequence).make_reusable()
+                oldest = min(states, key=lambda item: item.sequence)
+                oldest.make_reusable(preserve_display=True)
 
     def retire_latest(self):
         # No future acquire or poll will break these slot/state cycles. Drain
@@ -22262,6 +22280,7 @@ class Graph:
                         "persistent_bytes"
                     ]
                 )
+                observation_staging_bytes += self._latest_samples.packet_bytes
             provider_memory = (
                 self._spec.provider_memory_reports() if self._spec is not None else ()
             )
