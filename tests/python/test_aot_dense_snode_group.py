@@ -795,6 +795,11 @@ def test_plan_reuses_offset_views_without_merging_shapes_or_instances(tmp_path):
         a, x, old = prepare(7)
         b, y, new = prepare(11)
         with old, new:
+            # The first two dispatches validate the same handle. A later
+            # projection must still fit its own retained storage window.
+            too_long = NdArray(x._memory, x.dtype, x._code, (8,), ())
+            with pytest.raises(AotError, match="smaller than its declared shape"):
+                module.prepare_execution(plan, {"all": x, "prefix": too_long})
             bad = ExecutionPlan([step("x"), step("x"), step("x", "incompatible")])
             with pytest.raises(AotError, match="dtype or shape"):
                 module.prepare_execution(bad, {"x": x})

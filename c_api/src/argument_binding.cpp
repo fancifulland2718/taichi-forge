@@ -162,14 +162,19 @@ capi::NdArrayStorageLayout array_storage_layout(const TiNdArray &array) {
   return {bytes, element_bytes, static_cast<uint32_t>(scalar_bytes)};
 }
 
-uint64_t validate_array_storage(Runtime &runtime,
-                                const TiNdArray &array,
-                                uint64_t *element_bytes = nullptr,
-                                bool shader_storage = false,
-                                bool prepared_external_access = false) {
+// A storage snapshot belongs to this argument of this binding only. Never
+// use it to admit a later argument, a new owner, or a different projection.
+struct CheckedArray {
+  Runtime::MemoryAllocation memory;
+  capi::NdArrayStorageLayout layout;
+};
+
+CheckedArray validate_array_storage(Runtime &runtime,
+                                    const TiNdArray &array,
+                                    bool shader_storage,
+                                    bool prepared_external_access = false) {
   const auto layout = array_storage_layout(array);
-  const auto memory =
-      runtime.get_memory(array.memory, prepared_external_access);
+  auto memory = runtime.get_memory(array.memory, prepared_external_access);
   if (shader_storage)
     taichi::lang::validate_native_shader_storage(runtime.arch, memory.allocation);
   if (memory.size < layout.bytes)
@@ -188,17 +193,15 @@ uint64_t validate_array_storage(Runtime &runtime,
         uint64_t(analysis.properties.reachable_end) > memory.size)
       throw MemoryBindingError("Strided ndarray exceeds its retained storage window");
   }
-  if (element_bytes)
-    *element_bytes = layout.element_bytes;
-  return layout.bytes;
+  return {std::move(memory), layout};
 }
 
-void validate_kernel_array(Runtime &runtime,
-                           taichi::lang::aot::Kernel &kernel,
-                           const std::string &export_name,
-                           uint32_t index,
-                           const TiNdArray &array,
-                           bool prepared_external_access = false) {
+CheckedArray validate_kernel_array(Runtime &runtime,
+                                   taichi::lang::aot::Kernel &kernel,
+                                   const std::string &export_name,
+                                   uint32_t index,
+                                   const TiNdArray &array,
+                                   bool prepared_external_access = false) {
   using namespace taichi::lang;
   auto parameter = kernel.nested_parameters.find({int(index)});
   if (parameter == kernel.nested_parameters.end() ||
@@ -206,9 +209,9 @@ void validate_kernel_array(Runtime &runtime,
     throw MemoryBindingError(
         "Ndarray argument does not match the exported ABI");
   }
-  validate_array_storage(runtime, array, nullptr, true,
-                         prepared_external_access);
-  if (runtime.get_memory(array.memory, prepared_external_access).dense_layout) {
+  auto checked =
+      validate_array_storage(runtime, array, true, prepared_external_access);
+  if (checked.memory.dense_layout) {
     auto *deferred = dynamic_cast<capi::DeferredArrayLayouts *>(&kernel);
     const auto &arrays = kernel.runtime_affine_arrays;
     const auto &path = parameter->first;
@@ -241,6 +244,7 @@ void validate_kernel_array(Runtime &runtime,
         fmt::join(array.elem_shape.dims,
                   array.elem_shape.dims + array.elem_shape.dim_count, ", ")));
   }
+  return checked;
 }
 
 bool validate_gradient_pair(const TiArgument &argument,
@@ -356,7 +360,7 @@ void validate_kernel_ndarray_binding(Runtime &runtime,
   if (!validate_gradient_parameter(parameter->second, &argument, gradient))
     throw MemoryBindingError("Missing or incompatible ArgPack ndarray gradient");
   if (gradient)
-    validate_array_storage(runtime, *gradient, nullptr, true);
+    validate_array_storage(runtime, *gradient, true);
 }
 
 taichi::lang::DataType ndarray_scalar_type(TiDataType type) {
@@ -367,8 +371,11 @@ uint64_t validated_ndarray_bytes(Runtime &runtime,
                                  const TiNdArray &array,
                                  uint64_t *element_bytes,
                                  bool prepared_external_access) {
-  return validate_array_storage(runtime, array, element_bytes, false,
-                                prepared_external_access);
+  const auto checked =
+      validate_array_storage(runtime, array, false, prepared_external_access);
+  if (element_bytes)
+    *element_bytes = checked.layout.element_bytes;
+  return checked.layout.bytes;
 }
 
 NdArrayStorageLayout ndarray_storage_layout(const TiNdArray &array) {
@@ -739,18 +746,6 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
       continue;
     }
     const auto &arg = args[i];
-    if (arg.type == TI_ARGUMENT_TYPE_NDARRAY) {
-      if (!kernel_binding.layouts.count(i))
-        validate_kernel_array(runtime2, *ti_kernel, kernel_binding.export_name,
-                              i, arg.value.ndarray,
-                              prepared_external_access);
-      result->memories.push_back(arg.value.ndarray.memory);
-      if (gradient_args[i]) {
-        validate_array_storage(runtime2, *gradient_args[i], nullptr, true,
-                               prepared_external_access);
-        result->memories.push_back(gradient_args[i]->memory);
-      }
-    }
     switch (arg.type) {
       case TI_ARGUMENT_TYPE_SCALAR: {
         if (!with_scalar_value(arg.value.scalar, [&](auto value) {
@@ -786,19 +781,27 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
         break;
       }
       case TI_ARGUMENT_TYPE_NDARRAY: {
-        TI_CAPI_ARGUMENT_NULL_RV(args[i].value.ndarray.memory);
-
         const TiNdArray &ndarray = arg.value.ndarray;
-
-        const auto memory =
-            runtime2.get_memory(ndarray.memory, prepared_external_access);
+        // Structure bindings already passed their own ABI validation. Only
+        // scalar/tensor arrays carry the corresponding logical byte layout.
+        const bool structure = kernel_binding.layouts.count(i) != 0;
+        const auto checked = structure
+            ? CheckedArray{runtime2.get_memory(ndarray.memory,
+                                               prepared_external_access), {}}
+            : validate_kernel_array(runtime2, *ti_kernel,
+                                    kernel_binding.export_name, i, ndarray,
+                                    prepared_external_access);
+        TI_CAPI_ARGUMENT_NULL_RV(args[i].value.ndarray.memory);
+        const auto &memory = checked.memory;
+        result->memories.push_back(ndarray.memory);
         if (memory.local_tensor_workspace && !gradient_args[i])
           result->private_workspaces.push_back(i);
-        const auto gradient_memory =
-            gradient_args[i]
-                ? std::optional{runtime2.get_memory(gradient_args[i]->memory,
-                                                    prepared_external_access)}
-                : std::nullopt;
+        std::optional<Runtime::MemoryAllocation> gradient_memory;
+        if (gradient_args[i]) {
+          gradient_memory = validate_array_storage(
+              runtime2, *gradient_args[i], true, prepared_external_access).memory;
+          result->memories.push_back(gradient_args[i]->memory);
+        }
         if (memory.dense_layout || (gradient_memory && gradient_memory->dense_layout)) {
           if (gradient_args[i])
             throw MemoryBindingError("Strided storage view gradients are not qualified");
@@ -806,7 +809,8 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
         if (memory.dense_layout || memory.byte_offset ||
             (gradient_memory && gradient_memory->byte_offset)) {
           namespace storage = taichi::lang::storage;
-          const auto layout = ndarray_storage_layout(ndarray);
+          const auto layout =
+              structure ? ndarray_storage_layout(ndarray) : checked.layout;
           const auto &descriptor =
               bind_dense_view(*result, views, ndarray, memory, layout);
           storage::ResolvedDenseBinding resolved;
@@ -1166,7 +1170,7 @@ std::unique_ptr<BoundGraphArguments> bind_graph_arguments(
             "Offset views require a kernel or complete execution plan; "
             "legacy AOT Graph arguments cannot represent the offset");
       if (!graph_binding.layouts.count(arg.name)) {
-        validate_array_storage(runtime2, array, nullptr, true);
+        validate_array_storage(runtime2, array, true);
         const auto found = graph.args.find(arg.name);
         if (found == graph.args.end() ||
             found->second.tag != taichi::lang::aot::ArgKind::kNdarray ||
@@ -1184,7 +1188,7 @@ std::unique_ptr<BoundGraphArguments> bind_graph_arguments(
       result->memories.push_back(array.memory);
       const auto grad = gradient_args.find(arg.name);
       if (grad != gradient_args.end()) {
-        validate_array_storage(runtime2, *grad->second, nullptr, true);
+        validate_array_storage(runtime2, *grad->second, true);
         const auto gradient_memory = runtime2.get_memory(grad->second->memory);
         if (gradient_memory.byte_offset || gradient_memory.dense_layout)
           throw MemoryBindingError(
