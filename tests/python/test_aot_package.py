@@ -37101,7 +37101,7 @@ class Meter:
     else:
         meter.write_text(baseline.replace("value = self.left", "value = self.right"))
     edited = export("edited", cache)
-    action, target = ("rebuilt_kernel", "meter.Meter.read") if public_variants else ("rebuilt_public_root", "meter")
+    action, target = "rebuilt_kernel", "meter.Meter.read"
     if helper:
         name = "controls.Controls.evaluate" if helper == "inherited" else "meter.Meter.evaluate"
         action, target = "rebuilt_helpers", [name]

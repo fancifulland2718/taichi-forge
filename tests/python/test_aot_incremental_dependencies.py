@@ -201,6 +201,76 @@ def translate(x):
     assert build("edited", 15) == build("fresh", 15)
 
 
+def test_imported_method_adds_a_field_without_recompiling_its_module(tmp_path, monkeypatch, capfd):
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
+
+    source = tmp_path / "src"
+    source.mkdir()
+    monkeypatch.syspath_prepend(str(source))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    device = source / "shared_meter.py"
+    roots = ("meter_left", "meter_right")
+    for root in roots:
+        (source / (root + ".py")).write_text("from shared_meter import Meter\n")
+    for name in (*roots, device.stem):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    def build(label, read_bias, cache):
+        device.write_text(f"""import taichi_forge as ti
+@ti.data_oriented
+class Meter:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.bias = scope.field(ti.i32, shape=())
+        scope.out = scope.field(ti.i32, shape=())
+
+    @ti.kernel
+    def apply(self):
+        self.out[None] = 3{" + self.bias[None]" if read_bias else ""}
+
+    @ti.kernel
+    def read(self) -> ti.i32:
+        return self.out[None]
+""")
+        out = tmp_path / label
+        try:
+            modules = [importlib.import_module(name) for name in roots]
+            ti.aot.export_package(modules, out, arch=["x64"], source_root=source,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            for name in (*roots, device.stem):
+                sys.modules.pop(name, None)
+        return {f.relative_to(out): f.read_bytes() for f in out.rglob("*") if f.is_file()}
+
+    cache = tmp_path / "cache"
+    build("base", False, cache)
+    capfd.readouterr()
+    edited = build("edited", True, cache)
+    log = capfd.readouterr().err
+    assert log.count("[AOT incremental] build selected definitions") == 1
+    assert "entry scope insufficient" not in log
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["rebuilt_kernel"] == "shared_meter.Meter.apply"
+    assert stats["unified_root_emissions"] == stats["entry_projection_records"] == 1
+    assert edited == build("clean", True, tmp_path / "independent")
+    after = open_indexed_library(tmp_path / "edited")
+    before = open_indexed_library(tmp_path / "base")
+    assert before.implementations("shared_meter.Meter.read") == after.implementations("shared_meter.Meter.read")
+    with Runtime("cpu") as rt, load_package(rt, tmp_path / "edited") as package:
+        first, second = (package.module(name).Meter() for name in roots)
+        first.bias[None], second.bias[None] = 4, 8
+        first.apply()
+        second.apply()
+        assert (first.read(), second.read()) == (7, 11)
+        bias = first.bias
+        del first.bias
+        with pytest.raises(AttributeError, match="bias"):
+            first.apply()
+        first.bias = bias
+        first.apply()
+        assert (first.read(), second.read()) == (7, 11)
+
+
 def test_device_helper_extraction_and_rename_update_only_bound_callers(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot import Runtime, load_package
 

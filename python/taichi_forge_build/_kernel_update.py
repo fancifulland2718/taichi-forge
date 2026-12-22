@@ -563,8 +563,14 @@ def rebuild(work, request, recovery):
                     except SliceUnavailable:
                         replace_family = True
                 if replace_family:
-                    if (sealed or not helpers or kernels or selected_templates or request.get("interface_edits")
-                            or not request.get("body_only", True)):
+                    # A new capture can change the ABI of an ordinary method.
+                    # Replace its complete registration instead of pairing
+                    # different captures or compiling the enclosing module.
+                    direct = (not request.get("helpers") and len(kernels) == 1 and set(actions) == edited
+                              and not revisit and not rejected_origins and not current_deps["missing"]
+                              and not selection.get("replay"))
+                    if (sealed or not (direct or helpers and not kernels) or selected_templates
+                            or request.get("interface_edits") or not request.get("body_only", True)):
                         raise SliceUnavailable("Changed binding outside an ordinary method family")
                     # The ordinary producer just built every selected method, including
                     # its rejected configurations. A change in their partition can
@@ -576,7 +582,13 @@ def rebuild(work, request, recovery):
                     receivers = {n for row in part.manifest["entries"].values() for n in row["definitions"]}
                     public = [r for r in old.manifest["module_roots"]
                               if all(_root_update.belongs(n, r) for n in receivers)]
-                    if changes:
+                    if direct:
+                        # The declaring module may be imported by several
+                        # public roots. Require exactly the edited receiver.
+                        if receivers != edited:
+                            raise SliceUnavailable("Changed concrete receivers for the edited method")
+                        public = changed_modules
+                    elif changes:
                         if any(not current_deps["users"].get(n) for n in changes["added"]):
                             raise SliceUnavailable("New helper without a captured caller")
                         family_definitions.update(changes["added"])
