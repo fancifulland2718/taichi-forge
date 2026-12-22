@@ -48,5 +48,14 @@ def test_inline_ir_bound_requires_a_device_operand_and_resolved_operations():
     assert not eligible("ops.min(x, y, 1.0)")
     assert not eligible("ops.min(x, y=y)")
     assert not eligible("x.min(x, y)")
+    def local(body):
+        fn = ast.parse("def f(x, y): " + body).body[0]
+        return _parameter_bound(source, fn.body[-1].value, {"x", "y"}, fn.body[:-1])
+
+    assert local("t = x * 0.5; u = t + y; return ops.min(u, 1.0)")
+    assert not local("t = x * 0.5; return y")
+    assert not local("t = x; t = y; return t + x")
+    assert not local("t = x * gain; return t + y")
+    assert not local("t = x[0]; return t + y")
     scope["lower"] = min
     assert not eligible("ops.min(lower(x, 0.0), y)")

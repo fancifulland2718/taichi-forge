@@ -305,6 +305,64 @@ def test_declaration_formula_keeps_operand_kinds_and_requires_real_intrinsics():
         assert key(other) is None
 
 
+def test_local_arithmetic_uses_the_same_typed_slots_for_literals_and_fields(tmp_path, monkeypatch, capfd):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    path = src / "damping.py"
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+    source = """import taichi_forge as ti
+@ti.func
+def damp(x):
+    scaled = x * COEFFICIENT
+    return ti.min(1.0, ti.max(scaled, 0.0))
+
+@ti.data_oriented
+class Body:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.velocity = scope.field(ti.f64, shape=())
+        scope.previous = scope.field(ti.f32, shape=())
+
+    @ti.kernel
+    def step(self, x: ti.f64):
+        self.velocity[None] = damp(self.velocity[None]) + x
+
+    @ti.kernel
+    def observe(self) -> ti.f64:
+        return damp(self.velocity[None]) + damp(self.previous[None]) + damp(0.5)
+"""
+    for label, scale in (("seed", 0.5), ("edit", 0.25), ("cold", 0.25), ("restore", 0.5)):
+        path.write_text(source.replace("COEFFICIENT", str(scale)))
+        cache = tmp_path / ("fresh" if label == "cold" else "cache")
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        log = capfd.readouterr().err
+        if label in ("edit", "restore"):
+            assert "run producer worker" not in log
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["value_function_emissions"] == 2
+            assert stats["unified_root_emissions"] == 0
+            assert (dest / "host/damping.py").read_bytes() == (tmp_path / "seed/host/damping.py").read_bytes()
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            body = package.host.Body()
+            x = 1.0 + 2.0 ** -40
+            body.velocity[None], body.previous[None] = x, 2.0
+            body.step(0.125)
+            assert body.observe() == scale * (scale * x + 0.125) + 2.5 * scale
+            body.velocity[None], body.previous[None] = -1.0, 8.0
+            assert body.observe() == 1.0 + 0.5 * scale
+    for name in ("package.json", "code.tcm"):
+        assert (tmp_path / "seed" / name).read_bytes() == (tmp_path / "restore" / name).read_bytes()
+
+
 @pytest.mark.parametrize("literal", [0.5, 1])
 def test_mixed_inline_caller_supplies_only_its_observed_value_abi(tmp_path, monkeypatch, capfd, literal):
     from taichi_forge_runtime.aot import Runtime, load_package
