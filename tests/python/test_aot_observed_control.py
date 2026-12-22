@@ -110,3 +110,45 @@ def test_observed_policy_validates_and_measures_the_actual_batch(tmp_path, monke
         changed_name = _observations._trial_name("step", base, changed)
         with pytest.raises(ValueError, match="changed the payload"):
             _observations._trial_plan(loaded, "step", base, ["execution:" + changed_name])
+
+
+@pytest.mark.parametrize("reader", (False, True))
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_masked_payload_preserves_held_result_and_resumes_pending_request(tmp_path, monkeypatch, reader):
+    from tests.python.test_graph_control_probes import build as probe
+
+    require_routes()
+    graph, args = probe(adaptive=True, mixed=True, current_reader=reader, derived=True)
+    module = ti.aot.Module()
+    module.add_observed_graph("step", graph)
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        state = {key: runtime.ndarray("i32", value.shape) for key, value in args.items()}
+        with loaded.prepare_observed_graph("step", state, capacity=1) as run:
+            assert run._policy is not None
+            # Start with a trial batch independently of the host clock.
+            monkeypatch.setattr(run._policy, "_order", (True,) + run._policy._order[1:])
+            state["limit"].fill(2)
+            held = run.submit(observations=True)
+            held.wait()
+            run.request_observation()
+            run.request_observation()
+            for limit in (0, 7, 1):
+                state["limit"].fill(limit)
+                tail = run.submit(observations="requested")
+                if limit == 1:
+                    assert run.read(held) == {"sample.score": 25, "sample.counter": 2}
+                    if runtime._observation_pins:
+                        assert run._alternate in runtime._pending
+                tail.wait()
+                depth = min(4, limit)
+                assert state["result"].to_numpy().item() == 11 * depth + (2 * depth + 1 if reader else 0)
+                assert state["saved"].to_numpy().item() == depth + 1
+                assert state["x"].to_numpy().tolist() == [-1, -3]
+            assert run.info["requested"] and run._alternate.info["launches"] == 3
+            held.release()
+            with run.submit(observations="requested") as resumed:
+                assert run.read(resumed) == {"sample.score": 9, "sample.counter": 1}
+                assert not run.info["requested"]
+        assert not runtime._observation_pins

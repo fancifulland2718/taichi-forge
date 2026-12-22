@@ -210,6 +210,37 @@ Use `--defer` to omit the initial wait or `--expose` to exercise ordered reads.
 Compare pending counts before and after the read and include the final wait
 when measuring throughput.
 
+### Comparing CUDA loops in an observed AOT graph
+
+When the loop already permits `masked_execution=True`, keep the default
+chunk size and `lowering_mode="auto"`. Use `add_observed_graph` and
+`prepare_observed_graph` as above. No training run or second graph is needed.
+The ordinary payload and capture remain usable on their own.
+
+For one eligible flat CUDA loop (1–16 iterations, up to 64 condition and
+body dispatches across the budget), the exporter can also include a private
+payload plan with gated copies of the body and tail condition kernels. The
+standalone runtime prepares one extra frame per binding. All samples still
+use the original capture plan and slots. Fixed recipes, selected device
+range dispatches, borrowed runtimes and Vulkan keep their existing routes.
+An unsupported or out-of-memory alternate preparation leaves the original
+path available. Errors after submission propagate without replay.
+
+Keep normal batch waits. The [same policy as JIT](graph_runtime_optimization.en.md)
+compares submission through completion for matching batches of 4–128 steps,
+including capture positions. Each invocation runs once. Waits on older
+tickets do not close the current batch. The comparison excludes later host
+consumption, so include readback and preparation when evaluating total cost.
+A masked graph schedules tasks even after early exit. Short jobs may finish
+sooner with the default `masked_execution=False`.
+
+To compare, export the frontier benchmark with and without `--compare`
+to separate directories. Consume each with `--schedule mixed --batches 120`.
+Repeat with `--reverse` to prepare the hand control first. Use `--schedule shift`
+for long, empty and mixed phases on the same binding. The `masked` benchmark
+case is hand unrolling with guarded kernels. The automatic alternative gates
+the full physical loop, preserving condition effects and its terminal predicate.
+
 ## Native graph boundary
 
 Native graph support is intentionally narrow:
