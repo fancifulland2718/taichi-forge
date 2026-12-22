@@ -14067,6 +14067,7 @@ class _CudaWhileSubmissionRegion:
             self.prefix_count, self.suffix_count, control.condition_dispatch_count, True,
         ):
             control._last_report = None
+            self.policy.shared_prepared = True
             self.last_combined = self.last_masked = True
             return True
         # A declined capture launched nothing. Never catch and retry
@@ -14084,7 +14085,8 @@ class _CudaWhileSubmissionRegion:
             config = context.compile_config()
             args = context.flattened_args(self.runtime_arg_names)
             bounds = predicate, control.max_iterations, self.prefix_count, self.suffix_count
-            if self.policy is not None and self.policy.active:
+            adaptive = self.policy is not None and self.policy.active
+            if adaptive:
                 submitted = self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
                     config, args, control._native_region_jit_cache, *bounds,
                     control.condition_dispatch_count, False,
@@ -14094,6 +14096,13 @@ class _CudaWhileSubmissionRegion:
                     config, args, control._native_region_jit_cache, *bounds
                 )
             if submitted:
+                if adaptive:
+                    self.policy.shared_prepared = True
+                elif self.policy is not None and not self.policy.disabled and not self.policy.shared_prepared:
+                    # Replaying this ordinary capture through the adaptive
+                    # entry would leave the gated kernels cold until trial.
+                    # Keep the existing registration for this graph instead.
+                    self.policy.interrupt(disable=True)
                 control._last_report = None
                 self.last_combined = True
                 return

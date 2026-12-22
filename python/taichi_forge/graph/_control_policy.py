@@ -22,6 +22,7 @@ class ControlPolicy:
         self._serial = 0
         self._binding = None
         self.disabled = False
+        self.shared_prepared = False
         self.decisions = 0
         self.masked_batches = 0
         self._reset()

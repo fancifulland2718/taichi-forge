@@ -311,3 +311,36 @@ def test_nonadaptive_first_capture_keeps_ordinary_registration(fixed):
     assert registrations(graph) == [(True, False)] * 5
     assert args["checks"][None] == 3
     graph.close()
+
+
+@pytest.mark.parametrize("bound_first", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_dictionary_capture_before_or_after_shared_preparation(bound_first, monkeypatch):
+    require_routes()
+    graph, args = build()
+    bound = graph.bind(args)
+    args["limit"].fill(2)
+    policy = graph._control_policy
+    if bound_first:
+        graph.submit(bound, observations=False).wait()
+    graph.submit(args, observations=False).wait()
+    assert policy.disabled == (not bound_first)
+    expected = registrations(graph)
+    begin = policy.begin
+
+    def trial(*a):
+        assert bound_first
+        serial = begin(*a)
+        policy.masked = True
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+    for _ in range(4):
+        ticket = graph.submit(bound, observations=False)
+    ticket.wait()
+    assert registrations(graph) == expected
+    assert graph.execution_stats().segments[1].last_path.startswith("cuda_masked_") == bound_first
+    assert args["starts"][None] == 5 + bound_first
+    assert args["checks"][None] == 3 * (5 + bound_first)
+    assert args["total"][None] == 2 * (5 + bound_first)
+    graph.close()
