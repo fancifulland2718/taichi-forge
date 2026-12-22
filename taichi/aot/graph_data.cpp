@@ -6856,6 +6856,19 @@ bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
     CompiledGraphJITCache &cache,
     Ndarray *predicate,
     int max_iterations,
+    bool continue_while_nonzero) const {
+  return jit_run_bounded_cuda_masked_cached(
+      compile_config, args, cache, predicate, max_iterations,
+      continue_while_nonzero, /*prefix_dispatch_count=*/0,
+      /*suffix_dispatch_count=*/0);
+}
+
+bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
+    const CompileConfig &compile_config,
+    const std::unordered_map<std::string, IValue> &args,
+    CompiledGraphJITCache &cache,
+    Ndarray *predicate,
+    int max_iterations,
     bool continue_while_nonzero,
     std::size_t prefix_dispatch_count,
     std::size_t suffix_dispatch_count) const {
