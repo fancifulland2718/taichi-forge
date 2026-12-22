@@ -651,6 +651,55 @@ def test_unified_cpu_reuses_varying_dispatch_extents(tmp_path):
                         assert materialized == (name == "also_used_in_body")
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_cpu_extent_decisions_keep_exact_capacity(tmp_path):
+    from array import array
+    from contextlib import closing
+
+    @ti.kernel
+    def measure(src: ti.types.ndarray(ti.i32, 1), out: ti.types.ndarray(ti.i32, 1)):
+        limit = src.shape[0] // 3
+        if src.shape[0] >= 12:
+            out[0] = limit + 100
+        else:
+            out[0] = limit
+        if src.shape[0] < 6:
+            out[0] += 10
+
+    @ti.kernel
+    def iterate(src: ti.types.ndarray(ti.i32, 1), out: ti.types.ndarray(ti.i32, 1)):
+        for i in range(src.shape[0]):
+            out[i] = i + (src.shape[0] >= 12)
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(measure)
+    producer.add_kernel(iterate)
+    path = tmp_path / "extent_decisions.tcm"
+    producer.archive(str(path))
+
+    with ti.aot.borrow_runtime() as runtime, runtime.load_module(path) as module:
+        for name in ("measure", "iterate"):
+            kernel = module.kernel(name)
+            seen = set()
+            for size in (12, 18, 11, 6, 5, 3, 15, 12):
+                # The second kernel also reads the extent as its launch bound.
+                key = (size >= 12, size < 6) if name == "measure" else size
+                with closing(runtime.ndarray("i32", (size,))) as src, closing(
+                    runtime.ndarray("i32", (size,))
+                ) as out:
+                    with ti.compile_profile() as profile, kernel.bind(src, out).prepare(specialize=True) as call:
+                        call.submit().wait()
+                    data = array("i", out.read())
+                    if name == "measure":
+                        assert data[0] == size // 3 + (100 if size >= 12 else 10 if size < 6 else 0)
+                    else:
+                        assert data.tolist() == [i + int(size >= 12) for i in range(size)]
+                    compiled = any(row["path"].endswith("cpp.unified.prepare.compile")
+                                   for row in profile.records(include_python=False))
+                    assert compiled == (key not in seen), (name, size)
+                    seen.add(key)
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_unified_vulkan_reuses_specialization_in_new_process(tmp_path, monkeypatch):
     import pytest

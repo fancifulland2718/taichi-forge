@@ -401,6 +401,83 @@ std::set<Stmt *> cpu_dispatch_extents(Block *root) {
   }
   return extents;
 }
+// Only the outcome of a direct threshold test needs to be fixed. A capacity
+// computed from the same axis must continue to read the real descriptor.
+// Reject other consumers (in particular loop bounds) for the entire path,
+// including separate loads introduced by inlined helpers.
+using ExtentCuts = std::map<std::vector<int>, std::set<int>>;
+
+std::vector<int> shape_path(const ExternalTensorShapeAlongAxisStmt &extent) {
+  auto path = extent.arg_id;
+  path.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
+  path.push_back(extent.axis);
+  return path;
+}
+
+const ConstStmt *extent_cut(const BinaryOpStmt &op) {
+  if ((op.op_type != BinaryOpType::cmp_ge && op.op_type != BinaryOpType::cmp_lt) ||
+      !op.lhs->is<ExternalTensorShapeAlongAxisStmt>())
+    return nullptr;
+  auto *limit = op.rhs->cast<ConstStmt>();
+  if (!limit || limit->val.dt != PrimitiveType::i32 || limit->val.val_i32 <= 0)
+    return nullptr;
+  return limit;
+}
+
+bool is_extent_test(Stmt *stmt) {
+  auto *op = stmt->cast<BinaryOpStmt>();
+  return op && extent_cut(*op);
+}
+
+ExtentCuts cpu_extent_cuts(Block *root) {
+  if (!irpass::analysis::any_statement(root, is_extent_test))
+    return {};
+  ExtentCuts cuts;
+  std::set<std::vector<int>> exact;
+  StmtUseIndex uses(root);
+  irpass::analysis::gather_statements(root, [&](Stmt *stmt) {
+    if (auto *arg = stmt->cast<ArgLoadStmt>(); arg && arg->arg_id.size() > 1) {
+      exact.insert(arg->arg_id);
+    } else if (auto *extent = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
+      const auto path = shape_path(*extent);
+      for (auto *user : uses.users(extent)) {
+        auto *op = user->cast<BinaryOpStmt>();
+        if (op && op->lhs == extent) {
+          if (auto *cut = extent_cut(*op)) {
+            cuts[path].insert(cut->val.val_i32);
+            continue;
+          }
+          auto *divisor = op->rhs->cast<ConstStmt>();
+          if (op->op_type == BinaryOpType::floordiv && divisor &&
+              divisor->val.dt == PrimitiveType::i32 && divisor->val.val_i32 > 0)
+            continue;
+        }
+        exact.insert(path);
+        break;
+      }
+    }
+    return false;
+  });
+  for (const auto &path : exact)
+    cuts.erase(path);
+  return cuts;
+}
+
+// Recheck after scalar specialization: it can expose new constant comparisons.
+// Only fold the thresholds that participated in the original partition.
+void bind_extent_tests(Block *root, const ExtentCuts &cuts, const Facts &intervals) {
+  auto tests = irpass::analysis::gather_statements(root, is_extent_test);
+  for (auto *stmt : tests) {
+    auto *op = stmt->as<BinaryOpStmt>();
+    const auto path = shape_path(*op->lhs->as<ExternalTensorShapeAlongAxisStmt>());
+    auto fixed = intervals.find(path);
+    if (fixed == intervals.end() || !cuts.at(path).count(extent_cut(*op)->val.val_i32))
+      continue;
+    auto *value = op->insert_before_me(std::make_unique<ConstStmt>(TypedConstant(fixed->second)));
+    op->replace_operand_with(op->lhs, value);
+  }
+}
+
 using Dimensions = std::map<std::string, int>;
 using TreeDimensions = std::map<int, Dimensions>;
 
@@ -593,6 +670,15 @@ class UnifiedModule final : public aot::Module {
     const auto descriptors = descriptor_reads_.find(kernel.name);
     if (facts.empty() && paths.empty() && descriptors == descriptor_reads_.end())
       return &kernel;
+    if (auto it = extent_cuts_.find(kernel.name); it != extent_cuts_.end()) {
+      for (const auto &[path, cuts] : it->second) {
+        auto value = facts.find(path);
+        if (value == facts.end())
+          continue;
+        auto upper = cuts.upper_bound(value->second);
+        value->second = upper == cuts.begin() ? 0 : *std::prev(upper);
+      }
+    }
     auto &variants = specialized_[{kernel.name, facts}];
     const bool first = variants.kernels.empty();
     LayoutWords layout;
@@ -901,10 +987,28 @@ class UnifiedModule final : public aot::Module {
     const auto trees = storage(name);
     cfg.llvm_aot_relocatable_roots = !trees.empty();
     auto read_source = [&] {
-      return LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(digest),
-          signature, facts, caps, [this](const std::string &hash) { return directory_.unit(hash); }, trees,
-          absent, unbound ? &needs_bound_device : nullptr, directory_.identity(name),
+      auto identity = directory_.identity(name);
+      const auto cuts = extent_cuts_.find(name);
+      Facts exact, intervals;
+      if (!unbound && cuts != extent_cuts_.end()) {
+        // The interval determines the tests, never the descriptor value.
+        // Separate this code identity from both unbound and exact shapes.
+        exact = facts;
+        for (const auto &item : cuts->second) {
+          if (auto value = exact.extract(item.first); !value.empty()) {
+            identity += fmt::format("|extent[{}]={}", fmt::join(item.first, ","), value.mapped());
+            intervals.insert(std::move(value));
+          }
+        }
+      }
+      auto entry = LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(digest),
+          signature, intervals.empty() ? facts : exact, caps,
+          [this](const std::string &hash) { return directory_.unit(hash); }, trees,
+          absent, unbound ? &needs_bound_device : nullptr, identity,
           directory_.bindings(name), library_->product_mode(cfg));
+      if (!intervals.empty())
+        bind_extent_tests(entry->ir->as<Block>(), cuts->second, intervals);
+      return entry;
     };
     const bool immutable_vulkan = arch() == Arch::vulkan &&
         directory_.is_immutable() && absent.empty() && !cfg.print_ir;
@@ -1009,9 +1113,7 @@ class UnifiedModule final : public aot::Module {
               other_extents.insert(arg->arg_id);
           }
         } else if (auto *extent = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
-          auto path = extent->arg_id;
-          path.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
-          path.push_back(extent->axis);
+          auto path = shape_path(*extent);
           if (!dispatch_extents.empty())
             (dispatch_extents.count(stmt) ? dispatch_paths : other_extents).insert(path);
           reads.insert(std::move(path));
@@ -1046,6 +1148,14 @@ class UnifiedModule final : public aot::Module {
           }
         }
         it = reads.erase(it);
+      }
+      if (arch_is_cpu(arch()) && !needs_bound_device && absent.empty() &&
+          kernel->autodiff_mode == AutodiffMode::kNone && !reads.empty()) {
+        auto cuts = cpu_extent_cuts(kernel->ir->as<Block>());
+        if (!cuts.empty())
+          extent_cuts_[name] = std::move(cuts);
+        else
+          extent_cuts_.erase(name);
       }
       for (const auto &path : dispatch_paths)
         if (!other_extents.count(path))
@@ -1099,6 +1209,7 @@ class UnifiedModule final : public aot::Module {
   std::vector<LLVM::SNodeTreeLayout> llvm_layouts_;
   std::atomic<bool> used_{false};
   std::map<std::string, std::set<std::vector<int>>> specialization_reads_;
+  std::map<std::string, ExtentCuts> extent_cuts_;
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;
   std::map<std::string, std::set<std::vector<int>>> layout_reads_;
   std::map<std::string, std::set<std::vector<int>>> descriptor_reads_;
