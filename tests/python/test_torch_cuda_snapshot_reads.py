@@ -178,3 +178,122 @@ def test_snapshot_registration_failure_rolls_back_without_merging_dlpack_owners(
         with pipe.access(reads=(a, b)) as (left, right):
             value = left + right
     assert value.eq(6).all() and data.eq(7).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_snapshot_saved_selects_live_packs_and_preserves_repeated_backward():
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["pipeline_snapshot_saved"]
+    data = torch.arange(128, device="cuda", dtype=torch.float32).reshape(2, 64)
+    ref = data.clone()
+    weight = torch.ones(32, device="cuda", requires_grad=True)
+    worker = torch.cuda.Stream()
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        with torch.cuda.stream(worker), pipe.access(reads=(data, weight)):
+            with ti.interop.torch_cuda_saved_group() as outer:
+                with ti.interop.torch_cuda_saved_group(protect=True) as inner:
+                    a = (weight * torch.from_dlpack(data[0, 1::2])).sum()
+                    b = (weight * data[1, ::2]).sum()
+        groups = (inner, outer, inner)
+        with pytest.raises(RuntimeError, match="stream"):
+            pipe.snapshot_saved(groups, before_writing=(data,))
+        with torch.cuda.stream(worker):
+            with pytest.raises(RuntimeError, match="nested"), pipe.access(reads=(data,)):
+                pipe.snapshot_saved(groups, before_writing=(data,))
+            with torch.inference_mode():
+                assert pipe.snapshot_saved(groups, before_writing=(data[0, 3:4],)) == 128
+            assert pipe.snapshot_saved(groups, before_writing=(data[0],)) == 0
+        assert outer.snapshot_bytes == inner.snapshot_bytes == 0
+        assert pipe.write_status(data[1]) == "protected"
+        pipe.launch_batch([(_fill, (data[0], -1.0))])
+        for retain in (True, False):
+            with torch.cuda.stream(worker), outer.consume(pipeline=pipe):
+                (grad,) = torch.autograd.grad(a + b, weight, retain_graph=retain)
+                pipe.publish(grad)
+            with pipe.access(reads=(grad,)):
+                torch.testing.assert_close(grad, ref[0, 1::2] + ref[1, ::2])
+            if retain:
+                with torch.cuda.stream(worker), pytest.raises(RuntimeError, match="unpack"):
+                    pipe.snapshot_saved(groups, before_writing=(data[1],))
+        pipe.launch_batch([(_fill, (data[1], -1.0))])
+    assert data.eq(-1).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_snapshot_saved_leaves_other_readers_and_checks_source_versions():
+    torch = _torch()
+    data = torch.full((64,), 3.0, device="cuda")
+    weight = torch.ones_like(data, requires_grad=True)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pipe.access(reads=(data,)):
+            with ti.interop.torch_cuda_saved_group(protect=True) as first:
+                a = (weight * data).sum()
+            with ti.interop.torch_cuda_saved_group(protect=True) as second:
+                b = (weight * torch.from_dlpack(data)).sum()
+        read = ti.interop.defer_torch_cuda_read(data)
+        assert pipe.snapshot_saved([first], before_writing=(data,)) == data.nbytes
+        with pytest.raises(RuntimeError, match="saved"):
+            pipe.launch_batch([(_fill, (data, 7.0))])
+        read.close()
+        assert pipe.write_status(data) == "protected"
+        data.add_(4)
+        with pytest.raises(RuntimeError, match="version"):
+            pipe.snapshot_saved([second], before_writing=(data,))
+        with first.consume(pipeline=pipe):
+            (grad,) = torch.autograd.grad(a, weight)
+        torch.testing.assert_close(grad, torch.full_like(grad, 3))
+        with pytest.raises(RuntimeError, match="version"), second.consume(pipeline=pipe):
+            torch.autograd.grad(b, weight)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_snapshot_saved_partial_failure_is_retryable_and_rejects_active_use(monkeypatch):
+    torch = _torch()
+    bank = torch.full((2, 64), 2.0, device="cuda")
+    w = torch.ones_like(bank[0], requires_grad=True)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with ti.interop.torch_cuda_saved_group(protect=True) as group:
+            loss = (w * bank[0] + w * bank[1]).sum()
+            with pytest.raises(RuntimeError, match="between stages"):
+                pipe.snapshot_saved((group,), before_writing=(bank,))
+        with group.consume(), pytest.raises(RuntimeError, match="between stages"):
+            pipe.snapshot_saved((group,), before_writing=(bank,))
+        clone = torch.Tensor.clone
+        calls = []
+
+        def fail(t):
+            calls.append(t.data_ptr())
+            if len(calls) == 2:
+                raise LookupError("partial")
+            return clone(t)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "clone", fail)
+            with pytest.raises(LookupError, match="partial"):
+                pipe.snapshot_saved([group], before_writing=(bank,))
+        assert all(pipe.write_status(row) == "protected" for row in bank)
+        assert pipe.snapshot_saved([group], before_writing=(bank,)) == bank.nbytes
+        pipe.launch_batch([(_fill, (bank.flatten(), 9.0))])
+        with group.consume(pipeline=pipe):
+            (grad,) = torch.autograd.grad(loss, w)
+    torch.testing.assert_close(grad, torch.full_like(w, 4))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_snapshot_saved_cannot_redirect_workspace_or_plain_hooks():
+    torch = _torch()
+    a = torch.full((32,), 2.0, device="cuda")
+    w = torch.ones_like(a, requires_grad=True)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with ti.interop.torch_cuda_saved_group(protect=True) as group, group.workspace(a) as (value,):
+            with ti.interop.torch_cuda_saved_values() as hooks:
+                y = value * w
+        with pytest.raises(TypeError, match="group"):
+            pipe.snapshot_saved([hooks], before_writing=(a,))
+        with pytest.raises(RuntimeError, match="workspace"):
+            pipe.snapshot_saved([group], before_writing=(a,))
+        assert pipe.write_status(a) == "protected"
+        with group.consume(pipeline=pipe):
+            (grad,) = torch.autograd.grad(y.sum(), w)
+        torch.testing.assert_close(grad, a)
+        assert pipe.snapshot_saved([group], before_writing=(a,)) == 0

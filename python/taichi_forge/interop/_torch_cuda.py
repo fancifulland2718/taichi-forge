@@ -76,6 +76,7 @@ def capabilities():
         "shared_pipeline_order": True,
         "pipeline_return_only": True,
         "pipeline_snapshot_reads": True,
+        "pipeline_snapshot_saved": True,
         "deferred_read_overlap": True,
         "backward_writes": True,
         "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
@@ -1359,6 +1360,35 @@ class _TorchCudaPipeline:
                         yield device, ranges, reads + writes if converted else None
                 finally:
                     self._active_access = None
+
+    def snapshot_saved(self, groups, *, before_writing):
+        """Copy overlapping CUDA saves after forward, before their first unpack.
+
+        Call between stages on the groups' collecting thread and stream.
+        Pass groups whose backward uses only the saved tensors for these
+        bytes and accepts a clone. Workspace references cannot be redirected.
+        Return bytes copied, once per actual save even across nested groups.
+        Other readers can still prevent reuse. Use a checked write afterwards.
+        """
+        import torch
+
+        self._check_submission()
+        prog, device, _, _ = _streams()
+        buffers = _snapshot_buffers(before_writing, prog, device, torch, allow_views=True)
+        selected = _torch_saved._select_saves(groups, tuple(map(_torch_saved.span, buffers)), device)
+        if not selected:
+            return 0
+        try:
+            sources = tuple(selected.values())
+            with torch.inference_mode(False), self.access(reads=sources):
+                copies = tuple(t.clone() for t in sources)
+                self.publish(*copies)
+            self._check_submission()
+            total = sum(t.nbytes for t in copies)
+            _torch_saved._replace_saves(selected, copies)
+            return total
+        finally:
+            selected.clear()
 
     def snapshot_reads(self, readers, *, before_writing):
         """Copy selected pending reads off storage needed for reuse.

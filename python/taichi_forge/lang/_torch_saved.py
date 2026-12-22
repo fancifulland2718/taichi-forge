@@ -24,7 +24,11 @@ class _Intervals:
 
     def add(self, owner, lo, hi):
         self.acquire(lo, hi)
-        finalize(owner, self.release, lo, hi)
+        try:
+            return finalize(owner, self.release, lo, hi)
+        except BaseException:
+            self.release(lo, hi)
+            raise
 
     def acquire(self, lo, hi):
         with self._lock:
@@ -198,6 +202,7 @@ def _workspace_error(workspaces):
 
 
 class _Packed:
+    unpacked = False
     workspaces = ()
     read_versions = ()
 
@@ -207,7 +212,16 @@ class _Packed:
         # even for saves we did not copy (including CPU intermediates).
         self.version = tensor._version
         if bounds[0] < bounds[1]:
-            _live.add(self, *bounds)
+            self.release = _live.add(self, *bounds)
+
+    def snapshot_error(self):
+        if self.unpacked:
+            return "Cannot snapshot a saved value after unpack"
+        if self.tensor._version != self.version:
+            return "Saved CUDA value changed version before snapshot"
+        if any(t._version != version for t, version in self.read_versions):
+            return "Declared CUDA input changed version before snapshot"
+        return _workspace_error(self.workspaces) if self.workspaces else None
 
     def unpack(self):
         if self.workspaces:
@@ -221,6 +235,7 @@ class _Packed:
         if self.tensor._version != self.version:
             del self
             raise RuntimeError("Torch tensor saved for backward changed version after the forward pass")
+        self.unpacked = True
         return self.tensor.detach()
 
 
@@ -306,6 +321,66 @@ def _workspace_reads(pending):
         del workspaces, pending
         raise RuntimeError(error)
     return tuple(tensor for workspace in workspaces for tensor in workspace.tensors)
+
+
+def _select_saves(groups, targets, device):
+    from taichi_forge.lang import impl
+
+    if getattr(_collectors, "stack", ()) or getattr(_collectors, "consuming", False) or getattr(_collectors, "reads", ()):
+        raise RuntimeError("Snapshot saved values between stages, outside forward and backward")
+    if not isinstance(groups, (tuple, list)):
+        raise TypeError("Pass saved groups as a tuple or list")
+    selected = {}
+    pack = workspace = None
+    try:
+        for group in groups:
+            if not isinstance(group, SavedValues) or group._owner is None:
+                raise TypeError("Expected a collecting Torch CUDA saved group")
+            if group._generation != impl.runtime_generation() or group._device != device:
+                raise RuntimeError("Saved group belongs to another runtime or device")
+            group._check_group()
+            for pack in group._pending:
+                if pack in selected:
+                    continue
+                for workspace in pack.workspaces:
+                    if any(_overlaps(span(t), targets) for t in workspace.tensors):
+                        raise RuntimeError("A late snapshot cannot redirect a backward workspace")
+                if _overlaps(span(pack.tensor), targets):
+                    reason = pack.snapshot_error()
+                    if reason:
+                        raise RuntimeError(reason)
+                    selected[pack] = pack.tensor
+        return selected
+    finally:
+        # A retained validation error must not pin a still-valid prefix.
+        del pack, workspace, selected
+
+
+def _replace_saves(selected, copies):
+    # Pin every replacement before releasing any original. An exception
+    # before commit must leave both the graph and write exclusions intact.
+    prepared = []
+    pack = None
+    try:
+        try:
+            for (pack, source), tensor in zip(selected.items(), copies, strict=True):
+                reason = pack.snapshot_error()
+                if reason or pack.tensor is not source:
+                    raise RuntimeError(reason or "Saved value changed during snapshot")
+                version = tensor._version
+                release = _live.add(pack, *span(tensor))
+                prepared.append((pack, tensor, version, release))
+        except BaseException:
+            for _, _, _, release in prepared:
+                release()
+            raise
+        for pack, tensor, version, release in prepared:
+            old = pack.release
+            pack.tensor, pack.version, pack.release = tensor, version, release
+            pack.read_versions = ()
+            old()
+    finally:
+        del pack, prepared, selected
 
 
 class SavedValues:
@@ -436,6 +511,8 @@ class SavedValues:
         else:
             pending = tuple(self._pending)
         borrowed = []
+        previous = getattr(_collectors, "consuming", False)
+        _collectors.consuming = True
         try:
             extra = ()
             if self._has_workspace or (also and any(scope._has_workspace for scope in also)):
@@ -466,6 +543,7 @@ class SavedValues:
                             borrowed.append((lo, hi))
                 yield
         finally:
+            _collectors.consuming = previous
             for bounds in borrowed:
                 _live.release(*bounds)
             # An exception traceback may retain this frame.
