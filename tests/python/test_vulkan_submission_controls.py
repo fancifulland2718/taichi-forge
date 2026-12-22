@@ -252,3 +252,58 @@ def test_vulkan_branch_rejects_whole_chain_with_serial_effect():
     assert value[0] == 3
     assert graph.control_flow_stats()[0].lowering == "portable_host_control"
     graph.close()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_frozen_vulkan_branches_keep_distinct_packets_for_a_reused_selector(tmp_path):
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def update(x: ti.types.ndarray(ti.i32, 1), scale: ti.template(), offset: ti.template()):
+        for i in x:
+            x[i] = scale * x[i] + offset
+
+    b = ti.graph.GraphBuilder()
+    flag, x = (ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=1) for k in ("flag", "x"))
+
+    def sequence(*operations):
+        result = b.create_sequential()
+        for array, scale, offset in operations:
+            result.dispatch(update, array, template_args=dict(scale=scale, offset=offset))
+        return result
+
+    # The second decision depends on the first payload. Both decisions
+    # must remain available even after the default arm clears the flag.
+    b.if_then_else(sequence((flag, 1, 0)), sequence((x, 0, 2), (x, 7, 1), (flag, 1, -1)),
+                   predicate=flag, else_region=sequence((x, 0, 5)))
+    b.switch(sequence((flag, 1, 1)), [sequence((x, 0, 99)), sequence((x, 1, -1), (x, 3, 1))],
+             selector=flag, default_region=sequence((x, 2, 1), (flag, 0, -10)))
+    frozen = b.freeze()
+    args = dict(flag=ti.ndarray(ti.i32, shape=1), x=ti.ndarray(ti.i32, shape=769))
+    args["x"].fill(0)
+    cases = [(0, 1, 13), (1, 1, 43), (2, 2, 31)]
+    for graph in (frozen.compile(), frozen.compile()):
+        bound = graph.bind(args)
+        for initial, next_value, expected in cases:
+            args["flag"].fill(initial)
+            graph.run(bound)
+            first, second = graph.control_flow_stats()
+            assert (first.selector_value, second.selector_value) == (initial, next_value)
+            np.testing.assert_array_equal(args["x"].to_numpy(), expected)
+            args["flag"].fill(initial)
+            graph.submit(bound).wait()
+            np.testing.assert_array_equal(args["x"].to_numpy(), expected)
+
+    module = ti.aot.Module(ti.vulkan)
+    module.add_execution_plan("chain", graph)
+    module.save(str(tmp_path))
+    ti.reset()
+    with Runtime("vulkan") as runtime, runtime.load_module(tmp_path) as archive:
+        arrays = dict(flag=runtime.ndarray("i32", (1,)), x=runtime.ndarray("i32", (769,)))
+        arrays["x"].write(np.zeros(769, np.int32))
+        with archive.prepare_execution("chain", arrays) as call:
+            for initial, _, expected in cases:
+                arrays["flag"].write(np.array([initial], np.int32))
+                call.run()
+                runtime.wait()
+                np.testing.assert_array_equal(np.frombuffer(arrays["x"].read(), np.int32), expected)

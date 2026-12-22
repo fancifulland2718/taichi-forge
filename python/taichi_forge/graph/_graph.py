@@ -17889,9 +17889,15 @@ class _GraphSequentialRecipeSnapshot:
         self._dispatch_count = int(sequence._dispatch_count)
         self._has_indirect_dispatch = bool(sequence._has_indirect_dispatch)
         self._structured_depth = int(sequence._structured_depth)
+        # A control node snapshots its condition before the backend
+        # allocates private branch packets. Recreate that allocation at
+        # the same ordinal without mutating the builder or another thaw.
+        self._next_private_scope = sequence._private_scope_state[0]
 
     def thaw(self):
-        sequence = Sequential(_capture_recipe_sources=False)
+        sequence = Sequential(
+            _capture_recipe_sources=False, _private_scope_state=[self._next_private_scope]
+        )
         sequence._items = list(self._items)
         sequence._ir_nodes = list(self._ir_nodes)
         sequence._dispatches = [
