@@ -48,6 +48,50 @@ def _external_reader(loaded, source, n):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_plan_array_slots_keep_names_and_independent_shapes(tmp_path, monkeypatch):
+    from contextlib import ExitStack, closing
+    from taichi_forge_runtime.aot import ExecutionPlan
+
+    path = _export(tmp_path)
+    with ExitStack() as stack:
+        runtime = stack.enter_context(Runtime(ti.cfg.arch.name))
+        module = stack.enter_context(runtime.load_module(path))
+        names = [f"array_{i}" for i in range(40)]
+        plan = ExecutionPlan([dict(kind="fill32", destination=name, value=i + 1)
+                              for i, name in enumerate(names)])
+        arrays = {}
+        for i, name in enumerate(names):
+            shape = (i + 1, 2) if i % 2 else ()
+            element = (2, 3) if i % 3 else ()
+            arrays[name] = stack.enter_context(closing(runtime.ndarray("i32", shape, element_shape=element)))
+
+        original = runtime._api.ti_prepare_execution_plan_ext
+        checked = []
+
+        def inspect(rt, mod, size, document, count, slots, *args):
+            gc.collect()
+            assert count == len(names)
+            for slot in slots:
+                name = slot.name.decode()
+                expected = arrays[name]
+                descriptor = slot.argument.value.ndarray
+                for field, dims in ((descriptor.shape, expected.shape),
+                                    (descriptor.elem_shape, expected.element_shape)):
+                    assert field.dim_count == len(dims)
+                    assert tuple(field.dims) == dims + (0,) * (16 - len(dims))
+                checked.append(name)
+            return original(rt, mod, size, document, count, slots, *args)
+
+        monkeypatch.setattr(runtime._api, "ti_prepare_execution_plan_ext", inspect)
+        with module.prepare_execution(plan, dict(reversed(list(arrays.items())))) as call:
+            call.initialize()
+            call.run()
+        assert checked == names[::-1]
+        for i, array in enumerate(arrays.values()):
+            assert array.read() == struct.pack("=i", i + 1) * (array.nbytes // 4)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_raw_buffer_commands_reject_interleaved_members_before_replay(tmp_path):
     from contextlib import closing
     from taichi_forge_runtime.aot import AotError, ExecutionPlan

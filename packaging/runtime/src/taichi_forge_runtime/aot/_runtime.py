@@ -99,8 +99,12 @@ def _shape(value):
     return values
 
 
-def _native_shape(shape):
-    return abi.Shape(len(shape), (abi.UInt * 16)(*shape))
+def _write_native_shape(target, shape):
+    # Shapes are inline integers in a fresh, zeroed descriptor. Assigning
+    # nested ctypes arrays also builds a Python ownership tree for each one.
+    target.dim_count = len(shape)
+    if shape:
+        target.dims[:len(shape)] = shape
 
 
 def _name(value):
@@ -985,12 +989,12 @@ class NdArray:
         self._memory._check()
         if isinstance(self.dtype, StructLayout):
             self.dtype._check(runtime)
-        return abi.NdArray(
-            self._memory._handle,
-            _native_shape(self.shape),
-            _native_shape(self.element_shape),
-            self._code,
-        )
+        result = abi.NdArray()
+        result.memory = self._memory._handle
+        _write_native_shape(result.shape, self.shape)
+        _write_native_shape(result.elem_shape, self.element_shape)
+        result.elem_type = self._code
+        return result
 
     def _transfer(self, buffer, *, to_device):
         view = memoryview(buffer)

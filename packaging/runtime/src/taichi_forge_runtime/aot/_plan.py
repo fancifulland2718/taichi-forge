@@ -846,7 +846,10 @@ class ExecutionPlan:
                 replay_owners.append(snode_instance)
                 persistent_owners.append(snode_instance)
 
-            def bind(name, value):
+            # Fill the final array directly. ctypes retains the encoded names
+            # and pointer payloads on this array through the native call.
+            native = (abi.NamedArgument * len(arguments))()
+            for index, (name, value) in enumerate(arguments.items()):
                 retained = []
                 argument = _argument(runtime, value, retained)
                 if name in self._retained_argument_names:
@@ -857,9 +860,9 @@ class ExecutionPlan:
                     isinstance(value, NativeResource) and name in self._replay_argument_names
                 ):
                     persistent_owners.extend(retained)
-                return abi.NamedArgument(_name(name), argument)
-
-            native = (abi.NamedArgument * len(arguments))(*[bind(name, value) for name, value in arguments.items()])
+                slot = native[index]
+                slot.name = _name(name)
+                slot.argument = argument
             submission_parameters.configure(native)
             bindings = [
                 binding for name, value in arguments.items()
