@@ -70,6 +70,7 @@ def capabilities():
         "pipeline_write_status": True,
         "shared_pipeline_order": True,
         "pipeline_return_only": True,
+        "pipeline_snapshot_reads": True,
         "deferred_read_overlap": True,
         "backward_writes": True,
         "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
@@ -246,15 +247,22 @@ class _DeferredRead:
         self._tensor = tensor
         self._version = tensor._version
         self._active = False
+        self._release = self._pin(tensor)
+
+    def _pin(self, tensor):
         bounds = _torch_saved.span(tensor)
         _torch_saved._live.acquire(*bounds)
         # Dropping unsubmitted work cancels it. Never retain the tensor in
         # the callback, or wait for GC to release a completed read.
-        self._release = finalize(self, _torch_saved._live.release, *bounds)
+        try:
+            return finalize(self, _torch_saved._live.release, *bounds)
+        except BaseException:
+            _torch_saved._live.release(*bounds)
+            raise
 
     @property
     def snapshot_bytes(self):
-        """Logical bytes copied for this reservation, available even after close."""
+        """Cumulative logical snapshot bytes for this read, including shared copies."""
         return self._snapshot_bytes
 
     @property
@@ -1204,6 +1212,67 @@ class _TorchCudaPipeline:
                     yield device, ranges, reads + writes if converted else None
                 finally:
                     self._active_access = None
+
+    def snapshot_reads(self, readers, *, before_writing):
+        """Copy selected pending reads off storage needed for reuse.
+
+        Between stages, pass the outstanding handles and the buffers about
+        to be overwritten. Keep the handles in their queues. Only overlapping
+        values move. Identical views share a copy. Return logical bytes
+        copied once per distinct view. Unlisted readers and saves still
+        protect their storage. Use a checked write after this operation.
+        """
+        import torch
+
+        self._check_submission()
+        if not isinstance(readers, (tuple, list)):
+            raise TypeError("Pass pending readers as a tuple or list")
+        prog, device, _, _ = _streams()
+        targets = _snapshot_buffers(before_writing, prog, device, torch, allow_views=True)
+        spans = tuple(map(_torch_saved.span, targets))
+        selected = {}
+        sources = {}
+        for reader in readers:
+            if not isinstance(reader, _DeferredRead):
+                raise TypeError("Expected a pending CUDA read")
+            tensor = reader._resolve()
+            if tensor.device != device:
+                raise ValueError("Expected pending reads on the pipeline device")
+            if not _torch_saved._overlaps(_torch_saved.span(tensor), spans):
+                continue
+            # Identical bytes alone do not establish the same logical view.
+            key = (tensor.untyped_storage(), tensor.dtype, tensor.storage_offset(), tensor.shape, tensor.stride())
+            sources.setdefault(key, tensor)
+            selected[reader] = (tensor, key)
+        if not selected:
+            return 0
+
+        # Read the tensors, not their one-shot reservations. A failed copy
+        # still records the stage but must not consume or redirect any reader.
+        with torch.inference_mode(False), self.access(reads=tuple(sources.values())):
+            copies = {key: value.clone() for key, value in sources.items()}
+            self.publish(*copies.values())
+
+        # Pin every replacement before releasing any original. Recheck
+        # versions after submission, which may have called back into Python.
+        prepared = []
+        try:
+            for reader, (original, key) in selected.items():
+                if reader._resolve() is not original:
+                    raise RuntimeError("Deferred read changed during snapshot")
+                tensor = copies[key].detach()
+                total = reader.snapshot_bytes + tensor.nbytes
+                prepared.append((reader, tensor, tensor._version, total, reader._pin(tensor)))
+        except BaseException:
+            for *_, release in prepared:
+                release()
+            raise
+        for reader, tensor, version, total, release in prepared:
+            old = reader._release
+            reader._tensor, reader._version = tensor, version
+            reader._snapshot_bytes, reader._release = total, release
+            old()
+        return sum(tensor.nbytes for tensor in copies.values())
 
     def return_only(self, *buffers):
         """Limit this scope's normal return to prior uses of these ranges.
