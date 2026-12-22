@@ -1,5 +1,6 @@
 """Strict borrowing for ordinary CUDA kernels and Torch operations."""
 
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache
 from threading import get_ident
@@ -74,6 +75,7 @@ def capabilities():
         "device_query": True,
         "worker_apply": True,
         "worker_readback": True,
+        "worker_retire_readbacks": True,
         "worker_join": True,
         "worker_join_reads": True,
         "worker_forge_inputs": _can_export(),
@@ -309,6 +311,7 @@ class _TorchCudaWorkers:
         self._busy = False
         self._events = {}
         self._calls = {}
+        self._readbacks = {}
         self._pending = {}
         self._read_index = None
         self._submitted = 0
@@ -407,8 +410,9 @@ class _TorchCudaWorkers:
         aliases of the results outside the operation.
 
         Successful ticket.wait() between submissions on the group's thread
-        releases this call's input guards. For earlier reuse, join_reads()
-        orders the producer without waiting for a separate reader. A failed
+        releases input guards for this and earlier readbacks on the same
+        worker. This does not make their host results ready. For earlier
+        reuse, join_reads() orders production without waiting for the copy. A failed
         submission may still hold inputs until exit. Outstanding tickets
         remain valid after exit. Polling alone does not release guards.
         """
@@ -537,10 +541,18 @@ class _TorchCudaWorkers:
                     if reader != stream:
                         # A worker running on the owner may have needed
                         # no return edge at all.
-                        ready = call.event if call.event is not None else stream.record_event()
-                        reader.wait_event(ready)
+                        if call.event is None:
+                            call.event = stream.record_event()
+                        reader.wait_event(call.event)
                     ticket = torch_cuda_readback(outputs, pack=pack, as_values=as_values)
+                if call.event is None:
+                    # On the owner with no separate reader, the copy
+                    # event also proves completion of the operation.
+                    call.event = ticket._event
                 ticket._worker = ref(self), ref(call)
+                if call.stream not in self._readbacks:
+                    self._readbacks[call.stream] = OrderedDict()
+                self._readbacks[call.stream][call] = None
                 call.host_only = True
                 return ticket
             finally:
@@ -630,22 +642,59 @@ class _TorchCudaWorkers:
         call.native = ()
         if call.host_only:
             del self._calls[call]
+            queue = self._readbacks[call.stream]
+            del queue[call]
+            if not queue:
+                del self._readbacks[call.stream]
             call.close()
 
+    def _release_readback_prefix(self, last):
+        # All earlier producers on this worker are done, even if their
+        # copies are still in flight on other readers. Only retire calls
+        # with no public device results. Keep failed submissions guarded.
+        queue = self._readbacks[last.stream]
+        while queue:
+            call = next(iter(queue))
+            for events in (self._events, self._native_events):
+                if events.get(call.stream) is call.event:
+                    del events[call.stream]
+            self._release_reads(call)
+            if call is last:
+                break
+
     def _complete_readback(self, call):
-        # The copy is known complete, even if the owner never joined.
-        # Do not retire any later worker submission or sibling's guards.
         if call in self._calls:
             self._busy = True
             try:
-                key = call.stream
-                if call.event is not None:
-                    for events in (self._events, self._native_events):
-                        if events.get(key) is call.event:
-                            del events[key]
-                self._release_reads(call)
+                self._release_readback_prefix(call)
             finally:
                 self._busy = False
+
+    def retire_readbacks(self):
+        """Poll readback producers and release completed input guards.
+
+        Call between submissions on the entering stream. Returns the
+        number of retired calls, including those with discarded tickets.
+        Does not wait, consume tickets, publish apply results or release
+        failed submissions. Always wait on a ticket to use its host data.
+        """
+        self._check_owner()
+        self._busy = True
+        try:
+            # Finish all queries before mutating any reservation. A late
+            # query failure leaves the complete set available for retry.
+            ready = []
+            for queue in self._readbacks.values():
+                for call in reversed(queue):
+                    if call.event.query():
+                        ready.append(call)
+                        break
+            before = len(self._calls)
+            for call in ready:
+                self._release_readback_prefix(call)
+            return before - len(self._calls)
+        finally:
+            self._busy = False
 
     def _wait_for_calls(self, selected):
         # Select by submission order, irrespective of result order. An earlier
@@ -701,6 +750,7 @@ class _TorchCudaWorkers:
             self._native_joined.clear()
             self._events.clear()
             self._pending.clear()
+            self._readbacks.clear()
             self._joined.clear()
             self._read_index = None
             self._outputs = self._sources = None

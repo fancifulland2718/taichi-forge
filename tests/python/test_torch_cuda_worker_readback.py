@@ -77,7 +77,7 @@ def test_reverse_worker_waits_keep_other_guards_and_release_native_inputs(pack):
 
     with ti.interop.torch_cuda_workers() as group:
         first = group.readback(worker, stats, older, reader=reader, pack=pack)
-        second = group.readback(worker, stats, newer, as_values=True)
+        second = group.readback(reader, stats, newer, as_values=True)
         del newer
         assert second.wait() == (1408.0, 11.0, 11.0)
         assert core.query_int64("cuda_async_free_calls") == before + 1
@@ -207,3 +207,91 @@ def test_worker_wait_in_callback_or_other_thread_does_not_change_group():
         assert len(group._calls) == 1
         assert ticket.wait() == (16.0,)
         assert not group._calls
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_wait_for_sample_retires_earlier_inputs_but_not_results_or_later_work():
+    torch = _torch()
+    worker, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.arange(128, dtype=torch.float32, device="cuda")
+    late = torch.ones_like(x)
+    with ti.interop.torch_cuda_workers() as group:
+        pending = group.apply(worker, torch.neg, late)
+        with torch.cuda.stream(reader):
+            torch.cuda._sleep(4000000)
+        first = group.readback(worker, torch.square, x, reader=reader)
+        for _ in range(24):
+            group.readback(worker, torch.sum, x)
+        sample = group.readback(worker, torch.sum, x, as_values=True)
+        last = group.readback(worker, torch.sum, late, as_values=True)
+        assert sample.wait() == (8128.0,)
+        assert len(group._calls) == 2
+        ti.interop.launch_torch_batch([(_clear, (x,))])
+        with pytest.raises(RuntimeError, match="reserved"):
+            ti.interop.launch_torch_batch([(_clear, (late,))])
+        assert last.wait() == (128.0,)
+        assert not group._readbacks
+        with pytest.raises(RuntimeError, match="active external write"):
+            ti.interop.torch_cuda_readback([pending])
+        group.join(pending)
+    assert first.wait()[0].tolist() == [i * i for i in range(128)]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_retire_worker_readbacks_polls_producers_atomically(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["worker_retire_readbacks"]
+    a, b, reader = (torch.cuda.Stream() for _ in range(3))
+    x = torch.arange(128, dtype=torch.float32, device="cuda")
+    with ti.interop.torch_cuda_workers() as group:
+        first = group.readback(a, torch.sum, x, reader=reader)
+        group.readback(b, torch.sum, x)
+        last = group.readback(a, torch.sum, x)
+        a.synchronize()
+        b.synchronize()
+        paused = group._events[a.cuda_stream]
+        failed = group._events[b.cuda_stream]
+        query = torch.cuda.Event.query
+
+        def poll(event):
+            if event is failed:
+                raise LookupError("query failed")
+            return query(event)
+
+        def forbid(*args):
+            raise AssertionError("unexpected wait")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", forbid)
+            patch.setattr(torch.cuda.Event, "synchronize", forbid)
+            patch.setattr(torch.cuda.Event, "query", poll)
+            with pytest.raises(LookupError, match="query failed"):
+                group.retire_readbacks()
+            assert len(group._calls) == 3
+            patch.setattr(torch.cuda.Event, "query", lambda e: e is not paused and query(e))
+            assert group.retire_readbacks() == 2
+            assert group.retire_readbacks() == 0
+            assert len(group._calls) == 1
+        assert group.retire_readbacks() == 1
+        assert first.wait()[0].item() == last.wait()[0].item() == 8128
+        assert not group._calls
+    with pytest.raises(RuntimeError, match="closed"):
+        group.retire_readbacks()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_readback_retirement_does_not_release_failed_submit_or_native_alias():
+    torch = _torch()
+    a = torch.cuda.Stream()
+    x = ti.ndarray(ti.f32, 32)
+    ti.interop.torch_cuda_view(x).fill_(5)
+    with ti.interop.torch_cuda_workers() as group:
+        with pytest.raises(ValueError, match="fresh"):
+            group.readback(a, lambda t: t, torch.ones(32, device="cuda"))
+        tickets = [group.readback(a, torch.sum, x) for _ in range(32)]
+        assert group.join_reads(x) == len(tickets)
+        assert not group._readbacks
+        assert group.retire_readbacks() == 0
+        assert len(group._calls) == 1
+        ti.interop.launch_torch_batch([(_clear, (x,))])
+        assert all(t.wait()[0].item() == 160 for t in tickets)
