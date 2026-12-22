@@ -23,12 +23,15 @@ class _Intervals:
         return len(self._starts)
 
     def add(self, owner, lo, hi):
+        self.acquire(lo, hi)
+        finalize(owner, self.release, lo, hi)
+
+    def acquire(self, lo, hi):
         with self._lock:
             insort(self._starts, lo)
             insort(self._ends, hi)
-            finalize(owner, self._release, lo, hi)
 
-    def _release(self, lo, hi):
+    def release(self, lo, hi):
         with self._lock:
             self._starts.pop(bisect_left(self._starts, lo))
             self._ends.pop(bisect_left(self._ends, hi))
@@ -160,28 +163,45 @@ class SavedValues:
         self.snapshot_bytes = 0
 
     @contextmanager
-    def consume(self, *, pipeline=None):
+    def consume(self, *, pipeline=None, reads=()):
         """Order a backward pass on the current stream with Forge.
 
         Pin surviving storage through the return edge, even if backward
         drops the final graph reference before device reads finish.
+        Include late inputs such as cotangents in reads for one handoff.
+        These are read only during this stage and never snapshotted.
         """
         from taichi_forge.interop._torch_cuda import torch_cuda_access
+
+        if not isinstance(reads, (tuple, list)):
+            raise TypeError("Pass reads as a sequence (tuple or list), even for one input")
 
         # Hold the interval registrations as well as the storage. Autograd
         # can release a pack before a reentrant writer sees the return event.
         pending = tuple(self._pending)
+        borrowed = []
         try:
-            tensors = tuple(entry.tensor for entry in pending)
+            tensors = tuple(entry.tensor for entry in pending) + tuple(reads)
             if pipeline is None:
                 handoff = torch_cuda_access(*tensors)
             else:
-                # A staged backward must only read the saved inputs and
+                # A staged backward must only read the declared inputs and
                 # produce fresh results. Grad accumulation is not implicit.
                 handoff = pipeline.access(reads=tensors)
-            with handoff:
+            with handoff as resolved:
+                if reads:
+                    # Only the late inputs need temporary guards. The forward
+                    # packs may remain live across multiple backward calls.
+                    values = tensors if resolved is None else resolved
+                    for tensor in values[len(pending) :]:
+                        lo, hi = span(tensor)
+                        if lo < hi:
+                            _live.acquire(lo, hi)
+                            borrowed.append((lo, hi))
                 yield
         finally:
+            for bounds in borrowed:
+                _live.release(*bounds)
             # An exception traceback may retain this frame.
             del pending
 

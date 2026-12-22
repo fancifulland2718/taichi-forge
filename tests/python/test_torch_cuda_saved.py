@@ -349,3 +349,73 @@ def test_saved_declared_graph_write_or_snapshot():
         torch.testing.assert_close(t, torch.full_like(t, 7 if copy else 2))
         assert saves.snapshot_bytes == (t.nbytes if copy else 0)
         torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.full_like(x, 2))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_backward_adds_late_cotangent_to_one_handoff(monkeypatch):
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    default = torch.cuda.default_stream()
+    saved = torch.full((512,), 2.0, device="cuda")
+    x = torch.ones_like(saved, requires_grad=True)
+    with torch.cuda.stream(worker), ti.interop.torch_cuda_access(saved, x):
+        with ti.interop.torch_cuda_saved_values() as saves:
+            out = x * saved
+    late = ti.ndarray(ti.f32, 512)
+    cotangent = _view(late)
+    late.fill(4)
+    with pytest.raises(TypeError, match="sequence"):
+        with saves.consume(reads=late):
+            pytest.fail("bare ndarray must not be iterated")
+    with pytest.raises(TypeError, match="sequence"):
+        with saves.consume(reads=cotangent):
+            pytest.fail("bare tensor must not be iterated")
+    with pytest.raises(TypeError, match="Torch tensors"):
+        with saves.consume(reads=(torch.ones(1),)):
+            pytest.fail("CPU read must not be staged")
+
+    waits = []
+    wait = torch.cuda.Stream.wait_stream
+
+    def trace(stream, source):
+        waits.append((stream.cuda_stream, source.cuda_stream))
+        return wait(stream, source)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", trace)
+    with pytest.raises(ValueError, match="after grad"):
+        with torch.cuda.stream(worker), saves.consume(reads=(late,)) as result:
+            assert result is None
+            torch.cuda._sleep(2000000)
+            (grad,) = torch.autograd.grad(out, x, grad_outputs=cotangent)
+            with pytest.raises(RuntimeError, match="saved for backward"):
+                late.fill(0)
+            raise ValueError("after grad")
+    assert waits == [
+        (worker.cuda_stream, default.cuda_stream),
+        (default.cuda_stream, worker.cuda_stream),
+    ]
+    late.fill(0)
+    torch.testing.assert_close(grad, torch.full_like(x, 8))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_pipeline_orders_late_reads_on_both_sides():
+    torch = _torch()
+    worker, producer = torch.cuda.Stream(), torch.cuda.Stream()
+    weight = torch.ones(1024, device="cuda", requires_grad=True)
+    features = torch.full_like(weight, 3)
+    late = torch.zeros_like(weight)
+    with torch.cuda.stream(worker), ti.interop.torch_cuda_access(features, weight):
+        with ti.interop.torch_cuda_saved_values() as saves:
+            prediction = features * weight
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(producer), pipe.access(writes=(late,)):
+            torch.cuda._sleep(2000000)
+            late.fill_(4)
+        with torch.cuda.stream(worker), saves.consume(reads=(late,), pipeline=pipe):
+            torch.cuda._sleep(2000000)
+            (grad,) = torch.autograd.grad(prediction, weight, grad_outputs=late)
+        with torch.cuda.stream(producer), pipe.access(writes=(late,)):
+            late.zero_()
+    torch.testing.assert_close(grad, torch.full_like(weight, 12))
+    torch.testing.assert_close(late, torch.zeros_like(late))
