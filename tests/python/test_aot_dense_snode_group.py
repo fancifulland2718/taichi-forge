@@ -392,6 +392,43 @@ def test_standalone_group_uses_jit_layout_and_owns_member_storage():
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_reproject_interleaved_members_onto_fresh_roots():
+    schema, producer, _ = _interleaved_group(7)
+    paths = [[0, i] for i in range(4, 8)]
+    with Runtime(ti.cfg.arch.name) as runtime:
+        first = runtime.dense_snode_group(schema.to_json(), {"N": 7})
+        old = first.member(paths, "f64", element_shape=(2, 2))
+        old.write(np.full((7, 3, 2, 2), -1, np.float64))
+        with runtime.dense_snode_group(schema.to_json(), {"N": 7}) as other:
+            fresh = other.member(paths, "f64", element_shape=(2, 2))
+            assert not any(fresh.read())
+            data = np.arange(7 * 3 * 4, dtype=np.float64)
+            fresh.write(data)
+            assert (np.frombuffer(old.read(), np.float64) == -1).all()
+            first.close()
+            with pytest.raises(AotError, match="retired"):
+                old.read()
+            old.close()
+            for shape in ((4,), (4, 1), (2, 2)):
+                alias = other.member(paths, "f64", element_shape=shape)
+                assert alias.shape == (7, 3) and alias.element_shape == shape
+                np.testing.assert_array_equal(np.frombuffer(alias.read(), np.float64), data)
+                alias.close()
+            projected = other.member(paths, "f64", element_shape=(2, 2), scalar_axes=True)
+            assert projected.shape == (7, 3, 2, 2) and projected.element_shape == ()
+            np.testing.assert_array_equal(np.frombuffer(projected.read(), np.float64), data)
+            projected.close()
+            for bad, dtype, shape in ((paths, "i64", (2, 2)), (paths, "f64", (2,)),
+                                      (paths[::-1], "f64", (2, 2))):
+                with pytest.raises(AotError):
+                    other.member(bad, dtype, element_shape=shape)
+            np.testing.assert_array_equal(np.frombuffer(fresh.read(), np.float64), data)
+            fresh.close()
+        assert not runtime._resources and not runtime._dense_layouts
+    producer.destroy()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_equal_dense_layouts_keep_independent_storage_and_revocation(monkeypatch):
     schema, producer, _ = _group(7)
     frozen = schema.to_json()

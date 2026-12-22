@@ -2,6 +2,7 @@
 #include <cstring>
 #include <limits>
 #include <set>
+#include <tuple>
 
 #include "argument_binding.h"
 #ifdef TI_WITH_LLVM
@@ -55,6 +56,20 @@ struct capi::DenseSNodeLayout {
   std::unique_ptr<taichi::lang::SNode> root;
   std::vector<std::vector<taichi::lang::SNode *>> recipe_nodes;
   std::string layout;
+
+  // Only address-independent results of member validation live here.
+  // All lookups and insertions run under the runtime submission mutex.
+  using MemberKey = std::tuple<std::string, TiDataType, uint32_t, uint32_t,
+                               uint32_t>;
+  struct Member {
+    TiNdShape shape;
+    bool scalar_axes;
+    uint64_t offset;
+    uint64_t bytes;
+    std::shared_ptr<const taichi::lang::storage::DenseStorageLayoutSpec> affine;
+  };
+  mutable std::map<MemberKey, Member> members;
+  mutable std::size_t selection_bytes{0};
 };
 
 struct capi::DenseSNodeGroup {
@@ -183,16 +198,13 @@ const std::string &Runtime::dense_snode_group_layout(TiMemory handle) {
   return found->second->compiled->layout;
 }
 
-TiNdArray Runtime::dense_snode_group_member(TiMemory handle,
-                                            const std::string &text,
-                                            TiDataType dtype,
-                                            const TiNdShape &element_shape) {
+namespace {
+capi::DenseSNodeLayout::Member project_member(
+    const capi::DenseSNodeLayout &compiled,
+    const std::string &text,
+    TiDataType dtype,
+    const TiNdShape &element_shape) {
   using namespace taichi::lang;
-  dense_snode_group_layout(handle);  // Runtime/owner validation before use.
-  const auto &group = dense_groups_.at(handle);
-  if (element_shape.dim_count > 2)
-    throw MemoryBindingError(
-        "Dense member requires a scalar/vector/matrix element");
   TiNdArray array{};
   array.elem_type = dtype;
   array.elem_shape = element_shape;
@@ -224,11 +236,11 @@ TiNdArray Runtime::dense_snode_group_member(TiMemory handle,
     std::set<int> seen;
     for (const auto &index : paths_json.elems()) {
       if (index.ty != liong::json::L_JSON_INT || index.num_int < 0 ||
-          index.num_int >= group->compiled->recipe_nodes.size() ||
+          index.num_int >= compiled.recipe_nodes.size() ||
           !seen.insert(static_cast<int>(index.num_int)).second)
         throw MemoryBindingError(
             "Dense member requires distinct valid recipe nodes");
-      const auto &expanded = group->compiled->recipe_nodes[index.num_int];
+      const auto &expanded = compiled.recipe_nodes[index.num_int];
       if (expanded.empty() || expanded.front()->type != SNodeType::place)
         throw MemoryBindingError(
             "Dense recipe member must select scalar or tensor places");
@@ -256,7 +268,7 @@ TiNdArray Runtime::dense_snode_group_member(TiMemory handle,
   const auto scalar_type = capi::ndarray_scalar_type(dtype);
   std::vector<SNode *> leaves;
   for (std::size_t lane = 0; lane < lanes; ++lane) {
-    auto *node = schema_nodes ? selected_nodes[lane] : group->compiled->root.get();
+    auto *node = schema_nodes ? selected_nodes[lane] : compiled.root.get();
     if (!schema_nodes) {
       for (int child : paths[lane]) {
         if (child < 0 || static_cast<std::size_t>(child) >= node->ch.size())
@@ -323,15 +335,52 @@ TiNdArray Runtime::dense_snode_group_member(TiMemory handle,
     array.elem_shape = {};
     capi::ndarray_storage_layout(array);
   }
-  const auto bytes = uint64_t(analysis.properties.reachable_end);
+  return {array.shape, scalar_axes, offset,
+          uint64_t(analysis.properties.reachable_end),
+          analysis.properties.ndarray_abi_compatible ? nullptr : layout};
+}
+}  // namespace
+
+TiNdArray Runtime::dense_snode_group_member(TiMemory handle,
+                                            const std::string &text,
+                                            TiDataType dtype,
+                                            const TiNdShape &element_shape) {
+  dense_snode_group_layout(handle);  // Validate the current owner on every use.
+  const auto &group = dense_groups_.at(handle);
+  const auto &compiled = *group->compiled;
+  const auto rank = element_shape.dim_count;
+  if (rank > 2)
+    throw MemoryBindingError(
+        "Dense member requires a scalar/vector/matrix element");
+  // The complete selector distinguishes schema nodes, paths and scalar axes.
+  // Ignore unused ABI padding, but never collapse equal lane counts.
+  capi::DenseSNodeLayout::MemberKey key{
+      text, dtype, rank, rank ? element_shape.dims[0] : 0,
+      rank == 2 ? element_shape.dims[1] : 0};
+  const auto it = compiled.members.find(key);
+  const bool hit = it != compiled.members.end();
+  const auto member = hit ? it->second
+                          : project_member(compiled, text, dtype, element_shape);
   const auto source = get_memory(handle);
-  if (offset > source.size || bytes > source.size - offset)
+  if (member.offset > source.size || member.bytes > source.size - member.offset)
     throw MemoryBindingError(
         "Dense member exceeds its compiled root allocation");
+  // Alternate projections and encodings must not grow with request history.
+  // Bound both the number of records and their variable-length selector text
+  // by the compiled tree. Excess requests still use full validation.
+  if (!hit && compiled.members.size() < compiled.recipe_nodes.size() &&
+      text.size() <= compiled.layout.size() - compiled.selection_bytes) {
+    compiled.members.emplace(std::move(key), member);
+    compiled.selection_bytes += text.size();
+  }
+  TiNdArray array{};
+  array.elem_type = dtype;
+  array.shape = member.shape;
+  if (!member.scalar_axes)
+    array.elem_shape = element_shape;
   array.memory = register_memory(
-      source.allocation, bytes, false, offset, {}, offset, false,
-      group->storage,
-      analysis.properties.ndarray_abi_compatible ? nullptr : layout);
+      source.allocation, member.bytes, false, member.offset, {}, member.offset,
+      false, group->storage, member.affine);
   return array;
 }
 
