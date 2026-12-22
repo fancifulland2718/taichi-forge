@@ -204,22 +204,22 @@ class StaticPreparation:
                 receivers.setdefault(implementation, []).append(methods)
         # A shared method may run on several concrete receivers. Use only
         # unconditional dense fields present on every one of them.
-        dense = {}
+        dense, conditional = {}, {}
         if portable:
             schemas = {module + "." + name: schema for module, _, _, _, _, _, owners, _ in sources
                        for name, schema in owners.items()}
             for owner, methods in self._method_implementations.items():
                 schema = schemas.get(owner, {})
-                # Projecting a predicate captures *both* arms of every use,
-                # including callee reads guarded by a different expression.
-                # A local value proof cannot establish optional storage is
-                # present. Keep the original policy for open layouts.
-                closed = all(not item.get("conditions") and not item.get("optional")
+                direct = all(not item.get("optional")
                              and item["kind"] in ("dense_field", "static", "value", "dimension")
                              for item in schema.values())
-                fields = {name for name, item in schema.items() if closed and item["kind"] == "dense_field"}
+                fields = {name for name, item in schema.items()
+                          if direct and item["kind"] == "dense_field" and not item.get("conditions")}
+                guarded = {name for name, item in schema.items() if item.get("conditions")}
                 for identity in methods.values():
                     dense[identity] = dense[identity] & fields if identity in dense else fields
+                    if guarded:
+                        conditional.setdefault(identity, set()).update(guarded)
         self._dense_copies = set()
         self._qualified_calls = {}
         for module, _, _, _, tree, kind, _, _ in sources:
@@ -325,12 +325,6 @@ class StaticPreparation:
                    for node in nodes):
                 aliases.clear()
             self._local_values[id(function)] = reads, stores, aliases
-            if (dense.get(identity) and any(kind(d) == "kernel" for d in function.decorator_list)
-                    and not any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.Global,
-                                                   ast.Nonlocal, ast.Import, ast.ImportFrom))
-                                and node is not function for node in nodes)):
-                self._dense_copies.update(_dense_local_copies(
-                    function, receiver, dense[identity], parents, kind, reads, stores))
             self._numeric_locals[id(function)] = self._numeric_assignments(
                 function, parents, kind, stores, nodes=nodes, numeric_finals=function_globals.get(id(function), ()))
         # A call name qualifies only when every definition with that name in
@@ -397,9 +391,11 @@ class StaticPreparation:
         self._tasks = tasks
         self._indirect_tasks = {key for key, callees in indirect.items() if callees & self.task_context_functions}
         self._indirect_execution = {key for key, callees in indirect.items() if callees & self.execution_functions}
+        member_uses = []
         for identity, function, kind in functions:
             nodes, parents = function_syntax[id(function)]
             uses = {False: {}, True: {}}
+            attributes = []
             edges = set()
             parameters = (*function.args.posonlyargs, *function.args.args)
             receiver = parameters[0].arg if parameters and identity in self._task_context_methods else None
@@ -491,9 +487,34 @@ class StaticPreparation:
                         fields = _local_guard_fields(node, receiver, parents, kind)
                         for context in uses.values():
                             context.setdefault('guard_fields:' + node.attr, set()).update(fields)
-                    for threaded, context in uses.items():
-                        context.setdefault(node.attr, set()).update(self._use(node, parents, kind, threaded))
+                    attributes.append(node)
+                    for context in uses.values():
+                        context.setdefault(node.attr, set())
             self._functions[identity] = uses, edges
+            member_uses.append((identity, function, kind, uses, attributes))
+
+        # Record the complete call graph before classifying member uses. A
+        # predicate projected for one local update captures both arms at all
+        # uses, including reads hidden in helpers. An unrelated observer's
+        # conditional storage, however, does not affect this entry.
+        for identity, function, kind, uses, attributes in member_uses:
+            nodes, parents = function_syntax[id(function)]
+            if (dense.get(identity) and any(kind(d) == "kernel" for d in function.decorator_list)
+                    and len(self._parameters[identity]) == 1 and not function.args.kwonlyargs
+                    and not any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+                                                  ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom))
+                                and node is not function for node in nodes)):
+                guarded = conditional.get(identity)
+                names = self._collect_entry_uses(identity) if guarded else ()
+                if not guarded or (guarded.isdisjoint(names)
+                                   and not any(k == "*" or k.startswith("getattr:") for k in names)):
+                    reads, stores, _ = self._local_values[id(function)]
+                    self._dense_copies = _dense_local_copies(
+                        function, self._parameters[identity][0], dense[identity], parents, kind, reads, stores)
+            for node in attributes:
+                for threaded, context in uses.items():
+                    context[node.attr].update(self._use(node, parents, kind, threaded))
+            self._dense_copies.clear()
             for name, reasons in uses[False].items():
                 self.uses.setdefault(name, set()).update(reasons)
 
@@ -503,7 +524,6 @@ class StaticPreparation:
         # syntax of helpers in that conservative call closure.
         self._local_values.clear()
         self._numeric_locals.clear()
-        self._dense_copies.clear()
         self._value_uses.clear()
         function_syntax.clear()
         self._syntax = {
@@ -569,6 +589,12 @@ class StaticPreparation:
             return self._entry_uses[identity]
         if identity not in self._functions:
             return self.uses
+        result = self._collect_entry_uses(identity, owners)
+        if not owners:
+            self._entry_uses[identity] = result
+        return result
+
+    def _collect_entry_uses(self, identity, owners=None):
         # Bind only actual owner ports. Propagate paths, never user objects,
         # through a resolved method's positional or keyword arguments.
         initial = {}
@@ -617,8 +643,6 @@ class StaticPreparation:
                 # to another function's first argument.
                 targets = (qualified,) if qualified else self._names[callee]
                 pending.extend((target, threaded or local, ()) for target in targets)
-        if not owners:
-            self._entry_uses[identity] = result
         return result
 
     def requires_task_context(self, source, args):

@@ -5081,6 +5081,36 @@ class Model:
             np.testing.assert_array_equal(owner.y.to_numpy(), reference)
 
 
+@pytest.mark.parametrize("read", ["unrelated", "direct", "helper", "reflective"])
+def test_package_dense_copy_checks_optional_storage_in_callees(read):
+    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.tools._compiled_host import decorator_resolver
+
+    expression = {"unrelated": "self.x[i]", "direct": "self.history[i]",
+                  "helper": "self.sample(i)", "reflective": "getattr(self, 'history')[i]"}[read]
+    source = f"""import taichi_forge as ti
+class Model:
+    @ti.kernel
+    def step(self):
+        for i in range(self.n):
+            point = self.x[i]
+            result = point + 1
+            if ti.static(self.flag):
+                result = point
+                result += {expression}
+            self.x[i] = result
+    @ti.func
+    def sample(self, i):
+        return self.history[i]
+"""
+    tree = ast.parse(source)
+    fields = {"x": {"kind": "dense_field"}, "history": {"kind": "dense_field", "conditions": {"present": True}}}
+    methods = {name: "model.Model." + name for name in ("step", "sample")}
+    proof = StaticPreparation([("model", None, None, source, tree, decorator_resolver(tree), {"Model": fields}, None)],
+                              method_implementations={"model.Model": methods}, portable=True)
+    assert (proof.entry_uses("model.Model.step")["flag"] == {"prepare_condition"}) == (read == "unrelated")
+
+
 @pytest.mark.parametrize("obstacle", ["static", "loop", "escape", "optional", "derived", "alias", "unproven"])
 def test_package_dense_copy_needs_value_and_storage_proof(obstacle):
     from taichi_forge.aot._package_static import StaticPreparation
