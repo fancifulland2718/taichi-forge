@@ -1825,7 +1825,8 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
       if (llvm::isInstructionTriviallyDead(&inst))
         dead.emplace_back(&inst);
   llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
-  if (arch_is_cpu(arch) && !constant_int_args.empty() && !reverse)
+  // Call-site literals are fixed even when Prepare supplies no bindings.
+  if (arch_is_cpu(arch) && !reverse)
     fold_frame_constants(*entry);
   promote_block_locals(*entry);
   fold_empty_ranges(*entry);

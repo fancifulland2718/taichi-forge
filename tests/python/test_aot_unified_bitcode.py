@@ -669,13 +669,22 @@ def test_unified_cpu_folds_only_proven_helper_arguments(tmp_path):
         for i in range(data.shape[0]):
             data[i] = choose(live + i, policy) + choose(i, 0)
 
+    @ti.kernel
+    def known(data: ti.types.ndarray(ti.i32, 1), live: ti.i32):
+        data[0] = choose(live, 0)
+
     producer = ti.aot.Module(artifact_format="unified-bc-library")
     producer.add_kernel(route)
+    producer.add_kernel(known)
     path = tmp_path / "helper_args.tcm"
     producer.archive(str(path))
     with ti.aot.borrow_runtime() as runtime, runtime.load_module(path) as module:
         kernel = module.kernel("route")
         with closing(runtime.ndarray("i32", (9,))) as data:
+            # A literal at the call site is fixed even without a Prepare binding.
+            with module.kernel("known").bind(data, Scalar("i32", 13)).prepare() as call:
+                call.submit().wait()
+            assert array("i", data.read())[0] == 15
             for policy, live in ((0, 11), (3, 4), (2, -3), (0, 7)):
                 bound = kernel.bind(data, Scalar("i32", policy), Scalar("i32", live))
                 if policy & 1:
