@@ -7105,7 +7105,7 @@ def _branch_packet(
 
 
 def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, cases, arm_counts):
-    """Gate flat array loops with the same indirect launches in JIT and AOT."""
+    """Gate flat array kernels with the same indirect launches in JIT and AOT."""
     cfg = impl.current_cfg()
     if (not isinstance(branches, _CompiledCGraphNode) or condition._component_capture is not None
             or cfg.kernel_profiler or cfg.vulkan_dispatch_cache):
@@ -7128,15 +7128,20 @@ def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, c
     for desc, dispatch in zip(metadata, branches.recording_dispatches):
         domain = desc.get("iteration_domain") or {}
         ids = domain.get("arg_id", ())
-        if (domain.get("kind") != "external_tensor" or len(ids) != 1
-                or dispatch.dispatch_packet is not None
+        if (dispatch.dispatch_packet is not None or not dispatch.args
                 or any(arg.tag != ArgKind.NDARRAY for arg in dispatch.args)):
+            return None
+        tasks = tuple(impl.get_runtime().prog._kernel_task_manifest(dispatch.kernel))
+        if len(tasks) != 1:
+            return None
+        if tasks[0]["task_type"] == "serial":
+            launches.append((None, 1))
+            continue
+        if (tasks[0]["task_type"] != "range_for" or not tasks[0]["selected_block_size"]
+                or domain.get("kind") != "external_tensor" or len(ids) != 1):
             return None
         array = dispatch.args[ids[0]]
         if array.field_dim != 1 or array.element_shape:
-            return None
-        tasks = tuple(impl.get_runtime().prog._kernel_task_manifest(dispatch.kernel))
-        if len(tasks) != 1 or tasks[0]["task_type"] != "range_for" or not tasks[0]["selected_block_size"]:
             return None
         launches.append((array, int(tasks[0]["selected_block_size"])))
     # Publish all packets before running a body, even if it updates a
@@ -7147,13 +7152,23 @@ def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, c
     decision = region.private_ndarray("decision", i32, 1, exclusive_submission=False)
     for arm, length in enumerate(arm_counts):
         index = region.private_scalar(f"index_{arm}", i32, arm)
+        arm_packets = {}
         for _ in range(length):
             position = len(packets)
             array, block = launches[position]
+            # Serial tasks always need one group. Use the existing
+            # singleton decision buffer for its shape only. Packets are
+            # immutable across the arm, including writes to the selector.
+            domain = decision if array is None else array
+            key = (domain.name, block)
+            if key in arm_packets:
+                packets.append(arm_packets[key])
+                continue
             packet = region.private_ndarray(f"gate_{position}", u32, 3, exclusive_submission=False)
             packets.append(packet)
+            arm_packets[key] = packet
             region.dispatch(
-                _branch_packet, control, array, packet, index, count,
+                _branch_packet, control, domain, packet, index, count,
                 region.private_scalar(f"block_{position}", i32, block), decision,
                 template_args={"record": position == 0},
             )
@@ -7175,7 +7190,7 @@ def _select_branch_lowering(node, condition, selector, kind, cases, mode, recipe
                 node._vulkan_branch, node._vulkan_decision = recording
                 return True, "vulkan_indirect"
         if mode == "native_required":
-            raise TaichiRuntimeError(f"Graph {kind} requires flat Vulkan array range kernels in every branch")
+            raise TaichiRuntimeError(f"Graph {kind} requires flat Vulkan array kernels with one serial or range task per dispatch")
         return False, "unsupported_vulkan_branch"
     return _cuda_branch_upgrade_status(arch, mode, kind, requested_recipe=recipe)
 
