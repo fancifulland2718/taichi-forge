@@ -18,7 +18,7 @@ def test_repeated_large_section_reads_keep_json_copy_semantics(sort_keys, monkey
     from taichi_forge_runtime.aot._component_info import _ContractSections, _SectionSnapshot
 
     row = {"z": [1, "路径", -0.0], "b": (False, None, 2**70), "a": {"nested": []}}
-    source = {"resources": [row] * 256, "compilation": {"entries": [row] * 256}}
+    source = {"resources": [row] * 1024, "compilation": {"entries": [row] * 256}}
     sections = _ContractSections(source, sort_keys=sort_keys)
     expected = json.dumps(source, sort_keys=sort_keys)
     row["z"].clear()
@@ -43,6 +43,29 @@ def test_repeated_large_section_reads_keep_json_copy_semantics(sort_keys, monkey
     assert view["compilation"]["entries"][0]["z"]
     with pytest.raises(TypeError):
         _SectionSnapshot(snapshot._data)
+
+
+def test_large_snapshot_shares_only_immutable_values():
+    import marshal
+    from taichi_forge_runtime.aot._component_info import _SectionSnapshot
+
+    text = "repeated compiler symbol / 接触状态" * 3
+    record = {"name": text, "args": [text, {"value": text}], "empty": []}
+    source = [record] * 1024 + [{"key": f"unique-{i}"} for i in range(4200)] + [record]
+    document = json.dumps(source)
+    snapshot = _SectionSnapshot(source)
+    first = snapshot.read()
+    assert json.dumps(first) == document
+    assert len(snapshot._data) < len(marshal.dumps(json.loads(document)))
+    first[0]["args"][1]["value"] = "edited"
+    first[0]["empty"].append("x")
+    assert first[-1] == record
+    second = snapshot.read()
+    assert json.dumps(second) == document
+    assert type(second) is list and type(second[0]) is dict
+    second[-1]["args"].clear()
+    assert second[0] == record
+    assert json.dumps(snapshot.read()) == document
 
 
 def test_contract_view_decodes_only_selected_sections(monkeypatch):

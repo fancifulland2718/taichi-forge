@@ -224,6 +224,27 @@ def _check_configuration(expected, configuration):
             raise ValueError(f"Component configuration {name!r} requires a different compiled variant")
 
 
+def _share_snapshot_strings(value, strings):
+    """Let marshal encode repeated string values as references within one section."""
+    if type(value) is dict:
+        items = value.items()
+    elif type(value) is list:
+        items = enumerate(value)
+    else:
+        return
+    for key, item in items:
+        if type(item) is str:
+            # JSON already shares object keys. Avoid interning artifact text
+            # globally or growing scratch space with a stream of unique names.
+            if len(item) > 3:
+                if len(strings) < 4096:
+                    value[key] = strings.setdefault(item, item)
+                else:
+                    value[key] = strings.get(item, item)
+        elif type(item) is dict or type(item) is list:
+            _share_snapshot_strings(item, strings)
+
+
 class _SectionSnapshot:
     """One private snapshot, with a fresh mutable result for each reader."""
 
@@ -245,8 +266,10 @@ class _SectionSnapshot:
             # Concurrent first readers may independently encode the same
             # section. Publish one complete immutable value before returning.
             try:
+                if len(data) >= 65536:
+                    _share_snapshot_strings(result, {})
                 packed = marshal.dumps(result)
-            except (ValueError, OverflowError):
+            except (ValueError, OverflowError, RecursionError):
                 return result  # Exceeds the interpreter's encoding limits.
             if len(packed) < len(data):
                 self._data = packed
