@@ -14,6 +14,9 @@ the prior cleanup before any command of the next step.
 The accepted/rejected readers save the pre-commit count only in matching
 arms after publication. The split mode gives the post-commit scan a new
 counter so the branch never sees its destination (requires --ratio).
+The ordered modes opt only raw counts out of exclusive submission on this
+single ordered stream. With ordered_high only the high count opts out,
+so a joint scan still writes an exclusive active count.
 Pass multiple modes for randomly interleaved steady-state measurements.
 The _single modes keep the same hand kernels in one graph with private scratch.
 The _wait controls keep identical kernels and require the canonical
@@ -38,13 +41,16 @@ class Case:
         self.idle = None
         manual = label in ("pair", "hand", "guarded", "block", "fused")
         mode = "guarded" if label == "fused" else label.removesuffix("_single").removesuffix("_wait")
+        ordered = {"ordered": "raw", "ordered_high": "high", "guarded_ordered": "raw", "hand_ordered": "raw"}
+        mode = mode.removesuffix("_ordered")
         if mode not in ("hand", "guarded", "block"):
             mode = "direct"
         params = (mode, a.size, loads, steps, a.budget)
         options = dict(reader=a.reader, public_count=manual and bool(a.reader),
                        ratio=a.ratio, joint=a.joint, fused=label == "fused",
                        fixed_thresholds=a.fixed_thresholds and label != "fused",
-                       active_change=a.active_change, entry=a.entry, split_count=label == "split")
+                       active_change=a.active_change, entry=a.entry, split_count=label == "split",
+                       ordered_counts=ordered.get(label))
         start = perf_counter_ns()
         if label == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
@@ -124,6 +130,7 @@ class Case:
                               p95_us=float(np.percentile(whole, 95)), host=host, counters=counters,
                               inclusive_us=(self.build_ms * 1000 + first + whole.sum() * a.rounds) / timed,
                               storage_waits=sum(m.internal_storage_waits for m in memory),
+                              acquisitions=sum(m.workspace_lane_acquisitions for m in memory),
                               known=sum(m.persistent_bytes for m in memory), omitted=omitted, events=events,
                               idle_reuses=sum(slot.get("probe_reuses", 0) for g in graphs
                                               for slot in g._instance._observation_arena._slots))))
@@ -137,6 +144,7 @@ def main():
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "split", "retained", "late", "pair", "hand", "guarded", "block",
                             "hand_single", "guarded_single", "block_single", "fused",
+                            "ordered", "ordered_high", "guarded_ordered", "hand_ordered",
                             "guarded_wait", "block_wait"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")

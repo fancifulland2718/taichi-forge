@@ -155,7 +155,7 @@ def active_difference(initial: S, final: S, delta: S):
 
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
           shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False,
-          active_change=False, entry=False, split_count=False):
+          active_change=False, entry=False, split_count=False, ordered_counts=None):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -223,12 +223,19 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         if reader == stage:
             b.dispatch(record_coverage, step, above, port("counts", steps))
 
+    # This benchmark has one producer on one ordered device queue. Only
+    # explicitly selected private counts opt out of exclusive submission.
+    # Derived display values retain their default completion requirement.
+    def raw(name):
+        ordered = ordered_counts == "raw" or (ordered_counts == "high" and name == "above")
+        return b.private_ndarray(name, ti.i32, (), exclusive_submission=not ordered)
+
     if coverage or reader:
-        counter = port("above") if public_count else b.private_ndarray("above", ti.i32, ())
+        counter = port("above") if public_count else raw("above")
     if coverage and ratio:
         if active_change:
-            initial = b.private_ndarray("initial", ti.i32, ())
-        final = b.private_ndarray("active", ti.i32, ())
+            initial = raw("initial")
+        final = raw("active")
         share = b.private_ndarray("share", ti.i32, ())
     sample_field("before")
 
