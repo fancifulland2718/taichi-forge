@@ -7439,11 +7439,14 @@ def test_structured_graph_native_async_replay_is_bounded_across_drop_and_reset()
     graph._graph_stats
     retained = []
     all_arguments = []
+    uses = {}
     for submission in range(64):
         target = 1 + submission % 7
         arguments = _structured_while_args(target=target)
         all_arguments.append(arguments)
         ticket = graph.submit(arguments)
+        slot = ticket._observation._slot["index"]
+        uses[slot] = uses.get(slot, 0) + 1
         if submission % 8 == 0:
             retained.append((ticket, target))
         else:
@@ -7461,19 +7464,21 @@ def test_structured_graph_native_async_replay_is_bounded_across_drop_and_reset()
     ti.sync()
     assert not impl.pytaichi._runtime_submission_owners
 
-    # Unused region candidates have empty counters. Find the single cache
-    # that actually replayed the loop instead of assuming a lowering order.
-    (native_stats,) = [stats for stats in graph._graph_stats if stats["captures"]]
-    assert native_stats["backend"] == "cuda"
-    assert native_stats["captures"] == 1
-    assert native_stats["patched_replays"] == 31
-    # Sixty-four distinct resource bindings rotate through two reusable MRU
-    # executables. Counters describe only the current slot, so each slot owns
-    # half of this sequence rather than reporting an aggregate of 64.
-    assert native_stats["asynchronous_control_updates"] == 32
-    assert native_stats["backend_replay_signature_slots"] == 2
-    assert 1 <= native_stats["peak_deferred_replay_batches"] <= 2
-    assert native_stats["deferred_replay_waits"] >= 0
+    # Each observed destination owns a lazy replay cache. The current
+    # MRU executable handles alternating bindings within that slot.
+    active = [stats for stats in graph._graph_stats if stats["captures"]]
+    assert len(active) == len(uses) <= graph.execution_stats().memory.observation_arena_slots
+    active.sort(key=lambda stats: (stats["asynchronous_control_updates"], stats["backend_replay_signature_slots"]))
+    for native_stats, count in zip(active, sorted(uses.values())):
+        updates = (count + 1) // 2
+        assert native_stats["diagnostics_counters_complete"]
+        assert native_stats["backend"] == "cuda"
+        assert native_stats["captures"] == 1
+        assert native_stats["patched_replays"] == updates - 1
+        assert native_stats["asynchronous_control_updates"] == updates
+        assert native_stats["backend_replay_signature_slots"] == min(2, count)
+        assert 1 <= native_stats["peak_deferred_replay_batches"] <= 2
+        assert native_stats["deferred_replay_waits"] >= 0
 
     live_arguments = _structured_while_args(target=20)
     live_ticket = graph.submit(live_arguments)

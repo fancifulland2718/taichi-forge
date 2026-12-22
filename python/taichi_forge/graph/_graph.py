@@ -8291,6 +8291,7 @@ class _CompiledWhileGraphNode:
         )
         self._last_report = None
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
+        self._submission_diagnostics = False
         self._native_region_caches = {}
         self._trial_masked_caches = {}
         self._vulkan_chunk_limits = {}
@@ -8417,6 +8418,14 @@ class _CompiledWhileGraphNode:
     def supports_native_submission(self):
         return self._supports_native_submission
 
+    def new_submission_cache(self):
+        # Slot and telemetry caches can first appear after the caller's
+        # diagnostic opt-in. Enable counters before their first replay.
+        cache = _ti_core.CompiledGraphJITCache()
+        if self._submission_diagnostics:
+            cache._debug_graph_stats()
+        return cache
+
     def prepare_counted_submission(self):
         if self._counted_submission is not None or not self.max_iterations:
             return
@@ -8437,7 +8446,7 @@ class _CompiledWhileGraphNode:
             if i == boundary:
                 builder.dispatch(tick, symbols, "")
             builder.dispatch(dispatch.kernel, dispatch.args, desc["dispatch_label"])
-        self._counted_submission = builder.compile(), _ti_core.CompiledGraphJITCache(), prefix
+        self._counted_submission = builder.compile(), self.new_submission_cache(), prefix
 
     def run_for_submission(self, context, temporaries=None, *, measurement=None):
         if not self.supports_native_submission:
@@ -9456,6 +9465,7 @@ class _CompiledWhileGraphNode:
 
     @property
     def debug_graph_stats(self):
+        self._submission_diagnostics = True
         chunk_stats = tuple(node.debug_graph_stats for node in self._chunks.values())
         condition_stats = (self._condition.debug_graph_stats,)
         if self._counted_submission is not None:
@@ -14736,7 +14746,7 @@ class _CudaWhileSubmissionRegion:
         # preparation of a prefix must not poison a valid fallback body.
         caches = control._native_region_caches
         if without_snapshot not in caches:
-            caches[without_snapshot] = _ti_core.CompiledGraphJITCache()
+            caches[without_snapshot] = control.new_submission_cache()
         self._conditional_cache = caches[without_snapshot]
         self._last_cache = self._conditional_cache
         self._snapshots = []
@@ -14786,7 +14796,7 @@ class _CudaWhileSubmissionRegion:
             key = ("capture", probe_slot)
         caches = self.control._trial_masked_caches if masked else self.control._native_region_caches
         if key not in caches:
-            caches[key] = _ti_core.CompiledGraphJITCache()
+            caches[key] = self.control.new_submission_cache()
         return args, caches[key]
 
     def try_masked(self, context, probe_slot=None):
