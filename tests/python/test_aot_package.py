@@ -10688,6 +10688,66 @@ def cap(x):
     build("changed", True, changed=True)
 
 
+def test_relinked_leaf_preserves_cpu_forwarding_specialization(tmp_path, monkeypatch, capfd):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import Scalar
+    from taichi_forge_runtime.aot._package_manifest import decode_manifest
+
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "forwarded_gain"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    source = """import taichi_forge as ti
+@ti.real_func
+def leaf(pair: ti.types.vector(2, ti.i32), active: ti.i32, mode: ti.i32) -> ti.i32:
+    result = pair[0] - pair[1]
+    if active:
+        result += GAIN * mode
+    return result
+
+@ti.real_func
+def forward(x: ti.i32, active: ti.i32, mode: ti.i32) -> ti.i32:
+    return leaf(ti.Vector([x, -x]), active, mode)
+
+@ti.kernel
+def choose(out: ti.types.ndarray(ti.i32, 1), active: ti.i32, mode: ti.i32, live: ti.i32):
+    out[0] = forward(live, active, mode)
+"""
+    for label, gain in (("seed", 3), ("edit", 5), ("cold", 5)):
+        (src / (name + ".py")).write_text(source.replace("GAIN", str(gain)))
+        out = tmp_path / label
+        cache = tmp_path / ("fresh" if label == "cold" else "cache")
+        try:
+            ti.aot.export_package(importlib.import_module(name), out, arch=ti.cpu, source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        if label == "edit":
+            assert "continuing with the package producer" not in log
+            counts = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert counts["value_function_emissions"] == 1 and counts["unified_root_emissions"] == 0
+
+        manifest = decode_manifest(json.loads((out / "package.json").read_bytes())["base"])
+        symbol, = manifest["entries"]
+        with Runtime("x64") as runtime, runtime.load_module(out / "code.tcm") as module, closing(
+                runtime.ndarray("i32", (1,))) as data:
+            kernel = module.kernel(symbol)
+            # A replacement can read mode before the branch. The read is
+            # dead only when the fixed guard removes its last actual user.
+            for active, mode, x, miss in ((0, 2, 7, True), (0, 3, -5, False), (1, 2, 8, True),
+                                          (1, 3, 6, True), (0, 3, 9, False)):
+                bound = kernel.bind(data, Scalar("i32", active), Scalar("i32", mode), Scalar("i32", x))
+                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(1, 2)) as call:
+                    call.submit().wait()
+                assert data.to_numpy().tolist() == [2 * x + gain * mode * active]
+                compiled = any(row["path"].endswith("cpp.unified.prepare.compile")
+                               for row in profile.records(include_python=False))
+                assert compiled == miss, (label, active, mode)
+
+
 @pytest.mark.parametrize("local", [False, True])
 def test_recorded_caller_removal_uses_published_coefficient(tmp_path, monkeypatch, local):
     src = tmp_path / "src"

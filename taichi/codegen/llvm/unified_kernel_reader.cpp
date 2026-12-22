@@ -459,6 +459,15 @@ bool confined_frame_member(llvm::User *user, llvm::Value *pointer, llvm::Type *t
          store->getValueOperand() != pointer && store->getValueOperand()->getType() == type;
 }
 
+void remove_dead_instructions(llvm::Function &entry) {
+  llvm::SmallVector<llvm::WeakTrackingVH, 16> dead;
+  for (auto &bb : entry)
+    for (auto &inst : bb)
+      if (llvm::isInstructionTriviallyDead(&inst))
+        dead.emplace_back(&inst);
+  llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
+}
+
 // A unified helper receives a private record. Inlining can leave separate
 // addresses for the store and the read of a field. Propagate only integer
 // literals with a dominating initialization and no possible alternate write.
@@ -542,8 +551,13 @@ bool fold_frame_round(llvm::Function &entry) {
         load->eraseFromParent();
     }
   }
-  if (!values.empty())
+  if (!values.empty()) {
     fold_empty_ranges(entry);
+    // An inlined helper can load its arguments before a fixed guard.
+    // Pruning the last user leaves the load in the predecessor. Drop
+    // dead operands before the next round counts reads of each slot.
+    remove_dead_instructions(entry);
+  }
   return !values.empty() || !unused.empty();
 }
 
@@ -1869,12 +1883,7 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
   llvm::removeUnreachableBlocks(*entry);
   // Recovering a forwarded array can leave the original descriptor unpack
   // unused. Remove dead address computations before the target sees them.
-  llvm::SmallVector<llvm::WeakTrackingVH, 16> dead;
-  for (auto &bb : *entry)
-    for (auto &inst : bb)
-      if (llvm::isInstructionTriviallyDead(&inst))
-        dead.emplace_back(&inst);
-  llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
+  remove_dead_instructions(*entry);
   // Call-site literals are fixed even when Prepare supplies no bindings.
   if (arch_is_cpu(arch) && !reverse)
     fold_frame_constants(*entry);
