@@ -1004,6 +1004,47 @@ def test_unified_cpu_folds_only_proven_helper_arguments(tmp_path):
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_cpu_nested_helper_keeps_tensor_and_guard_independent(tmp_path):
+    from array import array
+    from contextlib import closing
+    from taichi_forge_runtime.aot import Scalar
+
+    @ti.real_func
+    def leaf(pair: ti.types.vector(2, ti.i32), mode: ti.i32) -> ti.i32:
+        result = pair[0] + 3 * pair[1]
+        if mode:
+            result = ti.simt.warp.active_mask()
+        return result
+
+    @ti.real_func
+    def forward(value: ti.i32, mode: ti.i32) -> ti.i32:
+        return leaf(ti.Vector([value, value + 1]), mode)
+
+    @ti.kernel
+    def step(data: ti.types.ndarray(ti.i32, 1), mode: ti.i32, live: ti.i32):
+        for i in range(data.shape[0]):
+            data[i] = forward(live + i, mode)
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(step)
+    path = tmp_path / "nested_guard.tcm"
+    producer.archive(str(path))
+    with ti.aot.borrow_runtime() as runtime, runtime.load_module(path) as module:
+        kernel = module.kernel("step")
+        with closing(runtime.ndarray("i32", (7,))) as data:
+            for live in (3, -4):
+                bound = kernel.bind(data, Scalar("i32", 0), Scalar("i32", live))
+                with bound.prepare(specialize=True, constant_args=(1,)) as call:
+                    call.submit().wait()
+                assert array("i", data.read()).tolist() == [4 * (live + i) + 3 for i in range(7)]
+            # A live zero cannot establish the guard, nor can a previous binding.
+            for mode, fixed in ((0, ()), (1, (1,))):
+                bound = kernel.bind(data, Scalar("i32", mode), Scalar("i32", 2))
+                with pytest.raises(RuntimeError, match="requires CUDA"):
+                    bound.prepare(specialize=True, constant_args=fixed)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_cpu_extent_decisions_keep_exact_capacity(tmp_path):
     from array import array
     from contextlib import closing

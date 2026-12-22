@@ -432,10 +432,37 @@ bool local_address(Stmt *address) {
   return address->is<AllocaStmt>();
 }
 
+// A tensor argument occupies a nested record. Its first lane may use
+// the record address directly. Validate all accesses before treating a
+// sibling scalar as independent, without propagating tensor values.
+bool confined_frame_member(llvm::User *user, llvm::Value *pointer, llvm::Type *type) {
+  if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+    auto *record = llvm::dyn_cast<llvm::StructType>(type);
+    if (!record || gep->getSourceElementType() != record)
+      return false;
+    auto [root, index] = frame_slot(gep);
+    if (root != pointer || unsigned(index) >= record->getNumElements())
+      return false;
+    return llvm::all_of(gep->users(), [&](llvm::User *next) {
+      return confined_frame_member(next, gep, record->getElementType(index));
+    });
+  }
+  while (auto *record = llvm::dyn_cast<llvm::StructType>(type)) {
+    if (!record->getNumElements())
+      return false;
+    type = record->getElementType(0);
+  }
+  if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user))
+    return load->isSimple() && load->getType() == type;
+  auto *store = llvm::dyn_cast<llvm::StoreInst>(user);
+  return store && store->isSimple() && store->getPointerOperand() == pointer &&
+         store->getValueOperand() != pointer && store->getValueOperand()->getType() == type;
+}
+
 // A unified helper receives a private record. Inlining can leave separate
 // addresses for the store and the read of a field. Propagate only integer
 // literals with a dominating initialization and no possible alternate write.
-void fold_frame_constants(llvm::Function &entry) {
+bool fold_frame_round(llvm::Function &entry) {
   struct Slot {
     llvm::StoreInst *store{};
     bool unknown{};
@@ -443,6 +470,7 @@ void fold_frame_constants(llvm::Function &entry) {
   };
   std::unique_ptr<llvm::DominatorTree> dom;
   std::vector<std::pair<llvm::WeakVH, llvm::ConstantInt *>> values;
+  std::vector<llvm::StoreInst *> unused;
   for (auto &inst : entry.getEntryBlock()) {
     auto *frame = llvm::dyn_cast<llvm::AllocaInst>(&inst);
     if (!frame || frame->use_empty() || frame->isArrayAllocation())
@@ -454,6 +482,8 @@ void fold_frame_constants(llvm::Function &entry) {
     auto access = [&](llvm::User *user, llvm::Value *pointer, unsigned index) {
       auto &slot = slots[index];
       auto *type = record->getElementType(index);
+      if (!type->isIntegerTy())
+        return confined_frame_member(user, pointer, type);
       if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
         if (!load->isSimple() || load->getType() != type)
           return false;
@@ -462,7 +492,7 @@ void fold_frame_constants(llvm::Function &entry) {
         if (!store->isSimple() || store->getPointerOperand() != pointer ||
             store->getValueOperand() == pointer || store->getValueOperand()->getType() != type)
           return false;
-        if (slot.store || !llvm::isa<llvm::ConstantInt>(store->getValueOperand()))
+        if (slot.store)
           slot.unknown = true;
         slot.store = store;
       } else {
@@ -473,7 +503,7 @@ void fold_frame_constants(llvm::Function &entry) {
     bool valid = llvm::all_of(frame->users(), [&](llvm::User *user) {
       if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
         if (gep->getSourceElementType() != record)
-          return false;
+          return access(user, frame, 0);
         auto [root, index] = frame_slot(gep);
         return root == frame && unsigned(index) < slots.size() &&
                llvm::all_of(gep->users(), [&](llvm::User *u) { return access(u, gep, index); });
@@ -484,7 +514,13 @@ void fold_frame_constants(llvm::Function &entry) {
     if (!valid)
       continue;
     for (auto &slot : slots) {
-      if (!slot.store || slot.unknown || slot.loads.empty())
+      if (!slot.store || slot.unknown)
+        continue;
+      if (slot.loads.empty()) {
+        unused.push_back(slot.store);
+        continue;
+      }
+      if (!llvm::isa<llvm::ConstantInt>(slot.store->getValueOperand()))
         continue;
       if (!dom)
         dom = std::make_unique<llvm::DominatorTree>(entry);
@@ -493,6 +529,11 @@ void fold_frame_constants(llvm::Function &entry) {
         if (dom->dominates(slot.store, load))
           values.emplace_back(load, literal);
     }
+  }
+  for (auto *store : unused) {
+    auto *value = store->getValueOperand();
+    store->eraseFromParent();
+    llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
   }
   for (auto &[handle, value] : values) {
     if (auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(handle)) {
@@ -503,6 +544,15 @@ void fold_frame_constants(llvm::Function &entry) {
   }
   if (!values.empty())
     fold_empty_ranges(entry);
+  return !values.empty() || !unused.empty();
+}
+
+void fold_frame_constants(llvm::Function &entry) {
+  // A folded load can initialize a deeper frame. Conversely a pruned
+  // branch can leave an outer frame with only a forwarding store. Each
+  // successful round removes at least one access and introduces none.
+  while (fold_frame_round(entry)) {
+  }
 }
 
 // After helper inlining, many private slots are only used within one
