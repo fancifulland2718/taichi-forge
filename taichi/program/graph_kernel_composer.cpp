@@ -341,16 +341,141 @@ std::optional<GraphMapComposition> compose_graph_map_kernels(
 
 namespace {
 
-// Collapse only complete, identical, constant CUDA blocks. No source
-// operation may depend on a particular lane layout or bypass a barrier.
+// Prove that a lane outside a device-published prefix does nothing.
+// Follow only the path where index < count is false. The frontend may
+// implement short circuiting with private boolean temporaries. Any other
+// operation on this path (even a second array read) rejects the shortcut.
+class InactiveLane {
+ public:
+  GlobalLoadStmt *prove(RangeForStmt *range,
+                        const GraphKernelMetadata &metadata,
+                        const std::vector<int> &remap) {
+    if (!visit(range->body.get(), range) || !compared_)
+      return nullptr;
+    // All aliases of the same symbol in this dispatch must be read-only.
+    // The standalone binding check separates distinct symbols. A later
+    // serial dispatch is free to publish a different count for the next turn.
+    bool read = false;
+    for (const auto &effect : metadata.effects) {
+      if (remap[effect.arg_id[0]] == count_->arg_id[0]) {
+        if (effect.access != "read")
+          return nullptr;
+        read = true;
+      }
+    }
+    return read ? value_ : nullptr;
+  }
+
+ private:
+  bool visit(Block *block, RangeForStmt *range) {
+    for (const auto &statement : block->statements) {
+      auto *s = statement.get();
+      if (s->is<LoopIndexStmt>() || s->is<ArgLoadStmt>() ||
+          s->is<ExternalPtrStmt>() || s->is<AllocaStmt>())
+        continue;
+      if (auto *c = s->cast<ConstStmt>()) {
+        if (c->ret_type == PrimitiveType::u1)
+          known_[c] = c->val.val_uint1();
+      } else if (auto *store = s->cast<LocalStoreStmt>()) {
+        if (!store->dest->is<AllocaStmt>() || !known_.count(store->val))
+          return false;
+        known_[store->dest] = known_.at(store->val);
+      } else if (auto *load = s->cast<LocalLoadStmt>()) {
+        if (load->ret_type != PrimitiveType::u1 || !known_.count(load->src))
+          return false;
+        known_[load] = known_.at(load->src);
+      } else if (auto *load = s->cast<GlobalLoadStmt>()) {
+        auto *p = load->src->cast<ExternalPtrStmt>();
+        if (value_ || load->ret_type != PrimitiveType::i32 || !p || p->ndim ||
+            p->byte_offset || p->is_grad || !p->indices.empty() ||
+            !p->element_shape.empty())
+          return false;
+        count_ = p->base_ptr->cast<ArgLoadStmt>();
+        if (!count_ || count_->arg_id.size() != 1)
+          return false;
+        value_ = load;
+      } else if (auto *cmp = s->cast<BinaryOpStmt>()) {
+        auto *i = cmp->lhs->cast<LoopIndexStmt>();
+        if (!i || i->loop != range || i->index != 0 ||
+            cmp->op_type != BinaryOpType::cmp_lt || cmp->rhs != value_)
+          return false;
+        known_[cmp] = false;
+        compared_ = true;
+      } else if (auto *branch = s->cast<IfStmt>()) {
+        if (!known_.count(branch->cond))
+          return false;
+        auto &path = known_.at(branch->cond) ? branch->true_statements
+                                             : branch->false_statements;
+        if (path && !visit(path.get(), range))
+          return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  std::unordered_map<Stmt *, bool> known_;
+  ArgLoadStmt *count_{nullptr};
+  GlobalLoadStmt *value_{nullptr};
+  bool compared_{false};
+};
+
+// Give each lane its own increasing subsequence of the original parallel
+// domain. No rendezvous inside a tile: only the complete enclosing block
+// participates in the barriers between stages.
+void append_prefix(Block *body,
+                   RangeForStmt *range,
+                   GlobalLoadStmt *count,
+                   Stmt *lane,
+                   Stmt *zero,
+                   Stmt *width) {
+  auto *arg = body->insert(count->src->as<ExternalPtrStmt>()->base_ptr->clone());
+  auto *ptr = body->push_back<ExternalPtrStmt>(
+      arg, std::vector<Stmt *>{}, 0, std::vector<int>{});
+  auto *live = body->push_back<GlobalLoadStmt>(ptr);
+  auto *n = body->push_back<BinaryOpStmt>(BinaryOpType::min, live, range->end);
+  auto *end = body->push_back<BinaryOpStmt>(BinaryOpType::max, n, zero);
+  auto *one = body->push_back<ConstStmt>(TypedConstant(int32_t(1)));
+  auto *pad = body->push_back<BinaryOpStmt>(BinaryOpType::sub, width, one);
+  auto *rounded = body->push_back<BinaryOpStmt>(BinaryOpType::add, end, pad);
+  auto *tiles = body->push_back<BinaryOpStmt>(BinaryOpType::div, rounded, width);
+  auto *loop = body->push_back<RangeForStmt>(
+      zero, tiles, std::make_unique<Block>(), false, 1, 0, true)
+                   ->as<RangeForStmt>();
+  auto *tile = loop->body.get();
+  auto *j = tile->push_back<LoopIndexStmt>(loop, 0);
+  auto *offset = tile->push_back<BinaryOpStmt>(BinaryOpType::mul, j, width);
+  auto *index = tile->push_back<BinaryOpStmt>(BinaryOpType::add, offset, lane);
+  auto *valid = tile->push_back<BinaryOpStmt>(BinaryOpType::cmp_lt, index, end);
+  irpass::replace_all_usages_with(range->body.get(), count, live);
+  auto indices = irpass::analysis::gather_statements(
+      range->body.get(), [range](Stmt *s) {
+        auto *i = s->cast<LoopIndexStmt>();
+        return i && i->loop == range;
+      });
+  for (auto *i : indices) {
+    irpass::replace_all_usages_with(range->body.get(), i, index);
+    i->parent->erase(i);
+  }
+  tile->push_back<IfStmt>(valid)->as<IfStmt>()->set_true_statements(
+      std::move(range->body));
+}
+
+// No source operation may depend on lane layout or bypass a barrier.
 std::unique_ptr<Block> compose_block_while(std::unique_ptr<Block> source,
                                            int predicate,
                                            DataType descriptor,
-                                           int budget) {
+                                           int budget,
+                                           RangeForStmt *first_scan,
+                                           const GraphKernelMetadata &first,
+                                           const std::vector<int> &remap) {
   if (budget < 1 || budget > 16 ||
       irpass::analysis::any_statement(source.get(), [](Stmt *s) {
         return s->is<ContinueStmt>() || s->is<WhileControlStmt>() ||
                s->is<InternalFuncStmt>() || s->is<LoopLinearIndexStmt>() ||
+               s->is<GlobalThreadIndexStmt>() || s->is<BlockCornerIndexStmt>() ||
+               s->is<LoopUniqueStmt>() || s->is<RangeAssumptionStmt>() ||
                (s->is<AllocaStmt>() && s->as<AllocaStmt>()->is_shared) ||
                (s->is<AtomicOpStmt>() &&
                 !s->as<AtomicOpStmt>()->dest->is<AllocaStmt>() &&
@@ -359,6 +484,7 @@ std::unique_ptr<Block> compose_block_while(std::unique_ptr<Block> source,
     return nullptr;
   int width = 0;
   RangeForStmt *last = nullptr;
+  GlobalLoadStmt *prefix = nullptr;
   for (const auto &stmt : source->statements) {
     auto *range = stmt->cast<RangeForStmt>();
     if (!range)
@@ -376,10 +502,21 @@ std::unique_ptr<Block> compose_block_while(std::unique_ptr<Block> source,
         }))
       return nullptr;
     const auto n = hi->val.val_int32();
-    if ((n != 32 && n != 64 && n != 128 && n != 256) ||
-        (width && n != width))
-      return nullptr;
-    width = n;
+    if (n > 256) {
+      // Cap the serial work per lane. Only a single prefix scan can
+      // use the first dispatch's read-only proof.
+      if (range != first_scan || last || n > 16384)
+        return nullptr;
+      prefix = InactiveLane().prove(range, first, remap);
+      if (!prefix)
+        return nullptr;
+      width = n > 4096 ? 512 : 256;
+    } else {
+      if (prefix || (n != 32 && n != 64 && n != 128 && n != 256) ||
+          (width && n != width))
+        return nullptr;
+      width = n;
+    }
     last = range;
   }
   if (!last)
@@ -426,10 +563,14 @@ std::unique_ptr<Block> compose_block_while(std::unique_ptr<Block> source,
   while (source->size()) {
     auto stmt = source->extract(0);
     if (auto *range = stmt->cast<RangeForStmt>()) {
-      LoopIndexRebaser rebase(range, outer);
-      range->body->accept(&rebase);
-      while (range->body->size())
-        body->insert(range->body->extract(0));
+      if (prefix) {
+        append_prefix(body.get(), range, prefix, lane, zero, end);
+      } else {
+        LoopIndexRebaser rebase(range, outer);
+        range->body->accept(&rebase);
+        while (range->body->size())
+          body->insert(range->body->extract(0));
+      }
       sync();
       if (range == last)
         break;
@@ -606,6 +747,7 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
     identity = fmt::format("cuda-guarded-iteration-v1:{}", predicate);
   }
   auto root = std::make_unique<Block>();
+  RangeForStmt *first_scan = nullptr;
   for (std::size_t i = 0; i < sources.size(); ++i) {
     auto *kernel = sources[i].kernel;
     const auto key = kernel->get_cached_kernel_key();
@@ -630,6 +772,8 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
         })) {
       return nullptr;
     }
+    if (block_budget && i == 0 && sources.size() == 3)
+      first_scan = block->statements.back()->cast<RangeForStmt>();
     if (direct && !block_budget) {
       if (!append_guarded_source(root.get(), block, predicate,
                                  parameters[predicate].get_dtype()))
@@ -641,7 +785,8 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
   }
   if (block_budget) {
     root = compose_block_while(std::move(root), predicate,
-                               parameters[predicate].get_dtype(), block_budget);
+                               parameters[predicate].get_dtype(), block_budget,
+                               first_scan, *sources.front().metadata, remaps.front());
     if (!root)
       return nullptr;
     identity += fmt::format("|block-while-v1:{}", block_budget);

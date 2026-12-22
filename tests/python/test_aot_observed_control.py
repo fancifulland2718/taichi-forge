@@ -654,3 +654,112 @@ def test_guarded_short_waits_never_add_samples_or_replay(tmp_path, monkeypatch, 
                 assert not run.info["requested"]
                 assert run.info["snapshots"]["available"] == 1
                 assert arrays["starts"].to_numpy().item() == 146 + period
+
+
+def _prefix_graph(width, variant="prefix"):
+    from tests.python.test_graph_control_policy import S, check, finish, start
+
+    @ti.kernel
+    def visit(live: S, counter: S, updates: ti.types.ndarray(ti.i32, ndim=1)):
+        if ti.static(variant == "layout"):
+            ti.loop_config(block_dim=128)
+        for i in range(width):
+            if i < live[None] and counter[None] != 2:
+                updates[i] += 1 << counter[None]
+                if ti.static(variant == "mutable"):
+                    if i == 0:
+                        live[None] = 1
+            else:
+                if ti.static(variant == "suffix"):
+                    updates[i] += 16
+
+    @ti.kernel
+    def advance(counter: S, live: S):
+        counter[None] += 1
+        live[None] -= 257
+
+    builder = ti.graph.GraphBuilder()
+    keys = ("counter", "starts", "limit", "predicate", "checks", "total", "live")
+    counter, starts, limit, predicate, checks, total, live = (
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0) for name in keys
+    )
+    writes = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "updates", ti.i32, ndim=1)
+    builder.dispatch(start, counter, starts)
+    builder.observe(live, name="before")
+    condition = builder.create_sequential()
+    condition.dispatch(check, counter, limit, predicate, checks)
+    body = builder.create_sequential()
+    body.dispatch(visit, live, counter, writes)
+    body.dispatch(advance, counter, live)
+    builder.while_loop(condition, body, predicate=predicate, counter=counter,
+                       control_inputs=(counter, limit, checks), carried_state=(counter, live, writes),
+                       max_iterations=4, masked_execution=True)
+    builder.dispatch(finish, counter, total)
+    builder.observe(live, counter, total)
+    return builder.compile(), keys
+
+
+@pytest.mark.parametrize("width", (1031, 8193))
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_prefix_reloads_the_current_bound_and_masks_only_inactive_lanes(tmp_path, width):
+    import numpy as np
+
+    require_routes()
+    graph, keys = _prefix_graph(width)
+    module = ti.aot.Module()
+    base, _ = module.add_observed_graph("step", graph)
+    assert sum(name.startswith("__forge_aot_block_") for name in module._execution_plans) == 1
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        state = _state(runtime, keys)
+        state["updates"] = runtime.ndarray("i32", (width + 5,))
+        state["updates"].fill(0)
+        expected = np.zeros(width + 5, dtype=np.int32)
+        total = 0
+        with loaded.prepare_observed_graph("step", state, capacity=1) as run:
+            assert run._policy is run._alternate is None
+            for step, (n, limit) in enumerate(((-1, 2), (0, 1), (257, 4), (513, 0), (width - 1, 3),
+                                                (2**31 - 1, 5), (width, 4), (1, 1)), 1):
+                state["limit"].fill(limit)
+                state["live"].fill(n)
+                turns = min(limit, 4)
+                total += turns
+                for turn in range(turns):
+                    if turn != 2:
+                        expected[:max(0, min(width, n - turn * 257))] += 1 << turn
+                if step % 2:
+                    run.submit().wait()
+                else:
+                    with run.submit(observations=True) as lease:
+                        assert run.read(lease) == {"before.live": n, "observation.live": n - turns * 257,
+                                                   "observation.counter": turns, "observation.total": total}
+                np.testing.assert_array_equal(state["updates"].to_numpy(), expected)
+                assert state["starts"].to_numpy().item() == step
+                assert state["checks"].to_numpy().item() == step + total
+                assert state["predicate"].to_numpy().item() == int(limit > 4)
+        alias = dict(state, live=state["limit"])
+        assert _observations._trial_plan(loaded, "step", base, None, alias) is None
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_prefix_declines_unproven_scans_and_preserves_suffix_effects(tmp_path):
+    import numpy as np
+
+    require_routes()
+    module = ti.aot.Module()
+    for variant in ("suffix", "mutable", "layout", "large"):
+        graph, keys = _prefix_graph(16385 if variant == "large" else 1031, variant)
+        module.add_observed_graph(variant, graph)
+    assert not any(key.startswith("__forge_aot_block_") for key in module._execution_plans)
+    module.save(str(tmp_path))
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        state = _state(runtime, keys)
+        state["updates"] = runtime.ndarray("i32", (1031,))
+        state["updates"].fill(0)
+        state["live"].fill(3)
+        state["limit"].fill(1)
+        with loaded.prepare_observed_graph("suffix", state, capacity=1) as run:
+            run.submit().wait()
+            np.testing.assert_array_equal(state["updates"].to_numpy(), np.where(np.arange(1031) < 3, 1, 16))

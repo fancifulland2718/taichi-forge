@@ -109,9 +109,12 @@ class ObservedExport:
 
         compose = getattr(core, "_compose_cuda_block_while", None)
         ranges = [t for tasks in manifests for t in tasks if t.task_type == "range_for"]
-        if (compose is None or not ranges or ranges[0].constant_range_size not in (32, 64, 128, 256)
-                or any(t.constant_range_size != ranges[0].constant_range_size or t.source_block_size_explicit
-                       for t in ranges)):
+        if compose is None or not ranges:
+            return None
+        size = ranges[0].constant_range_size
+        prefix = (len(manifests) == 3 and len(ranges) == 1 and size is not None and 256 < size <= 16384)
+        if (not prefix and size not in (32, 64, 128, 256)
+                or any(t.constant_range_size != size or t.source_block_size_explicit for t in ranges)):
             return None
         cache_key = ("block", budget, key)
         if cache_key not in self._tails:
@@ -120,7 +123,7 @@ class ObservedExport:
                 return None
             kernel, args = result._owned_jit_dispatch_sources[0]
             tasks = graph._kernel_task_manifests(kernel)
-            width = ranges[0].constant_range_size
+            width = (512 if size > 4096 else 256) if prefix else size
             if (len(tasks) != 1 or tasks[0].task_type != "range_for"
                     or tasks[0].constant_range_size != width or tasks[0].selected_grid_size != 1
                     or tasks[0].selected_block_size != width or not tasks[0].source_block_size_explicit
