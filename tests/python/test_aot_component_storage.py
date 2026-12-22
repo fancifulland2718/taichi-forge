@@ -151,6 +151,49 @@ def test_shared_entry_groups_preserve_binding_names_and_exact_schema_strings(tmp
             assert archive.read("code.bc") == b"unchanged compiled bytes"
 
 
+def test_entry_rows_share_only_exact_facts_and_keep_slot_order():
+    originals = {}
+    for i in range(8):
+        fields = [f"state_{j}" for j in range(90)]
+        captures = [[name, ["dense_field", ["value", "i32", []], [], "group"]] for name in fields]
+        captures.append(deepcopy(captures[0]))
+        if i % 2:
+            captures.reverse()
+        captures[i][1][-1] = "other"
+        originals[str(i)] = dict(entry=str(i), contract=dict(
+            captures=captures, access_paths={name: ["body", j] for j, name in enumerate(fields)},
+            members={name: ["group", [[j, 0]]] for j, name in enumerate(fields)},
+            resource_conditions=[[fields[0], [["enabled", bool(i % 2)]]]],
+            dense_access=[[fields[0], "read" if i % 2 else "write"]]))
+    imports = {}
+    docs = encode_entry_documents(originals, imports=imports)
+    (page,) = imports["0"]
+    assert all(keys == {page} for keys in imports.values())
+    cache = {}
+    for name, expected in originals.items():
+        doc = json.loads(docs[name])
+        assert doc["storage_format"] == "component_entry_records_v3"
+        actual = decode_entry_document(doc, docs.__getitem__, row_cache=cache)
+        assert actual == expected
+        actual["contract"]["captures"][0][1].clear()
+        actual["contract"]["members"].clear()
+        assert decode_entry_document(doc, docs.__getitem__, row_cache=cache) == expected
+    assert len(cache) == 1
+    for bad in (True, -1, 100000, "0"):
+        invalid = json.loads(docs["0"])
+        invalid["entry_contract"]["contract"]["captures"][0] = bad
+        with pytest.raises(ValueError, match="row index"):
+            decode_entry_document(invalid, docs.__getitem__)
+    invalid = json.loads(docs["0"])
+    invalid["entry_contract"]["contract"]["captures"].reverse()
+    with pytest.raises(ValueError, match="digest mismatch"):
+        decode_entry_document(invalid, docs.__getitem__)
+    with pytest.raises(ValueError, match="dictionary payload"):
+        decode_entry_document(doc, lambda name: b"[]", row_cache=cache)
+    with pytest.raises(KeyError):
+        decode_entry_document(doc, {}.__getitem__, row_cache=cache)
+
+
 def test_shared_entry_preparation_sections_preserve_types_guards_and_independence():
     from hashlib import sha256
 

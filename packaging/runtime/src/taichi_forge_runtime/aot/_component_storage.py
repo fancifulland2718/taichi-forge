@@ -82,9 +82,112 @@ def _entry_records(entry):
             yield ("contract", name), value
 
 
+_ENTRY_ROWS_FORMAT = "component_entry_records_v3"
+# Paths and effects are facts, not names to be resolved again on the host.
+# Dict keys belong to the row. List order and multiplicity belong to the entry.
+_ROW_FIELDS = {"captures": list, "access_paths": dict, "members": dict, "dense_access": list,
+               "method_paths": list, "resource_conditions": list, "constants": list, "static": list}
+_PAGE_BYTES = 192 * 1024
+
+
+def _entry_pages(entries):
+    """Group neighboring entries by the actual size of their distinct rows."""
+    pool, page = {}, {}
+    size = expanded = 0
+    def locality(name):
+        # Physical symbols are digests. Group by the names used for binding
+        # instead. This affects only placement, never equality or slot order.
+        captures = entries[name].get("contract", {}).get("captures", ())
+        keys = [row[0] for row in captures if isinstance(row, (tuple, list)) and row
+                and isinstance(row[0], str)] if isinstance(captures, (tuple, list)) else []
+        return sorted(keys), name
+
+    for name in sorted(entries, key=locality):
+        contract = entries[name].get("contract", {})
+        columns = {}
+        for key, kind in _ROW_FIELDS.items():
+            values = contract.get(key)
+            if values and isinstance(values, kind):
+                rows = sorted(values.items()) if kind is dict else values
+                columns[key] = [_json_bytes(row) for row in rows]
+        if not columns:
+            continue
+        rows = [row for values in columns.values() for row in values]
+        unique = dict.fromkeys(rows)
+        delta = sum(len(row) + 1 for row in unique if row not in pool)
+        if page and size + delta > _PAGE_BYTES:
+            if expanded >= 2 * size and len(page) > 1:
+                yield pool, page
+            pool, page = {}, {}
+            size = expanded = 0
+        for row in unique:
+            if row not in pool:
+                pool[row] = len(pool)
+                size += len(row) + 1
+        expanded += sum(map(len, rows))
+        page[name] = {key: [pool[row] for row in values] for key, values in columns.items()}
+    if expanded >= 2 * size and len(page) > 1:
+        yield pool, page
+
+
+def _share_entry_rows(entries, documents):
+    locations = {}
+    for pool, page in _entry_pages(entries):
+        payload = b"[" + b",".join(pool) + b"]"
+        if len(payload) < 4096:
+            continue
+        digest = sha256(payload).hexdigest()
+        documents[_record_file(digest)] = payload
+        for name, columns in page.items():
+            locations[name] = digest, columns
+    return locations
+
+
+def _expand_entry_rows(document, read_bytes, cache):
+    refs = document.get("references")
+    if not isinstance(refs, list) or not refs or not isinstance(refs[0], list) or len(refs[0]) != 2:
+        raise ValueError("Missing entry row dictionary")
+    path, digest = refs[0]
+    if path != ["rows"] or not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+        raise ValueError("Invalid entry row dictionary")
+    payload = read_bytes(_record_file(digest))
+    if len(payload) > _PAGE_BYTES + 1 or sha256(payload).hexdigest() != digest:
+        raise ValueError("Invalid entry row dictionary payload")
+    rows = cache.get(digest) if cache is not None else None
+    if rows is None:
+        rows = json.loads(payload, object_pairs_hook=_unique_record_fields)
+        if not isinstance(rows, list):
+            raise ValueError("Invalid entry rows")
+        if cache is not None:
+            if len(cache) >= 4:
+                del cache[next(iter(cache))]
+            cache[digest] = rows
+    entry = document.get("entry_contract")
+    if not isinstance(entry, dict) or not isinstance(entry.get("contract"), dict):
+        raise ValueError("Invalid entry row contract")
+    contract = dict(entry["contract"])
+    for key, kind in _ROW_FIELDS.items():
+        slots = contract.get(key)
+        if not slots:
+            continue
+        if not isinstance(slots, list) or any(type(i) is not int or not 0 <= i < len(rows) for i in slots):
+            raise ValueError("Invalid entry row index")
+        values = [rows[i] for i in slots]
+        if kind is dict:
+            if any(not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str) for row in values):
+                raise ValueError("Invalid entry mapping row")
+            values = _unique_record_fields(values)
+        contract[key] = values
+    # The ordinary decoder copies the selected records before returning and
+    # verifies the complete expanded entry, including every binding and guard.
+    return dict(document, storage_format=_ENTRY_SECTIONS_FORMAT, references=refs[1:],
+                entry_contract=dict(entry, contract=contract))
+
+
 def encode_entry_documents(entries, *, imports=None):
-    """Encode each entry identically when built alone or as part of a library."""
+    """Preserve every logical entry while sharing exact records in the library."""
     documents = {}
+    pages = _share_entry_rows(entries, documents) if imports is not None else {}
     for name, entry in entries.items():
         original = _json_bytes(entry)
         references = []
@@ -107,13 +210,18 @@ def encode_entry_documents(entries, *, imports=None):
                 groups[path[2]] = None
             else:
                 contract[path[1]] = None
+        references.sort()
+        if name in pages:
+            digest, columns = pages[name]
+            contract.update(columns)
+            references.insert(0, [["rows"], digest])
         if imports is not None:
             imports[name] = {_record_file(key) for _, key in references}
         documents[name] = _json_bytes({
-            "storage_format": _ENTRY_SECTIONS_FORMAT,
+            "storage_format": _ENTRY_ROWS_FORMAT if name in pages else _ENTRY_SECTIONS_FORMAT,
             "sha256": sha256(original).hexdigest(),
             "entry_contract": {**entry, "contract": contract},
-            "references": sorted(references),
+            "references": references,
         }) if references else original
     return documents
 
@@ -126,8 +234,10 @@ def _entry_record_type(path):
     return None
 
 
-def decode_entry_document(document, read_bytes):
+def decode_entry_document(document, read_bytes, *, row_cache=None):
     """Restore the ordinary entry capture before cold preparation/admission."""
+    if isinstance(document, dict) and document.get("storage_format") == _ENTRY_ROWS_FORMAT:
+        document = _expand_entry_rows(document, read_bytes, row_cache)
     if isinstance(document, dict) and document.get("storage_format") == _ENTRY_SECTIONS_FORMAT:
         return _decode_document(document, read_bytes, _ENTRY_SECTIONS_FORMAT, "entry_contract", "component_contracts",
                                 _entry_record_type, record_type=(str, dict, list),
