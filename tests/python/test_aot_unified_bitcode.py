@@ -1769,6 +1769,7 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
 
             reader = open_indexed_library(output)
             published = reader.unified_document()
+            published["base"]["files"]["catalog.json"] = reader.document["catalog_sha256"]
             published["base"]["files"].update({"objects/" + key + ".json.z": key
                                                 for key in reader.document["sections"].values()})
             _, raw = (index.directory / "last-build").read_bytes().split(b"\n", 1)

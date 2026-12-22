@@ -13,7 +13,7 @@ from ._build_log import build_environment, build_log
 from ._digests import _hash, checked_file_digest, file_digest, unchanged_file_digest
 from ._toolchain import WHEEL_ONLY_SOURCES, forge_sources, source_identity
 
-_RECORD_VERSION = 7
+_RECORD_VERSION = 8
 _HISTORY_LIMIT = 3
 # Current, bounded history, and one free slot for atomic publication.
 _SLOTS = range(_HISTORY_LIMIT + 2)
@@ -227,7 +227,7 @@ class FrozenBuildCache:
             self._declared_key = self.key
         worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
         self.context = self._unified_recipe_context() + _encoded(
-            ["indexed-v3" if indexed else "unified-bc-library", roots, targets, capabilities, options,
+            ["indexed-v4" if indexed else "unified-bc-library", roots, targets, capabilities, options,
              worker_path, build_environment()])
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)

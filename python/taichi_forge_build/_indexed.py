@@ -1,4 +1,5 @@
 """Write indexed distributions from producer records or a completed unified library."""
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -55,6 +56,7 @@ def export_result(directory, descriptor, *, files_only):
     files = dict(result["base"]["files"])
     for key in descriptor["sections"].values():
         files["objects/" + key + ".json.z"] = key
+    files["catalog.json"] = descriptor["catalog_sha256"]
     result["base"]["files"] = files
     return result
 
@@ -152,11 +154,18 @@ def _sections(base, *, shared=False):
 def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=None, shared=False):
     """Write directly from producer records into a private staging tree."""
     sections = {}
-    document = dict(kind=KIND, version=3, exports=base["module_roots"], sections=sections,
+    document = dict(kind=KIND, version=4, exports=base["module_roots"], sections=sections,
                     targets=targets, target_capabilities=target_capabilities, tcm_sha256=tcm_sha256)
     objects = stage / "objects"
     objects.mkdir(parents=True)
     for name, part in _sections(base, shared=shared):
+        if name == "definitions":
+            from taichi_forge_runtime.aot._library_catalog import pack
+
+            tree, part = pack(base, part)
+            catalog = (json.dumps(tree, indent=2, ensure_ascii=False) + "\n").encode()
+            document["catalog_sha256"] = digest(catalog)
+            (stage / "catalog.json").write_bytes(catalog)
         raw = encode(part)
         if prior is not None:
             # Compare the actual serialized contract. Matching names alone

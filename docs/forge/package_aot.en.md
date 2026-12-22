@@ -129,7 +129,7 @@ See [Producing and consuming a package](#producing-and-consuming-a-package) for 
 
 ### Inspect and deliver a unified library
 
-Unified package exports now write an indexed version 3 directory. Deploy the whole directory with a matching runtime. The same directory works with ordinary imports in an AOT execution session and with explicit loading. Existing version 2 directories can still be opened or migrated.
+Unified package exports now write an indexed version 4 directory. Deploy the whole directory with a matching runtime. The same directory works with ordinary imports in an AOT execution session and with explicit loading. Existing version 2 directories can still be opened or migrated.
 
 Both spellings of the unified format use the same producer, index and incremental records. The return value of `export_package` remains a logical manifest. Its file inventory now includes the section objects. Use `files_only=True` to package files without expanding definitions. Use `taichi_forge_build.export_indexed_library` when the small descriptor itself is the desired return value.
 
@@ -154,14 +154,18 @@ from taichi_forge_build import publish_indexed_library
 publish_indexed_library("dist/small-engine", "dist/indexed")
 ```
 
-Ship the resulting directory including `objects/`, `host/` and `code.tcm`. Use the normal `load_package(runtime, "dist/indexed")` context with a runtime that supports indexed version 3. Existing unified packages still load directly. Older runtimes and tools that parse the unified JSON structure should use the original directory.
+Ship the resulting directory including `catalog.json`, `objects/`, `host/` and `code.tcm`. Use the normal `load_package(runtime, "dist/indexed")` context with a runtime that supports indexed version 4. Existing unified packages still load directly. Older runtimes and tools that parse the unified JSON structure should use the original directory.
 
 The runtime can also inspect the package before opening a device.
+
+Open `catalog.json` to browse modules, classes, methods and functions. The `variants` count includes shared physical entries. Several classes can refer to the same entry. Each `id` is local to one distribution. Use qualified names across builds. The `browse` method reads only the descriptor and catalog. Request `trace` to inspect implementations and admission rules.
 
 ```python
 from taichi_forge_runtime.aot import open_indexed_library
 
 library = open_indexed_library("dist/indexed")
+print(library.browse()["exports"])
+print(library.browse("small_engine"))
 entry = library.trace("small_engine.twice", "x64")
 print(entry["implementations"], entry["contracts"])
 ```

@@ -60,6 +60,47 @@ def test_indexed_sections_preserve_selection_and_implementation_identity(tmp_pat
     assert restored["base"]["entries"]["b"]["arguments"] == [{"dtype": "i32"}]
 
 
+def test_catalog_shared_methods_have_distinct_paths_and_verified_coverage(tmp_path):
+    source, doc = _library(tmp_path)
+    base = doc["base"]
+    base["sources"] = {"app": "a", "app.math": "b", "app.host": "c"}
+    base["owners"] = {"app.math.Left": {}, "app.math.Right": {}}
+    left, right = "app.math.Left.step", "app.math.Right.step"
+    base["entries"]["a"].update(definition=left, definitions=[right, left])
+    base["entries"]["b"].update(definition=right, definitions=[right])
+    (source / "package.json").write_text(json.dumps(doc))
+    out = tmp_path / "indexed"
+    publish_indexed_library(source, out)
+    lib = IndexedLibrary(out)
+    assert lib.browse("app")["modules"] == ["host", "math"]
+    assert lib.browse("app.math")["classes"] == ["Left", "Right"]
+    assert lib.browse("app.math.Left")["methods"] == {"step": 1}
+    lib.browse("app.math.Right")["methods"].clear()
+    assert lib.browse("app.math.Right")["methods"] == {"step": 2}
+    with pytest.raises(KeyError):
+        lib.browse("app.missing")
+    assert not lib._sections and "_native" not in vars(lib)
+    assert set(lib.implementations(left)) == {"a"}
+    assert set(lib.implementations(right)) == {"a", "b"}
+    assert lib.unified_document() == doc
+    path = out / "catalog.json"
+    tree = json.loads(path.read_bytes())
+    classes = tree["modules"]["app"]["modules"]["math"]["classes"]
+    record = classes["Right"]["methods"]["step"]
+    record["variants"] = 1
+    path.write_text(json.dumps(tree))
+    with pytest.raises(ValueError, match="Changed library catalog"):
+        IndexedLibrary(out).browse()
+    descriptor = dict(lib.document, catalog_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="coverage"):
+        IndexedLibrary(out, descriptor).unified_document()
+    record["id"] = classes["Left"]["methods"]["step"]["id"]
+    path.write_text(json.dumps(tree))
+    descriptor["catalog_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="catalog binding"):
+        IndexedLibrary(out, descriptor).browse()
+
+
 def test_indexed_trace_uses_target_and_logical_layout_overrides(tmp_path):
     source, doc = _library(tmp_path)
     base = doc["base"]
@@ -420,6 +461,11 @@ def test_indexed_runtime_without_frontend_or_producer(tmp_path, monkeypatch):
         logical = ti.aot.export_package(app, old, source_root=src, arch=["x64"],
                                         artifact_format="unified-bc-library", build_cache=recipe())
         assert logical["base"]["entries"]
+        catalog = IndexedLibrary(old)
+        assert catalog.browse()["exports"] == ["indexed_math"]
+        assert catalog.browse("indexed_math")["functions"] == {"first": 1, "second": 1}
+        assert catalog.browse("indexed_math.Counter")["methods"] == {"write": 1, "read": 1}
+        assert not catalog._sections
         assert {p.relative_to(old).as_posix() for p in old.rglob("*") if p.is_file()} == (
             set(logical["base"]["files"]) | {"package.json", "code.tcm"})
         stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
@@ -442,7 +488,7 @@ def test_indexed_runtime_without_frontend_or_producer(tmp_path, monkeypatch):
     # A legacy distribution is an input fixture, not a second producer.
     import shutil
     legacy = tmp_path / "legacy"
-    shutil.copytree(old, legacy, ignore=shutil.ignore_patterns("objects"))
+    shutil.copytree(old, legacy, ignore=shutil.ignore_patterns("objects", "catalog.json"))
     (legacy / "package.json").write_text(json.dumps(IndexedLibrary(old).unified_document()))
     new = tmp_path / "new"
     publish_indexed_library(legacy, new)

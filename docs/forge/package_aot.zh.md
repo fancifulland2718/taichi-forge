@@ -129,7 +129,7 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 
 ### 检索和交付统一库
 
-统一库导出直接生成第 3 版索引目录。交付整个目录并使用匹配的 Runtime。AOT 执行会话中的普通导入和显式加载都使用这个目录。已有第 2 版目录仍可打开或迁移。
+统一库导出直接生成第 4 版索引目录。交付整个目录并使用匹配的 Runtime。AOT 执行会话中的普通导入和显式加载都使用这个目录。已有第 2 版目录仍可打开或迁移。
 
 统一库格式的两种拼写共用生产、索引和增量记录。`export_package` 仍返回逻辑清单，文件列表包含各分区对象。只打包文件时设置 `files_only=True`，可跳过定义展开。只需要小型描述文件时可调用 `taichi_forge_build.export_indexed_library`。
 
@@ -154,14 +154,18 @@ from taichi_forge_build import publish_indexed_library
 publish_indexed_library("dist/small-engine", "dist/indexed")
 ```
 
-交付时保留整个新目录，包括 `objects/`、`host/` 和 `code.tcm`。使用支持第 3 版索引库的 Runtime，仍然通过 `load_package(runtime, "dist/indexed")` 上下文加载。已有统一库可直接加载。旧版 Runtime 和直接解析原清单的工具可继续使用原目录。
+交付时保留整个新目录，包括 `catalog.json`、`objects/`、`host/` 和 `code.tcm`。使用支持第 4 版索引库的 Runtime，仍然通过 `load_package(runtime, "dist/indexed")` 上下文加载。已有统一库可直接加载。旧版 Runtime 和直接解析原清单的工具可继续使用原目录。
 
 在打开设备前也能查询入口。
+
+打开 `catalog.json` 即可按模块、类、方法或函数浏览。方法与函数的 `variants` 是关联的物理入口数，多个类可以共享同一入口。`id` 仅用于本包内的引用。跨版本检索请使用限定名。`browse` 只需描述文件和目录。调用 `trace` 时才读取实现和准入信息。
 
 ```python
 from taichi_forge_runtime.aot import open_indexed_library
 
 library = open_indexed_library("dist/indexed")
+print(library.browse()["exports"])
+print(library.browse("small_engine"))
 entry = library.trace("small_engine.twice", "x64")
 print(entry["implementations"], entry["contracts"])
 ```

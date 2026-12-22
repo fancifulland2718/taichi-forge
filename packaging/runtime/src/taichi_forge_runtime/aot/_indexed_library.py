@@ -1,4 +1,4 @@
-"""Read the experimental indexed distribution of a unified LLVM library.
+"""Read the indexed distribution of a unified LLVM library.
 
 Storage identity is separate from numerical identity. Only the TCM can say
 which implementation an entry or typed call uses.
@@ -230,7 +230,7 @@ class IndexedLibrary:
         if document is None:
             document = _object((self.directory / "package.json").read_bytes())
         if (document.get("kind") != KIND or type(document.get("version")) is not int
-                or document["version"] not in (1, 2, 3)
+                or document["version"] not in (1, 2, 3, 4)
                 or not isinstance(document.get("sections"), dict)
                 or set(document["sections"]) != SECTIONS):
             raise ValueError("Unsupported indexed definition library")
@@ -249,11 +249,50 @@ class IndexedLibrary:
             raise ValueError("Changed library section: " + name)
         return data
 
+    @cached_property
+    def _catalog(self):
+        from ._library_catalog import inspect_catalog
+
+        if self.document["version"] < 4:
+            raise ValueError("Browsing requires an indexed version 4 library")
+        path = (self.directory / "catalog.json").resolve(strict=True)
+        if self.directory not in path.parents:
+            raise ValueError("Catalog escapes package")
+        data = path.read_bytes()
+        if digest(data) != self.document.get("catalog_sha256"):
+            raise ValueError("Changed library catalog")
+        return inspect_catalog(_object(data))
+
+    def browse(self, path=""):
+        """List direct children and variant counts without opening code or contracts."""
+        _, scopes, _ = self._catalog
+        result = {}
+        for owner in (False, True):
+            node = scopes.get((path, owner))
+            if node is None:
+                continue
+            for role in (("methods",) if owner else ("modules", "classes", "functions")):
+                children = node.get(role, {})
+                result[role] = (sorted(children) if role in ("modules", "classes")
+                                else {name: item["variants"] for name, item in children.items()})
+        if not result:
+            raise KeyError(path)
+        if not path:
+            result["exports"] = list(self.document["exports"])
+            result["definitions"] = {name: item["variants"] for name, item in
+                                     scopes["", False].get("definitions", {}).items()}
+        return result
+
     def section(self, name):
         if name not in self._sections:
             data = self._read(name)
             try:
-                self._sections[name] = _object(zlib.decompress(data))
+                section = _object(zlib.decompress(data))
+                if name == "definitions" and self.document["version"] >= 4:
+                    from ._library_catalog import unpack
+
+                    section = unpack(self._catalog, section)
+                self._sections[name] = section
             except zlib.error as error:
                 raise ValueError("Invalid compressed library section: " + name) from error
         return self._sections[name]
