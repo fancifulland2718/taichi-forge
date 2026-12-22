@@ -9,7 +9,8 @@ def publish_indexed_library(source, destination, *, previous=None):
     return publish(source, destination, previous=previous)
 
 
-def export_indexed_library(package, output, *, source_root, arch=None, caps=None, build_cache=None):
+def export_indexed_library(package, output, *, source_root, arch=None, caps=None, build_cache=None,
+                           distribution=None):
     """Produce an experimental indexed distribution directly, without a unified directory."""
     from pathlib import Path
 
@@ -23,7 +24,7 @@ def export_indexed_library(package, output, *, source_root, arch=None, caps=None
     cache = build_cache.producer_cache if isinstance(build_cache, FrozenBuildCache) else build_cache
     if cache is not None and Path(cache).resolve().is_relative_to(out):
         raise ValueError("Build cache index must be outside the package output")
-    return export_library(package, out, arch, caps, root, build_cache)
+    return export_library(package, out, arch, caps, root, build_cache, distribution=distribution)
 
 
 __all__ = ["FrozenBuildCache", "publish_indexed_library", "export_indexed_library"]

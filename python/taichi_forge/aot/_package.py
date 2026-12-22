@@ -2209,8 +2209,8 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     Keep the referenced output for full-package
     hits. A missing optional object takes the ordinary compile path.
     For unified applications, ``distribution`` may declare a stable dotted
-    ``name``, a ``default`` public name and ``exports`` mapping public names
-    to discovered Host module names. The positional modules then control
+    ``name``, a ``default`` public name and ``exports`` listing discovered Host
+    modules or mapping aliases to those names. The positional modules then control
     discovery only. Without this option existing imports and defaults remain.
     Set ``files_only=True`` to return the targets, module roots and file inventory
     used for distribution. The output directory always contains the full package.
@@ -2449,7 +2449,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     # compilation. Only final entry symbols depend on compiled identities.
     # Projection reads declaration schemas; it must not create layout witnesses
     # or retain all numerical owners merely to prepare the Host half of a package.
-    export_roots = manifest["module_roots"] if public_modules is None else public_modules
+    export_roots = manifest["module_roots"]
     if numerical_slice is not None:
         # A module selected for recompilation can be a private dependency.
         # Only the original public roots determine its hybrid import role.
@@ -3629,9 +3629,9 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             free_helpers = all(d["kind"] in ("func", "real_func") and not d.get("owner")
                                and not d.get("error_interface") for d in definitions)
             helper_module = bool(definitions) and not any(isinstance(node, ast.ClassDef) for node in tree.body)
-            if (free_helpers and (helper_module or name in factory_modules)
-                    and not (name in public_modules if public_modules is not None else
-                             any(name == root or name.startswith(root + ".") for root in export_roots))):
+            published = (name in public_modules if public_modules is not None else
+                         any(name == root or name.startswith(root + ".") for root in export_roots))
+            if free_helpers and (helper_module or name in factory_modules) and not published:
                 manifest.setdefault("jit_dependency_modules", []).append(name)
         host_source = (projected.bind(entries) if numerical_slice is None
                        else numerical_slice.bind_host(projected, entries, relative))

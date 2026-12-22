@@ -489,6 +489,10 @@ def rebuild(work, request, recovery):
         def build_selected():
             nonlocal declarations, fresh
             numerical_slice = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
+            contract = old.library.distribution
+            if contract and contract["visibility"] == "explicit":
+                # The selected discovery roots never acquire public import rights.
+                numerical_slice["public_modules"] = sorted(set(contract["exports"].values()))
             if fresh:
                 from taichi_forge.aot._unified_package import _produce
                 from taichi_forge.lang import impl

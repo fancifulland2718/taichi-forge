@@ -298,9 +298,11 @@ class ExecutionSession:
         jit_dependencies = set()
         package_owned = set()
         identities = {}
+        from .aot._component_storage import _unique_record_fields
+
         for path in sorted(candidates):
             try:
-                manifest = json.loads(path.read_text(encoding="utf8"))
+                manifest = json.loads(path.read_text(encoding="utf8"), object_pairs_hook=_unique_record_fields)
             except (OSError, ValueError) as error:
                 raise ValueError(f"Cannot read package manifest: {path}") from error
             kind = manifest.get("kind") if isinstance(manifest, dict) else None

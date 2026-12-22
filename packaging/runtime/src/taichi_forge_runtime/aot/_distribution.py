@@ -46,8 +46,11 @@ def validate(contract, base=None):
     checked["visibility"] = visibility
     if base is not None:
         modules = set(base["application_modules"])
+        files = base["files"]
         for public, source in checked["exports"].items():
-            if source not in modules or source not in base.get("sources", modules):
+            prefix = "host/" + source.replace(".", "/")
+            if (source not in modules or source not in base.get("sources", modules)
+                    or (prefix + ".py" in files) == (prefix + "/__init__.py" in files)):
                 raise ValueError(f"Unresolved public Host module {public!r} -> {source!r}")
     return checked
 

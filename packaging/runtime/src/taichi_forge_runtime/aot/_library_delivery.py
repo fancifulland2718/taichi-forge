@@ -497,6 +497,8 @@ def apply_update(previous, update, destination):
         for name, key in after.items():
             if name != first:
                 install(name, key)
+        if target.document["version"] >= 5:
+            target.discovery_manifest(target.document["targets"][0])
         if used != patches.keys() or expected != set(z.namelist()) or bool(doc["code"]) != ("native" in expected):
             raise ValueError("Unexpected update members")
         if os.path.lexists(destination):

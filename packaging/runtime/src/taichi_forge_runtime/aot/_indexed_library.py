@@ -23,7 +23,7 @@ PARTS = {
                   "preparation_owners", "construction_owners", "declaration_factories"),
     "selection": ("entry_families", "entry_bindings", "function_entries", "closure_entries",
                   "input_families", "target_selections"),
-    "provenance": ("sources", "dependencies", "discovery", "producer_only"),
+    "provenance": ("sources", "dependencies", "discovery", "producer_only", "source_roots"),
     "rules": ("entry_contract_records",),
 }
 INTERFACE = ("arguments", "captures", "compile_options", "resource_effects")
@@ -248,23 +248,33 @@ class IndexedLibrary:
             raise ValueError("Unsupported indexed definition library")
         self.document = document
         self._sections = {}
-        self.distribution = None
+        self._distribution = None
         if document["version"] == 5:
             from ._distribution import validate
 
             if "exports" in document:
                 raise ValueError("Duplicate import boundary")
-            self.distribution = validate(document.get("distribution"))
+            self._distribution = validate(document.get("distribution"))
         elif "distribution" in document:
             raise ValueError("Unexpected distribution")
 
+    @property
+    def distribution(self):
+        """The checked publication contract, independent of private module discovery."""
+        if self._distribution is not None:
+            from ._distribution import fingerprint
+
+            if self.section("context").get("distribution_sha256") != fingerprint(self._distribution):
+                raise ValueError("Changed distribution contract")
+        return deepcopy(self._distribution)
+
     def _boundary(self, base, *, producer=False):
-        if self.distribution is None:
+        if self._distribution is None:
             base["module_roots"] = self.document["exports"]
             return base
         from ._distribution import fingerprint, validate
 
-        contract = self.distribution
+        contract = self._distribution
         if (base.pop("distribution_sha256", None) != fingerprint(contract)
                 or {"module_root", "entry_module", "module_roots", "distribution"}.intersection(base)):
             raise ValueError("Changed distribution contract")
@@ -276,7 +286,11 @@ class IndexedLibrary:
         if producer:
             # The build graph owns discovery. An import alias is never a
             # Python source module to pass to the compiler.
-            base["module_roots"] = base["dependencies"]["roots"]
+            starts = base.pop("source_roots", base["dependencies"]["roots"])
+            if (not isinstance(starts, list) or not starts
+                    or not set(starts) <= set(base["dependencies"]["roots"])):
+                raise ValueError("Invalid discovery inputs")
+            base["module_roots"] = starts
         elif contract["visibility"] == "application":
             base["module_roots"] = list(routes)
         else:
@@ -344,11 +358,14 @@ class IndexedLibrary:
         if not result:
             raise KeyError(path)
         if not path:
-            if self.distribution is None:
+            # Listing reads only the descriptor and the checksummed source
+            # catalog. Routing to Host also checks the context fingerprint.
+            contract = deepcopy(self._distribution)
+            if contract is None:
                 result["exports"] = list(self.document["exports"])
             else:
-                result["exports"] = list(self.distribution["exports"])
-                result["distribution"] = deepcopy(self.distribution)
+                result["exports"] = list(contract["exports"])
+                result["distribution"] = contract
             result["definitions"] = {name: item["variants"] for name, item in
                                      scopes["", False].get("definitions", {}).items()}
         return result
@@ -356,19 +373,41 @@ class IndexedLibrary:
     def public_module(self, name):
         """Locate a public Host projection and its source scope without loading code."""
         base = self.discovery_manifest(self.document["targets"][0])
-        if self.distribution is None:
+        contract = self._distribution
+        if contract is None:
             raise ValueError("Public module lookup requires a distribution")
-        routes = self.distribution["exports"]
+        routes = contract["exports"]
         source = routes[name]
         prefix = "host/" + source.replace(".", "/")
         candidates = [p for p in (prefix + ".py", prefix + "/__init__.py") if p in base["files"]]
         if len(candidates) != 1:
             raise ValueError("Expected one Host projection for " + source)
         path, = candidates
-        return dict(distribution=self.distribution["name"], source=source,
+        return dict(distribution=contract["name"], source=source,
                     exports=[key for key, value in routes.items() if value == source],
                     host=base.get("host_paths", {}).get(path, path), sha256=base["files"][path],
                     scope=self.browse(source))
+
+    def trace_public(self, module, member, target, *, owner=None, symbol=None):
+        """Follow a declared kernel or method in a public Host module.
+
+        An exported package is not a wildcard grant for private submodules.
+        Use the catalog's exact declaration scope before selecting any code.
+        This query does not interpret arbitrary Python re-exports or wrappers.
+        """
+        route = self.public_module(module)
+        source, scope = route["source"], route["scope"]
+        cls, _, method = member.partition(".")
+        if member not in scope["functions"]:
+            if cls not in scope["classes"] or method not in self.browse(source + "." + cls)["methods"]:
+                raise KeyError((module, member))
+            if owner is None and source + "." + cls in self.section("resources").get("owners", {}):
+                owner = source + "." + cls
+        definition = source + "." + member
+        result = self.trace(definition, target, owner=owner, symbol=symbol)
+        result.update(public=route, definition=definition,
+                      storage=self.storage(definition, owner=owner, symbol=symbol))
+        return result
 
     def section(self, name):
         if name not in self._sections:

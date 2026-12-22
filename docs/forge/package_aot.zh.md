@@ -133,7 +133,7 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 
 ### 检索和交付统一库
 
-统一库导出直接生成第 4 版索引目录。交付整个目录并使用匹配的 Runtime。AOT 执行会话中的普通导入和显式加载都使用这个目录。已有第 2 版目录仍可打开或迁移。
+指定 `source_root` 的统一应用库直接生成第 5 版索引目录。未指定应用源码目录的统一库使用第 4 版索引目录。交付整个目录并使用匹配的 Runtime。AOT 执行会话中的普通导入和显式加载都使用这个目录。已有第 2 版目录仍可打开或迁移。
 
 统一库格式的两种拼写共用生产、索引和增量记录。`export_package` 仍返回逻辑清单，文件列表包含各分区对象。只打包文件时设置 `files_only=True`，可跳过定义展开。只需要小型描述文件时可调用 `taichi_forge_build.export_indexed_library`。
 
@@ -158,7 +158,7 @@ from taichi_forge_build import publish_indexed_library
 publish_indexed_library("dist/small-engine", "dist/indexed")
 ```
 
-交付时保留整个新目录，包括 `catalog.json`、`objects/`、`host/` 和 `code.tcm`。使用支持第 4 版索引库的 Runtime，仍然通过 `load_package(runtime, "dist/indexed")` 上下文加载。已有统一库可直接加载。旧版 Runtime 和直接解析原清单的工具可继续使用原目录。
+交付时保留整个新目录，包括 `catalog.json`、`objects/`、`host/` 和 `code.tcm`。使用支持相应索引版本的 Runtime，仍然通过 `load_package(runtime, "dist/indexed")` 上下文加载。已有统一库可直接加载。旧版 Runtime 和直接解析原清单的工具可继续使用原目录。
 
 在打开设备前也能查询入口。
 
@@ -194,6 +194,53 @@ print(sum(record["size"] for record in storage["records"].values()))
 上例把 `code.tcm` 中的本地记录按物理位置去重，计算包含本地文件头和压缩数据的字节数。多个单元可能共用一个块。结果不含归档目录、契约、资源和 Host 文件。首次查询仍会校验完整归档。单独抽取这些区间无法执行入口。
 
 共享契约另行计量。`contract_imports` 按物理符号列出外部契约记录，空列表表示全部内联，缺少符号表示未记录引用。对 `contract_records` 中的 `size` 求和得到去重后的外部契约字节数，不含入口文档所在的块。重链接用同一份引用判断哪些共享契约仍需保留。只有未改动的入口按相同顺序完整覆盖原块时，才直接复制该块。缺少引用证据时从旧入口文档恢复。
+
+### 一个发行包提供多个公开模块
+
+位置参数指定从哪些模块发现源码。通过 `distribution` 声明公开接口后，给定同一份闭包，调换或重复这些起点不影响默认入口。可以公开从其他起点发现的模块。以下示例假定 `src` 中有两个独立模块，`solver` 定义 `Counter.read` 数值方法，`sampling` 定义采样入口。
+
+```python
+import sampling, solver
+import taichi_forge as ti
+
+ti.aot.export_package(
+    [sampling, solver], "dist/engine", source_root="src",
+    arch=["x64", "cuda"], artifact_format="unified-bitcode-library",
+    distribution={
+        "name": "example.engine",
+        "default": "engine.solve",
+        "exports": {
+            "engine.solve": "solver",
+            "engine.sample": "sampling",
+            "legacy.solve": "solver",
+        },
+    },
+)
+```
+
+`name` 是发行身份。一个设备上的同一执行会话不能同时选择两个同名的显式发行包。不同发行包可拥有同名私有依赖。它们公开同一个完整模块名时，解析该模块会报告冲突。名称按 Python 点分标识符填写。
+
+沿用源码模块名时可直接写 `exports=["solver", "sampling"]`、`default="solver"`。需要别名时，`exports` 将公开模块名映射到实际 Host 模块。每个名称只授权该模块的公开导入路径，子模块单独声明。公开模块内已有的 Python 属性仍按该模块的定义工作。撤销 `legacy.solve` 后，`engine.solve` 和包内的私有调用仍可使用同一个实现。别名不复制数值代码、Host 或资源。需要两个模型时，分别构造两个实例。
+
+`default` 指定 `package.host` 使用的公开名。在新进程中可直接选取另一个入口，无需预先导入默认模块或生产环境。
+
+```python
+from taichi_forge_runtime import ExecutionSession
+from taichi_forge_runtime.aot import open_indexed_library
+
+library = open_indexed_library("dist/engine")
+print(library.browse()["distribution"])
+print(library.public_module("engine.solve"))  # Host 路径、摘要、源码目录与别名
+entry = library.trace_public("legacy.solve", "Counter.read", "cpu")
+print(entry["definition"], entry["contracts"], entry["storage"]["entry_locations"])
+
+with ExecutionSession(mode="aot", arch="cpu", package_paths=["dist/engine"]):
+    from engine import sample
+```
+
+`trace_public` 用公开名和源码目录中直接声明的函数名或类方法名查询。普通 Python 包装函数、动态属性、转导入的调用过程需沿返回的 Host 文件检查。源码目录保留私有实现用于检索，公开可见性由发行契约决定。源码发现记录在来源分区中，Host 绑定和数值引用按原限定名连接到同一份 `code.tcm`。
+
+`taichi_forge_build.export_indexed_library` 也接受上述参数。省略 `distribution` 时保留原调用方式，包括首个模块作为默认 Host、原有应用模块的导入范围和多包归属规则。使用显式契约的应用需将现有用户要导入的模块列入 `exports`。不需要列出各个 kernel。
 
 ### 从源码名称定位统一库记录
 

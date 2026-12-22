@@ -2291,7 +2291,9 @@ class LoadedPackage:
             else:
                 manifest, self._restore_provenance = _projection.runtime_manifest(runtime.arch)
         else:
-            document = json.loads((self.directory / "package.json").read_bytes())
+            from ._indexed_library import _object
+
+            document = _object((self.directory / "package.json").read_bytes())
             if document.get("kind") == "forge_indexed_definition_library":
                 from ._indexed_library import IndexedLibrary
 

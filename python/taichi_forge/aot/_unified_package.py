@@ -179,7 +179,7 @@ def _worker(request, *, previous_declarations=None):
                 inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         files, _, discovery, _, modules, _, packages, syntax = inputs
         contract = request.get("distribution")
-        public = None
+        public = selection.public_modules if selection is not None else None
         if contract:
             public = set(contract["exports"].values())
             for alias, module in contract["exports"].items():
@@ -897,6 +897,13 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
     if distribution is not None:
         from taichi_forge_runtime.aot._distribution import public_contract
 
+        # The common case publishes modules under their own Python names.
+        # Only renamed imports need an explicit mapping.
+        if isinstance(distribution, dict) and isinstance(distribution.get("exports"), (list, tuple)):
+            exports = distribution["exports"]
+            if not all(isinstance(name, str) for name in exports):
+                raise ValueError("Expected public Host module names")
+            distribution = dict(distribution, exports={name: name for name in exports})
         distribution = dict(public_contract(distribution), visibility="explicit")
         roots = sorted(roots, key=lambda item: item.__name__)
     options = _init_options() if options is None else options

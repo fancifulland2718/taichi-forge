@@ -87,10 +87,14 @@ def build_metadata(directory, document=None):
     return IndexedLibrary(directory, document).build_metadata()
 
 
-def _provenance(base):
+def _provenance(base, starts=None):
     part = {key: base[key] for key in PARTS["provenance"] if key in base}
     if "dependencies" in part:
         part["dependencies"] = {k: v for k, v in part["dependencies"].items() if k != "local_roots"}
+        # A package seed expands to every source below it. Retain the
+        # original request only if the import audit cannot supply it.
+        if starts is not None and starts != part["dependencies"].get("roots"):
+            part["source_roots"] = starts
     return part
 
 
@@ -99,7 +103,8 @@ def metadata_updates(document, base, *, host=False):
     updates = {}
     sections = document["sections"]
     before = set(sections.values())
-    parts = {"provenance": _provenance(base)}
+    starts = base["module_roots"] if document["version"] >= 5 else None
+    parts = {"provenance": _provenance(base, starts)}
     if host:
         parts["host"] = {key: base[key] for key in PARTS["host"] if key in base}
         if document["version"] >= 5:
@@ -153,7 +158,7 @@ def _sections(base, *, shared=False, distribution=None):
         if name == "provenance" and "dependencies" in part:
             details = part["dependencies"]
             context["dependencies"] = {k: details[k] for k in ("local_roots",) if k in details}
-            part = _provenance(part)
+            part = _provenance(part, base["module_roots"] if distribution else None)
         yield name, part
     yield "context", context
     definitions, interfaces = {}, {}
@@ -370,8 +375,16 @@ def publish_indexed_library(source, destination, *, previous=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
         stage = Path(scratch) / "library"
+        if "distribution" in base:
+            from taichi_forge_runtime.aot._distribution import validate
+
+            base = base.copy()
+            distribution = validate(base.pop("distribution"), base)
+            base["module_roots"] = base.pop("source_roots", base["dependencies"]["roots"])
+        else:
+            distribution = None
         document = write_index(stage, base, original["targets"], original["target_capabilities"],
-                               original["tcm_sha256"], prior=prior)
+                               original["tcm_sha256"], prior=prior, distribution=distribution)
         if IndexedLibrary(stage).unified_document() != original:
             raise ValueError("Lossy indexed library projection")
         for relative, checksum in {**base["files"], "code.tcm": original["tcm_sha256"]}.items():
