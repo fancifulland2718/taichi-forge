@@ -704,10 +704,10 @@ class IndexedLibrary:
                         load_catalog(index, archive.read))
 
     @cached_property
-    def _implementation_names(self):
+    def _implementation_catalog(self):
         catalog = self._native[5]
         if catalog is None:
-            return self._names
+            return None
         # Numerical lookup uses the TCM's source directory. Check the external
         # object digest and namespace coverage without expanding every binding.
         self._read("definitions")
@@ -717,7 +717,7 @@ class IndexedLibrary:
             check_coverage(self._catalog, catalog.names, lambda: self.section("selection"))
         if "_symbols" in vars(self):
             catalog.check_definitions(self._symbols)
-        return catalog.names
+        return catalog
 
     @cached_property
     def _calls(self):
@@ -739,7 +739,9 @@ class IndexedLibrary:
 
     def implementations(self, definition, *, owner=None, symbol=None):
         """Resolve concrete symbols, including input-bound source methods."""
-        symbols = self._implementation_names.get(definition)
+        catalog = self._implementation_catalog
+        names = catalog.names if catalog is not None else self._names
+        symbols = names.get(definition)
         if symbols is None:
             parent, _, leaf = definition.rpartition(".")
             families = self.section("selection").get("input_families", {})
@@ -750,7 +752,7 @@ class IndexedLibrary:
             for binding in families.get(parent, ()):
                 concrete = binding["owner"]
                 if owner is None or concrete == owner:
-                    symbols.update(self._implementation_names.get(concrete + "." + leaf, ()))
+                    symbols.update(names.get(concrete + "." + leaf, ()))
             if not symbols:
                 if parent in families and owner is not None:
                     raise ValueError(f"Select a concrete owner for {definition} from input_bindings({parent!r})")
@@ -800,6 +802,20 @@ class IndexedLibrary:
         return self._users(by_helper.get(helper, set()), native=True)
 
     def _users(self, symbols, *, native=False):
-        names = self._implementation_names if native else self._names
-        return {name: sorted(symbols.intersection(variants))
-                for name, variants in names.items() if not symbols.isdisjoint(variants)}
+        # Walk the selected callers, not the entire forward directory per revision.
+        catalog = self._implementation_catalog if native else None
+        rows = self._symbols if catalog is None else None
+        users = {}
+        for symbol in sorted(symbols):
+            if catalog is not None:
+                if symbol not in catalog.primary:  # Native-only accessor
+                    continue
+                names = (catalog.primary[symbol], *catalog.aliases.get(symbol, ()))
+            else:
+                if symbol not in rows:
+                    continue
+                name, _, row = rows[symbol]
+                names = {name, *row.get("definitions", ())}
+            for name in names:
+                users.setdefault(name, []).append(symbol)
+        return {name: users[name] for name in sorted(users)}

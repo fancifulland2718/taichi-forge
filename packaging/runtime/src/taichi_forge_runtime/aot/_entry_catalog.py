@@ -76,6 +76,7 @@ class EntryCatalog:
             raise ValueError("Invalid unified entry catalog")
         self.locations = {}
         self.primary = {}
+        self.aliases = {}
         self.records = {}
         self.names = {}
         self.sizes = {}
@@ -120,6 +121,7 @@ class EntryCatalog:
                 if type(slot) is not int or slot not in primary or symbols[slot] in users:
                     raise ValueError("Invalid entry alias")
                 users.add(symbols[slot])
+                self.aliases.setdefault(symbols[slot], []).append(name)
         if {k for k in members if k.startswith((BLOCK_PREFIX, PREFIX, ENTRY_PREFIX))} != self.sizes.keys():
             raise ValueError("Incomplete entry block directory")
 
@@ -127,14 +129,13 @@ class EntryCatalog:
         """Compare concrete owners and aliases once both views are open."""
         if self.primary.keys() != rows.keys():
             raise ValueError("Entry catalog and definitions cover different symbols")
-        names = {}
         for symbol, (name, _, row) in rows.items():
             if name != self.primary[symbol]:
                 raise ValueError("Entry catalog has a different primary definition")
-            for identity in (name, *row.get("definitions", ())):
-                names.setdefault(identity, set()).add(symbol)
-        if names != self.names:
-            raise ValueError("Entry catalog has different aliases")
+            aliases = set(row.get("definitions", ()))
+            aliases.discard(name)
+            if aliases != set(self.aliases.get(symbol, ())):
+                raise ValueError("Entry catalog has different aliases")
 
     def location(self, name):
         if name not in self.locations:

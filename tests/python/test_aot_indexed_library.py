@@ -43,6 +43,7 @@ def test_indexed_sections_preserve_selection_and_implementation_identity(tmp_pat
     assert reader.source_consumers("m.Class.method") == {
         "a": {"a": ["a"], "common": ["a"]}, "b": {"b": ["b"], "common": ["b"]}}
     assert "interfaces" not in reader._sections and "resources" not in reader._sections
+    assert "_names" not in vars(reader)
     assert not reader.consumers("m.Class.method")
     assert len(reader.section("interfaces")["rows"]) == 1
     assert reader.consumers("f") == {"a": ["a"], "common": ["a"]}
@@ -58,6 +59,39 @@ def test_indexed_sections_preserve_selection_and_implementation_identity(tmp_pat
     assert restored == doc
     restored["base"]["entries"]["a"]["arguments"].clear()
     assert restored["base"]["entries"]["b"]["arguments"] == [{"dtype": "i32"}]
+
+
+def test_reverse_lookup_visits_only_selected_symbols_after_catalog_validation(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot._entry_catalog import CATALOG, pack_entries
+
+    source, doc = _library(tmp_path)
+    entries = doc["base"]["entries"]
+    roots = {"a": "one", "b": "two", "native": "accessor"}
+    blocks = dict(pack_entries(entries, roots, lambda _: b"{}"))
+    raw = blocks.pop(CATALOG)
+    index = dict(entries=roots, members={k: hashlib.sha256(v).hexdigest() for k, v in blocks.items()},
+                 entry_catalog_sha256=hashlib.sha256(raw).hexdigest())
+    with zipfile.ZipFile(source / "code.tcm", "w") as z:
+        z.writestr("unified_llvm.json", json.dumps(index))
+        z.writestr(CATALOG, raw)
+        z.writestr("value_routes.json", json.dumps({"f": {"i32": {"seed": ["b", "native", "a"]}}}))
+    doc["tcm_sha256"] = hashlib.sha256((source / "code.tcm").read_bytes()).hexdigest()
+    (source / "package.json").write_text(json.dumps(doc))
+    out = tmp_path / "distribution"
+    publish_indexed_library(source, out)
+    reader = IndexedLibrary(out)
+
+    class Names(dict):
+        pass
+
+    catalog = reader._native[5]
+    catalog.names = Names(catalog.names)
+    assert set(reader.implementations("common")) == {"a", "b"}
+    monkeypatch.setattr(Names, "items", lambda _: pytest.fail("scanned all names after validation"))
+    assert reader.consumers("f") == {"a": ["a"], "b": ["b"], "common": ["a", "b"]}
+    assert reader.consumers("missing") == {}
+    assert not {"definitions", "interfaces", "resources"}.intersection(reader._sections)
+    assert reader.unified_document() == doc
 
 
 def test_catalog_shared_methods_have_distinct_paths_and_verified_coverage(tmp_path):
