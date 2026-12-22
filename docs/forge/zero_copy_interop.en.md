@@ -684,8 +684,48 @@ with torch.cuda.stream(owner):
   write is not rolled back. Direct Torch writes and hidden work on other
   streams remain the caller's responsibility.
 - Keep the fresh result path if the next kernel can borrow Torch storage.
-  For in-place operations, multiple destinations or writable Torch views,
+  For in-place operations or writable Torch views,
   use a pipeline access with explicit writes.
+
+With `worker_forge_out_tuple`, one operation can fill a nonempty tuple
+of distinct Forge arrays. For example, a stable sort produces values and
+indices of different types. Join **one** actual result to publish **all**
+outputs of that call. Pass the original arrays to the next Forge batch.
+
+```python
+def stable_order(x, *, out):
+    return torch.sort(x, stable=True, out=out)
+
+
+keys = ti.ndarray(ti.f32, 4)
+indices = ti.ndarray(ti.i64, 4)
+owner, side = torch.cuda.Stream(), torch.cuda.Stream()
+with torch.cuda.stream(owner):
+    x = torch.tensor([4., 1., 1., 3.], device="cuda")
+    with ti.interop.torch_cuda_workers() as group:
+        pair = group.apply(side, stable_order, x, out=(keys, indices))
+        group.join(pair.indices)
+    with ti.interop.torch_cuda_access(reads=(keys, indices)) as (a, b):
+        assert a.tolist() == [1., 1., 3., 4.]
+        assert b.tolist() == [1, 2, 3, 0]
+```
+
+The operation must return a tuple of the supplied tensors in order.
+Torch named tuples work. Every target must pass validation before any
+pending read is consumed. After dispatch, treat all targets as potentially
+modified on error, including a failure halfway through filling them.
+A read join alone publishes none of them. Use separate calls when outputs
+need independent completion. The example's `tolist()` calls wait on the
+host for verification only.
+
+Run `python benchmarks/torch_cuda_worker_sort.py` with and without
+`--reverse` to compare a stable sort and inverse permutation. The copy
+control moves both results into Forge storage. The transfer count covers
+only the interface. The sort can allocate its own workspace.
+If the sort can stay on the submitting stream, try lending its fresh
+outputs directly first. A worker is useful when scheduling independent
+work. Preallocated outputs avoid copying into existing slots, but still
+require reservations and stream dependencies.
 
 Run `python benchmarks/torch_cuda_worker_results.py --out` and repeat
 with `--reverse`. Each path computes the same analytical gradients.

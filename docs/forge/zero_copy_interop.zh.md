@@ -985,7 +985,31 @@ with torch.cuda.stream(owner):
 - 提交前检查并保留整个目标的写权限。输入重叠、待消费的读取或受保护的保存值都会阻止写入。提交前被拒时，有效的排队输入仍可用。工作流承接调用流和 Forge 默认流此前的工作，接回时向两条流交回依赖。
 - `join_reads` 只解除输入读取。要发布写入，须用**这次返回的张量本身**调用 `join`，或正常退出组。缓存的视图和同一数组上次的结果都不能选择这次调用。再次传给工作流时使用原数组。返回的视图共享存储，随后覆盖也会改变它看到的值。若接下来在非默认流用 Torch 读取，须在丢弃最后一个引用前用 `torch_cuda_access(reads=(written,))` 或流水线包住这次读取，另行交回依赖。Torch 分配器无法管理原生分配的释放。
 - 选择支持 `out=` 且无须记录自动微分的操作。保持绑定和布局不变。算子抛错或返回值不合格时，先退出组，再重新初始化目标。部分写入不会自动回滚。直接 Torch 写和在其他流隐藏提交的工作仍须调用者管理。
-- 下一步可直接借用 Torch 存储时，可沿用新分配结果的路径。原地计算、多个目标或向 Torch 视图写入时，可在流水线阶段显式声明写入。
+- 下一步可直接借用 Torch 存储时，可沿用新分配结果的路径。原地计算或向 Torch 视图写入时，可在流水线阶段显式声明写入。
+
+有 `worker_forge_out_tuple` 能力时，一个算子可以写入由不同 Forge 数组组成的非空元组。例如，稳定排序同时生成不同类型的数值和索引。用**本次任一返回张量**接回，即可一起发布**这次调用的全部输出**。向下一批 Forge 内核传原数组。
+
+```python
+def stable_order(x, *, out):
+    return torch.sort(x, stable=True, out=out)
+
+
+keys = ti.ndarray(ti.f32, 4)
+indices = ti.ndarray(ti.i64, 4)
+owner, side = torch.cuda.Stream(), torch.cuda.Stream()
+with torch.cuda.stream(owner):
+    x = torch.tensor([4., 1., 1., 3.], device="cuda")
+    with ti.interop.torch_cuda_workers() as group:
+        pair = group.apply(side, stable_order, x, out=(keys, indices))
+        group.join(pair.indices)
+    with ti.interop.torch_cuda_access(reads=(keys, indices)) as (a, b):
+        assert a.tolist() == [1., 1., 3., 4.]
+        assert b.tolist() == [1, 2, 3, 0]
+```
+
+算子须按原顺序返回由所收张量组成的元组，支持 Torch 返回的具名元组。所有目标通过检查后才消耗排队的读取。开始执行后如果中途失败，应把所有目标都当作可能已被改写。单独接回读取不会发布任何目标。若各输出需要独立完成，应分开调用。示例中的 `tolist()` 只在校验时等待主机可读。
+
+运行 `python benchmarks/torch_cuda_worker_sort.py`，再加 `--reverse` 重跑，比较稳定排序和逆置换。复制对照把两个结果都搬入 Forge 存储，搬移字节只统计接口交接。排序本身仍可分配工作区。能在提交流上完成排序时，可先试直接借用新结果。需要独立调度时再使用工作流。预分配目标能省去把结果复制到已有槽的步骤，仍需登记访问并处理流依赖。
 
 运行 `python benchmarks/torch_cuda_worker_results.py --out`，再加 `--reverse` 重跑。各路径均按同一解析公式计算梯度。复制对照把两份梯度写回原生槽。Torch 分配器峰值不含这两个槽。可加 `--native` 使用 Forge 输入，或加 `--tail-cycles 16000000 --trace-ready` 测量延迟诊断。
 
