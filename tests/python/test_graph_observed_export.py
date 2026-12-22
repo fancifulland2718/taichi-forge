@@ -141,3 +141,48 @@ def test_observed_control_reader_and_late_results(tmp_path, control_reader):
                 assert run.read(latest) == {"sample.score": 25, "sample.counter": 2}
         with pytest.raises(RuntimeError):
             run.submit()
+
+
+@test_utils.test(arch=[ti.vulkan], offline_cache=False, debug=False)
+def test_completed_snapshot_does_not_drain_later_work(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime
+    from tests.python.test_graph_control_probes import build
+
+    graph, args = build(mixed=True, derived=True, control_reader=True)
+    module = ti.aot.Module()
+    module.add_observed_graph("step", graph)
+    module.save(str(tmp_path))
+    with Runtime(ti.cfg.arch.name) as runtime:
+        loaded = runtime.load_module(tmp_path)
+        state = {name: runtime.ndarray("i32", array.shape) for name, array in args.items()}
+        state["limit"].fill(1)
+        with loaded.prepare_observed_graph("step", state, capacity=1) as run:
+            held = run.submit(observations=True)
+            held.wait()
+            state["limit"].fill(3)
+            tail = run.submit()
+            api = runtime._api
+            original = api.call
+            calls = []
+
+            def track(fn, *values):
+                calls.append(fn.__name__)
+                return original(fn, *values)
+
+            monkeypatch.setattr(api, "call", track)
+            assert run.read(held) == {"sample.score": 9, "sample.counter": 1}
+            assert calls == ["ti_map_memory", "ti_unmap_memory"]
+            assert run._payload in runtime._pending
+            tail.wait()
+            assert state["visits"].to_numpy().item() == 4
+            # Public array access permits a different writer. A completed
+            # lease alone cannot justify ignoring its subsequent work.
+            held.arrays["sample.i32"].fill(17)
+            calls.clear()
+            assert run.read(held) == {"sample.score": 17, "sample.counter": 17}
+            assert "ti_copy_ndarray_to_host_ext" in calls
+            held.release()
+            with run.submit(observations=True) as reused:
+                calls.clear()
+                assert run.read(reused) == {"sample.score": 49, "sample.counter": 3}
+                assert "ti_copy_ndarray_to_host_ext" in calls

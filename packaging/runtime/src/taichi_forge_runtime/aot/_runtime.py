@@ -923,13 +923,13 @@ def _array_usage(usage):
 class _Memory(_Resource):
     _kind = "memory"
 
-    def __init__(self, runtime, size, usage=("storage",)):
+    def __init__(self, runtime, size, usage=("storage",), *, host_read=False):
         self.size = size
         self.owns_allocation = True
         usage_bits = _array_usage(usage)
         # Empty logical arrays still need a valid native binding token. Reserve
         # one physical byte; no transfer or array access uses that byte.
-        host_read = runtime.arch in ("x64", "arm64")
+        host_read = host_read or runtime.arch in ("x64", "arm64")
         info = abi.MemoryAllocateInfo(max(size, 1), False, host_read, False, usage_bits)
         handle = runtime._api.call(runtime._api.ti_allocate_memory, runtime._handle, C.byref(info))
         super().__init__(runtime, handle)

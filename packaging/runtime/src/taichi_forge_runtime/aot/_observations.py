@@ -1,10 +1,52 @@
 """Prepare a single ordered queue with bounded, independently leased snapshots."""
 
+import ctypes as C
 import json
 import struct
 import threading
 
-from ._workspace import WorkspaceBusyError
+from ._workspace import WorkspaceBusyError, WorkspacePool
+
+
+class _ObservationPool(WorkspacePool):
+    @staticmethod
+    def _allocate_array(runtime, spec):
+        from ._runtime import NdArray, _Memory, _dtype
+        from ._c_api import AotError
+
+        if runtime.arch == "vulkan" and runtime._borrower is None:
+            dtype, shape = spec["dtype"], spec["shape"]
+            code, _, width = _dtype(dtype)
+            with runtime._lock:
+                runtime._check()
+                try:
+                    memory = _Memory(runtime, width * shape[0], host_read=True)
+                except AotError as error:
+                    if error.code != -1:  # TI_ERROR_NOT_SUPPORTED
+                        raise
+                else:
+                    memory._snapshot_map = True
+                    return NdArray(memory, dtype, code, shape, ())
+        return runtime.ndarray(**spec)
+
+
+def _completed_bytes(array, exposed):
+    # The caller holds the lease lock and has waited for this exact
+    # submission. Never clear the runtime's pending set for later work.
+    memory = array._memory
+    if exposed or not getattr(memory, "_snapshot_map", False):
+        return array.read()
+    runtime = memory._runtime
+    with runtime._lock:
+        memory._check()
+        api = runtime._api
+        pointer = api.call(api.ti_map_memory, runtime._handle, memory._handle)
+        if not pointer:
+            raise RuntimeError("Snapshot mapping returned no address")
+        try:
+            return C.string_at(pointer, array.nbytes)
+        finally:
+            api.call(api.ti_unmap_memory, runtime._handle, memory._handle)
 
 
 def _outputs(payload, capture):
@@ -90,7 +132,7 @@ class ObservedGraph:
         self._requested = False
         self._payload = module.prepare_execution(payload, shared)
         try:
-            self._pool = module.prepare_workspace_pool(capture, capacity, arguments=shared, arrays=arrays)
+            self._pool = _ObservationPool(module, capture, capacity, arguments=shared, arrays=arrays)
             try:
                 self._payload.initialize()
                 self._pool.initialize()
@@ -109,10 +151,12 @@ class ObservedGraph:
             raise ValueError("Expected a snapshot lease from this observed Graph")
         with lease._lock:
             lease.wait()
-            arrays = lease.arrays
+            with self._pool._lock:
+                slot = lease._slot()
+                arrays, exposed = slot.arrays, slot.exposed
             result = {}
             for key, names, layout in self._groups:
-                result.update(zip(names, layout.unpack(arrays[key].read())))
+                result.update(zip(names, layout.unpack(_completed_bytes(arrays[key], exposed))))
             return result
 
     def request_observation(self):

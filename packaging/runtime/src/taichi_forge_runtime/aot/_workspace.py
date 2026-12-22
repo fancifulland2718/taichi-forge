@@ -18,6 +18,7 @@ class _Slot:
     generation: int = 0
     state: str = "free"
     ticket: object = None
+    exposed: bool = False
 
 
 class WorkspacePool:
@@ -65,7 +66,7 @@ class WorkspacePool:
                 call = None
                 try:
                     for name, spec in descriptions.items():
-                        owned[name] = module._runtime.ndarray(**spec)
+                        owned[name] = self._allocate_array(module._runtime, spec)
                     bindings = dict(shared, **owned)
                     bound_gradients = {
                         name: bindings[value] for name, value in gradient_names.items()
@@ -95,6 +96,10 @@ class WorkspacePool:
             except Exception:
                 pass
             raise
+
+    @staticmethod
+    def _allocate_array(runtime, spec):
+        return runtime.ndarray(**spec)
 
     def _admit(self):
         if self._closed:
@@ -294,8 +299,12 @@ class WorkspaceLease:
 
     @property
     def arrays(self):
-        with self._pool._lock:
-            return self._slot().arrays
+        with self._lock, self._pool._lock:
+            slot = self._slot()
+            # Raw arrays may acquire other writers. Never infer exclusivity
+            # again for this storage, even on a later acquisition.
+            slot.exposed = True
+            return slot.arrays
 
     @property
     def index(self):
