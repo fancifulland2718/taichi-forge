@@ -34,7 +34,7 @@ def _supported(arch, artifact_format):
             or (arch == "vulkan" and artifact_format is None))
 
 
-def default_cache_directory(package, source_root, arch, artifact_format):
+def default_cache_directory(package, source_root, arch, artifact_format, *, distribution=None):
     """Partition the configured offline cache by the build request, independent of its output slot."""
     from taichi_forge.lang import impl
     from ._package_sources import package_roots
@@ -60,8 +60,13 @@ def default_cache_directory(package, source_root, arch, artifact_format):
             artifact_format = "bc-library"
         if not _supported(target, artifact_format):
             return None
-    roots = [(m.__name__, str(Path(m.__file__).resolve())) for m in package_roots(package, source_root)]
-    key = value_digest([roots, str(Path(source_root).resolve()) if source_root else None, target, artifact_format])
+    # A lookup partition is not an input proof. Keep an explicit project's
+    # successive discovery requests together; the receipt checks each request.
+    if isinstance(distribution, dict) and isinstance(distribution.get("name"), str):
+        partition = ("distribution", distribution["name"])
+    else:
+        partition = [(m.__name__, str(Path(m.__file__).resolve())) for m in package_roots(package, source_root)]
+    key = value_digest([partition, str(Path(source_root).resolve()) if source_root else None, target, artifact_format])
     return Path(directory).resolve() / "aot-packages" / key
 
 

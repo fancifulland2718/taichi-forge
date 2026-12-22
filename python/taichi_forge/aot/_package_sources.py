@@ -71,6 +71,13 @@ def collect_sources(package, source_root, *, source_snapshots=None, build_cache=
             result[".".join((package.__name__, *suffix))] = (path, relative)
         return result, (), None
 
+    roots = [(item.__name__, item.__file__) for item in packages]
+    return application_sources(roots, source_root, source_snapshots=source_snapshots, build_cache=build_cache,
+                               packages={item.__name__ for item in packages if hasattr(item, "__path__")})
+
+
+def application_sources(roots, source_root, *, source_snapshots=None, build_cache=None, packages=None):
+    """Discover a source project before importing any explicitly published modules."""
     # Applications may contain a ``taichi`` compatibility shim that re-exports
     # Forge. Numerical frontend/runtime implementations remain external; their
     # source is never another application compilation unit.
@@ -78,18 +85,16 @@ def collect_sources(package, source_root, *, source_snapshots=None, build_cache=
     available = {
         name: item for name, item in source_inventory(source_root).items() if name.split(".")[0] not in external_runtime
     }
-    for item in packages:
-        selected = available.get(item.__name__)
-        if selected is None or Path(selected["source"]).resolve() != Path(item.__file__).resolve():
-            raise ValueError("Selected module origin does not match the application source root: " + item.__name__)
-    roots = sorted(
-        {
-            name
-            for name in available
-            for item in packages
-            if name == item.__name__ or (hasattr(item, "__path__") and name.startswith(item.__name__ + "."))
-        }
-    )
+    starts = set()
+    for name, filename in roots:
+        selected = available.get(name)
+        if selected is None or Path(selected["source"]).resolve() != Path(filename).resolve():
+            raise ValueError("Selected module origin does not match the application source root: " + name)
+        starts.add(name)
+        is_package = selected["package"] if packages is None else name in packages
+        if is_package:
+            starts.update(child for child in available if child.startswith(name + "."))
+    roots = sorted(starts)
     index = nullcontext()
     if build_cache is not None:
         from taichi_forge.tools import _host_inventory

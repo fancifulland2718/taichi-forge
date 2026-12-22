@@ -152,11 +152,13 @@ def _worker(request, *, previous_declarations=None):
     ti.init(arch=ti.cpu, enable_fallback=False, **options)
     producer_runtime = ti.lang.impl.get_runtime()
     roots = []
-    for name, filename in request["roots"]:
-        module = importlib.import_module(name)
-        if not Path(module.__file__).samefile(filename):
-            raise ValueError(f"Unified export root changed origin: {name}")
-        roots.append(module)
+    discovery_roots = request["roots"] if request.get("distribution") else None
+    if discovery_roots is None:
+        for name, filename in request["roots"]:
+            module = importlib.import_module(name)
+            if not Path(module.__file__).samefile(filename):
+                raise ValueError(f"Unified export root changed origin: {name}")
+            roots.append(module)
     source_root = request["source_root"]
     selection = request.get("numerical_slice")
     if selection is not None:
@@ -170,7 +172,9 @@ def _worker(request, *, previous_declarations=None):
 
             inputs = _package_declaration_replay.source_inputs(replay, roots, source_root, ti.cpu)
         else:
-            inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
+            inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir,
+                                            discovery_roots=discovery_roots)
+            roots = inputs[6]
         if selection is not None and selection.receiver_families:
             family_roots = selection.family_roots(inputs[4])
             if family_roots is not None:

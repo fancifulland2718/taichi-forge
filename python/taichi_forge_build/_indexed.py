@@ -109,16 +109,28 @@ def metadata_updates(document, base, *, host=False):
     return _section_updates(document, parts)
 
 
-def publication_updates(library, distribution):
-    """Change only public routes and the context that authenticates them."""
+def publication_updates(library, *, distribution=None, discovery=None):
+    """Project verified changes onto an otherwise complete library."""
     from taichi_forge_runtime.aot._distribution import fingerprint, validate
 
     document = library.document
-    base = library.discovery_manifest(document["targets"][0])
-    contract = validate(distribution, base)
-    context = dict(library.section("context"), distribution_sha256=fingerprint(contract))
-    updated = dict(document, distribution=contract, sections=document["sections"].copy())
-    return _section_updates(updated, {"context": context})
+    updated = dict(document, sections=document["sections"].copy())
+    parts = {}
+    if discovery is not None:
+        starts, report = discovery
+        base = library.build_metadata()
+        # A local relink must already account for every changed input. A
+        # new audit can replace traversal order, never hide a stale source.
+        current = base["dependencies"]
+        if any(current[key] != report[key] for key in ("visited", "missing_modules", "local_roots")):
+            raise ValueError("Discovery differs from the linked sources")
+        base["dependencies"] = report
+        parts["provenance"] = _provenance(base, starts)
+    if distribution is not None:
+        base = library.discovery_manifest(document["targets"][0])
+        updated["distribution"] = contract = validate(distribution, base)
+        parts["context"] = dict(library.section("context"), distribution_sha256=fingerprint(contract))
+    return _section_updates(updated, parts)
 
 
 def _section_updates(document, parts):

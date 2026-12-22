@@ -135,6 +135,113 @@ def test_only_publication_changes_skip_production(application, tmp_path, monkeyp
         assert package.module("engine.solve").step(4) == 21
 
 
+def test_discovery_starts_track_the_current_import_audit(application, tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package
+
+    monkeypatch.setenv("TI_OFFLINE_CACHE", "1")
+    monkeypatch.setenv("TI_OFFLINE_CACHE_FILE_PATH", str(tmp_path / "index"))
+    routes = {"engine.solve": "dist_solver"}
+    initial = application("initial", [0, 1], routes, cache=True)
+    clean = application("clean", [3, 1, 0], routes, cache=tmp_path / "cold")
+
+    def inventory(directory):
+        return {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("discovery-only update invoked the compiler")
+
+    monkeypatch.setattr(_unified_package, "_spawn_worker", unexpected)
+    extra = application("extra", [0, 3, 1, 3], routes, cache=True)
+    assert inventory(extra) == inventory(clean)
+    before = open_indexed_library(initial)
+    after = open_indexed_library(extra)
+    assert after.build_metadata()["module_roots"] == ["dist_math", "dist_query", "dist_solver"]
+    sections = before.document["sections"]
+    assert [k for k in sections if sections[k] != after.document["sections"][k]] == ["provenance"]
+    assert before.distribution == after.distribution
+    for label, order in (("internal", [0, 1, 2]), ("both", [0, 1, 2, 3]), ("solver", [0, 1])):
+        path = application(label, order, dict(routes, alt="dist_query"), cache=True)
+        lib = open_indexed_library(path)
+        assert len(lib.build_metadata()["module_roots"]) == len(order)
+        assert lib.document["tcm_sha256"] == before.document["tcm_sha256"]
+        assert lib.public_module("alt")["source"] == "dist_query"
+    assert len(list((tmp_path / "index").rglob("source-export/last-build"))) == 1
+
+
+def test_discovery_and_helper_change_reuse_only_verified_consumers(application, tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package
+
+    cache = tmp_path / "cache"
+    routes = {"engine.solve": "dist_solver"}
+    application("initial", [0, 1, 2], routes, cache=cache)
+    src = tmp_path / "src/dist_math.py"
+    src.write_text(src.read_text().replace("x * 3", "x * 9"))
+    routes["lookup"] = "dist_query"
+    with monkeypatch.context() as guard:
+        guard.setattr(_unified_package, "_spawn_worker", lambda *_: pytest.fail("unexpected full production"))
+        new = application("new", [0, 1, 3], routes, cache=cache)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["standalone_value_functions"] == ["dist_math.triple"]
+        assert not stats["unified_root_emissions"]
+    clean = application("clean", [0, 1, 3], routes, cache=tmp_path / "cold")
+    assert open_indexed_library(new).build_metadata() == open_indexed_library(clean).build_metadata()
+    for path in (new, clean):
+        with Runtime("cpu") as rt, load_package(rt, path) as pkg:
+            assert pkg.host.step(pkg.module("lookup").query(1)) == 46
+            with pytest.raises(ModuleNotFoundError):
+                pkg.module("dist_math")
+
+
+def test_rediscovery_and_structural_edit_preserve_unrelated_entries(application, tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package
+
+    cache = tmp_path / "cache"
+    routes = {"engine.solve": "dist_solver", "lookup": "dist_query"}
+    first = application("first", [0, 1], routes, cache=cache)
+    query = tmp_path / "src/dist_query.py"
+    query.write_text(query.read_text().replace("def query(", "def revised(").replace("x + 4", "x + 11"))
+    with monkeypatch.context() as guard:
+        guard.setattr(_unified_package, "_spawn_worker", lambda *_: pytest.fail("unexpected full production"))
+        current = application("current", [3, 0, 1], routes, cache=cache)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["rebuilt_public_root"] == "dist_query"
+        assert stats["unified_root_emissions"] == 1
+    clean = application("clean", [0, 1, 3], routes, cache=tmp_path / "cold")
+    kept = open_indexed_library(first).implementations("dist_internal.compute")
+    for path in (current, clean):
+        lib = open_indexed_library(path)
+        assert lib.implementations("dist_internal.compute") == kept
+        assert lib.build_metadata() == open_indexed_library(clean).build_metadata()
+        with Runtime("cpu") as rt, load_package(rt, path) as pkg:
+            assert pkg.host.step(pkg.module("lookup").revised(1)) == 37
+            assert not hasattr(pkg.module("lookup"), "query")
+
+
+def test_changed_inventory_needs_production_and_rechecks_routes(application, tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package
+
+    cache = tmp_path / "cache"
+    routes = {"engine.solve": "dist_solver"}
+    application("initial", [0], routes, cache=cache)
+    producer = _unified_package._spawn_worker
+    calls = []
+
+    def observe(request):
+        calls.append([name for name, _ in request["roots"]])
+        return producer(request)
+
+    monkeypatch.setattr(_unified_package, "_spawn_worker", observe)
+    extended = dict(routes, lookup="dist_query")
+    expanded = application("expanded", [1, 0], extended, cache=cache)
+    assert calls == [["dist_query", "dist_solver"]]
+    with pytest.raises(ValueError, match="Unresolved public Host module"):
+        application("invalid", [0, 2], extended, cache=cache)
+    assert calls[-1] == ["dist_internal", "dist_solver"]
+    assert not (tmp_path / "invalid").exists()
+    with Runtime("cpu") as rt, load_package(rt, expanded) as pkg:
+        assert pkg.host.step(pkg.module("lookup").query(1)) == 16
+
+
 def test_publication_composes_with_proven_local_changes(application, tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package
 

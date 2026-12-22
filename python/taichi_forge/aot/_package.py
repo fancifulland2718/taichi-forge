@@ -1910,10 +1910,10 @@ def _host_projection(
         namespace = builder = host_contexts = construction_schema = entries = deferred_entries = None
 
 
-def _package_source_inputs(package, arch, source_root, *, build_cache=None):
+def _package_source_inputs(package, arch, source_root, *, build_cache=None, discovery_roots=None):
     import taichi_forge as ti
 
-    packages = package_roots(package, source_root)
+    packages = package_roots(package, source_root) if discovery_roots is None else ()
     if arch is not None:
         from taichi_forge.lang import impl
 
@@ -1929,8 +1929,16 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None):
             )
 
     snapshots = {}
-    paths, namespaces, dependency_report = collect_sources(packages, source_root, source_snapshots=snapshots,
-                                                          build_cache=build_cache)
+    if discovery_roots is None:
+        paths, namespaces, dependency_report = collect_sources(packages, source_root, source_snapshots=snapshots,
+                                                              build_cache=build_cache)
+    else:
+        from ._package_sources import application_sources
+
+        # The audit orders the complete inventory by module. Import in this
+        # order even when a dependency is itself named as a discovery start.
+        paths, namespaces, dependency_report = application_sources(
+            discovery_roots, source_root, source_snapshots=snapshots, build_cache=build_cache)
     program = ti.lang.impl.get_runtime().prog
     if program is None:
         raise PackageExportError("Initialize the Runtime or select an export backend")
@@ -1950,6 +1958,8 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None):
             raise PackageExportError(f"Module origin differs from scanned source: {name}")
         imported_modules[name] = imported
         source_files.append((name, path, relative, text))
+    if discovery_roots is not None:
+        packages = tuple(imported_modules[name] for name, _ in discovery_roots)
     return source_files, namespaces, dependency_report, application_modules, imported_modules, target_arch, packages, syntax
 
 
@@ -2228,7 +2238,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     if build_cache is True:
         from ._package_build_cache import default_cache_directory
 
-        build_cache = default_cache_directory(package, source_root, arch, artifact_format)
+        build_cache = default_cache_directory(package, source_root, arch, artifact_format, distribution=distribution)
     elif build_cache is False:
         build_cache = None
     from taichi_forge_build import FrozenBuildCache

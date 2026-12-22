@@ -258,10 +258,15 @@ class FrozenBuildCache:
         environment = build_environment()
         kind = "indexed-v5" if indexed else "unified-bc-library"
 
-        def request_context(contract):
-            return recipe + _encoded([kind, roots, targets, capabilities, options, contract, worker_path, environment])
+        if indexed and distribution:
+            # Only these receipts imported the complete source inventory in
+            # canonical order, independent of which modules started discovery.
+            kind = "indexed-application"
 
-        self.context = request_context(distribution)
+        def request_context(starts, contract):
+            return recipe + _encoded([kind, starts, targets, capabilities, options, contract, worker_path, environment])
+
+        self.context = request_context(roots, distribution)
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
         rebuilt = None
@@ -269,11 +274,11 @@ class FrozenBuildCache:
         if self.reuse(output):
             self._record_copy(output)
         else:
-            previous_context = library = None
+            previous_context = library = changes = None
             if indexed and distribution:
-                previous_context, library = self._publication_context(distribution, request_context)
+                previous_context, library, changes = self._publication_context(roots, distribution, request_context)
             if previous_context and self._key(self.snapshot_files, previous_context) == self.last["key"]:
-                files = self._republish(output, library, distribution)
+                files = self._republish(output, library, changes)
                 if not files:
                     return None
                 self._record_copy(output, files)
@@ -281,7 +286,7 @@ class FrozenBuildCache:
                 if log:
                     log.write("republished explicit distribution without a producer")
             else:
-                publication = (previous_context, distribution) if previous_context else None
+                publication = (previous_context, changes) if previous_context else None
                 rebuilt = self.rebuild_kernel(output, options=options, worker_path=worker_path, files_only=files_only,
                                               _host_receipt=receipt, _publication=publication)
                 if not rebuilt:
@@ -292,25 +297,42 @@ class FrozenBuildCache:
                          verified_files=receipt or None)
         return manifest_for_files(document) if files_only else document
 
-    def _publication_context(self, distribution, request_context):
-        """Recover the old public contract, keeping every other request input current."""
+    def _publication_context(self, roots, distribution, request_context):
+        """Substitute only the proven discovery starts and public contract."""
         if not self.key or not self.last:
-            return None, None
+            return None, None, None
         from taichi_forge_runtime.aot._indexed_library import IndexedLibrary, _object
+        from taichi_forge.aot._package_sources import application_sources
 
         try:
             previous = Path(self.last["output"])
             raw = (previous / "package.json").read_bytes()
-            if hashlib.sha256(raw).hexdigest() == self.last["files"]["package.json"]:
-                library = IndexedLibrary(previous, _object(raw))
-                prior = library.distribution
-                if prior and prior["visibility"] == "explicit" and prior != distribution:
-                    return request_context(prior), library
-        except (OSError, KeyError, TypeError, ValueError):
+            if hashlib.sha256(raw).hexdigest() != self.last["files"]["package.json"]:
+                return None, None, None
+            library = IndexedLibrary(previous, _object(raw))
+            prior = library.distribution
+            if not prior or prior["visibility"] != "explicit":
+                return None, None, None
+            base = library.build_metadata()
+            evidence = base["dependencies"]
+            files = evidence["missing_modules"]
+            starts = [(name, str((self.kernel_root / files[name]["path"]).resolve()))
+                      for name in base["module_roots"]]
+            changes = {}
+            if starts != roots:
+                _, _, report = application_sources(roots, self.kernel_root, build_cache=self.producer_cache)
+                if report["visited"] != evidence["visited"] or report["local_roots"] != evidence["local_roots"]:
+                    return None, None, None
+                changes["discovery"] = ([name for name, _ in roots], report)
+            if prior != distribution:
+                changes["distribution"] = distribution
+            if changes:
+                return request_context(starts, prior), library, changes
+        except (OSError, KeyError, SyntaxError, TypeError, ValueError):
             pass
-        return None, None
+        return None, None, None
 
-    def _republish(self, output, library, distribution):
+    def _republish(self, output, library, changes):
         from ._indexed import publication_updates
 
         try:
@@ -318,7 +340,7 @@ class FrozenBuildCache:
             expected = self.last["files"]
             if output.exists() or output.resolve().is_relative_to(previous.resolve()):
                 return None
-            updates = publication_updates(library, distribution)
+            updates = publication_updates(library, **changes)
             with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
                 stage = Path(tmp) / "result"
                 files = _copy_verified(previous, stage, expected, updates=updates)
@@ -658,7 +680,7 @@ class FrozenBuildCache:
         except (OSError, KeyError, TypeError, ValueError):
             return False
 
-    def _structural_edit(self, previous):
+    def _structural_edit(self, previous, previous_context=None):
         """Recognize edits confined to an existing independent public source tree."""
         if not self.kernel_root or not self.snapshot_files or not previous.is_dir():
             return None
@@ -683,7 +705,8 @@ class FrozenBuildCache:
             if item.suffix == ".py" and item.name != "__init__.py":
                 changed[".".join(item.with_suffix("").parts)] = path
                 del prior[path]
-        if not changed or self._key({**self.snapshot_files, str(self.kernel_root): (resolved, prior)}) != self.last["key"]:
+        restored = {**self.snapshot_files, str(self.kernel_root): (resolved, prior)}
+        if not changed or self._key(restored, previous_context) != self.last["key"]:
             return None
         from ._root_update import isolated_scope
 
@@ -699,12 +722,12 @@ class FrozenBuildCache:
         if not self.last.get("producer_records"):
             return False
         previous = Path(self.last["output"])
-        previous_context, distribution = _publication or (None, None)
+        previous_context, publication = _publication or (None, None)
         edits = self._local_edits(previous, previous_context)
         structural = None
         if edits is None:
             try:
-                structural = self._structural_edit(previous)
+                structural = self._structural_edit(previous, previous_context)
             except (OSError, KeyError, ValueError, TypeError):
                 return False
             if not structural:
@@ -737,7 +760,7 @@ class FrozenBuildCache:
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             work = Path(tmp)
             if host and not (kernels or helpers):
-                return self._update_host_arguments(previous, output, work, host, _host_receipt, distribution)
+                return self._update_host_arguments(previous, output, work, host, _host_receipt, publication)
             baseline = previous
             if host:
                 baseline = work / "host-update"
@@ -773,7 +796,7 @@ class FrozenBuildCache:
             if result.returncode == 0 and request["check_unused_helper"] and (work / "unused-helper").is_file():
                 name, old, new = self._helper_source_edit
                 return self._update_host_arguments(previous, output, work, {name: (old, new, None, None)},
-                                                   _host_receipt, distribution)
+                                                   _host_receipt, publication)
             if result.returncode == 5:
                 if log:
                     log.write("typed implementation or binding changed; rebuilding affected callers")
@@ -785,7 +808,7 @@ class FrozenBuildCache:
             # Retry once from the published baseline, in a fresh staging tree.
             if result.returncode == 4 and not structural:
                 try:
-                    root = self._structural_edit(previous)
+                    root = self._structural_edit(previous, previous_context)
                 except (OSError, KeyError, ValueError, TypeError):
                     root = None
                 if root:
@@ -803,7 +826,7 @@ class FrozenBuildCache:
                     log.write("local rebuild declined; continuing with the package producer")
                 return False
             result.check_returncode()
-            if distribution and not self._publish_stage(work / "complete", distribution):
+            if publication and not self._publish_stage(work / "complete", publication):
                 return False
             if self._snapshot() != self.key:
                 return False
@@ -845,12 +868,12 @@ class FrozenBuildCache:
             return False
 
     @staticmethod
-    def _publish_stage(stage, distribution, files=None):
-        """Apply routes to the completed private result, checking the new Host inventory."""
+    def _publish_stage(stage, publication, files=None):
+        """Check discovery and routes against the completed private result."""
         from ._indexed import IndexedLibrary, apply_updates, publication_updates
 
         try:
-            updates = publication_updates(IndexedLibrary(stage), distribution)
+            updates = publication_updates(IndexedLibrary(stage), **publication)
             apply_updates(stage, updates)
             if files is not None:
                 for name, data in updates.items():
@@ -862,7 +885,7 @@ class FrozenBuildCache:
         except (OSError, KeyError, TypeError, ValueError):
             return False
 
-    def _update_host_arguments(self, previous, output, work, changes, receipt, distribution):
+    def _update_host_arguments(self, previous, output, work, changes, receipt, publication):
         latest = self.producer_cache / "unified/latest.json"
         try:
             native_record, declarations = self._producer_inputs()
@@ -878,7 +901,7 @@ class FrozenBuildCache:
                 return False
             stage = work / "complete"
             files = self._stage_host_arguments(previous, stage, changes)
-            if not files or (distribution and not self._publish_stage(stage, distribution, files)):
+            if not files or (publication and not self._publish_stage(stage, publication, files)):
                 return False
             if self._snapshot() != self.key:
                 return False
