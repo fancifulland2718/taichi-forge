@@ -27,7 +27,9 @@ def _arg(name):
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_dlpack_write_uses_imported_alias_range_and_live_saves():
+def test_dlpack_write_uses_imported_alias_range_and_live_saves(monkeypatch):
+    from taichi_forge._lib import core
+
     torch = _torch()
 
     @ti.kernel
@@ -37,14 +39,21 @@ def test_dlpack_write_uses_imported_alias_range_and_live_saves():
 
     data = torch.full((24,), 2.0, device="cuda")
     x = torch.ones_like(data[:8], requires_grad=True)
+    producer = data[7:15]
     with (
         ti.interop.from_dlpack(data[:8]) as src,
         ti.interop.from_dlpack(data[8:16]) as dst,
-        ti.interop.from_dlpack(data[7:15]) as overlap,
+        ti.interop.from_dlpack(producer) as overlap,
         ti.interop.from_dlpack(data[16:]) as independent,
     ):
+        # Moving the producer wrapper cannot move its exported allocation.
+        producer.set_(torch.empty_like(producer))
         with ti.interop.torch_cuda_saved_values():
             loss = (x * data[:8]).sum()
+        with monkeypatch.context() as patch:
+            patch.delattr(core._ExternalDenseStorage, "_cuda_dlpack_base")
+            with pytest.raises(RuntimeError, match="Rebuild the Forge extension"):
+                copy(src, dst)
         copy(src, dst)
         with pytest.raises(RuntimeError, match="saved for backward"):
             copy(independent, overlap)

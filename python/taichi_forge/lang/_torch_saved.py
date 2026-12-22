@@ -120,7 +120,10 @@ def check_view(view, prog, kernel=None, slot=None):
             if kernel is None or not read_only(prog, kernel, slot):
                 raise RuntimeError("Cannot exclude aliasing with CUDA values saved for backward")
             return
-        base = source._cuda_dlpack_base()
+        imported_base = getattr(source, "_cuda_dlpack_base", None)
+        if imported_base is None:
+            raise RuntimeError("Rebuild the Forge extension to check saved CUDA values against DLPack imports")
+        base = imported_base()
     else:
         tensor = getattr(source, "_torch_cuda_export", None)
         if tensor is None:
