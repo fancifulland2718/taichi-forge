@@ -6329,19 +6329,18 @@ def _snapshot_reads_only(ir, name):
 def _snapshot_scalar_phases(name, events, prove):
     """Split an ordered private scalar only at proven complete definitions.
 
-    A snapshot sees the preceding definition. A current reader (including a
-    possible loop read) keeps that definition live even across a snapshot.
-    A missing proof invalidates the entire split, including earlier phases.
+    A snapshot and each reader see the preceding definition. Keep reader
+    identities so a display-only chain can release just the definitions it
+    consumed. A missing proof invalidates the entire split.
     """
-    definitions = set()
+    readers = {}
     sampled = set()
-    live = set()
     current = None
     for kind, dispatch, ir in events:
         if kind == "define":
             indices = [i for i, arg in enumerate(dispatch.args) if arg.name == name]
             if (
-                len(indices) != 1 or id(dispatch) in definitions
+                len(indices) != 1 or id(dispatch) in readers
                 or ir.opaque or any(not e.runtime_bound for e in ir.effects)
                 or any(effect != "atomic" for effect in ir.side_effects)
                 or {e.resource for e in ir.effects if _effect_publishes_resource(e)} != {name}
@@ -6349,14 +6348,17 @@ def _snapshot_scalar_phases(name, events, prove):
             ):
                 return None
             current = id(dispatch)
-            definitions.add(current)
+            readers[current] = set()
         elif current is None:
             return None
         elif kind == "observe":
             sampled.add(current)
         else:
-            live.add(current)
-    return sampled - live if len(definitions) > 1 else None
+            # A possible control read never belongs to an optional dispatch.
+            readers[current].add(id(dispatch) if dispatch is not None else None)
+    if len(readers) < 2:
+        return None
+    return {key: (key in sampled, users) for key, users in readers.items()}
 
 
 def _snapshot_only_dispatches(spec, *, fresh=None):
@@ -6448,26 +6450,27 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     if selectors:
         fresh.update(name for name in selectors if uses[name] == 1)
 
-    # A producer must be the sole remaining use of each destination. Only
-    # a proven snapshot-only reader can release its inputs. A second writer,
-    # a control input or a current reader stops propagation.
+    definitions = {}
+    for name in non_readers & phases.keys():
+        split = _snapshot_scalar_phases(name, phases[name], prove)
+        if split is not None:
+            fresh.add(name)
+            definitions.update(split)
+
+    # Release inputs backwards from snapshots. A repeated destination
+    # needs every reader of this particular value to be optional. A write
+    # with no reader or snapshot is outside this proof.
     needed_by_snapshot = set(first_snapshot)
     candidates = {}
-    # Leave the shared use counts intact. A phase may be omitted, but
-    # cannot vouch for dropping its inputs or validating public bindings.
-    for name in non_readers & phases.keys():
-        optional_phases = _snapshot_scalar_phases(name, phases[name], prove)
-        if optional_phases is not None:
-            fresh.add(name)
-            for key in optional_phases:
-                candidates[key] = {name}
-    phase_candidates = set(candidates)
     retained = set()
     for position, dispatch, ir in reversed(records):
-        if id(dispatch) in candidates:
-            continue
+        key = id(dispatch)
         outputs = {e.resource for e in ir.effects if _effect_publishes_resource(e)}
-        if (
+        if key in definitions:
+            sampled, readers = definitions[key]
+            if (sampled or readers) and readers <= candidates.keys():
+                candidates[key] = outputs
+        elif (
             outputs and outputs <= private
             and not ir.opaque
             and all(effect.runtime_bound for effect in ir.effects)
@@ -6490,13 +6493,14 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             if overwritten and rotate:
                 fresh.update(outputs)
             if overwritten and optional:
-                candidates[id(dispatch)] = outputs
-                for arg in dispatch.args:
-                    if arg.name in private and arg.name not in outputs:
-                        uses[arg.name] -= 1
-                        needed_by_snapshot.add(arg.name)
-                continue
-        retained.update(id(arg) for arg in dispatch.args)
+                candidates[key] = outputs
+        if key in candidates:
+            for arg in dispatch.args:
+                if arg.name in private and arg.name not in outputs:
+                    uses[arg.name] -= 1
+                    needed_by_snapshot.add(arg.name)
+        else:
+            retained.update(id(arg) for arg in dispatch.args)
 
     # Check public input validation against the final mandatory commands,
     # regardless of where they occur. If a command must stay to validate a
@@ -6505,16 +6509,24 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     required = set()
     skip = set()
     for position, dispatch, _ in reversed(records):
-        outputs = candidates.get(id(dispatch))
+        key = id(dispatch)
+        outputs = candidates.get(key)
         if not outputs:
             continue
-        if outputs & required or any(
+        # A reader restored for validation only restores the definition
+        # it used, never earlier or later writes to the same address.
+        if key in definitions:
+            _, readers = definitions[key]
+            live = not readers <= skip
+        else:
+            live = bool(outputs & required)
+        if live or any(
             arg.name not in private and id(arg) not in retained and checked.get(id(arg), position) >= position
             for arg in dispatch.args
         ):
             required.update(arg.name for arg in dispatch.args if arg.name in private)
         else:
-            skip.add(id(dispatch))
+            skip.add(key)
     # An ordered solve and the selected arm remain even if every plain
     # dispatch outside the branch only computes display data.
     if len(skip) == len(records) and not any(
@@ -6522,7 +6534,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     ):
         return set()
     if fresh is not None:
-        spec._has_optional_phase = not phase_candidates.isdisjoint(skip)
+        spec._has_optional_phase = not definitions.keys().isdisjoint(skip)
         for key in skip:
             fresh.update(candidates[key])
     return skip

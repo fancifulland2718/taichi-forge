@@ -334,7 +334,8 @@ def test_snapshot_chain_releases_only_proven_input_uses(reader):
     first = graph.submit(binding).observations()["display"]["four"]
     for step in range(2, 6):
         graph.submit(binding, observations=False).wait()
-        expected = {"none": 3, "middle": 1, "previous": 2, "rewrite": 2}.get(reader, 0)
+        # The rewrite feeds the display. The unused first write stays.
+        expected = {"none": 3, "middle": 1, "previous": 2, "rewrite": 3}.get(reader, 0)
         assert graph._graph_stats[0]["snapshot_producer_skips"] == expected
         if "current" in args:
             assert args["current"][None] == step * (4 if reader == "middle" else 8)
@@ -539,6 +540,95 @@ def test_reused_snapshot_scalar_across_plain_writes(monkeypatch, reader):
             slots = g._instance._observation_arena._slots
             assert sum(slot.get("probe_reuses", 0) for slot in slots) == int(rotates)
         previous = last
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("reader", ["display", "first_raw", "last_sum", "both", "validate", "previous", "accumulate"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_repeated_snapshot_inputs_follow_their_own_readers(monkeypatch, reader):
+    @ti.kernel
+    def combine(left: SCALAR, right: SCALAR, out: SCALAR):
+        out[None] = left[None] + right[None]
+
+    @ti.kernel
+    def offset(left: SCALAR, right: SCALAR, extra: SCALAR, out: SCALAR):
+        out[None] = left[None] + right[None] + extra[None]
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    b = ti.graph.GraphBuilder()
+    args = {}
+
+    def port(name, shape=()):
+        args[name] = ti.ndarray(ti.i32, shape=shape)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=len(shape))
+
+    x, y = port("x", (4,)), port("y", (4,))
+    left, right, total, scaled = (b.private_ndarray(k, ti.i32, ()) for k in ("left", "right", "total", "scaled"))
+    b.dispatch(_increment, x)
+    if reader == "previous":
+        b.observe(left, name="previous")
+    b.dispatch(_reset_sum, x, left)
+    b.dispatch(_reset_sum, y, right)
+    b.dispatch(combine, left, right, total)
+    # Both consumers of left must release it. Only the first definition
+    # has this additional, single-definition display dependency.
+    b.dispatch(_scale, left, scaled)
+    b.observe(total, scaled, name="first")
+    if reader in ("first_raw", "both"):
+        b.dispatch(_read, left, port("saved"))
+    b.dispatch(_increment, y)
+    b.dispatch(_accumulate if reader == "accumulate" else _reset_sum, x, left)
+    b.dispatch(_reset_sum, y, right)
+    if reader == "validate":
+        # No mandatory dispatch validates extra. Restore both inputs to
+        # this sum without reviving the first pair of counts.
+        b.dispatch(offset, left, right, port("extra"), total)
+        args["extra"].fill(3)
+    else:
+        b.dispatch(combine, left, right, total)
+    b.observe(total, name="last")
+    if reader in ("last_sum", "both"):
+        b.dispatch(_read, total, port("sum"))
+    g = b.compile()
+    g._instance._fixed_runtime_args["left"].fill(19)
+    args["x"].fill(0)
+    args["y"].fill(10)
+    held = []
+    x_value, y_value, old = 0, 10, 19
+    for i in range(9):
+        alias = i in (1, 2, 4, 7)
+        data = dict(args, y=args["x"]) if alias else args
+        capture = i in (0, 1, 3, 7)
+        ticket = g.submit(g.bind(data) if i % 2 else data, observations=capture)
+        ticket.wait()
+        x_value += 1
+        first = 4 * x_value
+        initial = first + (first if alias else 4 * y_value)
+        if alias:
+            x_value += 1
+        else:
+            y_value += 1
+        last = 4 * x_value + (first if reader == "accumulate" else 0)
+        final = last + 4 * (x_value if alias else y_value) + 3 * (reader == "validate")
+        assert args["x"][0] == x_value and args["y"][0] == y_value
+        if "saved" in args:
+            assert args["saved"][None] == first
+        if "sum" in args:
+            assert args["sum"][None] == final
+        if capture:
+            expected = dict(first=dict(total=initial, scaled=2 * first), last=dict(total=final))
+            if reader == "previous":
+                expected["previous"] = dict(left=old)
+            held.append((ticket, expected))
+        else:
+            omitted = {"display": 7, "first_raw": 6, "last_sum": 4, "both": 3,
+                       "validate": 4, "previous": 5, "accumulate": 5}[reader]
+            assert g._graph_stats[0]["snapshot_producer_skips"] == omitted
+            if reader == "validate":
+                assert g._instance._fixed_runtime_args["total"][None] == final
+        old = last
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
