@@ -368,6 +368,36 @@ command may use that storage. Later observations may sample the decision.
 A conditional store, previous-value read or earlier observation keeps the
 original workspace. Rotating slots can still cost extra recordings.
 
+### Counting reached cells only for display
+
+Keep the count producer and its observation on the same graph as the
+traversal. Use `graph.request_observation()` for display demand, then
+`graph.submit(bound, observations="requested")` on every step. Poll with
+`graph.poll_observations()`. The current field reader still validates the
+published version on device. A display request cannot replace that check.
+
+On eligible CUDA and Vulkan JIT graphs an ordered solve condition can
+precede a chain of display-only kernels. An unsampled submission can omit
+proven full writes to private scalars when the only remaining consumers
+are observations. Dependencies include all arms, even a possible read of
+the preceding step's value. A live reader retains the part it needs.
+An earlier unconditional check can validate the same argument declaration.
+A loop body, an arm or a different declaration sharing the name cannot.
+Telemetry retains the original commands.
+
+After an ordered decision, Vulkan may record the remaining plain top-level
+dispatches together on unsampled steps. This keeps kernel order and removes
+no mandatory writes. The shared cache is counted once. Per-segment task
+counts can be unavailable. Sampling keeps the original observation points.
+
+Run `python benchmarks/graph_frontier_sampling_bench.py --arch vulkan`.
+Use `--mode retained` for unconditional counting, `pair` for two graphs
+sharing application arrays, `hand` for guarded publication or `unrolled`
+for expanded levels. Compare `--off`, `--rounds 1` and the default rotating
+request. Add `--history` to require the count every step. The manual
+`pair` omits the reduction on unsampled steps and cannot serve that case.
+Check delivered generations, build cost, waits and resident bytes together.
+
 ### Comparing CUDA schedules with one loop definition
 
 For loops already safe to run with `masked_execution=True`, keep

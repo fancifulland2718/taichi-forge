@@ -336,6 +336,28 @@ python benchmarks/graph_frontier_boundary_bench.py --mode portable
 带保护的发布内核，`unrolled` 还展开遍历。同步主机选择用 `--mode portable`
 与 `--sync` 对比。可用 `--arch cuda` 运行 CUDA 对照。
 
+### 仅在显示时统计到达单元数
+
+把统计、观测和遍历写在同一张图里。显示端调用 `graph.request_observation()` 提出需求，
+生产端每步照常调用 `graph.submit(bound, observations="requested")`，显示端通过
+`graph.poll_observations()` 取得完整快照。设备读者仍须检查已发布的场是否属于当步。
+
+在符合条件的 CUDA 和 Vulkan JIT 图中，条件求解后可以接一串显示专用内核。如果能够
+证明私有标量被完整覆盖，剩余读者只有观测，未采样时就可以跳过这些生产操作。
+所有可能选中的分支都参与依赖判断，包括读取上一步值的分支。新增当步读者后，保留
+它需要的计算。先前必定执行的检查可以验证同一参数声明，循环体、分支体和同名的
+另一声明不能替代该验证。遥测仍走原命令序列。
+
+在有序条件分支之后，Vulkan 可以在未采样时把末尾符合条件的顶层普通调度一起录制，
+保留内核顺序和必需写入。共享缓存只计一次，各段的任务数可能无法单独给出。
+采样仍按原位置取值。
+
+运行 `python benchmarks/graph_frontier_sampling_bench.py --arch vulkan`。
+用 `--mode retained` 强制每步统计，`pair` 手动维护共享应用数组的两张图，
+`hand` 手写发布保护，`unrolled` 同时展开遍历。比较 `--off`、`--rounds 1`
+和默认的轮换请求。加上 `--history` 要求每步保存计数，此时不能用省掉统计的
+`pair`。同时检查交付代次、准备耗时、等待和常驻字节。
+
 ### 同一步读取多个状态
 
 例如，队列初始化写入 `active`，循环每轮改写它，结束后另一个命令消费终态。
