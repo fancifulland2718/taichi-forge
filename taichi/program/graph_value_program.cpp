@@ -271,21 +271,36 @@ bool graph_overwrites_snapshot_scalars(const CompileConfig &config,
 
   // A whole-kernel write or atomic effect alone cannot distinguish a
   // fresh reduction from an accumulator. Every destination must have a
-  // dominating, direct scalar store before any load, branch or loop.
+  // dominating, direct scalar store before reading it or entering control
+  // flow. A derived scalar may first read a different scalar argument. The
+  // caller proves private destinations cannot alias those inputs.
   for (const auto &statement : ir->as<Block>()->statements) {
     if (setup_statement(statement.get()) || statement->is<ExternalPtrStmt>()) {
       continue;
     }
     auto *store = statement->cast<GlobalStoreStmt>();
-    auto *ptr = store ? store->dest->cast<ExternalPtrStmt>() : nullptr;
+    auto *load = statement->cast<GlobalLoadStmt>();
+    if (!load && !store) {
+      return false;
+    }
+    auto *ptr = (load ? load->src : store->dest)->cast<ExternalPtrStmt>();
     if (!ptr || ptr->ndim != 0 || !ptr->indices.empty() ||
         !ptr->element_shape.empty() || ptr->is_grad || ptr->byte_offset ||
         ptr->byte_stride || ptr->boundary != BoundaryMode::kUnsafe) {
       return false;
     }
     auto *arg = ptr->base_ptr->cast<ArgLoadStmt>();
-    if (!arg || arg->arg_depth != 0 || arg->arg_id.size() != 1 ||
-        !pending.erase(arg->arg_id.front())) {
+    if (!arg || arg->arg_depth != 0 || arg->arg_id.size() != 1) {
+      return false;
+    }
+    const int index = arg->arg_id.front();
+    if (load) {
+      if (pending.count(index)) {
+        return false;
+      }
+      continue;
+    }
+    if (!pending.erase(index)) {
       return false;
     }
     if (pending.empty()) {

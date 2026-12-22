@@ -296,3 +296,54 @@ def test_large_ring_rebinds_one_cache_without_reusing_held_results(monkeypatch):
     graph.submit(args, observations=False).wait()
     assert args["result"][None] == 8
     graph.close()
+
+
+@ti.kernel
+def _scale(value: SCALAR, out: SCALAR):
+    out[None] = 2 * value[None]
+
+
+@ti.kernel
+def _remember(value: SCALAR, out: SCALAR):
+    out[None] = out[None] + value[None]
+
+
+@pytest.mark.parametrize("reader", ["none", "middle", "last", "previous", "accumulate", "rewrite"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_snapshot_chain_releases_only_proven_input_uses(reader):
+    builder = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    current = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "current", ti.i32, ndim=0)
+    raw, twice, four = (builder.private_ndarray(name, ti.i32, ()) for name in ("raw", "twice", "four"))
+    builder.dispatch(_increment, x)
+    if reader == "previous":
+        builder.observe(raw, name="previous")
+    builder.dispatch(_reset_sum, x, raw)
+    if reader == "rewrite":
+        builder.dispatch(_reset_sum, x, raw)
+    builder.dispatch(_scale, raw, twice)
+    builder.dispatch(_remember if reader == "accumulate" else _scale, twice, four)
+    builder.observe(four, name="display")
+    args = {"x": ti.ndarray(ti.i32, shape=2)}
+    if reader in ("middle", "last"):
+        builder.dispatch(_read, twice if reader == "middle" else four, current)
+        args["current"] = ti.ndarray(ti.i32, shape=())
+    graph = builder.compile()
+    args["x"].fill(0)
+    binding = graph.bind(args)
+    first = graph.submit(binding).observations()["display"]["four"]
+    for step in range(2, 6):
+        graph.submit(binding, observations=False).wait()
+        expected = {"none": 3, "middle": 1, "previous": 2, "rewrite": 2}.get(reader, 0)
+        assert graph._graph_stats[0]["snapshot_producer_skips"] == expected
+        if "current" in args:
+            assert args["current"][None] == step * (4 if reader == "middle" else 8)
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == (1 if reader == "none" else 5)
+    sample = graph.submit(binding).observations()
+    if reader == "previous":
+        assert sample["previous"]["raw"] == 10
+    if reader == "accumulate":
+        assert sample["display"]["four"] == first + 4 * sum(range(2, 7))
+    else:
+        assert sample["display"]["four"] == 48
+    graph.close()

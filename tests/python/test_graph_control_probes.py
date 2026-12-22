@@ -56,7 +56,12 @@ def clear(x: V, saved: S):
     x[1] = -3
 
 
-def build(control_reader=False, *, adaptive=False, current_reader=False, mixed=False):
+@ti.kernel
+def squared(total: S, score: S):
+    score[None] = total[None] * total[None]
+
+
+def build(control_reader=False, *, adaptive=False, current_reader=False, mixed=False, derived=False):
     builder = ti.graph.GraphBuilder()
     args = {}
 
@@ -82,7 +87,12 @@ def build(control_reader=False, *, adaptive=False, current_reader=False, mixed=F
     builder.dispatch(measure, x, total)
     if mixed:
         builder.dispatch(clear, x, port("saved"))
-    builder.observe(total, counter, name="sample")
+    if derived:
+        score = builder.private_ndarray("score", ti.i32, ())
+        builder.dispatch(squared, total, score)
+        builder.observe(score, counter, name="sample")
+    else:
+        builder.observe(total, counter, name="sample")
     if current_reader:
         builder.dispatch(consume_both, counter, x, total, port("result"))
     else:
@@ -264,4 +274,27 @@ def test_join_only_when_snapshot_is_absent(monkeypatch, current_reader, mixed):
     graph.submit(bound, observations=False).wait()
     assert args["result"][None] == 33 + (coverage(3) if current_reader else 0)
     assert graph.submit(bound).observations()["sample"] == dict(total=coverage(3), counter=3)
+    graph.close()
+
+
+@pytest.mark.parametrize("control_reader", [False, True])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_control_keeps_intermediate_only_when_another_loop_needs_it(control_reader):
+    graph, args = build(mixed=True, derived=True, control_reader=control_reader)
+    bound = graph.bind(args)
+    for i, limit in enumerate((0, 1, 3, 7, 0, 2)):
+        depth = min(limit, 4)
+        args["limit"].fill(limit)
+        total = 2 * depth + 1
+        ticket = graph.submit(bound, observations=i in (0, 5))
+        ticket.wait()
+        if i in (0, 5):
+            assert ticket.observations()["sample"] == dict(score=total * total, counter=depth)
+        else:
+            skips = sum(s.get("snapshot_producer_skips", 0) for s in graph._graph_stats)
+            assert skips == (1 if control_reader else 2)
+        if control_reader:
+            assert args["visits"][None] == min(total, 4)
+        assert args["saved"][None] == depth + 1 and args["x"][1] == -3
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == (6 if control_reader else 2)
     graph.close()

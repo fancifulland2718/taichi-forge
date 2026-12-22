@@ -5994,9 +5994,8 @@ def _snapshot_only_dispatches(spec):
         name for name, storage in spec.fixed_runtime_args.items()
         if isinstance(storage, GraphOwnedNdarray) and not storage.shape
     }
-    # No earlier observation may read the previous invocation's private
-    # state. Count every argument occurrence, even in opaque kernels, and
-    # reject repeated arguments as well as downstream readers and writers.
+    # Count every occurrence, including opaque readers and repeated bindings.
+    # Any observation before a write can expose the previous invocation.
     first_snapshot = {}
     uses = {}
     records = []
@@ -6026,27 +6025,33 @@ def _snapshot_only_dispatches(spec):
             and not ir.opaque
             and all(effect.runtime_bound for effect in ir.effects)
             and all(effect == "atomic" for effect in ir.side_effects)
-            and all(
-                uses.get(name) == 1 and first_snapshot.get(name, -1) > position
-                for name in outputs
-            )
+            and all(name not in first_snapshot or first_snapshot[name] > position for name in outputs)
         ):
             candidates[id(dispatch)] = outputs
         else:
             retained.update(id(arg) for arg in dispatch.args)
 
+    # Only a proven snapshot-only consumer releases its input references.
+    # A producer must be the sole remaining use of *each* destination. Thus
+    # a second writer, a control input or a current reader stops propagation.
+    needed_by_snapshot = set(first_snapshot)
     skip = set()
-    for _, dispatch, _ in records:
+    for _, dispatch, _ in reversed(records):
         outputs = candidates.get(id(dispatch))
-        if not outputs:
+        if not outputs or not outputs <= needed_by_snapshot or any(uses.get(name) != 1 for name in outputs):
             continue
-        # Require each source symbol on a retained command. Removing its
-        # only use could silently remove native binding/shape validation.
-        if any(arg.name not in outputs and id(arg) not in retained for arg in dispatch.args):
+        inputs = [arg for arg in dispatch.args if arg.name not in outputs]
+        # Public inputs must still undergo native binding and shape checks.
+        # Private scalars are materialized and validated by the Graph itself.
+        if any(arg.name not in private and id(arg) not in retained for arg in inputs):
             continue
         indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
         if prove(dispatch.kernel, indices):
             skip.add(id(dispatch))
+            for arg in inputs:
+                if arg.name in private:
+                    uses[arg.name] -= 1
+                    needed_by_snapshot.add(arg.name)
     return skip if len(skip) < len(records) else set()
 
 
