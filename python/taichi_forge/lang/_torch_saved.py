@@ -311,8 +311,8 @@ class SavedValues:
                 for group in groups:
                     group.workspace_snapshot_bytes += value.nbytes
 
-        previous = getattr(_collectors, "workspaces", ())
         workspace = _Workspace(prepared.values(), self._generation)
+        previous = getattr(_collectors, "workspaces", ())
         _collectors.workspaces = (*previous, workspace)
         try:
             yield tuple(prepared[id(value)] for value in inputs)
@@ -323,7 +323,8 @@ class SavedValues:
                 raise RuntimeError("Expected a live nonempty CUDA save for this workspace")
         finally:
             _collectors.workspaces = previous
-            del workspace.anchors, workspace
+            # An inner validation traceback must not keep the outer loans.
+            del previous, workspace.anchors, workspace
 
     def _check_group(self):
         if self._owner is None:

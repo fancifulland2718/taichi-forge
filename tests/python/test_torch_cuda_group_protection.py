@@ -356,10 +356,11 @@ def test_workspace_validation_traceback_does_not_own_the_graph_loan():
     x = torch.ones(8, device="cuda", requires_grad=True)
     w = torch.ones_like(x)
     launch = ti.interop.launch_torch_batch
+    outer = torch.full_like(w, 4)
     for phase in ("forward", "consume"):
         with pytest.raises(RuntimeError, match="workspace input changed version") as diagnostic:
             with ti.interop.torch_cuda_saved_group(protect=True) as group:
-                with group.workspace(w) as (operand,):
+                with group.workspace(outer), group.workspace(w) as (operand,):
                     loss = _workspace_product(torch, x, operand).sum()
                     if phase == "forward":
                         w.add_(1)
@@ -372,4 +373,4 @@ def test_workspace_validation_traceback_does_not_own_the_graph_loan():
         gc.collect()
         # The application keeps the error for diagnosis after dropping the graph.
         assert diagnostic.value.__traceback__ is not None
-        launch([(_fill, (w, 5.0)), (_fill, (x.detach(), 1.0))])
+        launch([(_fill, (w, 5.0)), (_fill, (outer, 6.0)), (_fill, (x.detach(), 1.0))])

@@ -1219,7 +1219,9 @@ with torch.cuda.stream(stream):
   them in the handoff through the return event. Retained graphs and other
   saves can extend protection. Discarding a graph releases its saves.
   Forward failure can leave live saves. A failed backward need not release
-  them. Ordered, completed submissions are never undone.
+  them. A traceback that retains a Torch output can keep its graph and
+  guards alive. Store the error text instead if the graph must be dropped.
+  Submitted operations are never undone.
 - A normal exit without a live nonempty CUDA save raises. This check
   cannot prove that each operator keeps a suitable save. Keep declarations
   narrow. A save from an unrelated branch cannot cover another operator's
