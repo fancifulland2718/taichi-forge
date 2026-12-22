@@ -268,6 +268,14 @@ torch.testing.assert_close(du, torch.full_like(u, 8.0))
 
 用 `python benchmarks/torch_cuda_graph_training.py --compare-owners` 在同一组 Graph 和同一条消费流上交替测试两种做法。基准会逐步核对梯度与更新后的参数，输出绑定资格、阻碍快速路径的原因及每对耗时之差的中位数（Forge 自有减 Torch 自有）。负值表示本次测试中 Forge 自有路径较快。绑定能否复用预先展开的参数与是否共享存储是两个独立条件。计时不含初次分配和绑定，也不含迁移已有数据的代价。原生导出不受支持时，对照会明确报错。
 
+### 重复提交同一组 CUDA 导入
+
+对布局固定的紧凑 CUDA 张量，先用 `ti.interop.from_dlpack(tensor, copy=False)` 导入一次，把返回的视图传给 `graph.bind`。普通 JIT Graph 的其他参数也满足条件时，`bound.fast_path_qualified` 为真。重复调用 `graph.submit(bound)` 可以复用参数描述，每次仍检查导入是否关闭、实际存储代次以及与反向保存值重叠的写入。它不会建立后续 Torch 写入与 Graph 之间的流依赖，也不授予 CUDA 图捕获或 `bind_batch` 资格。
+
+- 在原分配上改值时，安排好流依赖后可直接提交。换了存储就重新导入并调用 `bound.update(dst=new_view)`。这里的 `dst` 是图参数名。即使新旧地址相同，关闭旧视图后也不能再提交旧绑定。已经提交的工作由运行时持有到完成。
+- 只用一次时可直接给 `submit` 传字典。原始参数缓存不会为下一次提交保留这个直接导入的 CUDA 视图。重复传相同字典仍会逐次验证和准备参数。
+- 用 `python benchmarks/torch_cuda_graph_training.py --compare-bindings` 固定同一对导入、Graph 和消费流，轮换提交预先建好的字典和绑定。负的配对差值表示本次测试中绑定较快。计时包括整组训练完成和一次诊断读取，排除初次导入、字典创建和绑定发布。
+
 ### 何时可以让 Graph 再次写入
 
 沿用上面的 `add` 和 `stream`。第一张票据完成后，Torch 可以读输出。前向保存了该输出，改参数或等待票据都不能让下一次写入变得安全。若把第二次提交移到 `consume()` 前，Forge 会在执行前报错。退出 `consume()` 时，Forge 默认流已排入对消费流的等待。如果还有其他计算图或保留的反向需要该值，写入仍会被拒绝。

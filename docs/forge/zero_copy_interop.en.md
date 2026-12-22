@@ -397,6 +397,32 @@ and sharing storage are independent properties. Timings exclude initial
 allocation, binding and any migration of existing data. The comparison
 raises if native export is unavailable.
 
+### Reusing CUDA imports across submissions
+
+For a compact CUDA tensor with a stable layout, import once with
+`ti.interop.from_dlpack(tensor, copy=False)` and pass the view to
+`graph.bind`. When the rest of the ordinary JIT Graph also qualifies,
+`bound.fast_path_qualified` is true. Each `graph.submit(bound)` reuses
+the argument descriptors and still checks closure, storage generations
+and writes that overlap live backward saves. Order subsequent Torch
+writes with the Graph separately. This qualification does not extend to
+CUDA graph capture or `bind_batch`.
+
+- After an in-place update, order the streams and submit again. When
+  storage changes, import again and call `bound.update(dst=new_view)`,
+  using the graph's argument name in place of `dst`. Closing an import
+  invalidates future submissions with that import even if a new one
+  has the same address. The runtime retains work already in flight.
+- For one-off calls, pass a dictionary directly to `submit`. The raw
+  argument cache releases the direct CUDA import after the call. Passing
+  the same dictionary again repeats validation and argument preparation.
+- Run `python benchmarks/torch_cuda_graph_training.py --compare-bindings`
+  to alternate prebuilt dictionaries and published bindings on the same
+  two imports, graphs and consumer stream. A negative paired difference
+  favors binding in that run. Timing includes group completion and one
+  diagnostic read, excluding initial import, dictionary creation and
+  binding publication.
+
 ### When a Graph can write again
 
 Reuse `add` and `stream` above. After the first ticket completes, Torch can

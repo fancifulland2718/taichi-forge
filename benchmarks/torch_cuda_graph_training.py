@@ -6,6 +6,8 @@ Every path performs two writes and one label pass per step. One exact
 diagnostic per group survives until the end of the group. Only the untimed
 negative control is unsafe. Use --compare-owners to alternate between
 Torch-owned and Forge-owned storage on the same graphs and worker stream.
+Use --compare-bindings to keep both Torch allocations and their imports
+fixed while alternating raw dictionaries and published Graph bindings.
 """
 
 import argparse
@@ -57,17 +59,21 @@ def build_graphs():
     return writer, reader(False), reader(True)
 
 
-def _prepare_group(inputs, labels, bindings, graphs, steps, worker, modes, owner):
+def _prepare_group(inputs, labels, bindings, graphs, steps, worker, modes, name, *, raw=False):
     x, y = bindings
     writer, reader, sampled = graphs
-    data, overwrite = (writer.bind({"x": x, "bias": b}) for b in (0.25, -0.5))
-    plain, diagnostic = (g.bind({"x": x, "y": y}) for g in (reader, sampled))
+
+    def prepare_frame(graph, args):
+        return args if raw else graph.bind(args)
+
+    data, overwrite = (prepare_frame(writer, {"x": x, "bias": b}) for b in (0.25, -0.5))
+    plain, diagnostic = (prepare_frame(g, {"x": x, "y": y}) for g in (reader, sampled))
     batch, width = labels.shape
-    if owner:
+    if name and not raw:
         frames = (data, overwrite, plain, diagnostic)
         qualified = sum(frame.fast_path_qualified for frame in frames)
         reasons = sorted({reason for frame in frames for reason in frame.statistics()["volatile_reasons"]})
-        print(f"{owner} binding fast path {qualified}/{len(frames)}, blockers {reasons}")
+        print(f"{name} binding fast path {qualified}/{len(frames)}, blockers {reasons}")
 
     def weights():
         return (torch.eye(width, device="cuda") * 0.125).requires_grad_()
@@ -165,11 +171,18 @@ def _prepare_group(inputs, labels, bindings, graphs, steps, worker, modes, owner
     return group
 
 
-def exercise(inputs, labels, bindings, graphs, steps, groups, *, compare_owners=False):
+def exercise(inputs, labels, bindings, graphs, steps, groups, *, compare_owners=False, compare_bindings=False):
     worker = torch.cuda.Stream()
     modes = ("ordered", "separate", "protected", "clone", "snapshot")
-    torch_owner = "torch" if compare_owners else ""
-    runs = {torch_owner: _prepare_group(inputs, labels, bindings, graphs, steps, worker, modes, torch_owner)}
+    runs = {}
+    if compare_bindings:
+        # Keep the dictionaries too. This measures replay, excluding both
+        # Python mapping construction and initial binding publication.
+        runs["raw"] = _prepare_group(inputs, labels, bindings, graphs, steps, worker, modes, "raw", raw=True)
+        runs["bound"] = _prepare_group(inputs, labels, bindings, graphs, steps, worker, modes, "bound")
+    else:
+        name = "torch" if compare_owners else ""
+        runs[name] = _prepare_group(inputs, labels, bindings, graphs, steps, worker, modes, name)
     if compare_owners:
         # Allocate here only when the caller is free to choose the producer.
         # Do not copy existing Torch data or change providers on export failure.
@@ -177,8 +190,8 @@ def exercise(inputs, labels, bindings, graphs, steps, groups, *, compare_owners=
         views = tuple(ti.interop.torch_cuda_view(a) for a in arrays)
         runs["forge"] = _prepare_group(*views, arrays, graphs, steps, worker, modes, "forge")
 
-    owners = tuple(runs)
-    timings = {(owner, mode): [] for owner in owners for mode in modes}
+    names = tuple(runs)
+    timings = {(name, mode): [] for name in names for mode in modes}
     for mode in modes:
         for run in runs.values():
             run(mode)
@@ -187,24 +200,28 @@ def exercise(inputs, labels, bindings, graphs, steps, groups, *, compare_owners=
         order = modes[split:] + modes[:split]
         if (index // len(modes)) % 2:
             order = order[::-1]
-        owner_order = owners if index % 2 == 0 else owners[::-1]
+        name_order = names if index % 2 == 0 else names[::-1]
         for mode in order:
-            for owner in owner_order:
-                timings[owner, mode].append(runs[owner](mode))
-    for (owner, mode), samples in timings.items():
-        prefix = f"{owner} " if owner else ""
+            for name in name_order:
+                timings[name, mode].append(runs[name](mode))
+    for (name, mode), samples in timings.items():
+        prefix = f"{name} " if name else ""
         print(f"{prefix}{mode} median {median(samples):.2f} us/step, range {min(samples):.2f} to {max(samples):.2f}")
-    if compare_owners:
+    if len(runs) == 2:
+        first, second = runs
+        label = "bound minus raw" if compare_bindings else "Forge minus Torch"
         for mode in modes:
-            deltas = [f - t for f, t in zip(timings["forge", mode], timings["torch", mode])]
-            print(f"{mode} paired median (Forge minus Torch) {median(deltas):+.2f} us/step")
+            deltas = [b - a for a, b in zip(timings[first, mode], timings[second, mode], strict=True)]
+            print(f"{mode} paired median ({label}) {median(deltas):+.2f} us/step")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--groups", type=int, default=30)
-    parser.add_argument("--compare-owners", action="store_true", help="pair each group with Forge-owned buffers")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-owners", action="store_true", help="pair each group with Forge-owned buffers")
+    comparison.add_argument("--compare-bindings", action="store_true", help="pair raw and bound Torch imports")
     args = parser.parse_args()
     if min(args.steps, args.groups) < 1:
         parser.error("steps and groups must be positive")
@@ -222,6 +239,7 @@ def main():
                 args.steps,
                 args.groups,
                 compare_owners=args.compare_owners,
+                compare_bindings=args.compare_bindings,
             )
         finally:
             for graph in (writer, reader, sampled):
