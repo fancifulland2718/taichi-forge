@@ -31,6 +31,7 @@ from ._torch_cuda import (
     torch_cuda_saved_group,
     torch_cuda_saved_values,
     torch_cuda_view,
+    torch_cuda_workers,
 )
 from ._vulkan import (
     VulkanExternalAllocation,
@@ -95,6 +96,7 @@ __all__ = [
     "torch_cuda_saved_group",
     "torch_cuda_saved_values",
     "torch_cuda_view",
+    "torch_cuda_workers",
     "torch_access",
     "torch_access_session",
     "readback_batch",

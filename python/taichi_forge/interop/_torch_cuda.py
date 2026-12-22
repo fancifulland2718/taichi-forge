@@ -55,6 +55,7 @@ def capabilities():
         "saved_group": True,
         "deferred_read": True,
         "declared_access": True,
+        "worker_handoff": True,
         "forge_ndarray_export": _can_export(),
         "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
@@ -90,6 +91,76 @@ def _handoff(source, target):
         yield
     finally:
         source.wait_stream(target)
+
+
+class _TorchCudaWorkers:
+    """Join independent workers at their last declared uses on the caller stream."""
+
+    def __init__(self, owner):
+        self._owner = owner
+        self._thread = get_ident()
+        self._generation = impl.runtime_generation()
+        self._busy = False
+        self._events = {}
+
+    @contextmanager
+    def on(self, stream):
+        """Submit on this worker. Exit marks the end of its shared accesses."""
+        import torch
+
+        if self._thread != get_ident() or self._generation != impl.runtime_generation():
+            raise RuntimeError("CUDA worker group is closed, on another thread or from a previous runtime")
+        if self._busy:
+            raise RuntimeError("Cannot nest submissions to a CUDA worker group")
+        owner = self._owner
+        if not isinstance(stream, torch.cuda.Stream) or stream.device != owner.device:
+            raise TypeError("Expected a Torch CUDA stream on the group's device")
+        if torch.cuda.current_stream() != owner:
+            raise RuntimeError("Submit CUDA workers from the group's entering stream")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("CUDA workers do not support CUDA Graph capture")
+
+        self._busy = True
+        try:
+            if stream == owner:
+                yield
+                return
+            with torch.cuda.stream(stream):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("CUDA workers do not support CUDA Graph capture")
+                stream.wait_stream(owner)
+                try:
+                    yield
+                finally:
+                    # Snapshot now, not when the group closes. A later use
+                    # of this same stream subsumes its previous completion.
+                    self._events[stream.cuda_stream] = stream.record_event()
+        finally:
+            self._busy = False
+
+    def _close(self):
+        self._thread = None
+        for event in self._events.values():
+            self._owner.wait_event(event)
+        self._events.clear()
+
+
+@contextmanager
+def torch_cuda_workers():
+    """Join declared CUDA work before leaving an enclosing access or read stage.
+
+    Inside the stage, submit independent work with workers.on(stream).
+    The worker receives preceding caller work and returns an event even
+    on exceptions. Use results on the caller stream after group exit.
+    Keep shared storage alive in the enclosing stage. The group only
+    orders streams. It cannot discover work outside the declared blocks.
+    """
+    _, _, owner, _ = _streams()
+    workers = _TorchCudaWorkers(owner)
+    try:
+        yield workers
+    finally:
+        workers._close()
 
 
 def torch_cuda_view(array):
