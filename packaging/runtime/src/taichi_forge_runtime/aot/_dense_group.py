@@ -3,9 +3,37 @@
 import ctypes as C
 import json
 import math
+import weakref
+from functools import cached_property
 
 from . import _c_api as abi
 from ._runtime import NdArray, _Memory, _dtype, _shape
+
+
+class _DenseLayout:
+    """Address-free native layout shared only within one runtime."""
+
+    def __init__(self, document):
+        self.document = document
+        self.size = json.loads(document)["root_size"]
+
+    @cached_property
+    def flat_children(self):
+        layout = json.loads(self.document)
+        if layout.get("version") != 1:
+            return None
+        nodes = layout["nodes"]
+        children = {}
+        for node in nodes:
+            children.setdefault(node["parent"], []).append(node)
+        return tuple((node, children.get(i, ())) for i, node in enumerate(nodes) if node["parent"] == 0)
+
+
+class _GroupMemory(_Memory):
+    def _retire_idle(self):
+        super()._retire_idle()
+        # Closed instances may be kept indefinitely for diagnostics.
+        self.layout = None
 
 
 class DenseSNodeGroup:
@@ -21,23 +49,27 @@ class DenseSNodeGroup:
             runtime._check()
             api = runtime._api
             api.load_dense_snode_groups()
-            handle = api.call(
-                api.ti_create_dense_snode_group_ext,
-                runtime._handle,
-                schema.encode("utf8"),
-                json.dumps(dimensions).encode("utf8"),
-            )
+            # Same complete key as the native layout compiler. Creation still
+            # validates the request and allocates an independent zeroed root.
+            key = schema.encode("utf8"), json.dumps(dimensions).encode("utf8")
+            handle = api.call(api.ti_create_dense_snode_group_ext, runtime._handle, *key)
             memory = None
             try:
-                size = C.c_uint64()
-                api.call(api.ti_get_dense_snode_group_layout_ext, runtime._handle, handle, C.byref(size), None)
-                buffer = C.create_string_buffer(size.value)
-                api.call(api.ti_get_dense_snode_group_layout_ext, runtime._handle, handle, C.byref(size), buffer)
-                layout = json.loads(buffer.value)
-                memory = _Memory._from_import(runtime, handle, layout["root_size"])
+                if not hasattr(runtime, "_dense_layouts"):
+                    runtime._dense_layouts = weakref.WeakValueDictionary()
+                layout = runtime._dense_layouts.get(key)
+                if layout is None:
+                    size = C.c_uint64()
+                    query = api.ti_get_dense_snode_group_layout_ext
+                    api.call(query, runtime._handle, handle, C.byref(size), None)
+                    buffer = C.create_string_buffer(size.value)
+                    api.call(query, runtime._handle, handle, C.byref(size), buffer)
+                    layout = _DenseLayout(buffer.value)
+                    runtime._dense_layouts[key] = layout
+                memory = _GroupMemory._from_import(runtime, handle, layout.size)
+                memory.layout = layout
                 result = cls()
                 result._memory = memory
-                result._layout_json = buffer.value
                 return result
             except BaseException:
                 if memory is not None:
@@ -48,8 +80,9 @@ class DenseSNodeGroup:
 
     @property
     def layout(self):
+        layout = self._memory.layout
         self._memory._check()
-        return json.loads(self._layout_json)
+        return json.loads(layout.document)
 
     @property
     def nbytes(self):
@@ -64,14 +97,11 @@ class DenseSNodeGroup:
         """
         if self.nbytes > 0xffffffff:
             return None
-        layout = self.layout
-        if layout.get("version") != 1:
+        layout = self._memory.layout
+        self._memory._check()
+        roots = layout.flat_children
+        if roots is None:
             return None
-        nodes = layout["nodes"]
-        children = {}
-        for node in nodes:
-            children.setdefault(node["parent"], []).append(node)
-        roots = [i for i, node in enumerate(nodes) if node["parent"] == 0]
         spans = []
         for paths, array in members:
             array._memory._check()
@@ -80,9 +110,7 @@ class DenseSNodeGroup:
             child = paths[0][0]
             if paths != [[child, lane] for lane in range(len(paths))]:
                 return None
-            index = roots[child]
-            cell = nodes[index]
-            leaves = children.get(index, ())
+            cell, leaves = roots[child]
             width = _dtype(array.dtype)[2]
             if (cell["type"] != 1 or tuple(cell["shape"]) != array.shape
                     or len(leaves) != len(paths) or cell["cell_size"] != len(paths) * width

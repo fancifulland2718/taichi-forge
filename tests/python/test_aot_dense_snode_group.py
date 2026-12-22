@@ -392,15 +392,30 @@ def test_standalone_group_uses_jit_layout_and_owns_member_storage():
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-def test_equal_dense_layouts_keep_independent_storage_and_revocation():
+def test_equal_dense_layouts_keep_independent_storage_and_revocation(monkeypatch):
     schema, producer, _ = _group(7)
     frozen = schema.to_json()
     with Runtime(ti.cfg.arch.name) as runtime:
+        runtime._api.load_dense_snode_groups()
+        query = runtime._api.ti_get_dense_snode_group_layout_ext
+        calls = []
+
+        def count(*args):
+            calls.append(args[1])
+            return query(*args)
+
+        monkeypatch.setattr(runtime._api, "ti_get_dense_snode_group_layout_ext", count)
         first = runtime.dense_snode_group(frozen, {"N": 37})
+        assert len(calls) == 2
+        first.layout["nodes"].clear()
         x = first.member([[0, 0]], "f32")
         x.write(np.full(37, 3, dtype=np.float32))
         second = runtime.dense_snode_group(frozen, {"N": 37})
-        assert first.layout == second.layout
+        assert first.layout == second.layout and second.layout["nodes"]
+        assert len(calls) == 2
+        with runtime.dense_snode_group(frozen, {"N": 19}) as resized:
+            assert resized.nbytes != first.nbytes
+            assert len(calls) == 4
         y = second.member([[0, 0]], "f32")
         assert not any(y.read())
         y.write(np.full(37, 7, dtype=np.float32))
@@ -418,7 +433,10 @@ def test_equal_dense_layouts_keep_independent_storage_and_revocation():
         for array in (x, y, alias):
             array.close()
         assert not runtime._resources
+        # Retaining closed groups must not keep the layout index populated.
+        assert not runtime._dense_layouts
         with runtime.dense_snode_group(frozen, {"N": 37}) as fresh:
+            assert len(calls) == 6
             array = fresh.member([[0, 0]], "f32")
             assert not any(array.read())
             array.close()
