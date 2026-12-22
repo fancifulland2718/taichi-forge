@@ -3,6 +3,12 @@
 Use --period 0 for a stopped consumer, 1 for every step, or 8 for
 sparse reads. All observed cases retain the same exact generations.
 The hand baseline always omits the probe and cannot serve a reader.
+Use --mean-velocity to observe mass-weighted velocity computed from
+the reduction. The reader still needs the current mass on every step.
+The velocity reader records the derived result on every step, even
+when the display is off. Compare its full trace against public outputs.
+The manual comparison uses the same sampling schedule but builds and
+selects between two graphs with shared particle, grid and step storage.
 Use the original 128 grid with the replay kernels' fixed time step. A
 finer grid can become unstable even when clamped positions agree.
 Use --backlog to keep all exact tickets while a new request is pending.
@@ -39,6 +45,26 @@ def measure(
 
 
 @ti.kernel
+def mean_velocity(
+    total: ti.types.ndarray(ti.f32, ndim=0),
+    momentum: ti.types.ndarray(ti.f32, ndim=0),
+    vertical: ti.types.ndarray(ti.f32, ndim=0),
+):
+    vertical[None] = 0.0
+    if total[None] > 0:
+        vertical[None] = momentum[None] / total[None]
+
+
+@ti.kernel
+def save_velocity(
+    step: ti.types.ndarray(ti.i32, ndim=0),
+    vertical: ti.types.ndarray(ti.f32, ndim=0),
+    trace: ti.types.ndarray(ti.f32, ndim=1),
+):
+    trace[step[None] - 1] = vertical[None]
+
+
+@ti.kernel
 def use_mass(total: ti.types.ndarray(ti.f32, ndim=0), history: ti.types.ndarray(ti.f32, ndim=0)):
     history[None] += total[None]
 
@@ -48,16 +74,19 @@ def advance(step: ti.types.ndarray(ti.i32, ndim=0)):
     step[None] += 1
 
 
-def build(mode, kernels, particles, size):
+def build(mode, kernels, particles, size, *, mean=False, shared=None, trace_steps=0):
     init, clear, p2g, update, g2p, _, _ = kernels
-    arrays = _make_arrays(ti, particles, size)
-    init(*arrays[:4])
-    clear(*arrays[4:6])
-    args = dict(zip(("x", "v", "C", "J", "velocity", "mass"), arrays[:6]))
+    if shared is None:
+        arrays = _make_arrays(ti, particles, size)
+        init(*arrays[:4])
+        clear(*arrays[4:6])
+        args = dict(zip(("x", "v", "C", "J", "velocity", "mass"), arrays[:6]))
+    else:
+        args = shared
     builder = ti.graph.GraphBuilder()
 
     def port(name, dtype=ti.f32, rank=0):
-        if rank == 0:
+        if rank == 0 and name not in args:
             args[name] = ti.ndarray(dtype, shape=())
             args[name].fill(0)
         return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, dtype, ndim=rank)
@@ -71,18 +100,24 @@ def build(mode, kernels, particles, size):
     builder.dispatch(g2p, *state, grid[0])
     builder.dispatch(advance, step)
     if mode != "hand":
-        if mode == "public":
-            total, vertical = port("total"), port("vertical")
-        else:
-            # Keep the default exclusive lifetime for all mutable storage.
-            total, vertical = (
-                builder.private_ndarray(name, ti.f32, ())
-                for name in ("total", "vertical")
-            )
-        builder.dispatch(measure, *grid, total, vertical)
+        def scalar(name):
+            if mode == "public":
+                return port(name)
+            return builder.private_ndarray(name, ti.f32, ())
+
+        total, vertical = scalar("total"), scalar("vertical")
+        momentum = scalar("momentum") if mean else vertical
+        builder.dispatch(measure, *grid, total, momentum)
+        if mean:
+            builder.dispatch(mean_velocity, total, momentum, vertical)
         builder.observe(step, total, vertical, name="probe")
         if mode == "reader":
             builder.dispatch(use_mass, total, port("history"))
+        if trace_steps:
+            # Reserve two extra steps for the diagnostic windows below.
+            args["trace"] = ti.ndarray(ti.f32, shape=trace_steps + 2)
+            args["trace"].fill(float("nan"))
+            builder.dispatch(save_velocity, step, vertical, port("trace", rank=1))
     builder.dispatch(clear, *grid)
     if mode == "retained":
         # Same graph, private storage and exclusive policy, without pruning.
@@ -93,11 +128,14 @@ def build(mode, kernels, particles, size):
     return graph, graph.bind(args), args
 
 
-def batch(case, start, length, period, collected, requested=False):
+def batch(case, start, length, period, collected, requested=False, idle_case=None):
     graph, binding, _ = case
     begin = perf_counter_ns()
     for index in range(start, start + length):
         read = bool(period and index % period == 0)
+        if idle_case is not None and not read:
+            ticket = idle_case[0].submit(idle_case[1], observations=False)
+            continue
         if requested and read:
             graph.request_observation()
         ticket = graph.submit(binding, observations="requested" if requested else read)
@@ -202,6 +240,7 @@ def main():
     parser.add_argument("--grid", type=int, default=128)
     parser.add_argument("--particles", type=int, default=4096)
     parser.add_argument("--period", type=int, default=8)
+    parser.add_argument("--mean-velocity", action="store_true", help="Derive a display value from two private reductions")
     parser.add_argument("--requested", action="store_true", help="Arm demand on the same exact schedule")
     parser.add_argument("--samples", type=int, default=9)
     parser.add_argument("--rounds", type=int, default=24)
@@ -212,20 +251,28 @@ def main():
     ti.init(arch=getattr(ti, opts.arch), enable_fallback=False, offline_cache=False)
     kernels = _make_kernels(ti, opts.particles, opts.grid)
     modes = ["hand", "public", "retained", "private", "reader"]
+    if opts.mean_velocity:
+        modes.extend(("manual", "velocity_reader"))
+    idle = {}
     warm_steps = 1 + int(opts.period > 0)
+    steps = warm_steps + opts.samples * opts.rounds
     warmed = {}
     rows, cases, samples, values = {}, {}, {}, {}
     for mode in modes:
         begin = perf_counter_ns()
-        cases[mode] = build(mode, kernels, opts.particles, opts.grid)
+        trace = opts.mean_velocity and mode in ("public", "velocity_reader")
+        cases[mode] = build(mode, kernels, opts.particles, opts.grid,
+                            mean=opts.mean_velocity, trace_steps=steps if trace else 0)
+        if mode == "manual":
+            idle[mode] = build("hand", kernels, opts.particles, opts.grid, shared=cases[mode][2])
         rows[mode] = {"build_ms": (perf_counter_ns() - begin) / 1e6}
         samples[mode], values[mode] = [], []
-        rows[mode]["cold_us"] = batch(cases[mode], 1, 1, 0, values[mode])[1]
+        rows[mode]["cold_us"] = batch(cases[mode], 1, 1, 0, values[mode], idle_case=idle.get(mode))[1]
         if opts.period:
             first = []
             duration = batch(
                 cases[mode], 2, 1, 0 if mode == "hand" else 1, first,
-                requested=opts.requested and mode != "hand",
+                requested=opts.requested and mode != "hand", idle_case=idle.get(mode),
             )[1]
             if mode != "hand":
                 rows[mode]["first_capture_us"] = duration
@@ -240,9 +287,8 @@ def main():
             period = 0 if mode == "hand" else opts.period
             samples[mode].append(batch(
                 cases[mode], warm_steps + 1 + iteration * opts.rounds, opts.rounds, period, values[mode],
-                requested=opts.requested and mode != "hand",
+                requested=opts.requested and mode != "hand", idle_case=idle.get(mode),
             ))
-    steps = warm_steps + opts.samples * opts.rounds
     expected = opts.particles * (0.5 / opts.grid) ** 2
     reference = cases["hand"][2]["x"].to_numpy()
     for mode, (graph, binding, args) in cases.items():
@@ -250,6 +296,8 @@ def main():
         row["p50_return_complete_tail_us"], row["p95_return_complete_tail_us"] = np.percentile(
             samples[mode], (50, 95), axis=0
         ).tolist()
+        row["mean_us"] = float(np.mean(samples[mode], axis=0)[1])
+        row["worst_batch_ms"] = max(s[1] for s in samples[mode]) * opts.rounds / 1000
         assert args["step"][None] == steps
         for name in ("mass", "velocity"):
             assert not np.count_nonzero(args[name].to_numpy())
@@ -265,6 +313,19 @@ def main():
             np.testing.assert_allclose(args["history"][None], expected * steps, rtol=2e-4)
         if mode == "public":
             np.testing.assert_allclose(args["total"][None], expected, rtol=2e-4)
+            if opts.mean_velocity:
+                np.testing.assert_allclose(
+                    args["vertical"][None], args["momentum"][None] / args["total"][None], rtol=2e-5,
+                )
+        if "trace" in args:
+            trace = args["trace"].to_numpy()[:steps]
+            assert np.isfinite(trace).all()
+            if mode == "public":
+                public_trace = trace
+            else:
+                np.testing.assert_allclose(trace, public_trace, rtol=2e-4, atol=1e-5)
+                row["trace_max_abs"] = float(np.max(np.abs(trace - public_trace)))
+                row["trace_range"] = float(np.ptp(trace))
         if mode != "hand":
             assert np.isfinite(values[mode]).all()
             np.testing.assert_allclose(values[mode], values["public"], rtol=2e-4, atol=1e-5)
@@ -279,11 +340,17 @@ def main():
                    workspace_acquisitions=memory.workspace_lane_acquisitions - previous.workspace_lane_acquisitions)
         assert row["host_bytes"] == 12 * len(values[mode])
         # Separate diagnostic window. Check both paths on the same executable.
-        _, row["idle_window"] = diagnose(graph, binding, False)
-        row["idle_tasks"] = graph.execution_stats().compiled_task_count
-        if mode in ("private", "retained"):
-            acquired = len(values[mode]) if mode == "private" else steps - warm_steps
-            assert row["workspace_acquisitions"] == acquired
+        idle_graph, idle_binding, _ = idle.get(mode, cases[mode])
+        if mode == "manual":
+            row["persistent_bytes"] += idle_graph.execution_stats().memory.persistent_bytes
+        _, row["idle_window"] = diagnose(idle_graph, idle_binding, False)
+        row["idle_tasks"] = idle_graph.execution_stats().compiled_task_count
+        row["idle_skips"] = idle_graph._graph_stats[0].get("snapshot_producer_skips", 0)
+        if mode in ("private", "retained", "reader", "manual", "velocity_reader"):
+            acquired = len(values[mode]) if mode in ("private", "manual") else steps - warm_steps
+            assert row["workspace_acquisitions"] == acquired, (mode, acquired, row)
+        if opts.mean_velocity:
+            assert row["idle_skips"] == {"private": 2, "reader": 1}.get(mode, 0)
         if mode != "hand":
             graph.request_observation()
             ticket, row["capture_window"] = diagnose(graph, binding, "requested")
