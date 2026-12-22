@@ -12,7 +12,7 @@
 #include "llvm/Transforms/Scalar/DCE.h"
 
 #include "taichi/ir/analysis.h"
-#include "taichi/analysis/graph_kernel_metadata.h"
+#include "taichi/analysis/graph_kernel_calls.h"
 #include "taichi/analysis/ndarray_descriptor_origin.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/ir/statements.h"
@@ -184,6 +184,34 @@ std::unique_ptr<IRNode> lower_body(Callable &callable, IRNode *source, bool ast)
   irpass::scalarize_matrix_ptr_accesses(root.get());
   irpass::type_check(root.get(), config);
   return root;
+}
+
+// Unified functions retain their pre-device source. Inspect the same lowered
+// body used by UnitWriter even when the unit itself came from the cache.
+// No assertion about purity follows from the scalar ABI alone.
+bool value_call(Function &fn) {
+  if (fn.autodiff_mode != AutodiffMode::kNone || !fn.source_ir() ||
+      fn.source_ir_stage() > Function::IRStage::InitialIR ||
+      fn.rets.size() != 1 || !fn.rets[0].dt->is<PrimitiveType>()) {
+    return false;
+  }
+  for (const auto &parameter : fn.parameter_list) {
+    if (parameter.is_array || parameter.is_argpack ||
+        !parameter.get_dtype()->is<PrimitiveType>())
+      return false;
+  }
+  auto ir = lower_body(fn, fn.source_ir(),
+                       fn.source_ir_stage() == Function::IRStage::AST);
+  for (const auto &stmt : ir->as<Block>()->statements) {
+    if (auto *arg = stmt->cast<ArgLoadStmt>(); arg && !arg->is_ptr)
+      continue;
+    if (stmt->is<ConstStmt>() || stmt->is<UnaryOpStmt>() ||
+        stmt->is<BinaryOpStmt>() || stmt->is<TernaryOpStmt>() ||
+        stmt->is<ReturnStmt>())
+      continue;
+    return false;
+  }
+  return true;
 }
 
 // Operate before offload scheduling, SNode lowering and target data layout.
@@ -1151,8 +1179,8 @@ std::string emit_indexed_unified_bitcode(
               "Unified LLVM requires live frontend IR");
   auto root = lower_body(kernel, kernel.ir.get(), true);
   // This IR has not been differentiated, even on a CPU producer.
-  effects = analyze_graph_kernel_metadata(root.get(), kernel.autodiff_mode,
-                                          !kernel.rets.empty());
+  effects = analyze_graph_kernel_calls(root.get(), kernel.autodiff_mode,
+                                       !kernel.rets.empty(), false, value_call);
   llvm::LLVMContext context;
   llvm::Module module("forge.unified", context);
   LocalFunctions functions;
