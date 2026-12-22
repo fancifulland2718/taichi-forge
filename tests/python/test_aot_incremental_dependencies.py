@@ -435,6 +435,33 @@ def test_mixed_edit_restores_the_library_after_history_eviction(tmp_path, monkey
     assert inventory(previous) == original
 
 
+def test_signature_types_follow_the_last_use_without_reopening_unchanged_slots():
+    from types import SimpleNamespace
+    from taichi_forge_build._unified_relink import _signature_records
+
+    def sig(name):
+        return f"signatures/{name}.json"
+
+    def types(*keys):
+        return {sig("parameters/" + key) for key in keys}
+
+    def read(name):
+        opened.append(name)
+        return json.dumps({"parameter_types": table[name]})
+
+    table = {sig("a"): ["x", "y"], sig("b"): ["y"], sig("c"): ["z"]}
+    members = {sig("a"), sig("b")} | types("x", "y")
+    old = SimpleNamespace(index={"members": members}, read=read)
+    part = SimpleNamespace(read=read)
+    for target, expected, reads in (("bab", "xy", ""), ("bac", "xyz", "c"),
+                                    ("bc", "yz", "bc"), ("b", "y", "b"), ("", "", "")):
+        opened = []
+        before, after = _signature_records(old, part, [{"value": key} for key in target])
+        assert before == members
+        assert after == {sig(key) for key in target} | types(*expected)
+        assert opened == [sig(key) for key in reads]
+
+
 def test_unified_signature_dictionary_resolves_only_selected_types(tmp_path, monkeypatch):
     from copy import deepcopy
     import hashlib

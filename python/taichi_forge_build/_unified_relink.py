@@ -364,6 +364,26 @@ def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_argum
                    extra_tables=extra)
 
 
+def _signature_records(old, part, signatures):
+    """Retain a verified parameter closure while all its signatures remain live."""
+    required = {"signatures/" + row["value"] + ".json" for row in signatures}
+    previous = {name for name in old.index["members"] if name.startswith("signatures/")}
+    parameters = {name for name in previous if name.startswith("signatures/parameters/")}
+    # Changing symbols, order or multiplicity cannot retire a type until the
+    # last use of a signature goes away. Only additions need new references.
+    if previous - parameters <= required:
+        inspect = required - previous
+        required.update(parameters)
+    else:
+        # A removed signature can share types with any surviving signature.
+        inspect = required.copy()
+    for name in sorted(inspect):
+        view = old if name in previous else part
+        required.update("signatures/parameters/" + digest + ".json"
+                        for digest in json.loads(view.read(name)).get("parameter_types", ()))
+    return previous, required
+
+
 def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures, metadata, deps, current_deps, out,
                    *, extra_tables=()):
     """Seal a complete library from retained and freshly produced entry records."""
@@ -379,14 +399,7 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
     elif index["entries"].keys() - deps["imports"].keys() and any(
             unit not in live for s in removed for unit in deps["imports"][s]):
         raise ValueError("Missing native import inventory for retained roots")
-    required_records = {"signatures/" + row["value"] + ".json" for row in signatures}
-    # A parameter can outlive its first signature. Walk the small ordered
-    # slot tables without expanding any parameter or entry contract.
-    previous_records = {name for name in index["members"] if name.startswith("signatures/")}
-    for name in sorted(required_records):
-        view = old if name in previous_records else part
-        required_records.update("signatures/parameters/" + digest + ".json"
-                                for digest in json.loads(view.read(name)).get("parameter_types", ()))
+    previous_records, required_records = _signature_records(old, part, signatures)
     prior = entry_imports(old)
     contract_imports = {}
     for symbol in removed:
