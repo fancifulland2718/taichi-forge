@@ -166,13 +166,13 @@ def test_kernel_plan_after_last_close_rechecks_new_storage(tmp_path):
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_plan_rebinds_gradient_slots_without_sharing_addresses(tmp_path):
     from contextlib import ExitStack, closing
-    from taichi_forge_runtime.aot import AotError, ExecutionPlan
+    from taichi_forge_runtime.aot import AotError, ExecutionPlan, Scalar
 
     @ti.kernel
-    def square(x: ti.types.ndarray(ti.f32, 1, needs_grad=True),
-               y: ti.types.ndarray(ti.f32, 1, needs_grad=True)):
+    def scale(x: ti.types.ndarray(ti.f32, 1, needs_grad=True), factor: ti.f32,
+              y: ti.types.ndarray(ti.f32, 1, needs_grad=True), bias: ti.f32):
         for i in x:
-            y[i] = x[i] * x[i]
+            y[i] = factor * x[i] + bias
 
     @ti.kernel
     def copy(x: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
@@ -180,15 +180,15 @@ def test_plan_rebinds_gradient_slots_without_sharing_addresses(tmp_path):
             out[i] = x[i]
 
     module = ti.aot.Module()
-    module.add_kernel(square)
-    module.add_kernel(square.grad, name="reverse")
+    module.add_kernel(scale)
+    module.add_kernel(scale.grad, name="reverse")
     module.add_kernel(copy)
     path = tmp_path / "pointers.tcm"
     module.archive(str(path))
     plan = ExecutionPlan([
         dict(kind="kernel", entry="copy", arguments=["x", "out"]),
-        dict(kind="kernel", entry="square", arguments=["x", "y"]),
-        dict(kind="kernel", entry="reverse", arguments=["x", "y"]),
+        dict(kind="kernel", entry="scale", arguments=["x", "factor", "y", "bias"]),
+        dict(kind="kernel", entry="reverse", arguments=["x", "factor", "y", "bias"]),
     ])
     with Runtime(ti.cfg.arch.name) as runtime, runtime.load_module(path) as loaded, ExitStack() as stack:
         def array(value, n=5):
@@ -196,7 +196,8 @@ def test_plan_rebinds_gradient_slots_without_sharing_addresses(tmp_path):
             a.write(struct.pack("<f", value) * n)
             return a
 
-        args = dict(y=array(0), out=array(-1), x=array(3))
+        # Scalar neighbors expose pointer writes into the wrong ABI slot.
+        args = dict(y=array(0), bias=Scalar("f32", -5), out=array(-1), x=array(3), factor=Scalar("f32", 6))
         dx, dy = array(0), array(2)
         other_dx, other_dy = array(0), array(7)
         old = stack.enter_context(plan.prepare(loaded, args, gradients=dict(y=dy, x=dx)))
@@ -213,7 +214,7 @@ def test_plan_rebinds_gradient_slots_without_sharing_addresses(tmp_path):
             old.run()
             assert dx.read() == struct.pack("<f", 12) * 5
             assert args["out"].read() == struct.pack("<f", 3) * 5
-            assert args["y"].read() == struct.pack("<f", 9) * 5
+            assert args["y"].read() == struct.pack("<f", 13) * 5
             dy.close()
             with pytest.raises((RuntimeError, AotError), match="closed|retired|invalid|live"):
                 old.run()

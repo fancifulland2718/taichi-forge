@@ -126,17 +126,34 @@ void LaunchContextBuilder::set_arg_float(const std::vector<int> &arg_id,
   }
 }
 
+namespace {
+template <typename T>
+void write_pointer_slot(char *buffer,
+                        size_t capacity,
+                        size_t offset,
+                        const std::string &layout,
+                        T value) {
+  auto store = [&](auto address) {
+    TI_ERROR_IF(offset > capacity || sizeof(address) > capacity - offset,
+                "Pointer slot exceeds the argument buffer");
+    std::memcpy(buffer + offset, &address, sizeof(address));
+  };
+  if (layout == "1-" || layout == "4-")
+    store(static_cast<uint32>(value));
+  else
+    store(static_cast<uint64>(value));
+}
+}  // namespace
+
 template <typename T>
 void LaunchContextBuilder::set_struct_arg(std::vector<int> arg_indices, T d) {
   auto dt = kernel_->args_type->get_element_type(arg_indices);
 
   TI_ASSERT(dt->is<PrimitiveType>() || dt->is<PointerType>());
   if (dt->is<PointerType>()) {
-    const auto &layout = args_type->get_layout();
-    if (layout == "1-" || layout == "4-")
-      set_struct_arg_impl(arg_indices, (uint32)d);
-    else
-      set_struct_arg_impl(arg_indices, (uint64)d);
+    write_pointer_slot(ctx_->arg_buffer, arg_buffer_size,
+                       args_type->get_element_offset(arg_indices),
+                       args_type->get_layout(), d);
     return;
   }
   PrimitiveTypeID typeId = dt->as<PrimitiveType>()->type;
@@ -161,13 +178,25 @@ void LaunchContextBuilder::set_struct_arg(std::vector<int> arg_indices, T d) {
 void LaunchContextBuilder::set_ndarray_ptrs(const std::vector<int> &arg_id,
                                             uint64 data_ptr,
                                             uint64 grad_ptr) {
-  auto param_indices = arg_id;
-  param_indices.push_back(TypeFactory::DATA_PTR_POS_IN_NDARRAY);
-  set_struct_arg(param_indices, data_ptr);
-  if (kernel_->nested_parameters.at(arg_id).needs_grad) {
-    param_indices.back() = TypeFactory::GRAD_PTR_POS_IN_NDARRAY;
-    set_struct_arg(param_indices, grad_ptr);
-  }
+  // Resolve the array once. Pointer members use declared offsets even
+  // when zero. Only the slots are shared; addresses belong to this launch.
+  const auto *array = args_type->get_element_type(arg_id)->cast<StructType>();
+  const auto base = args_type->get_element_offset(arg_id);
+  auto write = [&](int slot, uint64 address) {
+    if (array && array->elements().at(slot).type->is<PointerType>()) {
+      TI_ERROR_IF(base > arg_buffer_size,
+                  "Array argument exceeds the argument buffer");
+      write_pointer_slot(ctx_->arg_buffer + base, arg_buffer_size - base,
+                         array->elements()[slot].offset, args_type->get_layout(),
+                         address);
+    } else {
+      // Keep the general conversion for non-pointer representations.
+      set_struct_arg(concatenate_vector<int>(arg_id, {slot}), address);
+    }
+  };
+  write(TypeFactory::DATA_PTR_POS_IN_NDARRAY, data_ptr);
+  if (kernel_->nested_parameters.at(arg_id).needs_grad)
+    write(TypeFactory::GRAD_PTR_POS_IN_NDARRAY, grad_ptr);
 }
 
 void LaunchContextBuilder::set_argpack_ptr(const std::vector<int> &arg_id,
