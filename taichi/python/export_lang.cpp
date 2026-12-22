@@ -876,6 +876,12 @@ void export_lang(py::module &m) {
         py::arg("consumer") = nullptr,
         py::arg("consumer_args") = std::vector<lang::aot::Arg>{},
         py::arg("consumer_input") = -1);
+  m.def("_compose_cuda_block_while",
+        [](lang::Program &program, const lang::aot::CompiledGraph &chunk,
+           const std::string &predicate, int budget) {
+          auto guard = program.acquire_snode_tree_lifecycle_read_guard();
+          return lang::compose_cuda_while_tail(program, chunk, predicate, budget);
+        }, py::keep_alive<0, 1>());
   m.def("_compose_cuda_guarded_iteration",
         [](lang::Program &program, const lang::aot::CompiledGraph &chunk,
            const std::string &predicate) {

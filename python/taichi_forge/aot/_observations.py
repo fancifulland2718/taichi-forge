@@ -11,6 +11,7 @@ class ObservedExport:
         self._tails = tails
         self.joined = False
         self.direct = False
+        self.block_budget = None
         self.compare = compare
         self.masked_body = None
         self.alternative = None
@@ -103,7 +104,36 @@ class ObservedExport:
             self.compare = False
         self.skip = graph._snapshot_only_dispatches(spec)
 
-    def _guarded_iteration(self, chunk, sources, predicate):
+    def _block_while(self, chunk, key, budget, manifests):
+        from taichi_forge.lang import impl
+
+        compose = getattr(core, "_compose_cuda_block_while", None)
+        ranges = [t for tasks in manifests for t in tasks if t.task_type == "range_for"]
+        if (compose is None or not ranges or ranges[0].constant_range_size not in (32, 64, 128, 256)
+                or any(t.constant_range_size != ranges[0].constant_range_size or t.source_block_size_explicit
+                       for t in ranges)):
+            return None
+        cache_key = ("block", budget, key)
+        if cache_key not in self._tails:
+            result = compose(impl.get_runtime().prog, chunk.compiled_graph, key[0], budget)
+            if result is None:
+                return None
+            kernel, args = result._owned_jit_dispatch_sources[0]
+            tasks = graph._kernel_task_manifests(kernel)
+            width = ranges[0].constant_range_size
+            if (len(tasks) != 1 or tasks[0].task_type != "range_for"
+                    or tasks[0].constant_range_size != width or tasks[0].selected_grid_size != 1
+                    or tasks[0].selected_block_size != width or not tasks[0].source_block_size_explicit
+                    or tasks[0].actual_geometry_kind != "static_direct" or tasks[0].actual_grid_size != 1
+                    or tasks[0].actual_block_size != width or tasks[0].range_mapping != "grid_stride"
+                    or tasks[0].thread_local_bytes or tasks[0].static_shared_bytes or tasks[0].dynamic_shared_bytes
+                    or tasks[0].dynamic_shared_bytes_runtime):
+                return None
+            self._tails[cache_key] = kernel, args
+        self.block_budget = budget
+        return self._tails[cache_key]
+
+    def _guarded_iteration(self, chunk, sources, predicate, budget):
         from taichi_forge.lang import impl
 
         compose = getattr(core, "_compose_cuda_guarded_iteration", None)
@@ -115,11 +145,15 @@ class ObservedExport:
                 or predicate not in {a.name for a in sources[-1][2]}):
             return None
         key = predicate, tuple((kernel, tuple(a.name for a in args)) for _, kernel, args, _, _ in sources)
+        manifests = [graph._kernel_task_manifests(k) for k, _ in key[1]]
+        tasks = [tuple(t.task_type for t in group) for group in manifests]
+        if (any(shape not in (("range_for",), ("serial", "range_for")) for shape in tasks[:-2])
+                or tasks[-2] not in (("serial",), ("range_for", "serial")) or tasks[-1] != ("serial",)):
+            return None
+        block = self._block_while(chunk, key, budget, manifests)
+        if block is not None:
+            return block
         if key not in self._tails:
-            tasks = [tuple(t.task_type for t in graph._kernel_task_manifests(k)) for k, _ in key[1]]
-            if (any(shape not in (("range_for",), ("serial", "range_for")) for shape in tasks[:-2])
-                    or tasks[-2] not in (("serial",), ("range_for", "serial")) or tasks[-1] != ("serial",)):
-                return None
             result = compose(impl.get_runtime().prog, chunk.compiled_graph, predicate)
             if result is None:
                 return None
@@ -152,7 +186,7 @@ class ObservedExport:
                 or condition[0][1] is not tail[1][1]
                 or [a.name for a in condition[0][2]] != [a.name for a in tail[1][2]]):
             return None
-        guarded = self._guarded_iteration(chunk, sources, predicate)
+        guarded = self._guarded_iteration(chunk, sources, predicate, node.max_iterations)
         if guarded is not None:
             self.direct = True
             return (), guarded
@@ -186,7 +220,7 @@ class ObservedExport:
                 target.kernel(*dispatch[1:], jit_source=(chunk.compiled_graph, index),
                               launch_abi="cuda_graph_gate_v1")
             if self.direct:
-                target.guarded_iteration(kernel, args)
+                target.guarded_iteration(kernel, args, block_budget=self.block_budget)
             else:
                 target.kernel(kernel, args, launch_abi="cuda_graph_gate_v1")
 
@@ -241,6 +275,8 @@ class ObservedExport:
             for op in kept:
                 if op["kind"] != "while":
                     alternate.append(op)
+                elif self.block_budget:
+                    alternate.extend(self.masked_body)
                 elif self.direct:
                     alternate.extend(self.masked_body * op["max_iterations"])
                 else:

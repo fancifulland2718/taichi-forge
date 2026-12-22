@@ -341,6 +341,119 @@ std::optional<GraphMapComposition> compose_graph_map_kernels(
 
 namespace {
 
+// Collapse only complete, identical, constant CUDA blocks. No source
+// operation may depend on a particular lane layout or bypass a barrier.
+std::unique_ptr<Block> compose_block_while(std::unique_ptr<Block> source,
+                                           int predicate,
+                                           DataType descriptor,
+                                           int budget) {
+  if (budget < 1 || budget > 16 ||
+      irpass::analysis::any_statement(source.get(), [](Stmt *s) {
+        return s->is<ContinueStmt>() || s->is<WhileControlStmt>() ||
+               s->is<InternalFuncStmt>() || s->is<LoopLinearIndexStmt>() ||
+               (s->is<AllocaStmt>() && s->as<AllocaStmt>()->is_shared) ||
+               (s->is<AtomicOpStmt>() &&
+                !s->as<AtomicOpStmt>()->dest->is<AllocaStmt>() &&
+                s->ret_type != PrimitiveType::i32);
+      }))
+    return nullptr;
+  int width = 0;
+  RangeForStmt *last = nullptr;
+  for (const auto &stmt : source->statements) {
+    auto *range = stmt->cast<RangeForStmt>();
+    if (!range)
+      continue;
+    auto *lo = range->begin->cast<ConstStmt>();
+    auto *hi = range->end->cast<ConstStmt>();
+    if (!lo || !hi || lo->ret_type != PrimitiveType::i32 ||
+        hi->ret_type != PrimitiveType::i32 || lo->val.val_int32() != 0 ||
+        range->block_dim || range->model_block_dim || range->reversed ||
+        range->is_bit_vectorized || range->strictly_serialized ||
+        !range->device_options.empty() || range->one_to_one ||
+        !range->range_hint.empty() ||
+        irpass::analysis::any_statement(range->body.get(), [](Stmt *s) {
+          return s->is<RangeForStmt>();
+        }))
+      return nullptr;
+    const auto n = hi->val.val_int32();
+    if ((n != 32 && n != 64 && n != 128 && n != 256) ||
+        (width && n != width))
+      return nullptr;
+    width = n;
+    last = range;
+  }
+  if (!last)
+    return nullptr;
+
+  auto root = std::make_unique<Block>();
+  auto *zero = root->push_back<ConstStmt>(TypedConstant(int32_t(0)));
+  auto *end = root->push_back<ConstStmt>(TypedConstant(int32_t(width)));
+  auto *outer = root->push_back<RangeForStmt>(
+      zero, end, std::make_unique<Block>(), false, 1, width, false)
+                    ->as<RangeForStmt>();
+  auto *lanes = outer->body.get();
+  auto *lane = lanes->push_back<LoopIndexStmt>(outer, 0);
+  auto *leader = lanes->push_back<BinaryOpStmt>(BinaryOpType::cmp_eq, lane, zero);
+  auto *count = lanes->push_back<AllocaStmt>(PrimitiveType::i32);
+  lanes->push_back<LocalStoreStmt>(count, zero);
+  auto *limit = lanes->push_back<ConstStmt>(TypedConstant(int32_t(budget)));
+  auto body = std::make_unique<Block>();
+  auto *step = body->push_back<LocalLoadStmt>(count);
+  auto *within = body->push_back<BinaryOpStmt>(BinaryOpType::cmp_lt, step, limit);
+  body->push_back<WhileControlStmt>(nullptr, within);
+  descriptor.set_is_pointer(true);
+  auto *base = body->push_back<ArgLoadStmt>(
+      std::vector<int>{predicate}, descriptor, true, false, 0);
+  auto *ptr = body->push_back<ExternalPtrStmt>(
+      base, std::vector<Stmt *>{}, 0, std::vector<int>{});
+  auto *value = body->push_back<GlobalLoadStmt>(ptr);
+  // The previous turn ends at a barrier. A collective yields one uniform
+  // exit decision, including when the predicate is a negative i32.
+  auto *vote = body->push_back<InternalFuncStmt>(
+      "block_barrier_and_i32", std::vector<Stmt *>{value}, nullptr, false);
+  auto *active = body->push_back<BinaryOpStmt>(BinaryOpType::cmp_ne, vote, zero);
+  body->push_back<WhileControlStmt>(nullptr, active);
+
+  auto sync = [&] {
+    body->push_back<InternalFuncStmt>("block_barrier", std::vector<Stmt *>{},
+                                     nullptr, false);
+  };
+  auto serial = [&](std::unique_ptr<Block> block) {
+    body->push_back<IfStmt>(leader)->as<IfStmt>()->set_true_statements(
+        std::move(block));
+    sync();
+  };
+  while (source->size()) {
+    auto stmt = source->extract(0);
+    if (auto *range = stmt->cast<RangeForStmt>()) {
+      LoopIndexRebaser rebase(range, outer);
+      range->body->accept(&rebase);
+      while (range->body->size())
+        body->insert(range->body->extract(0));
+      sync();
+      if (range == last)
+        break;
+    } else if (stmt->is<GlobalStoreStmt>()) {
+      auto store = std::make_unique<Block>();
+      store->insert(std::move(stmt));
+      serial(std::move(store));
+    } else if (stmt->is<ConstStmt>() || stmt->is<ArgLoadStmt>() ||
+               stmt->is<ExternalPtrStmt>()) {
+      body->insert(std::move(stmt));
+    } else {
+      return nullptr;
+    }
+  }
+  // Keep the entire ordered update and terminal check on lane zero,
+  // including actions after the predicate becomes false.
+  serial(std::move(source));
+  auto *one = body->push_back<ConstStmt>(TypedConstant(int32_t(1)));
+  auto *next = body->push_back<BinaryOpStmt>(BinaryOpType::add, step, one);
+  body->push_back<LocalStoreStmt>(count, next);
+  lanes->push_back<WhileStmt>(std::move(body));
+  return root;
+}
+
 // The predicate is absent from every source except the final serial
 // condition. Each parallel iteration and serial region may therefore
 // read it directly, including for arbitrary negative true values.
@@ -413,7 +526,8 @@ bool append_guarded_source(Block *root,
 std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
     Program &program,
     const aot::CompiledGraph &chunk,
-    const std::string &direct_predicate) {
+    const std::string &direct_predicate,
+    int block_budget) {
   const auto &config = program.compile_config();
   const auto size = chunk.dispatches.size();
   if (config.arch != Arch::cuda || config.debug || config.kernel_profiler ||
@@ -424,6 +538,8 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
   }
   std::vector<GraphMapSource> sources;
   const bool direct = !direct_predicate.empty();
+  if (block_budget && !direct)
+    return nullptr;
   int predicate = -1;
   for (auto i = direct ? 0 : size - 2; i < size; ++i) {
     const auto &d = chunk.dispatches[i];
@@ -514,7 +630,7 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
         })) {
       return nullptr;
     }
-    if (direct) {
+    if (direct && !block_budget) {
       if (!append_guarded_source(root.get(), block, predicate,
                                  parameters[predicate].get_dtype()))
         return nullptr;
@@ -522,6 +638,13 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
       while (!block->statements.empty())
         root->insert(block->extract(0));
     }
+  }
+  if (block_budget) {
+    root = compose_block_while(std::move(root), predicate,
+                               parameters[predicate].get_dtype(), block_budget);
+    if (!root)
+      return nullptr;
+    identity += fmt::format("|block-while-v1:{}", block_budget);
   }
   auto kernel = std::make_shared<Kernel>(
       program, std::move(root),
@@ -538,9 +661,15 @@ std::unique_ptr<aot::CompiledGraph> compose_cuda_while_tail(
     for (std::size_t i = 0; i + 2 < size; ++i)
       expected += chunk.dispatches[i].compiled_task_count;
   }
+  // Only our inserted collectives can be opaque here. Preserve that
+  // classification on the private entry; it cannot be reordered or
+  // composed again. All original sources passed the full effect check.
+  if (block_budget)
+    expected = 1;
   if (compiled.compiled_task_count != expected ||
       chunk.dispatches.back().compiled_task_count != 1 ||
-      !compiled.graph_metadata || compiled.graph_metadata->opaque)
+      !compiled.graph_metadata || !compiled.graph_metadata->available ||
+      (!block_budget && compiled.graph_metadata->opaque))
     return nullptr;
   std::unordered_map<std::string, aot::Arg> bindings;
   for (const auto &arg : args)

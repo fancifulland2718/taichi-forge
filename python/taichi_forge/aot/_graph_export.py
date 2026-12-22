@@ -193,11 +193,11 @@ class _ExportContext(GraphLoweringContext):
         for item, host in zip(pending, hosts, strict=True):
             self.data_resource(item.owner, host.tobytes(), **item.layout.resource_fields(), name=item.name)
 
-    def guarded_iteration(self, kernel, args):
+    def guarded_iteration(self, kernel, args, *, block_budget=None):
         # Keep private ordinary code out of public entry numbering.
         key = id(kernel), "ordinary"
         if key not in self._kernel_names:
-            name = self._name("guarded_iteration")
+            name = self._name(f"block_while_{block_budget}" if block_budget else "guarded_iteration")
             self._kernel_names[key] = name
             self.kernels[name] = kernel
         self.kernel(kernel, args)
