@@ -886,6 +886,36 @@ def test_indexed_update_reuses_sections_without_recompressing(tmp_path, monkeypa
         assert not (tmp_path / "out").exists()
 
 
+def test_source_edits_retain_compressed_import_audit_and_host_inventory(tmp_path):
+    import zlib
+    from taichi_forge_build._indexed import _section_bytes
+    from taichi_forge_runtime.aot._indexed_library import digest, encode
+    from taichi_forge_runtime.aot._library_delivery import _section_delta
+
+    audit = [dict(module=f"pkg.part{i % 128}", requested=f"pkg.part{i % 37}", line=i) for i in range(600)]
+    for role in ("host", "provenance"):
+        hashes = {f"pkg.part{i}": digest(str(i).encode()) for i in range(128)}
+        section = dict(files=hashes) if role == "host" else dict(sources=hashes, import_edges=audit)
+
+        def publish(path):
+            raw = encode(section)
+            blob = _section_bytes(role, raw)
+            assert zlib.decompress(blob) == raw
+            path.write_bytes(blob)
+            return blob
+
+        before, after = tmp_path / "before", tmp_path / "after"
+        original = publish(before)
+        hashes["pkg.part30"] = digest(role.encode())
+        changed = publish(after)
+        spans, literals = _section_delta(before, after, digest(changed))
+        assert len(literals) < len(changed) // 2
+        if role == "provenance":
+            # The same audit suffix can be copied despite the new checksum.
+            assert original[-4:] != changed[-4:]
+            assert any(offset is not None and offset + length >= len(original) - 16 for offset, length in spans)
+
+
 def test_indexed_update_rejects_damage_and_unsafe_inventories(tmp_path):
     source, doc = _library(tmp_path)
     old, new = tmp_path / "old", tmp_path / "new"

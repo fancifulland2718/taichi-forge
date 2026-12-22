@@ -13,25 +13,33 @@ from taichi_forge_runtime.aot._indexed_library import (
 from ._digests import file_digest
 
 
-def deflate_table(data, level, *, raw=False):
+def deflate_table(data, level, *, raw=False, inventory=False):
     """Allow exact range reuse across edits of digest-bearing tables."""
     codec = zlib.compressobj(level, zlib.DEFLATED, -15 if raw else 15)
     start = 0
     chunks = []
+    # Source and Host inventories carry a digest per file. Resynchronize
+    # sooner there, keeping wider windows for repetitive definition records.
+    minimum, anchors = (1024, b"048c") if inventory else (4096, b"0")
     for match in re.finditer(rb"[0-9a-f]{64}", data):
         end = match.end()
-        if end - start >= 4096 and data[end - 1] == ord("0"):
+        if end - start >= minimum and data[end - 1] in anchors:
             chunks.append(codec.compress(data[start:end]) + codec.flush(zlib.Z_FULL_FLUSH))
             start = end
-    chunks.append(codec.compress(data[start:]) + codec.flush())
+    tail = codec.compress(data[start:])
+    if start and not raw:
+        # The final Adler-32 changes even when the last run (often the whole
+        # import audit) is identical. Keep that checksum outside the run.
+        tail += codec.flush(zlib.Z_FULL_FLUSH)
+    chunks.append(tail + codec.flush())
     return chunks
 
 
 def _section_bytes(name, data):
     # Resetting the window in repetitive schemas loses significant sharing.
     # Only split frequently edited inventories with high-entropy keys.
-    if name in ("definitions", "host", "provenance") and len(data) >= 32768:
-        return b"".join(deflate_table(data, 1))
+    if name in ("definitions", "host", "provenance") and len(data) >= 8192:
+        return b"".join(deflate_table(data, 6, inventory=name != "definitions"))
     return zlib.compress(data, 1)
 
 
