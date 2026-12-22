@@ -358,6 +358,37 @@ python benchmarks/graph_frontier_boundary_bench.py --mode portable
 和默认的轮换请求。加上 `--history` 要求每步保存计数，此时不能用省掉统计的
 `pair`。同时检查交付代次、准备耗时、等待和常驻字节。
 
+### 在发布前后复用同一个计数器
+
+例如，先统计已发布场中超过阈值的分量数，调用 `observe(step, above, name="before")`，
+再用求解终态决定是否发布。随后用同一个私有标量 `above` 重新统计并观测
+`after`。求解失败时场保持原值，当步读者根据版本号拒绝采样旧解。
+
+在 CUDA 和 Vulkan 的普通 JIT 录制、循环和有序求解条件中，图可以分别判断前后
+两次统计的用途。对于有序求解条件，循环、检查和所有分支都不能访问这个标量。每次统计都须无条件完整
+覆写该标量，且不能写其他位置或引入额外副作用。若只有显示需要统计，未采样步
+可省去两次计算。若设备在覆写前保存第一份计数，则每步保留第一次计算。
+若先读取上次调用留下的计数，或任一分支可能访问它，则不能这样拆分。
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --modes direct retained pair guarded_single guarded
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --reader before --fixed --modes direct late pair
+```
+
+`direct` 只维护一张图，`retained` 每步执行两次统计。`pair`、`hand` 和
+`guarded` 手动切换两张共享应用数组的图，后两者分别手写发布保护、再展开求解。
+有当步读者时，这些双图还共用调用者提供的计数器。用 `hand_single`、
+`guarded_single` 和小尺寸 CUDA 的 `block_single` 可以保留手写内核，改为
+一张图和一个私有计数器。用 `--reader after` 改为保存
+发布后的计数。多种模式按批随机交错，比较准备耗时请每次在新进程里只跑一种。
+`--fixed` 在每批开头请求显示，默认轮换请求位置。
+
+固定采样时，若每次采样都用原工作区，可能一直没有备用标量。在符合上述条件的
+Vulkan 图中，若仍有当步读者且整组私有值均已证明每次重新定义，未采样步首次遇到
+原工作区忙时，可以在已有观测槽上分配独立标量。它不改动槽中快照，
+不增加槽数。取走快照不代表标量已用完，复用和关闭还要检查最后一次使用的完成信号。
+`late` 只禁用这次提前分配。请同时比较记录缓存占用、尾部等待和整步耗时。
+
 ### 同一步读取多个状态
 
 例如，队列初始化写入 `active`，循环每轮改写它，结束后另一个命令消费终态。

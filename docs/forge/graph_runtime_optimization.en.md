@@ -398,6 +398,47 @@ request. Add `--history` to require the count every step. The manual
 `pair` omits the reduction on unsampled steps and cannot serve that case.
 Check delivered generations, build cost, waits and resident bytes together.
 
+### Reusing a count across a conditional commit
+
+Count components above a threshold in the published field and call
+`observe(step, above, name="before")`. Solve, publish only on success,
+then overwrite the same private scalar `above` and observe it again as
+`after`. On failure the field stays intact. The current-step reader
+checks its version before sampling.
+
+Eligible Vulkan and CUDA JIT recordings can consider each definition
+independently with straight-line kernels, loops or ordered solve conditions.
+An ordered decision must leave this scalar untouched throughout its checks,
+loops and arms. Each count must fully overwrite that
+scalar unconditionally, without other writes or side effects. Unsampled
+steps can omit both display counts. Saving the first count on device
+before overwriting it keeps that reduction live. A read of the preceding
+invocation's count or a possible use in an arm prevents this split.
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --modes direct retained pair guarded_single guarded
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --reader before --fixed --modes direct late pair
+```
+
+`direct` uses one graph. `retained` runs both reductions every step.
+`pair`, `hand` and `guarded` manually alternate two graphs sharing the
+application arrays and, for a device reader, a caller-owned count.
+`hand` guards publication and `guarded` also unrolls the solve. With `hand_single`,
+`guarded_single` or `block_single` (small CUDA cases), keep the hand
+kernels in one graph with a private count. Use
+`--reader after` to save the post-commit count instead. Multiple modes
+run in random order per batch. Use one mode per process for setup costs.
+`--fixed` requests the first step of each batch instead of rotating it.
+
+With fixed requests the primary workspace can serve every capture.
+If a device reader still needs the count and the whole private frame
+is proven fresh, an unsampled Vulkan step facing contention can allocate
+independent scalars on an existing observation slot. The packed result
+and slot count stay unchanged. Reading the packet does not release a
+busy scalar. Reuse and close respect its separate completion. Compare
+with `late`, which disables this first allocation on unsampled steps.
+Check recording memory and tail waits alongside whole-step time.
+
 ### Comparing CUDA schedules with one loop definition
 
 For loops already safe to run with `masked_execution=True`, keep
