@@ -10533,6 +10533,48 @@ class Side:
     assert package.model.constructors == 0
 
 
+def test_graph_inventory_rechecks_observed_calls_and_host_routing(tmp_path, monkeypatch, capfd):
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "observed_device_call"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, 1.0)
+""").replace("self.update(i)", "self.values[i] += cap(self.values[i]) + OFFSET")
+    cache = tmp_path / "cache"
+    for label, target, extra in (("seed", "step", "0.5"), ("observed", "step", "cap(0.25)"),
+                                 ("reroute", "unrelated", "cap(0.25)"), ("restore", "step", "0.5")):
+        text = source.replace("OFFSET", extra).replace("builder.dispatch(solver.step)",
+                                                      f"builder.dispatch(solver.{target})")
+        (src / (name + ".py")).write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        if label != "seed":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["rebuilt_public_root"] == name
+            assert stats["unified_root_emissions"] == {"observed": 1, "reroute": 2, "restore": 3}[label]
+        if label == "observed":
+            assert "Missing declaration evidence for changed calls" in log
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model(5)
+            backup, = model.checkpoint.copies
+            assert backup.source is (model.values if target == "step" else model.unused)
+            model.step()
+            backup.save()
+            getattr(model, target)()
+            backup.restore()
+            assert model.unused[0] == 0 and model.values[0] == (0.5 if extra == "0.5" else 0.25)
+
+
 @test_utils.test(arch=[ti.cpu], offline_cache=False)
 def test_graph_inventory_excludes_observed_coefficients_from_declaration_replay(tmp_path, monkeypatch):
     from taichi_forge.aot._package import _package_source_inputs, _preflight_package
