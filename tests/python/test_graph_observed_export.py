@@ -87,13 +87,14 @@ def test_observed_plan_boundaries_and_freshness(tmp_path):
             loaded.prepare_observed_graph("step", {}, capacity=1)
 
 
+@pytest.mark.parametrize("embedded", [False, True])
 @pytest.mark.parametrize("control_reader", [False, True])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
-def test_observed_control_reader_and_late_results(tmp_path, control_reader):
+def test_observed_control_reader_and_late_results(tmp_path, control_reader, embedded):
     from taichi_forge_runtime.aot import Runtime, WorkspaceBusyError, WorkspaceLease
     from tests.python.test_graph_control_probes import build
 
-    graph, args = build(mixed=True, derived=True, control_reader=control_reader)
+    graph, args = build(mixed=True, derived=True, control_reader=control_reader, embedded=embedded)
     module = ti.aot.Module()
     base, full = module.add_observed_graph("step", graph)
     a, b = (json.loads(plan.to_json()) for plan in (base, full))

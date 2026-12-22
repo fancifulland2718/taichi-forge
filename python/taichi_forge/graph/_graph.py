@@ -5980,6 +5980,15 @@ def _observation_pack_batch_kernel(dtypes, indices):
     return pack_snapshot_batch
 
 
+def _ordered_submission_nodes(nodes):
+    """Visit ordered sequence children without crossing any control boundary."""
+    for node in nodes:
+        if isinstance(node, _CompiledSequentialRegionNode):
+            yield from _ordered_submission_nodes(node.nodes)
+        else:
+            yield node
+
+
 def _snapshot_only_dispatches(spec):
     """Find private scalar producers whose only consumers are later snapshots."""
     prove = getattr(_ti_core, "_graph_overwrites_snapshot_scalars", None)
@@ -5999,7 +6008,7 @@ def _snapshot_only_dispatches(spec):
     first_snapshot = {}
     uses = {}
     records = []
-    for position, node in enumerate(spec.nodes):
+    for position, node in enumerate(_ordered_submission_nodes(spec.nodes)):
         if isinstance(node, _CompiledObservationGraphNode):
             for name in node.runtime_arg_names:
                 first_snapshot.setdefault(name, position)
@@ -6011,6 +6020,17 @@ def _snapshot_only_dispatches(spec):
                 uses[name] = uses.get(name, 0) + 1
             continue
         effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+        if any(ir.opaque for ir in effects):
+            # Sequential action runs retain their conservative definition
+            # IR. Recover effects locally only for one-to-one recorded
+            # kernels, without changing the selected recipe or control IR.
+            sources = getattr(node.compiled_graph, "_physical_jit_execution_sources", ())
+            if len(sources) == node.dispatch_count and all(
+                source[0] == "dispatch" and source[1] is dispatch.kernel
+                and [a.name for a in source[2]] == [a.name for a in dispatch.args]
+                for source, dispatch in zip(sources, node.recording_dispatches)
+            ):
+                effects = _compiled_dispatch_ir_nodes(node.compiled_graph, effects)
         for dispatch, ir in zip(node.recording_dispatches, effects):
             records.append((position, dispatch, ir))
             for arg in dispatch.args:
@@ -6097,7 +6117,7 @@ def _optional_control_segments(spec):
     ):
         return {}
     segments = []
-    for node in spec.nodes:
+    for node in _ordered_submission_nodes(spec.nodes):
         if isinstance(node, _CompiledObservationGraphNode) or _is_structured_control_node(node):
             continue
         if not _plain_snapshot_segment(node) or node.publication_variant is not None:
@@ -14172,12 +14192,11 @@ def _control_policy_for_submission(spec, executable):
         or spec.structured_control_count != 1
         or spec.native_count or spec.lifetime_leases or spec.temporary_actions
         or getattr(spec, "_complete_recipe_id", None) is not None
-        # A semantic sequence is transparent only if the existing native
-        # planner reduced the entire step to one region. This excludes host
-        # actions, nested control and any other surviving boundary.
+        # An inline snapshot can split an otherwise eligible sequence.
+        # Inspect the same ordered children as the native submission planner.
         or (len(executable._cuda_submission_regions) != 1
             and not all(isinstance(n, (_CompiledCGraphNode, _CompiledObservationGraphNode, _CompiledWhileGraphNode))
-                        for n in spec.nodes))
+                        for n in (_ordered_submission_nodes(spec.nodes) if spec.observation_count else spec.nodes)))
         or impl.current_cfg().debug or impl.current_cfg().kernel_profiler
     ):
         return None
@@ -14199,7 +14218,7 @@ def _control_policy_for_submission(spec, executable):
         # The snapshot copy is an ordering boundary only while active. Keep
         # every other dispatch in source order unless already proven optional
         # by the private-probe analysis (including extra readers and aliases).
-        retained = executable._without_snapshots(spec.nodes)
+        retained = executable._without_snapshots(_ordered_submission_nodes(spec.nodes))
         if (len(executable._idle_regions) == 1
                 and isinstance(executable._idle_regions[0], _CudaWhileSubmissionRegion)
                 and executable._idle_regions[0].without_snapshot):
@@ -14298,17 +14317,7 @@ class _GraphExecutable:
         # Flatten semantic containers before materialization, including a step
         # embedded in a parent Graph. The original nodes still own leases and
         # invalidation; each WHILE owns both standalone and region caches.
-        flattened = []
-
-        def flatten(node):
-            if isinstance(node, _CompiledSequentialRegionNode):
-                for child in node.nodes:
-                    flatten(child)
-            else:
-                flattened.append(node)
-
-        for node in self.spec.nodes:
-            flatten(node)
+        flattened = tuple(_ordered_submission_nodes(self.spec.nodes))
         # As with the original nodes, the spec owns the alternate JIT caches.
         if spec._snapshot_payloads is None:
             spec._snapshot_payloads = _optional_control_segments(spec)
@@ -14863,6 +14872,20 @@ class _GraphInstance:
             stats["variant_physical_dispatches"] = payload.physical_dispatch_count
         return node._include_other_cache(stats, other)
 
+    def _sequence_stats(self, sequence, diagnostic):
+        # Preserve nested report positions and count the payload cache
+        # even when its source segment belongs to a semantic sequence.
+        key = "debug_graph_stats" if diagnostic else "snapshot_graph_stats"
+        result = []
+        for node in sequence.nodes:
+            if isinstance(node, _CompiledCGraphNode):
+                result.append(self._segment_stats(node, diagnostic))
+            elif isinstance(node, _CompiledSequentialRegionNode):
+                result.append(self._sequence_stats(node, diagnostic))
+            else:
+                result.append(getattr(node, key, ()))
+        return tuple(result)
+
     @property
     def debug_graph_stats(self):
         backend_stats = getattr(self._backend_executable, "debug_graph_stats", None)
@@ -14882,7 +14905,7 @@ class _GraphInstance:
             ):
                 result.extend(node.debug_graph_stats)
             elif isinstance(node, _CompiledSequentialRegionNode):
-                result.extend(node.debug_graph_stats)
+                result.extend(self._sequence_stats(node, True))
         return result
 
     @property
@@ -14917,7 +14940,9 @@ class _GraphInstance:
                         diagnostics_counters_complete=False,
                     )
                 direct.append(stats)
-            elif _is_structured_control_node(node) or isinstance(node, _CompiledSequentialRegionNode):
+            elif isinstance(node, _CompiledSequentialRegionNode):
+                nested.extend(self._sequence_stats(node, False))
+            elif _is_structured_control_node(node):
                 nested.extend(node.snapshot_graph_stats)
         return direct + nested
 

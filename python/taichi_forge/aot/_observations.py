@@ -32,7 +32,7 @@ class ObservedExport:
         trial_kernels = set()
         self.arrays = set()
         reserved = set(private).union(spec.runtime_arg_names)
-        for node in spec.nodes:
+        for node in graph._ordered_submission_nodes(spec.nodes):
             if isinstance(node, graph._CompiledObservationGraphNode):
                 if pending.intersection(node.runtime_arg_names):
                     raise TaichiRuntimeError("Observation precedes the first private write")
@@ -101,6 +101,12 @@ class ObservedExport:
         self.skip = graph._snapshot_only_dispatches(spec)
 
     def emit(self, context, node, lower):
+        if isinstance(node, graph._CompiledSequentialRegionNode):
+            # Keep the enclosing operation boundary in lower_frozen_graph,
+            # but apply observation and control handling to each child.
+            for child in node.nodes:
+                self.emit(context, child, lower)
+            return
         start = len(context.operations)
         if not isinstance(node, graph._CompiledObservationGraphNode):
             lower(context, node)

@@ -112,13 +112,14 @@ def test_observed_policy_validates_and_measures_the_actual_batch(tmp_path, monke
             _observations._trial_plan(loaded, "step", base, ["execution:" + changed_name])
 
 
+@pytest.mark.parametrize("embedded", (False, True))
 @pytest.mark.parametrize("reader", (False, True))
 @test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
-def test_masked_payload_preserves_held_result_and_resumes_pending_request(tmp_path, monkeypatch, reader):
+def test_masked_payload_preserves_held_result_and_resumes_pending_request(tmp_path, monkeypatch, reader, embedded):
     from tests.python.test_graph_control_probes import build as probe
 
     require_routes()
-    graph, args = probe(adaptive=True, mixed=True, current_reader=reader, derived=True)
+    graph, args = probe(adaptive=True, mixed=True, current_reader=reader, derived=True, embedded=embedded)
     module = ti.aot.Module()
     module.add_observed_graph("step", graph)
     module.save(str(tmp_path))

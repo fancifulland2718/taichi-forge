@@ -61,8 +61,9 @@ def squared(total: S, score: S):
     score[None] = total[None] * total[None]
 
 
-def build(control_reader=False, *, adaptive=False, current_reader=False, mixed=False, derived=False):
+def build(control_reader=False, *, adaptive=False, current_reader=False, mixed=False, derived=False, embedded=False):
     builder = ti.graph.GraphBuilder()
+    producer = builder.create_sequential() if embedded else builder
     args = {}
 
     def port(name, shape=()):
@@ -75,21 +76,25 @@ def build(control_reader=False, *, adaptive=False, current_reader=False, mixed=F
         condition.dispatch(evaluate, counter, limit, predicate)
         body = builder.create_sequential()
         body.dispatch(advance, x, counter)
-        builder.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=4,
-                           control_inputs=(counter, limit), carried_state=(x, counter), name=name, masked_execution=adaptive)
+        target = producer if name == "producer" else builder
+        target.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=4,
+                          control_inputs=(counter, limit), carried_state=(x, counter), name=name, masked_execution=adaptive)
 
     x, counter, limit = port("x", (2,)), port("counter"), port("limit")
     total = builder.private_ndarray("total", ti.i32, ())
-    builder.dispatch(initialize, x, counter)
+    producer.dispatch(initialize, x, counter)
     loop("producer", x, counter, limit)
     if mixed:
-        builder.dispatch(stage, counter, x)
-    builder.dispatch(measure, x, total)
+        producer.dispatch(stage, counter, x)
+    producer.dispatch(measure, x, total)
     if mixed:
-        builder.dispatch(clear, x, port("saved"))
+        producer.dispatch(clear, x, port("saved"))
     if derived:
         score = builder.private_ndarray("score", ti.i32, ())
-        builder.dispatch(squared, total, score)
+        producer.dispatch(squared, total, score)
+    if embedded:
+        builder.append(producer)
+    if derived:
         builder.observe(score, counter, name="sample")
     else:
         builder.observe(total, counter, name="sample")
@@ -297,4 +302,36 @@ def test_control_keeps_intermediate_only_when_another_loop_needs_it(control_read
             assert args["visits"][None] == min(total, 4)
         assert args["saved"][None] == depth + 1 and args["x"][1] == -3
     assert graph.execution_stats().memory.workspace_lane_acquisitions == (6 if control_reader else 2)
+    graph.close()
+
+
+@pytest.mark.parametrize("reader", [False, True])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_embedded_loop_uses_ordered_children_for_probe_dependencies(reader, monkeypatch):
+    from taichi_forge.graph import _graph
+
+    graph, args = build(embedded=True, adaptive=True, mixed=True, derived=True, current_reader=reader)
+    assert len(_graph._snapshot_only_dispatches(graph._spec)) == (1 if reader else 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(_graph, "_compiled_dispatch_ir_nodes", lambda _, fallback: fallback)
+        assert not _graph._snapshot_only_dispatches(graph._spec)
+    bound = graph.bind(args)
+    policy = graph._control_policy
+    if policy is not None:
+        monkeypatch.setattr(policy, "_order", (True,) + policy._order[1:])
+    args["limit"].fill(2)
+    held = graph.submit(bound)
+    held.wait()
+    for limit in (0, 7, 1):
+        args["limit"].fill(limit)
+        graph.submit(bound, observations=False).wait()
+        depth = min(limit, 4)
+        assert args["result"][None] == 11 * depth + (2 * depth + 1 if reader else 0)
+        assert args["saved"][None] == depth + 1
+        assert args["x"].to_numpy().tolist() == [-1, -3]
+    assert graph.execution_stats().memory.workspace_lane_acquisitions == (4 if reader else 1)
+    assert graph._graph_stats[2]["snapshot_producer_skips"] == (1 if reader else 2)
+    assert held.observations()["sample"] == dict(score=25, counter=2)
+    graph._spec.invalidate_runtime()
+    assert graph.submit(bound).observations()["sample"] == dict(score=9, counter=1)
     graph.close()
