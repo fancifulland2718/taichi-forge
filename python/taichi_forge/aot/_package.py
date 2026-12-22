@@ -2870,7 +2870,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                             and not d.get("error_interface")
                             and (numerical_slice is None or numerical_slice.needs(name, d)))
         if log:
-            stats = module._aot_builder._streaming_export_statistics if compilation.portable else None
+            stats = compilation.streaming_export_statistics if compilation.portable else None
             entries_to_build = log.definitions(entries_to_build, name, source_index + 1, len(sources), stats)
         for definition in entries_to_build:
             owner_name, node = definition["owner"], definition["node"]

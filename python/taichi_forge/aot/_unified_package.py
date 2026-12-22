@@ -281,7 +281,7 @@ def _worker(request, *, previous_declarations=None):
             log.stage("record producer results and retire compiler")
         root_imports = {}
         if cache is not None and cache.object_context is not None:
-            counts = compilation.module._aot_builder._streaming_export_statistics()
+            counts = compilation.streaming_export_statistics()
             counts.update(preflight_seconds=preflight - start, compile_and_seal_seconds=time.perf_counter() - preflight)
             counts.update(projection.capture_slots.statistics())
             if tail_proof:

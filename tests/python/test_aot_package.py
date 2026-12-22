@@ -10438,6 +10438,51 @@ def test_rebuilt_recording_recovers_shared_value_routes(tmp_path):
     assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
 
 
+def test_recorded_write_expansion_rebuilds_only_the_owning_root(tmp_path, monkeypatch, capfd):
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "write_scope"
+    roots = [name, "independent"]
+    (src / "independent.py").write_text(
+        "import taichi_forge as ti\n@ti.kernel\ndef twice(x: ti.i32) -> ti.i32:\n    return 2*x\n")
+    cache = tmp_path / "cache"
+
+    def build(label, source, index):
+        (src / (name + ".py")).write_text(source)
+        out = tmp_path / label
+        export_indexed_library(roots, out, source_root=src, arch=["x64"], build_cache=index,
+                               distribution=dict(name="inventory", default=name, exports=roots))
+        return open_indexed_library(out)
+
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("self.update(i)", "self.values[i] += 1.0")
+    original = build("original", source, cache)
+    capfd.readouterr()
+    changed = source.replace("self.values[i] += 1.0", "self.values[i] += 1.0\n            self.unused[i] += 2")
+    linked = build("linked", changed, cache)
+    log = capfd.readouterr().err
+    assert "Projected Host changed in write_scope.py" in log
+    assert "local rebuild declined" not in log and "WinError" not in log
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["rebuilt_public_root"] == name
+    assert original.implementations("independent.twice") == linked.implementations("independent.twice")
+    assert linked.document == build("cold", changed, tmp_path / "fresh").document
+    with Runtime("cpu") as rt, load_package(rt, tmp_path / "linked") as package:
+        model = package.host.Model(3)
+        copies = model.checkpoint.copies
+        assert len(copies) == 2 and {id(c.source) for c in copies} == {id(model.values), id(model.unused)}
+        for copy in copies:
+            copy.save()
+        model.step()
+        assert (model.values[0], model.unused[0]) == (1.0, 2)
+        for copy in copies:
+            copy.restore()
+        assert (model.values[0], model.unused[0]) == (0.0, 0)
+
+
 def test_replacing_recording_recomputes_package_version(tmp_path):
     from taichi_forge_build import export_indexed_library
     from taichi_forge_runtime.aot import open_indexed_library

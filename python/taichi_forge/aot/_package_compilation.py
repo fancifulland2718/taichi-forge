@@ -84,6 +84,11 @@ class PackageCompilation(FunctionLibrary):
         self._automatic_gc = gc.isenabled()
         gc.disable()
 
+    def streaming_export_statistics(self):
+        # A progress callback can outlive the build in an exception traceback.
+        # Resolve the builder here so _release() can close its export streams.
+        return self.module._aot_builder._streaming_export_statistics()
+
     def entry(self, entry):
         from taichi_forge.lang.kernel_impl import Kernel, TaichiCallableTemplateMapper
         from ._package_entry_topology import PackageCandidates
