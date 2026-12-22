@@ -2228,6 +2228,23 @@ def test_unified_serial_and_parallel_calls_share_an_editable_value_function(tmp_
             ti.reset()
 
 
+def _logical_units(archive, index):
+    from taichi_forge.aot._unified_unit_blocks import block_name, index_blocks, unpack_units, verify_unit
+
+    names = [name for name in archive.namelist() if name.startswith("code_units/")]
+    units = {name[11:-3]: archive.read(name) for name in names}
+    assert len(units) == len(names)
+    if "unit_blocks" in index:
+        locations = index_blocks(archive, index)
+        assert not units.keys() & locations.keys()
+        for group in index["unit_blocks"]:
+            units.update(unpack_units(group, archive.read(block_name(group))))
+    assert set(index["entries"].values()) <= units.keys()
+    for digest, raw in units.items():
+        verify_unit(digest, raw)
+    return units
+
+
 def test_unified_incremental_capture_preserves_helper_closures(tmp_path, monkeypatch):
     import pytest
     from taichi_forge_runtime.aot import load_package
@@ -2290,11 +2307,7 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
             # Capture statistics count logical units even when several roots
             # share a compressed record. Each root must have exactly one home.
             index = json.loads(archive.read("unified_llvm.json"))
-            digests = [k[11:-3] for k in archive.namelist() if k.startswith("code_units/")]
-            digests.extend(key for group in index.get("unit_blocks", ()) for key, _ in group)
-            unit_count = len(digests)
-            assert len(set(digests)) == unit_count
-            assert set(index["entries"].values()) <= set(digests)
+            unit_count = len(_logical_units(archive, index))
         referenced = record["produce"]["unified_referenced_units"]
         if name in ("warm", "recapture"):
             assert referenced == unit_count
@@ -2307,9 +2320,13 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
             assert referenced == 0
         for target in targets:
             ti.init(arch=target, enable_fallback=False)
-            with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as pkg:
-                assert pkg.host.apply(7) == expected
-                assert pkg.host.vector([9, 4]) == 5
+            try:
+                with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as pkg:
+                    assert pkg.host.apply(7) == expected
+                    assert pkg.host.vector([9, 4]) == 5
+            finally:
+                # A live runtime contributes compile options to the next export.
+                ti.reset()
         if name == "warm":
             assert (tmp_path / "cold/code.tcm").read_bytes() == (output / "code.tcm").read_bytes()
             assert (tmp_path / "cold/package.json").read_bytes() == (output / "package.json").read_bytes()
@@ -3235,12 +3252,14 @@ def scheduled(data: ti.types.ndarray(dtype=ti.i32, ndim=1)):
         sys.modules.pop(root.__name__, None)
     with zipfile.ZipFile(output / "code.tcm") as archive:
         table = json.loads(archive.read("unified_llvm.json"))
-        assert set(table) == {"version", "entries", "members"} and table["version"] == 2
+        assert table["version"] == (3 if "unit_blocks" in table else 2)
+        assert table["entry_catalog_sha256"] == hashlib.sha256(archive.read("entry_catalog.json")).hexdigest()
+        units = _logical_units(archive, table)
         with zipfile.ZipFile(restricted / "code.tcm") as subset:
-            assert json.loads(subset.read("unified_llvm.json"))["entries"] == table["entries"]
-            units = {item for item in archive.namelist() if item.startswith("code_units/")}
-            assert units == {item for item in subset.namelist() if item.startswith("code_units/")}
-            assert all(archive.read(unit) == subset.read(unit) for unit in units)
+            selected = json.loads(subset.read("unified_llvm.json"))
+            assert selected["entries"] == table["entries"]
+            assert selected.get("unit_blocks") == table.get("unit_blocks")
+            assert units == _logical_units(subset, selected)
         functions = {}
         for target in targets:
             manifest = select_manifest(document, target.name)
