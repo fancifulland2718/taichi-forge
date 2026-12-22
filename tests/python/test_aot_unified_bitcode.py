@@ -1045,6 +1045,54 @@ def test_unified_cpu_nested_helper_keeps_tensor_and_guard_independent(tmp_path):
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_cpu_reuses_only_dead_forwarded_policy(tmp_path):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import Scalar
+
+    @ti.real_func
+    def leaf(pair: ti.types.vector(2, ti.i32), active: ti.i32, mode: ti.i32) -> ti.i32:
+        result = pair[0] - pair[1]
+        if active:
+            result += 3 * mode
+        return result
+
+    @ti.real_func
+    def forward(x: ti.i32, active: ti.i32, mode: ti.i32) -> ti.i32:
+        return leaf(ti.Vector([x, -x]), active, mode)
+
+    @ti.kernel
+    def choose(out: ti.types.ndarray(ti.i32, 1), active: ti.i32, mode: ti.i32, live: ti.i32):
+        out[0] = forward(live, active, mode)
+
+    @ti.kernel
+    def limit(out: ti.types.ndarray(ti.i32, 1), active: ti.i32, mode: ti.i32, live: ti.i32):
+        for i in range(mode):
+            out[i] = forward(live, active, mode)
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(choose)
+    producer.add_kernel(limit)
+    path = tmp_path / "forwarded.tcm"
+    producer.archive(str(path))
+    with ti.aot.borrow_runtime() as runtime, runtime.load_module(path) as module:
+        with closing(runtime.ndarray("i32", (4,))) as data:
+            for name in ("choose", "limit"):
+                kernel = module.kernel(name)
+                for active, mode, live, miss in ((0, 2, 7, True), (0, 3, -5, name == "limit"),
+                                                  (0, 4, 3, name == "limit"), (1, 2, 8, True), (1, 3, 6, True), (0, 3, 9, False)):
+                    data.fill(0)
+                    bound = kernel.bind(data, Scalar("i32", active), Scalar("i32", mode), Scalar("i32", live))
+                    with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(1, 2)) as call:
+                        call.submit().wait()
+                    count = 1 if name == "choose" else mode
+                    assert data.to_numpy().tolist() == [2 * live + 3 * mode * active] * count + [0] * (4 - count)
+                    compiled = any(row["path"].endswith("cpp.unified.prepare.compile")
+                                   for row in profile.records(include_python=False))
+                    # A use in the launch bound survives even with the helper arm disabled.
+                    assert compiled == miss, (name, active, mode)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_cpu_extent_decisions_keep_exact_capacity(tmp_path):
     from array import array
     from contextlib import closing

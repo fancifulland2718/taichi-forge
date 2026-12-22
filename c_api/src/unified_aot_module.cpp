@@ -379,6 +379,7 @@ using LayoutReads = std::map<std::vector<int>, LayoutRole>;
 // A control-flow specialization produces one shader interface. Only the
 // layout words that its tasks actually bind distinguish subsequent variants.
 struct LayoutVariants {
+  aot::Kernel *reused{};  // Owned by another entry in the same module's map.
   std::vector<std::pair<uint32_t, LayoutRole>> words;
   std::vector<std::pair<uint32_t, std::vector<int>>> descriptors;
   std::map<LayoutWords, std::unique_ptr<aot::Kernel>> kernels;
@@ -896,8 +897,26 @@ class UnifiedModule final : public aot::Module {
         value->second = upper == cuts.begin() ? 0 : *std::prev(upper);
       }
     }
-    auto &variants = specialized_[{kernel.name, facts}];
+    auto current = specialized_.try_emplace(std::make_pair(kernel.name, facts)).first;
+    auto &variants = current->second;
+    if (variants.reused)
+      return variants.reused;
     const bool first = variants.kernels.empty();
+    if (first && forwarded_.count(kernel.name)) {
+      auto peer = current;
+      if (current != specialized_.begin() && std::prev(current)->first.first == kernel.name)
+        peer = std::prev(current);
+      else
+        peer = std::next(current);
+      if (peer != specialized_.end() && peer->first.first == kernel.name) {
+        const auto &known = peer->second;
+        auto *candidate = known.kernels.empty() ? known.reused : known.kernels.begin()->second.get();
+        if (candidate && unused_forwarded_scalar(kernel.name, facts, peer->first.second)) {
+          variants.reused = candidate;
+          return candidate;
+        }
+      }
+    }
     LayoutWords layout;
 #ifdef TI_WITH_VULKAN
     if (first) {
@@ -975,6 +994,46 @@ class UnifiedModule final : public aot::Module {
     throw std::invalid_argument("Unified library has no named native storage here");
   }
  private:
+  // Probe one nearby successful specialization only on a CPU miss. Remove
+  // the changed scalar from both bindings: if the other fixed facts remove
+  // every use, the existing implementation is valid for either value.
+  bool unused_forwarded_scalar(const std::string &name, const Facts &facts,
+                               const Facts &previous) {
+    if (facts.size() < 2 || facts.size() != previous.size())
+      return false;
+    auto changed = facts.end();
+    for (auto it = facts.begin(), other = previous.begin(); it != facts.end(); ++it, ++other) {
+      if (it->first != other->first)
+        return false;  // Different sets of live inputs or descriptor axes.
+      if (it->second != other->second) {
+        if (changed != facts.end() || it->first.size() != 1)
+          return false;
+        changed = it;
+      }
+    }
+    if (changed == facts.end() || !forwarded_.at(name).count(changed->first.front()))
+      return false;
+    TI_COMPILE_PROFILER("cpp.unified.prepare.check_forwarded_scalar");
+    auto common = facts;
+    common.erase(changed->first);
+    auto &program = runtime_.get_unified_compiler();
+    bool needs_device = false;
+    auto entry = LLVM::read_bound_unified_kernel(
+        program, name, directory_.root_unit(directory_.entries.at(name)),
+        directory_.signature(name), common, runtime_.get().get_caps(),
+        [this](const std::string &hash) { return directory_.unit(hash); },
+        {}, {}, &needs_device, directory_.identity(name), directory_.bindings(name));
+    if (needs_device)
+      return false;
+    // Dead frame stores can leave an unused argument declaration. Inspect
+    // operands, including container operands, rather than counting loads.
+    StmtUseIndex uses(entry->ir.get());
+    return !irpass::analysis::any_statement(entry->ir.get(), [&](Stmt *stmt) {
+      auto *arg = stmt->cast<ArgLoadStmt>();
+      return arg && arg->arg_id == changed->first && !uses.users(arg).empty();
+    });
+  }
+
   // Materialize only the storage connected to this entry. Trees used by one
   // shader share a diagnostic domain, even when other entries use a subset.
   std::vector<std::vector<SNode *>> storage(const std::string &name) {
@@ -1356,8 +1415,13 @@ class UnifiedModule final : public aot::Module {
         if (arch_is_cpu(arch()))
           dispatch_extents.merge(cpu_dispatch_extents(kernel->ir->as<Block>()));
       }
+      std::set<int> forwarded;
       auto observe = [&](Stmt *stmt) {
-        if (auto *arg = stmt->cast<ArgLoadStmt>()) {
+        if (auto *store = stmt->cast<LocalStoreStmt>(); store && arch_is_cpu(arch())) {
+          auto *arg = store->val->cast<ArgLoadStmt>();
+          if (arg && !arg->is_ptr && arg->arg_id.size() == 1 && arg->ret_type == PrimitiveType::i32)
+            forwarded.insert(arg->arg_id.front());
+        } else if (auto *arg = stmt->cast<ArgLoadStmt>()) {
           if (!arg->is_ptr && arg->ret_type == PrimitiveType::i32)
             reads.insert(arg->arg_id);
         } else if (auto *extent = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
@@ -1404,6 +1468,11 @@ class UnifiedModule final : public aot::Module {
         else
           extent_cuts_.erase(name);
       }
+      if (arch_is_cpu(arch()) && directory_.is_immutable() && !cfg.debug &&
+          !needs_bound_device && absent.empty() && trees.empty() &&
+          kernel->autodiff_mode == AutodiffMode::kNone && !extent_cuts_.count(name) &&
+          !forwarded.empty())
+        forwarded_.emplace(name, std::move(forwarded));
       // Preserve lazy materialization even when all shape reads are
       // launch inputs or compared against live data.
       const bool defer = needs_bound_device || !reads.empty() ||
@@ -1463,6 +1532,7 @@ class UnifiedModule final : public aot::Module {
   std::vector<LLVM::SNodeTreeLayout> llvm_layouts_;
   std::atomic<bool> used_{false};
   std::map<std::string, std::set<std::vector<int>>> specialization_reads_;
+  std::map<std::string, std::set<int>> forwarded_;
   std::map<std::string, ExtentCuts> extent_cuts_;
   std::map<std::string, std::function<RuntimePaths()>> pending_grids_;
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;
