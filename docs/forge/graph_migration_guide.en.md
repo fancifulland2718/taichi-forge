@@ -217,22 +217,35 @@ chunk size and `lowering_mode="auto"`. Use `add_observed_graph` and
 `prepare_observed_graph` as above. No training run or second graph is needed.
 The ordinary payload and capture remain usable on their own.
 
-For one eligible flat CUDA loop (1–16 iterations, up to 64 condition and
-body dispatches across the budget), the exporter can also include a private
-payload plan with gated copies of the body and tail condition kernels. The
-standalone runtime prepares one extra frame per binding. All samples still
-use the original capture plan and slots. Fixed recipes, selected device
-range dispatches, borrowed runtimes and Vulkan keep their existing routes.
-An unsupported or out-of-memory alternate preparation leaves the original
-path available. Errors after submission propagate without replay.
+The same export accepts an ordered `Sequential` containing the loop. Keep
+the observation on the parent, for example between a solve and a kernel
+that publishes the result or clears temporary data. The planner visits
+sequence children in order. It treats each control region as a reader of
+all its inputs, including on zero-trip steps. A private scalar probe may
+be skipped only with matching dispatches, proven writes and no remaining
+reader. A current reader keeps the computation even with sampling off.
 
-Keep normal batch waits. The [same policy as JIT](graph_runtime_optimization.en.md)
+For one eligible CUDA loop (1–16 iterations, up to 64 condition and body
+dispatches across the budget), the exporter can include a private payload
+plan with gated copies of the body and tail condition kernels. The runtime
+prepares one extra payload frame. For pools of up to four slots it also
+records the capture with those entries once per slot. Both writers use the
+same output arrays, lease generation and release rules. The extra argument
+and scratch bytes count toward the pool totals. Larger pools keep the
+original capture schedule. Failure to prepare an alternate due to missing
+support or memory leaves its original route available. Submission errors
+propagate without replay. Fixed recipes, selected device range dispatches,
+borrowed runtimes and Vulkan keep their existing control routes.
+
+Keep normal batch waits. The [shared policy](graph_runtime_optimization.en.md)
 compares submission through completion for matching batches of 4–128 steps,
-including capture positions. Each invocation runs once. Waits on older
-tickets do not close the current batch. The comparison excludes later host
-consumption, so include readback and preparation when evaluating total cost.
-A masked graph schedules tasks even after early exit. Short jobs may finish
-sooner with the default `masked_execution=False`.
+including capture positions. With both capture routes prepared, standalone
+AOT also groups matching 1–3 step batches that capture every step until
+they cover at least 16 steps per measurement. Each invocation runs once.
+Waiting on an older ticket does not close the current batch. Consumer work
+between waits is excluded. Include readback and preparation when evaluating
+total cost. A masked graph schedules tasks even after early exit. Short jobs
+may finish sooner with the default `masked_execution=False`.
 
 To compare, export the frontier benchmark with and without `--compare`
 to separate directories. Consume each with `--schedule mixed --batches 120`.
@@ -240,6 +253,15 @@ Repeat with `--reverse` to prepare the hand control first. Use `--schedule shift
 for long, empty and mixed phases on the same binding. The `masked` benchmark
 case is hand unrolling with guarded kernels. The automatic alternative gates
 the full physical loop, preserving condition effects and its terminal predicate.
+
+Use `--batch-size 1 --period 1 --batches 1920` for immediate consumption.
+Export with `--workload solve --side 256` for a projected red-black solve
+with visible condition counts. Its three cases use the same loads and
+snapshot cadence. Consume with `--only auto`, `--only conditional` or
+`--only hand` in separate processes for isolated preparation times.
+For a known CUDA target, compare default bitcode with `--artifact cuda-cubin
+--sm 120` (replace 120 with the deployment capability). This requires
+ptxas and moves work to export. The binary has no implicit PTX fallback.
 
 ## Native graph boundary
 

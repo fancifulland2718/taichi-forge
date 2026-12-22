@@ -92,7 +92,7 @@ def publish(step: S, predicate: S, checks: S, count: S, history: V, x: X, center
     step[None] += 1
 
 
-def build(mode, size, loads, steps, budget):
+def build(mode, size, loads, steps, budget, *, observed=False):
     args = {}
 
     def port(name, n=None, dtype=ti.i32):
@@ -121,6 +121,8 @@ def build(mode, size, loads, steps, budget):
         solve.while_loop(cond, body, predicate=predicate, counter=count, control_inputs=(changed, checks),
                          carried_state=(x, changed), max_iterations=budget, masked_execution=mode == "auto")
     parent.append(solve)
+    if observed:
+        parent.observe(step, count, checks, predicate, name="solve")
     parent.dispatch(publish, step, predicate, checks, count, port("history", steps * 3), x,
                     port("centers", steps, ti.f32))
     graph = parent.compile()
