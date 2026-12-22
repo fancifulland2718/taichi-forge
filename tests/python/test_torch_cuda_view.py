@@ -279,3 +279,160 @@ def test_repeated_exports_share_torch_versions_but_not_tensor_metadata():
     _view(replacement).fill_(42)
     grad, = torch.autograd.grad(loss, u)
     torch.testing.assert_close(grad, saved)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_import_tracks_original_slice_and_version_across_rebinding():
+    torch = _torch()
+    data = torch.arange(48, dtype=torch.float32, device="cuda")
+    producer = data[8:32].view(4, 2, 3)
+    with ti.interop.from_external(producer, element_shape=(2, 3)) as view:
+        producer.set_(torch.zeros_like(producer))
+        ref = weakref.ref(producer)
+        del producer
+        gc.collect()
+        assert ref() is None
+        first = ti.interop.torch_cuda_view(view)
+        assert ti.interop.capabilities()["providers"]["torch_cuda"]["torch_dlpack_alias"]
+        assert first.data_ptr() == data[8:].data_ptr()
+        assert first.shape == (4, 2, 3)
+        first.set_(torch.ones_like(first))
+        with ti.interop.torch_cuda_access(view, data) as (second, original):
+            assert original is data
+            assert second.storage_offset() == 8
+            assert second.data_ptr() != first.data_ptr()
+            torch.testing.assert_close(second.flatten(), data[8:32])
+            w = torch.ones_like(second, requires_grad=True)
+            loss = (w * second).sum()
+            data.add_(1)
+        with pytest.raises(RuntimeError, match="version"):
+            torch.autograd.grad(loss, w)
+    with pytest.raises(RuntimeError, match="retired"):
+        ti.interop.torch_cuda_view(view)
+    torch.testing.assert_close(second.flatten(), data[8:32])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_import_does_not_reconstruct_foreign_aliases_or_transform_data():
+    torch = _torch()
+    data = torch.ones(32, device="cuda")
+
+    class Producer:
+        def __dlpack_device__(self):
+            return data.__dlpack_device__()
+
+        def __dlpack__(self, **kwargs):
+            return data.__dlpack__(**kwargs)
+
+    with ti.interop.from_dlpack(Producer()) as foreign:
+        with pytest.raises(TypeError, match="direct DLPack import"):
+            ti.interop.torch_cuda_view(foreign)
+    with pytest.raises(BufferError, match="compact"):
+        ti.interop.from_dlpack(data[::2])
+    with pytest.raises(ValueError, match="copy=False"):
+        ti.interop.from_dlpack(data, copy=True)
+    if hasattr(torch, "_neg_view"):
+        with pytest.raises(BufferError, match="untransformed"):
+            ti.interop.from_dlpack(torch._neg_view(data))
+    with pytest.raises((BufferError, RuntimeError)):
+        ti.interop.from_dlpack(data.requires_grad_())
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_import_rejects_resized_storage_before_access_or_submission():
+    torch = _torch()
+
+    @ti.kernel
+    def fill(dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] = 5
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(fill, ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "dst", ti.f32, ndim=1))
+    graph = builder.compile()
+    for mode in ("access", "raw", "bound", "kernel"):
+        data = torch.zeros(32, device="cuda")
+        with ti.interop.from_dlpack(data) as view:
+            args = {"dst": view}
+            bound = graph.bind(args)
+            graph.submit(bound).wait()
+            data.resize_(65536)
+            with pytest.raises(RuntimeError, match="storage changed"):
+                if mode == "access":
+                    with ti.interop.torch_cuda_access(view):
+                        pytest.fail("access to a stale address")
+                elif mode == "kernel":
+                    fill(view)
+                else:
+                    graph.submit(bound if mode == "bound" else args)
+            assert view.closed
+            with pytest.raises(RuntimeError, match="retired"):
+                graph.submit(bound)
+    graph.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_import_handoff_guards_saved_and_late_inputs_on_failure():
+    torch = _torch()
+
+    @ti.kernel
+    def clear(dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] = -1
+
+    worker = torch.cuda.Stream()
+    data = torch.full((32,), 3.0, device="cuda")
+    w = torch.ones_like(data, requires_grad=True)
+    with (
+        ti.interop.from_dlpack(data) as x,
+        ti.interop.from_dlpack(torch.full_like(data, 2)) as late,
+        ti.interop.from_dlpack(data) as alias,
+    ):
+        with torch.cuda.stream(worker), ti.interop.torch_cuda_access(x) as (features,):
+            with ti.interop.torch_cuda_saved_values() as saves:
+                out = features * w
+        x.close()
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            clear(alias)
+        with pytest.raises(LookupError, match="partial"):
+            with torch.cuda.stream(worker), saves.consume(reads=(late,)):
+                torch.cuda._sleep(1000000)
+                (grad,) = torch.autograd.grad(out, w, ti.interop.torch_cuda_view(late))
+                for target in (alias, late):
+                    with pytest.raises(RuntimeError, match="saved for backward"):
+                        clear(target)
+                raise LookupError("partial")
+        clear(alias)
+        clear(late)
+        torch.testing.assert_close(grad, torch.full_like(data, 6))
+        torch.testing.assert_close(data, torch.full_like(data, -1))
+        w = torch.ones_like(data, requires_grad=True)
+        with ti.interop.torch_cuda_access(alias) as (features,):
+            with ti.interop.torch_cuda_saved_values(snapshot=(alias,)) as copied:
+                out = (features * w).sum()
+        assert copied.snapshot_bytes == data.nbytes
+        data.fill_(9)
+        torch.testing.assert_close(torch.autograd.grad(out, w)[0], torch.full_like(data, -1))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_torch_import_pipeline_and_reset_use_the_same_allocation():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    data = torch.full((32,), 2.0, device="cuda")
+    source = ti.interop.from_dlpack(data)
+    old = ti.interop.torch_cuda_view(source)
+    data.set_(torch.zeros_like(data))
+    with ti.interop.from_dlpack(data) as target:
+        with ti.interop.torch_cuda_pipeline() as pipe:
+            with torch.cuda.stream(worker):
+                squared = pipe.apply(torch.square, source)
+            with pipe.access(reads=(squared,), writes=(target,)) as (x, y):
+                y.copy_(x)
+        torch.testing.assert_close(data, torch.full_like(data, 4))
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    with pytest.raises(RuntimeError, match="another runtime"):
+        ti.interop.torch_cuda_view(source)
+    torch.testing.assert_close(old, torch.full_like(data, 2))
+    source.close()

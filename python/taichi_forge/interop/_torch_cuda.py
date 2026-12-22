@@ -13,9 +13,11 @@ from taichi_forge.lang.matrix import MatrixNdarray, MatrixType, VectorNdarray
 from taichi_forge.types import ndarray_type, primitive_types, template
 from taichi_forge.types.utils import is_signed
 
+from ._dlpack import ExternalDenseView
 from ._vulkan_cuda import current_cuda_device_uuid
 
 _DENSE_ARRAYS = (ScalarNdarray, VectorNdarray, MatrixNdarray)
+_ACCESS_ARRAYS = _DENSE_ARRAYS + (ExternalDenseView,)
 
 
 @lru_cache(maxsize=1)
@@ -50,6 +52,7 @@ def capabilities():
         "scoped_byte_dependencies": True,
         "saved_values": True,
         "forge_ndarray_export": _can_export(),
+        "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
     }
 
@@ -86,7 +89,7 @@ def _handoff(source, target):
 
 
 def torch_cuda_view(array):
-    """Prepare a zero-copy Torch alias of an ordinary Forge CUDA ndarray.
+    """Alias a Forge CUDA ndarray or a direct Torch CUDA DLPack import.
 
     The alias pins the original allocation, including across runtime reset.
     Prepare once and reuse. Creation does not transfer stream ownership.
@@ -99,6 +102,16 @@ def torch_cuda_view(array):
 
 
 def _export(array, prog, device, torch):
+    if isinstance(array, ExternalDenseView):
+        if array._runtime_prog is not prog:
+            raise RuntimeError("DLPack view belongs to another runtime")
+        array._check_graph_live()
+        if array._torch_import is None:
+            raise TypeError("Expected a direct DLPack import of a Torch CUDA tensor")
+        base = array._torch_import[0]
+        if base.device != device:
+            raise ValueError(f"Expected Torch tensors on {device}")
+        return base.detach()
     if not _can_export():
         raise RuntimeError("The installed Forge extension lacks CUDA ndarray export")
     if not isinstance(array, _DENSE_ARRAYS):
@@ -126,7 +139,7 @@ def _resolve_arrays(values, prog, device, torch):
     # Torch-only calls. Never cache an alias across a storage replacement.
     converted = None
     for i, value in enumerate(values):
-        if isinstance(value, _DENSE_ARRAYS):
+        if isinstance(value, _ACCESS_ARRAYS):
             if converted is None:
                 converted = list(values)
             converted[i] = _export(value, prog, device, torch)
@@ -143,7 +156,7 @@ def _check_dense(array):
 def torch_cuda_access(*tensors):
     """Order a Torch operation between ordinary Forge CUDA submissions.
 
-    With any Forge ndarray, yield the corresponding Torch tensors in
+    With any Forge ndarray or Torch import, yield the corresponding Torch tensors in
     argument order. Torch-only scopes yield None. Enqueue all external work
     on the current Torch stream inside the scope. On exit the Forge default
     stream waits for that work, including on exceptions. No host wait.
@@ -172,7 +185,7 @@ def torch_cuda_saved_values(*, snapshot=()):
     import torch
 
     prog, device, _, _ = _streams()
-    if isinstance(snapshot, (torch.Tensor, Ndarray)):
+    if isinstance(snapshot, (torch.Tensor, Ndarray, ExternalDenseView)):
         raise TypeError("Pass a sequence of snapshot buffers")
     buffers = _resolve_arrays(tuple(snapshot), prog, device, torch)
     targets = []
@@ -421,7 +434,7 @@ class _TorchCudaPipeline:
 
     @contextmanager
     def access(self, *, reads=(), writes=()):
-        """Declare in-place uses as writes. With any Forge ndarray, yield
+        """Declare in-place uses as writes. With a Forge ndarray or Torch import, yield
         all resolved Torch tensors in reads-then-writes order.
         """
         with self._access(reads, writes) as (_, _, resolved):
@@ -466,7 +479,8 @@ class _TorchCudaPipeline:
 
         with self._submission():
             # tuple(ndarray) would fall back to host-side indexed reads.
-            if isinstance(reads, (torch.Tensor, Ndarray)) or isinstance(writes, (torch.Tensor, Ndarray)):
+            single = (torch.Tensor, Ndarray, ExternalDenseView)
+            if isinstance(reads, single) or isinstance(writes, single):
                 raise TypeError("Pass a sequence of tensors, even for one tensor")
             reads, writes = tuple(reads), tuple(writes)
             if not reads and not writes:
