@@ -304,6 +304,45 @@ with torch.cuda.stream(stream):
 - 保护覆盖普通 CUDA 内核的直接数组参数、严格批次、导出数组的常用写入方法及 `pipe.access(writes=...)`。无法证明只读的重叠参数会被拒绝。无法确认地址的受管外部视图也可能被保守拒绝。Torch 原位修改仍检查版本，独立指针别名和第三方写入可能绕过保护。请在提交前声明所有可能写入的缓冲区，或显式快照。声明本身不能证明其他执行队列已经完成。
 - 限单设备、单提交线程的普通 CUDA 操作。此功能占用 Torch 的 `saved_tensors_hooks`，只支持稠密 strided 张量。不要与其他保存钩子、重算、图捕获或运行时重置混用。仅包住会保存共享数据的部分可降低开销。用 `python benchmarks/torch_cuda_saved.py` 对照手写事件、两种交接与提前覆盖的复制成本。
 
+### 扩容后何时清理旧的 CUDA 工作区
+
+查询 Torch CUDA 提供方的 `retirements`。工作区扩容时，其他流可能还在读取旧分配。确认不会再提交新访问后，可以让限量队列保留旧对象，在已声明的最后访问完成后执行主机清理。无法确认所有访问时，保留原有的同步关闭路径。
+
+```python
+class Scratch:
+    def __init__(self, size):
+        self.array = ti.ndarray(ti.i32, size)
+        self.view = ti.interop.torch_cuda_view(self.array)
+
+    def close(self):
+        self.array = self.view = None
+
+
+reader = torch.cuda.Stream()
+with torch.cuda.stream(torch.cuda.default_stream()):
+    with ti.interop.torch_cuda_retirements(limit=4) as queue:
+        scratch = Scratch(1024)
+        scratch.view.fill_(7)
+        reader.wait_stream(torch.cuda.current_stream())
+        try:
+            with torch.cuda.stream(reader):
+                total = scratch.view.sum()
+            queue.defer(scratch.close, streams=(reader,))
+        except BaseException:
+            reader.synchronize()
+            raise
+        del scratch
+    assert total.item() == 7168
+    assert queue.pending == 0
+```
+
+- 先让读者等到生产完成。最后一次提交后，传入能持有旧对象的绑定方法或闭包。队列在 Forge 默认流、调用时的当前流和 `streams` 中列出的其他流上记录事件，同一流只记录一次。之后提交的工作不在这些事件的覆盖范围内。示例在失败时仍持有输入，并局部等待读者。若无法确认完成，应保留受影响的资源，恢复前停止使用。
+- 只有 `defer` 正常返回才转交清理责任。若抛错，包括清理更早条目时报错，本次候选对象仍由调用者管理，不得提前释放。若保留图或其他模块将来还会提交访问，就不能交给队列。租约归还本身不能证明设备已完成。队列不会检查张量别名或修复部分写入的工作区。
+- 仅限同设备、同提交线程。独立回调在 Forge 默认流为当前流时执行，顺序可能与提交顺序不同，不能重入队列。默认最多保留八个已接管的回调，按条目计数，未限制字节数。队列满时先查询，仍满才等最早一项。`collect()` 不等待事件，执行就绪回调并返回数量，回调自身可能阻塞。`drain()` 等待全部条目，退出作用域时也会执行，含异常退出。
+- 若事件检查失败，相关回调留在队列中。应保留队列，在恢复后、重置运行时前重试 `drain()`。已经执行过的回调即使抛错也不会重放。排空时会尝试其余条目再传播首个异常。`pending` 统计待清理条目。`capacity_waits` 和 `drain_waits` 分别统计队满及排空时尝试同步事件的次数，包含失败，不额外查询。它们不表示等待时长、分配器复用或物理回收。
+
+运行 `python benchmarks/torch_cuda_retirements.py`，分别用 `--limit 1` 和 `--limit 4`，对照默认延迟与 `--cycles 0`。计时包含最后排空，清零旧缓冲区后核对读者算出的和。
+
 ### 让自定义算子的工作区随反向保存值释放
 
 查询 Torch CUDA 提供方的 `saved_workspace`。自定义 `torch.autograd.Function` 每次前向可能借用一个计划或原生工作槽。将强引用直接放在 `ctx` 上，会让保留的损失张量继续占用槽位。在第一次反向时交还，又会破坏保留图上的重复求导。可以把工作区的租约交给 Torch 的保存机制管理。下面用调用期间保持不变的权重演示。

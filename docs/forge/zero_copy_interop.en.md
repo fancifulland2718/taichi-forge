@@ -476,6 +476,75 @@ with torch.cuda.stream(stream):
   to compare explicit events, immediate and staged ordering, and copy costs
   for early overwrite.
 
+### Retiring a replaced CUDA workspace
+
+Look for `retirements` in the Torch CUDA capabilities. When a workspace
+grows, a reader may still be using the previous allocation. If no future
+submission will touch it, a bounded queue can hold the owner and run its
+host cleanup after the last declared uses. Keep the existing synchronized
+close path when those uses are unknown.
+
+```python
+class Scratch:
+    def __init__(self, size):
+        self.array = ti.ndarray(ti.i32, size)
+        self.view = ti.interop.torch_cuda_view(self.array)
+
+    def close(self):
+        self.array = self.view = None
+
+
+reader = torch.cuda.Stream()
+with torch.cuda.stream(torch.cuda.default_stream()):
+    with ti.interop.torch_cuda_retirements(limit=4) as queue:
+        scratch = Scratch(1024)
+        scratch.view.fill_(7)
+        reader.wait_stream(torch.cuda.current_stream())
+        try:
+            with torch.cuda.stream(reader):
+                total = scratch.view.sum()
+            queue.defer(scratch.close, streams=(reader,))
+        except BaseException:
+            reader.synchronize()
+            raise
+        del scratch
+    assert total.item() == 7168
+    assert queue.pending == 0
+```
+
+- Order each reader after its producer. After the final submissions, pass
+  a bound method or a closure that holds the old owner. The queue records
+  events on the Forge default stream, the current stream and any extra
+  streams in `streams`, once per distinct stream. Later work is outside
+  these events. The example waits locally on error while it still owns
+  the input. If completion cannot be established, retain the affected
+  resources and stop using them until recovery.
+- `defer` transfers responsibility only on successful return. If it raises
+  (including during an older cleanup), keep the new candidate under caller
+  ownership. Do not close it early. Never retire a workspace that a saved
+  graph or another module can submit again. A released lease alone does
+  not establish GPU completion. This queue does not check tensor aliases
+  or repair a partially written workspace.
+- Use independent callbacks on one submitting thread and device. A callback
+  runs with the Forge default stream current and may run before earlier
+  callbacks. It must not reenter the queue. The default limit is eight
+  accepted callbacks, regardless of allocation size. At capacity the queue
+  polls and, only if still full, waits for the oldest entry. `collect()`
+  runs ready callbacks without waiting on events and returns their count.
+  A callback can itself block. `drain()` waits for all entries and also
+  runs on exit, including exceptions.
+- An event failure leaves its callback pending. Keep the queue and retry
+  `drain()` after recovery, before runtime reset. An invoked callback is
+  never repeated, even on failure. Drain attempts the other entries
+  before propagating the first failure. `pending` counts queued callbacks.
+  `capacity_waits` and `drain_waits` count attempted event synchronizations,
+  including failures, without additional probes. None measures elapsed
+  time, allocator reuse or physical release.
+
+Run `python benchmarks/torch_cuda_retirements.py` with `--limit 1` or
+`--limit 4`, with and without `--cycles 0`. The comparison includes the
+final drain and checks the readers' sums after the old buffers are cleared.
+
 ### Keeping an opaque workspace until the last backward
 
 Check `saved_workspace` in the Torch CUDA provider capabilities. A custom
