@@ -183,6 +183,21 @@ either owner retires the transfer. Existing prepared calls on the other
 instance remain bound. With an independent execution domain, pass the same
 `execution_domain` to both instances’ calls and the transfer.
 
+After publication, a failure in `old.close()` is a cleanup failure. The old
+instance can already have lost some of its storage. Stop further replacements,
+keep the new owner and retain the old instance itself for cleanup. If the
+runtime remains usable and the error is recoverable, retry `old.close()`.
+Only clear the pending owner after success. An outer wrapper that marks
+itself closed before cleanup may skip the unfinished work on a second call.
+Do not reuse old aliases, resubmit a retired call or repeat the migration.
+A completed transfer ticket alone does not prove successful retirement.
+
+An ordinary close can wait for unrelated work even after a successful copy.
+Separate runtime objects can narrow the scope of host transfers but do not
+guarantee independent device teardown. If testing separate processes, give
+each its own runtime and storage. Measure startup, memory, communication and
+completion of both workloads, including cleanup.
+
 For repeated snapshots, keep one prepared copy for each source and
 destination pair while the selected fields and bindings stay fixed. Submit
 each copy again after updating the source. On the ordinary queue, submit

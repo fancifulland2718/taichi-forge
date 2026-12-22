@@ -1595,6 +1595,77 @@ def test_component_retires_owned_memory_in_one_batch_and_retries(tmp_path, monke
             assert _x(peer) == (2, 2, 2, 0, 0, 0, 0)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_retry_old_owner_after_publishing_component_copy(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        enter = stack.enter_context
+        runtime = enter(Runtime("cuda" if ti.cfg.arch == ti.cuda else "cpu"))
+        code = enter(runtime.load_module(_export(tmp_path))).component("step")
+        current = enter(_instance(code, 9, 3))
+        reader = enter(_instance(code, 7, 3))
+        advance = enter(current.prepare(values=dict(gravity=[2, 3, 4])))
+        advance.initialize()
+        baseline = set(runtime._resources)
+
+        for failure in ("prepared", "member", "root"):
+            with ExitStack() as scope:
+                old = scope.enter_context(_instance(code, 7, 3))
+                alias = old.resource("alias_x")
+                writer = scope.enter_context(old.prepare(values=dict(gravity=[2, 3, 4])))
+                writer.run()
+                snapshot = scope.enter_context(reader.prepare_copy_from(old, ["alias_x"]))
+                saved = scope.enter_context(snapshot.submit())
+                with current.prepare_copy_from(old, ["x"]) as transfer:
+                    with transfer.submit() as completion:
+                        completion.wait()
+
+                # The candidate is published. A second consumer still holds
+                # its ticket and the old owner has several live bindings.
+                roots = {group._memory._handle for group in old._groups.values()}
+                members = {array._memory._handle for array in old._resources.values()}
+                destroyed = set()
+                injected = False
+                destroy = runtime._destroy_resource
+
+                def interrupt(kind, handle):
+                    nonlocal injected
+                    if handle is not None:
+                        assert (kind, handle) not in destroyed
+                        stage = "root" if handle in roots else "member"
+                        if kind == "prepared":
+                            stage = "prepared"
+                        partial = any(k == "memory" for k, _ in destroyed)
+                        if not injected and stage == failure and (stage != "member" or partial):
+                            injected = True
+                            raise RuntimeError("interrupted retirement")
+                        destroyed.add((kind, handle))
+                    destroy(kind, handle)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(runtime, "_destroy_resource", interrupt)
+                    with pytest.raises(RuntimeError, match="interrupted retirement"):
+                        old.close()
+                    for call in (writer, snapshot):
+                        with pytest.raises(RuntimeError, match="closed"):
+                            call.submit()
+                    with pytest.raises(RuntimeError, match="closed"):
+                        old.resource("x")
+                    # Retry must not revoke the published bindings, replay
+                    # the copy or consume the saved ticket.
+                    advance.run()
+                    old.close()
+                    old.close()
+                assert {h for k, h in destroyed if k == "memory"} == roots | members
+                saved.wait()
+                assert set(runtime._resources) == baseline
+                with pytest.raises(RuntimeError, match="closed"):
+                    alias.read()
+                assert _x(reader) == (2,) * 3 + (0,) * 4
+                assert _x(current) == (4,) * 3 + (0,) * 6
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_component_domain_bindings_retire_without_holding_runtime_lock(tmp_path):
     path = _export(tmp_path)
