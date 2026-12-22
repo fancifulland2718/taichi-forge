@@ -474,7 +474,7 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
 
     if not m["entries"]:
         raise ValueError("Update removed all public kernels")
-    if not removed and not part.index["entries"]:
+    if not removed and not part.index["entries"] and not part.value_edits:
         # A pure Host projection leaves all numerical units and their
         # implementations intact. No archive decode or recompression.
         shutil.copyfile(old.path / "code.tcm", out / "code.tcm")

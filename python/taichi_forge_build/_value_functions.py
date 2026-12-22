@@ -189,7 +189,6 @@ def compile_values(request, table):
 def publish_values(baseline, stage, table, compiled, source_root, *, install_routes=None, modules=None):
     from taichi_forge.aot._unified_package import _CompressedMembers, _bytes, _write_member, _write_table
     from ._digests import file_digest
-    from ._host_arguments import _source_digest
 
     stage.mkdir()
     for p in baseline.iterdir():
@@ -219,25 +218,27 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
             changed.add("value_routes.json")
         implementations = {} if first_routes else json.loads(src.read("value_implementations.json"))
         members = _CompressedMembers(src)
-        units = {}
-        for name, variants in compiled.items():
-            selected = implementations.setdefault(name, {})
-            for abi, body in variants.items():
-                digest = hashlib.sha256(body).hexdigest()
-                if table[name][abi] == [digest]:
-                    selected.pop(abi, None)
-                else:
-                    selected[abi] = digest
-                    units[digest] = body
-            if not selected:
-                del implementations[name]
+        units = select_implementations(table, compiled, implementations)
+        # Keep the contract index in the same trailing position as a full
+        # link, including when the final override is removed.
+        changed.add("entry_imports.json")
         members.copy_retained(dst, (name for name in src.namelist()
                                     if name not in changed and not name.startswith("value_functions/")))
         write_implementations(dst, members, implementations, units)
+        members.copy_to(dst, "entry_imports.json")
     from ._indexed import apply_updates, build_metadata, metadata_updates
 
     doc = json.loads((baseline / "package.json").read_bytes())
     base = build_metadata(baseline, doc)
+    refresh_sources(base, source_root, compiled, modules)
+    doc["tcm_sha256"] = file_digest(stage / "code.tcm")
+    apply_updates(stage, metadata_updates(doc, base))
+    return doc
+
+
+def refresh_sources(base, source_root, compiled, modules=None):
+    from ._host_arguments import _source_digest
+
     for module in modules or {name.rpartition(".")[0] for name in compiled}:
         dependency = base["dependencies"]["missing_modules"].get(module)
         relative = dependency["path"] if dependency else Path(*module.split(".")).with_suffix(".py")
@@ -246,9 +247,45 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
             base["sources"][module] = _source_digest(raw)
         if dependency is not None:
             dependency["sha256"] = hashlib.sha256(raw).hexdigest()
-    doc["tcm_sha256"] = file_digest(stage / "code.tcm")
-    apply_updates(stage, metadata_updates(doc, base))
-    return doc
+
+
+def select_implementations(table, compiled, implementations):
+    """Select overrides against the live call sites and drop redundant bodies."""
+    units = {}
+    for name, variants in compiled.items():
+        selected = implementations.setdefault(name, {})
+        for abi, body in variants.items():
+            digest = hashlib.sha256(body).hexdigest()
+            if table[name][abi] == [digest]:
+                selected.pop(abi, None)
+            else:
+                selected[abi] = digest
+                units[digest] = body
+        if not selected:
+            del implementations[name]
+    return units
+
+
+class ValueEdits:
+    """Functions compiled independently of a simultaneous entry replacement."""
+
+    def __init__(self, source, compiled, exclusions):
+        self.source = source
+        self.compiled = compiled
+        self.exclusions = set(exclusions)
+
+    def bind(self, manifest, table, implementations):
+        from ._numerical_slice import NeedsCallerBuild
+
+        # Replaced entries may have introduced a new ABI, eliminated the
+        # last use, or made some uses ineligible for independent updates.
+        used = {}
+        for name, bodies in self.compiled.items():
+            if name in self.exclusions or name not in table or table[name].keys() - bodies.keys():
+                raise NeedsCallerBuild("Value function coverage changed in the rebuilt callers")
+            used[name] = {abi: bodies[abi] for abi in table[name]}
+        refresh_sources(manifest, self.source, used)
+        return select_implementations(table, used, implementations)
 
 
 def write_implementations(archive, previous, implementations, fresh):

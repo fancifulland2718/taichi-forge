@@ -32,6 +32,8 @@ def write_linked_manifest(view, manifest, out):
 
 
 class View:
+    value_edits = None
+
     def __init__(self, path, archive, *, editable=False):
         self.path = path
         self.library = IndexedLibrary(path)
@@ -454,8 +456,12 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             source = current_deps if symbol in new_symbols else deps
             if symbol in source["imports"]:
                 imports[unit] = source["imports"][symbol]
+        fresh = {}
+        if part.value_edits:
+            fresh = part.value_edits.bind(manifest, getattr(part, "linked_value_types", {}), implementations)
         linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings,
-                              value_routes=routes, implementations=implementations, root_imports=imports, entry_imports=contract_imports)
+                              value_routes=routes, implementations=implementations, fresh_values=fresh,
+                              root_imports=imports, entry_imports=contract_imports)
 
 
 def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=(), additions=()):

@@ -15,6 +15,10 @@ class SliceUnavailable(ValueError):
     """The selected declarations cannot be linked against this baseline."""
 
 
+class NeedsCallerBuild(SliceUnavailable):
+    """Retry the ordinary affected-entry action against the original baseline."""
+
+
 class HostDeclarationQueries:
     """Results of successful Host queries on the same ordered declaration scope."""
 

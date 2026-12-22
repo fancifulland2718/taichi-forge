@@ -539,7 +539,8 @@ class _CompressedMembers:
 
 
 def _write_library(archive, baseline, roots, records, directory, manifest, *, value_bindings=(),
-                   value_routes=None, implementations=None, root_imports=None, entry_imports=None):
+                   value_routes=None, implementations=None, fresh_values=None,
+                   root_imports=None, entry_imports=None):
     """Link logical records and numerical units in the same order for full and partial builds."""
     members = {}
     written = set()
@@ -577,7 +578,7 @@ def _write_library(archive, baseline, roots, records, directory, manifest, *, va
     _write_table(archive, "unified_llvm.json", _bytes(index))
     if value_routes:
         from taichi_forge_build._value_functions import write_implementations
-        write_implementations(archive, baseline, implementations or {}, {})
+        write_implementations(archive, baseline, implementations or {}, fresh_values or {})
     if entry_imports:
         _write_entry_imports(archive, roots, members, entry_imports)
 

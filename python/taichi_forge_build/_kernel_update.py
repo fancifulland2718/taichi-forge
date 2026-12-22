@@ -12,7 +12,7 @@ from taichi_forge_runtime.aot._package_manifest import entry_dependencies, entry
 
 from . import _root_update
 from ._helper_relink import affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper
-from ._numerical_slice import SliceUnavailable
+from ._numerical_slice import NeedsCallerBuild, SliceUnavailable
 from ._sealed_callers import SealedCallers
 from ._unified_relink import (
     View, _same_array_slots, dependency_index, encoded, link_replacements, load_dependency_rows,
@@ -125,16 +125,12 @@ def _check_other_bindings(view, symbols, handled_tables):
             raise ValueError("Unsupported native symbol reference in " + name)
 
 
-class _NeedsCallerBuild(SliceUnavailable):
-    """Retry the ordinary affected-entry action against the original baseline."""
-
-
 def _retry_with_callers(exc_type, error, traceback):
     from taichi_forge.aot._package import PackageExportError
 
     if (isinstance(error, (AttributeError, KeyError, TypeError, ValueError, BadZipFile))
             and not isinstance(error, PackageExportError)):
-        raise _NeedsCallerBuild(str(error)) from error
+        raise NeedsCallerBuild(str(error)) from error
 
 
 def _publish_functions(work, request, state, table, compiled, log, *, routes=None, modules=None):
@@ -210,7 +206,7 @@ def rebuild(work, request, recovery):
             return True
     standalone = {}
     if (not changes and table.keys() & set(helpers) and not request.get("structural") and request.get("body_only", True)):
-        from ._value_functions import compile_values, publish_values
+        from ._value_functions import ValueEdits, compile_values
         sys.path.insert(0, str(source))
         standalone = compile_values(request, table)
         helpers = sorted(set(helpers) - standalone.keys())
@@ -488,6 +484,8 @@ def rebuild(work, request, recovery):
                                      if old.index["version"] != 4 else set())
             if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
                 return False
+            if standalone:
+                part.value_edits = ValueEdits(source, standalone, partial_state.get("value_exclusions", ()))
             stage = work / "complete"
             stage.mkdir()
             if dispatch and not (structural or family_root):
@@ -556,6 +554,8 @@ def rebuild(work, request, recovery):
                 try:
                     file_manifest, removed_symbols = _root_update.link(
                         old, part, structural or family_root, report, ownership, deps, current_deps, stage, family_definitions)
+                except NeedsCallerBuild:
+                    raise
                 except ValueError as error:
                     if family_root:
                         raise SliceUnavailable(str(error)) from error
@@ -647,18 +647,6 @@ def rebuild(work, request, recovery):
     state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection),
                  tcm_sha256=file_manifest["tcm_sha256"])
     if standalone:
-        # Rebuilt callers may already refer to the new helper or use a new ABI.
-        # Apply the prepared implementations to the remaining typed bindings.
-        linked_table = state["value_types"]
-        if any(name not in linked_table or set(linked_table[name]) - bodies.keys()
-               for name, bodies in standalone.items()):
-            raise _NeedsCallerBuild("Value function coverage changed in the rebuilt callers")
-        next_stage = work / "bound"
-        used = {name: {abi: bodies[abi] for abi in linked_table[name]} for name, bodies in standalone.items()}
-        file_manifest = publish_values(stage, next_stage, linked_table, used, source)
-        stage.rename(work / "unbound")
-        next_stage.rename(stage)
-        state["tcm_sha256"] = file_manifest["tcm_sha256"]
         state["produce"]["standalone_value_functions"] = sorted(standalone)
         state["produce"]["value_function_emissions"] = sum(len(variants) for variants in standalone.values())
     state.pop("host_queries", None)
@@ -692,4 +680,4 @@ if __name__ == "__main__":
         log = build_log("incremental")
         if log:
             log.write(str(error))
-        sys.exit(5 if isinstance(error, _NeedsCallerBuild) else 4 if isinstance(error, SliceUnavailable) else 3)
+        sys.exit(5 if isinstance(error, NeedsCallerBuild) else 4 if isinstance(error, SliceUnavailable) else 3)

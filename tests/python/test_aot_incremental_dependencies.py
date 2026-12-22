@@ -369,6 +369,82 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
     assert selected["edited"] == selected["clean"] == {digest}
 
 
+def test_mixed_edit_restores_the_library_after_history_eviction(tmp_path, monkeypatch):
+    import zipfile
+
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
+
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    helper = src / "blend_math.py"
+    peer = src / "blend_peer.py"
+    names = ("blend_first", "blend_second", peer.stem)
+    for factor, module in enumerate(names[:2], 1):
+        (src / (module + ".py")).write_text(
+            "import taichi_forge as ti\nfrom blend_math import adjust\n"
+            "@ti.kernel\ndef run(x: ti.i32) -> ti.i32:\n"
+            f"    return adjust(x) * {factor}\n"
+        )
+
+    def inventory(directory):
+        return {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
+    # Return to the original via a real kernel + helper rebuild. A retained
+    # output hit would hide any dependence on intermediate archive order.
+    previous = None
+    for i, (offset, delta) in enumerate(((1, 1), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (1, 1))):
+        helper.write_text("import taichi_forge as ti\n@ti.func\ndef adjust(x):\n"
+                          f"    return x + {offset}\n")
+        peer.write_text("import taichi_forge as ti\n@ti.kernel\ndef run(x: ti.i32) -> ti.i32:\n"
+                        f"    return x - {delta}\n")
+        recipe = FrozenBuildCache(cache / "frozen", inputs=[src], toolchain=[], settings="blend",
+                                  unified_library=(src, cache))
+        output = tmp_path / str(i)
+        try:
+            modules = [importlib.import_module(name) for name in names]
+            ti.aot.export_package(modules, output, arch=["x64"], source_root=src, files_only=True,
+                                  artifact_format="unified-bc-library", build_cache=recipe)
+        finally:
+            for name in (*names, helper.stem):
+                sys.modules.pop(name, None)
+        library = open_indexed_library(output)
+        with zipfile.ZipFile(output / "code.tcm") as archive:
+            assert archive.namelist()[-2:] == ["value_implementations.json", "entry_imports.json"]
+        users = library.consumers("blend_math.adjust")
+        if previous is None:
+            original, callers = inventory(output), users
+            previous = output
+            continue
+        assert users == callers
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["standalone_value_functions"] == ["blend_math.adjust"]
+        assert stats["value_function_emissions"] == 1
+        assert stats["unified_root_emissions"] == int(i in (1, 6))
+        packet = tmp_path / f"{i}.upd"
+        installed = tmp_path / f"installed-{i}"
+        library.write_update(previous, packet)
+        open_indexed_library(previous).apply_update(packet, installed)
+        assert inventory(installed) == inventory(output)
+        with Runtime("cpu") as runtime, load_package(runtime, installed) as package:
+            assert [package.module(name).run(8) for name in names] == [
+                8 + offset, 2 * (8 + offset), 8 - delta]
+        previous = installed
+    assert inventory(previous) == original
+
+
+def test_mixed_edit_requires_complete_post_link_coverage(tmp_path):
+    from taichi_forge_build._numerical_slice import NeedsCallerBuild
+    from taichi_forge_build._value_functions import ValueEdits
+
+    compiled = {"ops.add": {"i32": b"body"}}
+    for table, excluded in (({}, ()), ({"ops.add": {"i64": []}}, ()), (compiled, ["ops.add"])):
+        with pytest.raises(NeedsCallerBuild):
+            ValueEdits(tmp_path, compiled, excluded).bind({}, table, {})
+
+
 def test_cross_module_import_relinks_only_the_changed_caller(tmp_path, monkeypatch):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
