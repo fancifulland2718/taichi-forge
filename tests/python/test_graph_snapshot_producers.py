@@ -475,3 +475,63 @@ def test_busy_display_retains_nonoptional_storage_and_explicit_lanes():
         assert fence.waits == 1
         assert graph.execution_stats().memory.workspace_lane_acquisitions == 1
         graph.close()
+
+
+@pytest.mark.parametrize("reader", ["display", "first", "last", "accumulate", "previous"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_reused_snapshot_scalar_across_plain_writes(monkeypatch, reader):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    b = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    other = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "other", ti.i32, ndim=1)
+    result = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.i32, ndim=0)
+    total = b.private_ndarray("total", ti.i32, ())
+    b.dispatch(_increment, x)
+    if reader == "previous":
+        b.observe(total, name="previous")
+    b.dispatch(_reset_sum, x, total)
+    b.observe(total, name="first")
+    if reader == "first":
+        b.dispatch(_read, total, result)
+    b.dispatch(_increment, other)
+    b.dispatch(_accumulate if reader == "accumulate" else _reset_sum, x, total)
+    b.observe(total, name="last")
+    if reader == "last":
+        b.dispatch(_read, total, result)
+    b.dispatch(_increment, x)
+    g = b.compile()
+    assert g._optional_snapshot_workspace == (reader == "display")
+    g._instance._fixed_runtime_args["total"].fill(11)
+    data = dict(x=ti.ndarray(ti.i32, shape=4), other=ti.ndarray(ti.i32, shape=4))
+    if reader in ("first", "last"):
+        data["result"] = ti.ndarray(ti.i32, shape=())
+    data["x"].fill(0)
+    data["other"].fill(0)
+    previous = 11
+    value = 0
+    held = []
+    for i in range(8):
+        # A distinct argument can update the sampled array between counts.
+        alias = i % 3 != 0
+        args = dict(data, other=data["x"]) if alias else data
+        capture = i in (0, 1, 3, 6)
+        ticket = g.submit(g.bind(args) if i % 2 else args, observations=capture)
+        ticket.wait()
+        first = 4 * (value + 1)
+        last = first + 4 * alias + (first if reader == "accumulate" else 0)
+        value += 2 + alias
+        assert data["x"][0] == value
+        if "result" in data:
+            assert data["result"][None] == (first if reader == "first" else last)
+        if capture:
+            expected = dict(first=dict(total=first), last=dict(total=last))
+            if reader == "previous":
+                expected["previous"] = dict(total=previous)
+            held.append((ticket, expected))
+        else:
+            skips = {"display": 2, "first": 1, "last": 1}.get(reader, 0)
+            assert g._graph_stats[0]["snapshot_producer_skips"] == skips
+        previous = last
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected

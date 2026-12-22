@@ -4,6 +4,7 @@ Observe the same threshold on the persistent field before and after a
 conditional commit. Reuse a single count scalar. --reader requires one
 of these counts in device history even when no display was requested.
 Pass multiple modes for randomly interleaved steady-state measurements.
+The _single modes keep the same hand kernels in one graph with private scratch.
 Use one mode per fresh process when comparing setup and first use.
 """
 import argparse
@@ -24,7 +25,9 @@ class Case:
         self.label = label
         self.idle = None
         manual = label in ("pair", "hand", "guarded", "block")
-        mode = label if manual and label != "pair" else "direct"
+        mode = label.removesuffix("_single")
+        if mode not in ("hand", "guarded", "block"):
+            mode = "direct"
         params = (mode, a.size, loads, steps, a.budget)
         options = dict(reader=a.reader, public_count=manual and bool(a.reader))
         start = perf_counter_ns()
@@ -111,7 +114,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("vulkan", "cuda"), default="vulkan")
     p.add_argument("--modes", nargs="+", default=["direct"],
-                   choices=("direct", "retained", "late", "pair", "hand", "guarded", "block"))
+                   choices=("direct", "retained", "late", "pair", "hand", "guarded", "block",
+                            "hand_single", "guarded_single", "block_single"))
     p.add_argument("--reader", choices=("before", "after"))
     p.add_argument("--size", type=int, default=4096)
     p.add_argument("--budget", type=int, default=6)
@@ -123,7 +127,7 @@ def main():
     a = p.parse_args()
     if min(a.size, a.budget, a.samples, a.rounds) <= 0 or a.size % 2:
         p.error("use an even size and positive counts")
-    if "block" in a.modes and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
+    if {"block", "block_single"}.intersection(a.modes) and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
         p.error("block requires a single full CUDA block")
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
     loads = np.array([-1, 1, 4096, 2.0 ** -10, 0, 2048, 0.5], np.float32)

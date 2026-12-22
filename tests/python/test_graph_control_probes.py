@@ -1011,7 +1011,7 @@ def test_unexported_reduction_chain_stays_live_with_optional_sibling(monkeypatch
 
 
 @pytest.mark.parametrize("case", ["middle", "ends", "all", "previous", "alias", "increment", "partial", "effect", "opaque"])
-@test_utils.test(arch=[ti.vulkan], offline_cache=False, debug=False)
+@test_utils.test(arch=[ti.vulkan, ti.cuda], offline_cache=False, debug=False)
 def test_repeated_private_reductions_preserve_each_reader(monkeypatch, case):
     from dataclasses import replace
     from taichi_forge.graph import _graph
@@ -1078,7 +1078,8 @@ def test_repeated_private_reductions_preserve_each_reader(monkeypatch, case):
 
             patch.setattr(_graph, "_snapshot_dispatch_effects", unknown)
         graph = builder.compile()
-    assert graph._slot_local_probes == (case in ("ends", "middle", "all"))
+    can_rotate = ti.lang.impl.current_cfg().arch == ti.vulkan or graph._instance._executable._probe_region is not None
+    assert graph._slot_local_probes == (can_rotate and case in ("ends", "middle", "all"))
     assert not graph._optional_snapshot_workspace
     graph._instance._fixed_runtime_args["total"].fill(9)
     bound = graph.bind(args)

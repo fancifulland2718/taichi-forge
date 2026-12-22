@@ -6387,11 +6387,10 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # invocation's allocation live. Track first use separately from liveness.
     first_use = {}
     non_readers = set()
-    # Ordered solve conditions always execute. The branch itself is a
-    # barrier for every scalar it can touch, but unrelated scratch can
-    # have separate definitions on either side, including on CUDA.
-    ordered = any(getattr(node, "_ordered_condition", ()) for node in spec.structured_control_roots)
-    phases = {name: [] for name in private} if fresh is not None and (vulkan_control or ordered) else {}
+    # Apply the same overwrite proof to plain, guarded and conditional
+    # schedules. A control use without read-only evidence removes the
+    # scalar below, including every use inside an ordered decision.
+    phases = {name: [] for name in private} if fresh is not None else {}
     selectors = set()
     checked = {}
     uses = {}
@@ -6517,7 +6516,9 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             skip.add(id(dispatch))
     # An ordered solve and the selected arm remain even if every plain
     # dispatch outside the branch only computes display data.
-    if len(skip) == len(records) and not ordered:
+    if len(skip) == len(records) and not any(
+        getattr(node, "_ordered_condition", ()) for node in spec.structured_control_roots
+    ):
         return set()
     if fresh is not None:
         for key in skip:
