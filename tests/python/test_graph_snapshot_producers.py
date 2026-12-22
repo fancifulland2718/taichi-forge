@@ -515,6 +515,8 @@ def test_reused_snapshot_scalar_across_plain_writes(monkeypatch, reader):
         alias = i % 3 != 0
         args = dict(data, other=data["x"]) if alias else data
         capture = i in (0, 1, 3, 6)
+        if i == 2:
+            fence = g._instance._exclusive_internal_completion = _PendingCapture()
         ticket = g.submit(g.bind(args) if i % 2 else args, observations=capture)
         ticket.wait()
         first = 4 * (value + 1)
@@ -531,6 +533,11 @@ def test_reused_snapshot_scalar_across_plain_writes(monkeypatch, reader):
         else:
             skips = {"display": 2, "first": 1, "last": 1}.get(reader, 0)
             assert g._graph_stats[0]["snapshot_producer_skips"] == skips
+        if i == 2:
+            rotates = reader in ("first", "last") and ti.lang.impl.current_cfg().arch == ti.vulkan
+            assert fence.waits == int(reader != "display" and not rotates)
+            slots = g._instance._observation_arena._slots
+            assert sum(slot.get("probe_reuses", 0) for slot in slots) == int(rotates)
         previous = last
     g.close()
     for ticket, expected in reversed(held):

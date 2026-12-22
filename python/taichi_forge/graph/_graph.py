@@ -6461,6 +6461,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             fresh.add(name)
             for key in optional_phases:
                 candidates[key] = {name}
+    phase_candidates = set(candidates)
     retained = set()
     for position, dispatch, ir in reversed(records):
         if id(dispatch) in candidates:
@@ -6521,6 +6522,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     ):
         return set()
     if fresh is not None:
+        spec._has_optional_phase = not phase_candidates.isdisjoint(skip)
         for key in skip:
             fresh.update(candidates[key])
     return skip
@@ -13229,6 +13231,7 @@ class _GraphSpec:
         self._snapshot_payloads = None
         self._idle_tail = (), None
         self._fresh_snapshot_outputs = set()
+        self._has_optional_phase = False
         # Mutable compatibility dictionaries still need a fresh owner check on
         # every replay. The cache skips only the exhaustive layout/alias proof
         # after collision-free descriptor equality. Fast-qualified
@@ -21481,7 +21484,8 @@ class Graph:
         # private value. Rotation requires a fresh definition for every one.
         eligible_probes = (
             bounded_snapshots
-            and (self._optional_snapshot_workspace or self._contains_structured_control_value)
+            and (self._optional_snapshot_workspace or self._contains_structured_control_value
+                 or (isinstance(replay, _ObservationReplay) and self._spec._has_optional_phase))
             and self._instance._exclusive_internal_storage
             and self._spec._fresh_snapshot_outputs == self._spec._probe_bindings.keys()
         )
@@ -21494,8 +21498,11 @@ class Graph:
             self._slot_local_probes and not self._optional_snapshot_workspace
             and impl.current_cfg().arch == _ti_core.Arch.vulkan
         )
-        self._start_idle_probe = self._reuse_idle_probes and any(
-            getattr(node, "_ordered_condition", ()) for node in self._spec.structured_control_roots
+        # A repeated count can still need one definition on idle steps
+        # even when a hand schedule has no explicit control nodes.
+        self._start_idle_probe = self._reuse_idle_probes and (
+            self._spec._has_optional_phase
+            or any(getattr(node, "_ordered_condition", ()) for node in self._spec.structured_control_roots)
         )
         if self._cuda_concurrent_workspace_pair:
             self._workspace_pool.materialize_pair()
