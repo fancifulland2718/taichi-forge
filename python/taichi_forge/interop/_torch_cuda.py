@@ -57,6 +57,7 @@ def capabilities():
         "declared_access": True,
         "worker_handoff": True,
         "input_packing": True,
+        "strided_torch_stages": True,
         "forge_ndarray_export": _can_export(),
         "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
@@ -642,10 +643,29 @@ def _launch_batch(commands, pipeline, pack_inputs):
     return packed_bytes if pack_inputs else None
 
 
+def _check_strided_write(tensor):
+    # Each successive axis must place its next slice beyond the full span
+    # already occupied by faster axes. Reject ambiguous layouts as well as
+    # obvious overlap such as a broadcast destination.
+    extent = 1
+    for stride, size in sorted(zip(tensor.stride(), tensor.shape)):
+        if size > 1:
+            if stride < extent:
+                raise BufferError("Torch CUDA pipeline requires non-overlapping writes")
+            extent += (size - 1) * stride
+
+
+def _storage_bounds(tensor):
+    storage = tensor.untyped_storage()
+    start = storage.data_ptr()
+    return start, start + storage.nbytes()
+
+
 class _TorchCudaPipeline:
     """Track stage events, byte ranges and outstanding foreign storage loans."""
 
-    def __init__(self, owner, default):
+    def __init__(self, owner, default, allow_strided):
+        self._allow_strided = allow_strided
         self._owner = owner
         self._thread = get_ident()
         self._generation = impl.runtime_generation()
@@ -733,7 +753,7 @@ class _TorchCudaPipeline:
             yield resolved
 
     def apply(self, operation, *inputs):
-        """Call a read-only Torch operation producing one fresh compact tensor.
+        """Call a read-only Torch operation producing one tensor in fresh storage.
 
         Pass all shared inputs explicitly. For existing output buffers and
         in-place operations use access(writes=...) before submitting work.
@@ -746,24 +766,32 @@ class _TorchCudaPipeline:
             result = operation(*inputs)
             # Only a new allocation needs no dependency before the write.
             # Reject views even if their logical extent differs from the input.
-            self._track(result, device, self._owner, True, ranges, torch)
-            storage = result.untyped_storage().data_ptr()
-            if storage and any(t.untyped_storage().data_ptr() == storage for t in inputs):
+            bounds = self._track(result, device, self._owner, True, ranges, torch, fresh=True)
+            # DLPack can give an offset alias a different storage base.
+            # Compare allocations, including bytes outside a sliced input.
+            if _torch_saved._overlaps(bounds, (_storage_bounds(t) for t in inputs)):
                 raise ValueError("Torch CUDA apply requires a fresh output, not an input alias")
             if self._owner.cuda_stream != self._default.cuda_stream:
                 result.record_stream(self._default)
             return result
 
-    @staticmethod
-    def _track(tensor, device, stream, write, ranges, torch):
+    def _track(self, tensor, device, stream, write, ranges, torch, *, fresh=False):
         if not isinstance(tensor, torch.Tensor) or tensor.device != device:
             raise TypeError(f"Expected Torch tensors on {device}")
-        if tensor.layout != torch.strided or not tensor.is_contiguous():
-            raise BufferError("Torch CUDA pipeline requires compact tensors")
+        if tensor.layout != torch.strided or tensor.is_nested:
+            raise BufferError("Torch CUDA pipeline requires dense strided tensors")
+        if not tensor.is_contiguous():
+            if not self._allow_strided:
+                raise BufferError("Torch CUDA pipeline requires compact tensors")
+            if write and tensor.numel():
+                _check_strided_write(tensor)
         tensor.record_stream(stream)
-        if tensor.nbytes:
-            ptr = tensor.data_ptr()
-            ranges.append((ptr, ptr + tensor.nbytes, write))
+        # A fresh producer can initialize the whole allocation and return
+        # just a slice. Order future consumers of any sibling view too.
+        bounds = _storage_bounds(tensor) if fresh else _torch_saved.span(tensor)
+        if bounds[0] < bounds[1]:
+            ranges.append((*bounds, write))
+        return bounds
 
     @contextmanager
     def _access(self, reads, writes):
@@ -786,9 +814,9 @@ class _TorchCudaPipeline:
             ranges = []
             for tensors, write in ((reads, False), (writes, True)):
                 for tensor in tensors:
-                    self._track(tensor, device, stream, write, ranges, torch)
+                    bounds = self._track(tensor, device, stream, write, ranges, torch)
                     if (write and _torch_saved._live) or _torch_saved._external_writes:
-                        _torch_saved.check(_torch_saved.span(tensor), reader=not write)
+                        _torch_saved.check(bounds, reader=not write)
             order = self._stage(stream, ranges)
             with _consume_deferred(order, deferred) if deferred else order:
                 if stream.cuda_stream != self._default.cuda_stream:
@@ -800,8 +828,8 @@ class _TorchCudaPipeline:
                         for tensor in tensors:
                             storage = tensor.untyped_storage()
                             if not storage.resizable() and tensor.nbytes:
-                                ptr = tensor.data_ptr()
-                                self._loans[stream.cuda_stream, ptr, ptr + tensor.nbytes, write] = storage
+                                lo, hi = _torch_saved.span(tensor)
+                                self._loans[stream.cuda_stream, lo, hi, write] = storage
                 yield device, ranges, reads + writes if converted else None
 
     def _close(self):
@@ -813,16 +841,22 @@ class _TorchCudaPipeline:
 
 
 @contextmanager
-def torch_cuda_pipeline():
+def torch_cuda_pipeline(*, allow_strided=False):
     """Order a step of strict Forge batches and declared Torch operations.
 
     Bring storage ready on the entering stream. Within the scope use only
     launch_batch, apply and access stages for shared data. On exit both Forge and
     the entering stream can reuse all results without a host wait.
+
+    Set allow_strided=True for Torch stages that support strided views.
+    Track enclosing byte ranges, including gaps. Writes must be provably
+    non-overlapping. This never packs tensors or changes Forge kernel binding.
     """
+    if type(allow_strided) is not bool:
+        raise TypeError("allow_strided must be a bool")
     _, _, owner, default = _streams()
     with _handoff(owner, default):
-        pipeline = _TorchCudaPipeline(owner, default)
+        pipeline = _TorchCudaPipeline(owner, default, allow_strided)
         try:
             yield pipeline
         finally:
