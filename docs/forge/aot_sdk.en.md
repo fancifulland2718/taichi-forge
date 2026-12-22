@@ -117,6 +117,29 @@ view for each independent reader and `component.contract` for a complete
 mutable dictionary. A view can outlive the module and grants no access to
 its device resources.
 
+For a synchronous Host checkpoint, use the published selection directly.
+
+```python
+names = component.contract_view()["host_resource_sets"]["snapshot"]
+saved = current.read_resources(names)
+# Later, after retiring the destination's prepared bindings:
+same_layout.initialize(saved)
+```
+
+The example assumes a declared `snapshot` set and identical application
+layouts. Each initialized, owned dense array may appear once, including
+aliases. The result maps the supplied names to independent packed bytes in
+selection order. It can outlive the instance. The application must ensure
+compatible shapes and types before restoring bytes, and order writers
+around the download. For growth, use the checked device copy below.
+
+On standalone CUDA runtimes, eligible multi-array reads and initialization
+uploads share a single wait for prior work. Small batches can combine
+adjacent ranges of one allocation with at most 1 MiB of Host staging.
+Older runtimes and strided members keep the individual transfers.
+A failed upload can leave partial writes. Discard a failed candidate
+before publishing it.
+
 To grow state, initialize a candidate instance first. Choose the values to keep
 according to the application’s rollback rules. In this example both instances
 use the same loaded component and the ordinary ordered queue.

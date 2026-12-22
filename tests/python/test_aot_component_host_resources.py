@@ -78,6 +78,24 @@ def test_host_state_is_explicit_independent_and_absent_from_kernel_abi(tmp_path)
                 np.testing.assert_array_equal(np.frombuffer(b.resource("history").read(), np.int32), np.arange(17))
                 np.testing.assert_array_equal(np.frombuffer(a.resource("state").read(), np.int32), 1)
                 np.testing.assert_array_equal(np.frombuffer(a.resource("counter").read(), np.int32), [8])
+                sets = code.contract_view()["host_resource_sets"]
+                saved = a.read_resources(sets["diagnostics"])
+                assert a.read_resources(sets["disabled"]) == {}
+                assert list(saved) == ["counter", "history"]
+                a.resource("counter").write(np.asarray(17, np.int32))
+                with pytest.raises(RuntimeError, match="closing prepared"):
+                    a.initialize(saved)
+            a.initialize(saved)
+            assert a.read_resources(sets["diagnostics"]) == saved
+            assert a.resource("counter").read() == np.asarray(8, np.int32).tobytes()
+            # Reuse the same selection for a sibling without a Host restore.
+            with b.prepare_copy_from(a, sets["snapshot"]) as transfer:
+                transfer.initialize()
+                transfer.run()
+            np.testing.assert_array_equal(np.frombuffer(b.resource("history").read(), np.int32),
+                                          [99] * 11 + list(range(11, 17)))
+            assert b.resource("counter").read() == bytes(4)
+        assert saved["history"] == np.full(11, 99, np.int32).tobytes()
     # Removing required retention must not silently fabricate an unbound resource.
     with ZipFile(artifact) as archive:
         payloads = {name: archive.read(name) for name in archive.namelist()}
@@ -159,6 +177,8 @@ def test_host_ndarray_uses_existing_storage_without_numerical_binding(tmp_path):
                 np.testing.assert_array_equal(np.frombuffer(b.resource("backup").read(), np.float32), 23)
                 np.testing.assert_array_equal(np.frombuffer(a.resource("backup").read(), np.float32), 0)
                 np.testing.assert_array_equal(np.frombuffer(a.resource("state").read(), np.int32), 1)
+                keys = code.contract_view()["host_resource_sets"]["query"]
+                assert a.read_resources(keys) == {"backup": bytes(19 * 8), "counter": bytes(4)}
     with ZipFile(artifact) as archive:
         payloads = {name: archive.read(name) for name in archive.namelist()}
     contract = json.loads(payloads["components/state.json"])
