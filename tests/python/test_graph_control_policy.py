@@ -517,3 +517,41 @@ def test_short_guarded_waits_match_the_whole_sampling_pattern(count, period):
         window(p, v, count=2, capture=0)
     assert not p.selected and not p.costs and not p._short_steps
     assert not p._short_captures
+
+
+def test_control_windows_match_consumer_positions_and_actual_captures():
+    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+
+    p = _ObservedControlPolicy()
+    binding = Binding()
+    pattern = ("requested", True, False, "latest", True, True, True, True)
+
+    def submit(modes=pattern, *, missed=-1):
+        for i, mode in enumerate(modes):
+            serial = p.begin(binding, mode, i * 10)
+            sample = p.published(serial, mode is not False and i != missed, i * 10 + 1)
+        route = p.masked
+        p.waited(sample[1], len(modes) * 10, len(modes) * (50 if route else 100))
+        return route
+
+    assert [submit() for _ in range(12)] == list(p._order)
+    assert p.selected and p.costs == (100, 50)
+    # All captures and even their positions are identical. Only the two
+    # owners move. The five-step suffix must not become a new trial.
+    assert not submit((pattern[0], "latest", False, True, *pattern[4:]))
+    assert not p.selected and not p._samples and not p._consumers
+    for _ in range(4):
+        assert not submit()
+    assert submit(missed=3)
+    assert not p.selected and not p._samples
+    for _ in range(4):
+        submit()
+    assert not submit((True, *pattern[1:]))
+    assert len(p._samples) == 1
+    p.interrupt()
+    for i in range(300):
+        serial = p.begin(binding, pattern[i % len(pattern)], i * 10)
+        p.published(serial, True, i * 10 + 1)
+    assert len(p._consumers) <= 128
+    p.waited(serial, 3000, 3200)
+    assert not p._samples and not p._consumers

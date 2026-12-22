@@ -15,6 +15,7 @@ class ControlPolicy:
 
     # False uses the combined conditional region, True the native masked WHILE.
     _mixed_snapshots = False
+    _match_consumer_positions = False
     _order = (False,) * 4 + (True,) * 4 + (False,) * 2 + (True,) * 2
 
     def __init__(self, *, dense_snapshots=False):
@@ -31,6 +32,8 @@ class ControlPolicy:
     def _reset(self):
         self._length = 0
         self._shape = None
+        if self._match_consumer_positions:
+            self._consumers = []
         self._samples = []
         self._remaining = 0
         self._slow = 0
@@ -55,18 +58,31 @@ class ControlPolicy:
     def begin(self, binding, mode, now):
         with self._lock:
             self._serial += 1
-            if self._binding is None or self._binding() is not binding or self._mode != mode:
+            if (self._binding is None or self._binding() is not binding
+                    or (not self._match_consumer_positions and self._mode != mode)):
                 self._reset()
                 self._binding = weakref.ref(binding)
                 self._mode = mode
             if self._length and now - self._published > 1_000_000:
                 self._reset()
+            # Observed JIT windows may alternate display, exact and idle
+            # submissions. Track ownership independently of successful
+            # capture bits. Never train on a suffix after a mid-batch change.
+            changed = False
+            if self._match_consumer_positions and self._length < 128:
+                if self._shape is not None and self._length < self._shape[0]:
+                    changed = self._consumers[self._length] != mode
+                    if changed and not self._length:
+                        self._reset()
+                        changed = False
+                if self._shape is None:
+                    self._consumers.append(mode)
             if self._length == 0:
                 self._start = now
                 self._captures = 0
                 self.masked = self.selected if self._remaining else self._order[len(self._samples)]
             self._length += 1
-            if self._length > 128 or (self._shape and self._length > self._shape[0]):
+            if changed or self._length > 128 or (self._shape and self._length > self._shape[0]):
                 # A changed wait cadence cannot extend a trial indefinitely.
                 self.masked = False
                 self._shape = None

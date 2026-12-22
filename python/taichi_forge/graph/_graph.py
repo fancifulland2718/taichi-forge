@@ -21,7 +21,7 @@ from taichi_forge._contracts import (
     STRUCTURED_CONTROL_SCHEMA_VERSION,
 )
 from taichi_forge.aot.utils import produce_injected_args_for_graph
-from taichi_forge.graph._control_policy import ControlPolicy
+from taichi_forge.graph._control_policy import ControlPolicy, _ObservedControlPolicy
 from taichi_forge.graph._array_extent import ArrayExtent, private_array_shape
 from taichi_forge.lang import enums, impl, kernel_impl, ops
 from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray, StructNdarray
@@ -14307,7 +14307,7 @@ def _control_policy_for_submission(spec, executable):
         or "cuda_masked_bounded_graph" not in _cuda_structured_control_routes()
     ):
         return None
-    region.policy = ControlPolicy()
+    region.policy = _ObservedControlPolicy() if spec.observation_count else ControlPolicy()
     if spec.observation_count == 1:
         # The snapshot copy is an ordering boundary only while active. Keep
         # every other dispatch in source order unless already proven optional
