@@ -5,6 +5,12 @@ from taichi_forge_runtime._control_policy import ControlPolicy
 __all__ = ["ControlPolicy"]
 
 
+_CONSUMER_IDS = {
+    False: 0, True: 1, "latest": 2, "requested": 3,
+    "exact_and_latest": 4, "exact_and_requested": 5,
+}
+
+
 class _ObservedControlPolicy(ControlPolicy):
     """Compare only equal JIT consumer sequences at the same wait cadence."""
 
@@ -25,7 +31,7 @@ class _ObservedControlPolicy(ControlPolicy):
 
     def _begin_step(self, mode, now):
         # Store a byte per submission, not caller-provided mode objects.
-        owner = 0 if mode is False else 1 if mode is True else 2 if mode == "latest" else 3
+        owner = _CONSUMER_IDS[mode]
         if self._pattern:
             expected = self._pattern[self._position][0]
             if not self._length and owner != expected[0]:

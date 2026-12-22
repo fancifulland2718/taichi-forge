@@ -534,6 +534,12 @@ def test_control_windows_match_consumer_positions_and_actual_captures():
         p.waited(sample[1], len(modes) * 10, len(modes) * (50 if route else 100))
         return route
 
+    for dual, single in (("exact_and_latest", "latest"), ("exact_and_requested", "requested")):
+        assert [submit((dual,) * 8) for _ in range(12)] == list(p._order)
+        assert p.selected
+        assert not submit((single,) * 8)
+        assert not p.selected and len(p._samples) == 1
+        p.interrupt()
     assert [submit() for _ in range(12)] == list(p._order)
     assert p.selected and p.costs == (100, 50)
     # All captures and even their positions are identical. Only the two

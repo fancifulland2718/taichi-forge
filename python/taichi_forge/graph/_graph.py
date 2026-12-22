@@ -696,7 +696,7 @@ class _LatestObservations:
     def packet_bytes(self):
         return sum(len(state._result) for *_, state in self.pending if state._result is not None)
 
-    def publish(self, state, completion, lane, *, idle):
+    def publish(self, state, completion, lane, *, idle, shared=False):
         self.submitted += 1
         if idle:
             self.idle += 1
@@ -706,7 +706,11 @@ class _LatestObservations:
         self._prune()
         if state is not None:
             self.request_pending = False
-            state.latest = state.newest = True
+            state.newest = True
+            if shared:
+                state.share_with_display()
+            else:
+                state.latest = True
             self.captured += 1
             self.pending.append((self.submitted, completion.sequence, lane, state))
 
@@ -714,10 +718,10 @@ class _LatestObservations:
         self._prune()
         for position in reversed(range(len(self.pending))):
             index, sequence, lane, state = self.pending[position]
-            if state.ready():
-                values = state.materialize()
+            values = state.materialize(poll=True)
+            if values is not None:
                 for older in self.pending[:position]:
-                    older[-1].discard()
+                    older[-1].drop_display()
                 del self.pending[:position + 1]
                 self.delivered += 1
                 return GraphObservationSnapshot(index, sequence, lane, values)
@@ -745,7 +749,10 @@ class _GraphObservationState:
         self._attached = False
         self._tail_readback_attached = False
         self._result = None
+        # latest means the display is the sole remaining owner. A shared
+        # packet has the same protection from reclamation as an exact one.
         self.latest = self.newest = False
+        self._consumer_lock = None
         self._reading = False
         self._discarded = False
         self._released = False
@@ -810,9 +817,15 @@ class _GraphObservationState:
             )
         return self._result
 
-    def materialize(self):
+    def materialize(self, *, poll=False):
+        # A concurrent exact reader may already be copying this slot.
+        # Leave the display pending instead of waiting for its host copy.
+        if not self._lock.acquire(blocking=not poll):
+            return None
         try:
-            with self._lock:
+            try:
+                if poll and not self._ready_locked():
+                    return None
                 self._reading = True
                 try:
                     packet = self._read_locked()
@@ -820,9 +833,11 @@ class _GraphObservationState:
                     self._reading = False
                 # A failed poll must leave even a non-newest display eligible
                 # for retry. An exact ticket already owns its immutable bytes.
-                result = self._arena._decode(packet) if self.latest else None
+                result = self._arena._decode(packet) if poll else None
                 release = not self._released
                 self._released = True
+            finally:
+                self._lock.release()
         except BaseException:
             # No slot release follows a failed read. The submitter can
             # retry preserving this packet after we drop the reader lock.
@@ -834,7 +849,32 @@ class _GraphObservationState:
         # dictionaries. Other submissions can proceed during host decode.
         return result if result is not None else self._arena._decode(packet)
 
+    def share_with_display(self):
+        # Publish before the ticket escapes. Only the two owner drops
+        # synchronize here, never a fence, host copy or decode.
+        self._consumer_lock = threading.Lock()
+        self._display_pending = True
+
+    def drop_display(self, *, retiring=False):
+        if self._consumer_lock is not None:
+            with self._consumer_lock:
+                self._display_pending = False
+                if not self.latest:
+                    return  # A ticket still needs the exact packet.
+        # At close the arena drains display-only slots as a group,
+        # checking for a fatal runtime fault before touching any fence.
+        if not retiring:
+            self._discard_unowned()
+
     def discard(self):
+        if self._consumer_lock is not None:
+            with self._consumer_lock:
+                if self._display_pending:
+                    self.latest = True  # Ticket dropped before the poll.
+                    return
+        self._discard_unowned()
+
+    def _discard_unowned(self):
         release = False
         with self._lock:
             if self._released:
@@ -852,11 +892,10 @@ class _GraphObservationState:
     def retained_display(self):
         return self.newest and self._result is not None
 
-    def ready(self):
-        with self._lock:
-            return self._attached and (
-                self._result is not None or self._completion is None or self._completion.done()
-            )
+    def _ready_locked(self):
+        return self._attached and (
+            self._result is not None or self._completion is None or self._completion.done()
+        )
 
     def try_reclaim(self):
         # Never wait, read back an old snapshot, or steal a ticket's result.
@@ -21750,13 +21789,19 @@ class Graph:
         poll_observations() without waiting for a slot. "requested" does
         the same only after request_observation(). These opt-in modes
         leave ticket.observations() empty and preserve all payload work.
+        "exact_and_latest" and "exact_and_requested" retain the exact
+        ticket on every step and also offer its packet to the respective
+        display consumer. Exact admission (including backpressure) applies.
         """
+        display = isinstance(observations, str)
         if type(observations) is not bool and not (
-            isinstance(observations, str) and observations in ("latest", "requested")
+            display and observations in ("latest", "requested", "exact_and_latest", "exact_and_requested")
         ):
-            raise ValueError('observations must be True, False, "latest" or "requested"')
-        latest = isinstance(observations, str)
-        if latest and not self._contains_observations_value:
+            raise ValueError('observations must be True, False, "latest", "requested", '
+                             '"exact_and_latest" or "exact_and_requested"')
+        shared = display and observations in ("exact_and_latest", "exact_and_requested")
+        latest = display and not shared
+        if display and not self._contains_observations_value:
             raise ValueError(f"{observations} requires a Graph with observations")
         if not isinstance(wait_mode, str) or wait_mode not in ("default", "blocking"):
             raise ValueError("wait_mode must be 'default' or 'blocking'")
@@ -21851,7 +21896,13 @@ class Graph:
                 # automatic lane we can decide slot admission before reserving
                 # the workspace. A payload with no references to that storage
                 # must leave an earlier capture's lease and fence untouched.
-                idle = observations == "requested" and not self._latest_samples.request_pending
+                if shared:
+                    self._instance._observation_arena.require_attached_readback()
+                display_idle = (
+                    observations in ("requested", "exact_and_requested")
+                    and not self._latest_samples.request_pending
+                )
+                idle = display_idle and not shared
                 automatic_lane = workspace_lane is None and not telemetry_enabled
                 optional_workspace = automatic_lane and self._optional_snapshot_workspace
                 # Lossless rotation is qualified for structured control.
@@ -21862,7 +21913,9 @@ class Graph:
                     automatic_lane and self._slot_local_probes
                     and admission is None and wait_mode == "default"
                 )
-                exact_probe = observations is True and rotate_capture and self._contains_structured_control_value
+                exact_probe = (
+                    (observations is True or shared) and rotate_capture and self._contains_structured_control_value
+                )
                 # A captured frame can own fresh scratch through the last
                 # current-step read. Mandatory producers also run on idle.
                 early_slot = exact_probe or (latest and not idle and (optional_workspace or rotate_capture))
@@ -22052,11 +22105,12 @@ class Graph:
                     if internal_storage_lease is not None:
                         internal_storage_lease.attach(completion)
                         internal_storage_lease = None
-                    if latest:
+                    if display:
                         self._latest_samples.publish(
-                            observation_state, completion, workspace_lane_index, idle=idle
+                            observation_state, completion, workspace_lane_index, idle=display_idle, shared=shared
                         )
-                        observation_state = None
+                        if not shared:
+                            observation_state = None
                     self._latest_instance = submission_instance
                     if control_serial is not None:
                         control_sample = policy.published(
@@ -22380,6 +22434,9 @@ class Graph:
         with self._lifecycle_lock:
             self._runtime_valid = False
             self._run_impl = None
+            if self._latest_samples is not None:
+                for *_, state in self._latest_samples.pending:
+                    state.drop_display(retiring=True)
             for pool in self._instances.values():
                 pool.invalidate_runtime()
             if self._qualified_fusion_selector is not None:
@@ -22478,9 +22535,9 @@ class Graph:
     def request_observation(self):
         """Ask for the next available Graph-owned snapshot.
 
-        A producer using observations="requested" skips capture until asked.
-        Requests coalesce until a requested or latest submission captures a
-        sample. Return True only when arming a new request. A full arena
+        "requested" skips capture until asked. "exact_and_requested"
+        still captures the exact ticket on every step. Requests coalesce
+        until a display submission captures a sample. Return True only when arming a new request. A full arena
         leaves it armed. This never launches work or waits for the device.
         """
         with self._lifecycle_lock:
@@ -22497,9 +22554,10 @@ class Graph:
     def poll_observations(self):
         """Take the newest completed latest-only sample, or None without waiting.
 
-        Indexes count successful latest and requested submissions, including
-        idle and capacity-skipped steps. Newer in-flight samples remain
-        eligible. This never consumes a ticket-owned observation.
+        Indexes count successful display submissions, including shared,
+        idle and capacity-skipped steps. Newer in-flight samples and those
+        being copied by a ticket remain eligible until superseded. A poll
+        never consumes the ticket's right to read the same packet.
         """
         with self._lifecycle_lock:
             self._check_runtime_valid()

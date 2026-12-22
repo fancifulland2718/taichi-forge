@@ -750,3 +750,172 @@ def test_exact_pressure_wakes_on_nonoldest_copy_or_failure(monkeypatch, failure)
     assert second.observations()["observation"]["x"] == 2
     assert arena.stats["materializations"] == 3
     assert arena.stats["host_readback_bytes"] == 12
+
+
+def shared_counter(monkeypatch, capacity):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(capacity))
+
+    @ti.kernel
+    def bump(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    x, y = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0) for name in ("x", "y")]
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(bump, x)
+    builder.observe(y, name="before")
+    builder.dispatch(bump, x)
+    builder.observe(y, name="after")
+    graph = builder.compile()
+    value = ti.ndarray(ti.i32, shape=())
+    value.fill(0)
+    return graph, graph.bind({"x": value, "y": value}), value
+
+
+def shared_values(i):
+    return {"before": {"y": 2 * i - 1}, "after": {"y": 2 * i}}
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_share_exact_packet_across_requested_display_and_alias_writes(monkeypatch):
+    graph, bound, value = shared_counter(monkeypatch, 1)
+    mode = "exact_and_requested"
+    first = graph.submit(bound, observations=mode)
+    assert graph.request_observation()
+    assert not graph.request_observation()
+    with pytest.raises(RuntimeError, match="scalar ndarray"):
+        graph.submit({"x": value, "y": ti.ndarray(ti.i32, shape=2)}, observations=mode)
+    assert graph.latest_observation_stats()["request_pending"]
+    assert value[None] == 2
+    second = graph.submit(bound, observations=mode, telemetry="summary")
+    # A pure display cannot take a live shared ticket, even after completion.
+    second.wait()
+    graph.submit(bound, observations="latest").wait()
+    assert graph.latest_observation_stats()["skipped"] == 1
+    third = graph.submit(bound, observations=mode)
+    third.wait()
+    assert value[None] == 8
+    second.observations()["before"].clear()
+    sample = graph.poll_observations()
+    assert sample.index == 2 and sample.sequence == second.sequence
+    assert sample.workspace_lane == second.workspace_lane
+    assert sample.values == shared_values(2)
+    sample.values["after"].clear()
+    assert graph.poll_observations() is None
+    assert second.observations() == shared_values(2)
+    stats = graph.latest_observation_stats()
+    assert stats["submitted"] == 4 and stats["idle"] == 2 and stats["delivered"] == 1
+    assert not stats["request_pending"] and not stats["pending"]
+    assert first.observations() == shared_values(1)
+    assert third.observations() == shared_values(4)
+    assert graph.execution_stats().memory.observation_host_readback_bytes == 24
+    graph.close()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_shared_latest_owners_can_retire_in_either_order(monkeypatch):
+    graph, bound, value = shared_counter(monkeypatch, 3)
+    mode = "exact_and_latest"
+    older = graph.submit(bound, observations=mode)
+    newer = graph.submit(bound, observations=mode)
+    newer.wait()
+    assert graph.poll_observations().values == shared_values(2)
+    assert graph.latest_observation_stats()["superseded"] == 1
+    assert newer.observations() == shared_values(2)
+    # Release only the ticket. A later, exact-only burst must preserve the display.
+    graph.submit(bound, observations=mode).wait()
+    retained = [graph.submit(bound) for _ in range(6)]
+    retained[-1].wait()
+    assert graph.poll_observations().values == shared_values(3)
+    assert graph.poll_observations() is None
+    assert older.observations() == shared_values(1)
+    last = graph.submit(bound, observations=mode)
+    assert graph.latest_observation_stats()["pending"] == 1
+    arena = graph._instance._observation_arena
+    graph.close()
+    assert last.observations() == shared_values(10)
+    for i, ticket in enumerate(retained, 4):
+        assert ticket.observations() == shared_values(i)
+    assert arena.stats["materializations"] == 10
+    assert arena.stats["host_readback_bytes"] == 80
+    assert value[None] == 20
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_shared_copy_and_decode_retry_without_reexecuting(monkeypatch):
+    graph, bound, value = shared_counter(monkeypatch, 1)
+    ticket = graph.submit(bound, observations="exact_and_latest")
+    ticket.wait()
+    arena = graph._instance._observation_arena
+
+    def fail(*args, **kwargs):
+        raise MemoryError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(arena, "_read_slot", fail)
+        with pytest.raises(MemoryError, match="interrupted"):
+            graph.poll_observations()
+        with pytest.raises(MemoryError, match="interrupted"):
+            ticket.observations()
+    with monkeypatch.context() as patch:
+        patch.setattr(arena, "_decode", fail)
+        with pytest.raises(MemoryError, match="interrupted"):
+            graph.poll_observations()
+        with pytest.raises(MemoryError, match="interrupted"):
+            ticket.observations()
+    assert graph.latest_observation_stats()["pending"] == 1
+    assert graph.poll_observations().values == shared_values(1)
+    assert ticket.observations() == shared_values(1)
+    assert arena.stats["host_readback_bytes"] == 8
+    assert value[None] == 2
+    graph.close()
+
+
+@pytest.mark.parametrize("replace", [True, False])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_display_bypasses_busy_exact_copy_of_same_packet(monkeypatch, replace):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    graph, bound, _ = shared_counter(monkeypatch, 2)
+    first = graph.submit(bound, observations="exact_and_latest")
+    first.wait()
+    arena = graph._instance._observation_arena
+    entered, resume = threading.Event(), threading.Event()
+    original = arena._read_slot
+
+    def slow_copy(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert resume.wait(10), "display joined a busy ticket reader"
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(arena, "_read_slot", slow_copy)
+        reader = pool.submit(first.observations)
+        try:
+            assert entered.wait(10)
+            assert graph.poll_observations() is None
+            if replace:
+                graph.submit(bound, observations="latest").wait()
+                assert graph.poll_observations().values == shared_values(2)
+            assert not reader.done()
+        finally:
+            resume.set()
+        assert reader.result() == shared_values(1)
+    if not replace:
+        assert graph.poll_observations().values == shared_values(1)
+    assert graph.poll_observations() is None
+    assert arena.stats["materializations"] == 1 + int(replace)
+    graph.close()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_shared_requires_attached_readback_before_launch(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_COMPLETION_ATTACHED_OBSERVATION", "0")
+    graph, bound, value = shared_counter(monkeypatch, 1)
+    for mode in ("exact_and_latest", "exact_and_requested"):
+        with pytest.raises(RuntimeError, match="completion-attached"):
+            graph.submit(bound, observations=mode)
+    assert value[None] == 0
+    assert graph.submit(bound).observations() == shared_values(1)
+    graph.close()
