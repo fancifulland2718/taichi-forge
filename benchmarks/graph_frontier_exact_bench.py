@@ -18,6 +18,52 @@ import taichi_forge as ti
 from graph_frontier_bench import build, check_entry, kernels, reference
 
 
+def hold_exact(case, start, count, check):
+    """Keep exact tickets across a stalled request and a display restart."""
+    import tracemalloc
+
+    graph, bound, _ = case
+    before = graph.execution_stats().memory
+    if count < before.observation_arena_capacity:
+        raise ValueError("--hold must fill the entire observation ring")
+    tracemalloc.start()
+    try:
+        tickets = [graph.submit(bound) for _ in range(count)]
+        tickets[-1].wait()
+        held, peak = tracemalloc.get_traced_memory()
+        full = graph.execution_stats().memory
+        slots = full.observation_arena_slots
+        spills = full.observation_materializations - before.observation_materializations
+        assert slots == before.observation_arena_capacity and spills == count - slots
+        assert graph.request_observation()
+        # All exact slots are complete, but none may be taken for a display.
+        for _ in range(32):
+            last = graph.submit(bound, observations="requested")
+        last.wait()
+        assert graph.poll_observations() is None
+        stalled = graph.latest_observation_stats()
+        assert stalled["request_pending"] and stalled["skipped"] == 32
+        assert graph.execution_stats().memory.observation_materializations == full.observation_materializations
+        check(tickets.pop().observations(), start + count - 1)
+        resumed = graph.submit(bound, observations="requested")
+        resumed.wait()
+        sample = graph.poll_observations()
+        assert sample.sequence == resumed.sequence and sample.index == 33
+        check(sample.values, start + count + 32)
+        for i in reversed(range(count - 1)):
+            check(tickets.pop().observations(), start + i)
+        drained, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    after = graph.execution_stats().memory
+    assert after.observation_arena_slots == slots
+    assert after.observation_host_readback_bytes - before.observation_host_readback_bytes == 24 * (count + 1)
+    assert not graph.latest_observation_stats()["request_pending"]
+    return dict(tickets=count, slots=slots, spills=spills, skipped=stalled["skipped"],
+                resumed=sample.values["display"]["generation"], traced_held=held, traced_peak=peak,
+                traced_drained=drained, known=after.persistent_bytes)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
@@ -34,7 +80,11 @@ def main():
     modes = ["serial", "probe", "public", "unrolled", "reader"]
     parser.add_argument("--only", choices=modes)
     parser.add_argument("--residency", action="store_true", help="Inspect storage outside timing")
+    parser.add_argument("--hold", type=int, default=0,
+                        help="After timing, retain N tickets across 32 display requests and trace Python allocations")
     a = parser.parse_args()
+    if a.hold < 0:
+        parser.error("use a nonnegative ticket count")
     if min(a.samples, a.rounds, a.period, a.budget) < 1 or a.side < 4:
         parser.error("use positive counts and a side of at least four")
     if a.only:
@@ -46,6 +96,8 @@ def main():
     cases, rows, times = {}, {}, {}
     steps = a.samples * a.rounds + 1
 
+    total = steps + len(schedule) + (a.hold + 33 if a.hold else 0)
+
     def check(mode, values, step):
         index = step % len(schedule)
         check_entry(values, mode, a.side, schedule[index])
@@ -55,7 +107,7 @@ def main():
 
     for mode in modes:
         start = perf_counter_ns()
-        cases[mode] = build(mode, ops, a.side, a.budget, schedule, steps + len(schedule),
+        cases[mode] = build(mode, ops, a.side, a.budget, schedule, total,
                             maskable=a.adaptive, early_history=not a.late_history, entry=True)
         graph, bound, _ = cases[mode]
         if mode == "serial":
@@ -119,11 +171,14 @@ def main():
         for step in range(steps, steps + len(schedule)):
             check(mode, graph.submit(bound).observations(), step)
             np.testing.assert_array_equal(args["distance"].to_numpy(), refs[step % len(schedule)][1])
-        expected = np.array([refs[i % len(schedule)][0] for i in range(steps + len(schedule))])
+        if a.hold:
+            row["held"] = hold_exact(cases[mode], steps + len(schedule), a.hold,
+                                     lambda values, step: check(mode, values, step))
+        expected = np.array([refs[i % len(schedule)][0] for i in range(total)])
         if mode != "reader":
             expected[:, 3] = -1
         np.testing.assert_array_equal(args["history"].to_numpy().reshape(-1, 4), expected)
-        assert args["generation"][None] == steps + len(schedule)
+        assert args["generation"][None] == total
     print(json.dumps(dict(config=vars(a), rows=rows), indent=2))
 
 
