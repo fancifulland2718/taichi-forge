@@ -13,8 +13,10 @@ import types
 
 from taichi_forge.lang import impl, ops
 from taichi_forge.types import primitive_types
+from taichi_forge_build._scalar_ops import BOUND_OPS
 
 
+BOUND_FUNCTIONS = tuple(getattr(ops, name) for name in BOUND_OPS)
 _PURE_FUNCTIONS = (
     abs,
     min,
@@ -28,8 +30,7 @@ _PURE_FUNCTIONS = (
     ops.cast,
     ops.bit_cast,
     ops.abs,
-    ops.min,
-    ops.max,
+    *BOUND_FUNCTIONS,
     ops.sin,
     ops.cos,
     ops.tan,
