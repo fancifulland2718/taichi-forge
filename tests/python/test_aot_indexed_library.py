@@ -459,3 +459,33 @@ assert not {"taichi_forge", "taichi_forge_build"} & sys.modules.keys()
     path = Path(taichi_forge_runtime.__file__).resolve().parent.parent
     for package in (old, new, direct):
         subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script, str(path), str(package)], check=True)
+
+    discover = """
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from taichi_forge_runtime import ExecutionSession
+from taichi_forge_runtime.aot._indexed_library import IndexedLibrary
+reads = []
+read = IndexedLibrary._read
+def observe(self, name):
+    reads.append(name)
+    return read(self, name)
+IndexedLibrary._read = observe
+directory = Path(sys.argv[2])
+try:
+    with ExecutionSession(mode="aot", arch="cuda", package_paths=[directory]):
+        raise AssertionError("discovered an unavailable backend")
+except ModuleNotFoundError as error:
+    assert "No definition packages" in str(error) and not reads
+with ExecutionSession(mode="aot", arch="cpu", package_paths=[directory]) as session:
+    assert session.runtime is None
+    assert set(reads) <= {"context", "host", "provenance"}
+    assert session._resolve("indexed_math") == directory
+    import indexed_math
+    assert indexed_math.first(5) == 8
+    assert reads.count("context") == reads.count("host") == 1
+    assert session._packages[directory].manifest["sources"]
+assert not {"indexed_math", "taichi_forge", "taichi_forge_build"} & sys.modules.keys()
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", discover, str(path), str(direct)], check=True)

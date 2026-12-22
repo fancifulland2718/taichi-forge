@@ -316,6 +316,20 @@ class IndexedLibrary:
             result[symbol] = dict(row, symbol=symbol, definition=definition, **interface)
         return result
 
+    def discovery_manifest(self, target):
+        """Resolve the import boundary without opening device or admission records."""
+        base = dict(self.section("context"))
+        host = self.section("host")
+        if (base.get("target") != "unified-llvm" or target not in self.document["targets"]
+                or set(host) - set(PARTS["host"]) or set(host).intersection(base)
+                or "module_roots" in base or "frontend_target" in base):
+            raise ValueError("Invalid indexed library import boundary")
+        base.update(host, module_roots=self.document["exports"], frontend_target=target)
+        if "application_modules" not in base:
+            # Single-root exports may describe public children only by source.
+            base["sources"] = self.section("provenance").get("sources", {})
+        return base
+
     def runtime_manifest(self, target):
         from ._unified_library import select_manifest
 

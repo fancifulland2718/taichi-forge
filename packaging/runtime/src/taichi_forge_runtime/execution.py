@@ -302,13 +302,20 @@ class ExecutionSession:
                 manifest = json.loads(path.read_text(encoding="utf8"))
             except (OSError, ValueError) as error:
                 raise ValueError(f"Cannot read package manifest: {path}") from error
-            unified = isinstance(manifest, dict) and manifest.get("kind") == "forge_unified_definition_library"
-            if unified:
-                from .aot._unified_library import select_manifest
-
+            kind = manifest.get("kind") if isinstance(manifest, dict) else None
+            projection = None
+            if kind in ("forge_unified_definition_library", "forge_indexed_definition_library"):
                 if self.arch not in manifest["targets"]:
                     continue
-                manifest = select_manifest(manifest, self.arch)
+                if kind == "forge_indexed_definition_library":
+                    from .aot._indexed_library import IndexedLibrary
+
+                    projection = IndexedLibrary(path.parent, manifest)
+                    manifest = projection.discovery_manifest(self.arch)
+                else:
+                    from .aot._unified_library import select_manifest
+
+                    projection = manifest = select_manifest(manifest, self.arch)
             if not isinstance(manifest, dict) or manifest.get("kind") != "forge_definition_package_prototype":
                 continue
             root = manifest.get("entry_module", manifest.get("module_root"))
@@ -350,8 +357,8 @@ class ExecutionSession:
             # The ordinary single-library session already decoded this edition
             # during import discovery. Transfer it to the loader on first use.
             # Catalog discovery keeps only the small index for multiple SDKs.
-            if len(index) == 1 and unified:
-                self._discovered_projection = (path.parent, manifest)
+            if len(index) == 1 and projection is not None:
+                self._discovered_projection = (path.parent, projection)
             else:
                 self._discovered_projection = None
         self._index = tuple(index)

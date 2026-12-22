@@ -2286,7 +2286,10 @@ class LoadedPackage:
         self._public_hybrid_imports = False
         if _projection is not None:
             unified = True
-            manifest = _projection
+            if isinstance(_projection, dict):
+                manifest = _projection
+            else:
+                manifest, self._restore_provenance = _projection.runtime_manifest(runtime.arch)
         else:
             document = json.loads((self.directory / "package.json").read_bytes())
             if document.get("kind") == "forge_indexed_definition_library":
