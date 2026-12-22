@@ -682,6 +682,17 @@ def test_indexed_update_rejects_damage_and_unsafe_inventories(tmp_path):
     reject(**{"package.json": b"{}"})
     reject(**{"../outside": b"ignored"})
     assert not (tmp_path / "outside").exists()
+    # Still a valid directory. Neither a retained record nor the directory
+    # itself may bypass the publication digest when planning the transfer.
+    code = new / "code.tcm"
+    raw = code.read_bytes()
+    for marker in (b"unified_llvm.json", b"body", b"PK" + bytes([5, 6])):
+        damaged = bytearray(raw)
+        damaged[raw.index(marker) + (4 if marker.startswith(b"PK") else 0)] ^= 1
+        code.write_bytes(damaged)
+        with pytest.raises(ValueError, match="code.tcm"):
+            IndexedLibrary(new).write_update(old, tmp_path / "invalid")
+        assert not (tmp_path / "invalid").exists()
     (new / "code.tcm").write_bytes(b"incomplete")
     with pytest.raises(ValueError, match="code.tcm"):
         IndexedLibrary(new).write_update(old, tmp_path / "partial")

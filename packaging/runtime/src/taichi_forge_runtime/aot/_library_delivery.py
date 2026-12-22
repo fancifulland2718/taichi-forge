@@ -83,9 +83,10 @@ def _verify(directory, files):
             raise ValueError("Changed indexed payload: " + name)
 
 
-def _code_plan(old, new, literals):
+def _code_plan(old, new, literals, expected):
     """Match complete local records even when their order or offsets changed."""
     plan = []
+    check = hashlib.sha256()
 
     def append(offset, count):
         if not count:
@@ -109,19 +110,24 @@ def _code_plan(old, new, literals):
             if length == count:
                 offset = old_item.header_offset
                 prior.fp.seek(offset)
+                # Only commit this prefix if the whole record matches. A
+                # mismatch replays it into the literal stream from its start.
+                candidate = check.copy()
                 remaining = count
                 while remaining:
                     n = min(_BLOCK, remaining)
                     data = current.fp.read(n)
                     if len(data) != n or data != prior.fp.read(n):
                         break
+                    candidate.update(data)
                     remaining -= n
                 if not remaining:
+                    check = candidate
                     append(offset, count)
                     continue
                 current.fp.seek(start)
             append(None, count)
-            _transfer(current.fp, literals, count)
+            _transfer(current.fp, literals, count, check=check)
 
         # The directory includes physical offsets. A helper update normally
         # leaves the entire prefix untouched. Never reconstruct ZIP metadata.
@@ -131,12 +137,15 @@ def _code_plan(old, new, literals):
             data = current.fp.read(8192)
             if not data:
                 break
+            check.update(data)
             offset = prior.fp.tell()
             if data == prior.fp.read(len(data)):
                 append(offset, len(data))
             else:
                 append(None, len(data))
                 literals.write(data)
+    if check.hexdigest() != expected:
+        raise ValueError("Changed indexed payload: code.tcm")
     return plan
 
 
@@ -157,8 +166,9 @@ def write_update(previous, current, destination):
     base, before = _inventory(previous)
     target, after = _inventory(current)
     _verify(previous, before)
-    _verify(current, after)
     changed = {name for name, key in after.items() if before.get(name) != key}
+    # Changed files are verified while streaming the exact delivered bytes.
+    _verify(current, {name: key for name, key in after.items() if name not in changed})
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         stage = Path(tmp) / "update"
         with zipfile.ZipFile(stage, "w") as z:
@@ -168,11 +178,16 @@ def write_update(previous, current, destination):
                 native = zipfile.ZipInfo("native")
                 native.compress_type = zipfile.ZIP_DEFLATED
                 with z.open(native, "w", force_zip64=True) as literals:
-                    plan = _code_plan(previous / "code.tcm", current / "code.tcm", literals)
+                    try:
+                        plan = _code_plan(previous / "code.tcm", current / "code.tcm", literals, after["code.tcm"])
+                    except zipfile.BadZipFile as exc:
+                        raise ValueError("Invalid indexed payload: code.tcm") from exc
             stored = set()
             for name in sorted(changed - {"code.tcm"}):
                 key = after[name]
-                if key not in stored:
+                if key in stored:
+                    _verify(current, {name: key})
+                else:
                     item = zipfile.ZipInfo("payload/" + key)
                     if not name.startswith("objects/"):
                         item.compress_type = zipfile.ZIP_DEFLATED
