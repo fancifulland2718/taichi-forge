@@ -292,42 +292,58 @@ def test_packaged_cut_search_and_resident_distances(tmp_path, monkeypatch):
     from taichi_forge.geometry._processing import acd_search
     from taichi_forge_runtime.aot import Runtime, load_package
 
-    # Export the entire workload as application source against the same
-    # geometry library that provides its triangle projection.
+    # Keep the actual topology, exact decomposition and cut search together.
+    # The device projection itself belongs to the installed geometry library.
     src = tmp_path / "src"
-    src.mkdir()
-    name = "packaged_cut_search"
-    (src / (name + ".py")).write_bytes(Path(acd_search.__file__).read_bytes())
+    root = Path(acd_search.__file__).parents[1]
+    name = "packaged_convex_partition"
+    package = src / name
+    for subdir, units in (
+        ("_core", ("topology", "closed_surface", "homogeneous")),
+        ("_processing", ("acd", "acd_search", "acd_extrusion", "acd_sections", "acd_cross")),
+    ):
+        target = package / subdir
+        target.mkdir(parents=True)
+        (target / "__init__.py").touch()
+        for unit in units:
+            file = root / subdir / (unit + ".py")
+            (target / file.name).write_bytes(file.read_bytes())
+    (package / "__init__.py").touch()
     monkeypatch.syspath_prepend(str(src))
-    monkeypatch.delitem(sys.modules, name, raising=False)
     try:
         module = importlib.import_module(name)
         ti.aot.export_package(module, tmp_path / "sdk", arch=ti.cpu, source_root=src,
                               artifact_format="unified-bc-library")
     finally:
-        sys.modules.pop(name, None)
-
-    class Reference(acd_search.CutSearch):
-        def dispatch(self, *args):
-            self.active = args
-            super().dispatch(*args)
+        for key in tuple(sys.modules):
+            if key == name or key.startswith(name + "."):
+                sys.modules.pop(key)
 
     v, t = fixture("slot")
-    search = Reference(len(t), 4, depth=6)
+    search = acd_search.CutSearch(len(t), 4, depth=6)
     result = cook(v, t, strategy="cost", search=search, max_error=1e-10)
     assert result.status == "accepted"
-    tri, planes = search.tri.to_numpy(), search.planes.to_numpy()
     expected = search.winner.to_numpy()
     points, reference = zip(*sweep("slot"))
     probes = np.array(points, dtype=np.float32)
     ti.reset()
 
     with Runtime("x64") as runtime, load_package(runtime, tmp_path / "sdk") as code:
-        workspace = code.host.CutSearch(len(t), 4, depth=6)
-        workspace.upload(tri, planes)
-        workspace.dispatch(*search.active)
+        topology = code.module(name + "._core.topology").SurfaceTopology(len(v), t)
+        workload = code.module(name + "._processing.acd_search")
+        workspace = workload.CutSearch(len(t), 4, depth=6)
+        deployed = code.module(name + "._processing.acd").partition(
+            topology, v, max_pieces=8, strategy="cost", search=workspace, max_error=1e-10
+        )
         np.testing.assert_array_equal(workspace.winner.to_numpy(), expected)
-        query = code.host.OccupiedDistanceQuery(result.pieces)
+        assert deployed.status == result.status == "accepted"
+        assert (deployed.planned, deployed.fallback) == (result.planned, result.fallback)
+        assert len(deployed.pieces) == len(result.pieces)
+        for actual, original in zip(deployed.pieces, result.pieces):
+            np.testing.assert_array_equal(actual.vertices, original.vertices)
+            np.testing.assert_array_equal(actual.triangles, original.triangles)
+            assert actual.source_faces == original.source_faces and actual.cuts == original.cuts
+        query = workload.OccupiedDistanceQuery(deployed.pieces)
         query.submit(probes)
         with pytest.raises(RuntimeError, match="wait"):
             query.submit(probes)
