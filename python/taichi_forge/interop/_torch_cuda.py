@@ -80,6 +80,7 @@ def capabilities():
         "string_templates": True,
         "strided_torch_stages": True,
         "pipeline_publish": True,
+        "pipeline_fresh_tuple": True,
         "deferred_results": True,
         "deferred_call": True,
         "rebind_result_aliases": True,
@@ -1721,12 +1722,18 @@ class _TorchCudaPipeline:
         with self._access(reads, writes) as (_, _, resolved):
             yield resolved
 
-    def apply(self, operation, *inputs, out=None):
+    def apply(self, operation, *inputs, out=None, allow_tuple=False):
         """Call a Torch operation on read-only inputs on the current stream.
 
-        By default return one fresh tensor. To write existing Forge arrays,
-        pass out=array or a nonempty tuple of disjoint arrays. Write and
-        return the supplied views in order without rebinding or resizing.
+        By default return one fresh Torch tensor. With allow_tuple=True,
+        the operation may also return a flat tuple of fresh tensors with
+        optional None entries. Preserve at least one tensor. The entire
+        result shares one producer event. Use a checked stage for each
+        later consumer, including consumers of sibling views.
+
+        To write existing Forge arrays, pass out=array or a nonempty
+        tuple of disjoint arrays. Write and return the supplied views
+        in order without rebinding or resizing.
         A failed call can leave partial writes. Use checked stages for
         subsequent accesses, including through the returned views.
 
@@ -1735,7 +1742,11 @@ class _TorchCudaPipeline:
         """
         import torch
 
+        if type(allow_tuple) is not bool:
+            raise TypeError("allow_tuple must be a bool")
         if out is not None:
+            if allow_tuple:
+                raise ValueError("allow_tuple is for fresh results only. Pass a tuple of destinations to out")
             multiple, destinations = _forge_destinations(out, "Pipeline")
             with self._access(inputs, destinations, disjoint="Pipeline out") as (_, _, resolved):
                 # Native targets always resolve to detached views. Check the
@@ -1752,7 +1763,14 @@ class _TorchCudaPipeline:
             sources = tuple(_storage_bounds(t) for t in inputs)
             result = operation(*inputs)
             produced = []
-            self._track_fresh(result, device, sources, produced, torch, allow_saved=True)
+            if allow_tuple and isinstance(result, tuple):
+                values = tuple(value for value in result if value is not None)
+                if not values:
+                    raise ValueError("Return at least one fresh Torch tensor")
+            else:
+                values = (result,)
+            for value in values:
+                self._track_fresh(value, device, sources, produced, torch, allow_saved=True)
             ranges.extend(produced)
             return result
 
@@ -1760,7 +1778,13 @@ class _TorchCudaPipeline:
         # Track whole allocations in a temporary list. A rejected alias
         # must not turn a read into a writer in the shared history.
         bounds = self._track(result, device, self._owner, True, produced, torch, fresh=True)
-        if _torch_saved._overlaps(bounds, sources):
+        if bounds[0] == bounds[1]:
+            # Empty allocations can share the null pointer. Reject an
+            # actual input alias without rejecting independent empties.
+            _, _, reads, writes, _ = self._active_access
+            if any(t.untyped_storage() is result.untyped_storage() for t in reads + writes):
+                raise ValueError("Expected fresh storage for empty results")
+        elif _torch_saved._overlaps(bounds, sources):
             raise ValueError("Expected fresh storage disjoint from the stage arguments")
         # A DLPack wrapper can have a different storage base and its own
         # deleter. record_stream cannot protect that allocation on return.

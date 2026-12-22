@@ -210,3 +210,95 @@ def test_apply_protects_reads_and_accepts_a_fresh_saved_output():
         with pipe.access(writes=(src.detach(),)):
             src.detach().zero_()
     torch.testing.assert_close(grad, out * (1 - out))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_fresh_tuple_orders_named_results_and_siblings_with_one_event(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["pipeline_fresh_tuple"]
+    source = ti.ndarray(ti.f32, 4)
+    view = ti.interop.torch_cuda_view(source)
+    view.copy_(torch.tensor([2.0, 1.0, 1.0, -1.0], device="cuda"))
+    writer, first, second = (torch.cuda.Stream() for _ in range(3))
+    record, wait = torch.cuda.Stream.record_event, torch.cuda.Stream.wait_event
+    markers, waits = [], []
+
+    def emit(stream, event=None):
+        event = record(stream, event)
+        if stream == writer:
+            markers.append(event)
+        return event
+
+    def observe(stream, event):
+        if event in markers:
+            waits.append((stream, event))
+        wait(stream, event)
+
+    def sort(t):
+        torch.cuda._sleep(2000000)
+        return torch.sort(t, stable=True)
+
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        with ti.interop.torch_cuda_pipeline(share=pipe, allow_strided=True) as peer:
+            ticket = ti.interop.defer_torch_cuda_read(source)
+            with monkeypatch.context() as patch:
+                patch.setattr(torch.cuda.Stream, "record_event", emit)
+                patch.setattr(torch.cuda.Stream, "wait_event", observe)
+                with torch.cuda.stream(writer):
+                    result = pipe.apply(sort, ticket, allow_tuple=True)
+                assert ticket.closed and len(markers) == 1
+                with torch.cuda.stream(first):
+                    order = peer.apply(torch.clone, result.indices)
+                with torch.cuda.stream(second):
+                    values = pipe.apply(torch.clone, result.values)
+                assert waits == [(first, markers[0]), (second, markers[0])]
+            peer.return_only()
+        with torch.cuda.stream(writer):
+            even, odd, unused = pipe.apply(lambda t: (*t.square().view(2, 2).t(), None), values, allow_tuple=True)
+        assert unused is None
+        with torch.cuda.stream(first):
+            combined = pipe.apply(torch.add, odd, even, allow_tuple=True)
+        with pipe.access(writes=(source,)) as (dst,):
+            dst.zero_()
+    assert order.tolist() == [3, 1, 2, 0]
+    assert values.tolist() == [-1, 1, 1, 2]
+    assert combined.tolist() == [2, 5]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_fresh_tuple_rejects_alias_or_foreign_member_without_publishing_a_prefix(monkeypatch):
+    torch = _torch()
+    src = torch.ones(64, device="cuda")
+    q = ti.interop.defer_torch_cuda_read(src)
+    side = torch.cuda.Stream()
+    other = ti.ndarray(ti.f32, 64)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pytest.raises(TypeError, match="bool"):
+            pipe.apply(torch.clone, q, allow_tuple=1)
+        with pytest.raises(ValueError, match="out"):
+            pipe.apply(torch.clone, q, out=other, allow_tuple=True)
+        assert not q.closed
+        with torch.cuda.stream(side):
+            with pytest.raises(ValueError, match="fresh"):
+                pipe.apply(lambda x: (x.clone(), None, x[4:]), q, allow_tuple=True)
+            assert q.closed
+            prefix = src.clone()
+            for result in ((), (None,), (prefix, src[:0]), (prefix, torch.from_dlpack(src.clone()))):
+                with pytest.raises(ValueError, match="fresh"):
+                    pipe.apply(lambda _: result, src, allow_tuple=True)
+            with pytest.raises(TypeError):
+                pipe.apply(lambda x: (x.clone(), (x.clone(),)), src, allow_tuple=True)
+            empty = src.new_empty(0)
+            with pytest.raises(ValueError, match="fresh"):
+                pipe.apply(lambda x: (x,), empty, allow_tuple=True)
+            (fresh,) = pipe.apply(lambda x: (x.clone(),), empty, allow_tuple=True)
+            assert fresh.numel() == 0
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", lambda *_: pytest.fail("spurious writer"))
+            pipe.apply(torch.clone, src)
+            # Inspect dependencies without consuming a rejected result.
+            patch.setattr(torch.cuda.Event, "query", lambda _: False)
+            assert pipe.write_status(prefix) == "ordered"
+        with pipe.access(writes=(src,)):
+            src.zero_()
+    assert src.eq(0).all()
