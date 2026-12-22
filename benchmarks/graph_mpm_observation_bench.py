@@ -59,7 +59,7 @@ def snapshot(
         saved_m[i, j] = mass[i, j]
 
 
-def build(mode, kernels, particles, size):
+def grid_step(kernels, particles, size):
     init, clear, p2g, update, g2p, _, _ = kernels
     arrays = _make_arrays(ti, particles, size)
     init(*arrays[:4])
@@ -76,6 +76,12 @@ def build(mode, kernels, particles, size):
     builder.dispatch(p2g, *state, *grid)
     builder.dispatch(update, *grid)
     builder.dispatch(g2p, *state, grid[0])
+    return builder, bindings, port, grid, clear
+
+
+def build(mode, kernels, particles, size):
+    builder, bindings, port, grid, clear = grid_step(kernels, particles, size)
+    vec = ti.types.vector(2, ti.f32)
     if mode == "snapshot":
         saved = (port("saved_v", vec, 2), port("saved_m", ti.f32, 2))
         bindings["saved_v"] = ti.Vector.ndarray(2, ti.f32, shape=(size, size))
