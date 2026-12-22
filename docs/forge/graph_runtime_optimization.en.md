@@ -311,7 +311,7 @@ Keep a fixed route if an occasional long batch would be unacceptable.
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
 condition and body kernel. The conditional graph holds the gate open.
-The masked graph keeps it open for the initial check and uses the latched
+The masked graph keeps it open for the initial check and uses the device
 predicate for each iteration. The two schedules still have separate
 recordings. Preparation starts on the first submission, even for jobs
 that end before a comparison. Short jobs may finish sooner on a fixed
@@ -323,12 +323,22 @@ This avoids compiling a second set of kernels during a later batch.
 A dictionary call after shared preparation interrupts the comparison.
 Subsequent bound submissions can start a new comparison.
 
-The adaptive masked route records the prefix and first condition once,
-then latches the device predicate before each body and its next condition.
+The adaptive masked route runs the prefix and first condition once.
+One decision covers both the body and the next condition, including
+visible writes after a predicate update. Any nonzero i32 means continue.
 The suffix executes once even on immediate exit. A sequence embedded in a
 parent qualifies when the whole payload fits one CUDA region. A selected
 device-range launch plan retains the conditional route. A pre-launch
 decline may fall back. A launch exception propagates without replay.
+
+An adaptive CUDA JIT recording can skip the latch kernel for each budget
+slot. Graph checks compiler effects against the actual device allocations.
+Only the last dispatch of the iteration may write the predicate, and it
+must consist of a single serial task running one thread. That task reads
+the decision on entry and may publish the next one before it finishes.
+An earlier write through another argument, an unknown effect or a parallel
+check retains the latch. Rebinding can change the proof even when shapes
+stay the same. No condition calls or their side effects are removed.
 
 An active snapshot keeps its position before later writes. When no copy
 is admitted, a separate recording can combine the remaining work across
@@ -353,8 +363,11 @@ python benchmarks/graph_projected_solve_bench.py --samples 240 --only auto
 ```
 
 The embedded red-black solver records the iteration count, check count,
-terminal predicate and midpoint for each solve. The hand version folds
-the condition into initialization and the second sweep. Compare
+terminal predicate and midpoint for each solve. Its Graph sweeps take
+neither a predicate nor a check counter. The hand version guards each
+sweep and folds the condition into initialization and the second sweep.
+In both benchmarks, `direct_predicate` describes the recorded masked
+variants. The number of masked batches indicates actual use. Compare
 `mean_us` (includes trials after one solve), `inclusive_us` (also includes
 construction and the first solve) and `worst_batch_ms`. A percentile can
 miss the single most expensive capture. In both benchmarks,
