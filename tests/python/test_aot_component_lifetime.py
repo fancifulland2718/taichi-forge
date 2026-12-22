@@ -95,6 +95,61 @@ def test_kernel_plan_after_last_close_rechecks_new_storage(tmp_path):
             assert not runtime._resources
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_kernel_plan_array_headers_remain_local_to_binding(tmp_path):
+    from contextlib import ExitStack, closing
+    from taichi_forge_runtime.aot import AotError, ExecutionPlan, Scalar
+
+    @ti.kernel
+    def sample(tag: ti.i32, bias: ti.types.ndarray(ti.i32, 0),
+               grid: ti.types.ndarray(ti.i32, 2), out: ti.types.ndarray(ti.i32, 1)):
+        for i in out:
+            out[i] = tag + bias[None] + grid[i, grid.shape[1] - 1] + grid.shape[0] * 100
+
+    artifact = ti.aot.Module()
+    artifact.add_kernel(sample)
+    path = tmp_path / "headers.tcm"
+    artifact.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    plan = ExecutionPlan([dict(kind="kernel", entry="sample", arguments=["tag", "bias", "grid", "out"])])
+    with Runtime(arch) as runtime, runtime.load_module(path) as module:
+        baseline = set(runtime._resources)
+
+        def bind(stack, height, width, tag):
+            def array(shape):
+                return stack.enter_context(closing(runtime.ndarray("i32", shape)))
+
+            grid, bias, out = array((height, width)), array(()), array(height)
+            grid.write(struct.pack(f"<{height * width}i", *range(height * width)))
+            bias.write(struct.pack("<i", width))
+            args = dict(tag=Scalar("i32", tag), grid=grid, bias=bias, out=out)
+            with pytest.raises(AotError, match="rank|shape"):
+                module.prepare_execution(plan, dict(args, grid=out))
+            call = stack.enter_context(module.prepare_execution(plan, args))
+            call.initialize()
+
+            def check():
+                call.run()
+                assert struct.unpack(f"<{height}i", out.read()) == tuple(
+                    tag + width + (i + 1) * width - 1 + height * 100 for i in range(height)
+                )
+
+            return check
+
+        with ExitStack() as first:
+            original = bind(first, 2, 7, 1)
+            original()
+            for width in (2, 11, 1):
+                with ExitStack() as second:
+                    replacement = bind(second, 7, width, -2)
+                    replacement()
+                    original()
+                    replacement()
+                original()
+        assert set(runtime._resources) == baseline
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_plan_array_slots_keep_names_and_independent_shapes(tmp_path, monkeypatch):
     from contextlib import ExitStack, closing

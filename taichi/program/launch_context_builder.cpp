@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 #include <taichi/program/launch_context_builder.h>
@@ -305,10 +306,11 @@ void LaunchContextBuilder::set_array_shape_and_strides(
   TI_ERROR_IF(strides_bytes != nullptr && strides_bytes->size() != index_rank,
               "Array stride rank does not match the kernel argument");
 
-  std::vector<std::int64_t> canonical_strides(index_rank);
+  const auto *array_type =
+      args_type->get_element_type(arg_id)->as<StructType>();
+  std::vector<std::int64_t> canonical_strides;
   if (strides_bytes == nullptr) {
-    const auto *array_type =
-        args_type->get_element_type(arg_id)->as<StructType>();
+    canonical_strides.resize(index_rank);
     const auto scalar_type =
         array_type->get_element_type({TypeFactory::DATA_PTR_POS_IN_NDARRAY})
             ->as<PointerType>()
@@ -335,6 +337,32 @@ void LaunchContextBuilder::set_array_shape_and_strides(
     strides_bytes = &canonical_strides;
   }
 
+  // The compiled header already describes the slots shared by all
+  // bindings. Resolve its base once, but write this argument's own values.
+  // An implicit or non-i32 member still needs the generic ABI conversion.
+  const auto &header = array_type->elements().at(0);
+  const auto *fields = header.type->cast<StructType>();
+  const auto array_offset = args_type->get_element_offset(arg_id);
+  TI_ERROR_IF(array_offset > arg_buffer_size ||
+                  header.offset > arg_buffer_size - array_offset,
+              "Array header exceeds the argument buffer");
+  const auto base = array_offset + header.offset;
+  const auto available = arg_buffer_size - base;
+  auto write = [&](int slot, int32 value) {
+    if (fields) {
+      const auto &field = fields->elements().at(slot);
+      if ((slot == 0 || field.offset != 0) &&
+          field.type->is_primitive(PrimitiveTypeID::i32)) {
+        TI_ERROR_IF(field.offset > available ||
+                        sizeof(value) > available - field.offset,
+                    "Array metadata exceeds the argument buffer");
+        std::memcpy(ctx_->arg_buffer + base + field.offset, &value,
+                    sizeof(value));
+        return;
+      }
+    }
+    set_struct_arg(concatenate_vector<int>(arg_id, {0, slot}), value);
+  };
   for (std::size_t axis = 0; axis < index_rank; ++axis) {
     TI_ERROR_IF(shape[axis] < 0 ||
                     shape[axis] > (std::numeric_limits<std::int32_t>::max)(),
@@ -343,21 +371,13 @@ void LaunchContextBuilder::set_array_shape_and_strides(
     TI_ERROR_IF(stride < 0 ||
                     stride > (std::numeric_limits<std::int32_t>::max)(),
                 "Array byte stride exceeds the positive int32 affine ABI");
-    set_struct_arg(concatenate_vector<int>(arg_id, {0, (int32)axis}),
-                   static_cast<int32>(shape[axis]));
-    set_struct_arg(
-        concatenate_vector<int>(
-            arg_id,
-            {0, TypeFactory::stride_pos_in_ndarray(
-                    static_cast<int>(index_rank), static_cast<int>(axis))}),
-        static_cast<int32>(stride));
+    write(static_cast<int>(axis), static_cast<int32>(shape[axis]));
+    write(TypeFactory::stride_pos_in_ndarray(static_cast<int>(index_rank),
+                                            static_cast<int>(axis)),
+          static_cast<int32>(stride));
   }
-  set_struct_arg(
-      concatenate_vector<int>(
-          arg_id,
-          {0, TypeFactory::affine_mode_pos_in_ndarray(
-                  static_cast<int>(index_rank))}),
-      layout_mode);
+  write(TypeFactory::affine_mode_pos_in_ndarray(static_cast<int>(index_rank)),
+        layout_mode);
 }
 void LaunchContextBuilder::set_arg_external_array_with_shape(
     const std::vector<int> &arg_id,
