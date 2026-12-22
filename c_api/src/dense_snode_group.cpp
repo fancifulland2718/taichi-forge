@@ -84,7 +84,7 @@ std::size_t capi::LlvmRuntime::compile_dense_snode_layout(
   auto *context = executor_->get_llvm_context();
   StructCompilerLLVM compiler(arch, executor_->get_config(), context,
                               context->new_module("component_layout"), -1);
-  compiler.run_layout(root);
+  compiler.run_layout(root, /*emit_stubs=*/false);
   return compiler.root_size;
 }
 

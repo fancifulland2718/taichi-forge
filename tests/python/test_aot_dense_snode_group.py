@@ -173,6 +173,27 @@ def _compiled_nodes(root):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_layout_only_dense_groups_match_nested_compiled_trees():
+    from tests.python.test_dense_snode_schema import _soa_tensor_group
+
+    schema, _, producer, _, _, _ = _soa_tensor_group(2, 1)
+    try:
+        with Runtime(ti.cfg.arch.name) as runtime:
+            # Revisit an extent after its layout is retired. Each projected
+            # lane has its own nested branch and must use the current tree.
+            for n, width in ((5, 7), (3, 2), (5, 7)):
+                _, _, reference, root, _, _ = _soa_tensor_group(n, width)
+                try:
+                    with runtime.dense_snode_group(schema.to_json(), {"N": n, "D": width}) as group:
+                        assert group.layout["nodes"] == _compiled_nodes(root)
+                        assert group.nbytes == root.cell_size_bytes
+                finally:
+                    reference.destroy()
+    finally:
+        producer.destroy()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_indexed_host_transfers_preserve_dense_neighbors_and_bounds():
     builder = ti.FieldsBuilder()
     block = builder.dense(ti.ij, (3, 2))

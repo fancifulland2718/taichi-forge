@@ -36,6 +36,12 @@ StructCompilerLLVM::StructCompilerLLVM(Arch arch,
 
 void StructCompilerLLVM::generate_types(SNode &snode) {
   TI_AUTO_PROF;
+  build_node_type(snode, tlctx_->get_data_layout(), nullptr);
+}
+
+void StructCompilerLLVM::build_node_type(SNode &snode,
+                                         const llvm::DataLayout &layout,
+                                         NodeTypes *local_types) {
   auto type = snode.type;
   if (snode.is_bit_level)
     return;
@@ -50,8 +56,9 @@ void StructCompilerLLVM::generate_types(SNode &snode) {
   for (int i = 0; i < snode.ch.size(); i++) {
     if (!snode.ch[i]->is_bit_level) {
       // Bit-level SNodes do not really have a corresponding LLVM type
-      auto ch = get_llvm_node_type(module.get(), snode.ch[i].get());
-      ch_types.push_back(ch);
+      auto *child = snode.ch[i].get();
+      ch_types.push_back(local_types ? local_types->at(child)
+                                     : get_llvm_node_type(module.get(), child));
     }
   }
 
@@ -60,12 +67,12 @@ void StructCompilerLLVM::generate_types(SNode &snode) {
   // LLVMContext, so creating one per SNode retains every historical layout.
   auto ch_type = llvm::StructType::get(*ctx, ch_types);
 
-  snode.cell_size_bytes = tlctx_->get_type_size(ch_type);
+  snode.cell_size_bytes = layout.getTypeAllocSize(ch_type);
 
   for (int i = 0; i < snode.ch.size(); i++) {
     if (!snode.ch[i]->is_bit_level) {
       snode.ch[i]->offset_bytes_in_parent_cell =
-          tlctx_->get_struct_element_offset(ch_type, i);
+          layout.getStructLayout(ch_type)->getElementOffset(i);
     }
   }
 
@@ -156,6 +163,11 @@ void StructCompilerLLVM::generate_types(SNode &snode) {
 
   TI_ASSERT(node_type != nullptr);
   TI_ASSERT(body_type != nullptr);
+
+  if (local_types) {
+    local_types->emplace(&snode, node_type);
+    return;
+  }
 
   // The uniquely named declaration carries the SNode-to-layout mapping.
   // Its return type is structural as well, allowing repeated layouts to reuse
@@ -284,19 +296,25 @@ std::string StructCompilerLLVM::type_stub_name(SNode *snode) {
   return snode->node_type_name + "_type_stubs";
 }
 
-void StructCompilerLLVM::run_layout(SNode &root) {
+void StructCompilerLLVM::run_layout(SNode &root, bool emit_stubs) {
   TI_AUTO_PROF;
-  // bottom to top
   collect_snodes(root);
-
-  auto snodes_rev = snodes;
-  std::reverse(snodes_rev.begin(), snodes_rev.end());
-
-  for (auto &n : snodes_rev)
-    generate_types(*n);
-
-  auto node_type = get_llvm_node_type(module.get(), &root);
-  root_size = tlctx_->get_type_size(node_type);
+  // A standalone Dense group needs the same target ABI, but has no
+  // accessors or later module consumer. Keep child types and LLVM's
+  // computed struct offsets only for this bottom-up traversal.
+  const auto layout = tlctx_->get_data_layout();
+  NodeTypes local;
+  if (!emit_stubs)
+    local.reserve(snodes.size());
+  for (auto it = snodes.rbegin(); it != snodes.rend(); ++it) {
+    if (emit_stubs)
+      generate_types(**it);
+    else
+      build_node_type(**it, layout, &local);
+  }
+  auto *node_type = emit_stubs ? get_llvm_node_type(module.get(), &root)
+                               : local.at(&root);
+  root_size = layout.getTypeAllocSize(node_type);
 }
 
 void StructCompilerLLVM::run(SNode &root) {
