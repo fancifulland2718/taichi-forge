@@ -32,7 +32,7 @@ def manifest_for_files(document):
         return document
     base = document.get("base", document)
     keys = ("version", "kind", "target", "target_capabilities", "artifact_format",
-            "module_roots", "files", "host_paths")
+            "module_roots", "distribution", "files", "host_paths")
     projected = {key: base[key] for key in keys if key in base}
     return dict(document, base=projected) if "base" in document else projected
 
@@ -236,7 +236,8 @@ class FrozenBuildCache:
         settings, cwd, _, *runtime = json.loads(self.recipe_context)
         return _encoded([settings, cwd, sys.path, *runtime])
 
-    def restore_unified_export(self, output, roots, targets, capabilities, options, *, files_only=False, indexed=False):
+    def restore_unified_export(self, output, roots, targets, capabilities, options, *, files_only=False, indexed=False,
+                               distribution=None):
         """Restore or update a complete unified export for this compiler request."""
         # A deterministic build script may already have checked its retained
         # output before importing the frontend. Bind that same input snapshot
@@ -246,7 +247,7 @@ class FrozenBuildCache:
             self._declared_key = self.key
         worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
         self.context = self._unified_recipe_context() + _encoded(
-            ["indexed-v4" if indexed else "unified-bc-library", roots, targets, capabilities, options,
+            ["indexed-v5" if indexed else "unified-bc-library", roots, targets, capabilities, options, distribution,
              worker_path, build_environment()])
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)

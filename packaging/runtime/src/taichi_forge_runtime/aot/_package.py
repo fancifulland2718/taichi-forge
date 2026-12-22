@@ -2656,7 +2656,14 @@ class LoadedPackage:
             from ._unified_library import HostProjection
 
             self._host_projection = HostProjection(self._name, self.directory, manifest, sources=sources)
-        self.host = None
+        self._host = None
+
+    @property
+    def host(self):
+        """With explicit exports, load the default only when it is requested."""
+        if "distribution" in self._manifest and self._entered:
+            return self.module(self._manifest["distribution"]["default"])
+        return self._host
 
     def _check(self):
         if self._closed:
@@ -2678,6 +2685,12 @@ class LoadedPackage:
         self._check()
         if not self._entered:
             raise RuntimeError("Enter the package context before resolving Host modules")
+        contract = self._manifest.get("distribution")
+        if contract is not None:
+            try:
+                name = contract["exports"][name]
+            except KeyError:
+                raise ModuleNotFoundError(f"No public module {name!r} in {contract['name']}") from None
         return _ModuleBinding(self).import_module(name)
 
     def storage_scope(self):
@@ -2713,7 +2726,7 @@ class LoadedPackage:
             raise RuntimeError("Package context is already active")
         self._entered = True
         try:
-            if self.host is None:
+            if self._host is None:
                 if self._host_projection is not None:
                     sys.meta_path.insert(0, self._host_projection)
                     spec = self._host_projection.find_spec(self._name)
@@ -2722,12 +2735,12 @@ class LoadedPackage:
                     spec = importlib.util.spec_from_file_location(
                         self._name, path, submodule_search_locations=[str(path.parent)]
                     )
-                self.host = importlib.util.module_from_spec(spec)
-                self.host._forge_package_owner = self
-                sys.modules[self._name] = self.host
-                spec.loader.exec_module(self.host)
-                if self._manifest.get("entry_module"):
-                    self.host = importlib.import_module(self._name + "." + self._manifest["entry_module"])
+                self._host = importlib.util.module_from_spec(spec)
+                self._host._forge_package_owner = self
+                sys.modules[self._name] = self._host
+                spec.loader.exec_module(self._host)
+                if "distribution" not in self._manifest and self._manifest.get("entry_module"):
+                    self._host = importlib.import_module(self._name + "." + self._manifest["entry_module"])
             return self
         except BaseException:
             self.__exit__(*sys.exc_info())

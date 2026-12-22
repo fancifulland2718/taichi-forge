@@ -72,7 +72,7 @@ def export_result(directory, descriptor, *, files_only):
         # Packaging needs the actual payload inventory, never device definitions.
         from ._frozen import manifest_for_files
 
-        base = dict(reader.section("context"), module_roots=descriptor["exports"], **reader.section("host"))
+        base = reader.discovery_manifest(descriptor["targets"][0])
         result = manifest_for_files(reader.unified_header(base))
     else:
         result = reader.unified_document()
@@ -102,6 +102,8 @@ def metadata_updates(document, base, *, host=False):
     parts = {"provenance": _provenance(base)}
     if host:
         parts["host"] = {key: base[key] for key in PARTS["host"] if key in base}
+        if document["version"] >= 5:
+            parts["host"].pop("entry_module", None)
     for name, part in parts.items():
         data = _section_bytes(name, encode(part))
         key = sections[name] = digest(data)
@@ -136,9 +138,15 @@ def _definition_order(entries):
         yield from group
 
 
-def _sections(base, *, shared=False):
+def _sections(base, *, shared=False, distribution=None):
     context = dict(base)
     context.pop("module_roots")
+    if distribution is not None:
+        from taichi_forge_runtime.aot._distribution import fingerprint
+
+        context.pop("module_root")
+        context.pop("entry_module")
+        context["distribution_sha256"] = fingerprint(distribution)
     entries = context.pop("entries")
     for name, fields in PARTS.items():
         part = {key: context.pop(key) for key in fields if key in context}
@@ -184,14 +192,19 @@ def _sections(base, *, shared=False):
     yield "definitions", definitions
 
 
-def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=None, shared=False):
+def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=None, shared=False,
+                distribution=None):
     """Write directly from producer records into a private staging tree."""
     sections = {}
-    document = dict(kind=KIND, version=4, exports=base["module_roots"], sections=sections,
-                    targets=targets, target_capabilities=target_capabilities, tcm_sha256=tcm_sha256)
+    document = dict(kind=KIND, sections=sections, targets=targets,
+                    target_capabilities=target_capabilities, tcm_sha256=tcm_sha256)
+    if distribution is not None:
+        document.update(version=5, distribution=distribution)
+    else:
+        document.update(version=4, exports=base["module_roots"])
     objects = stage / "objects"
     objects.mkdir(parents=True)
-    for name, part in _sections(base, shared=shared):
+    for name, part in _sections(base, shared=shared, distribution=distribution):
         if name == "definitions":
             from taichi_forge_runtime.aot._library_catalog import pack
 
@@ -325,14 +338,20 @@ def _retained_pool(manifest, prior):
     return result
 
 
-def write_production_index(stage, manifest, targets, capabilities, *, prior=None):
+def write_production_index(stage, manifest, targets, capabilities, *, prior=None, distribution=None, partial=False):
     from taichi_forge_runtime.aot._package_manifest import encode_manifest
 
+    if not partial and "application_modules" in manifest:
+        from taichi_forge_runtime.aot._distribution import publication
+
+        if prior is not None:
+            distribution = prior.distribution
+        distribution = publication(manifest, distribution)
     base = _retained_pool(manifest, prior) if prior is not None else None
     if base is None:
         base = encode_manifest(manifest)
     return write_index(stage, base, targets, capabilities, file_digest(stage / "code.tcm"),
-                       prior=prior, shared=True)
+                       prior=prior, shared=True, distribution=distribution)
 
 
 def publish_indexed_library(source, destination, *, previous=None):

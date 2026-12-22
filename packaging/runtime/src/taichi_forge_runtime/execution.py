@@ -297,6 +297,7 @@ class ExecutionSession:
         self._discovered_projection = None
         jit_dependencies = set()
         package_owned = set()
+        identities = {}
         for path in sorted(candidates):
             try:
                 manifest = json.loads(path.read_text(encoding="utf8"))
@@ -331,15 +332,29 @@ class ExecutionSession:
                 or not all(isinstance(x, str) for x in modules)
             ):
                 raise ValueError(f"Package has no valid module import boundary: {path}")
+            contract = manifest.get("distribution")
+            routes = {}
+            if contract is not None:
+                identity = contract["name"]
+                if identity in identities:
+                    raise ValueError(f"Ambiguous AOT distribution {identity!r}: {identities[identity]} and {path}")
+                identities[identity] = path
+                routes = contract["exports"]
+                root = contract["default"]
+                modules = roots = list(routes)
+            else:
+                roots = manifest.get("module_roots", [root])
             module_names = frozenset(modules) | {root}
-            roots = manifest.get("module_roots", [root])
             if not isinstance(roots, list) or root not in roots or not all(
                 isinstance(name, str) and name in module_names for name in roots
             ):
                 raise ValueError(f"Package has invalid export roots: {path}")
             exported = frozenset(roots)
             target = manifest.get("frontend_target", manifest.get("target"))
-            if self.mode == "hybrid" and target == self.arch:
+            if contract is not None:
+                # The retained closure belongs only to private Host imports.
+                package_owned.update(exported)
+            elif self.mode == "hybrid" and target == self.arch:
                 helpers = manifest.get("jit_dependency_modules", [])
                 if not isinstance(helpers, list) or not all(isinstance(name, str) for name in helpers):
                     raise ValueError(f"Invalid JIT dependency module list: {path}")
@@ -351,7 +366,7 @@ class ExecutionSession:
             packages = frozenset(
                 name
                 for name in module_names
-                if "host/" + name.replace(".", "/") + "/__init__.py" in manifest.get("files", {})
+                if "host/" + routes.get(name, name).replace(".", "/") + "/__init__.py" in manifest.get("files", {})
             )
             index.append((path.parent, target, exported, module_names, packages))
             # The ordinary single-library session already decoded this edition
@@ -393,7 +408,13 @@ class ExecutionSession:
                         return package._manifest["module_root"] + value.__name__[len(package._name):]
                     continue
                 if value.__name__.startswith(prefix):
-                    return value.__name__[len(prefix) :]
+                    source = value.__name__[len(prefix) :]
+                    contract = package._manifest.get("distribution")
+                    if contract is not None:
+                        routes = contract["exports"]
+                        if routes.get(source) != source:
+                            return next((k for k, v in routes.items() if v == source), None)
+                    return source
         return None
 
     def _resolve(self, name):

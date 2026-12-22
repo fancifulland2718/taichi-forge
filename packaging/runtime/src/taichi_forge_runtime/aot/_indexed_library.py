@@ -242,12 +242,46 @@ class IndexedLibrary:
         if document is None:
             document = _object((self.directory / "package.json").read_bytes())
         if (document.get("kind") != KIND or type(document.get("version")) is not int
-                or document["version"] not in (1, 2, 3, 4)
+                or document["version"] not in (1, 2, 3, 4, 5)
                 or not isinstance(document.get("sections"), dict)
                 or set(document["sections"]) != SECTIONS):
             raise ValueError("Unsupported indexed definition library")
         self.document = document
         self._sections = {}
+        self.distribution = None
+        if document["version"] == 5:
+            from ._distribution import validate
+
+            if "exports" in document:
+                raise ValueError("Duplicate import boundary")
+            self.distribution = validate(document.get("distribution"))
+        elif "distribution" in document:
+            raise ValueError("Unexpected distribution")
+
+    def _boundary(self, base, *, producer=False):
+        if self.distribution is None:
+            base["module_roots"] = self.document["exports"]
+            return base
+        from ._distribution import fingerprint, validate
+
+        contract = self.distribution
+        if (base.pop("distribution_sha256", None) != fingerprint(contract)
+                or {"module_root", "entry_module", "module_roots", "distribution"}.intersection(base)):
+            raise ValueError("Changed distribution contract")
+        if "application_modules" in base:
+            validate(contract, base)
+        routes = contract["exports"]
+        default = routes[contract["default"]]
+        base.update(entry_module=default, module_root=default)
+        if producer:
+            # The build graph owns discovery. An import alias is never a
+            # Python source module to pass to the compiler.
+            base["module_roots"] = base["dependencies"]["roots"]
+        elif contract["visibility"] == "application":
+            base["module_roots"] = list(routes)
+        else:
+            base["distribution"] = deepcopy(contract)
+        return base
 
     def _read(self, name):
         key = self.document["sections"][name]
@@ -310,10 +344,31 @@ class IndexedLibrary:
         if not result:
             raise KeyError(path)
         if not path:
-            result["exports"] = list(self.document["exports"])
+            if self.distribution is None:
+                result["exports"] = list(self.document["exports"])
+            else:
+                result["exports"] = list(self.distribution["exports"])
+                result["distribution"] = deepcopy(self.distribution)
             result["definitions"] = {name: item["variants"] for name, item in
                                      scopes["", False].get("definitions", {}).items()}
         return result
+
+    def public_module(self, name):
+        """Locate a public Host projection and its source scope without loading code."""
+        base = self.discovery_manifest(self.document["targets"][0])
+        if self.distribution is None:
+            raise ValueError("Public module lookup requires a distribution")
+        routes = self.distribution["exports"]
+        source = routes[name]
+        prefix = "host/" + source.replace(".", "/")
+        candidates = [p for p in (prefix + ".py", prefix + "/__init__.py") if p in base["files"]]
+        if len(candidates) != 1:
+            raise ValueError("Expected one Host projection for " + source)
+        path, = candidates
+        return dict(distribution=self.distribution["name"], source=source,
+                    exports=[key for key, value in routes.items() if value == source],
+                    host=base.get("host_paths", {}).get(path, path), sha256=base["files"][path],
+                    scope=self.browse(source))
 
     def section(self, name):
         if name not in self._sections:
@@ -397,7 +452,8 @@ class IndexedLibrary:
                 or set(host) - set(PARTS["host"]) or set(host).intersection(base)
                 or "module_roots" in base or "frontend_target" in base):
             raise ValueError("Invalid indexed library import boundary")
-        base.update(host, module_roots=self.document["exports"], frontend_target=target)
+        base.update(host, frontend_target=target)
+        self._boundary(base)
         if "application_modules" not in base:
             # Single-root exports may describe public children only by source.
             base["sources"] = self.section("provenance").get("sources", {})
@@ -427,23 +483,23 @@ class IndexedLibrary:
 
     def build_metadata(self):
         """Retrieve the source and dependency evidence for a new build."""
-        base = dict(self.section("context"), module_roots=self.document["exports"])
+        base = dict(self.section("context"))
         if self.document["version"] == 1:
             base.update(self.section("provenance"))
         else:
             _restore_provenance(base, self.section("provenance"))
-        return base
+        return self._boundary(base, producer=True)
 
     def relink_manifest(self):
         """Keep retained slots shared while a private linker edits individual rows."""
         from ._package_manifest import decode_manifest
 
-        base = self._document(runtime=False, shared=True)["base"]
+        base = self._document(runtime=False, shared=True, producer=True)["base"]
         manifest = decode_manifest(base)
         manifest["entries"] = _IndexedEntries(manifest["entries"])
         return manifest
 
-    def _document(self, *, runtime, shared=False):
+    def _document(self, *, runtime, shared=False, producer=False):
         base = dict(self.section("context"))
         for name, fields in PARTS.items():
             if name == "provenance" and self.document["version"] >= 2:
@@ -463,7 +519,8 @@ class IndexedLibrary:
                 name: row.copy() if isinstance(row, dict) and type(row.get("captures")) is int else row
                 for name, row in base["entry_bindings"].items()
             }
-        base.update(entries=self._entries(shared=runtime or shared), module_roots=self.document["exports"])
+        self._boundary(base, producer=producer)
+        base["entries"] = self._entries(shared=runtime or shared)
         return self.unified_header(base)
 
     def unified_header(self, base):

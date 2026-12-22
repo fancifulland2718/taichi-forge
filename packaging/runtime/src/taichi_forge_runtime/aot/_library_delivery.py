@@ -36,7 +36,7 @@ def _member(directory, name):
 def _inventory(directory):
     raw = _member(directory, "package.json").read_bytes()
     lib = IndexedLibrary(directory, _object(raw))
-    if lib.document["version"] != 4:
+    if lib.document["version"] < 4:
         raise ValueError("Delivery requires indexed library version 4")
     host = lib.section("host")
     files = {}
@@ -435,7 +435,7 @@ def apply_update(previous, update, destination):
             raise ValueError("Changed update descriptor")
         (stage / "package.json").write_bytes(raw)
         target = IndexedLibrary(stage)
-        if target.document["version"] != 4:
+        if target.document["version"] < 4:
             raise ValueError("Delivery requires indexed library version 4")
         expected = {"package.json", "update.json"}
         sources = _sources(previous, before)

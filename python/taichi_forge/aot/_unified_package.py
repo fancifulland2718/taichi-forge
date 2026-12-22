@@ -178,6 +178,13 @@ def _worker(request, *, previous_declarations=None):
                 roots = family_roots
                 inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
         files, _, discovery, _, modules, _, packages, syntax = inputs
+        contract = request.get("distribution")
+        public = None
+        if contract:
+            public = set(contract["exports"].values())
+            for alias, module in contract["exports"].items():
+                if module not in modules:
+                    raise PackageExportError(f"Unresolved public Host module {alias!r} -> {module!r}")
         assets = {} if replay else shader_assets(files, modules, syntax)
         cache = previous = retry_directory = None
         retry = False
@@ -244,7 +251,7 @@ def _worker(request, *, previous_declarations=None):
         try:
             manifest, documents = _export_package(
                 directory, declarations, source_root, (), "unified-bc-library", compilation,
-                cache, assets, projection=projection, numerical_slice=selection, log=log)
+                cache, assets, projection=projection, numerical_slice=selection, log=log, public_modules=public)
         except PackageExportError:
             if retry_directory is not None and cache.captures:
                 try:
@@ -375,7 +382,8 @@ def _worker(request, *, previous_declarations=None):
 
     # Full exports and private relink inputs share one representation.
     del manifest["frontend_target"]
-    write_production_index(projection.staging, manifest, request["targets"], request["capabilities"])
+    write_production_index(projection.staging, manifest, request["targets"], request["capabilities"],
+                           distribution=request.get("distribution"), partial=selection is not None)
     if log:
         log.finish()
 
@@ -868,7 +876,7 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
 
 
 def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None,
-                   files_only=False):
+                   files_only=False, distribution=None):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_build._build_log import build_log
     from ._package_sources import package_roots
@@ -886,6 +894,11 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
         raise ValueError("Unified LLVM targets must be x64, cuda or vulkan")
     capability_sets = caps if isinstance(caps, dict) else {name: list(caps or ()) for name in targets}
     roots = package_roots(package, source_root)
+    if distribution is not None:
+        from taichi_forge_runtime.aot._distribution import public_contract
+
+        distribution = dict(public_contract(distribution), visibility="explicit")
+        roots = sorted(roots, key=lambda item: item.__name__)
     options = _init_options() if options is None else options
     root_files = [(root.__name__, str(Path(root.__file__).resolve())) for root in roots]
     if log:
@@ -902,7 +915,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
         # One recipe can request different roots, targets or compiler settings.
         build_cache = frozen.producer_cache
         restored = frozen.restore_unified_export(output, root_files, targets, capability_sets, options,
-                                                 files_only=files_only, indexed=True)
+                                                 files_only=files_only, indexed=True, distribution=distribution)
         if restored is not None:
             if log:
                 log.finish()
@@ -910,7 +923,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
         if log and frozen.last:
             log.write("no matching receipt or isolated edit; resolving the full declaration scope")
     return _produce(output, root_files, targets, capability_sets, options, source_root, build_cache, numerical_slice,
-                    frozen=frozen, log=log, run_worker=_spawn_worker)
+                    frozen=frozen, log=log, run_worker=_spawn_worker, distribution=distribution)
 
 
 def _spawn_worker(request):
@@ -942,14 +955,14 @@ def _spawn_worker(request):
 
 
 def _produce(output, root_files, targets, capability_sets, options, source_root, build_cache, numerical_slice,
-             *, frozen=None, log=None, run_worker):
+             *, frozen=None, log=None, run_worker, distribution=None):
     from taichi_forge._lib import core
     from ._package import _publish_package
 
     with tempfile.TemporaryDirectory(prefix=".forge-unified-build-", dir=output.parent) as temporary:
         workspace = Path(temporary)
         request = dict(directory=str(workspace), compiler=core.__file__, options=options,
-                       roots=root_files, targets=targets, capabilities=capability_sets,
+                       roots=root_files, targets=targets, capabilities=capability_sets, distribution=distribution,
                        source_root=str(Path(source_root).resolve()) if source_root else None,
                        cache=str(Path(build_cache).resolve()) if build_cache is not None else None)
         if frozen is not None:
