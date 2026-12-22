@@ -477,6 +477,24 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
         sequence[index:index + 1] = replacements
         return True
 
+    def storage_signature(owner, item):
+        """Only a fixed, incompatible array ABI can rule out shared storage."""
+        from taichi_forge.types._argument_descriptor import describe_element_type
+        from ._package_types import resolve_type
+
+        if any(key in item for key in ("dtype_policy", "shape_policy", "struct_field")):
+            return None
+        module = item.get("declaration_module", owner.rpartition(".")[0])
+        try:
+            dtype = resolve_type(item["type_node"], vars(imported[module]))
+            element = describe_element_type(dtype)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if not element.is_complete or element.category not in ("scalar", "tensor"):
+            return None
+        rank = item["ndim"] if item["kind"] == "ndarray" else len(item["shape"])
+        return rank, str(element.scalar_type), tuple(element.shape)
+
     def expand_write_inventory(caller, arguments, declaration):
         marked = [value for value in arguments.values() if getattr(value, "_package_written_resource_inventory", False)]
         if not marked:
@@ -497,13 +515,20 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
         requirements, failures = inventory_cache[query]
         if failures:
             raise ValueError("Write inventory dependency proof failed:\n" + "\n".join(failures))
-        fields = set()
+        fields, sequences, ports = set(), set(), set()
         for owner, path in requirements:
             if not path:
                 domain = declared_fields(owner)
                 if domain is None:
                     return False
                 fields.update(domain)
+                continue
+            item = owners[owner][0].get(path[0], {})
+            if item.get("kind") == "host_owner_sequence":
+                sequences.update(sequence_domain(item))
+                continue
+            if item.get("kind") == "ndarray" and item.get("external"):
+                ports.add(storage_signature(owner, item))
                 continue
             field = member_type(owner, path)
             if field is None:
@@ -514,6 +539,18 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
                 from ._package_field_like import declared_struct_members
 
                 fields.update((field[0], (*field[1], member)) for member in declared_struct_members(source_item))
+        # Typed borrows preserve an ABI, not the identity of the backing
+        # allocation. Keep compatible sources across the entire sequence,
+        # even if the recording never names the private storage directly.
+        if ports:
+            for kind in sequences:
+                domain = declared_fields(kind)
+                if domain is None:
+                    return False
+                for owner, path in domain - fields:
+                    signature = storage_signature(owner, owners[owner][0][path[0]])
+                    if signature is None or None in ports or signature in ports:
+                        fields.add((owner, path))
         if not fields:
             raise ValueError("Write inventory has no declared Field input domain")
         call = declaration["constructor_call"]

@@ -12029,6 +12029,56 @@ class State:
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_write_inventory_retains_sequence_storage_choices(tmp_path, monkeypatch):
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace(
+        "@ti.data_oriented\nclass Model:\n    def __init__(self, n):", """@ti.data_oriented
+class Step:
+    def __init__(self, owns, source=None):
+        self.owns = owns
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("owns", choices=(False, True))
+        scope.shared = scope.field(ti.i32, shape=1)
+        scope.other_type = scope.field(ti.f32, shape=1)
+        scope.other_rank = scope.field(ti.i32, shape=())
+        if self.owns:
+            scope.state = scope.field(ti.i32, shape=1)
+        else:
+            scope.borrow("state", source, source_scope=True, dtype=ti.i32, shape=(1,))
+    @ti.kernel
+    def advance(self):
+        self.state[0] += 2
+
+@ti.data_oriented
+class Model:
+    steps: tuple[Step, ...]
+    def __init__(self, n, steps):"""
+    ).replace("        scope.checkpoint = Checkpoint(self)", """        self.steps = tuple(steps)
+        scope.owner_sequence("steps", self.steps)
+        scope.checkpoint = Checkpoint(self)""").replace("        append_step(self, builder)", """        append_step(self, builder)
+        for step in self.steps:
+            builder.dispatch(step.advance)""")
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Step\n")
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    # The numerical port can name private storage or another element's
+    # matching allocation. Neither incompatible sibling can supply it.
+    assert len(manifest["input_families"]["definition_fixture.model.Copy"]) == 3
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        owned = code.host.Step(True)
+        alias = code.host.Step(False, owned.shared)
+        model = code.host.Model(5, [owned, alias])
+        copies = model.checkpoint.copies
+        assert {id(c.source) for c in copies} == {id(model.values), id(owned.state), id(owned.shared)}
+        for c in copies:
+            c.save()
+        for step in model.steps:
+            step.advance()
+        assert owned.state[0] == owned.shared[0] == 2
+        for c in copies:
+            c.restore()
+        assert owned.state[0] == owned.shared[0] == 0
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 @pytest.mark.parametrize("escape", ["none", "mapping", "other_read", "last", "parent"])
 def test_package_write_inventory_direct_sequence_preserves_children(tmp_path, monkeypatch, escape):
     source = CYCLIC_WRITE_INVENTORY_SOURCE.replace(
@@ -12061,8 +12111,7 @@ class Model:
         ).replace(
             "    def record(self, builder):",
             "    @ti.kernel\n    def advance_step(self, item: ti.template()):\n        item.state[None] += 2\n"
-            "    def direct(self):\n        for step in self.steps:\n            self.advance_step(step)\n"
-            "    def record(self, builder):",
+            "    def record(self, builder: ti.graph.GraphBuilder):",
         ).replace("builder.dispatch(step.advance)", "forward(builder, self.advance_step, {'self': self, 'item': step})")
     elif escape == "other_read":
         source = source.replace("builder.dispatch(step.advance)", "builder.dispatch(step.advance)\n            id(step)")
@@ -12088,7 +12137,10 @@ class Model:
             for c in copies:
                 c.save()
             for s in steps:
-                s.advance()
+                if escape == "mapping":
+                    model.advance_step(s)
+                else:
+                    s.advance()
                 assert s.state[None] == 2
             for c in copies:
                 c.restore()

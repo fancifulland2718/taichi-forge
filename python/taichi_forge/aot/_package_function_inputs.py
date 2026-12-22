@@ -1061,6 +1061,10 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
             if len({choice["owner_type"] for choice in item.get("owner_alternatives", ())}) > 1:
                 return None  # A choice is not evidence for its first receiver type.
             return owner_fact((item["owner_type"],))
+        if resource_inventory is not None and item.get("kind") == "ndarray" and item.get("external"):
+            # A typed port can alias storage in a sequence, including a
+            # conditional allocation hidden behind the public member.
+            inventory.add((owner.identity, (name,)))
         if item.get("kind") in ("dense_field", "model_tensor_field", "borrowed_field", "fixed_snode_field") or (
             resource_inventory is not None and item.get("kind") == "field_like"
         ):
@@ -2128,6 +2132,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                                 break
                                             pending_elements.update((id(e), e) for e in elements)
                                         else:
+                                            inventory.add((receiver.identity, (part.attr,)))
                                             continue
                                     inventory.update((kind, ()) for kind in kinds)
                                     continue
