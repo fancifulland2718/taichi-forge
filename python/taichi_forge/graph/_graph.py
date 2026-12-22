@@ -940,7 +940,12 @@ class _GraphObservationState:
         return True
 
 
-def _with_probe_frame(prepared, slot, *, capture):
+def _with_probe_frame(prepared, slot, spec, *, capture):
+    if "probe" not in slot:
+        bindings, _ = _materialize_graph_internal_bindings(spec._probe_bindings)
+        flattened = _GraphRunContext()._flatten_runtime_args(bindings)
+        slot.update(probe=bindings, probe_frame=flattened,
+                    probe_bytes=_graph_internal_storage_bytes(spec._probe_bindings), probe_captures=0)
     # Never mutate the canonical arguments of a published BindingVersion.
     frame = prepared.flattened_args
     return replace(
@@ -994,13 +999,8 @@ class _GraphObservationArenaLease:
         # Reclamation of this slot already requires completion, including
         # discarded samples. Keep scratch out of the packed readback sources.
         slot = self._state._slot
-        if "probe" not in slot:
-            bindings, _ = _materialize_graph_internal_bindings(spec._probe_bindings)
-            flattened = _GraphRunContext()._flatten_runtime_args(bindings)
-            slot.update(probe=bindings, probe_frame=flattened,
-                        probe_bytes=_graph_internal_storage_bytes(spec._probe_bindings), probe_captures=0)
         self._using_probe = True
-        return _with_probe_frame(prepared, slot, capture=True)
+        return _with_probe_frame(prepared, slot, spec, capture=True)
 
     def enqueue_tail_readback(self):
         if self._state is not None:
@@ -1189,13 +1189,19 @@ class _GraphObservationArena:
             if self._reader_progress is not None:
                 self._reader_progress.notify()
 
-    def available_probe(self):
+    def available_probe(self, *, allow_first_use=False):
         # A ticket owns the packed bytes, not the inputs to the pack.
         # Never consume display capacity or force readback just to reuse
         # an existing scalar. The Graph lifecycle lock excludes a new
         # submission. A concurrent ticket read may release the state but
         # cannot change its attached completion. Do not take its read lock.
         # Captures fill from the front, so prefer the last available frame.
+        # A fixed sampling interval may always capture on the canonical
+        # lane, so no slot has scratch yet. On first contention a slot
+        # without a probe can supply a new, independent address even if
+        # its packed result is still pending. Never grow the arena here.
+        if allow_first_use and self._slots and not any("probe" in slot for slot in self._slots):
+            return self._slots[-1]
         for slot in reversed(self._slots):
             if "probe" not in slot or not _probe_available(slot):
                 continue
@@ -21487,6 +21493,9 @@ class Graph:
             self._slot_local_probes and not self._optional_snapshot_workspace
             and impl.current_cfg().arch == _ti_core.Arch.vulkan
         )
+        self._start_idle_probe = self._reuse_idle_probes and any(
+            getattr(node, "_ordered_condition", ()) for node in self._spec.structured_control_roots
+        )
         if self._cuda_concurrent_workspace_pair:
             self._workspace_pool.materialize_pair()
         self._latest_instance = self._instance
@@ -22426,7 +22435,9 @@ class Graph:
                 borrowed_probe = None
                 if (self._reuse_idle_probes and rotate_capture and observation_lease is None
                         and not self._instance.exclusive_internal_storage_available):
-                    borrowed_probe = self._instance._observation_arena.available_probe()
+                    borrowed_probe = self._instance._observation_arena.available_probe(
+                        allow_first_use=self._start_idle_probe
+                    )
                 skip_workspace = skip_workspace or local_probe or borrowed_probe is not None
                 if skip_workspace:
                     submission_instance = self._instance
@@ -22485,7 +22496,7 @@ class Graph:
                         binding_version=binding_version,
                     )
                     if borrowed_probe is not None:
-                        prepared = _with_probe_frame(prepared, borrowed_probe, capture=False)
+                        prepared = _with_probe_frame(prepared, borrowed_probe, self._spec, capture=False)
                     elif local_probe:
                         prepared = observation_lease.with_local_probe(prepared, self._spec)
                     elif (

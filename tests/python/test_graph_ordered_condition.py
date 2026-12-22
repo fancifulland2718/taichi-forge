@@ -207,10 +207,7 @@ def compute_score(status: S, score: S):
     score[None] = status[None] - 9
 
 
-@pytest.mark.parametrize("prior", [None, "flag", "score"])
-@test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_rotate_only_after_first_use_proof(monkeypatch, prior):
-    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+def ordered_score(prior=None):
     b = ti.graph.GraphBuilder()
     x, checks, status, result = [
         ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
@@ -242,6 +239,14 @@ def test_rotate_only_after_first_use_proof(monkeypatch, prior):
     if prior:
         graph._instance._fixed_runtime_args[prior].fill(0)
     bound = graph.bind(args)
+    return graph, bound, args
+
+
+@pytest.mark.parametrize("prior", [None, "flag", "score"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_rotate_only_after_first_use_proof(monkeypatch, prior):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, bound, args = ordered_score(prior)
     value, previous, total = 4, 0, 0
     held = []
     for i in range(24):
@@ -259,6 +264,59 @@ def test_rotate_only_after_first_use_proof(monkeypatch, prior):
     graph.close()
     for t, record in reversed(held):
         assert t.observations()["observation"] == record
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_first_idle_use_of_ordered_scratch(monkeypatch):
+    class Busy:
+        waits = 0
+
+        def done(self):
+            return False
+
+        def wait(self):
+            self.waits += 1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    graph, bound, args = ordered_score()
+    instance = graph._instance
+    assert graph._reuse_idle_probes
+    first = graph.submit(bound)
+    first.wait()
+    state = first._observation
+    slot = state._slot
+    assert "probe" not in slot
+    canonical = instance._exclusive_internal_completion = Busy()
+    before = graph.execution_stats().memory
+    # Do not allocate a second frame until validation has succeeded.
+    with pytest.raises(RuntimeError, match="alias|distinct|different"):
+        graph.submit(dict(args, predicate=args["status"]), observations=False)
+    assert "probe" not in slot and args["x"][None] == 2
+    original = state._completion
+    state._completion = pending = Busy()
+    try:
+        graph.submit(bound, observations="requested").wait()
+        assert not canonical.waits and not pending.waits
+        assert instance._exclusive_internal_completion is canonical
+        assert slot["state"] is state and slot["probe_reuses"] == 1
+        assert slot["probe_captures"] == 0 and args["result"][None] == 15
+        after = graph.execution_stats().memory
+        assert after.observation_arena_slots == 1
+        assert after.persistent_observation_bytes == before.persistent_observation_bytes + 8
+        assert after.observation_host_readback_bytes == before.observation_host_readback_bytes
+    finally:
+        state._completion = original
+
+    outstanding = slot["probe_use"] = Busy()
+    assert first.observations()["observation"] == dict(result=10, x=2, score=3)
+    # Reading the packet releases the display slot, not its idle-use fence.
+    last = graph.submit(bound)
+    last.wait()
+    assert canonical.waits == 1 and not outstanding.waits
+    assert slot["probe_use"] is outstanding
+    graph.close()
+    assert outstanding.waits == 1
+    assert last.observations()["observation"] == dict(result=16, x=0, score=1)
 
 
 @ti.kernel
