@@ -584,7 +584,12 @@ def test_reused_display_scalar_around_ordered_condition(monkeypatch, reader):
         elif telemetry:
             assert t.telemetry().regions[0].logical_iterations == 2
         else:
-            assert omitted == {"display": 2, "before": 1, "after": 1}.get(reader, 0)
+            assert omitted == {"display": 2, "before": 1, "after": 1, "arm": 1}.get(reader, 0)
+            if reader == "arm":
+                # Only the post-branch square can disappear. The possible
+                # read pins the first square even on a non-taken arm.
+                assert not g._slot_local_probes and not g._reuse_idle_probes
+                assert g._instance._fixed_runtime_args["score"][None] == first
         if i == 2:
             assert g.latest_observation_stats()["request_pending"]
             assert held[0][0].observations() == held[0][1]
