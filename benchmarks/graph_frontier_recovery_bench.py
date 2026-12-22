@@ -11,11 +11,12 @@ from time import perf_counter_ns
 
 import numpy as np
 import taichi_forge as ti
-from graph_frontier_bench import batch, build, kernels, reference
+from graph_frontier_bench import batch, build, check_entry, kernels, reference
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--entry", action="store_true", help="Pair incoming and final frontiers across slow polling")
     parser.add_argument("--reader", action="store_true", help="Also save the exact coverage on every step")
     parser.add_argument("--samples", type=int, default=48, help="Batches per phase")
     parser.add_argument("--early-history", action="store_true", help="Mix mandatory and sampled work in one segment")
@@ -31,14 +32,21 @@ def main():
     phases = [(0, False), (8, True), (1, False), (8, True), (0, False)]
     steps = args.samples * length * len(phases)
     mode = "reader" if args.reader else "probe"
-    case = build(mode, kernels(side), side, budget, schedule, steps, maskable=True, early_history=args.early_history)
+    case = build(mode, kernels(side), side, budget, schedule, steps, maskable=True,
+                 early_history=args.early_history, entry=args.entry)
     graph, _, data = case
+    def local_captures():
+        return sum(slot.get("probe_captures", 0) for slot in graph._instance._observation_arena._slots)
+
     rows = []
     index = 0
     previous = -1
     for period, drain in phases:
         start = graph.latest_observation_stats()
-        acquisitions = graph.execution_stats().memory.workspace_lane_acquisitions
+        memory = graph.execution_stats().memory
+        acquisitions = memory.workspace_lane_acquisitions
+        waits = memory.internal_storage_waits
+        local = local_captures()
         policy = graph._control_policy
         masked = policy.masked_batches if policy else None
         peaks = {}
@@ -68,6 +76,8 @@ def main():
                 display = sample.values["display"]
                 n = display["generation"]
                 assert previous < n < index and sample.index == n + 1
+                if args.entry:
+                    check_entry(sample.values, mode, side, schedule[n % len(schedule)])
                 assert tuple(display[k] for k in ("depth", "active", "status", "total")) == refs[n % len(refs)][0]
                 if marked and stats["skipped"] == start["skipped"]:
                     assert (n, sample.sequence) == marked[-1]
@@ -77,8 +87,15 @@ def main():
         assert end["pending"] == 0
         delta = {k: end[k] - start[k] for k in ("delivered", "superseded", "skipped")}
         used = memory.workspace_lane_acquisitions - acquisitions
-        assert used == (length * args.samples if args.reader else delta["delivered"] + delta["superseded"])
+        rotated = local_captures() - local
+        assert not args.reader or rotated == 0
+        assert used + rotated == (length * args.samples if args.reader else delta["delivered"] + delta["superseded"])
+        memory = graph.execution_stats().memory
+        assert memory.observation_host_readback_bytes == end["delivered"] * (24 if args.entry else 20)
+        assert memory.observation_arena_waits == 0
         rows.append(dict(period=period, poll_each_batch=drain, peak=peaks, acquisitions=used,
+                         local_captures=rotated, workspace_waits=memory.internal_storage_waits - waits,
+                         host=memory.observation_host_readback_bytes, pending_request=end["request_pending"],
                          last_generation=previous if previous != initial_generation else None, final_poll_us=poll_us,
                          masked_batches=policy.masked_batches - masked if policy else None, **delta))
 
