@@ -1283,6 +1283,10 @@ Submit an iterable of `(kernel, args)` pairs. Ordinary void CUDA kernels borrow 
 
 Forge pointer writes bypass Torch version counters. Keep every alias of bytes needed by backward read-only until the last use, including non-gradient inputs. See [when storage can be reused](zero_copy_interop.en.md#when-can-i-write-to-a-view-again).
 
+### `ti.interop.torch_cuda_saved_values(*, snapshot=())`
+
+Wrap Torch forward operations to protect CUDA storage needed by backward. Borrow by default, or snapshot saves overlapping explicitly selected buffers. Use the returned object's `consume()` or `consume(pipeline=pipe)` for backward reads. See [saved values and stream dependencies](zero_copy_interop.en.md#protecting-values-needed-for-backward).
+
 ### `ti.interop.torch_cuda_view(array)`
 
 Prepare a fixed Torch alias of an eligible Forge CUDA ndarray without copying. This pins the original allocation and does not order streams. Use a handoff scope on non-default streams. Prepare a new view after storage replacement. See [lifetime and supported storage](zero_copy_interop.en.md#using-torch-on-forge-owned-arrays).

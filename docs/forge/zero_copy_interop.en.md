@@ -245,7 +245,7 @@ with torch.cuda.stream(stream):
 ```
 
 An output of `buf[4:12]` would overwrite four saved weights, even though
-the kernel reads from a separate source. Forge cannot detect this dependency.
+the kernel reads from a separate source. By default Forge cannot detect this dependency.
 The loss can stay unchanged while gradients silently change. `detach()`,
 `no_grad()` and `contiguous()` on an already compact view offer no isolation.
 Torch in-place operations can instead invalidate a shared version counter
@@ -256,6 +256,68 @@ the write. Include repeated backward calls with `retain_graph=True` and
 other live graphs. If uncertain, use independent output storage or defer
 the write. If overwriting is essential, explicitly clone the value **before**
 the operation that saves it and use that snapshot in the operation.
+
+### Protecting values needed for backward
+
+Wrap the forward operations that save shared inputs in
+`ti.interop.torch_cuda_saved_values()`. The default borrows without copying.
+Each actual CUDA save stays protected until autograd releases it, including
+after scope exit, a completed event or a backward with `retain_graph=True`.
+Submitting `write` before the first backward below would reject the entire
+batch before launch. The second forward explicitly permits a snapshot.
+
+```python
+with torch.cuda.stream(stream):
+    buf = torch.full((16,), 2.0, device="cuda")
+    u = torch.ones_like(buf[:8], requires_grad=True)
+    with ti.interop.torch_cuda_saved_values() as saves:
+        loss = (u * buf[:8]).sum()
+    assert saves.saved_count == 1 and saves.snapshot_bytes == 0
+    write = [(add, (u.detach(), buf[4:12], 6.0))]
+    with saves.consume():
+        (du,) = torch.autograd.grad(loss, u)
+    ti.interop.launch_torch_batch(write)
+    torch.testing.assert_close(du, torch.full_like(u, 2.0))
+
+    expected = torch.tensor([2.0] * 4 + [7.0] * 4, device="cuda")
+    with ti.interop.torch_cuda_saved_values(snapshot=(buf[:8],)) as saves:
+        loss = (u * buf[:8]).sum()
+    assert saves.snapshot_count == 1 and saves.snapshot_bytes == 32
+    ti.interop.launch_torch_batch([(add, (u.detach(), buf[:8], -1.0))])
+    with saves.consume():
+        (du,) = torch.autograd.grad(loss, u)
+    torch.testing.assert_close(du, expected)
+```
+
+- Select compact tensors or eligible Forge arrays with `snapshot=(buffer,)`.
+  Each overlapping save copies the **entire saved tensor**. Other saves
+  remain borrowed. Strided saves conservatively include gaps in the address
+  check. Keep bindings and sizes fixed inside the scope. The cumulative CUDA
+  counters `saved_count`, `snapshot_count` and `snapshot_bytes` count saves,
+  snapshots and logical bytes copied for snapshots. Operator workspaces are
+  separate.
+- Saving does not order streams. Run forward on a stream with ready inputs.
+  Wrap each backward on that same stream in `with saves.consume():` to hold
+  pending storage through the return edge to the Forge default stream, even
+  on exceptions. Submitted writes are never rolled back. For a nonempty set
+  of compact saves covering all shared reads, use
+  `with saves.consume(pipeline=pipe):` around `torch.autograd.grad` producing
+  fresh outputs. This registers one read stage. Additional shared inputs,
+  existing gradient buffers and hidden writes require separate declarations.
+- Checks cover direct array arguments of ordinary CUDA kernels, strict
+  batches, common mutations of exported arrays and declared
+  `pipe.access(writes=...)` stages. Overlapping arguments require a read-only
+  proof. Managed external writes with unknown addresses may also be refused.
+  Torch version checks remain active for in-place mutations. Independent
+  pointer aliases, direct Graph submissions and third-party writers can
+  bypass protection. Declare possible writes before submission or explicitly
+  snapshot. A declaration alone cannot establish completion on another queue.
+- Use one device and submission thread. This feature occupies Torch
+  `saved_tensors_hooks` and requires dense strided tensors. Avoid combining
+  it with other save hooks, checkpointing, capture or runtime reset. Narrow
+  the scope to keep hook cost low. Run `python benchmarks/torch_cuda_saved.py`
+  to compare explicit events, immediate and staged ordering, and copy costs
+  for early overwrite.
 
 ### Letting Torch consume a Forge result
 
@@ -384,8 +446,8 @@ methods. Keep argument generation free of writes. Do not resize or rebind
 storage or switch streams within a stage.
 
 - `pipe.launch_batch(commands)` reuses strict batch binding. Forge derives byte
-  ranges from actual arguments. It treats every array argument as a potential
-  write because these CUDA kernels lack proven read-only metadata. Forge
+  ranges from actual arguments. Only proven read-only arguments can run
+  alongside other readers. Treat all others as possible writes. Forge
   batches run on the same default stream.
 - `pipe.apply(operation, *inputs)` invokes a read-only Torch operation on the
   current stream. Pass all shared inputs explicitly. Return one fresh compact
