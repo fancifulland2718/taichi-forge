@@ -79,6 +79,37 @@ def publish(step: S, predicate: S, sample: ti.types.ndarray(ti.f32, 0), states: 
     step[None] += 1
 
 
+def record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, *, entry=start, check=check_change):
+    solve = b.create_sequential()
+    if mode == "block":
+        solve.dispatch(hand_block, x, rhs, step, changed, predicate, port("checks"), port("count"),
+                       template_args=dict(size=size, budget=budget))
+    else:
+        body = b.create_sequential()
+        count = None
+        if mode == "counted":
+            count = port("count")
+            solve.dispatch(start_counted, x, rhs, step, changed, predicate, count)
+        else:
+            solve.dispatch(entry, x, rhs, step, changed, predicate)
+        for color in range(2):
+            if count is not None:
+                body.dispatch(sweep, x, rhs, step, changed, count, template_args=dict(color=color, size=size))
+            else:
+                body.dispatch(update, x, rhs, step, changed, predicate,
+                              template_args=dict(color=color, size=size, guarded=mode == "guarded"))
+        if mode == "guarded":
+            for _ in range(budget):
+                solve.append(body)
+        else:
+            condition = b.create_sequential()
+            condition.dispatch(check, changed, predicate)
+            solve.while_loop(condition, body, predicate=predicate, control_inputs=(changed,),
+                             carried_state=(x, changed), max_iterations=budget, counter=count,
+                             lowering_mode="portable" if mode == "portable" else "auto")
+    return solve
+
+
 def build(mode, size, loads, steps, budget):
     args = {}
 
@@ -91,33 +122,7 @@ def build(mode, size, loads, steps, budget):
     x, rhs = port("x", size, ti.f32), port("loads", len(loads), ti.f32)
     args["loads"].from_numpy(loads)
     args["step"].fill(0)
-    solve = b.create_sequential()
-    if mode == "block":
-        solve.dispatch(hand_block, x, rhs, step, changed, predicate, port("checks"), port("count"),
-                       template_args=dict(size=size, budget=budget))
-    else:
-        body = b.create_sequential()
-        count = None
-        if mode == "counted":
-            count = port("count")
-            solve.dispatch(start_counted, x, rhs, step, changed, predicate, count)
-        else:
-            solve.dispatch(start, x, rhs, step, changed, predicate)
-        for color in range(2):
-            if count is not None:
-                body.dispatch(sweep, x, rhs, step, changed, count, template_args=dict(color=color, size=size))
-            else:
-                body.dispatch(update, x, rhs, step, changed, predicate,
-                              template_args=dict(color=color, size=size, guarded=mode == "guarded"))
-        if mode == "guarded":
-            for _ in range(budget):
-                solve.append(body)
-        else:
-            condition = b.create_sequential()
-            condition.dispatch(check_change, changed, predicate)
-            solve.while_loop(condition, body, predicate=predicate, control_inputs=(changed,),
-                             carried_state=(x, changed), max_iterations=budget, counter=count,
-                             lowering_mode="portable" if mode == "portable" else "auto")
+    solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate)
     b.append(solve)
     sample = port("sample", dtype=ti.f32)
     b.dispatch(sample_center, x, predicate, sample)

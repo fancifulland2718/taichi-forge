@@ -1,0 +1,236 @@
+"""A projected solve as the condition for committing the current field.
+
+Compare with an explicit split before classification and with hand guards.
+Only a successful solve publishes a field. A rejected step must leave the
+previous field intact and must not sample it as a new solution.
+"""
+import argparse
+import json
+from time import perf_counter_ns
+from unittest.mock import patch
+
+import numpy as np
+import taichi_forge as ti
+
+from graph_frontier_boundary_bench import measure_batches
+from graph_projected_solve_bench import S, V, X, reference
+from graph_projected_terminal_bench import record_solve
+from taichi_forge.graph import _graph
+
+
+@ti.func
+def reason(loads: ti.template(), step: ti.template(), predicate: ti.template()):
+    return ti.select(loads[step[None] % loads.shape[0]] < 0, -1, predicate[None])
+
+
+@ti.kernel
+def start_checked(x: X, loads: X, step: S, changed: S, predicate: S):
+    # Keep an invalid load distinct from a converged zero-load solve.
+    load = loads[step[None] % loads.shape[0]]
+    changed[None] = int(load > 0) - int(load < 0)
+    predicate[None] = int(changed[None] > 0)
+    for i in x:
+        x[i] = 0.0
+
+
+@ti.kernel
+def pending(changed: S, predicate: S):
+    predicate[None] = int(changed[None] > 0)
+
+
+@ti.kernel
+def classify_terminal(changed: S, predicate: S, selector: S):
+    selector[None] = ti.select(changed[None] < 0, -1, predicate[None])
+
+
+@ti.kernel
+def classify(loads: X, step: S, predicate: S, selector: S):
+    selector[None] = reason(loads, step, predicate)
+
+
+@ti.kernel
+def publish(x: X, field: X):
+    for i in field:
+        field[i] = x[i]
+
+
+@ti.func
+def mark(step: ti.template(), version: ti.template(), events: ti.template(), code: ti.i32):
+    version[None] = -code
+    if code == 0:
+        version[None] = step[None]
+    events[code] += 1
+
+
+@ti.kernel
+def stamp(step: S, version: S, events: V, code: ti.template()):
+    mark(step, version, events, code)
+
+
+@ti.kernel
+def guarded_publish(loads: X, step: S, predicate: S, x: X, field: X, version: S, events: V):
+    choice = reason(loads, step, predicate)
+    mark(step, version, events, ti.select(choice < 0, 2, choice))
+    for i in field:
+        if version[None] == step[None]:
+            field[i] = x[i]
+
+
+@ti.kernel
+def consume(step: S, version: S, field: X, sample: ti.types.ndarray(ti.f32, 0)):
+    sample[None] = -1.0
+    if version[None] == step[None]:
+        sample[None] = field[step[None] % field.shape[0]]
+
+
+@ti.kernel
+def finish(step: S, version: S, sample: ti.types.ndarray(ti.f32, 0), history: V, readings: X):
+    history[step[None]] = version[None]
+    readings[step[None]] = sample[None]
+    version[None] = -3
+    sample[None] = -2.0
+    step[None] += 1
+
+
+def build(mode, size, loads, steps, budget, storage="private"):
+    args = {}
+
+    def port(name, length=None, dtype=ti.i32):
+        args[name] = ti.ndarray(dtype, shape=() if length is None else length)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, dtype, ndim=int(length is not None))
+
+    b = ti.graph.GraphBuilder()
+    step, changed, predicate, version = (port(n) for n in ("step", "changed", "predicate", "version"))
+    x, field, rhs = port("x", size, ti.f32), port("field", size, ti.f32), port("loads", len(loads), ti.f32)
+    events = port("events", 3)
+    args["loads"].from_numpy(loads)
+    args["field"].fill(-9.0)
+    args["step"].fill(0)
+    args["events"].fill(0)
+    checked = mode in ("ordered", "split", "portable")
+    options = dict(entry=start_checked, check=pending) if checked else {}
+    solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, **options)
+    if mode in ("hand", "guarded", "block"):
+        b.append(solve)
+        b.dispatch(guarded_publish, rhs, step, predicate, x, field, version, events)
+    else:
+        if mode == "split":
+            b.append(solve)
+            solve = b.create_sequential()
+        selector = b.private_ndarray("selector", ti.i32, ()) if storage != "bound" else port("selector")
+        if storage == "indexed":
+            solve.dispatch(classify, rhs, step, predicate, selector)
+        else:
+            solve.dispatch(classify_terminal, changed, predicate, selector)
+        arms = [b.create_sequential() for _ in range(3)]
+        arms[0].dispatch(publish, x, field)
+        for code, arm in enumerate(arms):
+            arm.dispatch(stamp, step, version, events, template_args=dict(code=code))
+        b.switch(solve, arms[:2], selector=selector, default_region=arms[2],
+                 lowering_mode="portable" if mode == "portable" else "auto")
+    sample = port("sample", dtype=ti.f32)
+    b.dispatch(consume, step, version, field, sample)
+    b.observe(step, version, sample, name="read")
+    b.dispatch(finish, step, version, sample, port("history", steps), port("readings", steps, ti.f32))
+    b.observe(step, name="done")
+    graph = b.compile()
+    return graph, graph.bind(args), args
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--arch", choices=("cuda", "vulkan"), default="vulkan")
+    p.add_argument("--mode", choices=("ordered", "split", "hand", "guarded", "block", "portable"), default="ordered")
+    p.add_argument("--schedule", choices=("mixed", "accepted", "limited"), default="mixed")
+    p.add_argument("--size", type=int, default=256)
+    p.add_argument("--budget", type=int, default=6)
+    p.add_argument("--rounds", type=int, default=8)
+    p.add_argument("--samples", type=int, default=64)
+    p.add_argument("--storage", choices=("private", "bound", "indexed"), default="private")
+    a = p.parse_args()
+    if a.storage != "private" and a.mode not in ("ordered", "split", "portable"):
+        p.error("selector comparisons require a branch")
+    if min(a.samples, a.rounds, a.size) < 1 or a.size % 2 or a.budget < 0:
+        p.error("use an even positive size, positive samples and rounds, and a nonnegative budget")
+    if a.mode == "block" and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
+        p.error("the block solver requires CUDA and a single full block")
+    a.sync = a.mode == "portable"
+    ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
+    loads = np.array(dict(mixed=[-1, 1, 4096, 2.0 ** -10, 0, 2048, 0.5],
+                          accepted=[0, 0.5, 1], limited=[4096, 2048, -1])[a.schedule], np.float32)
+    refs = [reference(load, a.size, a.budget) for load in loads]
+    n = len(loads)
+    timed = 1 + a.samples * a.rounds
+    steps = timed + n
+    versions, samples, fields = [], [], []
+    previous = np.full(a.size, -9, np.float32)
+    counts = [0, 0, 0]
+    for i in range(steps):
+        row, x = refs[i % n]
+        code = 2 if loads[i % n] < 0 else row[2]
+        counts[code] += 1
+        if not code:
+            previous = x
+        fields.append(previous)
+        versions.append(-code if code else i)
+        samples.append(-1.0 if code else float(x[i % a.size]))
+
+    def check(v, i):
+        assert v["read"] == dict(step=i, version=versions[i], sample=samples[i])
+        assert v["done"] == dict(step=i + 1)
+
+    start = perf_counter_ns()
+    graph, bound, args = build(a.mode, a.size, loads, steps, a.budget, a.storage)
+    ready = perf_counter_ns()
+
+    def once():
+        if a.sync:
+            graph.run(bound)
+            return graph.latest_observations()
+        return graph.submit(bound).observations()
+
+    first = once()
+    warm = perf_counter_ns()
+    check(first, 0)
+    submit, tail, read, whole = measure_batches(a, graph, bound, once, check)
+    m = graph.execution_stats().memory
+    assert m.observation_host_readback_bytes == timed * 16
+    delivery = []
+    with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
+        for step in range(timed, steps):
+            if a.sync:
+                check(once(), step)
+            else:
+                before = ti.runtime.stats()
+                queue = _graph._queue_submission_snapshot()
+                ticket = graph.submit(bound)
+                sent = ti.runtime.stats()
+                after = _graph._queue_submission_snapshot()
+                check(ticket.observations(), step)
+                delivery.append((sent.submission.graph_backend_submissions - before.submission.graph_backend_submissions,
+                                 sent.synchronization.backend_waits - before.synchronization.backend_waits,
+                                 ti.runtime.stats().synchronization.backend_waits - sent.synchronization.backend_waits,
+                                 None if not queue else after["queue_submit_calls"] - queue["queue_submit_calls"],
+                                 None if not queue else after["submitted_command_buffers"] - queue["submitted_command_buffers"]))
+            np.testing.assert_array_equal(args["field"].to_numpy(), fields[step])
+            np.testing.assert_array_equal(args["x"].to_numpy(), refs[step % n][1])
+        if not a.sync:
+            assert reads.call_count == 0
+    assert args["step"][None] == steps and args["version"][None] == -3 and args["sample"][None] == -2.0
+    np.testing.assert_array_equal(args["history"].to_numpy(), versions)
+    np.testing.assert_array_equal(args["readings"].to_numpy(), samples)
+    np.testing.assert_array_equal(args["events"].to_numpy(), counts)
+    print(json.dumps(dict(config=vars(a), build_ms=(ready - start) / 1e6, first_us=(warm - ready) / 1e3,
+                          submit_us=None if a.sync else float(np.median(submit)),
+                          tail_us=None if a.sync else float(np.median(tail)),
+                          decode_us=None if a.sync else float(np.median(read)),
+                          p50_us=float(np.median(whole)), p95_us=float(np.percentile(whole, 95)),
+                          inclusive_us=((warm - start) / 1000 + whole.sum() * a.rounds) / timed,
+                          known=m.persistent_bytes, slot_waits=m.observation_arena_waits,
+                          storage_waits=m.internal_storage_waits, reads=reads.call_count, delivery=delivery,
+                          exact=timed, display=a.samples, host=m.observation_host_readback_bytes, events=counts)))
+    graph.close()
+
+
+if __name__ == "__main__":
+    main()
