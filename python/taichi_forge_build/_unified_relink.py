@@ -296,18 +296,20 @@ def _units(view):
         n[len("code_units/"):-3] for n in view.archive.spans if n.startswith("code_units/") and n.endswith(".bc")}
 
 
-def _stage_units(old, part, new_units, retired, directory):
+def _stage_units(old, part, new_units, retired, directory, defaults):
     existing = _units(old)
     with (directory / "units.bin").open("wb") as body, (directory / "units.index").open("w", encoding="ascii") as index:
         for digest in sorted((existing - retired) | new_units):
             if digest in existing:
                 index.write(f"{digest} baseline\n")
-            else:
+                continue
+            raw = defaults.get(digest)
+            if raw is None:
                 relocated = getattr(part, "relocated_units", None)
                 path = relocated / digest if relocated is not None else None
                 raw = path.read_bytes() if path is not None and path.is_file() else part.archive.read_unit(digest)
-                index.write(f"{digest} {body.tell()} {len(raw)}\n")
-                body.write(raw)
+            index.write(f"{digest} {body.tell()} {len(raw)}\n")
+            body.write(raw)
 
 
 def _entry_records(raw):
@@ -452,7 +454,6 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
 
     with tempfile.TemporaryDirectory(dir=out.parent) as directory, zipfile.ZipFile(out, "w") as target:
         directory = Path(directory)
-        _stage_units(old, part, new_units, old_units - live, directory)
         bindings = {}
         for name, rows in old.index.get("value_bindings", {}).items():
             for slot, digest, symbols in rows:
@@ -484,9 +485,14 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             source = current_deps if symbol in new_symbols else deps
             if symbol in source["imports"]:
                 imports[unit] = source["imports"][symbol]
-        fresh = {}
+        from ._value_functions import superseded_units
+
+        fresh, defaults = {}, {}
         if part.value_edits:
-            fresh = part.value_edits.bind(manifest, getattr(part, "linked_value_types", {}), implementations)
+            fresh, defaults = part.value_edits.bind(manifest, getattr(part, "linked_value_types", {}), implementations)
+        retired = superseded_units(roots, imports, routes, implementations)
+        _stage_units(old, part, (new_units | defaults.keys()) - retired, (old_units - live) | retired,
+                     directory, defaults)
         linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings,
                               value_routes=routes, implementations=implementations, fresh_values=fresh,
                               root_imports=imports, entry_imports=contract_imports)

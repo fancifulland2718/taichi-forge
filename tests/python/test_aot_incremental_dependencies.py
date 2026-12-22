@@ -596,7 +596,24 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
     assert selected["edited"] == selected["clean"] == {digest}
 
 
-def test_mixed_edit_restores_the_library_after_history_eviction(tmp_path, monkeypatch):
+def test_retiring_a_typed_body_requires_every_importing_symbol():
+    from taichi_forge_build._value_functions import superseded_units
+
+    roots = {"a": "shared", "b": "shared", "c": "other"}
+    imports = {"shared": ["old"], "other": []}
+    routes = {"left": {"abi": {"old": ["a"]}}, "right": {"abi": {"old": ["b"]}}}
+    overrides = {"left": {"abi": "new"}}
+    assert not superseded_units(roots, imports, routes, overrides)
+    overrides["right"] = {"abi": "second"}
+    assert superseded_units(roots, imports, routes, overrides) == {"old"}
+    assert not superseded_units(roots, {"shared": ["old"]}, routes, overrides)
+    assert not superseded_units(roots, dict(imports, other=["old"]), routes, overrides)
+    assert not superseded_units(roots, dict(imports, shared=[]), routes, overrides)
+    assert not superseded_units(dict(roots, d="old"), dict(imports, old=[]), routes, overrides)
+
+
+@pytest.mark.parametrize("edit_peer", [True, False])
+def test_mixed_edit_restores_the_library_after_history_eviction(tmp_path, monkeypatch, edit_peer):
     import zipfile
 
     from taichi_forge_build import FrozenBuildCache
@@ -623,6 +640,8 @@ def test_mixed_edit_restores_the_library_after_history_eviction(tmp_path, monkey
     # output hit would hide any dependence on intermediate archive order.
     previous = None
     for i, (offset, delta) in enumerate(((1, 1), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (1, 1))):
+        if not edit_peer:
+            delta = 1
         helper.write_text("import taichi_forge as ti\n@ti.func\ndef adjust(x):\n"
                           f"    return x + {offset}\n")
         peer.write_text("import taichi_forge as ti\n@ti.kernel\ndef run(x: ti.i32) -> ti.i32:\n"
@@ -640,6 +659,12 @@ def test_mixed_edit_restores_the_library_after_history_eviction(tmp_path, monkey
         library = open_indexed_library(output)
         with zipfile.ZipFile(output / "code.tcm") as archive:
             assert archive.namelist()[-2:] == ["value_implementations.json", "entry_imports.json"]
+            (row,) = library.implementations("blend_first.run").values()
+            (call,) = row["calls"]
+            original_member = "code_units/" + call["original"] + ".bc"
+            assert (original_member in archive.namelist()) == (offset == 1)
+            assert len([n for n in archive.namelist() if n.startswith("value_functions/")]) == int(offset != 1)
+            assert call["selected"] in library.storage("blend_second.run")["units"]
         users = library.consumers("blend_math.adjust")
         if previous is None:
             original, callers = inventory(output), users
@@ -649,7 +674,7 @@ def test_mixed_edit_restores_the_library_after_history_eviction(tmp_path, monkey
         stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
         assert stats["standalone_value_functions"] == ["blend_math.adjust"]
         assert stats["value_function_emissions"] == 1
-        assert stats["unified_root_emissions"] == int(i in (1, 6))
+        assert stats["unified_root_emissions"] == int(edit_peer and i in (1, 6))
         packet = tmp_path / f"{i}.upd"
         installed = tmp_path / f"installed-{i}"
         library.write_update(previous, packet)

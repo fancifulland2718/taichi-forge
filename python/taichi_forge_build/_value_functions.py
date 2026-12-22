@@ -186,6 +186,57 @@ def compile_values(request, table):
     return result
 
 
+def superseded_units(roots, imports, routes, implementations):
+    """A slot stays in caller IR. Its bytes can go only if every use is redirected."""
+    redirected = defaultdict(set)
+    for name, variants in implementations.items():
+        for abi, selected in variants.items():
+            for slot, symbols in routes[name][abi].items():
+                if slot != selected:
+                    redirected[slot].update(symbols)
+    if not redirected:
+        return set()
+    # Two symbols sharing the same root can select different implementations.
+    # Include native-only entries and imports that have no editable route.
+    for symbol, root in roots.items():
+        if root not in imports:
+            return set()
+        redirected.pop(root, None)
+        for slot in imports[root]:
+            users = redirected.get(slot)
+            if users is not None:
+                if symbol in users:
+                    users.remove(symbol)
+                else:
+                    del redirected[slot]
+    # A route without a matching import is not evidence for removal.
+    return {slot for slot, users in redirected.items() if not users}
+
+
+def _copy_with_defaults(members, dst, retained, defaults):
+    """Reinsert freshly compiled default bodies in the normal unit order."""
+    from taichi_forge.aot._unified_package import _write_member
+
+    pending = sorted((("code_units/" + key + ".bc", data) for key, data in defaults.items()
+                      if "code_units/" + key + ".bc" not in members.spans and key not in members.packed_units),
+                     reverse=True)
+    if not pending:
+        members.copy_retained(dst, retained)
+        return
+    group = []
+    for name in retained:
+        # The unit range can be empty if all roots are packed.
+        if not name.startswith(("records/", "unit_blocks/")):
+            while pending and pending[-1][0] < name:
+                members.copy_retained(dst, group)
+                group.clear()
+                _write_member(dst, *pending.pop())
+        group.append(name)
+    members.copy_retained(dst, group)
+    for name, data in reversed(pending):
+        _write_member(dst, name, data)
+
+
 def publish_values(baseline, stage, table, compiled, source_root, *, install_routes=None, modules=None):
     from taichi_forge.aot._unified_package import _CompressedMembers, _bytes, _write_member, _write_table
     from ._digests import file_digest
@@ -218,12 +269,25 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
             changed.add("value_routes.json")
         implementations = {} if first_routes else json.loads(src.read("value_implementations.json"))
         members = _CompressedMembers(src)
-        units = select_implementations(table, compiled, implementations)
+        units, defaults = select_implementations(table, compiled, implementations)
+        # No import scan for further coefficient edits to already retired slots.
+        if any("code_units/" + slot + ".bc" in members.spans
+               for name, variants in compiled.items() for abi in variants
+               if abi in implementations.get(name, {}) for slot in table[name][abi]):
+            from taichi_forge_runtime.aot._native_records import read_imports
+
+            if not install_routes:
+                index = json.loads(src.read("unified_llvm.json"))
+                routes = json.loads(src.read("value_routes.json"))
+            roots = index["entries"]
+            retired = superseded_units(roots, read_imports(src, roots), routes, implementations)
+            changed.update("code_units/" + slot + ".bc" for slot in retired)
+
         # Keep the contract index in the same trailing position as a full
         # link, including when the final override is removed.
         changed.add("entry_imports.json")
-        members.copy_retained(dst, (name for name in src.namelist()
-                                    if name not in changed and not name.startswith("value_functions/")))
+        retained = (name for name in src.namelist() if name not in changed and not name.startswith("value_functions/"))
+        _copy_with_defaults(members, dst, retained, defaults)
         write_implementations(dst, members, implementations, units)
         members.copy_to(dst, "entry_imports.json")
     from ._indexed import apply_updates, build_metadata, metadata_updates
@@ -251,19 +315,20 @@ def refresh_sources(base, source_root, compiled, modules=None):
 
 def select_implementations(table, compiled, implementations):
     """Select overrides against the live call sites and drop redundant bodies."""
-    units = {}
+    units, defaults = {}, {}
     for name, variants in compiled.items():
         selected = implementations.setdefault(name, {})
         for abi, body in variants.items():
             digest = hashlib.sha256(body).hexdigest()
             if table[name][abi] == [digest]:
                 selected.pop(abi, None)
+                defaults[digest] = body
             else:
                 selected[abi] = digest
                 units[digest] = body
         if not selected:
             del implementations[name]
-    return units
+    return units, defaults
 
 
 class ValueEdits:
