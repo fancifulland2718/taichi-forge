@@ -1,0 +1,193 @@
+"""Values needed by a future backward, independent of stream completion."""
+
+import gc
+
+import numpy as np
+import pytest
+
+import taichi_forge as ti
+from taichi_forge.lang import impl
+from tests import test_utils
+
+
+def _torch():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires Torch CUDA")
+    return torch
+
+
+def _view(a):
+    try:
+        return ti.interop.torch_cuda_view(a)
+    except ValueError as exc:
+        if "stream-ordered runtime storage" in str(exc):
+            pytest.skip("requires CUDA stream-ordered allocations")
+        raise
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_alias_preflight_retain_and_disjoint_reads():
+    torch = _torch()
+
+    @ti.kernel
+    def add(x: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            out[i] = x[i] + 1
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        buf = torch.full((20,), 2.0, device="cuda")
+        x = torch.ones(8, device="cuda", requires_grad=True)
+        src, dst = buf[2:10], buf[10:18]
+        alias = buf.detach()[9:17]
+        with ti.interop.torch_cuda_saved_values() as saves:
+            loss = (x * src).sum()
+        assert (saves.saved_count, saves.snapshot_bytes) == (1, 0)
+        torch.cuda.current_stream().synchronize()
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            ti.interop.launch_torch_batch([(add, (src, dst)), (add, (dst, alias))])
+        torch.testing.assert_close(dst, torch.full_like(dst, 2))
+        with ti.interop.torch_cuda_pipeline() as pipe:
+            pipe.launch_batch([(add, (src.detach(), dst))])
+            with pytest.raises(RuntimeError, match="saved for backward"):
+                with pipe.access(writes=(alias.view(torch.uint8),)):
+                    pytest.fail("entered conflicting stage")
+        torch.testing.assert_close(dst, torch.full_like(dst, 3))
+        for keep in (True, False):
+            with pytest.raises(RuntimeError, match="saved for backward"):
+                ti.interop.launch_torch_batch([(add, (dst, alias))])
+            with saves.consume():
+                (grad,) = torch.autograd.grad(loss, x, retain_graph=keep)
+            torch.testing.assert_close(grad, torch.full_like(x, 2))
+        ti.interop.launch_torch_batch([(add, (dst, src))])
+        torch.testing.assert_close(src, torch.full_like(src, 4))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_native_ordinary_launch_repeated_and_host_writes():
+    torch = _torch()
+
+    @ti.kernel
+    def copy(src: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
+        for i in src:
+            out[i] = src[i]
+
+    a, b = ti.ndarray(ti.f32, 16), ti.ndarray(ti.f32, 16)
+    t = _view(a)
+    b.fill(2)
+    for _ in range(3):
+        copy(b, a)
+    x = torch.ones_like(t, requires_grad=True)
+    with ti.interop.torch_cuda_saved_values():
+        loss = (x * t).sum()
+    copy(a, b)
+    for write in (
+        lambda: copy(b, a),
+        lambda: copy(b, _view(a)),
+        lambda: ti.interop.launch_torch_batch([(copy, (b, a))]),
+        lambda: a.fill(7),
+        lambda: a.copy_from(b),
+        lambda: a.from_numpy(np.zeros(16, dtype=np.float32)),
+        lambda: a.__setitem__(3, 0),
+    ):
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            write()
+    with ti.interop.from_dlpack(t) as managed:
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            copy(b, managed)
+    (grad,) = torch.autograd.grad(loss, x)
+    torch.testing.assert_close(grad, torch.full_like(x, 2))
+    a.fill(7)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_collective_keeps_graph_opaque_and_rejects_atomic():
+    torch = _torch()
+
+    @ti.kernel
+    def shared(x: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
+        ti.loop_config(block_dim=64)
+        for i in range(64):
+            v = x[i]
+            ti.simt.block.sync()
+            ti.atomic_add(out[i], v)
+
+    target = torch.ones(64, device="cuda")
+    out = torch.zeros_like(target)
+    x = torch.ones_like(target, requires_grad=True)
+    with ti.interop.torch_cuda_saved_values():
+        loss = (x * target).sum()
+    ti.interop.launch_torch_batch([(shared, (target, out))])
+    torch.testing.assert_close(target, out)
+    with pytest.raises(RuntimeError, match="saved for backward"):
+        ti.interop.launch_torch_batch([(shared, (out, target))])
+    compiled = next(iter(shared._primal.compiled_kernels.values()))
+    assert impl.get_runtime().prog._kernel_resource_effects(compiled)["opaque"]
+    torch.testing.assert_close(torch.autograd.grad(loss, x)[0], target)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_strided_save_explicit_snapshot_reverse_and_version():
+    torch = _torch()
+
+    @ti.kernel
+    def fill(x: ti.types.ndarray(ti.f32, 1), v: ti.f32):
+        for i in x:
+            x[i] = v
+
+    a = ti.ndarray(ti.f32, 16)
+    t = _view(a)
+    x = torch.ones_like(t[::2], requires_grad=True)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        pending = []
+        for i in (2, 7):
+            ti.interop.launch_torch_batch([(fill, (a, float(i)))])
+            with ti.interop.torch_cuda_saved_values(snapshot=(a,)) as saves:
+                loss = (x * t[::2]).sum()
+            assert (saves.snapshot_count, saves.snapshot_bytes) == (1, 32)
+            pending.append((loss, i))
+        for loss, i in reversed(pending):
+            torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.full_like(x, i))
+        with ti.interop.torch_cuda_saved_values():
+            last = (x * t[::2]).sum()
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            ti.interop.launch_torch_batch([(fill, (t[14:], -1.0))])
+        t.add_(2)
+        with pytest.raises(RuntimeError, match="version"):
+            torch.autograd.grad(last, x)
+        del last
+        gc.collect()
+        ti.interop.launch_torch_batch([(fill, (a, 1.0))])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_multiple_graphs_discard_failure_and_fresh_output():
+    torch = _torch()
+    a = ti.ndarray(ti.f32, 16)
+    t = _view(a)
+    t.fill_(3)
+    x = torch.ones_like(t, requires_grad=True)
+    with pytest.raises(BufferError, match="compact"):
+        with ti.interop.torch_cuda_saved_values(snapshot=(t[::2],)):
+            pytest.fail("invalid selector")
+    with pytest.raises(ValueError, match="later"):
+        with ti.interop.torch_cuda_saved_values(snapshot=(t[8:],)) as saves:
+            first = (x[:8] * t[:8]).sum()
+            second = (x * t).sum()
+            third = (x[:8] * t[:8]).sum()
+            raise ValueError("later forward failed")
+    assert (saves.saved_count, saves.snapshot_count, saves.snapshot_bytes) == (3, 1, 64)
+    torch.autograd.grad(first, x)
+    with pytest.raises(RuntimeError, match="saved for backward"):
+        a.fill(4)
+    del third
+    gc.collect()
+    a.fill(4)
+    torch.testing.assert_close(torch.autograd.grad(second, x)[0], torch.full_like(x, 3))
+    with ti.interop.torch_cuda_saved_values(), ti.interop.torch_cuda_pipeline() as pipe:
+        y = pipe.apply(torch.sigmoid, x)
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            with pipe.access(writes=(y.detach(),)):
+                pytest.fail("sigmoid saved its output")
+    torch.testing.assert_close(torch.autograd.grad(y.sum(), x)[0], y * (1 - y))

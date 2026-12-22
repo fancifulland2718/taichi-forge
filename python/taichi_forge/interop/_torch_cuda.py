@@ -6,7 +6,7 @@ from threading import get_ident
 from uuid import UUID
 
 from taichi_forge._lib import core as _ti_core
-from taichi_forge.lang import impl
+from taichi_forge.lang import _torch_saved, impl
 from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray
 from taichi_forge.lang.enums import AutodiffMode
 from taichi_forge.lang.matrix import MatrixNdarray, MatrixType, VectorNdarray
@@ -48,6 +48,7 @@ def capabilities():
         "copy_fallback": False,
         "cuda_graph_capture": False,
         "scoped_byte_dependencies": True,
+        "saved_values": True,
         "forge_ndarray_export": _can_export(),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
     }
@@ -160,6 +161,32 @@ def torch_cuda_access(*tensors):
         yield None if resolved is tensors else resolved
 
 
+@contextmanager
+def torch_cuda_saved_values(*, snapshot=()):
+    """Protect actual Torch saves against Forge writes until autograd releases them.
+
+    Wrap forward, not backward. No copies unless a saved value overlaps a
+    buffer explicitly listed in snapshot. The yielded counts cover CUDA
+    saves only. This uses Torch saved-tensor hooks and does not order streams.
+    """
+    import torch
+
+    prog, device, _, _ = _streams()
+    if isinstance(snapshot, (torch.Tensor, Ndarray)):
+        raise TypeError("Pass a sequence of snapshot buffers")
+    buffers = _resolve_arrays(tuple(snapshot), prog, device, torch)
+    targets = []
+    for tensor in buffers:
+        if not isinstance(tensor, torch.Tensor) or tensor.device != device:
+            raise TypeError(f"Expected snapshot buffers on {device}")
+        if tensor.layout != torch.strided or not tensor.is_contiguous():
+            raise BufferError("Expected compact snapshot buffers")
+        targets.append(_torch_saved.span(tensor))
+    saves = _torch_saved.SavedValues(device, targets)
+    with torch.autograd.graph.saved_tensors_hooks(saves._pack, _torch_saved._Packed.unpack):
+        yield saves
+
+
 class _Layout:
     """Per-Kernel, cleared on reset. Never cache pointers or launch contexts."""
 
@@ -241,6 +268,7 @@ class _Layout:
         context = compiled.make_launch_context()
         for slot, value, shape in bindings:
             if shape is None:
+                _torch_saved.check_array(value, compiled, slot)
                 context.set_arg_ndarray(slot, value.arr)
                 if ranges is not None and hasattr(_ti_core, "_cuda_ndarray_span"):
                     ptr, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
@@ -248,6 +276,8 @@ class _Layout:
                         ranges.append((ptr, ptr + size, True))
             else:
                 ptr, size = value.data_ptr(), value.nbytes
+                if _torch_saved._live:
+                    _torch_saved.check((ptr, ptr + size), impl.get_runtime().prog, compiled, slot)
                 context._set_arg_cuda_array(slot, ptr, size, shape)
                 if ranges is not None and size:
                     # CUDA kernels do not expose proven read-only arguments.
@@ -273,7 +303,8 @@ def launch_torch_batch(commands):
     implicit differentiation or CUDA Graph capture. Torch callers provide
     ready inputs on their current stream and may consume results there.
 
-    Pointer writes bypass Torch version counters. Keep all bytes needed by
+    Pointer writes bypass Torch version counters. Wrap Torch forward in
+    torch_cuda_saved_values to guard actual saves, or keep all bytes needed by
     backward read-only through the last use, including through detached
     aliases and inputs without gradients. Use a separate output if unsure.
     """
@@ -448,6 +479,8 @@ class _TorchCudaPipeline:
             for tensors, write in ((reads, False), (writes, True)):
                 for tensor in tensors:
                     self._track(tensor, device, stream, write, ranges, torch)
+                    if write and _torch_saved._live:
+                        _torch_saved.check(_torch_saved.span(tensor))
             with self._stage(stream, ranges):
                 if stream.cuda_stream != self._default.cuda_stream:
                     # record_stream protects Torch allocator blocks only. A

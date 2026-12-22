@@ -1,0 +1,150 @@
+"""Borrowed CUDA values retained by Torch autograd. No eager Torch import."""
+
+from weakref import WeakKeyDictionary, WeakSet, finalize
+
+from taichi_forge._lib import core as _ti_core
+
+
+# Only integer intervals, never a strong reference back into the graph.
+# A pack can outlive the hook scope, be unpacked more than once, or be
+# discarded without any unpack. Only destruction ends that particular loan.
+_live = {}
+
+
+def span(tensor):
+    if not tensor.numel():
+        return (0, 0)
+    start = tensor.data_ptr()
+    if tensor.is_contiguous():
+        return start, start + tensor.nbytes
+    # Holes are protected too. numel alone misses e.g. the tail of x[::2].
+    last = sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride()))
+    return start, start + (last + 1) * tensor.element_size()
+
+
+def _overlaps(bounds, intervals):
+    lo, hi = bounds
+    return lo < hi and any(lo < end and start < hi for start, end in intervals)
+
+
+# Cache identities of compiled specializations, never user buffers or pointers.
+_writes = WeakKeyDictionary()
+
+
+def _write_slots(prog, kernel):
+    summary = prog._kernel_resource_effects(kernel)
+    if not summary.get("available"):
+        return None
+    if not summary.get("opaque", True):
+        return frozenset(
+            tuple(effect["arg_id"])
+            for effect in summary["effects"]
+            if effect["resource_kind"] == "argument" and effect["access"] != "read"
+        )
+    # A block collective alone can prevent scheduling analysis. Require
+    # independent proof before admitting even a reported read in opaque IR.
+    query = getattr(_ti_core, "_torch_cuda_collective_write_slots", None)
+    if query is not None and set(summary["side_effects"]) <= {"opaque", "atomic"}:
+        slots = query(prog, kernel)
+        if slots is not None:
+            return frozenset((index,) for index in slots)
+    return None
+
+
+def _read_only(prog, kernel, slot):
+    if kernel not in _writes:
+        _writes[kernel] = _write_slots(prog, kernel)
+    slots = _writes[kernel]
+    return slots is not None and slot not in slots
+
+
+def check(bounds, prog=None, kernel=None, slot=None):
+    if _overlaps(bounds, tuple(_live.values())):
+        if kernel is not None and _read_only(prog, kernel, slot):
+            return
+        raise RuntimeError(
+            "Possible write to a CUDA value saved for backward. Use a disjoint output, "
+            "finish backward first, or explicitly request a snapshot during forward."
+        )
+
+
+def check_array(array, kernel=None, slot=None):
+    if _live:
+        base = getattr(array, "_torch_cuda_export", None)
+        if base is not None:
+            check(span(base), array._runtime_prog, kernel, slot)
+
+
+def check_view(view, prog, kernel, slot):
+    # Managed DLPack views need not expose a user pointer. An opaque
+    # external writable binding cannot prove disjointness. Plain ndarray
+    # projections can conservatively check their whole native owner.
+    source = view._source
+    while getattr(source, "_is_dense_ndarray_view", False):
+        source = source._source
+    if isinstance(source, _ti_core._ExternalDenseStorage):
+        if prog.config().arch == _ti_core.Arch.cuda and not _read_only(prog, kernel, slot):
+            raise RuntimeError("Cannot exclude aliasing with CUDA values saved for backward")
+    else:
+        check_array(source, kernel, slot)
+
+
+class _Packed:
+    def __init__(self, tensor, bounds):
+        self.tensor = tensor
+        # Torch skips its normal version check for saved_tensors_hooks,
+        # even for saves we did not copy (including CPU intermediates).
+        self.version = tensor._version
+        if bounds[0] < bounds[1]:
+            key = id(self)
+            _live[key] = bounds
+            finalize(self, _live.pop, key)
+
+    def unpack(self):
+        if self.tensor._version != self.version:
+            raise RuntimeError("Torch tensor saved for backward changed version after the forward pass")
+        return self.tensor.detach()
+
+
+class SavedValues:
+    """Cumulative logical counts for one forward scope, not allocator totals."""
+
+    def __init__(self, device, targets):
+        self._device = device
+        self._targets = targets
+        self._pending = WeakSet()
+        self.saved_count = 0
+        self.snapshot_count = 0
+        self.snapshot_bytes = 0
+
+    def consume(self):
+        """Order a backward pass on the current stream with Forge.
+
+        Pin surviving storage through the return edge, even if backward
+        drops the final graph reference before device reads finish.
+        """
+        from taichi_forge.interop._torch_cuda import torch_cuda_access
+
+        return torch_cuda_access(*(entry.tensor for entry in self._pending))
+
+    def _pack(self, value):
+        import torch
+
+        if value.layout != torch.strided or value.is_nested:
+            raise TypeError("Expected dense strided Torch values saved for backward")
+        tensor = value.detach()
+        bounds = (0, 0)
+        if tensor.is_cuda:
+            if tensor.device != self._device or torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Saved CUDA values require the same device and no graph capture")
+            bounds = span(tensor)
+            if _overlaps(bounds, self._targets):
+                tensor = tensor.clone()
+                bounds = span(tensor)
+                self.snapshot_count += 1
+                self.snapshot_bytes += tensor.nbytes
+            self.saved_count += 1
+        packed = _Packed(tensor, bounds)
+        if bounds[0] < bounds[1]:
+            self._pending.add(packed)
+        return packed

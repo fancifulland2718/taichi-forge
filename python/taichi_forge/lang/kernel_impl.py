@@ -15,7 +15,7 @@ import weakref
 import numpy as np
 import taichi_forge.lang
 from taichi_forge._lib import core as _ti_core
-from taichi_forge.lang import impl, ops, runtime_ops
+from taichi_forge.lang import _torch_saved, impl, ops, runtime_ops
 from taichi_forge.lang.any_array import AnyArray
 from taichi_forge.lang._definition import CallableDefinition
 from taichi_forge.lang._compile_profile import python_compile_profile_event
@@ -2135,6 +2135,7 @@ class Kernel:
                 layouts.append((indices, view, key))
 
         def set_arg_ndarray(indices, v, needed):
+            _torch_saved.check_array(v, t_kernel, indices)
             v_primal = v.arr
             v_grad = v.grad.arr if v.grad else None
             if v_primal is None:
@@ -2192,6 +2193,11 @@ class Kernel:
             )
 
         def set_arg_ext_array(indices, v, needed):
+            if _torch_saved._live:
+                import torch
+
+                if isinstance(v, torch.Tensor) and v.is_cuda:
+                    _torch_saved.check(_torch_saved.span(v), self.runtime.prog, t_kernel, indices)
             nonlocal temporary_cuda_imports
             # Element shapes are already specialized in Taichi codegen.
             # The shape information for element dims are no longer needed.
@@ -2429,6 +2435,8 @@ class Kernel:
             launch_ctx.set_arg_ndarray(indices, v.base.arr)
 
         def set_arg_dense_storage(indices, v):
+            if _torch_saved._live:
+                _torch_saved.check_view(v, self.runtime.prog, t_kernel, indices)
             launch_ctx.set_arg_runtime_storage(indices, v.runtime_argument)
 
         set_later_list = []
@@ -2855,6 +2863,9 @@ class Kernel:
     ):
         prog = self.runtime.prog
         launch_scope = None
+        if _torch_saved._live:
+            for index, value in enumerate(args):
+                _torch_saved.check_array(value, plan.kernel_cpp, (index,))
         if plan.guard_context_lifecycle:
             try:
                 launch_scope = plan.native_plan._begin_launch(prog)

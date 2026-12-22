@@ -5,6 +5,10 @@
 #include <memory>
 #include <vector>
 
+#include "taichi/analysis/graph_kernel_metadata.h"
+#include "taichi/analysis/range_dispatch.h"
+#include "taichi/ir/transforms.h"
+#include "taichi/program/kernel.h"
 #include "taichi/program/program.h"
 #include "taichi/python/dlpack_compat.h"
 #include "taichi/rhi/cuda/cuda_context.h"
@@ -24,6 +28,51 @@ struct CudaTensorLease {
   std::vector<std::int64_t> shape;
   dl::ManagedTensor tensor{};
 };
+
+// Some ordinary CUDA kernels use block barriers or warp shuffles. These
+// rightly block Graph transformations, but cannot write an array argument.
+// Reuse the whole-array analysis on a private, non-executable IR copy. Only
+// a flat write set can escape this query, never a scheduling/fusion proof.
+py::object collective_write_slots(Program &program, Kernel &kernel) {
+  auto guard = program.acquire_snode_tree_lifecycle_read_guard();
+  if (kernel.program != &program || kernel.arch != Arch::cuda ||
+      kernel.autodiff_mode != AutodiffMode::kNone || !kernel.ir ||
+      !kernel.ir_is_ast() || !kernel.rets.empty())
+    return py::none();
+  auto ir = irpass::analysis::clone(kernel.ir.get());
+  irpass::compile_to_offloads(ir.get(), program.compile_config(), &kernel,
+                              /*verbose=*/false, AutodiffMode::kNone,
+                              /*ad_use_stack=*/true, /*start_from_ast=*/true,
+                              /*graph_metadata=*/nullptr,
+                              /*stop_before_offload=*/true);
+  auto calls = irpass::analysis::gather_statements(ir.get(), [](Stmt *stmt) {
+    auto *call = stmt->cast<InternalFuncStmt>();
+    return call && is_cuda_local_collective(*call);
+  });
+  if (calls.empty())
+    return py::none();
+  // No simplification, pruning or codegen after substitution. All producers,
+  // branches, loads, stores and atomics remain visible to the visitor.
+  for (auto *call : calls) {
+    if (call->ret_type != PrimitiveType::i32 &&
+        call->ret_type != PrimitiveType::f32)
+      return py::none();
+    call->parent->replace_with(
+        call, Stmt::make<ConstStmt>(TypedConstant(call->ret_type)));
+  }
+  auto summary = analyze_graph_kernel_metadata(ir.get(), &kernel);
+  if (!summary.available || summary.opaque)
+    return py::none();
+  py::list writes;
+  for (const auto &effect : summary.effects) {
+    if (effect.resource_kind != "argument" || effect.arg_id.size() != 1 ||
+        effect.is_grad)
+      return py::none();
+    if (effect.access != "read")
+      writes.append(effect.arg_id[0]);
+  }
+  return writes;
+}
 
 void check_torch_context(int ordinal) {
   void *current = nullptr;
@@ -93,6 +142,7 @@ py::capsule cuda_array_capsule(Program &program, Ndarray &array, int ordinal) {
 }  // namespace
 
 void export_torch_cuda(py::module &m) {
+  m.def("_torch_cuda_collective_write_slots", &collective_write_slots);
   m.def("_check_torch_cuda_context", &check_torch_context);
   m.def("_torch_cuda_array_capsule", &cuda_array_capsule);
   // Scheduling only. The ordinary batch retains the array for submission.

@@ -4,7 +4,7 @@ import threading
 
 import numpy as np
 from taichi_forge._lib import core as _ti_core
-from taichi_forge.lang import impl
+from taichi_forge.lang import _torch_saved, impl
 from taichi_forge.lang.enums import Layout
 from taichi_forge.lang.exception import TaichiIndexError, TaichiRuntimeError
 from taichi_forge.lang.util import cook_dtype, get_traceback, python_scope, to_numpy_type
@@ -449,6 +449,7 @@ class Ndarray:
             val (Union[int, float]): Value to fill.
         """
         self._check_runtime()
+        _torch_saved.check_array(self)
         fast_fill_archs = (
             _ti_core.Arch.cuda,
             _ti_core.Arch.vulkan,
@@ -585,6 +586,7 @@ class Ndarray:
             arr (numpy.ndarray): The source numpy array.
         """
         self._check_runtime()
+        _torch_saved.check_array(self)
         if not isinstance(arr, np.ndarray):
             raise TypeError(f"{np.ndarray} expected, but {type(arr)} provided")
         if tuple(self.arr.total_shape()) != tuple(arr.shape):
@@ -610,6 +612,7 @@ class Ndarray:
             arr (numpy.ndarray): The source numpy array.
         """
         self._check_runtime()
+        _torch_saved.check_array(self)
         if not isinstance(arr, np.ndarray):
             raise TypeError(f"{np.ndarray} expected, but {type(arr)} provided")
         if tuple(self.arr.total_shape()) != tuple(arr.shape):
@@ -661,6 +664,7 @@ class Ndarray:
         """
         assert isinstance(other, Ndarray)
         self._check_runtime()
+        _torch_saved.check_array(self)
         other._check_runtime()
         assert tuple(self.arr.shape) == tuple(other.arr.shape)
         if self._can_fast_copy_from(other) and _native_copy_ad_supported(other, self):
@@ -740,6 +744,7 @@ class Ndarray:
         # Materialize aliases and validate every component before one AoS upload.
         # A mixed list of small integers and uint64 may infer a lossy float64.
         self._initialize_host_accessor()
+        _torch_saved.check_array(self)
         dtype = np.dtype(to_numpy_type(self.dtype))
         values = np.asarray(value, dtype=object)
         # Explicit float conversion also rejects None instead of storing NaN.
@@ -841,6 +846,7 @@ class ScalarNdarray(Ndarray):
     @python_scope
     def __setitem__(self, key, value):
         self._initialize_host_accessor()
+        _torch_saved.check_array(self)
         self.host_accessor.setter(value, *self._pad_key(key))
 
     @python_scope
@@ -1381,6 +1387,7 @@ class NdarrayHostAccess:
 
         def setter(value):
             self.ndarr._initialize_host_accessor()
+            _torch_saved.check_array(self.ndarr)
             self.ndarr.host_accessor.setter(value, *self.ndarr._pad_key(self.indices))
 
         self.getter = getter
