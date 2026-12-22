@@ -18458,13 +18458,21 @@ def test_package_specialization_policy_uses_native_task_and_format_contract(tmp_
     )
     path = tmp_path / "aot_metadata.json"
     path.write_text(json.dumps(metadata))
-    entries = ("ordinary", "device", "alias")
+    entries = {name: dict(arguments=[], captures=[]) for name in ("ordinary", "device", "alias")}
+    entries["writable"] = dict(arguments=[dict(kind="rw_texture")], captures=[])
+    entries["sampled"] = dict(arguments=[], captures=[dict(kind="texture")])
     assert specialization_entries(tmp_path, "cuda", entries) == {"ordinary"}
     metadata["kernel_format"] = "ptx"
     path.write_text(json.dumps(metadata))
     assert not specialization_entries(tmp_path, "cuda", entries)
-    (tmp_path / "metadata.json").write_text(json.dumps(metadata))
-    assert specialization_entries(tmp_path, "vulkan", entries) == {"ordinary"}
+    # Vulkan aliases index physical kernels. LLVM uses a name-to-name map.
+    graphics = dict(
+        kernels=[dict(name="device")],
+        kernel_aliases=[dict(name="alias", kernel_index=0)],
+        device_range_dispatch=metadata["device_range_dispatch"],
+    )
+    (tmp_path / "metadata.json").write_text(json.dumps(graphics))
+    assert specialization_entries(tmp_path, "vulkan", entries) == {"ordinary", "sampled"}
     del metadata["device_range_dispatch"]
     path.write_text(json.dumps(metadata))
     assert not specialization_entries(tmp_path, "x64", entries)
