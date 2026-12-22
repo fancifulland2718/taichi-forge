@@ -25,6 +25,26 @@ def resolves_tensor_constructor(source, value):
     return constructor is Matrix or constructor is Vector
 
 
+def _parameter_bound(source, value, parameters):
+    """A device operand must reach the result, even with mixed Python and DSL arguments."""
+    from taichi_forge.lang.ast._inline_ir import BOUND_FUNCTIONS
+
+    pending = [value]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Name) and node.id in parameters:
+            seen.add(node.id)
+        elif isinstance(node, ast.Call) and not node.keywords and len(node.args) == 2:
+            target = _global_callable(source, node.func)
+            if not any(target is op for op in BOUND_FUNCTIONS):
+                return False
+            pending.extend(node.args)
+        elif not (isinstance(node, ast.Constant) and type(node.value) in (int, float)):
+            return False
+    return bool(parameters) and seen == parameters
+
+
 def _numeric_return_expression(source, tree, value):
     """A numerical operation on value parameters can keep its own result ABI."""
     from taichi_forge.lang import ops
@@ -34,8 +54,9 @@ def _numeric_return_expression(source, tree, value):
         callee = _global_callable(source, value.func)
         # An explicit DSL cast produces a typed value even if its operand was
         # computed earlier in the function. Compile that expression to learn its dtype.
-        return callee is ops.cast or id(callee) in primitive_types.type_ids
-    if not isinstance(value, (ast.BinOp, ast.UnaryOp)):
+        if callee is ops.cast or id(callee) in primitive_types.type_ids:
+            return True
+    elif not isinstance(value, (ast.BinOp, ast.UnaryOp)):
         return False
     # A single arithmetic expression on value parameters is also a device
     # value. Keep wholly Python results and sequence arithmetic available for static use.
@@ -43,6 +64,10 @@ def _numeric_return_expression(source, tree, value):
     if len(body) > 1 and not (len(body) == 2 and ast.get_docstring(tree.body[0]) is not None):
         return False
     parameters = {arg.name for arg in source.arguments}
+    if isinstance(value, ast.Call):
+        # Preserve nesting and infer the result dtype and shape by lowering
+        # the original calls for each actual argument ABI.
+        return _parameter_bound(source, value, parameters)
     terms = tuple(ast.walk(value))
     return (any(isinstance(n, ast.Name) and n.id in parameters for n in terms)
             and all(isinstance(n, (ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop,
@@ -173,6 +198,7 @@ class FunctionLibrary:
                 )
                 if supported:
                     from taichi_forge.lang import ops
+                    from taichi_forge.lang.ast._inline_ir import BOUND_FUNCTIONS
                     from taichi_forge.lang.ast.symbol_resolver import ASTResolver
 
                     projection = tuple(origins[node.id] for node in values)
@@ -198,7 +224,7 @@ class FunctionLibrary:
                                 isinstance(expression, ast.Call)
                                 and not any(
                                     ASTResolver.resolve_to(expression.func, allowed, scope)
-                                    for allowed in (ops.min, ops.max, ops.cast)
+                                    for allowed in (*BOUND_FUNCTIONS, ops.cast)
                                 )
                             ):
                                 supported = False

@@ -25,3 +25,28 @@ def test_inline_ir_never_executes_attribute_descriptors():
 
     syntax = InlineSyntax(ast.parse("def f(x):\n    return x + capture.value\n"))
     assert syntax.dependency_key({"capture": Capture()}) is None
+
+
+def test_inline_ir_bound_requires_a_device_operand_and_resolved_operations():
+    from types import SimpleNamespace
+
+    from taichi_forge.lang import ops
+    from taichi_forge.lang._function_library import _parameter_bound
+
+    def formula(x, y):
+        return ops.min(x, y)
+
+    scope = {"ops": ops, "lower": ops.max}
+    source = SimpleNamespace(func=formula, _definition=SimpleNamespace(scope=lambda: scope))
+
+    def eligible(expression):
+        return _parameter_bound(source, ast.parse(expression, mode="eval").body, {"x", "y"})
+
+    assert eligible("ops.min(lower(x, 0.0), y)")
+    assert not eligible("ops.min(1.0, 2.0)")
+    assert not eligible("ops.min(x, 1.0)")  # y could be the only device argument.
+    assert not eligible("ops.min(x, y, 1.0)")
+    assert not eligible("ops.min(x, y=y)")
+    assert not eligible("x.min(x, y)")
+    scope["lower"] = min
+    assert not eligible("ops.min(lower(x, 0.0), y)")

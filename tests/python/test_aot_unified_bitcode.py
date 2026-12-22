@@ -2443,6 +2443,60 @@ def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, 
         assert {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()} == published_files
 
 
+def test_unified_bound_result_keeps_distinct_caller_precisions(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "shared_bound.py"
+    source = textwrap.dedent("""\
+        import taichi_forge as ti
+
+        @ti.func
+        def weight(x):
+            return ti.min(ti.max(x, 0.0), 1.0)
+
+        @ti.kernel
+        def single(x: ti.f32) -> ti.f32:
+            return weight(x)
+
+        @ti.kernel
+        def twice(x: ti.f32) -> ti.f32:
+            return 2.0 * weight(x)
+
+        @ti.kernel
+        def precise(x: ti.f64) -> ti.f64:
+            return weight(x)
+        """)
+    for label, limit in (("seed", 1.0), ("edit", 0.25), ("restore", 1.0)):
+        path.write_text(source.replace("1.0)", f"{limit})"), encoding="utf8")
+        cache = FrozenBuildCache(tmp_path / "receipt", inputs=[src], toolchain=[], settings="bound-result",
+                                 unified_library=(src, tmp_path / "cache"))
+        out = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), out, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        if label != "seed":
+            stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
+            assert stats["standalone_value_functions"] == ["shared_bound.weight"]
+            assert stats["value_function_emissions"] == 2
+            assert stats["unified_root_emissions"] == stats["helper_caller_relinks"] == 0
+        ti.init(arch=ti.cpu, enable_fallback=False)
+        try:
+            with ti.aot.borrow_runtime() as runtime, load_package(runtime, out) as package:
+                host = package.host
+                assert (host.single(2.0), host.twice(2.0), host.precise(2.0)) == (limit, 2 * limit, limit)
+                assert host.single(-1.0) == 0.0
+                exact = 0.125 + 2.0 ** -40
+                assert host.precise(exact) == exact
+        finally:
+            ti.reset()
+
+
 def test_unified_serial_and_parallel_calls_share_an_editable_value_function(tmp_path, monkeypatch):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_runtime.aot import load_package
