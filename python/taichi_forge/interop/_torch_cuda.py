@@ -54,6 +54,8 @@ def capabilities():
         "saved_values": True,
         "saved_group": True,
         "deferred_read": True,
+        "deferred_batch_read": True,
+        "strided_deferred_read": True,
         "declared_access": True,
         "worker_handoff": True,
         "input_packing": True,
@@ -258,16 +260,21 @@ class _DeferredRead:
         return self._tensor
 
 
-def defer_torch_cuda_read(value):
-    """Reserve compact CUDA data now for one later read on the submitting thread.
+def defer_torch_cuda_read(value, *, allow_strided=False):
+    """Reserve CUDA data for one later read stage on the submitting thread.
 
-    Pass the handle to torch_cuda_access, a pipeline read or consume(reads=...).
+    Pass the handle to torch_cuda_access, a pipeline read, consume(reads=...)
+    or a proven read-only array slot in a batch. With allow_strided=True
+    reserve a strided view including gaps. The consumer's own layout and
+    copy policy still apply.
     The read stage orders device work and closes it, even on body exceptions.
     Use close() to cancel before submission. Do not mutate the storage via
     Torch or other independent writers. No copy, stream wait or save hook.
     """
     import torch
 
+    if type(allow_strided) is not bool:
+        raise TypeError("allow_strided must be a bool")
     prog, device, _, _ = _streams()
     exported = isinstance(value, _ACCESS_ARRAYS)
     if exported:
@@ -277,11 +284,12 @@ def defer_torch_cuda_read(value):
     if (
         value.layout != torch.strided
         or value.is_nested
-        or not value.is_contiguous()
+        or (not allow_strided and not value.is_contiguous())
         or value.is_conj()
         or value.is_neg()
     ):
-        raise BufferError("Deferred reads require compact, untransformed Torch tensors")
+        layout = "strided" if allow_strided else "compact"
+        raise BufferError(f"Deferred reads require {layout}, untransformed Torch tensors")
     if value.requires_grad or value.is_inference():
         raise ValueError("Deferred reads require detached data with a Torch version counter")
     return _DeferredRead(value if exported else value.detach())
@@ -294,6 +302,10 @@ def _consume_deferred(order, deferred):
     entered = False
     try:
         with order:
+            # Compilation and ordering may run Python after initial validation.
+            # Recheck the whole set before activating even one reservation.
+            for item in deferred:
+                item._resolve()
             for item in deferred:
                 item._active = True
             entered = True
@@ -497,7 +509,7 @@ class _Layout:
         factory = getattr(_ti_core, "_TorchCudaArrayLayout", None)
         self.borrowed = factory([slot[0] for _, slot, _ in self.arrays]) if factory and self.arrays else None
 
-    def prepare(self, kernel, args, device, default, torch, ranges, scratch):
+    def prepare(self, kernel, args, device, default, torch, ranges, scratch, deferred):
         if len(args) != len(kernel.arguments):
             raise TypeError(f"Expected {len(kernel.arguments)} arguments, got {len(args)}")
         signature = []
@@ -508,9 +520,16 @@ class _Layout:
             signature.append(kernel.mapper._make_cache_key(value))
         bindings = []
         noncompact = None
+        reserved = None
         borrowed = self.borrowed if ranges is None else None
         for index, slot, dims in self.arrays:
             value = args[index]
+            if isinstance(value, _DeferredRead):
+                if reserved is None:
+                    reserved = []
+                reserved.append(slot)
+                deferred.append(value)
+                value = value._resolve()
             if isinstance(value, torch.Tensor):
                 if value.device != device:
                     raise ValueError(f"Argument {index} must be on {device}")
@@ -543,8 +562,7 @@ class _Layout:
             # Compilation may retain its exemplars. A meta tensor provides
             # the same shape/type checks without pinning any training storage.
             examples = list(args)
-            for index, _, _ in self.arrays:
-                value = args[index]
+            for (index, _, _), (_, value, _) in zip(self.arrays, bindings):
                 if isinstance(value, torch.Tensor):
                     examples[index] = torch.empty_strided(value.shape, value.stride(), dtype=value.dtype, device="meta")
             key = kernel.ensure_compiled(*examples)
@@ -554,6 +572,13 @@ class _Layout:
             self.keys[signature] = key
         if kernel.has_print:
             raise TypeError("Torch batches require kernels without print")
+        if reserved:
+            # An empty range has no overlap and packing replaces the pointer.
+            # Require proof for each original argument even in these cases.
+            prog = impl.get_runtime().prog
+            for slot in reserved:
+                if not _torch_saved.read_only(prog, compiled, slot):
+                    raise BufferError(f"Deferred CUDA argument {slot} must be proven read-only")
         copies = ()
         if noncompact:
             copies = _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges, scratch)
@@ -619,6 +644,11 @@ def launch_torch_batch(commands, *, pack_inputs=False):
     Reject possible writes and same-kernel output overlap. Compact
     tensors still bind directly. No dtype or device conversion.
 
+    A deferred read can occupy multiple proven read-only slots in one
+    batch. Its original bytes remain protected throughout the whole batch.
+    Validation failures leave it available. Once submission starts, even
+    a partial failure consumes it after ordering the submitted work.
+
     Pointer writes bypass Torch version counters. Wrap Torch forward in
     torch_cuda_saved_values to guard actual saves, or keep all bytes needed by
     backward read-only through the last use, including through detached
@@ -640,6 +670,7 @@ def _launch_batch(commands, pipeline, pack_inputs):
         return 0 if pack_inputs else None
     prog, device, caller, default = _streams()
     pending = []
+    deferred = []
     scratch = {} if pack_inputs else None
     ranges = [] if pipeline is not None else None
     for function, args in commands:
@@ -651,11 +682,11 @@ def _launch_batch(commands, pipeline, pack_inputs):
         layout = kernel._torch_batch_layout
         if layout is None:
             layout = kernel._torch_batch_layout = _Layout(kernel)
-        pending.append(layout.prepare(kernel, args, device, default, torch, ranges, scratch))
+        pending.append(layout.prepare(kernel, args, device, default, torch, ranges, scratch, deferred))
     config, caps = prog.config(), prog.get_device_caps()
     order = _handoff(caller, default) if pipeline is None else pipeline._stage(default, ranges)
     packed_bytes = 0
-    with order:
+    with _consume_deferred(order, deferred) if deferred else order:
         for compiled, context, copies in pending:
             if copies:
                 with torch.cuda.stream(default):
