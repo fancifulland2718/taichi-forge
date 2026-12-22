@@ -62,6 +62,8 @@ def capabilities():
         "worker_handoff": True,
         "input_packing": True,
         "strided_torch_stages": True,
+        "pipeline_publish": True,
+        "backward_writes": True,
         "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
         "forge_ndarray_export": _can_export(),
         "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
@@ -345,7 +347,6 @@ def _check_dense(array):
         raise TypeError("Expected a dense Forge ndarray without gradients")
 
 
-@contextmanager
 def torch_cuda_access(*tensors, reads=(), writes=()):
     """Order a Torch operation between ordinary Forge CUDA submissions.
 
@@ -358,6 +359,11 @@ def torch_cuda_access(*tensors, reads=(), writes=()):
     on the current Torch stream inside the scope. On exit the Forge default
     stream waits for that work, including on exceptions. No host wait.
     """
+    return _torch_access(tensors, reads, writes)
+
+
+@contextmanager
+def _torch_access(tensors, reads, writes, *, backward=False):
     import torch
 
     prog, device, current, default = _streams()
@@ -384,14 +390,42 @@ def torch_cuda_access(*tensors, reads=(), writes=()):
         tensor.record_stream(current)
         tensor.record_stream(default)
     order = _handoff(default, current)
+    if backward:
+        order = _backward_order(order, sources, targets)
     if deferred:
         order = _consume_deferred(order, deferred)
-    if declared:
+    if declared and not backward:
         with _torch_saved.external_access(sources, targets), order:
             yield resolved if converted else None
     else:
         with order:
             yield resolved if converted else None
+
+
+@contextmanager
+def _backward_order(order, reads, writes):
+    # Check *before* activating any queued input. In particular a late
+    # cotangent can alias an existing gradient even without a live save.
+    occupied = [_torch_saved.span(tensor) for tensor in reads]
+    for tensor in writes:
+        if not tensor.is_contiguous() and tensor.numel():
+            _check_strided_write(tensor)
+        bounds = _torch_saved.span(tensor)
+        if _torch_saved._overlaps(bounds, occupied):
+            raise BufferError("Backward writes must be disjoint from reads and each other")
+        occupied.append(bounds)
+    with _torch_saved.external_access(reads, writes), order:
+        yield
+
+
+@contextmanager
+def _backward_access(tensors, writes, pipeline):
+    if pipeline is None:
+        with _torch_access((), tensors, writes, backward=True) as resolved:
+            yield writes if resolved is None else resolved[len(tensors) :]
+    else:
+        with pipeline._access(tensors, writes, backward=True) as (_, _, resolved):
+            yield writes if resolved is None else resolved[len(tensors) :]
 
 
 def _snapshot_buffers(snapshot, prog, device, torch, *, group=False):
@@ -758,6 +792,7 @@ class _TorchCudaPipeline:
         self._loans = {}
         self._tails = {}
         self._busy = False
+        self._active_access = None
 
     @contextmanager
     def _submission(self):
@@ -856,6 +891,43 @@ class _TorchCudaPipeline:
                 result.record_stream(self._default)
             return result
 
+    def publish(self, *results):
+        """Expose fresh Torch allocations to later stages without closing this pipeline.
+
+        Call inside access or a staged backward on its stream after producing
+        the results. All writes must be ordered on that stream before exit.
+        Declare existing destinations as writes before entry instead. Skip
+        absent gradients and pass only fresh, Torch-owned CUDA tensors.
+        """
+        import torch
+
+        if self._active_access is None or self._thread != get_ident() or self._generation != impl.runtime_generation():
+            raise RuntimeError("Publish inside an active Torch CUDA stage on its submitting thread")
+        if not results:
+            raise ValueError("Publish at least one fresh Torch tensor")
+        _, device, stream, _ = _streams()
+        active, ranges, reads, writes = self._active_access
+        if stream.cuda_stream != active.cuda_stream:
+            raise RuntimeError("Publish on the active Torch CUDA stage stream")
+        # A gradient can be its cotangent, a view of a save, or a view of
+        # another fresh output. Only the last case is eligible. Compare
+        # storage, including bytes outside the actual argument slices.
+        inputs = tuple(_storage_bounds(t) for t in reads + writes)
+        produced = []
+        for result in results:
+            bounds = self._track(result, device, self._owner, True, produced, torch, fresh=True)
+            if _torch_saved._overlaps(bounds, inputs):
+                raise ValueError("Publish requires fresh storage disjoint from the stage arguments")
+            if not result.untyped_storage().resizable():
+                raise ValueError("Publish requires fresh Torch-owned storage")
+            if _torch_saved._live:
+                _torch_saved.check(bounds)
+            if self._owner.cuda_stream != self._default.cuda_stream:
+                result.record_stream(self._default)
+        # All results share the existing stage event, also on body failure.
+        # An invalid output leaves the entire publication unregistered.
+        ranges.extend(produced)
+
     def _track(self, tensor, device, stream, write, ranges, torch, *, fresh=False):
         if not isinstance(tensor, torch.Tensor) or tensor.device != device:
             raise TypeError(f"Expected Torch tensors on {device}")
@@ -875,7 +947,7 @@ class _TorchCudaPipeline:
         return bounds
 
     @contextmanager
-    def _access(self, reads, writes):
+    def _access(self, reads, writes, *, backward=False):
         import torch
 
         with self._submission():
@@ -899,6 +971,8 @@ class _TorchCudaPipeline:
                     if (write and _torch_saved._live) or _torch_saved._external_writes:
                         _torch_saved.check(bounds, reader=not write)
             order = self._stage(stream, ranges)
+            if backward:
+                order = _backward_order(order, reads, writes)
             with _consume_deferred(order, deferred) if deferred else order:
                 if stream.cuda_stream != self._default.cuda_stream:
                     # record_stream protects Torch allocator blocks only. A
@@ -911,7 +985,11 @@ class _TorchCudaPipeline:
                             if not storage.resizable() and tensor.nbytes:
                                 lo, hi = _torch_saved.span(tensor)
                                 self._loans[stream.cuda_stream, lo, hi, write] = storage
-                yield device, ranges, reads + writes if converted else None
+                self._active_access = stream, ranges, reads, writes
+                try:
+                    yield device, ranges, reads + writes if converted else None
+                finally:
+                    self._active_access = None
 
     def _close(self):
         self._thread = None
@@ -926,7 +1004,8 @@ def torch_cuda_pipeline(*, allow_strided=False):
     """Order a step of strict Forge batches and declared Torch operations.
 
     Bring storage ready on the entering stream. Within the scope use only
-    launch_batch, apply and access stages for shared data. On exit both Forge and
+    launch_batch, apply and access stages for shared data. Publish fresh
+    outputs inside their producing stage for use by later stages. On exit both Forge and
     the entering stream can reuse all results without a host wait.
 
     Set allow_strided=True for Torch stages that support strided views.

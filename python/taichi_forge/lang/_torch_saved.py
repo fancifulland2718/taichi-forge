@@ -222,7 +222,7 @@ class SavedValues:
             raise RuntimeError("Consume the saved group on the collecting thread and CUDA stream")
 
     @contextmanager
-    def consume(self, *, pipeline=None, reads=(), also=()):
+    def consume(self, *, pipeline=None, reads=(), also=(), writes=()):
         """Order a backward pass on the current stream with Forge.
 
         Pin surviving storage through the return edge, even if backward
@@ -232,11 +232,18 @@ class SavedValues:
         merging their lifetimes or changing their snapshot policies.
         Include late inputs such as cotangents in reads for one handoff.
         These are read only during this stage and never snapshotted.
+
+        Declare existing, disjoint gradient buffers in writes before entry.
+        With writes, yield their resolved tensors in order. For fresh results
+        used later within a pipeline, call pipeline.publish inside this scope.
         """
-        from taichi_forge.interop._torch_cuda import torch_cuda_access
+        from taichi_forge.interop._torch_cuda import _backward_access, torch_cuda_access
 
         if not isinstance(reads, (tuple, list)):
             raise TypeError("Pass reads as a sequence (tuple or list), even for one input")
+
+        if not isinstance(writes, (tuple, list)):
+            raise TypeError("Pass writes as a sequence (tuple or list), even for one output")
 
         # Hold the interval registrations as well as the storage. Autograd
         # can release a pack before a reentrant writer sees the return event.
@@ -258,11 +265,16 @@ class SavedValues:
         borrowed = []
         try:
             tensors = tuple(entry.tensor for entry in pending) + tuple(reads)
+            if writes:
+                # The declared handoff guards both late reads and writes
+                # through the return event, including on partial failure.
+                with _backward_access(tensors, tuple(writes), pipeline) as targets:
+                    yield targets
+                return
             if pipeline is None:
                 handoff = torch_cuda_access(*tensors)
             else:
-                # A staged backward must only read the declared inputs and
-                # produce fresh results. Grad accumulation is not implicit.
+                # Without explicit writes only fresh outputs are allowed.
                 handoff = pipeline.access(reads=tensors)
             with handoff as resolved:
                 if reads:
