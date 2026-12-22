@@ -348,6 +348,57 @@ unrelated commands submitted inside it. Close managed views after last use.
 Run `benchmarks/torch_cuda_batch.py` to compare eager, managed and borrowed
 submission at a common completion point.
 
+### Reserving data before a queued reader runs
+
+A producer ticket can complete before the external reader submits any work.
+If the caller cannot rule out reuse in this gap, call `defer_torch_cuda_read`
+once per future reader at publication. This pins the original storage and
+blocks checked Forge writes without queuing a stream wait. Here two frames
+share a single handoff once both are ready.
+
+```python
+frames = [ti.ndarray(ti.f32, (32, 32)) for _ in range(2)]
+pending = []
+for i, frame in enumerate(frames):
+    frame.fill(i + 2)
+    pending.append(ti.interop.defer_torch_cuda_read(frame))
+
+with torch.cuda.stream(stream), ti.interop.torch_cuda_access(*pending) as (a, b):
+    diff = b.mean() - a.mean()
+
+assert all(read.closed for read in pending)
+for frame in frames:
+    frame.fill(0)
+torch.testing.assert_close(diff, torch.ones_like(diff))
+```
+
+- Use compact, untransformed CUDA data on the same device. Eligible Forge
+  arrays and direct Torch CUDA DLPack imports also work. Torch tensors must
+  have a version counter and must not require gradients. There is no implicit
+  gradient removal or layout copy. You can reserve an imported allocation
+  after rebinding its producer and before closing the import.
+- On the same submission thread pass the handle to `torch_cuda_access`,
+  `pipe.access(reads=(read,))`, `pipe.apply(op, read)` or
+  `saves.consume(reads=(read,))`. Inside the latter use `read.tensor` for
+  a late cotangent. Follow the usual stream and input readiness rules.
+  Use pipeline stages inside a pipeline. Combine reads that can return
+  together or use separate stages for independent reuse.
+- Validation failure before stage entry leaves the reservation available.
+  Retry or cancel with `read.close()`. After entry, even exceptional exit
+  returns the dependency and closes the handle. The device may still be
+  working when `closed` becomes true. If Torch saves the input for backward,
+  use `torch_cuda_saved_values()` during forward and order backward separately.
+- Keep the input read-only throughout. Direct Torch writes, independent
+  pointers and other queues can bypass checks. A changed version at entry
+  raises, including changes through aliases sharing the counter. Keep direct
+  borrowing when the last use is known. Make an explicit copy into separate
+  storage if the source must be overwritten early.
+
+Run `python benchmarks/torch_cuda_pipeline.py --reverse-pairs --owner forge`
+or use `--owner torch` to compare separate and paired handoffs, manual events
+and copying. The diagnostic count includes both frames being published
+before their reads by design.
+
 ### Reading inputs produced after forward
 
 If Forge produces a label or upstream gradient after forward, pass it in

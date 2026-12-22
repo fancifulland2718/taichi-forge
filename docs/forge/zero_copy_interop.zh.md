@@ -410,6 +410,33 @@ with torch.cuda.stream(stream):
 
 交接覆盖这两条流。其他生产者或消费者的完成依赖需自行接入。作用域会等待该流中排在交接前的全部工作，包括穿插的无关命令。最后一次使用后关闭受管视图。运行 `benchmarks/torch_cuda_batch.py` 可在相同完成边界下对照 eager、受管视图及批量借用。
 
+### 从发布到外部读取之间也要保护原值
+
+生产者的票据完成时，排队等待的外部模块可能还没提交读取。若提交方无法保证这段时间内无人覆盖，可在发布后立即用 `defer_torch_cuda_read` 为每个未来读者登记一次读取。它保留原分配并阻止受检查的 Forge 写入。登记本身不提交流等待。下例等两帧到齐再共用一次交接。
+
+```python
+frames = [ti.ndarray(ti.f32, (32, 32)) for _ in range(2)]
+pending = []
+for i, frame in enumerate(frames):
+    frame.fill(i + 2)
+    pending.append(ti.interop.defer_torch_cuda_read(frame))
+
+with torch.cuda.stream(stream), ti.interop.torch_cuda_access(*pending) as (a, b):
+    diff = b.mean() - a.mean()
+
+assert all(read.closed for read in pending)
+for frame in frames:
+    frame.fill(0)
+torch.testing.assert_close(diff, torch.ones_like(diff))
+```
+
+- 接受同设备、连续、未变换的 CUDA 数据，包括合格的 Forge 数组和 Torch CUDA 的直接 DLPack 导入。Torch 输入须有版本计数器且不需要梯度。不会自动分离可求导变量或复制不合格的布局。已导入的原分配可以在生产者换绑后、导入关闭前登记。
+- 同一提交线程可将登记交给 `torch_cuda_access`、`pipe.access(reads=(read,))`、`pipe.apply(op, read)` 或 `saves.consume(reads=(read,))`。在最后一种作用域内可用 `read.tensor` 传入晚到的上游梯度。仍须遵守原接口的就绪和流规则。在流水线内用流水线的阶段消费。能一起交回的读取可以合并，需要分别复用的缓冲区可分阶段处理。
+- 进入阶段前校验失败会保留登记，可重试或调用 `read.close()` 取消。成功进入后，正常退出或抛错都会交回已提交的依赖并关闭登记。`closed` 表示这次登记结束，设备可能仍在执行。若 Torch 会保存原值供反向读取，仍须在前向使用 `torch_cuda_saved_values()` 并分别交接反向。
+- 从登记到交回都应只读。Torch 直接写、独立指针和其他队列可能绕过检查。消费前发现版本变化会拒绝，包括共享版本计数的别名改动。可确定最后使用时刻时可直接借用。必须早写时请先显式复制到独立缓冲。
+
+运行 `python benchmarks/torch_cuda_pipeline.py --reverse-pairs --owner forge`，或将所有者改为 `torch`，对照单帧和成对交接、手工事件及显式复制。逆序模式在提交读取前就发布了两帧，诊断计数包含这种先后关系。
+
 ### 用 Torch 处理 Forge 自有数组
 
 对现有的 CUDA `ti.ndarray`，可以直接在交接时借出一份 Torch 视图。仍由 Forge 管理原分配。下例复用前面的 `add` 和 `stream`。Torch 先写回右半区，再用另一个阶段产生新结果。最后一批仍传原生数组。
