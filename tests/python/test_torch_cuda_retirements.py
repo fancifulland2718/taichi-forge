@@ -103,10 +103,12 @@ def test_retirement_capacity_and_out_of_order_collection(monkeypatch):
             events[1].ready = True
             q.defer(lambda: calls.append(2))
             assert calls == [1] and not waits
+            assert (q.capacity_waits, q.drain_waits) == (0, 0)
             q.defer(lambda: calls.append(3))
             assert calls == [1, 0] and waits == [events[0]] and q.pending == 2
             events[3].ready = True
             assert q.collect() == 1
+        assert (q.capacity_waits, q.drain_waits) == (1, 1)
         assert calls == [1, 0, 3, 2] and waits == [events[0], events[2]]
 
 
@@ -144,6 +146,7 @@ def test_retirement_drain_failure_keeps_only_unproven_owners(monkeypatch):
             with ti.interop.torch_cuda_retirements() as q:
                 q.defer(lambda: calls.append("old"))
     assert q.pending == 1 and not calls
+    assert q.drain_waits == 1 and not q.capacity_waits
     with pytest.raises(RuntimeError, match="closed"):
         q.defer(lambda: calls.append("new"))
     q.drain()

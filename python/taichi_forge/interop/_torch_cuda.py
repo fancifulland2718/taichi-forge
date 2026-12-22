@@ -1347,6 +1347,18 @@ class _CudaRetirements:
         self._pending = {}
         self._busy = False
         self._closed = False
+        self._capacity_waits = 0
+        self._drain_waits = 0
+
+    @property
+    def capacity_waits(self):
+        """Event wait attempts made to admit another owner."""
+        return self._capacity_waits
+
+    @property
+    def drain_waits(self):
+        """Event wait attempts made by drain or scope exit."""
+        return self._drain_waits
 
     @property
     def pending(self):
@@ -1371,12 +1383,16 @@ class _CudaRetirements:
         finally:
             self._busy = False
 
-    def _release(self, key, wait):
+    def _release(self, key, *, wait=False, capacity=False):
         events, cleanup = self._pending[key]
         for event in events:
             if not event.query():
                 if not wait:
                     return
+                if capacity:
+                    self._capacity_waits += 1
+                else:
+                    self._drain_waits += 1
                 event.synchronize()
         # A failed event leaves the owner pending. A cleanup may already
         # have destroyed part of its state, so never invoke it twice.
@@ -1386,7 +1402,7 @@ class _CudaRetirements:
     def _collect(self):
         before = self.pending
         for key in tuple(self._pending):
-            self._release(key, False)
+            self._release(key)
         return before - self.pending
 
     def collect(self):
@@ -1400,7 +1416,7 @@ class _CudaRetirements:
             failures = []
             for key in tuple(self._pending):
                 try:
-                    self._release(key, True)
+                    self._release(key, wait=True)
                 except BaseException as exc:
                     failures.append(exc)
             if failures:
@@ -1437,7 +1453,7 @@ class _CudaRetirements:
                         raise RuntimeError("CUDA retirements do not support graph capture")
                     events.append(stream.record_event())
             if self.pending >= self._limit and not self._collect():
-                self._release(next(iter(self._pending)), True)
+                self._release(next(iter(self._pending)), wait=True, capacity=True)
         self._pending[object()] = events, cleanup
 
 
