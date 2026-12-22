@@ -82,6 +82,31 @@ def test_nondefault_return_releases_only_ordered_loans():
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_empty_return_retires_only_previous_default_stream_loans():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    dest = torch.empty(128, device="cuda")
+    results = []
+    with ti.interop.torch_cuda_pipeline() as parent:
+        for i in range(8):
+            src = torch.from_dlpack(torch.full_like(dest, i + 1))
+            with ti.interop.torch_cuda_pipeline(share=parent) as child:
+                with torch.cuda.stream(worker), child.access(reads=(src,), writes=(dest,)):
+                    torch.square(src, out=dest)
+                del src
+                child.return_only()
+            # The previous result went back to the default stream, but
+            # the latest read on the same worker has no return edge yet.
+            assert len(parent._loans) == 1
+            key = next(iter(parent._loans))
+            assert parent._history[key] == parent._tails[worker.cuda_stream]
+            results.append(parent.apply(torch.neg, dest))
+    assert not parent._loans
+    for i, result in enumerate(results):
+        assert result.eq(-((i + 1) ** 2)).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_empty_return_transfers_last_backward_and_deferred_result():
     torch = _torch()
     worker = torch.cuda.Stream()

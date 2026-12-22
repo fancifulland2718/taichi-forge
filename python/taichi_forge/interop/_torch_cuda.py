@@ -1217,9 +1217,11 @@ class _TorchCudaPipeline:
             self._order.users -= 1
             if self._return_ranges:
                 self._wait_for_ranges(self._default, self._return_ranges)
-                # Only loans with an actual return edge can be released.
-                # Leave all other events and storage with the remaining scopes.
-                seen = self._seen[self._default.cuda_stream]
+            # Even an empty return can retire earlier loans. A checked
+            # default-stream consumer may already have returned their
+            # dependency. Keep later or unordered storage with the group.
+            if self._loans:
+                seen = self._seen.get(self._default.cuda_stream, {})
                 for key in tuple(self._loans):
                     if self._history[key][0] <= seen.get(key[0], -1):
                         del self._loans[key]
