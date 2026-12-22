@@ -1,6 +1,8 @@
 """A projected solve as the condition for committing the current field.
 
-Compare with an explicit split before classification and with hand guards.
+Direct selection uses the existing changed flag (-1 invalid, 0 accepted,
+1 unfinished). Compare a separate classifier, explicit split and hand guards.
+Use --device-only to keep the same consumers but omit all host snapshots.
 Only a successful solve publishes a field. A rejected step must leave the
 previous field intact and must not sample it as a new solution.
 """
@@ -107,7 +109,7 @@ def build(mode, size, loads, steps, budget, storage="private"):
     args["field"].fill(-9.0)
     args["step"].fill(0)
     args["events"].fill(0)
-    checked = mode in ("ordered", "split", "portable")
+    checked = mode in ("direct", "ordered", "split", "portable")
     options = dict(entry=start_checked, check=pending) if checked else {}
     solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, **options)
     if mode in ("hand", "guarded", "block"):
@@ -117,11 +119,13 @@ def build(mode, size, loads, steps, budget, storage="private"):
         if mode == "split":
             b.append(solve)
             solve = b.create_sequential()
-        selector = b.private_ndarray("selector", ti.i32, ()) if storage != "bound" else port("selector")
-        if storage == "indexed":
-            solve.dispatch(classify, rhs, step, predicate, selector)
-        else:
-            solve.dispatch(classify_terminal, changed, predicate, selector)
+        selector = changed
+        if mode != "direct":
+            selector = b.private_ndarray("selector", ti.i32, ()) if storage != "bound" else port("selector")
+            if storage == "indexed":
+                solve.dispatch(classify, rhs, step, predicate, selector)
+            else:
+                solve.dispatch(classify_terminal, changed, predicate, selector)
         arms = [b.create_sequential() for _ in range(3)]
         arms[0].dispatch(publish, x, field)
         for code, arm in enumerate(arms):
@@ -137,19 +141,36 @@ def build(mode, size, loads, steps, budget, storage="private"):
     return graph, graph.bind(args), args
 
 
+def measure_device_batches(a, graph, bound):
+    costs = []
+    for _ in range(a.samples):
+        begin = perf_counter_ns()
+        for _ in range(a.rounds):
+            ticket = graph.submit(bound, observations=False)
+        returned = perf_counter_ns()
+        ticket.wait()
+        end = perf_counter_ns()
+        costs.append(((returned - begin) / a.rounds, end - returned, 0, (end - begin) / a.rounds))
+    assert graph.poll_observations() is None
+    return np.asarray(costs).T / 1000
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("cuda", "vulkan"), default="vulkan")
-    p.add_argument("--mode", choices=("ordered", "split", "hand", "guarded", "block", "portable"), default="ordered")
+    p.add_argument("--mode", choices=("direct", "ordered", "split", "hand", "guarded", "block", "portable"), default="ordered")
     p.add_argument("--schedule", choices=("mixed", "accepted", "limited"), default="mixed")
     p.add_argument("--size", type=int, default=256)
     p.add_argument("--budget", type=int, default=6)
     p.add_argument("--rounds", type=int, default=8)
     p.add_argument("--samples", type=int, default=64)
     p.add_argument("--storage", choices=("private", "bound", "indexed"), default="private")
+    p.add_argument("--device-only", action="store_true")
     a = p.parse_args()
+    if a.device_only and a.mode == "portable":
+        p.error("device-only requires asynchronous submission")
     if a.storage != "private" and a.mode not in ("ordered", "split", "portable"):
-        p.error("selector comparisons require a branch")
+        p.error("storage comparisons require an explicit classifier")
     if min(a.samples, a.rounds, a.size) < 1 or a.size % 2 or a.budget < 0:
         p.error("use an even positive size, positive samples and rounds, and a nonnegative budget")
     if a.mode == "block" and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
@@ -189,12 +210,18 @@ def main():
             return graph.latest_observations()
         return graph.submit(bound).observations()
 
-    first = once()
-    warm = perf_counter_ns()
-    check(first, 0)
-    submit, tail, read, whole = measure_batches(a, graph, bound, once, check)
+    if a.device_only:
+        graph.submit(bound, observations=False).wait()
+        warm = perf_counter_ns()
+        submit, tail, read, whole = measure_device_batches(a, graph, bound)
+    else:
+        first = once()
+        warm = perf_counter_ns()
+        check(first, 0)
+        submit, tail, read, whole = measure_batches(a, graph, bound, once, check)
     m = graph.execution_stats().memory
-    assert m.observation_host_readback_bytes == timed * 16
+    exact = 0 if a.device_only else timed
+    assert m.observation_host_readback_bytes == exact * 16
     delivery = []
     with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
         for step in range(timed, steps):
@@ -203,10 +230,13 @@ def main():
             else:
                 before = ti.runtime.stats()
                 queue = _graph._queue_submission_snapshot()
-                ticket = graph.submit(bound)
+                ticket = graph.submit(bound, observations=not a.device_only)
                 sent = ti.runtime.stats()
                 after = _graph._queue_submission_snapshot()
-                check(ticket.observations(), step)
+                if a.device_only:
+                    ticket.wait()
+                else:
+                    check(ticket.observations(), step)
                 delivery.append((sent.submission.graph_backend_submissions - before.submission.graph_backend_submissions,
                                  sent.synchronization.backend_waits - before.synchronization.backend_waits,
                                  ti.runtime.stats().synchronization.backend_waits - sent.synchronization.backend_waits,
@@ -228,7 +258,8 @@ def main():
                           inclusive_us=((warm - start) / 1000 + whole.sum() * a.rounds) / timed,
                           known=m.persistent_bytes, slot_waits=m.observation_arena_waits,
                           storage_waits=m.internal_storage_waits, reads=reads.call_count, delivery=delivery,
-                          exact=timed, display=a.samples, host=m.observation_host_readback_bytes, events=counts)))
+                          exact=exact, display=0 if a.device_only else a.samples,
+                          host=m.observation_host_readback_bytes, events=counts)))
     graph.close()
 
 
