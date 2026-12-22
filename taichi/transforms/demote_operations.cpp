@@ -1,5 +1,6 @@
 #include "taichi/ir/ir.h"
 #include "taichi/ir/ir_builder.h"
+#include "taichi/ir/range_bound_uses.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/visitors.h"
@@ -28,6 +29,9 @@ class DemoteOperations : public BasicStmtVisitor {
     // Build once on the first actual rewrite, and rebuild after delayed edits.
     if (!uses)
       uses = std::make_unique<ImmediateIRModifier>(root);
+    // A direct task bound can be the only use of a demoted expression.
+    // ImmediateIRModifier indexes ordinary operands only.
+    replace_direct_range_bound_uses(stmt, replacement, root);
     uses->replace_usages_with(stmt, replacement);
   }
 
