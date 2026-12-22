@@ -161,7 +161,12 @@ def test_augmented_pointwise_update_stays_an_atomic_fusion_blocker():
     fusion = graph._ir_debug_info["fusion_plan"]
     assert graph.physical_plan()["physical_dispatch_count"] == 4
     assert fusion["candidate_groups"] == 0
-    assert fusion["blockers"] == {"atomic_effect": 4}
+    # The dispatch identifies the atomic effect. The phase planner
+    # classifies the resulting synchronization boundary first.
+    dispatches = graph._ir_debug_info["pre_optimization_root"]["children"][0]["children"]
+    assert [item["fusion_blocker"] for item in dispatches] == ["atomic_effect"] * 4
+    assert all(item["synchronization"] for item in dispatches)
+    assert fusion["blockers"] == {"synchronization_boundary": 4}
     assert fusion["applied_groups"] == 0
 
     values = ti.ndarray(ti.i32, shape=257)
@@ -232,8 +237,10 @@ def test_barrier_preserving_phase_candidates_materialize_exact_groups():
     space = graph._executable_optimization_space
     assert graph.physical_plan()["physical_dispatch_count"] == 5
     assert len(plan.phases) == 2
-    assert plan.phases[0].boundary_after == "atomic_effect"
-    assert plan.phases[1].boundary_before == "atomic_effect"
+    barrier = graph._ir_debug_info["pre_optimization_root"]["children"][0]["children"][2]
+    assert barrier["fusion_blocker"] == "atomic_effect" and barrier["synchronization"]
+    assert plan.phases[0].boundary_after == "synchronization_boundary"
+    assert plan.phases[1].boundary_before == "synchronization_boundary"
     assert sorted(len(spec.fusion_recipe_ids) for spec in space.candidates) == [
         1,
         1,
