@@ -7,7 +7,10 @@ from taichi_forge_runtime.aot import ExecutionPlan
 
 
 class ObservedExport:
-    def __init__(self):
+    def __init__(self, *, compare=False):
+        self.compare = compare
+        self.masked_body = None
+        self.alternative = None
         self.outputs = {}
         self.optional = set()
         self.views = []
@@ -92,6 +95,10 @@ class ObservedExport:
         if not isinstance(node, graph._CompiledObservationGraphNode):
             lower(context, node)
             if isinstance(node, graph._CompiledWhileGraphNode):
+                if self.compare:
+                    # The same frozen chunk includes the tail condition.
+                    # Gate every task, including any condition side effects.
+                    self.masked_body = context.region(lower, node._chunks[1], gated_body_begin=0)
                 return
             if len(context.operations) - start != node.dispatch_count:
                 raise TaichiRuntimeError("Observation dispatch boundaries changed during lowering")
@@ -120,6 +127,12 @@ class ObservedExport:
         self.payload = ExecutionPlan(kept, resources=context.resources, constraints=constraints or None)
         if set(self.payload.argument_names) != set(public):
             raise TaichiRuntimeError("Observed payload must preserve every public argument")
+        if self.masked_body is not None:
+            alternate = [
+                dict(op, body=self.masked_body, lowering=dict(kind="cuda_masked", version=1))
+                if op["kind"] == "while" else op for op in kept
+            ]
+            self.alternative = ExecutionPlan(alternate, resources=context.resources, constraints=constraints or None)
         context.resources.extend(self.views)
         for name, (dtype, count) in self.outputs.items():
             size = core.data_type_size(dtype)

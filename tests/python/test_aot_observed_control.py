@@ -1,0 +1,112 @@
+"""Exercise both CUDA schedules without relying on device timing."""
+
+import json
+
+import pytest
+
+import taichi_forge as ti
+from taichi_forge_runtime.aot import ExecutionPlan, Runtime, WorkspaceBusyError
+from taichi_forge_runtime.aot import _completion, _observations
+from taichi_forge_runtime.aot._c_api import AotError
+from tests import test_utils
+from tests.python.test_graph_control_policy import build, require_routes
+
+
+def _state(runtime, args):
+    arrays = {key: runtime.ndarray("i32", ()) for key in args}
+    for array in arrays.values():
+        array.fill(0)
+    return arrays
+
+
+@pytest.mark.parametrize("archive", (False, True))
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_observed_policy_validates_and_measures_the_actual_batch(tmp_path, monkeypatch, archive):
+    require_routes()
+    graph, args = build(audit_condition=True)
+    module = ti.aot.Module()
+    base, capture = module.add_observed_graph("step", graph)
+    assert all("lowering" not in op for op in json.loads(base.to_json())["operations"])
+    assert set(capture.argument_names) > set(base.argument_names)
+    fixed, _ = build(masked_execution=False)
+    module.add_observed_graph("fixed", fixed)
+    candidates = [key for key in module._execution_plans if key.startswith("__forge_aot_masked_")]
+    assert len(candidates) == 1
+    path = tmp_path / "solver.tcm" if archive else tmp_path
+    if archive:
+        module.archive(str(path), shared_execution_plans=True)
+    else:
+        module.save(str(path))
+
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(path)
+        arrays = _state(runtime, args)
+        with loaded.prepare_observed_graph("fixed", arrays, capacity=1) as fixed_step:
+            assert fixed_step._policy is None
+        with loaded.prepare_observed_graph("step", arrays, capacity=1) as run:
+            policy = run._policy
+            assert policy is not None
+            # An artificial clock controls only the cost comparison. Every
+            # wait, launch, condition side effect and snapshot is real.
+            now = 0
+            monkeypatch.setattr(_observations, "perf_counter_ns", lambda: now)
+            monkeypatch.setattr(_completion, "perf_counter_ns", lambda: now)
+            total = steps = 0
+            for batch, limit in enumerate([0, 2, 8, 12, 1, 0, 3, 13, 2, 0, 7, 2, 9]):
+                arrays["limit"].fill(limit)
+                depth = min(8, limit)
+                held = run.submit(observations=True)
+                with pytest.raises(WorkspaceBusyError):
+                    run.submit(observations=True)
+                for _ in range(3):
+                    ticket = run.submit()
+                assert policy.masked == (policy._order[batch] if batch < 12 else True)
+                now += 200 if policy.masked else 400
+                ticket.wait()
+                assert run.read(held) == {"observation.counter": depth, "observation.total": total + depth}
+                held.release()
+                total += 4 * depth
+                steps += 4
+                assert arrays["starts"].to_numpy().item() == steps
+                assert arrays["checks"].to_numpy().item() == 3 * (total + steps)
+                assert arrays["predicate"].to_numpy().item() == int(limit > 8)
+                assert arrays["total"].to_numpy().item() == total
+            assert policy.selected and policy.costs == (100, 50)
+            assert run._alternate.info["launches"] == 7 * 3
+            # A post-launch failure must never repeat that step.
+            submit = run._alternate.submit
+
+            def fail():
+                submit().wait()
+                raise RuntimeError("submitted once")
+
+            monkeypatch.setattr(run._alternate, "submit", fail)
+            with pytest.raises(RuntimeError, match="submitted once"):
+                run.submit()
+            assert arrays["starts"].to_numpy().item() == steps + 1
+            assert not policy.active
+
+        prepare = loaded.prepare_execution
+
+        def unavailable(plan, *args, **kwargs):
+            if '"cuda_masked"' in plan.to_json():
+                raise AotError("prepare", -1, "unsupported")
+            return prepare(plan, *args, **kwargs)
+
+        monkeypatch.setattr(loaded, "prepare_execution", unavailable)
+        with loaded.prepare_observed_graph("step", arrays, capacity=1) as run:
+            assert run._policy is None
+            run.submit().wait()
+            assert arrays["starts"].to_numpy().item() == steps + 2
+
+        candidate = loaded.execution_plan(candidates[0])
+        document = json.loads(candidate.to_json())
+        loop = next(op for op in document["operations"] if op["kind"] == "while")
+        loop["max_iterations"] -= 1
+        changed = ExecutionPlan.from_json(json.dumps(document))
+        monkeypatch.setattr(loaded, "execution_plan", lambda _: changed)
+        with pytest.raises(ValueError, match="Changed observed"):
+            _observations._trial_plan(loaded, "step", base, ["execution:" + candidates[0]])
+        changed_name = _observations._trial_name("step", base, changed)
+        with pytest.raises(ValueError, match="changed the payload"):
+            _observations._trial_plan(loaded, "step", base, ["execution:" + changed_name])

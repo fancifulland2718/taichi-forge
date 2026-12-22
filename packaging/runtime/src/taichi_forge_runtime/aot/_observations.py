@@ -4,6 +4,7 @@ import ctypes as C
 import json
 import struct
 import threading
+from time import perf_counter_ns
 
 from ._workspace import WorkspaceBusyError, WorkspacePool
 
@@ -114,6 +115,55 @@ def _outputs(payload, capture):
     return arrays, ports
 
 
+def _trial_name(name, payload, alternate=None):
+    # Keep private plan names short and independent of JSON key order.
+    # The inventory binds both plans, including the gated kernel entries.
+    import hashlib
+
+    def key(plan):
+        data = json.dumps([name, json.loads(plan.to_json())], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(data.encode()).hexdigest()[:32]
+
+    return "__forge_aot_masked_" + key(payload) + "_" + (key(alternate) if alternate else "")
+
+
+def _trial_plan(module, name, payload, inventory):
+    if module._runtime.arch != "cuda" or module._runtime._borrower is not None:
+        return None
+    original = json.loads(payload.to_json())
+    loops = [op for op in original["operations"] if op["kind"] == "while"]
+    if len(loops) != 1 or "lowering" in loops[0]:
+        return None
+    if inventory is None:
+        from ._component_info import _document_reader
+
+        with _document_reader(module._source_path, module=module) as read:
+            try:
+                inventory = read("__content__").decode("utf8", errors="replace").splitlines()
+            except (KeyError, FileNotFoundError):
+                return None
+    prefix = "execution:" + _trial_name(name, payload)
+    matches = [line[len("execution:"):] for line in inventory if line.startswith(prefix)]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("Ambiguous observed control alternate")
+    candidate = module.execution_plan(matches[0])
+    if matches[0] != _trial_name(name, payload, candidate):
+        raise ValueError("Changed observed control alternate")
+    # Only the gated entry names and the loop encoding may differ.
+    alternate = json.loads(candidate.to_json())
+    replacements = [op for op in alternate["operations"] if op["kind"] == "while"]
+    if len(replacements) != 1 or replacements[0].pop("lowering", None) != dict(kind="cuda_masked", version=1):
+        raise ValueError("Expected a masked control alternate")
+    for before, after in zip(loops[0]["body"], replacements[0]["body"]):
+        after["entry"] = before["entry"]
+    alternate["version"] = original["version"]
+    if alternate != original:
+        raise ValueError("Observed control alternate changed the payload")
+    return candidate
+
+
 class ObservedGraph:
     """Prepared payload and capture calls sharing persistent public bindings."""
 
@@ -125,6 +175,7 @@ class ObservedGraph:
             raise ValueError("Expected a single-line observed Graph name")
         # Saving another module to the same directory can leave old plan
         # files behind. Only pair entries published by this module.
+        content = None
         if module._source_path.is_dir():
             inventory = module._source_path / "__content__"
             try:
@@ -143,6 +194,8 @@ class ObservedGraph:
             (key, ports.get(key, (key,)), struct.Struct("=" + str(spec["shape"][0]) + _dtype(spec["dtype"])[1]))
             for key, spec in arrays.items()
         )
+        trial = _trial_plan(module, name, payload, content)
+        self._alternate = self._policy = None
         shared = dict(arguments)
         self._lock = threading.RLock()
         self._requested = False
@@ -152,11 +205,33 @@ class ObservedGraph:
             try:
                 self._payload.initialize()
                 self._pool.initialize()
+                if trial is not None:
+                    self._prepare_trial(module, trial, shared)
             except BaseException:
                 self._pool.close()
                 raise
         except BaseException:
             self._payload.close()
+            raise
+
+    def _prepare_trial(self, module, trial, shared):
+        from .._control_policy import ControlPolicy
+        from ._c_api import AotError
+
+        # One additional payload frame. Capture always uses its original
+        # exact plan, regardless of the currently measured schedule.
+        try:
+            alternate = module.prepare_execution(trial, shared)
+        except AotError as error:
+            if error.code not in (-1, -11):  # unsupported or out of memory
+                raise
+            return
+        try:
+            alternate.initialize()
+            self._policy = ControlPolicy()
+            self._alternate = alternate
+        except BaseException:
+            alternate.close()
             raise
 
     def read(self, lease):
@@ -182,6 +257,23 @@ class ObservedGraph:
                 self._pool._admit()
             self._requested = True
 
+    def _submit_trial(self, lease):
+        # Only non-capture steps vary. Include real captures in the window
+        # shape so a change in display cadence cannot bias the comparison.
+        policy = self._policy
+        serial = policy.begin(self, None, perf_counter_ns())
+        try:
+            if lease is None:
+                ticket = (self._alternate if policy.masked else self._payload).submit()
+            else:
+                lease.submit()
+                ticket = lease._completion()
+        except BaseException:
+            policy.interrupt()
+            raise
+        ticket._control_sample = policy.published(serial, lease is not None, perf_counter_ns())
+        return ticket if lease is None else lease
+
     def submit(self, *, observations=False):
         """Return a SubmissionTicket or a WorkspaceLease with named arrays.
 
@@ -194,18 +286,20 @@ class ObservedGraph:
         with self._lock:
             with self._pool._lock:
                 self._pool._admit()
+            lease = None
             if observations is True or (observations == "requested" and self._requested):
                 try:
                     lease = self._pool.acquire()
                 except WorkspaceBusyError:
                     if observations is True:
                         raise
-                else:
-                    lease.submit()
-                    if observations == "requested":
-                        self._requested = False
-                    return lease
-            return self._payload.submit()
+            if self._policy is not None:
+                result = self._submit_trial(lease)
+            else:
+                result = self._payload.submit() if lease is None else lease.submit()
+            if lease is not None and observations == "requested":
+                self._requested = False
+            return result
 
     @property
     def info(self):
@@ -217,7 +311,11 @@ class ObservedGraph:
             try:
                 self._pool.close()
             finally:
-                self._payload.close()
+                try:
+                    if self._alternate is not None:
+                        self._alternate.close()
+                finally:
+                    self._payload.close()
 
     def __enter__(self):
         return self

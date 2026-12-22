@@ -647,8 +647,16 @@ class Module:
             raise ValueError("Duplicate observed execution plan export")
         if self._graph_export_failed:
             raise TaichiRuntimeError("A Graph kernel export failed; create a new AOT module")
-        observations = ObservedExport()
+        # Only the existing JIT admission may offer an alternative. Leave
+        # fixed and selected recipes, including forced masking, untouched.
+        policy = graph._control_policy
+        observations = ObservedExport(compare=policy is not None and not policy.disabled)
         plan = export_graph(self, graph, observations=observations)
+        if observations.alternative is not None:
+            from taichi_forge_runtime.aot._observations import _trial_name
+
+            trial = _trial_name(name, observations.payload, observations.alternative)
+            self.add_execution_plan(trial, observations.alternative)
         return self.add_execution_plan(name, observations.payload), self.add_execution_plan(capture, plan)
 
     def add_execution_plan(
