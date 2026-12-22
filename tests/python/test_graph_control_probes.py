@@ -1431,7 +1431,8 @@ def test_fixed_snapshot_parameters_survive_control_and_slot_reuse(monkeypatch, r
 
 
 @pytest.mark.parametrize("kind", ["if", "switch", "ordered"])
-@pytest.mark.parametrize("use", ["read", "write", "unknown", "previous", "both"])
+@pytest.mark.parametrize("use", ["read", "write", "unknown", "previous", "both",
+                                 "decision", "condition_write", "condition_unknown"])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
 def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
     from taichi_forge.graph import _graph
@@ -1439,6 +1440,19 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
     @ti.kernel
     def choose(choice: S, flag: S):
         flag[None] = choice[None]
+
+    @ti.kernel
+    def choose_shared(choice: S, total: S, flag: S, write: ti.template()):
+        if ti.static(write):
+            total[None] += 1
+        flag[None] = (choice[None] + total[None]) % 2
+
+    @ti.kernel
+    def advance_shared(y: V, counter: S, total: S, write: ti.template()):
+        if ti.static(write):
+            total[None] += 2
+        y[0] += 1 + int(total[None] < 0)
+        counter[None] += 1
 
     @ti.kernel
     def save(total: S, result: S):
@@ -1472,14 +1486,22 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
     b.dispatch(measure, x, total)
     b.observe(total, name="first")
     cond, yes, no = (b.create_sequential() for _ in range(3))
+    shared = use in ("decision", "condition_write", "condition_unknown")
     if kind == "ordered":
         counter, limit, pred = port("counter"), port("limit"), port("pred")
         loop, body = b.create_sequential(), b.create_sequential()
         loop.dispatch(evaluate, counter, limit, pred)
-        body.dispatch(advance, y, counter)
+        if shared:
+            body.dispatch(advance_shared, y, counter, total, template_args=dict(write=use == "condition_write"))
+        else:
+            body.dispatch(advance, y, counter)
         cond.while_loop(loop, body, predicate=pred, counter=counter, max_iterations=2,
                         control_inputs=(counter, limit), carried_state=(y, counter))
-    cond.dispatch(choose, choice, flag)
+    if shared:
+        cond.dispatch(choose_shared, choice, total, flag,
+                      template_args=dict(write=kind != "ordered" and use == "condition_write"))
+    else:
+        cond.dispatch(choose, choice, flag)
     yes.dispatch(save, total, result)
     no.dispatch(other, total, result, template_args=dict(write=use == "write"))
     if kind == "if":
@@ -1493,11 +1515,12 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
         b.dispatch(save, total, port("saved"))
 
     with monkeypatch.context() as patch:
-        if use == "unknown":
+        if use in ("unknown", "condition_unknown"):
             original = _graph._snapshot_dispatch_effects
+            missing_name = "result" if use == "unknown" else "choice"
 
             def missing(node):
-                if "result" in node.recording_runtime_arg_names:
+                if missing_name in node.recording_runtime_arg_names:
                     return _graph._recording_dispatch_ir_nodes(node, node.dispatch_count)
                 return original(node)
 
@@ -1525,7 +1548,12 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
         t.wait()
         first = value + 3
         value = first + (3 + depth if alias else 0)
-        assert args["result"][None] == (first if take else -first - 5 * (use == "write"))
+        current = first
+        if use == "condition_write":
+            current += 2 * depth if kind == "ordered" else 1
+        if shared and current % 2:
+            take = not take
+        assert args["result"][None] == (current if take else -current - 5 * (use == "write"))
         if kind == "ordered":
             assert args["counter"][None] == depth
         if use == "both":
@@ -1538,7 +1566,7 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
         else:
             skips = g._instance._executable.last_skipped
             assert sum(n.dispatch_count - (p.dispatch_count if p else 0)
-                       for n, p in dict(skips).items()) == int(use == "read")
+                       for n, p in dict(skips).items()) == int(use in ("read", "decision"))
         previous = value
     g.close()
     for ticket, expected in reversed(held):

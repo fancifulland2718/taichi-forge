@@ -6319,12 +6319,30 @@ def _snapshot_arm_reads(node, names):
     arms = getattr(node, "_native_branches", None)
     if not names or arms is None:
         return set()
-    # The plain arm recording precedes insertion of Vulkan gates and
-    # contains every source dispatch. Exclude the entire condition (also
-    # the selector and any ordered loop prefix) and inspect all arms,
-    # regardless of which one ran on the last invocation.
-    candidates = (names & arms.recording_runtime_arg_names) - node._condition.recording_runtime_arg_names
-    return _snapshot_packet_reads((arms,), candidates)
+    # Inspect all source arms before insertion of Vulkan gates. The
+    # selector also has an implicit backend use outside these dispatches.
+    selector = node.predicate if isinstance(node, _CompiledIfGraphNode) else node.selector
+    candidates = (names & arms.recording_runtime_arg_names) - {selector}
+    reads = _snapshot_packet_reads((arms,), candidates)
+    shared = reads & node._condition.recording_runtime_arg_names
+    if not shared:
+        return reads
+
+    # A value can drive the decision and feed the selected arm. Every
+    # prefix segment that touches it must agree, including loop bodies
+    # even when the current input takes zero iterations.
+    proved = set()
+    for part in node._ordered_condition or (node._condition,):
+        used = shared & part.recording_runtime_arg_names
+        if not used:
+            continue
+        if isinstance(part, _CompiledWhileGraphNode):
+            verified = _snapshot_control_reads(part, used)
+        else:
+            verified = _snapshot_packet_reads((part,), used)
+        reads.difference_update(used - verified)
+        proved.update(verified)
+    return reads - (shared - proved)
 
 
 def _snapshot_packet_reads(packets, candidates):
